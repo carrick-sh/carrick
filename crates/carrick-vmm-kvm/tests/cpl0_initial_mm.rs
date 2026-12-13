@@ -12349,6 +12349,628 @@ fn production_kvm_asm_harness_serves_shared_window_crossings() {
     );
 }
 
+/// #3977 edge B, #4029: a shared-anonymous window grant whose exclusion's
+/// owed-return settlement meets a held root (`SettlementDoorbellReply::Reservations`)
+/// must enrol on that root's release while returns are owed, then settle and
+/// reclaim the released window once the holder releases. Two live threads;
+/// host-file crossings run through `run_to_marker_with` (`serve_captured_host_file`).
+///
+/// Covers four properties in one deterministic KVM run:
+/// 1. Negative check (0 owed returns): holding the root across OLD's grant
+///    does not park (commits with 1 completion doorbell, not a 2-doorbell rerun).
+/// 2. Sustained hold (OLD owed): holding the root across sibling's NEW grant
+///    parks directly on `PortalOwnerWait(Reservations)` (`grants_while_held == 0`,
+///    zero prepare/withdraw), then `hold.release()` wakes sibling, settles OLD,
+///    and reclaims OLD (`(1, 1)`).
+/// 3. Transient hold (NEW owed — exact #3977 `live_windows: 2` race): holding
+///    the root only across `NEW2`'s `OWNER_GRANT_PORT` and releasing before
+///    CPL0 commits still forces a 2-doorbell rerun, settles NEW, and reclaims
+///    NEW (`(1, 2)` instead of `main`'s `(2, 1)`).
+/// 4. End-of-run zero live windows: `(live, reclaimed) == (0, 3)`.
+#[test]
+fn production_window_grant_parks_on_a_held_root_until_its_release() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_window_grant_root_held.S");
+    let (parts, root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mm = carrick_el1_abi::ReservationMm::new(root.binding().context().mm.raw().get())
+        .expect("root MM key");
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let host_files = HarnessHostFiles::of(&dispatcher);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    let windows = || factory.live_window_slots().expect("live window slots");
+    let reclaimed = || {
+        factory
+            .reclaimed_window_slots()
+            .expect("reclaimed window slots")
+    };
+    let extents = || {
+        factory
+            .return_settlement_counters()
+            .expect("settlement counters")
+            .extents
+    };
+
+    run_to_marker(&mut leader, task, 9, &factory);
+    assert_eq!(windows(), 0, "no window before the first shared map");
+
+    let leader_step = |leader: &mut carrick_vmm_kvm::cpl0_boot::ProductionCpuLease,
+                       serve_grants: bool| {
+        let exit = leader
+            .fixture_run_loaded(task)
+            .expect("leader progress")
+            .exit;
+        let mut marker = None;
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                if let Some(((bytes, _), token)) =
+                    capture_marker_crossing(leader, task, Some(&host_files))
+                {
+                    leader
+                        .complete_forward(task, token, 1)
+                        .expect("write completion");
+                    marker = Some(bytes[0]);
+                }
+            }
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT && !serve_grants => {}
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit: {other:?}"),
+        }
+        (exit, marker)
+    };
+    let is_grant = |exit: &CarrierRunExit| {
+        matches!(exit, CarrierRunExit::PhysicalDoorbell { port, .. }
+            if *port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT)
+    };
+
+    // 1. Negative check: OLD's first window grant with zero owed returns.
+    let first_grant = (0..128)
+        .find_map(|_| {
+            let (exit, marker) = leader_step(&mut leader, false);
+            assert_eq!(marker, None, "the first window grant precedes marker 1");
+            is_grant(&exit).then_some(exit)
+        })
+        .expect("leader reached the first window's grant");
+    assert_eq!(windows(), 1, "OLD is the one live window");
+    {
+        let hold = factory
+            .fixture_hold_root_reservations(mm)
+            .expect("hold the root with no owed return");
+        assert!(
+            leader
+                .service_physical_doorbell(task, &first_grant, |_, _| {})
+                .expect("serve the first window grant under the hold")
+                .is_none()
+        );
+        hold.release().expect("release the first root hold");
+        let mut reached = None;
+        let mut grants_after_release = 0usize;
+        for _ in 0..128 {
+            let (exit, marker) = leader_step(&mut leader, true);
+            if is_grant(&exit) {
+                grants_after_release += 1;
+            }
+            if marker.is_some() {
+                reached = marker;
+                break;
+            }
+        }
+        assert_eq!(reached, Some(1), "leader must reach marker 1 after OLD");
+        assert_eq!(
+            grants_after_release, 1,
+            "with no return owed, a held root must not park the window grant \
+             (expected 1 completion doorbell, not a 2-doorbell rerun)"
+        );
+    }
+
+    // 2. Sustained hold: OLD unmapped (owed), NEW mapped (delivers OLD's
+    //    source release), sibling cloned and pinned to CPU 1.
+    let extents_before = extents();
+    run_to_marker_with(&mut leader, task, 2, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed(), extents()),
+        (2, 0, extents_before),
+        "OLD's return is owed and holds its alias: OLD and NEW are live"
+    );
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to CPU 1");
+
+    let mut sibling_grant = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling faults the second window");
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT =>
+            {
+                sibling_grant = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell before its grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before its grant: {other:?}"),
+        }
+    }
+    let sibling_grant = sibling_grant.expect("sibling reached the second window's grant");
+
+    let hold = factory
+        .fixture_hold_root_reservations(mm)
+        .expect("hold the root with OLD's return owed");
+    assert!(
+        sibling
+            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .expect("serve the second window grant under the hold")
+            .is_none()
+    );
+    let stored_while_held = std::cell::Cell::new(false);
+    let grants_while_held = std::cell::Cell::new(0usize);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling under the held root");
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                    if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT {
+                        grants_while_held.set(grants_while_held.get() + 1);
+                    }
+                    assert!(
+                        sibling
+                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .expect("sibling doorbell under the held root")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => stored_while_held.set(true),
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected sibling exit under the held root: {other:?}"),
+            }
+            exit
+        },
+        || stored_while_held.get(),
+    );
+    assert!(
+        !stored_while_held.get(),
+        "window grant dropped its contended settlement and ran on: live {}, reclaimed {}, extents {} -> {}",
+        windows(),
+        reclaimed(),
+        extents_before,
+        extents()
+    );
+    assert_eq!(
+        grants_while_held.get(),
+        0,
+        "contended window grant must park directly via PortalOwnerWait(Reservations) \
+         without preparing/withdrawing a window grant"
+    );
+    assert_eq!(
+        (windows(), reclaimed(), extents()),
+        (2, 0, extents_before),
+        "parked: nothing settled and nothing reclaimed while the root is held"
+    );
+
+    hold.release().expect("release the root");
+    let mut sibling_marker = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling resumes after the release");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                sibling_marker = Some(
+                    sibling
+                        .fixture_idle_peer_write(&exit)
+                        .expect("sibling marker"),
+                );
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell after the release")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit after the release: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sibling_marker,
+        Some(vec![0x77]),
+        "the sibling's store lands once the holder released"
+    );
+    assert_eq!(
+        extents(),
+        extents_before + 1,
+        "the rerun grant's exclusion settled OLD's one owed extent"
+    );
+    assert_eq!(
+        (windows(), reclaimed()),
+        (1, 1),
+        "OLD is reclaimed once its alias settles, leaving only NEW live"
+    );
+
+    // Let sibling exit, then leader joins, verifies W2_VAL, unmaps NEW, and
+    // maps NEW2 (marker 3).
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling.fixture_run_idle_peer().expect("sibling exits");
+            if let CarrierRunExit::PhysicalDoorbell { .. } = exit {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling exit doorbell")
+                        .is_none()
+                );
+            }
+            exit
+        },
+        || false,
+    );
+    run_to_marker_with(&mut leader, task, 3, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed(), extents()),
+        (2, 1, extents_before + 1),
+        "NEW's return is owed and holds its alias: NEW and NEW2 are live"
+    );
+
+    // 3. Transient hold (exact #3977 live_windows=2 race): hold the root ONLY
+    //    across NEW2's OWNER_GRANT_PORT and release before CPL0 runs
+    //    `serve_grant_with_venue`. Before #4030, NEW2 commits directly with 1
+    //    completion doorbell and leaves NEW unsettled with 2 live windows;
+    //    with #4030, PortalOwnerWait forces a 2-doorbell rerun that settles
+    //    and reclaims NEW.
+    let third_grant = (0..128)
+        .find_map(|_| {
+            let (exit, marker) = leader_step(&mut leader, false);
+            assert_eq!(marker, None, "NEW2's grant precedes marker 4");
+            is_grant(&exit).then_some(exit)
+        })
+        .expect("leader reached NEW2's grant");
+    {
+        let hold = factory
+            .fixture_hold_root_reservations(mm)
+            .expect("transient root hold across NEW2's grant");
+        assert!(
+            leader
+                .service_physical_doorbell(task, &third_grant, |_, _| {})
+                .expect("serve NEW2's grant under transient root hold")
+                .is_none()
+        );
+        hold.release().expect("release transient root hold");
+        let mut reached = None;
+        let mut grants_after_release = 0usize;
+        for _ in 0..128 {
+            let (exit, marker) = leader_step(&mut leader, true);
+            if is_grant(&exit) {
+                grants_after_release += 1;
+            }
+            if marker.is_some() {
+                reached = marker;
+                break;
+            }
+        }
+        assert_eq!(reached, Some(4), "leader must reach marker 4 after NEW2");
+        assert_eq!(
+            grants_after_release, 2,
+            "contended window grant must return PortalOwnerWait and rerun (prepare + complete), \
+             not commit directly with 1 completion doorbell"
+        );
+        assert_eq!(
+            extents(),
+            extents_before + 2,
+            "the rerun grant settled NEW's owed return"
+        );
+        assert_eq!(
+            (windows(), reclaimed()),
+            (1, 2),
+            "NEW is reclaimed instead of leaving 2 live windows"
+        );
+    }
+
+    // 4. End-of-run zero live windows: munmap NEW2, settle via private grant,
+    //    flush NEW2's source release via stdin MapPrivate.
+    run_to_marker_with(&mut leader, task, 5, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed()),
+        (0, 3),
+        "all three windows are reclaimed with zero live windows at the end"
+    );
+}
+
+/// #3977 edge B, #4029: a shared-anonymous window grant whose exclusion's
+/// owed-return settlement meets a live fork loan
+/// (`SettlementDoorbellReply::ForkLoanPending`) must park on `PendingEdit`
+/// instead of committing while fork is pending with the previous window's
+/// return still owed. Before #4030, `serve_grant_with_venue` did not block on
+/// `PendingEdit`, so the sibling stored through NEW while fork was pending and
+/// left both windows live (`(2, 0)`). Once fork commits, the sibling wakes,
+/// settles OLD, reclaims OLD, and the run ends with zero live windows.
+#[test]
+fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_window_grant_fork_pending.S");
+    let (parts, root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let sibling_tid = carrick_el1_abi::El1TaskId::from_linux_tid(root_tid.raw() as i32 + 1);
+    let host_files = HarnessHostFiles::of(&dispatcher);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let mut sibling = factory.claim(1).expect("sibling executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    let windows = || factory.live_window_slots().expect("live window slots");
+    let reclaimed = || {
+        factory
+            .reclaimed_window_slots()
+            .expect("reclaimed window slots")
+    };
+    let extents = || {
+        factory
+            .return_settlement_counters()
+            .expect("settlement counters")
+            .extents
+    };
+
+    let extents_before = extents();
+    run_to_marker_with(&mut leader, task, 1, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed(), extents()),
+        (2, 0, extents_before),
+        "OLD is owed and holds its alias: OLD and NEW are live"
+    );
+    factory
+        .fixture_pin_native_thread(sibling_tid, carrick_guest_arch::CpuId::new(1))
+        .expect("pin sibling to CPU 1");
+
+    // 1. Sibling faults NEW and stops at OWNER_GRANT_PORT before fork_pending.
+    let mut sibling_grant = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling selects NEW window grant");
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT =>
+            {
+                sibling_grant = Some(exit);
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell before grant")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit before grant: {other:?}"),
+        }
+    }
+    let sibling_grant = sibling_grant.expect("sibling reached OWNER_GRANT_PORT");
+
+    // 2. Leader forks through lend (1st FORK_STOCK_PORT) and holds at reserve
+    //    (2nd FORK_STOCK_PORT), where fork_pending is active.
+    let mut fork_stock_seen = 0usize;
+    let mut held_reserve = None;
+    for _ in 0..128 {
+        let exit = leader.fixture_run_loaded(task).expect("leader forks").exit;
+        match exit {
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
+            {
+                leader
+                    .service_root_fork_seed(Some(task), |record| {
+                        let root = dispatcher.capture_one_task_context().expect("root context");
+                        (
+                            carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
+                                .seed_fork(record),
+                            dispatcher.root_executable_seed(),
+                        )
+                    })
+                    .expect("root fork seed");
+            }
+            CarrierRunExit::PhysicalDoorbell { port, .. }
+                if port == carrick_el1_abi::FORK_STOCK_PORT =>
+            {
+                fork_stock_seen += 1;
+                if fork_stock_seen == 1 {
+                    assert!(
+                        leader
+                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .expect("serve fork lend")
+                            .is_none()
+                    );
+                } else {
+                    held_reserve = Some(exit);
+                    break;
+                }
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before fork reserve: {other:?}"),
+        }
+    }
+    let held_reserve = held_reserve.expect("leader reached fork reserve with fork_pending");
+
+    // 3. Service sibling's window grant while fork_pending is active: must park
+    //    on PendingEdit instead of committing NEW and leaving 2 live windows.
+    assert!(
+        sibling
+            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .expect("serve sibling window grant while fork pending")
+            .is_none()
+    );
+    let stored_while_pending = std::cell::Cell::new(false);
+    let grants_while_pending = std::cell::Cell::new(0usize);
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling parks on PendingEdit");
+            match exit {
+                CarrierRunExit::PhysicalDoorbell { port, .. } => {
+                    if port == carrick_x86::cpl0_entry::OWNER_GRANT_PORT {
+                        grants_while_pending.set(grants_while_pending.get() + 1);
+                    }
+                    assert!(
+                        sibling
+                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .expect("sibling doorbell while fork pending")
+                            .is_none()
+                    );
+                }
+                CarrierRunExit::SyscallTrap => stored_while_pending.set(true),
+                CarrierRunExit::Kick => {}
+                other => panic!("unexpected sibling exit while fork pending: {other:?}"),
+            }
+            exit
+        },
+        || stored_while_pending.get(),
+    );
+    assert!(
+        !stored_while_pending.get(),
+        "window grant dropped ForkLoanPending and ran on with OLD owed: \
+         live windows {}, reclaimed {}, extents {} -> {}",
+        windows(),
+        reclaimed(),
+        extents_before,
+        extents()
+    );
+    assert_eq!(
+        grants_while_pending.get(),
+        0,
+        "ForkLoanPending on a window grant must park directly via PortalOwnerWait(PendingEdit)"
+    );
+    assert_eq!(
+        (windows(), reclaimed(), extents()),
+        (2, 0, extents_before),
+        "parked while fork pending: nothing settled and nothing reclaimed"
+    );
+
+    // 4. Commit fork (waking PendingEdit), run leader to marker 2, then resume
+    //    sibling to settle OLD, reclaim OLD, store W2_VAL, and exit (along
+    //    with the forked child).
+    assert!(
+        leader
+            .service_physical_doorbell(task, &held_reserve, |_, _| {})
+            .expect("serve held fork reserve")
+            .is_none()
+    );
+    run_to_marker_with(&mut leader, task, 2, &factory, Some(&host_files));
+
+    let mut sibling_marker = None;
+    for _ in 0..128 {
+        let exit = sibling
+            .fixture_run_idle_peer()
+            .expect("sibling resumes after fork commit");
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                sibling_marker = Some(
+                    sibling
+                        .fixture_idle_peer_write(&exit)
+                        .expect("sibling marker"),
+                );
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling doorbell after fork commit")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected sibling exit after fork commit: {other:?}"),
+        }
+    }
+    assert_eq!(
+        sibling_marker,
+        Some(vec![0x77]),
+        "sibling must wake after fork commit and write marker 0x77"
+    );
+    assert_eq!(
+        extents(),
+        extents_before + 1,
+        "after fork commit, rerun window grant settles OLD's owed extent"
+    );
+    assert_eq!(
+        (windows(), reclaimed()),
+        (1, 1),
+        "OLD is reclaimed once its alias settles, leaving only NEW live"
+    );
+
+    // Let sibling and the forked child finish exiting on CPU 1.
+    run_until_idle(
+        &factory,
+        carrick_guest_arch::CpuId::new(1),
+        || {
+            let exit = sibling
+                .fixture_run_idle_peer()
+                .expect("sibling and child exit");
+            if let CarrierRunExit::PhysicalDoorbell { .. } = exit {
+                assert!(
+                    sibling
+                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .expect("sibling/child exit doorbell")
+                        .is_none()
+                );
+            }
+            exit
+        },
+        || false,
+    );
+
+    // 5. Leader verifies W2_VAL, unmaps NEW, drains retired child + settles
+    //    NEW via private grant, and flushes NEW's source release via stdin
+    //    MapPrivate -> zero live windows.
+    run_to_marker_with(&mut leader, task, 3, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed()),
+        (0, 2),
+        "both windows are reclaimed with zero live windows at the end"
+    );
+}
+
 /// #3105: when an MM has unsettled owed returns and another holder holds its
 /// `Reservations` root lock, `prepare_native_backing_grant` receives
 /// `SettlementDoorbellReply::Reservations` and must park the faulting lane on
