@@ -10,7 +10,8 @@ rows can be enabled.
 The hosted runtime recipe only passes a libtest name filter. Use
 `suite=runtime`, `tests=a64_soft_run`, and
 `filter=dispatch_l2a_ignored_witnesses` to run the three ignored status controls as a
-group. The explicit test launcher invokes the same libtest binary with
+group. The explicit test launcher invokes the same libtest binary ten times under
+`CARRICK_ALLOW_LOAD=1` with a separate host load thread, using
 `soft_run_l2a_ --ignored --nocapture --test-threads=1`. On an ARM64 host
 the three fixture ELFs also run directly as native oracles.
 
