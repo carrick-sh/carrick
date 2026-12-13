@@ -3651,29 +3651,16 @@ fn drive_root_pool(
 /// one. A report never ends or fails a run.
 const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// A root read is settled either in the host scheduler or in EL1's parked
-/// host record while the executor still owns the idle entry. Both are
-/// production states; the fixture must not mistake the latter for an
-/// unentered read.
+/// A root read is settled in EL1's parked host record while the executor
+/// still owns the idle entry. The record's identity and saved syscall frame
+/// keep another thread's wait from releasing this fixture.
 #[derive(Debug, PartialEq, Eq)]
 enum RootReadWaitEvidence {
-    SchedulerHostWait,
     ZoneParkedRead,
     Absent,
 }
 
 fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWaitEvidence {
-    use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
-
-    if matches!(
-        root.execution_state(),
-        ThreadExecutionState::Blocked {
-            reason: BlockedReason::HostWait,
-            ..
-        }
-    ) {
-        return RootReadWaitEvidence::SchedulerHostWait;
-    }
     let Some(zone) = carrick_kernel::el1_zone::zone() else {
         return RootReadWaitEvidence::Absent;
     };

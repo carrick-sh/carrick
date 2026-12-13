@@ -49,13 +49,15 @@ from pathlib import Path
 import sys
 name, runtime, cli, fixture = sys.argv[1:]
 if name == 'M-no-worker-wait':
-    p, before, after = Path(fixture), 'read_into_page(0, &release, 1) != 1', '0'
+    p, before, after = Path(fixture), 'i64 received = read_into_page(0, &release, 1);', "i64 received = 1; release = 'K';"
 elif name == 'M-no-idle-observation':
     p, before, after = Path(runtime), 'observations.lock().0 = Some(IdleRootCrossing {', 'observations.lock().0 = None; /* mutant */ let _ = Some(IdleRootCrossing {'
 elif name == 'M-no-take-observation':
     p, before, after = Path(runtime), 'observations.lock().1 = Some((owner, task.shared().mm().id().entry_key()));', 'observations.lock().1 = None;'
 elif name == 'M-cli-early-release':
     p, before, after = Path(cli), 'match watch.wait_for(\n            bound,\n            carrick_test_support::report_watch::soft_root_has_host_wait,\n        )', 'match Ok::<String, String>(String::new())'
+elif name == 'M-cli-running-release':
+    p, before, after = Path(cli), 'carrick_test_support::report_watch::soft_root_has_host_wait,\n        )', '|report| report.contains("root thread"),\n        )'
 elif name == 'M-runtime-early-release':
     p, before, after = Path(runtime), 'match watch.wait_for(\n                std::time::Duration::from_secs(30),\n                carrick_test_support::report_watch::soft_root_has_host_wait,\n            )', 'match Ok::<String, String>(String::new())'
 else:
@@ -67,20 +69,20 @@ p.write_text(s.replace(before, after, 1))
 PY
 }
 if (( $# == 0 )); then
-    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-runtime-early-release
+    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-cli-running-release M-runtime-early-release
 fi
 for mutant in "$@"; do
     restore
     mutate "$mutant"
     selection=lib; filter=$runtime_row
-    [[ "$mutant" == M-cli-early-release ]] && { selection=a64_soft_run; filter=$cli_row; }
+    [[ "$mutant" == M-cli-early-release || "$mutant" == M-cli-running-release ]] && { selection=a64_soft_run; filter=$cli_row; }
     rc=0
     run_row "$selection" "$mutant" "$filter" || rc=$?
     case "$mutant" in
         M-no-worker-wait) expected='never established the root host wait' ;;
         M-no-idle-observation) expected='must settle an idle root exit' ;;
         M-no-take-observation) expected='must take the delivered root exit' ;;
-        M-cli-early-release|M-runtime-early-release) expected="release requires a report of the root's settled host wait" ;;
+        M-cli-early-release|M-cli-running-release|M-runtime-early-release) expected="release requires a report of the root's settled host wait" ;;
     esac
     log="$log_dir/$mutant/runtime-lib.log"
     [[ "$selection" == a64_soft_run ]] && log="$log_dir/$mutant/lane-1.log"
