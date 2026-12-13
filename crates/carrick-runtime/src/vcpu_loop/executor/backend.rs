@@ -848,6 +848,10 @@ pub(crate) enum GuestIdleExit {
     /// a queued thread that needs this executor. The proof says the slot
     /// holds no switched record, so the executor may park or load on it.
     Idle(SettledIdleSlot),
+    /// The stopped physical slot still has a guest owner. Its retained zone
+    /// queued the guest KICK vector; the shared lane owes one armed reentry
+    /// before it may consider another host task load.
+    OwedKick,
     /// A parked native continuation; physical backing custody survives the lane.
     Service(Box<dyn PendingNativeService>),
     /// The in-ring process owner crossed its authenticated root exit on this
@@ -921,9 +925,23 @@ impl IdleRootExit {
 #[derive(Debug)]
 pub(crate) struct SettledIdleSlot(());
 
+/// The stopped seat's authority for one shared idle proof decision.
+pub(crate) enum IdleProofSource<'seat> {
+    /// The process-global ARM zone, authenticated by the seat's slot binding.
+    Zone(carrick_el1_abi::SlotId),
+    /// The physical CPL0 peer and its retained carrier zone are tied to the
+    /// stopped CPU lease for this borrow.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    Cpl0(carrick_x86_cpl0_host::cpl0_boot::StoppedIdleZone<'seat>),
+    /// No authenticated zone exposure was supplied by this seat.
+    Unexposed(std::marker::PhantomData<&'seat ()>),
+}
+
 /// An idle entry or exit refused because its zone slot was not settled.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnsettledIdleSlot {
+    /// The seat supplied no authenticated guest-zone exposure.
+    Unexposed,
     /// EL1 still has a record switched in on the slot.
     SwitchedRecord {
         slot: carrick_el1_abi::SlotId,
@@ -939,6 +957,9 @@ pub(crate) enum UnsettledIdleSlot {
 impl From<UnsettledIdleSlot> for TrapError {
     fn from(refused: UnsettledIdleSlot) -> Self {
         match refused {
+            UnsettledIdleSlot::Unexposed => {
+                TrapError::Hypervisor("guest idle seat has no authenticated zone exposure".into())
+            }
             UnsettledIdleSlot::SwitchedRecord { slot, record } => TrapError::Hypervisor(format!(
                 "guest idle exit retained a switched record: slot={slot:?} record={record:?}"
             )),
@@ -950,6 +971,44 @@ impl From<UnsettledIdleSlot> for TrapError {
 }
 
 impl SettledIdleSlot {
+    /// The one idle issuer used by the shared executor. CPL0 may owe a guest
+    /// scheduler reentry when its stopped physical slot is still occupied;
+    /// neither that state nor an unexposed peer mints an idle proof.
+    pub(crate) fn admit_source(source: IdleProofSource<'_>) -> Result<GuestIdleExit, TrapError> {
+        match source {
+            IdleProofSource::Zone(slot) => Self::admit(Some(slot))
+                .map(GuestIdleExit::Idle)
+                .map_err(TrapError::from),
+            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+            IdleProofSource::Cpl0(zone) => {
+                let (slot, current, installed) = zone.proof_words();
+                let admitted = Self::admit_words(slot, current, installed);
+                #[cfg(feature = "carrier-pool-test-control")]
+                tracing::trace!(
+                    target: "carrick::idle_proof",
+                    slot = ?Some(slot),
+                    zone_present = true,
+                    accepted = admitted.is_ok(),
+                    current = ?current,
+                    installed,
+                    "shared idle slot proof admission"
+                );
+                match admitted {
+                    Ok(proof) => Ok(GuestIdleExit::Idle(proof)),
+                    Err(
+                        UnsettledIdleSlot::SwitchedRecord { .. }
+                        | UnsettledIdleSlot::InstalledSpace { .. },
+                    ) => {
+                        zone.owe_reentry_kick()?;
+                        Ok(GuestIdleExit::OwedKick)
+                    }
+                    Err(refused) => Err(refused.into()),
+                }
+            }
+            IdleProofSource::Unexposed(_) => Err(UnsettledIdleSlot::Unexposed.into()),
+        }
+    }
+
     /// Admit the idle exit of the executor leasing `slot` (`None`: it leases
     /// no zone slot) against the live zone tables.
     pub(crate) fn admit(slot: Option<carrick_el1_abi::SlotId>) -> Result<Self, UnsettledIdleSlot> {
@@ -996,22 +1055,30 @@ impl SettledIdleSlot {
     /// space installed on purpose, and [`IdleRootExit::settle`] retires that
     /// word. Only the switched record is checked.
     fn admit_crossing(slot: Option<carrick_el1_abi::SlotId>) -> Result<Self, UnsettledIdleSlot> {
-        match carrick_kernel::el1_zone::zone().zip(slot) {
-            Some((zone, slot)) => Self::no_switched_record(zone, slot),
-            None => Ok(Self(())),
-        }
+        let (zone, slot) = carrick_kernel::el1_zone::zone()
+            .zip(slot)
+            .ok_or(UnsettledIdleSlot::Unexposed)?;
+        Self::no_switched_record(zone, slot)
     }
 
     fn admit_in(
         zone: Option<&carrick_el1_abi::ZoneTables>,
         slot: Option<carrick_el1_abi::SlotId>,
     ) -> Result<Self, UnsettledIdleSlot> {
-        let Some((zone, slot)) = zone.zip(slot) else {
-            return Ok(Self(()));
-        };
-        let settled = Self::no_switched_record(zone, slot)?;
-        match zone.installed_space(slot) {
-            0 => Ok(settled),
+        let (zone, slot) = zone.zip(slot).ok_or(UnsettledIdleSlot::Unexposed)?;
+        Self::admit_words(slot, zone.slot(slot).current(), zone.installed_space(slot))
+    }
+
+    fn admit_words(
+        slot: carrick_el1_abi::SlotId,
+        current: Option<carrick_el1_abi::RecordId>,
+        installed: u64,
+    ) -> Result<Self, UnsettledIdleSlot> {
+        if let Some(record) = current {
+            return Err(UnsettledIdleSlot::SwitchedRecord { slot, record });
+        }
+        match installed {
+            0 => Ok(Self(())),
             space => Err(UnsettledIdleSlot::InstalledSpace { slot, space }),
         }
     }
@@ -1087,8 +1154,7 @@ mod settled_idle_tests {
         );
     }
 
-    /// An empty slot, an executor with no zone slot, and a carrier with no
-    /// zone are settled.
+    /// An empty authenticated slot is settled; missing exposure is refused.
     #[test]
     fn idle_exit_with_an_empty_slot_is_admitted() {
         let zone = zone();
@@ -1096,8 +1162,14 @@ mod settled_idle_tests {
         zone.drive(slot, 2, &carrick_sched_core::OwedPasses::new());
         zone.publish_slot(slot, 0, None, 0, &carrick_sched_core::OwedPasses::new());
         assert!(SettledIdleSlot::admit_in(Some(&zone), Some(slot)).is_ok());
-        assert!(SettledIdleSlot::admit_in(Some(&zone), None).is_ok());
-        assert!(SettledIdleSlot::admit_in(None, Some(slot)).is_ok());
+        assert_eq!(
+            SettledIdleSlot::admit_in(Some(&zone), None).unwrap_err(),
+            UnsettledIdleSlot::Unexposed
+        );
+        assert_eq!(
+            SettledIdleSlot::admit_in(None, Some(slot)).unwrap_err(),
+            UnsettledIdleSlot::Unexposed
+        );
     }
 
     /// #3901 / #1100: when EL1 installed a space on an idle slot (e.g. a

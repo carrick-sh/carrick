@@ -6175,6 +6175,27 @@ impl StoppedIdleZone<'_> {
             zone.installed_space(self.slot),
         )
     }
+
+    /// Owe the guest scheduler its existing KICK vector before this stopped
+    /// physical peer reenters. The retained sink owns the APIC route on KVM
+    /// and on the soft x86 carrier.
+    pub fn owe_reentry_kick(&self) -> Result<(), TrapError> {
+        deliver_zone_reschedule(self.wake.as_ref(), self.slot, "idle reentry")
+    }
+}
+
+fn deliver_zone_reschedule(
+    sink: &dyn carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>,
+    slot: SlotId,
+    context: &str,
+) -> Result<(), TrapError> {
+    sink.resched(slot);
+    match sink.take_undelivered() {
+        None => Ok(()),
+        Some(undelivered) => Err(fail(format!(
+            "{context} reschedule not delivered: {undelivered:?}"
+        ))),
+    }
 }
 /// The ring owner's own control slot for the task loaded on a production CPU,
 /// with the execution binding its `CurrentTask` published. Only
@@ -6414,13 +6435,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("CPL0 ingress wake custody poisoned"))?
             .carrier_zone_wake()?;
-        sink.resched(slot);
-        match sink.take_undelivered() {
-            None => Ok(()),
-            Some(undelivered) => Err(fail(format!(
-                "ingress wake reschedule not delivered: {undelivered:?}"
-            ))),
-        }
+        deliver_zone_reschedule(sink.as_ref(), slot, "ingress wake")
     }
 
     /// The control slot the ring owner of this lease's loaded task actually

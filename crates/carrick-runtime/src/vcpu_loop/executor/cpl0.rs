@@ -929,6 +929,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M
         ProductionCpuLease::is_idle_peer_slot(self)
     }
 
+    fn idle_proof_source(&self) -> Result<super::IdleProofSource<'_>, TrapError> {
+        Ok(super::IdleProofSource::Cpl0(self.stopped_idle_zone()?))
+    }
+
     fn arm_idle_kick(&mut self, kick: &M::Kick) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
         ProductionCpuLease::arm_idle_kick(self, kick)
     }
@@ -1404,11 +1408,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 Ok(IdleStop::Unsupported)
             }
             CarrierRunExit::Halt => Ok(IdleStop::Unsupported),
-            // The production CPL0 lane exposes no zone slot to the host yet,
-            // so this admission has nothing to check; routing a kick that
-            // stops a native record on the idle peer to the CPL0 scheduler
-            // boundary, and exposing the peer's slot, is seam #925.
-            CarrierRunExit::Kick => Ok(IdleStop::Idle),
+            // The shared idle issuer reads the stopped physical peer's zone
+            // and owes a guest KICK reentry if the slot still has an owner.
+            CarrierRunExit::Kick => {
+                lane.charge_idle_stop()?;
+                Ok(IdleStop::Idle)
+            }
             other => Err(TrapError::Hypervisor(format!(
                 "idle CPL0 peer needs a host task handback: {other:?}"
             ))),

@@ -39,7 +39,7 @@ use carrick_kernel::kernel::{KernelContext, Scheduler};
 
 use super::{
     ExactHardwareKick, ExecutorCpuReceipt, ExecutorExit, ExecutorSaveError,
-    ExecutorSubmissionContext, GuestIdleExit, IdleRootExit, LoadedExecRetarget,
+    ExecutorSubmissionContext, GuestIdleExit, IdleProofSource, IdleRootExit, LoadedExecRetarget,
     PendingNativeService, PersistentExecutor, PersistentExecutorFactory, PersistentTaskBinding,
     RunnableTask, SavedRunnable, SettledIdleSlot,
 };
@@ -235,6 +235,14 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
     /// ([`Self::is_idle_peer_slot`]). The default seat leases none.
     fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
         None
+    }
+
+    /// Project the stopped seat's authenticated idle occupancy source.
+    fn idle_proof_source(&self) -> Result<IdleProofSource<'_>, TrapError> {
+        Ok(match self.zone_slot() {
+            Some(slot) => IdleProofSource::Zone(slot),
+            None => IdleProofSource::Unexposed(std::marker::PhantomData),
+        })
     }
 }
 
@@ -1075,9 +1083,7 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             return Ok(GuestIdleExit::DeferEntry(source.retain_wait(observed)));
         }
         match service.service_idle_stop(lane, stopped?)? {
-            IdleStop::Idle => Ok(GuestIdleExit::Idle(SettledIdleSlot::admit(
-                self.zone_slot(),
-            )?)),
+            IdleStop::Idle => SettledIdleSlot::admit_source(lane.seat.idle_proof_source()?),
             IdleStop::Unsupported => Ok(GuestIdleExit::Unsupported),
             IdleStop::Service(service) => Ok(GuestIdleExit::Service(service)),
             IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
