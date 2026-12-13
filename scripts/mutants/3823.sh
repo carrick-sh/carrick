@@ -37,9 +37,9 @@ from pathlib import Path
 import sys
 path = Path(sys.argv[1])
 source = path.read_text()
-old = '''carrick_host::host_facts::linux_metadata(
-        carrick_host::host_facts::LinuxMetadataTarget::Device("/dev/kvm"),
-    )'''
+old = '''carrick_host::host_facts::linux_metadata(carrick_host::host_facts::LinuxMetadataTarget::Device(
+        "/dev/kvm",
+    ))'''
 assert source.count(old) == 1
 path.write_text(source.replace(old, 'std::fs::metadata("/dev/kvm")'))
 PYTHON
