@@ -1,0 +1,346 @@
+//! One stopped epoch per real guest entry, and the linear receipt of the
+//! crossing a stop carries (#3948 L4b, design `executor-l4-l5a.md` §2.2).
+//!
+//! A seat owns one [`StopIssuer`]. Each real entry that returns publishes a
+//! fresh [`StopEpoch`] with its crossing authority unspent. The leaf
+//! authenticates the stop and then moves that authority into a
+//! [`CrossingReceipt`]: `Stopped(Unissued) -> Stopped(Issued)`. Re-reading
+//! the exit or supplying frame parts cannot issue a second receipt for the
+//! same stop.
+//!
+//! The receipt is discharged once, at frame commit. The seat admits a
+//! discharge in exactly two phases: on the stop that issued the receipt, or
+//! on a task image loaded and not yet entered (a retained operation's
+//! resume). A receipt held across a guest entry of its own seat is stale: its
+//! frame location belongs to the guest again.
+//!
+//! The ISA's frame payload and its seal are the leaf's
+//! ([`IsaLeaf::Crossing`], [`IsaLeaf::Seal`]). Every mutating transition
+//! demands `&I::Seal`, which only the leaf's own crate can construct, so a
+//! receipt of a leaf cannot be minted, advanced or discharged outside it.
+//!
+//! A foreign crate can neither build a receipt nor reach its epoch's inside:
+//! ```compile_fail,E0451
+//! use carrick_hal::carrier::stop::{CrossingReceipt, IsaLeaf};
+//! struct Leaf;
+//! impl IsaLeaf for Leaf {
+//!     type Seal = ();
+//!     type Crossing = u64;
+//! }
+//! let forged: CrossingReceipt<Leaf> = CrossingReceipt { ..panic!() };
+//! ```
+//! A receipt is linear, never `Clone`:
+//! ```compile_fail,E0599
+//! use carrick_hal::carrier::stop::{CrossingReceipt, IsaLeaf};
+//! fn twice<I: IsaLeaf>(receipt: &CrossingReceipt<I>) -> CrossingReceipt<I>
+//! where
+//!     I::Crossing: Clone,
+//! {
+//!     receipt.clone()
+//! }
+//! ```
+//! A stop epoch has no public constructor:
+//! ```compile_fail,E0423
+//! use carrick_hal::carrier::stop::StopEpoch;
+//! let _ = StopEpoch(core::num::NonZeroU64::MIN);
+//! ```
+use core::marker::PhantomData;
+use core::num::NonZeroU64;
+
+/// The ISA mechanics below the stop envelope: the frame payload one crossing
+/// carries, and the private seal of the leaf that authenticates stops.
+pub trait IsaLeaf {
+    /// A value only the leaf's own crate can construct.
+    type Seal;
+    /// The authenticated crossing a receipt carries (the ISA's frame parts).
+    type Crossing;
+}
+
+/// The identity of one stop of one seat. It orders a seat's stops and names
+/// a receipt's issuance; a number alone confers no authority.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct StopEpoch(NonZeroU64);
+
+impl StopEpoch {
+    pub const fn raw(self) -> u64 {
+        self.0.get()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Issue {
+    Unissued,
+    Issued,
+    Discharged,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    /// No task image and no stop: nothing may be issued or discharged.
+    Vacant,
+    /// A task image was loaded and the guest has not run since.
+    Reloaded,
+    Stopped {
+        epoch: StopEpoch,
+        issue: Issue,
+    },
+}
+
+/// Why a stop issued no receipt. The seat's phase is unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IssueRefusal {
+    /// The seat has not stopped since its last load or detach.
+    NotStopped,
+    /// This stop's crossing authority already moved into a receipt.
+    AlreadyIssued(StopEpoch),
+}
+
+impl core::fmt::Display for IssueRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotStopped => f.write_str("crossing refused: the seat holds no stop"),
+            Self::AlreadyIssued(epoch) => write!(
+                f,
+                "crossing refused: stop epoch {} already issued its receipt",
+                epoch.raw()
+            ),
+        }
+    }
+}
+
+/// Why a receipt was not discharged. The seat's phase is unchanged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DischargeRefusal {
+    /// The seat entered the guest after this receipt's stop and has not
+    /// loaded a task image since: the frame is the guest's again.
+    Stale {
+        receipt: StopEpoch,
+        current: Option<StopEpoch>,
+    },
+}
+
+impl core::fmt::Display for DischargeRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self::Stale { receipt, current } = self;
+        write!(
+            f,
+            "crossing receipt of stop epoch {} is stale (seat stop epoch {:?})",
+            receipt.raw(),
+            current.map(StopEpoch::raw)
+        )
+    }
+}
+
+/// The seat's stop epochs were exhausted (2^64 entries).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StopEpochExhausted;
+
+/// One seat's stop-authority owner.
+pub struct StopIssuer<I: IsaLeaf> {
+    last: u64,
+    phase: Phase,
+    leaf: PhantomData<fn() -> I>,
+}
+
+impl<I: IsaLeaf> Default for StopIssuer<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<I: IsaLeaf> StopIssuer<I> {
+    pub const fn new() -> Self {
+        Self {
+            last: 0,
+            phase: Phase::Vacant,
+            leaf: PhantomData,
+        }
+    }
+
+    /// A real guest entry returned: publish its stop, authority unspent.
+    pub fn publish_stop(&mut self, _seal: &I::Seal) -> Result<StopEpoch, StopEpochExhausted> {
+        let next = self
+            .last
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(StopEpochExhausted)?;
+        self.last = next.get();
+        let epoch = StopEpoch(next);
+        self.phase = Phase::Stopped {
+            epoch,
+            issue: Issue::Unissued,
+        };
+        Ok(epoch)
+    }
+
+    /// A task image was loaded: no stop of this seat is current.
+    pub fn publish_load(&mut self, _seal: &I::Seal) {
+        self.phase = Phase::Reloaded;
+    }
+
+    /// The seat gave up its task image.
+    pub fn publish_vacant(&mut self, _seal: &I::Seal) {
+        self.phase = Phase::Vacant;
+    }
+
+    /// The epoch a receipt would be issued for now. Effect-free.
+    pub fn issuable(&self) -> Result<StopEpoch, IssueRefusal> {
+        match self.phase {
+            Phase::Stopped {
+                epoch,
+                issue: Issue::Unissued,
+            } => Ok(epoch),
+            Phase::Stopped { epoch, .. } => Err(IssueRefusal::AlreadyIssued(epoch)),
+            Phase::Vacant | Phase::Reloaded => Err(IssueRefusal::NotStopped),
+        }
+    }
+
+    /// Move the current stop's unspent authority into the receipt of
+    /// `crossing`, which the leaf authenticated against this stop. A refusal
+    /// hands `crossing` back and changes nothing.
+    pub fn issue(
+        &mut self,
+        _seal: &I::Seal,
+        crossing: I::Crossing,
+    ) -> Result<CrossingReceipt<I>, (IssueRefusal, I::Crossing)> {
+        let epoch = match self.issuable() {
+            Ok(epoch) => epoch,
+            Err(refusal) => return Err((refusal, crossing)),
+        };
+        self.phase = Phase::Stopped {
+            epoch,
+            issue: Issue::Issued,
+        };
+        Ok(CrossingReceipt { epoch, crossing })
+    }
+
+    /// Whether `receipt` may be discharged on this seat now. Effect-free.
+    pub fn admits(&self, receipt: &CrossingReceipt<I>) -> Result<(), DischargeRefusal> {
+        match self.phase {
+            Phase::Reloaded => Ok(()),
+            Phase::Stopped {
+                epoch,
+                issue: Issue::Issued,
+            } if epoch == receipt.epoch => Ok(()),
+            Phase::Stopped { epoch, .. } => Err(DischargeRefusal::Stale {
+                receipt: receipt.epoch,
+                current: Some(epoch),
+            }),
+            Phase::Vacant => Err(DischargeRefusal::Stale {
+                receipt: receipt.epoch,
+                current: None,
+            }),
+        }
+    }
+
+    /// Consume `receipt` at its frame commit. A refusal hands it back and
+    /// changes nothing.
+    pub fn discharge(
+        &mut self,
+        _seal: &I::Seal,
+        receipt: CrossingReceipt<I>,
+    ) -> Result<I::Crossing, (DischargeRefusal, CrossingReceipt<I>)> {
+        if let Err(refusal) = self.admits(&receipt) {
+            return Err((refusal, receipt));
+        }
+        if let Phase::Stopped { epoch, .. } = self.phase {
+            self.phase = Phase::Stopped {
+                epoch,
+                issue: Issue::Discharged,
+            };
+        }
+        Ok(receipt.crossing)
+    }
+}
+
+/// The one reply right of a stopped crossing: non-`Clone`, issued once per
+/// stop by its seat's [`StopIssuer`], consumed once at frame commit.
+#[must_use = "a crossing receipt is the stopped call's only reply right"]
+pub struct CrossingReceipt<I: IsaLeaf> {
+    epoch: StopEpoch,
+    crossing: I::Crossing,
+}
+
+impl<I: IsaLeaf> CrossingReceipt<I> {
+    /// The stop this receipt was issued for.
+    pub const fn epoch(&self) -> StopEpoch {
+        self.epoch
+    }
+
+    /// The authenticated crossing, read-only.
+    pub const fn crossing(&self) -> &I::Crossing {
+        &self.crossing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestSeal(());
+    struct TestLeaf;
+    impl IsaLeaf for TestLeaf {
+        type Seal = TestSeal;
+        type Crossing = u64;
+    }
+    const SEAL: TestSeal = TestSeal(());
+    const FIRST: u64 = 0xa5a5_0000_0000_0001;
+    const SECOND: u64 = 0x5a5a_ffff_0000_0002;
+
+    #[test]
+    fn a_stop_issues_exactly_one_receipt_and_a_refusal_changes_nothing() {
+        let mut stops = StopIssuer::<TestLeaf>::new();
+        assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
+        let (refusal, returned) = stops.issue(&SEAL, FIRST).err().expect("no stop yet");
+        assert_eq!((refusal, returned), (IssueRefusal::NotStopped, FIRST));
+
+        let epoch = stops.publish_stop(&SEAL).unwrap();
+        assert_eq!(stops.issuable(), Ok(epoch));
+        let receipt = stops.issue(&SEAL, FIRST).ok().expect("first issue");
+        assert_eq!((receipt.epoch(), *receipt.crossing()), (epoch, FIRST));
+
+        let (refusal, returned) = stops.issue(&SEAL, SECOND).err().expect("second issue");
+        assert_eq!(
+            (refusal, returned),
+            (IssueRefusal::AlreadyIssued(epoch), SECOND)
+        );
+        // The refused issue left the outstanding receipt dischargeable.
+        assert_eq!(stops.admits(&receipt), Ok(()));
+        assert_eq!(stops.discharge(&SEAL, receipt).ok(), Some(FIRST));
+        // A discharged stop still issues nothing more.
+        assert_eq!(stops.issuable(), Err(IssueRefusal::AlreadyIssued(epoch)));
+    }
+
+    #[test]
+    fn a_receipt_held_across_an_entry_is_stale_until_a_load() {
+        let mut stops = StopIssuer::<TestLeaf>::new();
+        let first = stops.publish_stop(&SEAL).unwrap();
+        let held = stops.issue(&SEAL, FIRST).ok().expect("issue");
+        let second = stops.publish_stop(&SEAL).unwrap();
+        assert!(second > first);
+        let stale = DischargeRefusal::Stale {
+            receipt: first,
+            current: Some(second),
+        };
+        assert_eq!(stops.admits(&held), Err(stale));
+        let (refusal, held) = stops.discharge(&SEAL, held).err().expect("stale");
+        assert_eq!(refusal, stale);
+        // The refusal spent nothing: this stop still issues its own receipt.
+        let fresh = stops.issue(&SEAL, SECOND).ok().expect("fresh issue");
+        assert_eq!(stops.discharge(&SEAL, fresh).ok(), Some(SECOND));
+        assert_eq!(stops.admits(&held), Err(stale));
+
+        stops.publish_vacant(&SEAL);
+        assert_eq!(
+            stops.admits(&held),
+            Err(DischargeRefusal::Stale {
+                receipt: first,
+                current: None,
+            })
+        );
+        // A retained operation resumes on a loaded, not yet entered, image.
+        stops.publish_load(&SEAL);
+        assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
+        assert_eq!(stops.discharge(&SEAL, held).ok(), Some(FIRST));
+    }
+}
