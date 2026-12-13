@@ -84,6 +84,39 @@ jobs:
           timing() {
             record timing.log printf '%s: %ss\n' "$1" "$2"
           }
+          capture_witness() { # capture_witness <probe binary> <trace log> <test log> <command...>
+            local probe_binary=$1 trace_log=$2 test_log=$3 trace_dir tracer logger trace_fd line ready=0 status=0
+            shift 3
+            trace_dir=$(mktemp -d "$RUNNER_TEMP/window-capture.XXXXXX") || return 75
+            mkfifo "$trace_dir/events" || return 75
+            # bpftrace -c traces only its direct command PID. The test binary
+            # spawns Carrick, so attach globally and use BEGIN as the ready edge.
+            sudo bpftrace -B line scripts/bpftrace/window-reclaim-3977.bt \
+              "$probe_binary" > "$trace_dir/events" 2>&1 &
+            tracer=$!
+            exec {trace_fd}< "$trace_dir/events"
+            while IFS= read -r -u "$trace_fd" line; do
+              if [[ "$line" == 'WIN3977 READY' ]]; then ready=1; break; fi
+              printf '%s\n' "$line" >> "$logs/$trace_log"
+            done
+            if (( ready == 0 )); then
+              wait "$tracer" || :
+              exec {trace_fd}<&-
+              rm "$trace_dir/events"
+              rmdir "$trace_dir"
+              return 75
+            fi
+            cat <&"$trace_fd" >> "$logs/$trace_log" &
+            logger=$!
+            exec {trace_fd}<&-
+            "$@" > "$logs/$test_log" 2>&1 || status=$?
+            kill -INT "$tracer" 2>/dev/null || status=75
+            wait "$tracer" || status=75
+            wait "$logger" || status=75
+            rm "$trace_dir/events"
+            rmdir "$trace_dir"
+            return "$status"
+          }
           # As on hz: no core file, so no native oracle's wait status gains
           # the core-dump bit and no fixture's scratch directory gains a core.
           ulimit -c 0
@@ -385,9 +418,14 @@ jobs:
           int main(void) { carrick_window_reclaim_probe(5, 0x8123456789abcdefULL, 0xfedcba9876543210ULL, 0x76543210f0e1d2c3ULL); return 0; }
           C
           cc -O2 -o "$RUNNER_TEMP/window-probe" "$RUNNER_TEMP/window-probe.c"
-          record capture-known-answer.log sudo bpftrace -B line \
-            scripts/bpftrace/window-reclaim-3977.bt \
-            "$RUNNER_TEMP/window-probe" -c "$RUNNER_TEMP/window-probe"
+          cat > "$RUNNER_TEMP/window-probe-child" <<'BASH'
+          #!/usr/bin/env bash
+          "$RUNNER_TEMP/window-probe"
+          printf 'child complete\n'
+          BASH
+          capture_witness "$RUNNER_TEMP/window-probe" \
+            capture-known-answer.log capture-known-answer-child.log \
+            /bin/bash "$RUNNER_TEMP/window-probe-child"
           awk '/^WIN3977 / && /event=5 slot=9305357566071262703 value=18364758544493064720 aux=8526495042861388483$/ { hits++ } END { exit(hits != 1) }' \
             "$logs/capture-known-answer.log"
 
@@ -423,28 +461,15 @@ jobs:
           for ((i=1; i<=REPEAT; i++)); do
             log="tests-witness-$i.log"
             witness_command=(cargo test --locked "${args[@]}" -- --exact --include-ignored "$FILTER")
-            if [[ "$CAPTURE" == true ]]; then
-              printf -v capture_command '%q ' setpriv --reuid="$(id -u)" \
-                --regid="$(id -g)" --init-groups env "PATH=$PATH" "HOME=$HOME" \
-                "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-                "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-                "CARRICK_RUN_ID=$CARRICK_RUN_ID" "CARRICK_ALLOW_LOAD=1" \
-                "${witness_command[@]}"
-              capture_launcher="$RUNNER_TEMP/window-capture-command"
-              printf '#!/usr/bin/env bash\nexec %s\n' "$capture_command" > "$capture_launcher"
-              chmod 0700 "$capture_launcher"
-              witness_command=(sudo bpftrace -B line \
-                scripts/bpftrace/window-reclaim-3977.bt "$PWD/target/debug/carrick" \
-                -c "/bin/bash $capture_launcher")
-            fi
             if kill -0 "$load" 2>/dev/null &&
                { if [[ "$CAPTURE" == true ]]; then
-                   "${witness_command[@]}" > "$logs/$log" 2>&1;
+                   capture_witness "$PWD/target/debug/carrick" \
+                     "trace-witness-$i.log" "$log" "${witness_command[@]}";
                  else
                    record "$log" "${witness_command[@]}";
                  fi; } &&
                { [[ "$CAPTURE" != true ]] ||
-                 awk '/^WIN3977 / { hits++ } END { exit(hits == 0) }' "$logs/$log"; } &&
+                 awk '/^WIN3977 pid=/ { hits++ } END { exit(hits == 0) }' "$logs/trace-witness-$i.log"; } &&
                awk '/^test result: / { passed += $4; failed += $6 }
                     END { exit (passed != 1 || failed != 0) }' "$logs/$log" &&
                kill -0 "$load" 2>/dev/null; then
@@ -503,33 +528,20 @@ jobs:
           # incomplete rather than charge a failure to head or base.
           load_lost=0
           run_side() { # run_side <side> <log>; 0 pass, 1 fail, 75 load lost
-            local side=$1 log=$2 args ok=1 capture_command capture_launcher
+            local side=$1 log=$2 args ok=1
             local -a witness_command
             read -r -a args < "$RUNNER_TEMP/witness-selection-$side"
             kill -0 "$load" 2>/dev/null || return 75
             witness_command=(cargo test --locked "${args[@]}" -- --exact --include-ignored "$FILTER")
-            if [[ "$side" == head && "$CAPTURE" == true ]]; then
-              printf -v capture_command '%q ' setpriv --reuid="$(id -u)" \
-                --regid="$(id -g)" --init-groups env "PATH=$PATH" "HOME=$HOME" \
-                "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-                "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-                "CARRICK_RUN_ID=$CARRICK_RUN_ID" "CARRICK_ALLOW_LOAD=1" \
-                "${witness_command[@]}"
-              capture_launcher="$RUNNER_TEMP/window-capture-command"
-              printf '#!/usr/bin/env bash\nexec %s\n' "$capture_command" > "$capture_launcher"
-              chmod 0700 "$capture_launcher"
-              witness_command=(sudo bpftrace -B line \
-                scripts/bpftrace/window-reclaim-3977.bt "$PWD/target/debug/carrick" \
-                -c "/bin/bash $capture_launcher")
-            fi
             if (cd "${tree[$side]}" &&
                 { if [[ "$side" == head && "$CAPTURE" == true ]]; then
-                    "${witness_command[@]}" > "$logs/$log" 2>&1;
+                    capture_witness "$PWD/target/debug/carrick" \
+                      "trace-$log" "$log" "${witness_command[@]}";
                   else
                     record "$log" "${witness_command[@]}";
                   fi; }) &&
                { [[ "$side" != head || "$CAPTURE" != true ]] ||
-                 awk '/^WIN3977 / { hits++ } END { exit(hits == 0) }' "$logs/$log"; } &&
+                 awk '/^WIN3977 pid=/ { hits++ } END { exit(hits == 0) }' "$logs/trace-$log"; } &&
                awk '/^test result: / { passed += $4; failed += $6 }
                     END { exit (passed != 1 || failed != 0) }' "$logs/$log"; then
               ok=0
