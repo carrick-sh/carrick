@@ -208,9 +208,6 @@ where
     pub syscalls_dispatched: u64,
     pub reply_census: Hvc2ReplyCensus,
     pub terminating_fault: Option<SoftFaultTermination>,
-    /// Which owner published the run's terminal (#3988). `None` on the
-    /// single-process loop, which has one thread and no closing group.
-    pub terminal_owner: Option<SoftTerminalOwner>,
     /// `(aarch64_nr, syscall_name, count)` refused with `ENOSYS` in EL1 ring or host dispatch.
     pub counted_enosys: Vec<(u64, &'static str, u64)>,
     pub vmas: Vec<VmaSummary>,
@@ -1807,41 +1804,6 @@ pub struct SoftRunTally {
     pub refused_by_runner: std::collections::BTreeMap<u64, u64>,
     /// The synchronous fault whose default action ended the run.
     pub terminating_fault: Option<SoftFaultTermination>,
-    /// Which owner published the run's one terminal (#3988); `None` until
-    /// one did.
-    pub terminal_owner: Option<SoftTerminalOwner>,
-}
-
-/// The owner whose status became the run's terminal (#3988). A member a
-/// closing group cancelled is deliberately absent: it never owns the
-/// process terminal, so it has no receipt to record.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SoftTerminalOwner {
-    /// The calling thread's own forwarded `exit`/`exit_group`, with the
-    /// status it passed.
-    OwnExit,
-    /// A default-action signal death the host lane decided at an entry
-    /// boundary (a synchronous fault, or a carrier-owned fatal signal).
-    SignalDeath,
-    /// The in-ring closing owner's authenticated root exit, received on a
-    /// seat that had a host task loaded.
-    LoadedRootExit,
-    /// The in-ring closing owner's authenticated root exit, received on the
-    /// idle seat, settled (`IdleRootExit::settle`) and taken by the exact
-    /// exiting thread.
-    IdleRootExit,
-}
-
-impl SoftTerminalOwner {
-    /// The receipt's stable name in a run summary.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::OwnExit => "own_exit",
-            Self::SignalDeath => "signal_death",
-            Self::LoadedRootExit => "loaded_root_exit",
-            Self::IdleRootExit => "idle_root_exit",
-        }
-    }
 }
 
 /// Who publishes the booted root's first image.
@@ -2252,7 +2214,6 @@ where
         syscalls_dispatched: summary.syscalls_dispatched,
         reply_census: summary.reply_census,
         terminating_fault: summary.terminating_fault,
-        terminal_owner: None,
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
@@ -2383,7 +2344,6 @@ where
         syscalls_dispatched: summary.syscalls_dispatched,
         reply_census: summary.reply_census,
         terminating_fault: summary.terminating_fault,
-        terminal_owner: None,
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
