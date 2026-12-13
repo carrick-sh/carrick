@@ -919,6 +919,7 @@ struct FakeExecutor {
     resident_task: Option<(ThreadKey, ExecutionGeneration, Arc<FakeBinding>)>,
     exit_seen: bool,
     idle_slot: Option<carrick_el1_abi::SlotId>,
+    retained_idle_zone: Option<&'static carrick_el1_abi::ZoneTables>,
     idle_entry: Option<Box<dyn FnOnce()>>,
     idle_cpu: FakeIdleCpu,
     idle_armed: Option<carrick_hal::ArmedKick<FakeIdleCpu>>,
@@ -1180,6 +1181,10 @@ impl PersistentExecutorFactory for FakeFactory {
             resident_task: None,
             exit_seen: false,
             idle_slot: self.armed_idle.as_ref().and_then(|(slot, _)| *slot),
+            // A physical armed-idle seat has no process-global zone slot: like
+            // the CPL0 peer it proves idle from its own retained zone region.
+            retained_idle_zone: matches!(self.armed_idle, Some((None, _)))
+                .then(crate::vcpu_loop::tests::TestOwnerZonePortal::new_zone_only),
             idle_entry: None,
             idle_cpu: FakeIdleCpu::new(),
             idle_armed: None,
@@ -1219,6 +1224,18 @@ impl PersistentExecutor for FakeExecutor {
                 carrick_hal::ArmRefusal::Unarmed,
             ))?;
             armed.run(&mut self.idle_cpu)?;
+            if let Some(zone) = self.retained_idle_zone {
+                // The physical seat's stopped occupancy words, read from its
+                // real retained zone and authenticated by the shared issuer.
+                let slot = carrick_el1_abi::SlotId::new(0);
+                return super::SettledIdleSlot::admit_source(super::IdleProofSource::Retained(
+                    Box::new(FixtureRetainedIdleSlot((
+                        slot,
+                        zone.slot(slot).current(),
+                        zone.installed_space(slot),
+                    ))),
+                ));
+            }
             return Ok(super::GuestIdleExit::Idle(super::SettledIdleSlot::admit(
                 self.idle_slot,
             )?));
