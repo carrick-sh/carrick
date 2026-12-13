@@ -813,6 +813,147 @@ impl<M: CarrierMemoryIo> OwedReturnHolderRelease<M> {
     }
 }
 
+/// Test-support witness of a shared-window grant whose exclusion's
+/// owed-return settlement meets the MM's reservation root held (#4029, the
+/// production-entry witness of #3977 edge B). Armed once, it engages at the
+/// next shared-window grant of an MM that still owes returns, after the
+/// grant observed its wait revisions and before its exclusion settles: it
+/// takes the MM's real root (`RootReturns`, as a ring editor of the root
+/// holds it) on a holder thread, so the settlement answers `Reservations`.
+/// Taking the root publishes nothing. [`WindowGrantRootRelease`] releases
+/// it, which publishes the MM's `Reservations` release.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+pub struct WindowGrantRootHold {
+    state: std::sync::Mutex<GrantRootHoldState>,
+    engaged: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct GrantRootHoldState {
+    armed: bool,
+    held: Option<(carrick_el1_abi::ReservationMm, ReservationRootHold)>,
+    /// Grants that met the hold engaged, the first included.
+    grants_while_held: u64,
+}
+
+#[cfg(feature = "test-support")]
+impl WindowGrantRootHold {
+    pub(crate) fn armed() -> Arc<Self> {
+        let hold = Self::default();
+        hold.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .armed = true;
+        Arc::new(hold)
+    }
+
+    /// The grant's hook, before its exclusion: engage once, at the first
+    /// shared-window grant of an MM that `owes` returns.
+    pub(super) fn engage<M: CarrierMemoryIo>(
+        &self,
+        ram: &Arc<GuestRam>,
+        vm: Arc<M>,
+        mm: carrick_el1_abi::ReservationMm,
+        owes: impl FnOnce() -> bool,
+    ) -> Result<(), TrapError> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.held.as_ref().is_some_and(|(held, _)| *held == mm) {
+            state.grants_while_held += 1;
+            return Ok(());
+        }
+        if !state.armed || !owes() {
+            return Ok(());
+        }
+        state.armed = false;
+        let root = ReservationRootHold::acquire(Arc::clone(ram), vm, mm)?;
+        state.held = Some((mm, root));
+        state.grants_while_held = 1;
+        self.engaged.notify_all();
+        Ok(())
+    }
+
+    /// Wait (bounded) until a grant engaged the hold.
+    pub fn wait_engaged(&self, bound: std::time::Duration) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (state, _) = self
+            .engaged
+            .wait_timeout_while(state, bound, |state| state.held.is_none() && state.armed)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.held.is_some()
+    }
+
+    /// Window grants of the held MM that ran while its root was held.
+    pub fn grants_while_held(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .grants_while_held
+    }
+}
+
+/// The releasing side of a [`WindowGrantRootHold`], for a host fixture
+/// thread: it reads the held MM's `Reservations` queue and releases.
+#[cfg(feature = "test-support")]
+pub struct WindowGrantRootRelease {
+    hold: Arc<WindowGrantRootHold>,
+    ram: Arc<GuestRam>,
+}
+
+#[cfg(feature = "test-support")]
+impl WindowGrantRootRelease {
+    pub(crate) fn new(hold: Arc<WindowGrantRootHold>, ram: Arc<GuestRam>) -> Self {
+        Self { hold, ram }
+    }
+
+    pub fn hold(&self) -> &Arc<WindowGrantRootHold> {
+        &self.hold
+    }
+
+    /// Records parked on the held MM's `Reservations` release.
+    pub fn enrolled(&self) -> Result<u32, TrapError> {
+        let zone = retained_cow_zone(&self.ram)?;
+        let state = self
+            .hold
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some((mm, _)) = state.held.as_ref() else {
+            return Ok(0);
+        };
+        Ok(NonZeroU64::new(mm.raw())
+            .and_then(|mm| zone.space_entry(mm))
+            .and_then(|entry| entry.live_notifications().ok())
+            .and_then(|source| {
+                zone.object_queue_census(source.key(SpaceWaitCause::Reservations).index())
+            })
+            .map_or(0, |census| census.waiters))
+    }
+
+    /// Release the held root, which publishes the MM's `Reservations`
+    /// release through the carrier's host wake. False when nothing was held.
+    pub fn release(&self) -> Result<bool, TrapError> {
+        let held = self
+            .hold
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held
+            .take();
+        match held {
+            Some((_, root)) => root.release().map(|()| true),
+            None => Ok(false),
+        }
+    }
+}
+
 /// Real `RootReturns` hold on an admitted MM's reservation root (#3105
 /// witness): holds the production `Reservations` root lock on a scoped worker
 /// thread without touching `Editor`, and dropping/releasing it unlocks the

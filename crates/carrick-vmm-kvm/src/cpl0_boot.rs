@@ -396,6 +396,34 @@ impl FixtureOwedReturnHolderHold {
     }
 }
 
+/// The root a shared-window grant's settlement met held (#4029), from
+/// [`Cpl0Carrier::fixture_hold_root_at_owed_window_grant`]: the census of
+/// the held MM's `Reservations` queue and the release that gives it back.
+#[cfg(feature = "test-fixtures")]
+pub struct FixtureWindowGrantRootHold {
+    release: carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::WindowGrantRootRelease,
+}
+
+#[cfg(feature = "test-fixtures")]
+impl FixtureWindowGrantRootHold {
+    /// Wait, at most `bound`, for a window grant to engage the hold.
+    pub fn wait_engaged(&self, bound: Duration) -> bool {
+        self.release.hold().wait_engaged(bound)
+    }
+    /// Window grants of the held MM that ran while its root was held.
+    pub fn grants_while_held(&self) -> u64 {
+        self.release.hold().grants_while_held()
+    }
+    /// Records parked on the held MM's `Reservations` release.
+    pub fn enrolled(&self) -> Result<u32, TrapError> {
+        self.release.enrolled()
+    }
+    /// Release the held root and publish its `Reservations` release.
+    pub fn release(&self) -> Result<bool, TrapError> {
+        self.release.release()
+    }
+}
+
 impl Cpl0Carrier {
     /// Observe each physical attempt after bootstrap has finished, and
     /// receive the original typed error when admission refuses before entry.
@@ -415,6 +443,16 @@ impl Cpl0Carrier {
     pub fn fixture_hold_owed_return_holders(&mut self) -> FixtureOwedReturnHolderHold {
         FixtureOwedReturnHolderHold {
             release: self.custody.fixture_hold_owed_return_holders(),
+        }
+    }
+
+    /// At the next shared-window grant whose MM owes returns, before its
+    /// exclusion settles them, a fixture holder takes the MM's real
+    /// reservation root, until [`FixtureWindowGrantRootHold::release`].
+    #[cfg(feature = "test-fixtures")]
+    pub fn fixture_hold_root_at_owed_window_grant(&mut self) -> FixtureWindowGrantRootHold {
+        FixtureWindowGrantRootHold {
+            release: self.custody.fixture_hold_root_at_owed_window_grant(),
         }
     }
 

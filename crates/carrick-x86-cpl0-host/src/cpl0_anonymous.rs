@@ -3721,6 +3721,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let fresh_anonymous = !is_prepared && window.host_backing.is_none() && file.is_none();
         let reuse_len = window.range.len().next_multiple_of(4096) as usize;
         let mm_key = execution.context.mm.raw();
+        // Test images: the fixture's holder takes this MM's root after the
+        // revisions above were observed and before the exclusion settles
+        // (#4029), so a window grant's settlement meets the held root.
+        #[cfg(feature = "test-support")]
+        if let Some(hold) = self.fixture_grant_root_hold.clone()
+            && window.host_backing.is_some()
+        {
+            hold.engage(&ram, self._vm.clone_vm(), window.operation.mm, || {
+                retained_reservations(&ram)
+                    .is_ok_and(|table| table.mm_has_owed_returns(window.operation.mm))
+            })?;
+        }
         let (mut pause, mut settlement) = match self.settled_pause(release, window.operation.mm)? {
             Ok(pair) => pair,
             Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => {
@@ -5954,7 +5966,10 @@ mod return_settlement;
 use return_settlement::CowPause;
 pub use return_settlement::ReturnSettlementCounters;
 #[cfg(feature = "test-support")]
-pub use return_settlement::{OwedReturnHolderHold, OwedReturnHolderRelease, ReservationRootHold};
+pub use return_settlement::{
+    OwedReturnHolderHold, OwedReturnHolderRelease, ReservationRootHold, WindowGrantRootHold,
+    WindowGrantRootRelease,
+};
 
 /// What one x86 fork-stock crossing yields: the committed child to run, and
 /// the committed child's context its settlement release names.

@@ -9085,6 +9085,9 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     /// Fixture-held editors of a full owed-return table's holders (#1482).
     #[cfg(feature = "test-support")]
     fixture_holder_hold: Option<Arc<anonymous_owner::OwedReturnHolderHold>>,
+    /// Fixture-held root at a window grant's owed-return settlement (#4029).
+    #[cfg(feature = "test-support")]
+    fixture_grant_root_hold: Option<Arc<anonymous_owner::WindowGrantRootHold>>,
     root_exit_crossings: u64,
     child_retire_crossings: u64,
     /// [`carrick_el1_abi::NATIVE_SPACE_RETIRED_PORT`] crossings (#3030).
@@ -10588,6 +10591,8 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             return_settlement_counters: Default::default(),
             #[cfg(feature = "test-support")]
             fixture_holder_hold: None,
+            #[cfg(feature = "test-support")]
+            fixture_grant_root_hold: None,
             root_exit_crossings: 0,
             child_retire_crossings: 0,
             space_retired_crossings: 0,
@@ -10622,6 +10627,17 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             Arc::clone(&self.0.ram),
             self.0._vm.clone_vm(),
         )
+    }
+    /// Hold the MM's real reservation root at the next shared-window grant
+    /// whose MM owes returns, before its exclusion settles them, and hand
+    /// back the venue that releases it (#4029 witness of #3977 edge B).
+    #[cfg(feature = "test-support")]
+    pub fn fixture_hold_root_at_owed_window_grant(
+        &mut self,
+    ) -> anonymous_owner::WindowGrantRootRelease {
+        let hold = anonymous_owner::WindowGrantRootHold::armed();
+        self.0.fixture_grant_root_hold = Some(Arc::clone(&hold));
+        anonymous_owner::WindowGrantRootRelease::new(hold, Arc::clone(&self.0.ram))
     }
     pub fn ram(&self) -> &Arc<GuestRam> {
         &self.0.ram
