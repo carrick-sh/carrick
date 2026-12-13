@@ -39,6 +39,11 @@ pub struct CorePublication {
 }
 
 impl CorePublication {
+    /// Path of the artifact this dispatcher published.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
     /// The receipt of this publication, for the terminal's wait status.
     pub const fn receipt(&self) -> CoreReceipt {
         CoreReceipt { published: true }
