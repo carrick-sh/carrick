@@ -10703,16 +10703,18 @@ fn mounted_static_x86_l3b_parked_read_keeps_switched_peer_until_wake() {
                 .lines()
                 .filter(|line| line.starts_with("zone slot "))
                 .collect();
+            let has_word =
+                |line: &str, word: &str| line.split_whitespace().any(|field| field == word);
             let parked_root = slots.iter().any(|line| {
-                line.contains("zone slot 0:")
-                    && line.contains("host_record=1")
-                    && line.contains("current=0")
+                line.starts_with("zone slot 0: ")
+                    && has_word(line, "host_record=1")
+                    && has_word(line, "current=0")
             });
             let switched_peer = slots.iter().any(|line| {
-                line.contains("zone slot 1:")
-                    && line.contains("cpu+1=2")
-                    && line.contains("current=2")
-                    && line.contains("host_record=0")
+                line.starts_with("zone slot 1: ")
+                    && has_word(line, "cpu+1=2")
+                    && has_word(line, "current=2")
+                    && has_word(line, "host_record=0")
             });
             if !parked_root || !switched_peer {
                 return Err(format!(
