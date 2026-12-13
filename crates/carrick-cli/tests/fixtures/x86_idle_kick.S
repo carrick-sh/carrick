@@ -2,7 +2,7 @@
 // read parks. The harness writes one byte after the child announces it is
 // alive. The child stays runnable across that wake, until the resumed root
 // sends SIGKILL and reaps it. The CLI workload control checks the live switched
-// peer before release. #925 owns the occupied-idle kick proof.
+// peer before release. #4008 owns the occupied-idle kick proof.
 .global _start
 .text
 _start:
