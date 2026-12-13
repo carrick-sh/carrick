@@ -4614,11 +4614,22 @@ mod tests {
 
     impl HeldLower {
         fn new(x86: bool, files: &[&str]) -> Self {
+            Self::with_modes(x86, files, None)
+        }
+
+        /// [`Self::new`] with each lower file's host mode set to `mode`
+        /// (set-ID bits included) before its identity is recorded.
+        fn with_modes(x86: bool, files: &[&str], mode: Option<&[u32]>) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
             let lower = rootfs();
             let mut recorded = Vec::new();
-            for name in files {
+            for (at, name) in files.iter().enumerate() {
                 let file = lower.path().join(format!("usr/lib/{name}"));
                 std::fs::write(&file, format!("\x7fELF-{name}")).unwrap();
+                if let Some(modes) = mode {
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(modes[at]))
+                        .unwrap();
+                }
                 recorded.push((file.clone(), lower_host_identity(&file)));
             }
             let fixture = mutation_child_over(Upper::Host, lower);
@@ -4803,6 +4814,136 @@ mod tests {
     #[test]
     fn fd_metadata_after_rename_over_never_touches_the_replacement_x86() {
         fd_metadata_after_rename_over_never_touches_the_replacement(true);
+    }
+
+    /// #3963 round 2 (director ruling): `fchown(fd)` of a held lower file
+    /// clears the set-ID bits of the file the descriptor HOLDS, through the
+    /// verified descriptor. Two live threads: thread A's `fchown` pauses
+    /// after verifying the copied-up file, the main thread renames another
+    /// set-user-ID file over the name, then A resumes. The replacement keeps
+    /// its set-user-ID bit, the held fd loses both set-ID bits, and the
+    /// lower is untouched. Red with the cleanup re-resolving the name
+    /// (`clear_setid_on_chown(path)`): it cleared the replacement's bit and
+    /// left the held file's.
+    fn fchown_setid_cleanup_follows_the_held_file_across_a_rename(x86: bool) {
+        let held = HeldLower::with_modes(x86, &["setid", "swap"], Some(&[0o6755, 0o4755]));
+        let fd = held.open(b"/usr/lib/setid");
+        let (_, held_ino, held_mode) = held.fstat(fd);
+        assert_eq!(held_mode, 0o106_755, "x86={x86}: the held fixture mode");
+        let (swap_ino, swap_mode) = held.stat(b"/usr/lib/swap");
+        assert_eq!(
+            swap_mode, 0o104_755,
+            "x86={x86}: the replacement fixture mode"
+        );
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let chown = std::thread::scope(|scope| {
+            let chowning = scope.spawn(|| {
+                crate::dispatch::fs::test_pause::HELD_LOWER_VERIFIED.arm(Box::new(move || {
+                    paused_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }));
+                held.call(FCHOWN, [fd as u64, 0x8001_2345, 0x4003_6789, 0, 0, 0], &[])
+            });
+            paused_rx.recv().unwrap();
+            let renamed = held.call(
+                RENAMEAT,
+                [FDCWD as u64, 0, FDCWD as u64, 0, 0, 0],
+                &[(1, b"/usr/lib/swap\0"), (3, b"/usr/lib/setid\0")],
+            );
+            resume_tx.send(()).unwrap();
+            (renamed, chowning.join().unwrap())
+        });
+        assert_eq!(
+            chown,
+            (0, 0),
+            "x86={x86}: (rename-over, fchown) during the verified window"
+        );
+        assert_eq!(
+            held.stat(b"/usr/lib/setid"),
+            (swap_ino, 0o104_755),
+            "x86={x86}: fchown of the held fd changed the replacement's set-ID bits"
+        );
+        assert_eq!(
+            held.fstat(fd),
+            (0, held_ino, 0o100_755),
+            "x86={x86}: fchown of the held fd left its set-ID bits"
+        );
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn fchown_setid_cleanup_follows_the_held_file_across_a_rename_arm() {
+        fchown_setid_cleanup_follows_the_held_file_across_a_rename(false);
+    }
+
+    #[test]
+    fn fchown_setid_cleanup_follows_the_held_file_across_a_rename_x86() {
+        fchown_setid_cleanup_follows_the_held_file_across_a_rename(true);
+    }
+
+    /// #3963 round 2 (director ruling): the fd setters are strict. A host
+    /// refusal of the mode or owner write on the verified copy of a held
+    /// lower file (an injected `EDQUOT`, armed only once the copy is
+    /// verified so it hits the setter, not the copy-up) answers the Linux
+    /// errno, publishes nothing (the held fd still reports the lower), and
+    /// counts no held-lower refusal. Red with either setter's result
+    /// discarded: the call answered 0.
+    fn held_lower_setter_failure_is_its_linux_errno(x86: bool) {
+        use carrick_vfs::fs_backend::host::test_copy_up_fault::{self, Step};
+        let held = HeldLower::new(x86, &["refused"]);
+        let fd = held.open(b"/usr/lib/refused");
+        let before = held.fstat(fd);
+        assert_eq!(before.2, 0o100_644, "x86={x86}: the fixture mode");
+        // 0o440 lacks owner read-write, so the guest mode is written as the
+        // guest-mode xattr; the owner always is.
+        for (step, numbers, args) in [
+            (Step::ModeXattr, FCHMOD, [fd as u64, 0o440, 0, 0, 0, 0]),
+            (
+                Step::OwnerXattr,
+                FCHOWN,
+                [fd as u64, 0x8001_2345, 0x4003_6789, 0, 0, 0],
+            ),
+        ] {
+            crate::dispatch::fs::test_pause::HELD_LOWER_VERIFIED.arm(Box::new(move || {
+                test_copy_up_fault::fail_next(step, libc::EDQUOT);
+            }));
+            let rc = held.call(numbers, args, &[]);
+            let consumed = !test_copy_up_fault::armed();
+            test_copy_up_fault::disarm();
+            assert!(
+                consumed,
+                "x86={x86}: {step:?}: the injected fault never fired"
+            );
+            assert_eq!(
+                rc,
+                -i64::from(crate::linux_abi::LINUX_EDQUOT.get()),
+                "x86={x86}: {step:?}: a refused setter on the verified copy"
+            );
+            assert_eq!(
+                held.fstat(fd),
+                before,
+                "x86={x86}: {step:?}: a failed setter published the re-target"
+            );
+        }
+        for reason in [
+            crate::dispatch::fs::state::HeldLowerRefusal::NameGone,
+            crate::dispatch::fs::state::HeldLowerRefusal::NotWritable,
+            crate::dispatch::fs::state::HeldLowerRefusal::NameReplaced,
+        ] {
+            assert_eq!(held.refusals(reason), 0, "x86={x86}: {reason:?}");
+        }
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn held_lower_setter_failure_is_its_linux_errno_arm() {
+        held_lower_setter_failure_is_its_linux_errno(false);
+    }
+
+    #[test]
+    fn held_lower_setter_failure_is_its_linux_errno_x86() {
+        held_lower_setter_failure_is_its_linux_errno(true);
     }
 
     /// #3963 review P0 6: `fsetxattr(fd)` on a lower description moves the
@@ -5007,7 +5148,7 @@ mod tests {
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let in_flight = std::thread::scope(|scope| {
             let statting = scope.spawn(|| {
-                crate::dispatch::fs::host_fstat_pause::arm(Box::new(move || {
+                crate::dispatch::fs::test_pause::HOST_FSTAT.arm(Box::new(move || {
                     paused_tx.send(()).unwrap();
                     resume_rx.recv().unwrap();
                 }));
