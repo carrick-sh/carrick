@@ -54,7 +54,7 @@ and the physical peer holds the switched child record. It then verifies the
 native and guest wake/reap protocol. This is a workload control; it does
 not claim the peer has reached a physical idle stop at the snapshot.
 
-#925 owns the authenticated occupied-idle proof, including the actual KVM
+#4008 (for #925) owns the authenticated occupied-idle proof, including the actual KVM
 kick, same-slot settlement, owed-kick delivery, and deletion mutants. The
 production KVM pool test is
 `crates/carrick-vmm-kvm/tests/cpl0_initial_mm.rs::idle_kick_with_switched_native_record_settles_before_next_load`.

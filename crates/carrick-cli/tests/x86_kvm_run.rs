@@ -10652,7 +10652,7 @@ fn mounted_static_x86_l3c_epoll_pwait_takes_host_ipc_handback() {
 }
 
 #[test]
-#[ignore = "workload control for #925 (L3b)"]
+#[ignore = "handoff to #4008 (L3b): host read and switched peer only"]
 fn mounted_static_x86_l3b_parked_read_keeps_switched_peer_until_wake() {
     assert!(!using_soft_vcpu(), "L3b needs the KVM idle kick boundary");
     assert!(!skip_without_kvm(), "L3b needs a usable KVM device");
@@ -10704,9 +10704,11 @@ fn mounted_static_x86_l3b_parked_read_keeps_switched_peer_until_wake() {
                 .lines()
                 .filter(|line| line.starts_with("zone slot "))
                 .collect();
-            let parked_root = slots
-                .iter()
-                .any(|line| line.contains("host_record=1") && line.contains("current=0"));
+            let parked_root = slots.iter().any(|line| {
+                line.contains("zone slot 0:")
+                    && line.contains("host_record=1")
+                    && line.contains("current=0")
+            });
             let switched_peer = slots.iter().any(|line| {
                 line.contains("zone slot 1:")
                     && line.contains("cpu+1=2")
@@ -10735,7 +10737,7 @@ fn mounted_static_x86_l3b_parked_read_keeps_switched_peer_until_wake() {
     let report: serde_json::Value = serde_json::from_slice(envelope).expect("run report");
     let witness = &report["report"]["execution_witness"];
     assert_eq!(witness["backend"], "kvm-x86-cpl0");
-    // #925 owns the authenticated occupied-idle proof and its mutants. This
+    // #4008 owns the authenticated occupied-idle proof and its mutants. This
     // CLI control establishes a live host read and a physical switched peer
     // before the wake, then checks the Linux protocol end to end.
 }
