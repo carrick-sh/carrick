@@ -706,9 +706,7 @@ impl CarrierWaitServiceInner {
             let task_waker = entry.task_waker.take();
             let enqueue_wake = entry.enrolment_complete;
             drop(entry);
-            if enqueue_wake {
-                state.cancel_wakes.insert(token.continuation, token);
-            }
+            let _ = enqueue_wake;
             (
                 gate,
                 task_waker,
