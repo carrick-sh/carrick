@@ -2835,6 +2835,10 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                     .vcpu_mut()
                     .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
             })?;
+            self.report(|report| {
+                report.terminal_owner =
+                    Some(carrick_softcpu_aarch64_host::SoftTerminalOwner::IdleRootExit);
+            })?;
             #[cfg(test)]
             {
                 let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
@@ -3322,6 +3326,7 @@ fn execute_root(
             GuestTerminal::Signaled(signal) => signal.shell_status(),
         };
         let census = driven.report.reply_census;
+        let terminal_owner = driven.report.terminal_owner;
         let summary = finish_single_process_summary(
             engine,
             &mut dispatcher,
@@ -3333,7 +3338,7 @@ fn execute_root(
             census,
             driven.report.terminating_fault,
         );
-        Ok((summary, driven.terminal, driven.metrics))
+        Ok((summary, driven.terminal, driven.metrics, terminal_owner))
     });
     #[cfg(feature = "carrier-pool-test-control")]
     let stopped = root_driver_fault::at(stop.armed, root_driver_fault::Stage::Reclaimed);
@@ -3344,7 +3349,7 @@ fn execute_root(
     let retired = carrier.retire();
     #[cfg(feature = "carrier-pool-test-control")]
     stopped?;
-    let (summary, terminal, metrics) = summary?;
+    let (summary, terminal, metrics, terminal_owner) = summary?;
     let engine = retired?;
     Ok((
         SoftProcessRun {
@@ -3354,6 +3359,7 @@ fn execute_root(
             syscalls_dispatched: summary.syscalls_dispatched,
             reply_census: summary.reply_census,
             terminating_fault: summary.terminating_fault,
+            terminal_owner,
             counted_enosys: summary.counted_enosys,
             vmas: summary.vmas,
             frame_inventory: summary.frame_inventory,
