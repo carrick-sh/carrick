@@ -213,10 +213,6 @@ surfaces = [
   { path = "crates/carrick-core-abi/src/successor_image.rs", contract = "x86.mm.initial-image" },
   { path = "crates/carrick-core-abi/src/successor_image/tests.rs", contract = "process.exec.custody" },
   { path = "crates/carrick-core-abi/src/wait.rs", contract = "kernel.memory.owner-wait" },
-  # Host build inputs shared by the KVM and soft-x86 CPL0 image builders (#3823).
-  { path = "crates/carrick-cpl0-build-inputs/build.rs", contracts = [] },
-  { path = "crates/carrick-cpl0-build-inputs/cpl0_inputs.rs", contracts = [] },
-  { path = "crates/carrick-cpl0-build-inputs/src/lib.rs", contracts = [] },
   { path = "crates/carrick-core/src/affinity.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-core/src/cancellation.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-core/src/cancellation/loom_tests.rs", contract = "kernel.memory.owner-wait" },
@@ -290,6 +286,10 @@ surfaces = [
   { path = "crates/carrick-core/tests/x86_acceleration/compact_context.rs", contract = "kernel.el1.mm-exclusive-owner" },
   { path = "crates/carrick-core/tests/x86_acceleration/fork_cow.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-core/tests/x86_acceleration/fork_cow.rs", contract = "kernel.el1.mm-exclusive-owner" },
+  # Host build inputs shared by the KVM and soft-x86 CPL0 image builders (#3823).
+  { path = "crates/carrick-cpl0-build-inputs/build.rs", contracts = [] },
+  { path = "crates/carrick-cpl0-build-inputs/cpl0_inputs.rs", contracts = [] },
+  { path = "crates/carrick-cpl0-build-inputs/src/lib.rs", contracts = [] },
   { path = "crates/carrick-el1-abi/src/capacity_census.rs", contracts = [] },
   { path = "crates/carrick-el1-abi/src/current_task_census_tests.rs", contracts = [] },
   { path = "crates/carrick-el1-abi/src/entry_binding_fatal.rs", contract = "core.entry.completion" },
