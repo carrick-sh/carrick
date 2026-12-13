@@ -37,9 +37,12 @@ fn thread_stock(flags: &[&str], test: &str) {
     let outcome = kvm_pool_fixture::try_run_pool_fixture_with(&elf, max_exits, |_| {})
         .expect("production CPL0 thread stock");
     assert_eq!(
-        outcome.run.exit_code, 0,
+        outcome.run.exit_code,
+        0,
         "exit 100+i: clone at index i was EAGAIN; 140+i: clone at index i failed otherwise; \
-         60+i: tid #i skipped identities; 91: fork, wait4 or join failed"
+         60+i: tid #i skipped identities; 91: fork, wait4 or join failed; \
+         stderr: {}",
+        String::from_utf8_lossy(&outcome.run.stderr)
     );
     assert_eq!(outcome.run.terminating_signal, None);
     assert!(
