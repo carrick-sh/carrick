@@ -11365,4 +11365,567 @@ mod tests {
             .settle_exec_consumed_exited(other_running, consumed)
             .unwrap_err();
     }
+
+    /// Drive real scheduler park/wake and yield settlements so the next claimed
+    /// lease runs at `target_generation` (never 0 or 1).
+    fn claim_at_asymmetric_generation(
+        scheduler: &Scheduler,
+        executor: &super::ExecutorRegistration,
+        thread: super::ThreadKey,
+        target_generation: u64,
+    ) -> super::RunnableThread {
+        assert!(target_generation >= 3);
+        scheduler.make_runnable(thread).unwrap();
+        let mut running = scheduler.take(executor).unwrap();
+        while running.generation().raw() < target_generation {
+            let remaining = target_generation - running.generation().raw();
+            if remaining >= 2 {
+                scheduler
+                    .settle_blocked(running, BlockedReason::HostWait)
+                    .unwrap();
+                assert_eq!(scheduler.wake(thread).unwrap(), WakeDisposition::Queued);
+            } else {
+                scheduler.settle_runnable_successor(running).unwrap();
+            }
+            running = scheduler.take(executor).unwrap();
+        }
+        assert_eq!(running.generation().raw(), target_generation);
+        running
+    }
+
+    #[test]
+    fn parked_then_woken_resumes_at_second_successor_once() {
+        use crate::dispatch::DispatchOutcome;
+        use crate::kernel::continuation::{
+            ContinuationCompletion, ContinuationEvent, ContinuationResumeError,
+            prepare_blocked_continuation, resume_continuation,
+        };
+        use carrick_thread::thread::FutexTable;
+
+        let (kernel, waiter) = bootstrap(12_701);
+        publish(&waiter, 701);
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+        let wait_service = CarrierWaitService::new(Arc::clone(&scheduler));
+        let executor = scheduler
+            .register_executor(Arc::new(RecordingKick::default()))
+            .unwrap();
+        let futex = Arc::new(FutexTable::new());
+
+        let running =
+            claim_at_asymmetric_generation(&scheduler, &executor, waiter.thread().key(), 5);
+        let original = running.generation();
+        assert_eq!(original.raw(), 5);
+
+        let current = waiter
+            .task_binding()
+            .capture(waiter.thread().key().tid)
+            .expect("capture waiter context");
+        let continuation = prepare_blocked_continuation(
+            &current,
+            running.lease(),
+            SyscallRequest::new(449, SyscallArgs([0; 6])),
+            DispatchOutcome::FutexWaitv {
+                wait: futex.prepare_wait(0x7100),
+                timeout: None,
+                index: 3,
+            },
+            Some(&futex),
+        )
+        .expect("prepare futex_waitv continuation");
+        let expected_id = continuation.id();
+        let registration = wait_service.prepare_registration(&continuation);
+
+        scheduler
+            .settle_blocked_continuation(running, continuation, registration)
+            .expect("park continuation on +1 blocked generation");
+        assert!(matches!(
+            waiter.thread().execution_state(),
+            ThreadExecutionState::Blocked { generation, .. } if generation.raw() == original.raw() + 1
+        ));
+        assert_eq!(scheduler.queued_len(), 0);
+
+        assert_eq!(futex.wake(0x7100, 1), 1, "exact futex wake");
+        let mut successor = scheduler.take(&executor).expect("claim woken +2 successor");
+        assert_eq!(successor.generation().raw(), original.raw() + 2);
+        let parked = successor
+            .lease()
+            .blocked_continuation()
+            .expect("continuation carried to +2 successor");
+        assert_eq!(parked.id(), expected_id);
+        let event = parked.ready_event().expect("published ready event");
+        assert_eq!(event, ContinuationEvent::Ready);
+
+        let resumed = resume_continuation(successor.lease_mut(), event, &current)
+            .expect("resume once at +2 successor");
+        assert_eq!(resumed.completion, ContinuationCompletion::Return(3));
+        assert_eq!(
+            resume_continuation(successor.lease_mut(), ContinuationEvent::Ready, &current),
+            Err(ContinuationResumeError::MissingContinuation),
+        );
+
+        scheduler.settle_exited(successor).unwrap();
+    }
+
+    #[test]
+    fn ready_at_handoff_resumes_at_first_successor_once() {
+        use crate::dispatch::DispatchOutcome;
+        use crate::kernel::continuation::{
+            ContinuationCompletion, ContinuationEvent, ContinuationResumeError,
+            prepare_blocked_continuation, resume_continuation,
+        };
+        use carrick_thread::thread::FutexTable;
+
+        let (kernel, waiter) = bootstrap(12_702);
+        publish(&waiter, 702);
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+        let wait_service = CarrierWaitService::new(Arc::clone(&scheduler));
+        let executor = scheduler
+            .register_executor(Arc::new(RecordingKick::default()))
+            .unwrap();
+        let futex = Arc::new(FutexTable::new());
+
+        let running =
+            claim_at_asymmetric_generation(&scheduler, &executor, waiter.thread().key(), 7);
+        let original = running.generation();
+        assert_eq!(original.raw(), 7);
+
+        let current = waiter
+            .task_binding()
+            .capture(waiter.thread().key().tid)
+            .expect("capture waiter context");
+        let continuation = prepare_blocked_continuation(
+            &current,
+            running.lease(),
+            SyscallRequest::new(449, SyscallArgs([0; 6])),
+            DispatchOutcome::FutexWaitv {
+                wait: futex.prepare_wait(0x7200),
+                timeout: None,
+                index: 5,
+            },
+            Some(&futex),
+        )
+        .expect("prepare futex_waitv continuation");
+        let expected_id = continuation.id();
+        scheduler
+            .begin_switch_out(&running)
+            .expect("enter switch-out before handoff");
+        let mut registration = wait_service.prepare_registration(&continuation);
+        wait_service
+            .enroll(&mut registration)
+            .expect("enroll registration before park commit");
+
+        // Producer fires before the park commits, latching readiness and wake_pending
+        // so settlement publishes Runnable directly at original + 1.
+        assert_eq!(futex.wake(0x7200, 1), 1, "futex wake before park commits");
+        scheduler
+            .settle_blocked_continuation(running, continuation, registration)
+            .expect("latched handoff settles directly Runnable at +1");
+        assert!(matches!(
+            waiter.thread().execution_state(),
+            ThreadExecutionState::Runnable { generation } if generation.raw() == original.raw() + 1
+        ));
+        assert_eq!(scheduler.queued_len(), 1);
+
+        let mut successor = scheduler
+            .try_take(&executor)
+            .expect("try_take +1 successor")
+            .expect("runnable +1 successor queued");
+        assert_eq!(successor.generation().raw(), original.raw() + 1);
+        let carried = successor
+            .lease()
+            .blocked_continuation()
+            .expect("continuation carried to +1 successor");
+        assert_eq!(carried.id(), expected_id);
+        let event = carried.ready_event().expect("published ready event");
+        assert_eq!(event, ContinuationEvent::Ready);
+
+        let resumed = resume_continuation(successor.lease_mut(), event, &current)
+            .expect("resume once at +1 successor");
+        assert_eq!(resumed.completion, ContinuationCompletion::Return(5));
+        assert_eq!(
+            resume_continuation(successor.lease_mut(), ContinuationEvent::Ready, &current),
+            Err(ContinuationResumeError::MissingContinuation),
+        );
+
+        scheduler.settle_exited(successor).unwrap();
+    }
+
+    #[test]
+    fn reparked_continuation_rebinds_to_the_holding_lease() {
+        use crate::dispatch::DispatchOutcome;
+        use crate::kernel::continuation::{
+            ContinuationCompletion, ContinuationEvent, ContinuationResumeError,
+            prepare_blocked_continuation, resume_continuation,
+        };
+        use carrick_thread::thread::FutexTable;
+
+        let (kernel, waiter) = bootstrap(12_703);
+        publish(&waiter, 703);
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+        let wait_service = CarrierWaitService::new(Arc::clone(&scheduler));
+        let executor = scheduler
+            .register_executor(Arc::new(RecordingKick::default()))
+            .unwrap();
+        let futex = Arc::new(FutexTable::new());
+
+        let running =
+            claim_at_asymmetric_generation(&scheduler, &executor, waiter.thread().key(), 9);
+        let original = running.generation();
+        assert_eq!(original.raw(), 9);
+
+        let current = waiter
+            .task_binding()
+            .capture(waiter.thread().key().tid)
+            .expect("capture waiter context");
+        let continuation = prepare_blocked_continuation(
+            &current,
+            running.lease(),
+            SyscallRequest::new(449, SyscallArgs([0; 6])),
+            DispatchOutcome::FutexWaitv {
+                wait: futex.prepare_wait(0x7300),
+                timeout: None,
+                index: 7,
+            },
+            Some(&futex),
+        )
+        .expect("prepare futex_waitv continuation");
+        let expected_id = continuation.id();
+        let registration = wait_service.prepare_registration(&continuation);
+
+        scheduler
+            .settle_blocked_continuation(running, continuation, registration)
+            .expect("park continuation");
+        assert_eq!(futex.wake(0x7300, 1), 1, "exact futex wake");
+
+        // Deferral 1: executor claims the woken thread at original + 2 and re-parks
+        // (HostWait admission deferral) without consuming the continuation.
+        let deferred_once = scheduler.take(&executor).expect("first deferred claim");
+        assert_eq!(deferred_once.generation().raw(), original.raw() + 2);
+        assert_eq!(
+            deferred_once
+                .lease()
+                .blocked_continuation()
+                .expect("continuation present on first deferral")
+                .id(),
+            expected_id,
+        );
+        scheduler
+            .settle_blocked(deferred_once, BlockedReason::HostWait)
+            .expect("first unconsumed re-park");
+        assert_eq!(
+            scheduler
+                .wake(waiter.thread().key())
+                .expect("first release wake"),
+            WakeDisposition::Queued,
+        );
+
+        // Deferral 2: second consecutive unconsumed re-park proves cumulative rebind.
+        let deferred_twice = scheduler.take(&executor).expect("second deferred claim");
+        assert_eq!(deferred_twice.generation().raw(), original.raw() + 4);
+        assert_eq!(
+            deferred_twice
+                .lease()
+                .blocked_continuation()
+                .expect("continuation present on second deferral")
+                .id(),
+            expected_id,
+        );
+        scheduler
+            .settle_blocked(deferred_twice, BlockedReason::HostWait)
+            .expect("second unconsumed re-park");
+        assert_eq!(
+            scheduler
+                .wake(waiter.thread().key())
+                .expect("second release wake"),
+            WakeDisposition::Queued,
+        );
+
+        let mut successor = scheduler
+            .take(&executor)
+            .expect("claim after cumulative re-parks");
+        assert_eq!(successor.generation().raw(), original.raw() + 6);
+        let carried = successor
+            .lease()
+            .blocked_continuation()
+            .expect("continuation carried across two re-parks");
+        assert_eq!(carried.id(), expected_id);
+        let event = carried
+            .ready_event()
+            .expect("ready event preserved across cumulative re-parks");
+        assert_eq!(event, ContinuationEvent::Ready);
+
+        let resumed = resume_continuation(successor.lease_mut(), event, &current)
+            .expect("cumulative rebind resumes once on next successor");
+        assert_eq!(resumed.completion, ContinuationCompletion::Return(7));
+        assert_eq!(
+            resume_continuation(successor.lease_mut(), ContinuationEvent::Ready, &current),
+            Err(ContinuationResumeError::MissingContinuation),
+        );
+
+        scheduler.settle_exited(successor).unwrap();
+    }
+
+    #[test]
+    fn foreign_or_stale_succession_is_refused_and_keeps_the_continuation() {
+        use crate::dispatch::DispatchOutcome;
+        use crate::kernel::continuation::{
+            ContinuationCompletion, ContinuationEvent, ContinuationResumeError, StaleThreadCause,
+            prepare_blocked_continuation, resume_continuation,
+        };
+        use carrick_thread::thread::FutexTable;
+
+        let (kernel, waiter) = bootstrap(12_704);
+        let foreign = sibling(&kernel, &waiter, 9_704);
+        publish(&waiter, 704);
+        publish(&foreign, 705);
+        let scheduler = Arc::new(Scheduler::new_with_policy(
+            Arc::clone(&kernel),
+            Arc::new(GuestCpuPolicy::new(2)),
+        ));
+        let wait_service = CarrierWaitService::new(Arc::clone(&scheduler));
+        let exec_waiter = scheduler
+            .register_executor(Arc::new(RecordingKick::default()))
+            .unwrap();
+        let exec_foreign = scheduler
+            .register_executor(Arc::new(RecordingKick::default()))
+            .unwrap();
+        let futex = Arc::new(FutexTable::new());
+
+        // 1. Foreign-thread lease refusal (at original + 2 so generation alone would pass).
+        let waiter_running =
+            claim_at_asymmetric_generation(&scheduler, &exec_waiter, waiter.thread().key(), 5);
+        let original = waiter_running.generation();
+        assert_eq!(original.raw(), 5);
+
+        let current_waiter = waiter
+            .task_binding()
+            .capture(waiter.thread().key().tid)
+            .expect("capture waiter context");
+        let continuation = prepare_blocked_continuation(
+            &current_waiter,
+            waiter_running.lease(),
+            SyscallRequest::new(449, SyscallArgs([0; 6])),
+            DispatchOutcome::FutexWaitv {
+                wait: futex.prepare_wait(0x7400),
+                timeout: None,
+                index: 11,
+            },
+            Some(&futex),
+        )
+        .expect("prepare waiter continuation");
+        let expected_id = continuation.id();
+        let registration = wait_service.prepare_registration(&continuation);
+
+        while foreign.thread().execution_state().generation() != Some(original) {
+            let lease = foreign
+                .thread()
+                .claim_runnable(exec_foreign.id())
+                .expect("advance foreign generation");
+            foreign
+                .thread()
+                .yield_from_executor(lease)
+                .expect("yield foreign generation");
+        }
+        let foreign_lease_at_5 = foreign
+            .thread()
+            .claim_runnable(exec_foreign.id())
+            .expect("claim foreign at generation 5");
+        assert_eq!(foreign_lease_at_5.generation(), original);
+        foreign
+            .thread()
+            .scheduler_park_continuation_from_executor(
+                foreign_lease_at_5,
+                BlockedReason::HostWait,
+                continuation,
+            )
+            .expect("park waiter continuation on foreign thread");
+        assert_eq!(
+            scheduler
+                .wake_control(foreign.thread().key())
+                .expect("control wake advances foreign thread to original + 2"),
+            WakeDisposition::Queued,
+        );
+        let mut foreign_claimed = scheduler
+            .take(&exec_foreign)
+            .expect("claim foreign lease at original + 2");
+        assert_eq!(foreign_claimed.generation().raw(), original.raw() + 2);
+
+        assert_eq!(
+            resume_continuation(
+                foreign_claimed.lease_mut(),
+                ContinuationEvent::Ready,
+                &current_waiter,
+            ),
+            Err(ContinuationResumeError::StaleThread(
+                StaleThreadCause::LeaseSuccession {
+                    lease_thread: foreign.thread().key(),
+                    continuation_thread: waiter.thread().key(),
+                    original_generation: original.raw(),
+                    resumed_generation: original.raw() + 2,
+                }
+            )),
+        );
+        assert!(
+            foreign_claimed.lease().blocked_continuation().is_some(),
+            "refused foreign lease must keep the continuation",
+        );
+
+        let continuation = foreign_claimed
+            .lease_mut()
+            .take_blocked_continuation()
+            .expect("recover continuation kept by refused foreign lease");
+        assert_eq!(continuation.id(), expected_id);
+        scheduler.settle_exited(foreign_claimed).unwrap();
+
+        scheduler
+            .settle_blocked_continuation(waiter_running, continuation, registration)
+            .expect("park recovered continuation on rightful waiter");
+        assert_eq!(futex.wake(0x7400, 1), 1, "wake rightful waiter");
+        let mut rightful_successor = scheduler
+            .take(&exec_waiter)
+            .expect("claim rightful +2 successor");
+        assert_eq!(rightful_successor.generation().raw(), original.raw() + 2);
+        let event = rightful_successor
+            .lease()
+            .blocked_continuation()
+            .expect("continuation carried to rightful successor")
+            .ready_event()
+            .expect("published ready event");
+        let resumed = resume_continuation(rightful_successor.lease_mut(), event, &current_waiter)
+            .expect("rightful successor resumes continuation kept after foreign refusal");
+        assert_eq!(resumed.completion, ContinuationCompletion::Return(11));
+        assert_eq!(
+            resume_continuation(
+                rightful_successor.lease_mut(),
+                ContinuationEvent::Ready,
+                &current_waiter,
+            ),
+            Err(ContinuationResumeError::MissingContinuation),
+        );
+
+        // 2. Stale-generation (original + 3) refusal on the same thread.
+        scheduler
+            .settle_blocked(rightful_successor, BlockedReason::HostWait)
+            .expect("park waiter at generation 8");
+        let lease_at_8 = waiter
+            .thread()
+            .claim_blocked_for_transitional_executor(exec_waiter.id())
+            .expect("claim waiter at generation 8");
+        let original_stale = lease_at_8.generation();
+        assert_eq!(original_stale.raw(), 8);
+
+        let current_waiter = waiter
+            .task_binding()
+            .capture(waiter.thread().key().tid)
+            .expect("recapture waiter context");
+        let mut stale_continuation = prepare_blocked_continuation(
+            &current_waiter,
+            &lease_at_8,
+            SyscallRequest::new(449, SyscallArgs([0; 6])),
+            DispatchOutcome::FutexWaitv {
+                wait: futex.prepare_wait(0x7408),
+                timeout: None,
+                index: 13,
+            },
+            Some(&futex),
+        )
+        .expect("prepare second waiter continuation");
+        let stale_id = stale_continuation.id();
+        let mut stale_registration = wait_service.prepare_registration(&stale_continuation);
+        wait_service
+            .enroll(&mut stale_registration)
+            .expect("enroll second continuation");
+        stale_continuation
+            .attach_registration(stale_registration)
+            .expect("attach enrolled registration");
+
+        waiter
+            .thread()
+            .yield_from_executor(lease_at_8)
+            .expect("advance waiter to generation 9");
+        let lease_at_9 = waiter
+            .thread()
+            .claim_runnable(exec_waiter.id())
+            .expect("claim waiter at generation 9");
+        waiter
+            .thread()
+            .scheduler_park_continuation_from_executor(
+                lease_at_9,
+                BlockedReason::HostWait,
+                stale_continuation,
+            )
+            .expect("park continuation at generation 10 (original + 2)");
+        assert_eq!(
+            futex.wake(0x7408, 1),
+            1,
+            "futex wake advances waiter to original + 3",
+        );
+
+        let mut stale_claimed = scheduler
+            .take(&exec_waiter)
+            .expect("claim waiter at original + 3");
+        assert_eq!(stale_claimed.generation().raw(), original_stale.raw() + 3);
+        let stale_event = stale_claimed
+            .lease()
+            .blocked_continuation()
+            .expect("continuation present on +3 lease")
+            .ready_event()
+            .expect("ready event on +3 lease");
+        assert_eq!(
+            resume_continuation(stale_claimed.lease_mut(), stale_event, &current_waiter),
+            Err(ContinuationResumeError::StaleThread(
+                StaleThreadCause::LeaseSuccession {
+                    lease_thread: waiter.thread().key(),
+                    continuation_thread: waiter.thread().key(),
+                    original_generation: original_stale.raw(),
+                    resumed_generation: original_stale.raw() + 3,
+                }
+            )),
+        );
+        assert!(
+            stale_claimed.lease().blocked_continuation().is_some(),
+            "refused +3 lease must keep the continuation",
+        );
+
+        scheduler
+            .settle_blocked(stale_claimed, BlockedReason::HostWait)
+            .expect("unconsumed re-park rebinds kept continuation");
+        assert_eq!(
+            scheduler
+                .wake(waiter.thread().key())
+                .expect("wake rebound waiter"),
+            WakeDisposition::Queued,
+        );
+        let mut rebound_successor = scheduler
+            .take(&exec_waiter)
+            .expect("claim valid successor after re-park");
+        let rebound_carried = rebound_successor
+            .lease()
+            .blocked_continuation()
+            .expect("kept continuation survives to valid successor");
+        assert_eq!(rebound_carried.id(), stale_id);
+        let rebound_event = rebound_carried
+            .ready_event()
+            .expect("ready event still available");
+        let resumed_after_stale = resume_continuation(
+            rebound_successor.lease_mut(),
+            rebound_event,
+            &current_waiter,
+        )
+        .expect("valid successor resumes continuation preserved across +3 refusal");
+        assert_eq!(
+            resumed_after_stale.completion,
+            ContinuationCompletion::Return(13),
+        );
+        assert_eq!(
+            resume_continuation(
+                rebound_successor.lease_mut(),
+                ContinuationEvent::Ready,
+                &current_waiter,
+            ),
+            Err(ContinuationResumeError::MissingContinuation),
+        );
+
+        scheduler.settle_exited(rebound_successor).unwrap();
+    }
 }
