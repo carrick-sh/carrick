@@ -50,7 +50,7 @@ Locations below name mechanisms, not a pinned source snapshot.
 | Attention word | `ApicNode::attention`, `src/apic.rs:515`, set at `src/apic.rs:621` | Kick and interrupt requests end a chain at the next edge. |
 | Branch resolver | `resolve_cflow`, `src/cflow.rs:128-187` | Interprets `RET`/`RET imm16` (`src/cflow.rs:176-185`), indirect `JMP` and `CALL` (`read_indirect_target`, `src/cflow.rs:111-125`), `JRCXZ`/`LOOP*`, non-canonical targets. Reached from `conclude_block` on `EXIT_REASON_CFLOW`, `src/cpu.rs:1184-1197`, counted in `cflow_resolutions`. |
 | Gateway | `softcpu_enter_translated`, `src/context.rs:2948`; `prepare_gateway`, `src/context.rs:3196` | Enters and leaves translated code. |
-| Parked context | `SoftCpu::park` (`src/cpu.rs`), `SoftMachine` parked-context access (`src/machine.rs`) | Callers can replace a parked `SoftCpuContext` without moving its owning `SoftCpu`, `BlockChain` or `ChainSlots`. Predictor ownership therefore cannot live in the context. |
+| Parked context | `SoftCpu::context_mut` (`src/cpu.rs`), `SoftMachine::context_mut` (`src/machine.rs`) | Callers can replace a parked `SoftCpuContext` without moving its owning `SoftCpu`, `BlockChain` or `ChainSlots`. Predictor ownership therefore cannot live in the context. |
 | Operand access | inline split-page RAM probe (`src/context.rs`); `read_guest_bytes` / `write_guest_bytes` in the resolver (`src/mmu.rs`) | The resolver can span RAM and xAPIC MMIO; a device read may poll the timer. A speculative probe must not read the device and then rerun the resolver. |
 | Inline stack ops (#3644, #3946) | `InlineStackOp`, `emit_inline_stack_op`, `emit_inline_leave`, `src/emit.rs:286-404` | `PUSH r64`, `POP r64`, 64-bit `LEAVE` through the block's soft-TLB probe, fault-precise (the load or store comes before the RSP update). |
 
@@ -176,10 +176,15 @@ death and per-frame unlink revoke them before code reuse. A64's owner pin and
 A 256-entry ring `{ rva: u64, word: u64 }` belongs to **`SoftCpu`**, the
 owner of `BlockChain` and `ChainSlots`. The JIT borrows a pointer to this
 ring only during a guarded launch; the pointer is installed after the CPU
-and context are bound and cleared before the guard ends. `SoftCpu::park` may
-expose or replace `SoftCpuContext` without moving the predictor. A context
-swap starts a new launch against the owning CPU's ring; no pointer or word
-address travels with the parked context. On block release, the CPU clears
+and context are bound and cleared before the guard ends. `SoftCpu::context_mut`
+may expose or replace `SoftCpuContext` without moving the predictor. Because
+the CPU cannot observe what the caller does with that mutable borrow, it
+clears the RAS and unlinks its table and words **before returning the borrow**.
+`SoftMachine::context_mut` delegates to this edge. A context
+replacement is therefore cleared before
+the next launch, even if its numeric generation happens to match. The new
+launch borrows the owning CPU's ring; no pointer or word address travels
+with the parked context. On block release, the CPU clears
 its ring synchronously before releasing/reusing any return word. A
 parked-context replacement plus eviction witness exercises that ordering.
 
@@ -304,6 +309,12 @@ already are.
 | Block eviction, replacement, `clear` | `BlockChain::drop` | `unlink_if` on the records naming it | words released, **RAS cleared** |
 | Kick, interrupt, timer | attention word, fuel ≤ `CHAIN_QUANTUM` | every new edge runs the same tail | same |
 | `CARRICK_SOFT_JIT_CHAIN=0` | no chained exits emitted | no probes emitted | no pushes emitted |
+| `CARRICK_SOFT_JIT_INDIRECT=0` | exact new opt-out; ON otherwise | direct chaining remains, indirect table probes disabled | return prediction disabled |
+
+The new setting is enabled by default; only the exact value `0` disables
+it. The older `CARRICK_SOFT_JIT_CHAIN=0` disables all x86 chaining,
+including the new paths. A64 retains its existing
+`CARRICK_SOFT_AARCH64_CHAIN=0` control during the table move.
 
 A peer's write reaches this CPU after at most `CHAIN_QUANTUM` blocks. That is
 what direct chaining already allows and what the architecture allows: the
