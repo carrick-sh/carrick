@@ -341,9 +341,17 @@ the receipt and exact record into the host continuation, yields the
 idle seat, and requires settled admission and the same binding/MM
 authentication before reply. A missing or retired native record refuses
 without a frame write. A native idle ticket uses its independent
-record/request authority (§4.3). Witness a real idle peer issuing a
-blocking forward, another peer progressing, then exact resume and
-reply; delete the new park edge to make that row red.
+record/request authority (§4.3). L4b extends the existing
+`kernel.scheduler.host-wait-handoff` contract
+(`conformance-contracts/contracts/host-wait-handoff.toml`) with a
+production idle-context binding and its two-task fixture: task A
+issues a blocking forward from the idle CPL0 path and parks; live
+task B runs and wakes A; A resumes with the exact result. In a separate
+row B sends a signal while A is parked; A follows the typed §2.4
+cancellation/settlement rule and cannot write a stale frame or lose its
+operation. Restore the fatal `Blocked` arm alone and show the two-task
+row red; delete cancellation admission alone and show the signal row
+red. Record both rows on KVM and soft x86.
 
 The forward owner is the only discharge authority. After issuance, it
 holds the receipt locally or transfers it to the existing
@@ -567,10 +575,12 @@ receipt compile probes.
   stale refusal followed by retirement. Check the original outstanding
   receipt, stack bytes and seat phase after each refusal, then prove
   valid completion or retirement and fresh capture. Remove each check
-  separately. Drive the idle CPL0 `Blocked` arm through a real native
-  record and host continuation; remove its new park edge separately,
-  then verify a second live peer progresses and the exact reply lands.
-  Run W4/W5, including group exit beside a live worker and
+  separately. Bind the idle CPL0 path to the extended
+  `kernel.scheduler.host-wait-handoff` contract: task A blocks in the
+  idle context; task B runs and wakes it; A gets the exact reply.
+  Send a signal during A's park in a second row and verify typed §2.4
+  cancellation. Restore the fatal `Blocked` arm and remove the
+  cancellation edge separately; each row must go red. Run W4/W5, including group exit beside a live worker and
   terminal dispatch that bypasses frame completion. Test external
   receipt/envelope construction, field mutation, foreign brand,
   repeated consume and clone with and without test-support. Pin the
