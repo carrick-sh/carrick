@@ -1293,6 +1293,57 @@ mod tests {
         );
     }
 
+    /// Removing a non-tail slot via either `unlink_if` (`clear_slot_at`) or
+    /// `unlink_where` must update the swapped-in slot's `occupied_pos`;
+    /// otherwise a subsequent `unlink_if` on the moved slot drops a different
+    /// slot from `occupied` and leaves a live record behind after `unlink_all`.
+    #[test]
+    fn target_table_swap_remove_updates_occupied_pos_so_unlink_all_clears_every_slot() {
+        let tag = |slot: usize| 0xffff_8000_0000_0000_u64 | ((slot as u64) << 12) | 0x3a5;
+        let entry =
+            |slot: usize| NonZeroU64::new(0x7f00_0000_0000 + (slot as u64) * 0x1000).unwrap();
+
+        for remove_first_via_where in [false, true] {
+            let mut table = TargetTable::<TestTargetBrand, u64, 6>::new(&TEST_TARGET_SEAL);
+            for slot in [1usize, 2, 3] {
+                assert!(table.link(&TEST_TARGET_SEAL, slot, tag(slot), entry(slot), slot as u64));
+            }
+            assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 3);
+
+            // Remove head slot 1 so tail slot 3 is swapped into position 0.
+            if remove_first_via_where {
+                assert_eq!(
+                    table.unlink_where(&TEST_TARGET_SEAL, |&owner| owner == 1),
+                    1
+                );
+            } else {
+                assert!(table.unlink_if(&TEST_TARGET_SEAL, 1, tag(1), entry(1)));
+            }
+            assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 2);
+
+            // Link slot 4 at the freed tail position 2, then unlink the moved slot 3.
+            assert!(table.link(&TEST_TARGET_SEAL, 4, tag(4), entry(4), 4));
+            assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 3);
+            assert!(table.unlink_if(&TEST_TARGET_SEAL, 3, tag(3), entry(3)));
+            assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 2);
+
+            // Full invalidation must clear every remaining live record (2 and 4).
+            assert_eq!(table.unlink_all(&TEST_TARGET_SEAL), 2);
+            assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+            for slot in 0..TargetTable::<TestTargetBrand, u64, 6>::SLOTS {
+                assert_eq!(
+                    table.record_at(&TEST_TARGET_SEAL, slot),
+                    Some(TargetRecord::EMPTY),
+                    "remove_first_via_where={remove_first_via_where}: slot {slot} still live after unlink_all"
+                );
+                assert!(
+                    table.owner_at(&TEST_TARGET_SEAL, slot).is_none(),
+                    "remove_first_via_where={remove_first_via_where}: slot {slot} owner leaked after unlink_all"
+                );
+            }
+        }
+    }
+
     #[test]
     fn chain_slots_link_unlink_and_recycle() {
         const EXIT: u64 = 0xdead_0000_0000_0001;
