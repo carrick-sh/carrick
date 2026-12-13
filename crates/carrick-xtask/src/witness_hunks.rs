@@ -1524,10 +1524,6 @@ fn visible_waiver_lines(text: &str) -> Vec<(usize, String)> {
                 fence = Some((ch, count));
                 continue;
             }
-            // Blockquote line: ignore entirely.
-            if raw.trim_start().starts_with('>') {
-                continue;
-            }
         }
 
         // Strip HTML comments (single-line, multi-line, or unclosed to EOF).
