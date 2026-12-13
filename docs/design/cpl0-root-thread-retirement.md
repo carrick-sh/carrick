@@ -321,3 +321,39 @@ The implementation reused existing mechanisms where §5 planned new ones:
   guards the fork child's end-to-end result (the parent's `wait4` sees the
   last thread's code); removing the entryless `Ring` arm leaves it green,
   which is the evidence for the narrowing.
+
+### 8.2 Close racing the leader's in-ring raw exit (#3984)
+
+A loaded KVM loop exposed a hang in `mounted_static_x86_root_raw_exit_leaves_sibling_running`:
+after the leader's clear-tid wake, the woken sibling's `exit_group(7)` entered
+`begin_closing` before `retire_thread_identity` unregistered the leader from
+`NativeProcessRegistry`, snapshotted the entryless leader in `adopted_members`
+as `OutstandingExitReceipt::Adopted`, and parked on the process exit wait
+(`WaitChannel::address`, an even heap address) forever in
+`ReadinessFailure::Adopted` (the host `Thread`'s `lifecycle_diagnostic` still
+read `gate=Open, live=1, exit_wait=None` only because CPL0 uses the ring's
+`METADATA_VA` page, §1 fact 2).
+
+The entryless leader now takes the same two-sided admission/receipt contract as
+a pool member:
+
+- **Admission (`Lifecycle::begin_entryless_exit`, owner: `carrick-core`).**
+  Acquires an `ExitAdmission` backed by `ProcessExitCustody::external_work`
+  (counted in `claimed_count`) before rechecking `GateState::Open` (`SeqCst`).
+  If a close already shut the gate, the claim and nonfinal membership roll back
+  and `LifecycleCall::Exit` retires through `retire_closing_thread_exit`. While
+  admitted, `claimed_count` keeps a concurrent `exit_group` or `execve` close
+  from settling before the leader either rolls back or commits.
+- **Receipt before claim release (`ExitAdmission::commit_entryless`, owner:
+  `carrick-core` + `ThreadLifecyclePage`).** After `release_current` commits
+  the leader's scheduler release, `commit_entryless` publishes
+  `publish_exact_host_retirement` for the leader's `host_birth_identity` on its
+  control slot and verifies the receipt before decrementing `external_work`
+  (`SeqCst`). Any close that snapshotted `Adopted(leader)` either observes the
+  completed receipt in `observe_members_verdict` or folds it in
+  `fold_host_receipts`.
+- **Close wake (`retire_thread_verdict`, owner: `native_process_runtime`).**
+  After `into_verdict` (`live == 0 && claimed_count == 0`, waking a parked
+  `exit_group`) and `retire_thread_identity`, `retire_thread_verdict` runs
+  `lifecycle_admission_settled` so a draining `execve` (which keeps its caller
+  live at `live == 1`) is woken too.

@@ -1954,6 +1954,11 @@ fn serve_exit_pass<'a>(
     if record.identity.tid != binding.task.raw() {
         return decline!(LifecycleDecline::ExitIdentity);
     }
+    let leader_birth = if leader.is_some() {
+        Some(slot.host_birth_identity().ok_or(ServeExitDecline::Other)?)
+    } else {
+        None
+    };
     let identity = carrick_core::terminal::ThreadTerminalIdentity::from_exit(
         binding,
         entry,
@@ -1974,16 +1979,25 @@ fn serve_exit_pass<'a>(
             _ => ServeExitDecline::Other,
         }
     })?;
-    // The member claim precedes ABI admission, so a host retirement which
+    // The member claim precedes exit admission, so a host retirement which
     // already owns the live unit never encounters a new Exiting state.
-    // Only a pool entry has an ABI exit admission; the leader's departure
-    // is recorded on its own control slot by the membership commit.
-    let mut admission = match entry.map(|entry| page.begin_exit(entry)) {
-        Some(Ok(admission)) => Some(admission),
-        None => None,
-        Some(Err(_)) => {
+    // Both a pool entry and an entryless ring leader take a `claimed_count`
+    // admission before rechecking the gate (#3984): a concurrent close either
+    // refuses us into the closing checkpoint or waits for our receipt.
+    let admitted = match entry {
+        Some(entry) => page.begin_exit(entry),
+        None => page.begin_entryless_exit(),
+    };
+    let mut admission = match admitted {
+        Ok(admission) => admission,
+        Err(error) => {
             if let Some(notification) = membership.rollback_with_wake() {
                 native.exit_reservation_released(notification);
+            }
+            if matches!(error, TransitionError::GateClosed(_))
+                && native.lifecycle_admission_settled().is_err()
+            {
+                native.fail_lifecycle(NativeRunFailureReason::NativeQuarantined);
             }
             native.record_decline(LifecycleDecline::ExitAdmission);
             return Err(ServeExitDecline::Other);
@@ -2053,7 +2067,7 @@ fn serve_exit_pass<'a>(
         slot.mark_child_tid_cleared_in_zone(clear_child_tid);
     }
     let Some(retirement) = custody
-        .zone_retirement(slot, &mut membership, admission.as_mut())
+        .zone_retirement(slot, &mut membership, Some(&mut admission))
         .map(|retirement| match leader {
             Some(home) => retirement.for_ring_leader(home),
             None => retirement,
@@ -2078,11 +2092,16 @@ fn serve_exit_pass<'a>(
         }
         return Err(ServeExitDecline::Other);
     }
-    if let Some(admission) = admission
-        && admission.commit_with_member(slot).is_err()
-    {
-        // Unreachable (checked above; only this thread leaves Born or
-        // Published that way): the host must look at this process.
+    let committed = match leader_birth {
+        Some(birth) => admission.commit_entryless(slot, birth, |receipt| {
+            page.publish_exact_host_retirement(slot, receipt);
+        }),
+        None => admission.commit_with_member(slot),
+    };
+    if committed.is_err() {
+        // Unreachable (checked above; only this thread leaves Born, Published
+        // or its entryless leader slot that way): the host must look at this
+        // process.
         native.fail_lifecycle(NativeRunFailureReason::NativeQuarantined);
     }
     let reservation_wake = membership.publish_with_wake();

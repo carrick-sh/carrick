@@ -1929,16 +1929,16 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
             &mut sibling_service,
         )
         .unwrap();
-    assert!(matches!(
-        sibling_entry.resume_checkpoint(|_| Ok(None)),
-        Ok(NativeResume::Left(None))
-    ));
-    assert!(sibling_entry.take_run_failure().is_none());
+    let resumed_status = match sibling_entry.resume_checkpoint(|_| Ok(None)).unwrap() {
+        NativeResume::Left(status) => status,
+        _ => panic!("expected Left from terminal resume"),
+    };
     assert_eq!(
-        sibling_entry.take_root_exit(),
+        resumed_status,
         Some(LinuxWaitStatus::exited(7)),
         "resumed exit_group owner must observe the retired leader's receipt and settle status 7"
     );
+    assert!(sibling_entry.take_run_failure().is_none());
 }
 
 #[cfg(test)]
