@@ -1,0 +1,4 @@
+test = "cpl0_image_inputs::local_manifest_closure_needs_no_registry_or_lockfile"
+reason = "Move CPL0 input discovery coverage to the shared build-input crate (#3823)."
+replaced_by = "cpl0_watch_list::local_manifest_closure_needs_no_registry_or_lockfile"
+pr = 4011

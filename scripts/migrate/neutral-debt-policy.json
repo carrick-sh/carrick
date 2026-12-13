@@ -37,6 +37,7 @@
     "carrick-coordinator",
     "carrick-core",
     "carrick-core-abi",
+    "carrick-cpl0-build-inputs",
     "carrick-el1",
     "carrick-el1-abi",
     "carrick-el1-control-abi",
@@ -294,10 +295,6 @@
     {
       "crate_name": "carrick-vmm-soft",
       "file": "crates/carrick-vmm-kvm/cpl0_build.rs"
-    },
-    {
-      "crate_name": "carrick-vmm-soft",
-      "file": "crates/carrick-vmm-kvm/cpl0_inputs.rs"
     },
     {
       "crate_name": "carrick-x86-cpl0-host",

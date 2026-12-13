@@ -1,7 +1,7 @@
 //! Build the embedded production CPL0 image and its test-support siblings.
 //!
 //! The one recipe, shared by `build.rs` here and carrick-vmm-soft's
-//! `build.rs` (both `#[path]`-include it beside `cpl0_inputs.rs`). The two
+//! `build.rs`. Both consume the same CPL0 build-input crate. The two
 //! consumers differ only in which images they publish; the cargo invocations,
 //! their order, the env they strip and the files copied out are the same.
 
@@ -9,13 +9,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use super::cpl0_budget::ImageBudget;
-use super::cpl0_inputs;
 use super::image_budget;
 
 /// What one build script needs from the shared recipe.
 pub struct Cpl0Consumer {
-    /// The consuming package, for the layout error.
-    pub package: &'static str,
     /// This file's directory relative to the consumer's manifest, so the
     /// shared sources are watched from either package.
     pub shared_dir: &'static str,
@@ -28,7 +25,6 @@ pub struct Cpl0Consumer {
 /// uses. Each build script reads and passes its own: an authority site in
 /// this file would have two compilation-target owners.
 pub struct Cpl0BuildEnv {
-    pub manifest_dir: PathBuf,
     pub out: PathBuf,
     pub cargo: std::ffi::OsString,
     /// `std::fs::copy`, for copying each image out into `out`.
@@ -42,7 +38,6 @@ pub fn build_images(
     env: Cpl0BuildEnv,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Cpl0BuildEnv {
-        manifest_dir,
         out,
         cargo,
         copy,
@@ -51,25 +46,11 @@ pub fn build_images(
     // Derived, not listed: the image's path-package closure, the workspace
     // build configuration (including `.cargo/config.toml`'s code-model=kernel),
     // and every file its sources `#[path]`/`include*!` from outside that closure
-    // (carrick-x86's cpl0_*.rs). `tests/cpl0_image_inputs.rs` proves coverage.
-    let workspace = manifest_dir
-        .parent()
-        .and_then(std::path::Path::parent)
-        .ok_or_else(|| {
-            format!(
-                "{} is not two levels below the workspace root",
-                consumer.package
-            )
-        })?
-        .to_path_buf();
-    let inputs = cpl0_inputs::derive(&workspace)?;
-    for input in inputs.watch_list(&workspace) {
+    // (carrick-x86's cpl0_*.rs). The build dependency's watch-list tests
+    // check coverage.
+    for input in carrick_cpl0_build_inputs::watch_list()? {
         println!("cargo:rerun-if-changed={}", input.display());
     }
-    println!(
-        "cargo:rerun-if-changed={}cpl0_inputs.rs",
-        consumer.shared_dir
-    );
     println!(
         "cargo:rerun-if-changed={}cpl0_build.rs",
         consumer.shared_dir

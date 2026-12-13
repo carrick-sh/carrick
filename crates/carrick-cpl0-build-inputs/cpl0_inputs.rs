@@ -1,8 +1,7 @@
 //! Derive the rebuild inputs of the embedded production CPL0 image.
 //!
-//! Shared by `build.rs` (which emits `cargo:rerun-if-changed` for each input)
-//! and `tests/cpl0_image_inputs.rs` (which proves the derivation covers every
-//! source the image compiles). A hand list goes stale the first time a crate
+//! The build program derives the watch list once for the KVM and soft-x86
+//! build scripts. A hand list goes stale when a crate
 //! joins the image or a `#[path]` reaches into a crate the image does not depend
 //! on (carrick-x86's `cpl0_*.rs`), so the inputs are derived:
 //!
@@ -18,7 +17,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-pub const IMAGE_PACKAGE: &str = "carrick-x86-cpl0";
+const IMAGE_PACKAGE: &str = "carrick-x86-cpl0";
 
 /// Workspace-relative files that configure every image build.
 pub const WORKSPACE_INPUTS: &[&str] = &[
@@ -163,7 +162,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 /// including file's directory. A literal that does not resolve there is kept
 /// in [`Cpl0Inputs::unresolved`]: the test fails on it rather than letting an
 /// input escape the watch list.
-pub fn literal_includes(file: &Path, source: &str) -> Vec<Result<PathBuf, String>> {
+fn literal_includes(file: &Path, source: &str) -> Vec<Result<PathBuf, String>> {
     let base = file.parent().unwrap_or(Path::new("."));
     let mut found = Vec::new();
     for marker in ["#[path", "include!(", "include_str!(", "include_bytes!("] {

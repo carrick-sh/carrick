@@ -1,0 +1,4 @@
+test = "cpl0_image_inputs::carrick_x86_cpl0_sources_and_build_config_are_inputs"
+reason = "Move CPL0 input discovery coverage to the shared build-input crate (#3823)."
+replaced_by = "cpl0_watch_list::carrick_x86_cpl0_sources_and_build_config_are_inputs"
+pr = 4011

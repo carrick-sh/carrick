@@ -35,8 +35,7 @@ iced-x86 = { workspace = true }
 rustc-demangle = { workspace = true }
 
 [build-dependencies]
-# build.rs derives the CPL0 image inputs directly from local manifests.
-toml.workspace = true
+carrick-cpl0-build-inputs = { path = "../carrick-cpl0-build-inputs" }
 
 [dev-dependencies]
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
