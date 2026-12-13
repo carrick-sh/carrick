@@ -8,8 +8,11 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use super::*;
-use crate::compat::CompatReporter;
+use super::{
+    DispatchError, DispatchOutcome, PipedOutput, PreparedStdio, StdioDispatched, StdioSink,
+    SyscallDispatcher, SyscallRequest,
+};
+use crate::compat::{CompatReporter, SyscallArgs};
 use carrick_abi::syscall::nr;
 
 const BASE: u64 = 0x4000_0000;
