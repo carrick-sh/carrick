@@ -2497,29 +2497,9 @@ impl BlockedContinuation {
         let Some(service) = binding.service.upgrade() else {
             return false;
         };
-        let (won, task_waker) = {
-            let mut state = service.state.lock();
-            let Some(mut entry) = state.registration_mut(binding.token.continuation) else {
-                return false;
-            };
-            if entry.token != binding.token
-                || !matches!(
-                    entry.state,
-                    RegistrationState::Prepared | RegistrationState::Enrolled
-                )
-            {
-                return false;
-            }
-            entry.state = RegistrationState::Ready;
-            entry.event = Some(event);
-            let task_waker = entry.task_waker.take();
-            (true, task_waker)
-        };
-        service.nudge_reactor();
-        if let Some(waker) = task_waker {
-            waker.wake();
-        }
-        won
+        service
+            .publish_event_from_scheduler(binding.token, event)
+            .accepted()
     }
 
     pub fn ready_event(&self) -> Result<ContinuationEvent, ContinuationResumeError> {
@@ -2536,7 +2516,11 @@ impl BlockedContinuation {
         let entry = state
             .entries
             .get(&binding.token.continuation)
-            .filter(|entry| entry.token == binding.token && entry.state == RegistrationState::Ready)
+            .filter(|entry| {
+                entry.token == binding.token
+                    && entry.state == RegistrationState::Ready
+                    && entry.enrolment_complete
+            })
             .ok_or(ContinuationResumeError::MissingContinuation)?;
         entry
             .event
