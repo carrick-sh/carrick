@@ -1,6 +1,3 @@
-# #4005: soft A64 retirement adds only a USDT diagnostic receipt after the
-# existing host retirement publication. Host wait, ownership, work budgets and
-# guest output are unchanged; existing bindings remain authoritative.
 schema_version = 1
 id = "kernel.scheduler.host-wait-handoff"
 title = "Host-wait scheduler handoff"
