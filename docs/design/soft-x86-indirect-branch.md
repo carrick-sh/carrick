@@ -42,7 +42,7 @@ Locations below name mechanisms, not a pinned source snapshot.
 |---|---|---|
 | Block cache | `src/cpu.rs:73-78` (`X86_RESIDENT_BLOCKS` = 64 Ki blocks), `SoftCpu::blocks: BlockCache<BlockKey, CachedBlock>` (`src/cpu.rs:167`) | Keyed by `(rip, limits)`. The shared `BlockCache` owns residency. |
 | Dispatcher | `SoftCpu::step_block_in_run_inner`, `src/cpu.rs:714-1041` | Per launch: seat block entry (the invalidation safe point, `src/cpu.rs:742`), chain generation check (`src/cpu.rs:785-797`), lookup through the predecessor's `BlockLink` or the hash (`src/cpu.rs:813-823`), validation by code epoch, extents and executable TLB (`src/cpu.rs:826-847`), translation on a miss, linking of the exit the last launch left through (`src/cpu.rs:945-957`), the launch, and `conclude_block`. |
-| Chain generation | `type ChainGeneration`, `src/cpu.rs:121-127`; computed at `src/cpu.rs:786-793` | (domain code epoch, TLB `flush_generation`, TLB tag bits CPL/SMAP/AC, block limits). Any change unlinks every link before translated code runs. CR3 counts through the TLB flush. |
+| Chain generation | `type ChainGeneration`, `src/cpu.rs:121-127`; computed at `src/cpu.rs:786-793` | (domain code epoch, TLB `flush_generation`, TLB tag bits, block limits). Any change unlinks every link before translated code runs. CR3 counts through the TLB flush: every CR3 write flushes (`src/privileged.rs:333`). The tag bits (`SoftTlb::mode_tag_bits`, `carrick-softmmu/src/tlb.rs:184`) hold CPL3, AC, and the WP, SMEP, SMAP and NXE settings, so **today every CPL change drops every link**: `deliver_syscall` (`src/machine.rs:644`), each interrupt or exception taken from CPL3, each `SYSRET`/`IRETQ` back, and each `STAC`/`CLAC`. `chain_unlink_count` (`src/cpu.rs:590`) counts the drops. See "Context generation". |
 | In-JIT chaining of plain exits | `emit_plain_exit`, `src/emit.rs:1155-1198`; `emit_chained_entry`, `src/emit.rs:1128-1141` | A plain exit stores RIP, the exit VA, `EXIT_REASON_CONTINUE` and its link word's address, then a flag-free tail: take one fuel, leave on no fuel, leave on the vCPU's attention word, `jmp [word]`. The chained-entry prologue stores the block start and its instruction table. |
 | Link words | `BlockChain` and its `Drop`, `src/cpu.rs:100-118`; `CHAIN_SLOTS = 2 * X86_RESIDENT_BLOCKS`, `src/cpu.rs:120` | A block owns its exits' words and records the words pointed at it (`incoming`); its death releases the first and `unlink_if`s the second. |
 | Unlink-all | `SoftCpu::unlink_all_chains`, `src/cpu.rs:614-621`; `invalidate_translated_blocks`, `src/cpu.rs:627-633` | Resets every word linked since the last unlink-all. |
@@ -50,7 +50,9 @@ Locations below name mechanisms, not a pinned source snapshot.
 | Attention word | `ApicNode::attention`, `src/apic.rs:515`, set at `src/apic.rs:621` | Kick and interrupt requests end a chain at the next edge. |
 | Branch resolver | `resolve_cflow`, `src/cflow.rs:128-187` | Interprets `RET`/`RET imm16` (`src/cflow.rs:176-185`), indirect `JMP` and `CALL` (`read_indirect_target`, `src/cflow.rs:111-125`), `JRCXZ`/`LOOP*`, non-canonical targets. Reached from `conclude_block` on `EXIT_REASON_CFLOW`, `src/cpu.rs:1184-1197`, counted in `cflow_resolutions`. |
 | Gateway | `softcpu_enter_translated`, `src/context.rs:2948`; `prepare_gateway`, `src/context.rs:3196` | Enters and leaves translated code. |
-| Parked context | `SoftCpu::context_mut` (`src/cpu.rs`), `SoftMachine::context_mut` (`src/machine.rs`) | Callers can replace a parked `SoftCpuContext` without moving its owning `SoftCpu`, `BlockChain` or `ChainSlots`. Predictor ownership therefore cannot live in the context. |
+| Parked context | `SoftCpu::context_mut` (`src/cpu.rs:512`), `SoftMachine::context_mut` (`src/machine.rs:126`) | Returns `&mut SoftCpuContext`, so a caller can replace a parked context without moving its owning `SoftCpu`, `BlockChain` or `ChainSlots`. Predictor ownership therefore cannot live in the context. It is also the machine's own accessor on every exit: syscall, exception, software interrupt and sensitive-exit delivery (`src/machine.rs:583-601`) and interrupt acceptance (`:336-342`, `:570-575`). It must stay free. |
+| Running context | `RunningCpu::context_mut` → `RunningContext`, `src/cpu.rs:197-293` | Inside a run guard no `&mut SoftCpuContext` exists, pinned by a `compile_fail` doctest: a context cannot be replaced while its CPU runs. |
+| Context-private translation state | `SoftCpuContext::{tlb, seat}`, `pub(crate)`, `src/context.rs:497`, `:538` | An external caller can replace a whole context but cannot swap a TLB or a seat between contexts. |
 | Operand access | inline split-page RAM probe (`src/context.rs`); `read_guest_bytes` / `write_guest_bytes` in the resolver (`src/mmu.rs`) | The resolver can span RAM and xAPIC MMIO; a device read may poll the timer. A speculative probe must not read the device and then rerun the resolver. |
 | Inline stack ops (#3644, #3946) | `InlineStackOp`, `emit_inline_stack_op`, `emit_inline_leave`, `src/emit.rs:286-404` | `PUSH r64`, `POP r64`, 64-bit `LEAVE` through the block's soft-TLB probe, fault-precise (the load or store comes before the RSP update). |
 
@@ -128,6 +130,12 @@ Two structures, both per vCPU and written only by the vCPU's own thread:
 Neither is authority. Every hit is checked against the target the guest
 instruction actually computed, and every miss is today's exit.
 
+On x86 both live in a **predictor set** that the dispatcher selects per
+launch by the CPU's mode, and all link state is valid under one **context
+generation** that the dispatcher compares once per launch. "Context
+generation" below defines both. No exit path, and no `context_mut`, clears
+anything.
+
 ### 1. The shared target table
 
 Move the existing A64 `LinkBank` implementation to
@@ -165,28 +173,39 @@ exit indices and colliding tags to prove exit ownership after the move.
   word, enlarge the capacity to hide this case, or make compilation fail.
   An at-capacity production-entry witness must execute the fallback.
 
-**Invariant T.** Under one chain generation, an occupied record `(R, E)`
-points to the resident block keyed `(R, current limits)` in its SIMD bank,
-validated by the dispatcher. Generation changes unlink all records; block
-death and per-frame unlink revoke them before code reuse. A64's owner pin and
+Unlink-all walks an **occupied list** (the records linked since the last
+unlink-all, as `SoftCpu::chain_linked` does for words), never the whole
+table: its cost is bounded by the links made since the last one.
+
+**Invariant T.** Under one context generation, an occupied record `(R, E)`
+in the predictor set of mode `M` points to the resident block keyed
+`(R, current limits, M)` in its SIMD bank, validated by the dispatcher in
+mode `M`. Generation changes unlink all records; block death and per-frame
+unlink revoke them before code reuse. A64's owner pin and
 `CHAIN_LAST` identify the last executed block, including after a collision.
 
 ### 2. The x86 return-address stack
 
-A 256-entry ring `{ rva: u64, word: u64 }` belongs to **`SoftCpu`**, the
-owner of `BlockChain` and `ChainSlots`. The JIT borrows a pointer to this
-ring only during a guarded launch; the pointer is installed after the CPU
-and context are bound and cleared before the guard ends. `SoftCpu::context_mut`
-may expose or replace `SoftCpuContext` without moving the predictor. Because
-the CPU cannot observe what the caller does with that mutable borrow, it
-clears the RAS and unlinks its table and words **before returning the borrow**.
-`SoftMachine::context_mut` delegates to this edge. A context
-replacement is therefore cleared before
-the next launch, even if its numeric generation happens to match. The new
-launch borrows the owning CPU's ring; no pointer or word address travels
-with the parked context. On block release, the CPU clears
-its ring synchronously before releasing/reusing any return word. A
-parked-context replacement plus eviction witness exercises that ordering.
+A 256-entry ring `{ rva: u64, word: u64 }` per predictor set belongs to
+**`SoftCpu`**, the owner of `BlockChain` and `ChainSlots`. The JIT borrows a
+pointer to the launch's ring only during a guarded launch; the pointer is
+installed after the CPU and context are bound and cleared before the guard
+ends. No pointer or word address travels with a context.
+
+`SoftCpu::context_mut` and `SoftMachine::context_mut` **clear nothing and
+unlink nothing**. They stay what they are on main: a plain borrow. The
+machine calls them on every syscall, exception, interrupt and sensitive
+exit, and a flush there would be a flush per exit. A whole-context
+replacement is caught instead by the context identity in the generation
+(below): the next dispatcher entry sees another identity, drops every link
+and clears every ring before any translated code runs, even when every
+numeric counter happens to match.
+
+On block release, the CPU clears the ring of the block's own set
+synchronously before releasing or reusing any return word. Only that ring
+can name the word: a block keyed for mode `M` runs, and so pushes, only in
+launches of mode `M` (Invariant M). A replaced-context plus eviction witness
+exercises that ordering.
 
 A return word is allocated to each translated call site and owned by the
 call block. The ordinary exit and return word consume the existing two-word
@@ -195,7 +214,9 @@ It starts at the exit trampoline. Its first matching return commits the
 architectural return, takes the ordinary tail, and exits through that
 trampoline; the dispatcher links it only to the newly validated block at
 `return_va`. A later return can take the linked entry after all per-use
-checks. A table miss instead asks the dispatcher to link the block selected
+checks. An exit through an unlinked return word's trampoline is the
+**refused after decrement** state below, exactly as an unlinked direct-exit
+word is today: `finish_chain` subtracts that one edge. A table miss instead asks the dispatcher to link the block selected
 by the authoritative resolver, through the separate pending request below.
 A call pushes `{return_va, word}` only after its return-address store and RSP
 update have committed, and only if `return_va` is canonical. This applies to
@@ -236,12 +257,166 @@ resolver owns the commit and any exception. Thus the RAS may be trained by
 one return block and reused by another only with a fresh address and class
 check.
 
-**Invariant R.** A non-empty RAS entry names a live call-block word keyed
-for `rva`. Every use compares `rva == loaded T` and the class of a linked
-word. The CPU's release-before-reuse ordering guarantees live ownership;
-its generation guard guarantees current translation validity. Death clears
-the owning CPU's ring before word reuse. Generation changes unlink words and
-tables before the next launch. Address equality alone never implies a hit.
+**Invariant R.** A non-empty RAS entry in the set of mode `M` names a live
+word of a call block keyed for mode `M` and `rva`. Every use compares
+`rva == loaded T` and the class of a linked word. The CPU's
+release-before-reuse ordering guarantees live ownership; its generation
+guard guarantees current translation validity; set selection guarantees the
+mode. Death clears the set's ring before word reuse. Generation changes
+unlink words and tables before the next launch, and a context-identity
+change also clears every ring. Address equality alone never implies a hit.
+
+### Context generation
+
+This is the state machine for link validity. It replaces the earlier
+"clear on `context_mut`" rule, and it changes one thing about the landed
+#3863 mechanism: the mode moves out of the generation and into the block
+key.
+
+**Why the mode cannot stay in the generation.** Today the TLB tag bits are a
+generation component, so each CPL change unlinks everything (inventory,
+"Chain generation"). A syscall is two CPL changes; an interrupt or an
+exception taken in user code is two more. Left as it is, every syscall,
+timer tick and user fault would unlink every word, every occupied table
+record and every return word, and each hot edge would then go back through
+the dispatcher once to relink. A warmed return could not survive a syscall.
+That is the same per-exit flush as the `context_mut` rule, reached by
+another path. This is read from the code, not yet measured; slice 1's
+`link_drops` counter measures it on main.
+
+**Mode is a key.** The mode key is `SoftCpuContext::tlb_tag_bits`, the value
+the dispatcher's validation already probes the TLB with.
+
+- `BlockKey` becomes `(rip, limits, mode key)`. A block, its direct-exit
+  words and its return words belong to one mode. The dispatcher looks up,
+  validates and links only blocks keyed for the launch's mode.
+- A **predictor set** is `{ mode key, two SIMD target-table banks, one RAS
+  ring }`. `SoftCpu` owns at most four, allocated on first link or push. The
+  dispatcher selects the set for the launch's mode key before the launch and
+  lends its bank and ring pointers with the guard. Selection is a scan of at
+  most four keys per launch, not per edge. When a fifth mode appears, the
+  least recently launched set is evicted: its occupied records are unlinked
+  and its ring cleared *before* it is rebound to the new key. Blocks and
+  their words are untouched by that; they carry their own key.
+- A pending link request (a `chain_site` or a table-link request) records
+  the mode key it was taken under and is honoured only by a launch of that
+  key. An interrupt delivered to a handler at the very RIP the predecessor
+  flowed to must not link a user block's word to the kernel-keyed block.
+- Translated code gains **no** compare for the mode: the bank and ring it
+  was lent are the launch mode's, and the tag stays the full RIP. A64 is
+  unaffected: its table has no mode sets and `O`, layout and index are as in
+  section 1.
+
+**Invariant M.** The mode key is constant from a launch to its exit. Every
+instruction or event that can change `tlb_tag_bits` returns to the
+dispatcher before another block runs: CPL changes only in machine delivery
+(`SYSCALL`, interrupt, exception) and in `SYSRET`/`IRETQ`, which are
+sensitive exits; `STAC` and `CLAC` are sensitive exits
+(`src/decode.rs:314-315`, `src/privileged.rs:1055-1068`); a block ending in
+`POPF` returns to the dispatcher (`src/emit.rs:142-147`); CR0, CR4 and EFER
+writes are sensitive exits. The dispatcher recomputes the key at every entry
+(`sync_tlb_tag_bits`, `src/cpu.rs:745`).
+
+**The generation.** `ChainGeneration` becomes
+`(context identity, domain code epoch, TLB flush generation, block limits)`.
+It is a property of the context that sits in the CPU, read at dispatcher
+entry, where it is read today (`src/cpu.rs:786-797`).
+
+*Context identity* is new: a nonzero `u64` taken from a process-wide counter
+in `SoftCpuContext::new`, held in a private field with no setter, never
+reused. `SoftCpuContext` is not `Clone`. Replacing or swapping a context
+moves the identity with it, together with the TLB and seat it vouches for,
+which are `pub(crate)` and cannot be exchanged separately.
+
+| State | Meaning |
+|---|---|
+| `Unbound` | No link exists: a new CPU, or after `invalidate_translated_blocks`. |
+| `Bound(g)` | Every linked word and occupied record was validated under generation `g`. |
+
+| Transition | Where | Owner | Action |
+|---|---|---|---|
+| `Unbound → Bound(g)` | dispatcher entry | `SoftCpu` | record `g`; nothing to drop |
+| `Bound(g) → Bound(g)` | dispatcher entry, observed `g' == g` | `SoftCpu` | none: one tuple compare, no write |
+| `Bound(g) → Bound(g')` | dispatcher entry, observed `g' != g` | `SoftCpu` | **drop**: unlink every linked word (`chain_linked`), unlink the occupied records of every set, count `link_drops` by the component that moved; if the identity moved, also clear every ring. All before lookup, so before any translated code runs. |
+| `Bound(g) → Unbound` | `invalidate_translated_blocks`, CPU drop | `SoftCpu` | existing: unlink all, clear the cache; plus clear every set |
+| block death | `BlockChain::drop` | the block | existing: release its words, `unlink_if` the records naming it; plus clear its set's ring first |
+
+There is no other transition. In particular **park, unpark, HLT, a kick,
+`context_mut`, and the delivery of a syscall, exception or interrupt are not
+transitions.** The compare runs once per launch in the dispatcher.
+Translated code carries no generation compare, because nothing can move the
+generation inside a launch without ending it: this CPU's code write cuts the
+chain's fuel (`cut_chain_on_code_write`); a peer's write or shootdown is
+served at this CPU's next block-entry safe point, at most `CHAIN_QUANTUM`
+blocks later (see "Invalidation"); a context cannot be replaced inside a run
+guard (`RunningContext`). The per-edge checks stay the two the design already
+has: the full-width tag or `rva` compare, and the SIMD class of a linked
+return word.
+
+**Which events move the generation, and why each is necessary.**
+
+| Component | Moves when | Why links must go |
+|---|---|---|
+| context identity | Another `SoftCpuContext` object sits in this CPU: a parked context was replaced or swapped, or a context migrated here from another CPU. | The links were validated through the previous context's TLB and seat. The newcomer's counters can equal the old ones numerically (two fresh contexts of one domain both read flush generation 0 and the same code epoch) while its CR3 maps other code at the same RIP. |
+| code epoch | A guest write to, or clear of, a code frame anywhere in the invalidation domain; `exec` or COW replacing code frames. | A linked entry's host code translates bytes that are no longer there. |
+| TLB flush generation | `flush_all`: any CR3 write, a paging-relevant CR0, CR4 or EFER write, a retirement or shootdown served at this seat (one owed while it was parked is served at its next block entry, before the generation is read), the carrier's `refresh_memory`. `evict_va` / `evict_range`: `INVLPG`, unmap, `mprotect`. | The VA's frame or its execute permission may have changed. This is the event after which the TLB itself may no longer be trusted. |
+| block limits | The embedder changes `max_block_insns` / `max_block_span`. | Existing: a link names a block built under other limits. |
+
+**Why these are sufficient.** A link to successor `S`, made in mode `M` under
+`g = (i, e, f, l)`, is sound while five things hold. Each has exactly one
+guard.
+
+1. *`S`'s code bytes are unchanged.* Any change moves `e`.
+2. *`S`'s pages still map to the same frames and are executable in mode `M`.*
+   The guest's page tables decide this for a fixed mode. A change that
+   tightens a mapping takes effect only once the guest invalidates it, as on
+   hardware, and every invalidation moves `f`; a root change always flushes.
+   A link is therefore exactly as fresh as the TLB entry that validated it.
+   An embedder that edits `cr3` or a paging bit through `context_mut`
+   without the flush its setter performs has already made the TLB stale;
+   links add no new exposure.
+3. *The mode is `M`.* The block key and the set selection, with Invariant M.
+   This covers the fields `context_mut` edits on a delivery: CPL and flags
+   select another key; RIP, RSP and the registers are not link inputs (a
+   pending link is honoured only when the next launch's RIP and mode key
+   equal the ones it recorded).
+4. *The TLB and seat that vouched are the ones in the CPU.* `i`. With the
+   same identity they are the same objects, so equal `e` and `f` mean no
+   write and no flush since the link was made. A context that left for
+   another CPU and came back unchanged in `(i, e, f)` saw neither, so its
+   old CPU's links still hold.
+5. *`S`'s host code and words are live.* Not a generation matter: block
+   death revokes synchronously, before reuse (unchanged).
+
+**Park, migrate, retire.** Parking a seat changes nothing a link depends on.
+What parking *permits* is a retirement the seat serves when it next enters,
+which moves `e` or `f`, and an external `&mut SoftCpuContext`, through which
+a context can be replaced, which moves `i`. Both are seen by the compare at
+the next entry. Dropping links at the park edge itself would be unnecessary
+(an unchanged tuple proves nothing happened) and costly: `HLT` parks the
+seat on every guest idle (`src/machine.rs:563`), and `SoftCpu::step_block`
+parks after every block. A migration is the identity row, on both CPUs: the
+predictor stays with each `SoftCpu` and each sees a new identity. A guest
+task that moves between vCPUs is the guest kernel loading CR3 on the
+destination, a flush there. Retiring translations is `Unbound`; retiring a
+block is block death.
+
+**P0-1 and P0-2 still hold.** SIMD: the per-use class check on a linked
+return word and the per-SIMD-class bank are untouched; a set holds both
+banks, and mode selection is orthogonal to class. Parked-context ownership:
+the predictor still lives on `SoftCpu`, is lent only for a guarded launch
+and never travels with a context; a replaced context is still cleared before
+the next launch, now by the identity compare instead of by `context_mut`.
+
+**Cost of the remaining drops.** A drop costs the links made since the last
+drop, and each hot edge then relinks through the dispatcher once. After this
+change drops happen on CR3 writes (guest context switches), `INVLPG`/unmap/
+`mprotect`, code writes, and context replacement. `evict_va` moves the flush
+generation for any VA, including a data page (`carrick-softmmu/src/tlb.rs:365`),
+so an `INVLPG`-per-fault row still drops per fault. That is a real
+page-table invalidation and stays correct; whether it is frequent enough to
+filter by executable page is decided by the `link_drops` cause split on the
+demand-fault row below (follow-up, not part of this design's claim).
 
 ### Exit and fuel state machine
 
@@ -300,15 +475,19 @@ target's bank.
 
 ### Invalidation
 
-Every row reuses an existing trigger; the new state is cleared where words
-already are.
+Every row but the context-identity and mode rows reuses an existing
+trigger; the new state is cleared where words already are. "Unlink-all"
+walks occupied lists.
 
 | Event | Trigger today | Target table | RAS |
 |---|---|---|---|
 | Guest write to a code frame by this CPU | helper `cut_chain_on_code_write` zeroes fuel; code epoch moves | chain leaves at the next edge (every new edge takes fuel); next dispatcher entry unlinks all | words unlinked with the rest |
 | Peer CPU's code write | code epoch, seen at this CPU's next dispatcher entry | unlink-all there | same |
 | Unmap, `mprotect` dropping exec, CR3/`exec`/COW of code | TLB `flush_generation` / code epoch move; retirement served at block entry | unlink-all | same |
-| CPL, SMAP, AC change | TLB tag bits in the generation | unlink-all | same |
+| Context replaced or migrated | context identity in the generation (new) | unlink-all in every set | words unlinked, **every ring cleared** |
+| CPL, AC, or a WP/SMEP/SMAP/NXE change | the mode key selects the block key and the predictor set (was: tag bits in the generation, an unlink-all) | **nothing dropped**; another set is selected at the next launch | same; another ring |
+| Fifth distinct mode key | least recently launched set evicted | that set's occupied records unlinked before rebinding | that set's ring cleared before rebinding |
+| Syscall, exception, interrupt delivery; any `context_mut`; park, unpark, HLT | none | nothing | nothing |
 | Block eviction, replacement, `clear` | `BlockChain::drop` | `unlink_if` on the records naming it | words released, **RAS cleared** |
 | Kick, interrupt, timer | attention word, fuel ≤ `CHAIN_QUANTUM` | every new edge runs the same tail | same |
 | `CARRICK_SOFT_JIT_CHAIN=0` | no chained exits emitted | no probes emitted | no pushes emitted |
@@ -351,7 +530,7 @@ translation validity:
   oldest entries; the deep returns may miss and take the table. An equal
   surviving entry still obeys Invariant R.
 - **CET shadow stacks:** the soft x86 CPU profile does not advertise CET;
-  slice 3 adds an assertion that `CPUID.(7,0):ECX[7]` is clear, so a future
+  slice 4 adds an assertion that `CPUID.(7,0):ECX[7]` is clear, so a future
   profile that sets it must revisit `RET`.
 
 ### Why guest-visible semantics cannot change
@@ -381,7 +560,10 @@ translation validity:
 `cflow_resolutions`, `translations`) plus new ones, written by
 `SoftCpuBackend`'s drop like the existing ones: `cflow_returns`,
 `cflow_indirect_jumps`, `cflow_indirect_calls` (resolver exits by kind),
-`ras_hits`, `ras_misses`, `table_hits`, `table_misses`. On A64:
+`ras_hits`, `ras_misses`, `table_hits`, `table_misses`, `linked_entries`,
+`link_drops` (generation moves that dropped at least one link, also split
+by the component that moved: identity, code, tlb, limits; on main the mode
+is counted as its own component) and `predictor_set_evictions`. On A64:
 `table_hits`/`table_misses` from the shared table.
 
 **Rows.** CPython compute (json + re loop),
@@ -400,7 +582,7 @@ actual existing `CARRICK_SOFT_AARCH64_CHAIN=0` for an all-chain control; the
 x86 setting does not affect it. The table move itself is a before/after A64
 differential, with the same chain setting on both sides. A separate x86
 **table-only** control disables RAS while retaining table probes, to measure
-the RAS contribution in slice 5. Instrumented census runs are separate from
+the RAS contribution in slice 6. Instrumented census runs are separate from
 wall-time pairs. Correctness under load uses `CARRICK_ALLOW_LOAD=1`; any
 performance result without paired same-host Docker denominators only
 *suggests* improvement.
@@ -429,6 +611,14 @@ state and retired-block counts.
 | collision checks full tag | train two distinct targets with the same x86 table index, then `longjmp` across frames and branch to each; assert both distinct results | omit the full-width tag compare |
 | scalar/SIMD reuse is safe | warm one call-site return word via a SIMD return, then execute a scalar return to the same PC and back; assert the continuation's XMM value and exact launch class, reverse the order too | omit the per-use class check |
 | parked context cannot carry predictor authority | park CPU A, exchange its context with CPU B, evict A's call block and reuse its word, resume both; assert no foreign-word hit and exact result | put RAS in exchangeable context or omit clear-before-reuse |
+| a replaced context drops every link, even with equal counters | warm a direct word, a table record and a RAS word on CPU A; park; `mem::swap` in a fresh context of the same domain whose CR3 maps other code at the same VAs; **assert the code epoch, flush generation and limits are numerically equal** to the old ones; resume: the new code runs, `link_drops{identity} == 1` | drop the identity from the generation; separately, skip the ring clear on an identity move |
+| an unchanged context keeps its links (refusal has a negative) | same warm-up; park, take `context_mut`, edit RIP/RSP/GPRs as a delivery does, swap the context out and back in unchanged, resume: exact result, `link_drops == 0`, hits continue | drop on `context_mut`, or drop on park |
+| warmed hits survive a syscall, a timer interrupt and an exception | through `SoftMachine`: warm a call/return pair and an indirect jump at CPL3; then per iteration take a `SYSCALL`/`SYSRET` round trip, an accepted APIC timer interrupt with `IRETQ`, and a `#UD` handled and resumed, in separate runs; assert `ras_hits` and `table_hits` advance every iteration, and `chain_unlink_count`, `link_drops` and `linked_entries` do not move after warm-up | clear in `context_mut`; put the tag bits back in the generation; drop on park, one at a time |
+| a link made in one mode is not followed in another | SMEP off; `P` on a user page, `S` on a supervisor page; at CPL0 warm `P → S` three ways (direct word, table record, return word); then run `P` at CPL3: each takes a fetch `#PF` at `S` with exact RIP, CR2 and error code, identical to the opt-out | key blocks without the mode; select the set without the mode; one site at a time |
+| a pending link is bound to its mode | a CPL3 block exits plainly toward VA `X`; an interrupt is delivered whose handler is at `X`; later run the CPL3 block again: it reaches the CPL3-keyed block at `X`, and its word was not linked by the CPL0 launch | omit the mode key on the pending request |
+| the mode key cannot change inside a launch | blocks ending in `STAC`, `CLAC`, `POPF` (AC flipped) and a CR4.SMAP write, each inside a warmed chain: the next block is a new launch under the new key (launch count and selected set asserted) | let each of the four chain, one at a time |
+| an evicted predictor set is empty when rebound | warm the CPL0 set as in the mode row; cycle four further mode keys so it is evicted and its storage rebound to CPL3; the CPL3 indirect jump and return to `S` fault as above | rebind without unlinking the records; without clearing the ring |
+| limits remain a generation component | warm a link, change `max_block_insns` between launches, assert the link is dropped and the result exact | drop limits from the generation |
 | cold miss, refused hit, taken hit account exactly | after a successful direct chained edge, execute a cold indirect miss, a fuel-refused warm hit, then a taken hit in separate runs; distinct exit instructions, exact owner and retired counts | encode pending table link as `chain_site` or subtract on miss |
 | resolver value owns a changed operand | change a RAM indirect operand between speculative read and resolver read; assert the resolver's target is linked and subsequent execution reaches it | link speculative T |
 | MMIO read happens once | single-page xAPIC operand and split RAM/MMIO operand for JMP/CALL; compare device events, timer state and result with opt-out | allow speculative device read before resolver |
@@ -465,6 +655,36 @@ run; no green row remains report-only. The CPython rows receive enforcing
 bounds only after paired measurements establish a defensible ceiling and
 headroom.
 
+**No flush per exit.** Three more unit-sized fixtures run under
+`carrick run --vcpu soft` beside `fib` and `switch`. Each is a warmed loop
+whose body is a direct call, an indirect call and their returns around one
+exit, run until it has taken E exits. The census gate gains
+`--max-work-count <counter>=<n>` for absolute bounds.
+
+| Fixture | The exit, E times | Enforcing bounds |
+|---|---|---|
+| `syscall-loop` | `getpid` (CPL3 → CPL0 → CPL3), E = 100 000 | `link_drops ≤ 100`, `linked_entries ≤ 2 000`, and `cflow_resolutions ≤ 1 %` of `blocks` |
+| `fault-loop` | `ud2` to a `SIGILL` handler that skips it (exception, signal delivery, `rt_sigreturn`; no mapping changes), E = 100 000 | the same three |
+| `timer-loop` | an `ITIMER_REAL` signal with a counting handler, no exit in the body, E = 10 000 | `link_drops ≤ 100`, `linked_entries ≤ 2 000` |
+
+The counts are allowances for start-up and warm-up, far below E: they say
+the cost does not scale with the number of exits. After warm-up an exit
+drops no link and relinks none. On main `link_drops` is about 2 E on each
+row (two generation moves per CPL round trip; read from the code, the slice
+records the measured value), and `cflow_resolutions` is red until returns
+and indirect calls hit. Mutants, each turning the rows red: drop links in
+`context_mut`; put the tag bits back in the generation; drop links on park.
+The `link_drops` and `linked_entries` bounds become enforcing in the slice
+that moves the mode into the key (slice 3 below); the `cflow_resolutions`
+bound in slices 4-5.
+
+A fourth fixture, `demand-fault-loop` (touch a fresh page per iteration,
+`munmap` every 64), is **report-only and makes no claim**: it publishes
+`link_drops` split by component so the executable-page filter question
+above is decided on numbers. The duplicate-translation cost of mode-keyed
+blocks is reported the same way: `translations` on every census row, base
+against head, with the paired A/B.
+
 Load: the kick, interrupt and peer-write witnesses run 10 of 10 under
 `CARRICK_ALLOW_LOAD=1` before review.
 
@@ -474,28 +694,39 @@ Each is one PR against `main`, `Seam: C2`, "Part of #3863".
 
 1. **Census classes and the share gate.** New x86 work counters, the
    `--max-work-share` option, the red cost fixture (expected-red until slice
-   3; landed with the gate in report-only mode, no new exclusion). Soft x86
+   4; landed with the gate in report-only mode, no new exclusion). Soft x86
    and soft A64 (counters only).
 2. **Move `LinkBank` into `carrick-softmmu` as `TargetTable`.** Pure
    consolidation: A64's `LinkBank` and `NativeLink` are deleted, A64 uses the
    shared type, layout pinned by literals, seal and compile-fail doctests;
    the table's unit tests live in `carrick-softmmu`. Reaches soft A64 now and
    is the only table soft x86 will use. Witnessed on hosted arm64.
-3. **x86 `RET` through the RAS and the table.** Direct calls push; returns
-   probe. The correctness rows for returns, the dead-call-block row, the
-   kick row, `CARRICK_SOFT_JIT_INDIRECT=0`. Any return-specific cost bound
-   that turns green becomes enforcing here, with red and green evidence.
-4. **x86 `JMP r/m64` and `CALL r/m64` through the table.** Indirect calls
+3. **Context generation: mode in the block key, identity in the
+   generation.** No predictor yet; this is the landed direct chaining. The
+   block key gains the mode key, the generation loses the tag bits and
+   gains the context identity, pending links carry their mode.
+   `context_mut` is untouched. Rows: replaced context, unchanged context,
+   mode (direct word), pending link, Invariant M, limits, and "survives a
+   syscall, timer and exception" for direct words. The `link_drops` and
+   `linked_entries` bounds of `syscall-loop`, `fault-loop` and `timer-loop`
+   go red → green and become enforcing here. Soft x86 only: A64's table has
+   no CPL-keyed generation.
+4. **x86 `RET` through the RAS and the table.** Direct calls push; returns
+   probe. Predictor sets. The correctness rows for returns, the
+   dead-call-block row, the kick row, the set-eviction row,
+   `CARRICK_SOFT_JIT_INDIRECT=0`. Any return-specific cost bound that turns
+   green becomes enforcing here, with red and green evidence.
+5. **x86 `JMP r/m64` and `CALL r/m64` through the table.** Indirect calls
    push; the dispatcher pushes on a resolver call. The `longjmp`, SMC, unmap
    and `switch` rows. Each remaining cost bound becomes enforcing here when
    it first turns green, with red and green evidence.
-5. **Measure and decide the RAS.** The paired A/B on the rows above. If the
+6. **Measure and decide the RAS.** The paired A/B on the rows above. If the
    RAS does not beat the table alone, delete it; if it does and A64's 64
    records collide on the same rows, port the RAS to A64 through the shared
    type (`BL`/`BLR` push, `RET` probes it first).
 
-Backends reached: soft x86 (slices 1, 3, 4), soft AArch64 (slices 1, 2, and
-5 if measured). KVM, HVF, bhyve and NVMM run guest code natively and have no
+Backends reached: soft x86 (slices 1, 3, 4, 5), soft AArch64 (slices 1, 2, and
+6 if measured). KVM, HVF, bhyve and NVMM run guest code natively and have no
 translated branches.
 
 ## Reversible choices
@@ -513,3 +744,20 @@ translated branches.
   committing in translated code and exiting `CONTINUE`; the resolver stays
   the only place a non-canonical target or a fault is decided off the hit
   path.
+- The mode is a block-key and predictor-set key, not a generation
+  component. Alternatives: keep it in the generation (rejected: a drop per
+  CPL change, so per syscall); fold the mode into the record tag as
+  `RIP + (mode << 48)` and into `rva` (rejected: a non-canonical `T` can
+  then alias a canonical tag of another mode, and a flag-free canonical
+  check needs BMI2); key only on the execute-relevant bits (CPL3, SMEP,
+  NXE), so `STAC`/`CLAC` regions share blocks (deferred: it changes what
+  "validated through the TLB" means; taken up if `translations` shows the
+  AC duplicates matter).
+- Four predictor sets with least-recently-launched eviction. Steady state
+  needs three (user, kernel, kernel with AC); boot passes through a few
+  more while it enables NXE, WP, SMEP and SMAP.
+- The generation is compared once per launch and links are dropped eagerly
+  from occupied lists. Alternative: stamp each record and word with an
+  epoch and compare per edge, making a drop O(1) (rejected: one more load
+  and compare on every edge to catch an event that cannot happen inside a
+  launch).
