@@ -1984,6 +1984,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 progress: carrick_core::Served::Idle,
                 result: SyscallResult::new(0),
             }),
+            NativeResume::NoPending => {
+                if let Some(outcome) = self.resume_pending_lifecycle() {
+                    return Ok(outcome);
+                }
+                self.cancel_owner_wait()
+                    .map_err(|_| NativeProcessError::Quarantined)
+            }
             _ => Err(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::ServiceOutcome,
             )),
