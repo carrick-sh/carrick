@@ -3529,3 +3529,56 @@ fn stalled(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod terminal_owner_tests {
+    use std::path::Path;
+
+    use carrick_abi::LINUX_SIGKILL;
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    use super::{GuestDeathSignal, GuestTerminal, RootDriverStop, SoftTerminalOwner, execute_root};
+
+    #[test]
+    fn soft_a64_terminal_owner_idle_receipt_carries_sigkill() {
+        let rootfs = tempfile::tempdir().expect("create the SIGKILL fixture rootfs");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../carrick-cli/tests/fixtures/a64_terminal_owner_sigkill.c");
+        let binary = rootfs.path().join("terminal_sigkill");
+        let compile = std::process::Command::new("cc")
+            .args(["-nostdlib", "-static", "-no-pie", "-o"])
+            .arg(&binary)
+            .arg(source)
+            .output()
+            .expect("compile the soft A64 SIGKILL fixture");
+        assert!(
+            compile.status.success(),
+            "SIGKILL fixture compilation failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let elf = std::fs::read(binary).expect("read the SIGKILL fixture ELF");
+        let el1 = std::env::var_os("CARRICK_A64_ELF")
+            .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+        let mut config = SoftSingleProcessConfig::new(&elf, "/terminal_sigkill");
+        config.rootfs_dir = Some(rootfs.path());
+        config.el1_elf_override = el1.as_deref();
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (run, metrics, terminal) = execute_root(&config, RootDriverStop::default(), None)
+            .expect("the SIGKILL fixture must finish through the production root driver");
+        assert_eq!(
+            terminal,
+            GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
+            "the idle root exit must publish a signal-9 terminal"
+        );
+        assert_eq!(
+            run.terminal_owner,
+            Some(SoftTerminalOwner::IdleRootExit),
+            "the idle root exit must reach the thread that takes the receipt"
+        );
+        assert!(
+            metrics.executor_entries > 0,
+            "the SIGKILL fixture must enter the shared executor"
+        );
+    }
+}
