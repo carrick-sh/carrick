@@ -466,6 +466,7 @@ where
                 );
                 return Err(error);
             }
+            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
             Err(NextError::IdleNoProgress { before, after }) => {
                 return Err(format!(
                     "physical idle guest exit made no settlement progress: before={before:?} after={after:?}"
@@ -1714,6 +1715,7 @@ enum NextError {
     Queue(carrick_kernel::kernel::RunQueueError),
     Fatal(String),
     CarrierClosing,
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     IdleNoProgress {
         before: IdleSettlementPhase,
         after: IdleSettlementPhase,
@@ -1876,36 +1878,9 @@ fn next_runnable<F: PersistentExecutor>(
             let waited = backend.wait_in_guest();
             backend.disarm_guest_idle();
             drop(idle_wait);
-            let mut waited = waited.map_err(NextError::from_idle_error)?;
-            while let GuestIdleExit::OwedKick(owed) = waited {
-                // Keep the exact physical lease. Every turn enters the
-                // guest once, then the issuer reads its stopped words.
-                // No host run-queue probe occurs until the issuer proves
-                // vacancy. The first occupied verdict queued KICK; an
-                // installed-space-only verdict does not queue it again.
-                let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
-                backend
-                    .arm_guest_idle()
-                    .map_err(NextError::from_idle_error)?;
-                let reentered = backend.wait_in_guest();
-                backend.disarm_guest_idle();
-                drop(reentry_wait);
-                waited = reentered.map_err(NextError::from_idle_error)?;
-                match &waited {
-                    GuestIdleExit::OwedKick(next) if !owed.phase().advances_to(next.phase()) => {
-                        return Err(NextError::IdleNoProgress {
-                            before: owed.phase(),
-                            after: next.phase(),
-                        });
-                    }
-                    GuestIdleExit::OwedKick(_) | GuestIdleExit::Idle(_) => {}
-                    _ => {
-                        return Err(NextError::Fatal(
-                            "physical idle guest reentry left before slot settlement".into(),
-                        ));
-                    }
-                }
-            }
+            let waited = waited.map_err(NextError::from_idle_error)?;
+            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+            let waited = settle_owed_guest_idle(backend, kick, waited)?;
             match waited {
                 GuestIdleExit::DeferEntry(wait) => {
                     return wait_for_idle_admission(wait, kick, || {
@@ -1927,6 +1902,7 @@ fn next_runnable<F: PersistentExecutor>(
                     return Ok(None);
                 }
                 GuestIdleExit::Unsupported => {}
+                #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
                 GuestIdleExit::OwedKick(_) => {
                     return Err(NextError::Fatal(
                         "physical idle lane leaked an owed KICK past reentry".into(),
@@ -1991,10 +1967,47 @@ fn next_runnable<F: PersistentExecutor>(
             Ok(None)
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
+        #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
         GuestIdleExit::OwedKick(_) => Err(NextError::Fatal(
             "zone idle lane returned a physical owed KICK".into(),
         )),
     }
+}
+
+/// Keep the same physical lease until the CPL0 guest scheduler has cleared
+/// both occupancy words. Each iteration performs one armed guest entry and
+/// observes one real exit; the phase must advance before another entry.
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+fn settle_owed_guest_idle<F: PersistentExecutor>(
+    backend: &mut F,
+    kick: &WorkerKick,
+    mut waited: GuestIdleExit,
+) -> Result<GuestIdleExit, NextError> {
+    while let GuestIdleExit::OwedKick(owed) = waited {
+        let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
+        backend
+            .arm_guest_idle()
+            .map_err(NextError::from_idle_error)?;
+        let reentered = backend.wait_in_guest();
+        backend.disarm_guest_idle();
+        drop(reentry_wait);
+        waited = reentered.map_err(NextError::from_idle_error)?;
+        match &waited {
+            GuestIdleExit::OwedKick(next) if !owed.phase().advances_to(next.phase()) => {
+                return Err(NextError::IdleNoProgress {
+                    before: owed.phase(),
+                    after: next.phase(),
+                });
+            }
+            GuestIdleExit::OwedKick(_) | GuestIdleExit::Idle(_) => {}
+            _ => {
+                return Err(NextError::Fatal(
+                    "physical idle guest reentry left before slot settlement".into(),
+                ));
+            }
+        }
+    }
+    Ok(waited)
 }
 
 fn wait_for_idle_admission(
