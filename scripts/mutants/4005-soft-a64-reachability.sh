@@ -22,7 +22,7 @@ sudo bpftrace -l "usdt:$binary:carrick:soft*" > "$root/list"
 [ -s "$root/list" ] || { echo 'reachability: USDT probe absent' >&2; exit 1; }
 
 printf -v command '%q ' "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" --summary-out "$root/summary.json" -- /close_worker
-probe='usdt:'"$binary"':carrick:soft* { printf("retire phase=%d tid=%d closing=%d status=%d\n", arg0, arg1, arg2, arg3); }'
+probe='usdt:'"$binary"':carrick:soft* { printf("retire phase=%d tid=%d closing=%d status=%d\n", arg0 & 15, (arg0 >> 16) & 4294967295, (arg0 >> 4) & 1, (arg0 >> 8) & 255); }'
 set +e
 sudo CARRICK_RUN_ID="4005-reachability-$$" timeout 90 bpftrace -q -e "$probe" -c "$command" > "$root/probes.log" 2> "$root/trace.err"
 trace_status=$?

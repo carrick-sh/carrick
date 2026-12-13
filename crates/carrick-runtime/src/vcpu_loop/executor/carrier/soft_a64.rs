@@ -1588,17 +1588,17 @@ impl SoftA64ExitService {
         let observed_epoch = context.kernel().reservation_epoch();
         match context.kernel().exit_thread(context, None) {
             Ok(_) => {
+                Self::clear_and_wake_child_tid(lane, binding, context)?;
+                lane.seat_mut()
+                    .engine_mut()?
+                    .discard_terminal_syscall_continuation()?;
+                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 carrick_observability::probes::soft_a64_thread_retire(
                     1,
                     tid,
                     closing,
                     status.code(),
                 );
-                Self::clear_and_wake_child_tid(lane, binding, context)?;
-                lane.seat_mut()
-                    .engine_mut()?
-                    .discard_terminal_syscall_continuation()?;
-                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
