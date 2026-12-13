@@ -1182,7 +1182,6 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         let saved = X86ArchContext::capture(stopped_binding, &image, resume)?;
         self.io.write_image(&self.neutral)?;
         audit_image(&self.io.read_image()?, &self.neutral)?;
-        self.stops.publish_vacant(&CPL0_STOP_SEAL);
         self.custody = Custody::Idle;
         if let Some(debug) = &self.debug {
             debug.image(&self.neutral);
@@ -1256,7 +1255,6 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
         self.io.write_image(&self.neutral)?;
         audit_image(&self.io.read_image()?, &self.neutral)?;
-        self.stops.publish_vacant(&CPL0_STOP_SEAL);
         self.custody = Custody::Idle;
         if let Some(debug) = &self.debug {
             debug.image(&self.neutral);
@@ -1751,6 +1749,36 @@ pub(crate) mod tests {
             .expect("a kicked child keeps its issued binding during detach");
         assert_eq!(detached.binding(), child.binding());
         cpu.audit_idle().expect("detached CPU is neutral");
+    }
+
+    /// A fixture's kick entry is a real guest entry (#4048): it publishes
+    /// its own stop, later than any stop before it, so a receipt held across
+    /// it is stale. A load alone publishes no stop.
+    #[test]
+    fn fixture_kick_entry_publishes_its_own_stop() {
+        use carrick_hal::carrier::stop::IssueRefusal;
+        let root = context(1);
+        let mut cpu = CarrierCpu::new(ChildRetireIo {
+            arm: carrick_hal::ArmCell::new(),
+            image: root.hardware_image(),
+            child_image: root.hardware_image(),
+            port: 0,
+        })
+        .unwrap();
+        let task = root.binding().task();
+        cpu.load(root).unwrap();
+        assert_eq!(cpu.stops.issuable(), Err(IssueRefusal::NotStopped));
+        assert_eq!(
+            cpu.fixture_run_until_kick(task).unwrap(),
+            CarrierRunExit::Kick
+        );
+        let first = cpu.stops.issuable().expect("the kick entry's stop");
+        assert_eq!(
+            cpu.fixture_run_until_kick(task).unwrap(),
+            CarrierRunExit::Kick
+        );
+        let second = cpu.stops.issuable().expect("the second entry's stop");
+        assert!(second > first, "each entry publishes a later stop");
     }
 
     /// #2962: CPL0 still stands on a child's root after the host served that
