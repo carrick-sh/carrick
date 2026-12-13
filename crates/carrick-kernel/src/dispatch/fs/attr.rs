@@ -592,8 +592,8 @@ impl<'a> FsView<'a> {
                 .flatten()
                 .ok_or(LINUX_EBADF)?;
             return match current.layer_fd() {
-                carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(upper) => {
-                    apply(upper).map(Some)
+                carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(_upper) => {
+                    Err(LINUX_EBADF)
                 }
                 carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => Err(LINUX_EBADF),
             };
