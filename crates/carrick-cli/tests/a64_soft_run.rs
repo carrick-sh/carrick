@@ -552,6 +552,29 @@ fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
 }
 
 #[test]
+fn soft_run_terminal_owner_refuses_a_running_root_on_a_futex_wait() {
+    let rootfs = fixture_rootfs("a64_terminal_owner_non_object.c", "terminal_non_object");
+    let refusal = std::panic::catch_unwind(|| {
+        soft_run_bounded_with_release(
+            rootfs.path(),
+            "/terminal_non_object",
+            THREAD_RUN_BOUND,
+            true,
+        )
+    })
+    .expect_err("a root futex park must not release the SIGKILL worker");
+    let message = refusal
+        .downcast_ref::<String>()
+        .expect("the refusal includes its diagnostic report");
+    assert!(
+        message.contains("root read wait evidence: ZoneParkedFutexWait")
+            && message.contains("root thread")
+            && message.contains(": Running"),
+        "the refusal must observe a Running root parked on a futex: {message}"
+    );
+}
+
+#[test]
 fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
     let _ = assert_terminal_status("a64_terminal_owner_exit_group.c", "terminal_exit_group", 42);
 }
