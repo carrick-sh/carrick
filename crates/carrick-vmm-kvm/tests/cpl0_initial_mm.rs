@@ -6555,8 +6555,8 @@ struct IdleProofTrace {
     slot: String,
     zone_present: Option<bool>,
     accepted: Option<bool>,
-    current: Option<carrick_sched_core::RecordId>,
-    installed: u64,
+    current_present: Option<bool>,
+    installed: Option<u64>,
 }
 
 impl tracing::field::Visit for IdleProofTrace {
@@ -6564,7 +6564,14 @@ impl tracing::field::Visit for IdleProofTrace {
         match field.name() {
             "zone_present" => self.zone_present = Some(value),
             "accepted" => self.accepted = Some(value),
+            "current_present" => self.current_present = Some(value),
             _ => {}
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "installed" {
+            self.installed = Some(value);
         }
     }
 
@@ -6578,8 +6585,6 @@ impl tracing::field::Visit for IdleProofTrace {
 struct IdleProofTraces {
     events: std::sync::Arc<std::sync::Mutex<Vec<IdleProofTrace>>>,
     kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    slot_state:
-        std::sync::Arc<dyn Fn() -> (Option<carrick_sched_core::RecordId>, u64) + Send + Sync>,
 }
 
 impl tracing::Subscriber for IdleProofTraces {
@@ -6601,7 +6606,6 @@ impl tracing::Subscriber for IdleProofTraces {
         }
         let mut observed = IdleProofTrace::default();
         event.record(&mut observed);
-        (observed.current, observed.installed) = (self.slot_state)();
         self.events
             .lock()
             .expect("idle proof events")
@@ -6657,13 +6661,9 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
     });
     let kicked = Arc::new(AtomicBool::new(false));
     let proof_events = Arc::new(Mutex::new(Vec::new()));
-    let trace_slot_state: Arc<
-        dyn Fn() -> (Option<carrick_sched_core::RecordId>, u64) + Send + Sync,
-    > = slot_state.clone();
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
         kicked: Arc::clone(&kicked),
-        slot_state: trace_slot_state,
     })
     .expect("one bounded child tracing subscriber");
     let (kick_tx, kick_rx) = mpsc::sync_channel(1);
@@ -6722,9 +6722,19 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
             .iter()
             .filter(|event| event.accepted == Some(true))
             .all(|event| {
-                event.slot != "None" && event.current.is_none() && event.installed == 0
+                event.slot != "None"
+                    && event.current_present == Some(false)
+                    && event.installed == Some(0)
             }),
         "the shared issuer admitted an idle slot without an authenticated vacant CPL0 slot: {admissions:?}"
+    );
+    assert!(
+        admissions
+            .iter()
+            .filter(|event| event.accepted == Some(false))
+            .count()
+            <= 1,
+        "one armed guest KICK reentry settles the occupied slot: {admissions:?}"
     );
 }
 
