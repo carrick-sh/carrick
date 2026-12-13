@@ -12,10 +12,6 @@
  *   spawns the worker and leaves by raw `exit(5)`. The worker joins root on
  *   the cleared word, so it is the last live member, then calls
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
- * MODE 4 (parked sibling of an idle-lane owner): root spawns the worker and
- *   blocks in `futex(FUTEX_WAIT)` on a word nobody wakes, so no host task
- *   stays loaded; the worker, entered from the zone, calls `exit_group(61)`
- *   without any host crossing of its own. Linux: exit status 61.
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
  * 95 the blocked read returned, 96 join failed, 98 the terminal call returned.
@@ -139,7 +135,6 @@ static __attribute__((noinline)) i64 read_into_page(int fd, char *buf, u64 len) 
 static int pipe_a[2];
 static volatile u32 root_tidword = 1;
 static volatile u32 worker_tidword = 1;
-static volatile u32 never_woken = 1;
 static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
@@ -160,10 +155,8 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         exit_group(96);
     }
     exit_group(77);
-#elif TERMINAL_OWNER_MODE == 4
-    exit_group(61);
 #else
-#error "TERMINAL_OWNER_MODE must be 1..4"
+#error "TERMINAL_OWNER_MODE must be 1..3"
 #endif
 }
 
@@ -210,13 +203,5 @@ void _start(void) {
         exit_group(92);
     }
     exit_thread(5);
-#else
-    if (spawn_worker() < 0) {
-        exit_group(92);
-    }
-    for (;;) {
-        /* futex(FUTEX_WAIT) on a word nobody changes or wakes. */
-        (void)sys4(98, (u64)&never_woken, 0, 1, 0);
-    }
 #endif
 }
