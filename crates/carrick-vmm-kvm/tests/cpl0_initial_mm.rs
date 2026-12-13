@@ -6468,10 +6468,73 @@ fn idle_lane_exit_budget_failure_completes_the_run() {
     }
 }
 
+#[derive(Debug, Default)]
+struct IdleProofTrace {
+    slot: String,
+    zone_present: Option<bool>,
+    accepted: Option<bool>,
+    current: Option<carrick_sched_core::RecordId>,
+    installed: u64,
+}
+
+impl tracing::field::Visit for IdleProofTrace {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        match field.name() {
+            "zone_present" => self.zone_present = Some(value),
+            "accepted" => self.accepted = Some(value),
+            _ => {}
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "slot" {
+            self.slot = format!("{value:?}");
+        }
+    }
+}
+
+struct IdleProofTraces {
+    events: std::sync::Arc<std::sync::Mutex<Vec<IdleProofTrace>>>,
+    kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    slot_state:
+        std::sync::Arc<dyn Fn() -> (Option<carrick_sched_core::RecordId>, u64) + Send + Sync>,
+}
+
+impl tracing::Subscriber for IdleProofTraces {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && metadata.target() == "carrick::idle_proof"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        if !self.kicked.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let mut observed = IdleProofTrace::default();
+        event.record(&mut observed);
+        (observed.current, observed.installed) = (self.slot_state)();
+        self.events
+            .lock()
+            .expect("idle proof events")
+            .push(observed);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
 /// #925: a real KVM kick of the idle peer while its physical slot still has
-/// a switched native record must settle that slot before the next entry.
-/// The admission observer only reads the retained zone; the production pool
-/// still owns the arm, stop, and following load.
+/// a switched native record must settle that slot before the next host load.
+/// A read-only trace at the real shared issuer compares its input and verdict
+/// with the retained zone words; the production pool still owns arm and load.
 #[test]
 fn idle_kick_with_switched_native_record_settles_before_next_load() {
     use carrick_hal::VcpuKick;
@@ -6511,12 +6574,18 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         (zone.slot(slot).current(), zone.installed_space(slot))
     });
     let kicked = Arc::new(AtomicBool::new(false));
-    let after_kick = Arc::new(Mutex::new(Vec::new()));
+    let proof_events = Arc::new(Mutex::new(Vec::new()));
+    let trace_slot_state: Arc<
+        dyn Fn() -> (Option<carrick_sched_core::RecordId>, u64) + Send + Sync,
+    > = slot_state.clone();
+    tracing::subscriber::set_global_default(IdleProofTraces {
+        events: Arc::clone(&proof_events),
+        kicked: Arc::clone(&kicked),
+        slot_state: trace_slot_state,
+    })
+    .expect("one bounded child tracing subscriber");
     let (kick_tx, kick_rx) = mpsc::sync_channel(1);
     let kick_tx = Mutex::new(Some(kick_tx));
-    let observed = Arc::clone(&after_kick);
-    let sent = Arc::clone(&kicked);
-    let admission_slot_state = Arc::clone(&slot_state);
     carrier.fixture_observe_worker_admission(move |cpu, error| {
         if cpu != 1 || error.is_some() {
             return;
@@ -6524,12 +6593,6 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         if let Some(tx) = kick_tx.lock().expect("kick sender").take() {
             tx.send(carrick_vmm_kvm::KvmKickHandle::for_current_thread())
                 .expect("idle worker kick handle");
-        }
-        if sent.load(Ordering::Acquire) {
-            observed
-                .lock()
-                .expect("admission observations")
-                .push(admission_slot_state());
         }
     });
     let result = std::thread::scope(|scope| {
@@ -6561,14 +6624,23 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         occupied.0.is_some() && occupied.1 != 0,
         "real occupied slot: {occupied:?}"
     );
-    let admissions = after_kick.lock().expect("admission observations");
+    let admissions = proof_events.lock().expect("idle proof events");
     assert!(
         !admissions.is_empty(),
-        "kick must return to the production idle executor"
+        "kick must reach the production idle proof issuer"
     );
     assert!(
-        admissions[0].0.is_none() && admissions[0].1 == 0,
-        "first post-kick KVM admission reused an occupied slot: {admissions:?}"
+        admissions.iter().any(|event| event.accepted == Some(true)),
+        "the resumed idle peer never reached an admitted boundary: {admissions:?}"
+    );
+    assert!(
+        admissions
+            .iter()
+            .filter(|event| event.accepted == Some(true))
+            .all(|event| {
+                event.slot != "None" && event.current.is_none() && event.installed == 0
+            }),
+        "the shared issuer admitted an idle slot without an authenticated vacant CPL0 slot: {admissions:?}"
     );
 }
 

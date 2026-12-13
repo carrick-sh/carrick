@@ -953,7 +953,17 @@ impl SettledIdleSlot {
     /// Admit the idle exit of the executor leasing `slot` (`None`: it leases
     /// no zone slot) against the live zone tables.
     pub(crate) fn admit(slot: Option<carrick_el1_abi::SlotId>) -> Result<Self, UnsettledIdleSlot> {
-        Self::admit_in(carrick_kernel::el1_zone::zone(), slot)
+        let zone = carrick_kernel::el1_zone::zone();
+        let admitted = Self::admit_in(zone, slot);
+        #[cfg(feature = "carrier-pool-test-control")]
+        tracing::trace!(
+            target: "carrick::idle_proof",
+            slot = ?slot,
+            zone_present = zone.is_some(),
+            accepted = admitted.is_ok(),
+            "shared idle slot proof admission"
+        );
+        admitted
     }
 
     /// Retire an EL1-installed address space `space` on an idle `slot` whose
