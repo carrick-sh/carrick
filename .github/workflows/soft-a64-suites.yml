@@ -1,9 +1,19 @@
 name: Language suites
 
-# Runs one named language suite (go / cpython / node) — or an optional row
-# filter — through the selected backend (`kvm-x86`, `soft-x86`, or `soft-a64`)
-# on GitHub's hosted runners and uploads the #3535-format row table as an
-# artifact (#3568, #3691).
+# Runs language suites (`go`, `cpython`, `node`) across supported backends
+# (`kvm-x86`, `soft-x86`, `soft-a64`) on GitHub's hosted runners and uploads
+# the #3535-format row table as an artifact (#3568, #3691, #3991).
+#
+# Modes:
+# - `schedule` (nightly on main): runs all 9 `(backend × suite)` full
+#   populations, renders the #3948 population summary table (`carrick-xtask
+#   language-suites summarize`), and edits one marker comment on #3948 in place.
+# - `workflow_dispatch` (default): runs one named `(backend, suite)` — or an
+#   optional row filter — without touching #3948.
+# - `workflow_dispatch` with `summarize_run_ids`: summary-only known-answer
+#   mode; downloads `language-suites-*-results` from the named run IDs, renders
+#   the population table, and dry-runs comment matching against #3948 without
+#   mutating #3948.
 #
 # Oracle and separation rules (AGENTS.md, docs/conformance-testing.md):
 # - Native Docker oracle (`linux/amd64` for `kvm-x86`/`soft-x86`, `linux/arm64`
@@ -22,6 +32,10 @@ name: Language suites
 #     -f suite=<go|cpython|node> [-f rows=<csv>] [-f shards=<N>]
 
 on:
+  schedule:
+    # Nightly full-population suites on main (#3991), clear of ci.yml (07:00 UTC)
+    # and kernel-runtime.yml (09:00 UTC).
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -70,6 +84,11 @@ on:
         required: false
         default: ""
         type: string
+      summarize_run_ids:
+        description: "Summary-only known-answer mode: comma-separated Language suites run IDs to download and summarize without running suites or editing #3948 (empty = normal dispatch)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -82,33 +101,78 @@ permissions:
 cache-mode: none
 
 concurrency:
-  group: language-suites-${{ inputs.backend }}-${{ github.run_id }}
+  group: language-suites-${{ github.event_name == 'schedule' && 'nightly' || format('{0}-{1}', inputs.backend, github.run_id) }}
   cancel-in-progress: false
 
 jobs:
-  prepare:
-    name: prepare (${{ inputs.backend }}, ${{ inputs.suite }})
-    runs-on: ${{ inputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+  plan:
+    name: ${{ github.event_name == 'schedule' && 'plan nightly matrix' || format('plan ({0}, {1})', inputs.backend, inputs.suite) }}
+    if: ${{ github.event_name == 'schedule' || inputs.summarize_run_ids == '' }}
+    runs-on: ubuntu-24.04
     cache-mode: none
-    timeout-minutes: 90
+    timeout-minutes: 30
     outputs:
-      backend: ${{ steps.plan.outputs.backend }}
-      lane: ${{ steps.plan.outputs.lane }}
-      docker_platform: ${{ steps.plan.outputs.docker_platform }}
-      default_timeout_scale: ${{ steps.plan.outputs.default_timeout_scale }}
-      head: ${{ steps.build.outputs.head }}
-      carrick_sha256: ${{ steps.build.outputs.carrick_sha256 }}
-      suite: ${{ steps.plan.outputs.suite }}
-      total_manifest_rows: ${{ steps.plan.outputs.total_manifest_rows }}
-      row_count: ${{ steps.plan.outputs.row_count }}
-      filtered: ${{ steps.plan.outputs.filtered }}
-      shard_count: ${{ steps.plan.outputs.shard_count }}
+      head: ${{ steps.plan.outputs.head }}
+      targets: ${{ steps.plan.outputs.targets }}
       shards: ${{ steps.plan.outputs.shards }}
-      image_pin: ${{ steps.oracle.outputs.image_pin }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ github.event_name == 'schedule' && github.sha || inputs.ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/install-tools
+        with:
+          tools: just
+      - name: Install repository Rust toolchain
+        run: just ci-toolchain
+      - name: Prepare locked Cargo cache (infrastructure)
+        uses: ./.github/actions/prepare-cargo
+      - name: Build xtask and plan suite/shard matrices
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BACKEND: ${{ inputs.backend }}
+          SUITE: ${{ inputs.suite }}
+          ROWS: ${{ inputs.rows }}
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          set -euo pipefail
+          mkdir -p xtask-bin
+          cargo build --locked --release -p carrick-xtask
+          cp target/release/carrick-xtask xtask-bin/carrick-xtask
+          head_sha=$(git rev-parse HEAD)
+          printf 'head=%s\n' "$head_sha" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            xtask-bin/carrick-xtask language-suites plan-matrix \
+              --mode nightly \
+              --github-output "$GITHUB_OUTPUT"
+          else
+            args=(language-suites plan-matrix --mode single --backend "$BACKEND" --suite "$SUITE" --rows "$ROWS" --github-output "$GITHUB_OUTPUT")
+            if [ -n "$SHARDS" ]; then
+              args+=(--shards "$SHARDS")
+            fi
+            xtask-bin/carrick-xtask "${args[@]}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: language-suites-xtask-${{ github.run_id }}
+          path: xtask-bin
+          retention-days: 1
+
+  prepare:
+    name: prepare (${{ matrix.target.backend }}, ${{ matrix.target.suite }})
+    needs: plan
+    runs-on: ${{ matrix.target.runner }}
+    cache-mode: none
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.plan.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.plan.outputs.head }}
           persist-credentials: false
       - uses: ./.github/actions/install-tools
         with:
@@ -120,7 +184,7 @@ jobs:
       - name: Build carrick, conformance harness, xtask, and guest kernel image
         id: build
         env:
-          BACKEND: ${{ inputs.backend }}
+          BACKEND: ${{ matrix.target.backend }}
         run: |
           set -euo pipefail
           mkdir -p suites-prep/bin
@@ -141,10 +205,10 @@ jobs:
       - name: Plan suite selection and shard matrix
         id: plan
         env:
-          BACKEND: ${{ inputs.backend }}
-          SUITE: ${{ inputs.suite }}
-          ROWS: ${{ inputs.rows }}
-          SHARDS: ${{ inputs.shards }}
+          BACKEND: ${{ matrix.target.backend }}
+          SUITE: ${{ matrix.target.suite }}
+          ROWS: ${{ github.event_name == 'schedule' && '' || inputs.rows }}
+          SHARDS: ${{ github.event_name == 'schedule' && '' || inputs.shards }}
         run: |
           set -euo pipefail
           args=(language-suites plan --backend "$BACKEND" --suite "$SUITE" --rows "$ROWS" --rows-file suites-prep/rows.txt --github-output "$GITHUB_OUTPUT")
@@ -212,33 +276,78 @@ jobs:
               suites-prep/bin/carrick pull --platform "$DOCKER_PLATFORM" "$image_pin"
             tar -C "$carrick_home" -cf - . | gzip -1 > suites-prep/carrick-home.tar.gz
           fi
+      - name: Write per-target preparation metadata
+        env:
+          BACKEND: ${{ steps.plan.outputs.backend }}
+          LANE: ${{ steps.plan.outputs.lane }}
+          DOCKER_PLATFORM: ${{ steps.plan.outputs.docker_platform }}
+          DEFAULT_TIMEOUT_SCALE: ${{ steps.plan.outputs.default_timeout_scale }}
+          HEAD: ${{ steps.build.outputs.head }}
+          CARRICK_SHA256: ${{ steps.build.outputs.carrick_sha256 }}
+          SUITE: ${{ steps.plan.outputs.suite }}
+          TOTAL_MANIFEST_ROWS: ${{ steps.plan.outputs.total_manifest_rows }}
+          ROW_COUNT: ${{ steps.plan.outputs.row_count }}
+          FILTERED: ${{ steps.plan.outputs.filtered }}
+          SHARD_COUNT: ${{ steps.plan.outputs.shard_count }}
+          IMAGE_PIN: ${{ steps.oracle.outputs.image_pin }}
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg backend "$BACKEND" \
+            --arg lane "$LANE" \
+            --arg docker_platform "$DOCKER_PLATFORM" \
+            --arg default_timeout_scale "$DEFAULT_TIMEOUT_SCALE" \
+            --arg head "$HEAD" \
+            --arg carrick_sha256 "$CARRICK_SHA256" \
+            --arg suite "$SUITE" \
+            --arg total_manifest_rows "$TOTAL_MANIFEST_ROWS" \
+            --arg row_count "$ROW_COUNT" \
+            --arg filtered "$FILTERED" \
+            --arg shard_count "$SHARD_COUNT" \
+            --arg image_pin "$IMAGE_PIN" \
+            '{
+              backend: $backend,
+              lane: $lane,
+              docker_platform: $docker_platform,
+              default_timeout_scale: $default_timeout_scale,
+              head: $head,
+              carrick_sha256: $carrick_sha256,
+              suite: $suite,
+              total_manifest_rows: ($total_manifest_rows | tonumber),
+              row_count: ($row_count | tonumber),
+              filtered: ($filtered == "true"),
+              shard_count: ($shard_count | tonumber),
+              image_pin: $image_pin
+            }' > suites-prep/prep-meta.json
       - uses: actions/upload-artifact@v4
         with:
-          name: language-suites-prep-${{ github.run_id }}
+          name: language-suites-prep-${{ github.run_id }}-${{ matrix.target.backend }}-${{ matrix.target.suite }}
           path: suites-prep
           retention-days: 1
 
   shard:
-    name: shard ${{ matrix.shard }}/${{ needs.prepare.outputs.shard_count }} (${{ needs.prepare.outputs.backend }}, ${{ needs.prepare.outputs.suite }})
-    needs: prepare
-    runs-on: ${{ needs.prepare.outputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    name: shard ${{ matrix.entry.shard }}/${{ matrix.entry.shard_count }} (${{ matrix.entry.backend }}, ${{ matrix.entry.suite }})
+    needs: [plan, prepare]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.prepare.result == 'success' || (github.event_name == 'schedule' && needs.prepare.result == 'failure')) }}
+    runs-on: ${{ matrix.entry.runner }}
     cache-mode: none
     timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJson(needs.prepare.outputs.shards) }}
+        entry: ${{ fromJson(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ needs.plan.outputs.head }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
-          name: language-suites-prep-${{ github.run_id }}
+          name: language-suites-prep-${{ github.run_id }}-${{ matrix.entry.backend }}-${{ matrix.entry.suite }}
           path: suites-prep
       - name: Enable hosted /dev/kvm access (kvm-x86 only)
-        if: ${{ needs.prepare.outputs.backend == 'kvm-x86' }}
+        if: ${{ matrix.entry.backend == 'kvm-x86' }}
         run: |
           set -euo pipefail
           [[ -c /dev/kvm ]] || { echo "/dev/kvm is missing or not a character device" >&2; exit 75; }
@@ -250,18 +359,22 @@ jobs:
           python3 -c "import os; os.close(os.open('/dev/kvm', os.O_RDWR))"
       - name: Run shard (Carrick-only, zero Docker)
         env:
-          BACKEND: ${{ needs.prepare.outputs.backend }}
-          LANE: ${{ needs.prepare.outputs.lane }}
-          SUITE: ${{ needs.prepare.outputs.suite }}
-          SHARD: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
-          IMAGE_PIN: ${{ needs.prepare.outputs.image_pin }}
-          TIMEOUT_SCALE: ${{ inputs.timeout_scale }}
-          DEFAULT_TIMEOUT_SCALE: ${{ needs.prepare.outputs.default_timeout_scale }}
-          CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS: ${{ inputs.debug_panic_after_rows }}
-          SLOW_PATH_MAX_SHARE: ${{ inputs.slow_path_max_share }}
+          BACKEND: ${{ matrix.entry.backend }}
+          LANE: ${{ matrix.entry.lane }}
+          SUITE: ${{ matrix.entry.suite }}
+          SHARD: ${{ matrix.entry.shard }}
+          SHARD_COUNT: ${{ matrix.entry.shard_count }}
+          TIMEOUT_SCALE: ${{ github.event_name == 'schedule' && '' || inputs.timeout_scale }}
+          DEFAULT_TIMEOUT_SCALE: ${{ matrix.entry.default_timeout_scale }}
+          CARRICK_CONFORMANCE_DEBUG_PANIC_AFTER_ROWS: ${{ github.event_name == 'schedule' && '' || inputs.debug_panic_after_rows }}
+          SLOW_PATH_MAX_SHARE: ${{ github.event_name == 'schedule' && '' || inputs.slow_path_max_share }}
         run: |
           set -euo pipefail
+          if [ ! -s suites-prep/prep-meta.json ]; then
+            echo "prep artifact missing for (${BACKEND}, ${SUITE}); prepare job failed or was cancelled" >&2
+            exit 1
+          fi
+          IMAGE_PIN=$(jq -r '.image_pin' suites-prep/prep-meta.json)
           chmod +x suites-prep/bin/*
           mkdir -p shard-out
           # Every soft vCPU appends its slow-path census here when dropped
@@ -354,45 +467,55 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: language-suites-shard-${{ github.run_id }}-${{ matrix.shard }}
+          name: language-suites-shard-${{ github.run_id }}-${{ matrix.entry.backend }}-${{ matrix.entry.suite }}-${{ matrix.entry.shard }}
           path: shard-out
           retention-days: 3
 
   merge:
-    name: merge & render table (${{ needs.prepare.outputs.backend }}, ${{ needs.prepare.outputs.suite }})
-    needs: [prepare, shard]
-    if: ${{ always() && needs.prepare.result == 'success' }}
-    runs-on: ${{ needs.prepare.outputs.backend == 'soft-a64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    name: merge & render table (${{ matrix.target.backend }}, ${{ matrix.target.suite }})
+    needs: [plan, prepare, shard]
+    if: ${{ always() && needs.plan.result == 'success' && (needs.prepare.result == 'success' || (github.event_name == 'schedule' && needs.prepare.result == 'failure')) }}
+    runs-on: ${{ matrix.target.runner }}
     cache-mode: none
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.plan.outputs.targets) }}
     steps:
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
-          name: language-suites-prep-${{ github.run_id }}
+          name: language-suites-prep-${{ github.run_id }}-${{ matrix.target.backend }}-${{ matrix.target.suite }}
           path: suites-prep
       - uses: actions/download-artifact@v4
+        continue-on-error: true
         with:
-          pattern: language-suites-shard-${{ github.run_id }}-*
+          pattern: language-suites-shard-${{ github.run_id }}-${{ matrix.target.backend }}-${{ matrix.target.suite }}-*
           merge-multiple: true
           path: shard-in
       - name: "Merge shards and render #3535 row table"
         env:
-          BACKEND: ${{ needs.prepare.outputs.backend }}
-          SUITE: ${{ needs.prepare.outputs.suite }}
-          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
-          HEAD: ${{ needs.prepare.outputs.head }}
-          CARRICK_SHA256: ${{ needs.prepare.outputs.carrick_sha256 }}
-          IMAGE_PIN: ${{ needs.prepare.outputs.image_pin }}
-          TOTAL_MANIFEST_ROWS: ${{ needs.prepare.outputs.total_manifest_rows }}
+          BACKEND: ${{ matrix.target.backend }}
+          SUITE: ${{ matrix.target.suite }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ ! -s suites-prep/prep-meta.json ]; then
+            echo "prep artifact missing for (${BACKEND}, ${SUITE}); prepare job failed or was cancelled" >&2
+            exit 1
+          fi
+          HEAD=$(jq -r '.head' suites-prep/prep-meta.json)
+          CARRICK_SHA256=$(jq -r '.carrick_sha256' suites-prep/prep-meta.json)
+          IMAGE_PIN=$(jq -r '.image_pin' suites-prep/prep-meta.json)
+          TOTAL_MANIFEST_ROWS=$(jq -r '.total_manifest_rows' suites-prep/prep-meta.json)
+
           chmod +x suites-prep/bin/*
           mkdir -p results
           shopt -s nullglob
           shard_files=(shard-in/shard-*.jsonl)
           if [ "${#shard_files[@]}" -eq 0 ]; then
-            echo "no shard JSONL files were uploaded" >&2
+            echo "no shard JSONL files were uploaded for (${BACKEND}, ${SUITE})" >&2
             exit 1
           fi
           cancelled_flags=()
@@ -400,8 +523,9 @@ jobs:
             [ -n "$idx" ] && cancelled_flags+=(--cancelled-shard "$idx")
           done < <(
             gh api --paginate \
-              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
-              --jq '.jobs[] | select(.conclusion == "cancelled") | .name | capture("^shard (?<i>[0-9]+)/[0-9]+ ") | .i'
+              "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" | \
+              jq -r --arg suffix " (${BACKEND}, ${SUITE})" \
+                '.jobs[] | select(.conclusion == "cancelled") | select(.name | endswith($suffix)) | .name | capture("^shard (?<i>[0-9]+)/[0-9]+ ") | .i'
           )
           merge_status=0
           suites-prep/bin/carrick-conformance \
@@ -441,6 +565,147 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ always() }}
         with:
-          name: language-suites-${{ needs.prepare.outputs.backend }}-${{ needs.prepare.outputs.suite }}-results
+          name: language-suites-${{ matrix.target.backend }}-${{ matrix.target.suite }}-results
           path: results
           retention-days: 14
+
+  summary:
+    name: population summary (#3948)
+    needs: [plan, prepare, shard, merge]
+    if: ${{ always() && ((github.event_name == 'schedule' && needs.plan.result == 'success') || (github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '')) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+    cache-mode: none
+    timeout-minutes: 30
+    steps:
+      - name: Download prebuilt xtask (nightly)
+        if: ${{ github.event_name == 'schedule' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: language-suites-xtask-${{ github.run_id }}
+          path: xtask-bin
+      - name: Download merged suite results (nightly)
+        if: ${{ github.event_name == 'schedule' }}
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: language-suites-*-results
+          path: results-in
+      - name: Checkout ref (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - name: Install tools (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        uses: ./.github/actions/install-tools
+        with:
+          tools: just
+      - name: Install repository Rust toolchain (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        run: just ci-toolchain
+      - name: Prepare locked Cargo cache (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        uses: ./.github/actions/prepare-cargo
+      - name: Build xtask (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p xtask-bin
+          cargo build --locked --release -p carrick-xtask
+          cp target/release/carrick-xtask xtask-bin/carrick-xtask
+      - name: Download results artifacts from requested run IDs (known-answer summary mode)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.summarize_run_ids != '' }}
+        env:
+          SUMMARIZE_RUN_IDS: ${{ inputs.summarize_run_ids }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p results-in
+          while IFS= read -r run_id; do
+            [ -n "$run_id" ] || continue
+            [[ "$run_id" =~ ^[0-9]+$ ]] || { echo "invalid run id: $run_id" >&2; exit 1; }
+            artifacts=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/artifacts" \
+              --jq '.artifacts[] | select(.expired == false) | .name | select(startswith("language-suites-") and endswith("-results"))')
+            if [ -z "$artifacts" ]; then
+              echo "run $run_id has no unexpired language-suites-*-results artifacts" >&2
+              exit 1
+            fi
+            while IFS= read -r artifact_name; do
+              [ -n "$artifact_name" ] || continue
+              mkdir -p "results-in/${artifact_name}"
+              gh run download "$run_id" \
+                --repo "$GITHUB_REPOSITORY" \
+                --name "$artifact_name" \
+                --dir "results-in/${artifact_name}"
+            done <<< "$artifacts"
+          done < <(printf '%s\n' "$SUMMARIZE_RUN_IDS" | tr ', \t' '\n')
+      - name: Render #3948 population summary table
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLAN_HEAD: ${{ needs.plan.outputs.head }}
+          SUMMARIZE_RUN_IDS: ${{ inputs.summarize_run_ids }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          chmod +x xtask-bin/carrick-xtask
+          mkdir -p results-in summary-out
+          args=(
+            language-suites summarize
+            --results-dir results-in
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            --out-md summary-out/population-summary.md
+            --out-json summary-out/population-summary.json
+          )
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            args+=(--all-populations --head "${PLAN_HEAD:-$GITHUB_SHA}")
+          fi
+          xtask-bin/carrick-xtask "${args[@]}"
+          cat summary-out/population-summary.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$SUMMARIZE_RUN_IDS" ]; then
+            xtask-bin/carrick-xtask language-suites publish-comment \
+              --repo "$GITHUB_REPOSITORY" \
+              --issue 3948 \
+              --body-file summary-out/population-summary.md \
+              --dry-run
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: language-suites-nightly-summary
+          path: summary-out
+          retention-days: 14
+
+  publish:
+    name: update #3948 nightly summary comment
+    needs: [summary]
+    if: ${{ always() && needs.summary.result == 'success' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    cache-mode: none
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: language-suites-xtask-${{ github.run_id }}
+          path: xtask-bin
+      - uses: actions/download-artifact@v4
+        with:
+          name: language-suites-nightly-summary
+          path: summary-out
+      - name: Edit #3948 nightly summary comment in place
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          chmod +x xtask-bin/carrick-xtask
+          xtask-bin/carrick-xtask language-suites publish-comment \
+            --repo "$GITHUB_REPOSITORY" \
+            --issue 3948 \
+            --body-file summary-out/population-summary.md
