@@ -4256,6 +4256,34 @@ impl Scheduler {
         })
     }
 
+    /// Cancelled host waits need a control quantum even when their producer
+    /// remains held. The continuation ID authenticates the operation before
+    /// the existing control-wake owner changes scheduler state.
+    pub(crate) fn wake_cancelled_continuation(
+        &self,
+        target: ExactWakeTarget,
+    ) -> Result<WakeDisposition, SchedulerError> {
+        let _transition = self.generation_transition.lock();
+        let Some(id) = target.continuation else {
+            return Ok(WakeDisposition::Pending);
+        };
+        let Some(thread) = self.kernel.exact_thread_for_scheduler(target.thread) else {
+            return Ok(WakeDisposition::Pending);
+        };
+        if thread.task_key() != target.task
+            || !thread.owns_cancelled_continuation(id, target.generation)
+        {
+            return Ok(WakeDisposition::Pending);
+        }
+        let admission = self.queue.inner.try_admit_wake()?;
+        let action = thread.scheduler_control_wake(target.thread)?;
+        let wake_action = self.translate_scheduler_action(&thread, action);
+        self.commit_wake(PendingWake {
+            action: wake_action,
+            _admission: admission,
+        })
+    }
+
     /// Classify a rejected wake for the auditors.
     ///
     /// The verdict is read from the TYPED execution state and from exact key
@@ -5126,8 +5154,8 @@ impl Scheduler {
         {
             return Err(RunQueueError::AuthorityMismatch.into());
         }
-        continuation
-            .attach_registration(registration)
+        let enrol_handoff = continuation
+            .attach_registration_for_handoff(registration)
             .map_err(|_| RunQueueError::AuthorityMismatch)?;
         let lease = running.take_lease();
         let action = running
@@ -5189,6 +5217,18 @@ impl Scheduler {
             at_clear.wait();
             release.wait();
         }
+        running.finish_claim();
+        if observed == GenerationTransitionOutcome::Recorded {
+            if let Some(handoff) = enrol_handoff {
+                if handoff.enrol().is_err() {
+                    let reason = super::objects::ExecutionFailure::SnapshotRestoreFailed;
+                    if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
+                        self.fail_runnable_exact(running.thread_key(), successor, reason)?;
+                    }
+                    return Err(RunQueueError::AuthorityMismatch.into());
+                }
+            }
+        }
         if observed == GenerationTransitionOutcome::Recorded {
             self.apply_settlement_action(
                 Some(running.binding.executor),
@@ -5197,7 +5237,6 @@ impl Scheduler {
                 None,
             )?;
         }
-        running.finish_claim();
         Ok(SettlementDisposition::from_outcome(observed))
     }
 
