@@ -102,77 +102,42 @@ impl carrick_softmmu::block_cache::CodeFootprint for HostCode {
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 unsafe impl Sync for HostCode {}
 
-/// Only the runner writes these records. Emitted code reads a tag and branches
-/// to the linked entry, while the parallel owner slot pins its RX mapping.
+/// Carrier-private owner brand for soft AArch64's shared [`TargetTable`] banks.
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct NativeLink {
-    pc: u64,
-    entry: usize,
+enum SoftA64TargetBrand {}
+
+/// Crate-private, non-`Default` capability seal guarding soft AArch64's target
+/// table banks. Never exposed outside this module.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+struct SoftA64TargetSeal(());
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+const SOFT_A64_TARGET_SEAL: SoftA64TargetSeal = SoftA64TargetSeal(());
+
+// SAFETY: `SoftA64TargetSeal` is private to this module, has no public
+// constructor, and does not implement `Default`.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+unsafe impl carrick_softmmu::block_cache::TargetTableBrand for SoftA64TargetBrand {
+    type Seal = SoftA64TargetSeal;
 }
+
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+type SoftA64TargetTable = carrick_softmmu::block_cache::TargetTable<
+    SoftA64TargetBrand,
+    Arc<ResidentBlock<HostCode>>,
+    { frame::CHAIN_INDEX_BITS },
+>;
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 const _: () = {
-    assert!(size_of::<NativeLink>() == 1 << frame::LINK_SHIFT);
-    assert!(core::mem::offset_of!(NativeLink, pc) == frame::LINK_PC as usize);
-    assert!(core::mem::offset_of!(NativeLink, entry) == frame::LINK_ENTRY as usize);
+    use carrick_softmmu::block_cache::TargetRecord;
+    assert!(SoftA64TargetTable::SLOTS == frame::CHAIN_SLOTS);
+    assert!(core::mem::size_of::<TargetRecord>() == 16);
+    assert!(core::mem::align_of::<TargetRecord>() == 8);
+    assert!((1usize << frame::LINK_SHIFT) == 16);
+    assert!(frame::LINK_PC == 0);
+    assert!(frame::LINK_ENTRY == 8);
 };
-
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-struct LinkBank {
-    native: [NativeLink; frame::CHAIN_SLOTS],
-    owners: [Option<Arc<ResidentBlock<HostCode>>>; frame::CHAIN_SLOTS],
-}
-
-#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-impl LinkBank {
-    fn new() -> Self {
-        Self {
-            native: [NativeLink::default(); frame::CHAIN_SLOTS],
-            owners: core::array::from_fn(|_| None),
-        }
-    }
-
-    fn link(&mut self, pc: u64, entry: usize, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
-        let index = frame::chain_slot(pc);
-        if self.owners[index]
-            .as_ref()
-            .is_some_and(|owner| Arc::ptr_eq(owner, resident))
-        {
-            return false;
-        }
-        self.native[index] = NativeLink { pc, entry };
-        self.owners[index] = Some(Arc::clone(resident));
-        true
-    }
-
-    fn contains(&self, pc: u64) -> bool {
-        let slot = self.native[frame::chain_slot(pc)];
-        slot.pc == pc && slot.entry != 0
-    }
-
-    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
-        let mut removed = false;
-        if frame.is_none() {
-            removed = self.owners.iter().any(Option::is_some);
-            self.native.fill(NativeLink::default());
-            self.owners.fill(None);
-        } else {
-            for (link, owner) in self.native.iter_mut().zip(&mut self.owners) {
-                if owner
-                    .as_ref()
-                    .is_some_and(|owner| Some(owner.frame()) == frame)
-                {
-                    *link = NativeLink::default();
-                    *owner = None;
-                    removed = true;
-                }
-            }
-        }
-        removed
-    }
-}
 
 /// Runs translated blocks natively on a Linux arm64 host.
 pub struct HostBlockRunner {
@@ -193,7 +158,7 @@ pub struct HostBlockRunner {
     /// SIMD and scalar blocks have different host stack layouts. A launch
     /// can only inherit an entry from the bank matching its cold prologue.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    links: Box<[LinkBank; 2]>,
+    links: [SoftA64TargetTable; 2],
     /// The engine frame region: the frame is its last element, so everything
     /// below it is headroom for host signal frames.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -229,7 +194,7 @@ impl HostBlockRunner {
                     != Some(std::ffi::OsStr::new("0")),
             chain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CHAIN").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
-            links: Box::new(core::array::from_fn(|_| LinkBank::new())),
+            links: core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL)),
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
         })
     }
@@ -325,8 +290,24 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn link_block(&mut self, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
         let (_, code) = resident.prepared();
-        if let Some((pc, entry)) = code.linked {
-            self.links[usize::from(code.simd)].link(pc.0, entry, resident)
+        if let Some((pc, entry)) = code.linked
+            && let Some(entry) = core::num::NonZeroU64::new(entry as u64)
+        {
+            let bank = &mut self.links[usize::from(code.simd)];
+            let index = frame::chain_slot(pc.0);
+            if bank
+                .owner_at(&SOFT_A64_TARGET_SEAL, index)
+                .is_some_and(|owner| Arc::ptr_eq(owner, resident))
+            {
+                return false;
+            }
+            bank.link(
+                &SOFT_A64_TARGET_SEAL,
+                index,
+                pc.0,
+                entry,
+                Arc::clone(resident),
+            )
         } else {
             false
         }
@@ -335,8 +316,14 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
         let mut removed = false;
-        for bank in self.links.as_mut() {
-            removed |= bank.unlink(frame);
+        for bank in &mut self.links {
+            let cleared = match frame {
+                None => bank.unlink_all(&SOFT_A64_TARGET_SEAL),
+                Some(target) => {
+                    bank.unlink_where(&SOFT_A64_TARGET_SEAL, |owner| owner.frame() == target)
+                }
+            };
+            removed |= cleared > 0;
         }
         removed
     }
@@ -444,7 +431,7 @@ impl HostBlockRunner {
             slots[frame::CHAIN_LAST as usize / 8] = u64::MAX;
             slots[frame::CHAIN_RETIRED as usize / 8] = 0;
             remaining = budget.steps.saturating_sub(1);
-            slots[frame::CHAIN_TABLE as usize / 8] = bank.native.as_ptr() as u64;
+            slots[frame::CHAIN_TABLE as usize / 8] = bank.records_ptr(&SOFT_A64_TARGET_SEAL) as u64;
             slots[frame::CHAIN_REMAINING as usize / 8] = remaining;
             slots[frame::CHAIN_PENDING as usize / 8] = budget
                 .pending
@@ -485,10 +472,10 @@ impl HostBlockRunner {
         self.region[top].store_to(cpu);
         let slots = &mut self.region[top].slots;
         if budget.is_some() {
-            let last = bank
-                .owners
-                .get(slots[frame::CHAIN_LAST as usize / 8] as usize)
-                .and_then(Clone::clone);
+            let last = usize::try_from(slots[frame::CHAIN_LAST as usize / 8])
+                .ok()
+                .and_then(|index| bank.owner_at(&SOFT_A64_TARGET_SEAL, index))
+                .cloned();
             let target = slots[frame::CHAIN_TARGET as usize / 8];
             let final_block = last.as_ref().map_or(block, |last| last.prepared().0);
             let table_miss = matches!(
@@ -497,7 +484,9 @@ impl HostBlockRunner {
                     carrick_softcpu_aarch64::translate::BlockExit::Continue(_)
                         | carrick_softcpu_aarch64::translate::BlockExit::Indirect
                 )
-            ) && !bank.contains(target);
+            ) && !bank
+                .record_at(&SOFT_A64_TARGET_SEAL, frame::chain_slot(target))
+                .is_some_and(|record| record.tag() == target && record.entry() != 0);
             slots[frame::CHAIN_TABLE as usize / 8] = 0;
             slots[frame::CHAIN_PENDING as usize / 8] = 0;
             ChainExit {

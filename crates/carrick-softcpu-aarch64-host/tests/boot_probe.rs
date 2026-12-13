@@ -675,6 +675,245 @@ fn guest_store_unlinks_a_chained_to_code_frame() {
     assert!(report.work.chain.links_written() >= 2);
 }
 
+/// #3863 seam C2 (slice 2): moving `LinkBank` into `carrick-softmmu::block_cache::TargetTable`
+/// preserves exit ownership (`CHAIN_LAST` lookup and `u64::MAX` no-edge sentinel),
+/// full-width tag checking on colliding slots, both scalar and SIMD banks, and
+/// per-frame unlink. Every phase runs differentially with chaining off vs on.
+#[test]
+fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlink() {
+    use carrick_softcpu_aarch64::translate::{encode::b, frame};
+
+    let bne_to = |from: u64, to: u64| -> u32 {
+        let displacement = ((to as i64 - from as i64) / 4) as u32;
+        0x5400_0001 | ((displacement & 0x7ffff) << 5)
+    };
+
+    // 1. No-edge sentinel: a single block exits immediately without taking a
+    // chained edge (`CHAIN_LAST == u64::MAX`), so `owner_at` returns `None`
+    // and the dispatcher resolves the exit against the launch block.
+    {
+        const NO_EDGE: u64 = 0x3000;
+        let mut previous = None;
+        for enabled in [false, true] {
+            let mut memory = Pages::default();
+            // add x1, x1, #7; hvc #2.
+            load_words(&mut memory, NO_EDGE, &[0x9100_1c21, 0xd400_0042]);
+            let mut cpu = el1_at(NO_EDGE);
+            let mut runner = HostBlockRunner::new().unwrap().with_chaining(enabled);
+            let report = probe(&mut cpu, &mut memory, &mut runner, 4);
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    instruction,
+                    event: Event::ProviderExit(_),
+                } if instruction.pc() == ProgramCounter(NO_EDGE + 4)
+            ));
+            assert_eq!(x(&cpu, 1), 7);
+            assert_eq!(report.work.executed_blocks, 1);
+            assert_eq!(report.work.dispatches, 1);
+            if let Some((before, state)) = &previous {
+                assert_same_execution(before, &report);
+                assert_eq!(&cpu, state);
+            } else {
+                previous = Some((report, cpu));
+            }
+        }
+    }
+
+    // 2. Colliding tags on distinct frames: `COLLIDE_A` and `COLLIDE_B` share
+    // the same 6-bit `TargetTable` slot (`frame::chain_slot == 5`). Toggling
+    // between them forces full-width tag checks on every edge; omitting the
+    // tag compare would run the wrong block and corrupt `x5`.
+    {
+        const DISPATCH: u64 = 0x4000;
+        const COLLIDE_A: u64 = 0x5000;
+        const COLLIDE_B: u64 = 0x600c;
+        const ITERATIONS: u64 = 20;
+        assert_eq!(
+            frame::chain_slot(COLLIDE_A),
+            frame::chain_slot(COLLIDE_B),
+            "targets must collide in the same 6-bit target-table slot"
+        );
+        assert_ne!(COLLIDE_A & !(PAGE - 1), COLLIDE_B & !(PAGE - 1));
+
+        let mut previous = None;
+        for enabled in [false, true] {
+            let mut memory = Pages::default();
+            // DISPATCH: eor x4, x4, x6; blr x4 (1 exit: index 0).
+            load_words(&mut memory, DISPATCH, &[0xca06_0084, 0xd63f_0080]);
+            // COLLIDE_A: add x5, x5, #0x11; subs x0, x0, #1; b.ne DISPATCH; hvc #2.
+            load_words(
+                &mut memory,
+                COLLIDE_A,
+                &[
+                    0x9100_44a5,
+                    0xf100_0400,
+                    bne_to(COLLIDE_A + 8, DISPATCH),
+                    0xd400_0042,
+                ],
+            );
+            // COLLIDE_B: add x5, x5, #0x100; subs x0, x0, #1; b.ne DISPATCH; hvc #2.
+            load_words(
+                &mut memory,
+                COLLIDE_B,
+                &[
+                    0x9104_00a5,
+                    0xf100_0400,
+                    bne_to(COLLIDE_B + 8, DISPATCH),
+                    0xd400_0042,
+                ],
+            );
+            let mut cpu = el1_at(DISPATCH);
+            set_x(&mut cpu, 0, ITERATIONS);
+            set_x(&mut cpu, 4, COLLIDE_B);
+            set_x(&mut cpu, 6, COLLIDE_A ^ COLLIDE_B);
+            let mut runner = HostBlockRunner::new().unwrap().with_chaining(enabled);
+            let report = probe(&mut cpu, &mut memory, &mut runner, 2 * ITERATIONS + 4);
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    instruction,
+                    event: Event::ProviderExit(_),
+                } if instruction.pc() == ProgramCounter(COLLIDE_B + 12)
+            ));
+            assert_eq!(x(&cpu, 5), 10 * 0x11 + 10 * 0x100);
+            assert_eq!(x(&cpu, 0), 0);
+            if let Some((before, state)) = &previous {
+                assert_same_execution(before, &report);
+                assert_eq!(&cpu, state);
+                // Direct back-edges to DISPATCH chain even when COLLIDE_A/B miss.
+                assert!(report.work.dispatches < before.work.dispatches);
+            } else {
+                previous = Some((report, cpu));
+            }
+        }
+    }
+
+    // 3. Distinct exit indices + `CHAIN_LAST` ownership on the SIMD bank:
+    // a 3-block SIMD ring (`SIMD_A` -> `SIMD_B` -> `SIMD_C`) runs `87`
+    // iterations (`3 * 87 = 261` blocks before the final `hvc #2`). Because
+    // `CHAIN_QUANTUM == 256 == 85 * 3 + 1`, the warm dispatch starting at
+    // `SIMD_C` stops at `SIMD_A` with `x0 == 1`. The next launch enters at
+    // `SIMD_A` (1 exit: `b SIMD_B`), chains in SIMD bank 1 through `SIMD_B`
+    // (1 exit: `blr x4`) to `SIMD_C` (2 exits: exit 0 = `b.ne SIMD_A`,
+    // exit 1 = fallthrough to `hvc #2`), and leaves on exit index 1 — proving
+    // `CHAIN_LAST` lookup selects `SIMD_C`'s pinned owner, not `SIMD_A`.
+    {
+        const SIMD_A: u64 = 0x7000;
+        const SIMD_B: u64 = 0x7800;
+        const SIMD_C: u64 = 0x8008;
+        const ITERATIONS: u64 = 87;
+        let lane_a = (0x0000_0003_0000_0001_u128) | (0x0000_0007_0000_0005_u128 << 64);
+        let lane_b = (0x0000_000b_0000_0002_u128) | (0x0000_0013_0000_000d_u128 << 64);
+
+        let mut previous = None;
+        for enabled in [false, true] {
+            let mut memory = Pages::default();
+            // SIMD_A: add v0.2d, v0.2d, v1.2d; b SIMD_B (1 exit: index 0).
+            load_words(
+                &mut memory,
+                SIMD_A,
+                &[0x4ee1_8400, b(SIMD_B as i64 - (SIMD_A + 4) as i64)],
+            );
+            // SIMD_B: add v0.2d, v0.2d, v1.2d; blr x4 (1 exit: index 0).
+            load_words(&mut memory, SIMD_B, &[0x4ee1_8400, 0xd63f_0080]);
+            // SIMD_C: add v0.2d, v0.2d, v2.2d; subs x0, x0, #1; b.ne SIMD_A; hvc #2.
+            load_words(
+                &mut memory,
+                SIMD_C,
+                &[
+                    0x4ee2_8400,
+                    0xf100_0400,
+                    bne_to(SIMD_C + 8, SIMD_A),
+                    0xd400_0042,
+                ],
+            );
+            let mut cpu = el1_at(SIMD_A);
+            set_x(&mut cpu, 0, ITERATIONS);
+            set_x(&mut cpu, 4, SIMD_C);
+            cpu.vectors[0] = 0;
+            cpu.vectors[1] = lane_a;
+            cpu.vectors[2] = lane_b;
+            let mut runner = HostBlockRunner::new().unwrap().with_chaining(enabled);
+            let report = probe(&mut cpu, &mut memory, &mut runner, 3 * ITERATIONS + 4);
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    instruction,
+                    event: Event::ProviderExit(_),
+                } if instruction.pc() == ProgramCounter(SIMD_C + 12)
+            ));
+            let lo = (lane_a as u64)
+                .wrapping_mul(2)
+                .wrapping_add(lane_b as u64)
+                .wrapping_mul(ITERATIONS);
+            let hi = ((lane_a >> 64) as u64)
+                .wrapping_mul(2)
+                .wrapping_add((lane_b >> 64) as u64)
+                .wrapping_mul(ITERATIONS);
+            assert_eq!(cpu.vectors[0], u128::from(lo) | (u128::from(hi) << 64));
+            if let Some((before, state)) = &previous {
+                assert_same_execution(before, &report);
+                assert_eq!(&cpu, state);
+                assert_eq!(report.work.dispatches, 5);
+            } else {
+                previous = Some((report, cpu));
+            }
+        }
+    }
+
+    // 4. Per-frame unlink: writing to `TARGET`'s frame unlinks `TARGET` while
+    // `KEEP` and `WRITER` live on other frames; the next visit to `TARGET`
+    // observes the rewritten `hvc #2` instead of stale linked code.
+    {
+        const KEEP: u64 = 0x9000;
+        const TARGET: u64 = 0xa000;
+        const WRITER: u64 = 0xb000;
+        let mut previous = None;
+        for enabled in [false, true] {
+            let mut memory = Pages::default();
+            // KEEP: add x5, x5, #1; b TARGET.
+            load_words(
+                &mut memory,
+                KEEP,
+                &[0x9100_04a5, b(TARGET as i64 - (KEEP + 4) as i64)],
+            );
+            // TARGET: add x6, x6, #1; b WRITER.
+            load_words(
+                &mut memory,
+                TARGET,
+                &[0x9100_04c6, b(WRITER as i64 - (TARGET + 4) as i64)],
+            );
+            // WRITER: str w1, [x2]; b KEEP.
+            load_words(
+                &mut memory,
+                WRITER,
+                &[0xb900_0041, b(KEEP as i64 - (WRITER + 4) as i64)],
+            );
+            let mut cpu = el1_at(KEEP);
+            set_x(&mut cpu, 1, 0xd400_0042);
+            set_x(&mut cpu, 2, TARGET);
+            let mut runner = HostBlockRunner::new().unwrap().with_chaining(enabled);
+            let report = probe(&mut cpu, &mut memory, &mut runner, 8);
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    instruction,
+                    event: Event::ProviderExit(_),
+                } if instruction.pc() == ProgramCounter(TARGET)
+            ));
+            assert_eq!(x(&cpu, 5), 2);
+            assert_eq!(x(&cpu, 6), 1);
+            if let Some((before, state)) = &previous {
+                assert_same_execution(before, &report);
+                assert_eq!(&cpu, state);
+            } else {
+                previous = Some((report, cpu));
+            }
+        }
+    }
+}
+
 struct RequestAtLaunch<'a> {
     inner: HostBlockRunner,
     control: &'a RunControl,
