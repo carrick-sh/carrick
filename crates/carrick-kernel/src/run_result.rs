@@ -129,10 +129,20 @@ impl RunResult {
     /// The Linux `wait(2)` status word for this outcome — the one place the
     /// two domains are encoded, so a caller cannot pick the wrong form.
     ///
-    /// Signal death is `signum & 0x7f`, with `0x80` set when a core was
-    /// produced; a normal exit is `(code & 0xff) << 8`. Encoding a signal
-    /// death in the exit form is what made `WIFSIGNALED` false for a guest
-    /// SIGSEGV.
+    /// Signal death is `signum & 0x7f`, with `0x80` set only from a
+    /// [`crate::dispatch::core_publication::CoreReceipt`] minted by
+    /// [`crate::dispatch::core_publication::CorePublication::receipt`]; a bare
+    /// `bool` is refused:
+    ///
+    /// ```compile_fail,E0308
+    /// # use carrick_kernel::run_result::RunResult;
+    /// # fn check(run: &RunResult) {
+    /// let _ = run.wait_status_encoding(true);
+    /// # }
+    /// ```
+    ///
+    /// A normal exit is `(code & 0xff) << 8`. Encoding a signal death in the
+    /// exit form is what made `WIFSIGNALED` false for a guest SIGSEGV.
     #[must_use]
     pub fn wait_status_encoding(&self, core_dumped: bool) -> i32 {
         match self.terminating_signal {
