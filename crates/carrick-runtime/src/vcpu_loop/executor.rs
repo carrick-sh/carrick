@@ -1992,7 +1992,6 @@ fn settle_owed_guest_idle<F: PersistentExecutor>(
         backend
             .arm_guest_idle()
             .map_err(NextError::from_idle_error)?;
-        #[cfg(feature = "carrier-pool-test-control")]
         tracing::trace!(
             target: "carrick::idle_reentry_armed",
             phase = ?owed.phase(),
