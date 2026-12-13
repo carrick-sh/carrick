@@ -6509,6 +6509,8 @@ struct IdleProofTraces {
     host_probes: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
     sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
     occupied_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    reentry_kick: Option<std::sync::Arc<std::sync::Mutex<Option<carrick_vmm_kvm::KvmKickHandle>>>>,
+    reentry_kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -6532,7 +6534,10 @@ impl tracing::Subscriber for IdleProofTraces {
         metadata.is_event()
             && matches!(
                 metadata.target(),
-                "carrick::idle_proof" | "carrick::scheduler_probe" | "carrick::scheduler_take"
+                "carrick::idle_proof"
+                    | "carrick::scheduler_probe"
+                    | "carrick::scheduler_take"
+                    | "carrick::idle_reentry_armed"
             )
     }
 
@@ -6551,6 +6556,18 @@ impl tracing::Subscriber for IdleProofTraces {
         let sequence = self
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if event.metadata().target() == "carrick::idle_reentry_armed" {
+            if let Some(handle) = &self.reentry_kick {
+                if !self
+                    .reentry_kicked
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let handle = handle.lock().expect("reentry kick handle").clone();
+                    carrick_hal::VcpuKick::kick(&handle.expect("admitted idle peer kick handle"));
+                }
+            }
+            return;
+        }
         if matches!(
             event.metadata().target(),
             "carrick::scheduler_probe" | "carrick::scheduler_take"
@@ -6601,13 +6618,26 @@ impl tracing::Subscriber for IdleProofTraces {
 /// with the retained zone words; the production pool still owns arm and load.
 #[test]
 fn idle_kick_with_switched_native_record_settles_before_next_load() {
+    idle_kick_with_switched_native_record_case(false);
+}
+
+#[test]
+fn idle_kick_with_switched_native_record_rejects_nonprogress_exit() {
+    idle_kick_with_switched_native_record_case(true);
+}
+
+fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
     use carrick_hal::VcpuKick;
     use carrick_vmm_kvm::cpl0_boot::Cpl0BootCarrier;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
     carrick_test_support::require_kvm!();
-    let test = "idle_kick_with_switched_native_record_settles_before_next_load";
+    let test = if expect_nonprogress {
+        "idle_kick_with_switched_native_record_rejects_nonprogress_exit"
+    } else {
+        "idle_kick_with_switched_native_record_settles_before_next_load"
+    };
     if !is_bounded_child(test) {
         let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
             test,
@@ -6640,23 +6670,31 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
     let kicked = Arc::new(AtomicBool::new(false));
     let proof_events = Arc::new(Mutex::new(Vec::new()));
     let host_probes = Arc::new(Mutex::new(Vec::new()));
+    let reentry_kick = Arc::new(Mutex::new(None));
+    let reentry_kicked = Arc::new(AtomicBool::new(false));
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
         host_probes: Arc::clone(&host_probes),
         sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         occupied_pending: Arc::new(AtomicBool::new(false)),
+        reentry_kick: expect_nonprogress.then(|| Arc::clone(&reentry_kick)),
+        reentry_kicked: Arc::clone(&reentry_kicked),
         kicked: Arc::clone(&kicked),
     })
     .expect("one bounded child tracing subscriber");
     let (kick_tx, kick_rx) = mpsc::sync_channel(1);
     let kick_tx = Mutex::new(Some(kick_tx));
+    let reentry_kick_for_admission = Arc::clone(&reentry_kick);
     carrier.fixture_observe_worker_admission(move |cpu, error| {
         if cpu != 1 || error.is_some() {
             return;
         }
         if let Some(tx) = kick_tx.lock().expect("kick sender").take() {
-            tx.send(carrick_vmm_kvm::KvmKickHandle::for_current_thread())
-                .expect("idle worker kick handle");
+            let handle = carrick_vmm_kvm::KvmKickHandle::for_current_thread();
+            *reentry_kick_for_admission
+                .lock()
+                .expect("reentry kick handle") = Some(handle.clone());
+            tx.send(handle).expect("idle worker kick handle");
         }
     });
     let result = std::thread::scope(|scope| {
@@ -6685,6 +6723,34 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         (worker.join().expect("KVM pool worker"), occupied)
     });
     let (outcome, occupied) = result;
+    if expect_nonprogress {
+        let failure = match outcome {
+            Ok(outcome) => panic!(
+                "non-progress guest exit was accepted: exit {}",
+                outcome.run.exit_code
+            ),
+            Err(failure) => failure,
+        };
+        assert!(
+            reentry_kicked.load(Ordering::Acquire),
+            "the real armed KVM reentry was not kicked"
+        );
+        assert!(
+            format!("{failure:?}").contains("physical idle guest exit made no settlement progress"),
+            "expected typed non-progress failure, got {failure:?}"
+        );
+        let admissions = proof_events.lock().expect("idle proof events");
+        assert!(
+            admissions.len() >= 2
+                && admissions[0].slot_id == Some(1)
+                && admissions[0].current_present == Some(true)
+                && admissions[1].slot_id == Some(1)
+                && admissions[1].current_present == Some(true)
+                && admissions[0].installed == admissions[1].installed,
+            "the real reentry must leave the occupied issuer words unchanged: {admissions:?}"
+        );
+        return;
+    }
     let outcome = outcome.unwrap_or_else(|failure| {
         panic!(
             "kicked production pool: {failure:?}; issuer events: {:?}",

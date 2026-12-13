@@ -1988,6 +1988,12 @@ fn settle_owed_guest_idle<F: PersistentExecutor>(
         backend
             .arm_guest_idle()
             .map_err(NextError::from_idle_error)?;
+        #[cfg(feature = "carrier-pool-test-control")]
+        tracing::trace!(
+            target: "carrick::idle_reentry_armed",
+            phase = ?owed.phase(),
+            "owed guest idle reentry armed"
+        );
         let reentered = backend.wait_in_guest();
         backend.disarm_guest_idle();
         drop(reentry_wait);
