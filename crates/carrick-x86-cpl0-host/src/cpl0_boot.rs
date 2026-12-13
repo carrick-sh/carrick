@@ -6238,7 +6238,10 @@ impl<'a> LoadedRingOwnerControl<'a> {
 /// A forwarded frame copied out of a physical CPU's private CPL0 stack.
 /// Another task may reuse that stack while this one waits; the frame is
 /// restored only after its exact task and MM binding is loaded again.
-pub struct ProductionForwardFrame {
+///
+/// It is the CPL0 leaf's crossing: it exists only inside the one
+/// [`ProductionForwardFrame`] receipt its stop issued.
+pub struct Cpl0Crossing {
     task: carrick_guest_arch::TaskIdentity,
     slot: carrick_guest_arch::CpuId,
     address: u64,
@@ -6246,7 +6249,46 @@ pub struct ProductionForwardFrame {
     frame: NativeFrame,
 }
 
-impl ProductionForwardFrame {
+/// The linear receipt of one stopped CPL0 forward: issued once per stop by
+/// the stopped seat ([`ProductionCpuLease::capture_forward`]) and consumed
+/// once at frame commit ([`ProductionCpuLease::complete_forward`]).
+///
+/// ```compile_fail,E0599
+/// fn twice(
+///     receipt: &carrick_x86_cpl0_host::cpl0_boot::ProductionForwardFrame,
+/// ) -> carrick_x86_cpl0_host::cpl0_boot::ProductionForwardFrame {
+///     receipt.clone()
+/// }
+/// ```
+/// ```compile_fail,E0451
+/// let _ = carrick_x86_cpl0_host::cpl0_boot::Cpl0Crossing { ..panic!() };
+/// ```
+pub type ProductionForwardFrame =
+    carrick_hal::carrier::stop::CrossingReceipt<crate::carrier_cpu::Cpl0Leaf>;
+
+/// The parts of a crossing its completion reads before consuming the receipt.
+#[derive(Clone, Copy)]
+struct Cpl0CrossingParts {
+    task: carrick_guest_arch::TaskIdentity,
+    slot: carrick_guest_arch::CpuId,
+    address: u64,
+    execution: ForwardExecution,
+    frame: NativeFrame,
+}
+
+impl Cpl0CrossingParts {
+    fn of(crossing: &Cpl0Crossing) -> Self {
+        Self {
+            task: crossing.task,
+            slot: crossing.slot,
+            address: crossing.address,
+            execution: crossing.execution,
+            frame: crossing.frame,
+        }
+    }
+}
+
+impl Cpl0Crossing {
     /// Who captured this forward: the root binding's leader, or a member.
     pub fn subject(&self) -> ForwardSubject {
         self.execution.subject()
@@ -7149,7 +7191,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let children = self.cpu.child_binding_authority();
-        self.cpu.with_forward_io(task, |io, active_binding| {
+        self.cpu.with_forward_io(task, |io, active_binding, stops| {
+            // One receipt per stop: a stop whose crossing authority already
+            // moved refuses before any frame read or host effect.
+            stops
+                .issuable()
+                .map_err(|refusal| fail(refusal.to_string()))?;
             let address = io.get_reg(X86Reg::Rax)?;
             let stack_end = checked_stack_end(custody.binding(slot).kernel_stack)
                 .ok_or_else(|| fail("forward kernel stack overflow"))?;
@@ -7178,25 +7225,29 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     .checked_add(1)
                     .ok_or_else(|| fail("idle peer forward counter exhausted"))?;
             }
-            Ok((
-                result,
-                ProductionForwardFrame {
-                    task,
-                    slot,
-                    address,
-                    execution,
-                    frame,
-                },
-            ))
+            let receipt = stops
+                .issue(
+                    &crate::carrier_cpu::CPL0_STOP_SEAL,
+                    Cpl0Crossing {
+                        task,
+                        slot,
+                        address,
+                        execution,
+                        frame,
+                    },
+                )
+                .map_err(|(refusal, _)| fail(refusal.to_string()))?;
+            Ok((result, receipt))
         })
     }
 
     pub fn complete_forward(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
-        token: ProductionForwardFrame,
+        receipt: ProductionForwardFrame,
         value: i64,
     ) -> Result<(), TrapError> {
+        let token = Cpl0CrossingParts::of(receipt.crossing());
         if token.task != task || self.physical_slot() != Some(token.slot) {
             return Err(fail("forward completion task or physical slot changed"));
         }
@@ -7205,7 +7256,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let children = self.cpu.child_binding_authority();
-        self.cpu.with_forward_io(task, |io, active_binding| {
+        self.cpu.with_forward_io(task, |io, active_binding, stops| {
             let lease = StoppedCpuLease {
                 cpu: token.slot,
                 io,
@@ -7227,6 +7278,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 .host_ptr(gpa, size_of::<NativeFrame>())
                 .ok_or_else(|| fail("forward completion frame backing"))?
                 .cast::<NativeFrame>();
+            // The last check, and the commit: a receipt held across a guest
+            // entry of this seat is stale (its frame is the guest's again)
+            // and is refused before any effect below.
+            stops
+                .discharge(&crate::carrier_cpu::CPL0_STOP_SEAL, receipt)
+                .map_err(|(refusal, _)| fail(refusal.to_string()))?;
             let mut frame = token.frame;
             frame.rax = value as u64;
             let interrupted = if token.frame.rax == carrick_el1_abi::HostObjectWriteCrossing::NUMBER
@@ -7253,9 +7310,10 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     pub fn with_retained_forward<R>(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
-        token: &ProductionForwardFrame,
+        receipt: &ProductionForwardFrame,
         service: impl FnOnce(&mut ForwardVenue<'_, M, Mem>) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
+        let token = receipt.crossing();
         if token.task != task || self.physical_slot() != Some(token.slot) {
             return Err(fail("retained forward task or physical slot changed"));
         }
@@ -7264,7 +7322,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let children = self.cpu.child_binding_authority();
-        self.cpu.with_forward_io(task, |io, active_binding| {
+        self.cpu.with_forward_io(task, |io, active_binding, _| {
             let lease = StoppedCpuLease {
                 cpu: token.slot,
                 io,
