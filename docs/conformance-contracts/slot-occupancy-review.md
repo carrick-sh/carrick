@@ -16,7 +16,11 @@ already vacant slots are not re-read and the no-maintenance-root case retains
 host-owned occupancy. This documents the existing ownership boundary rather
 than changing host initialization or the unpublished-entry policy (#1413).
 
-CPL0's execution-root reader is not a terminal-custody decision. Its executor
-still has no zone slot; extending idle vacancy to it remains dependent on
-#925. Signed EL1 execution and paired performance evidence remain necessary
-for full runtime acceptance; VM-free results cannot establish either.
+CPL0's execution-root reader is not a terminal-custody decision. #925 supplies
+the physical peer's retained zone through its stopped CPU lease, then checks
+the exact slot's switched record and installed-space word before the shared
+idle issuer admits a handoff. A retained owner owes a guest KICK reentry. The
+KVM production witness and its deletion mutants are the acceptance evidence
+for this step; the soft x86 runtime pool entry is tracked by #4010. Signed EL1
+execution and paired performance evidence remain necessary for full runtime
+acceptance; VM-free results cannot establish either.
