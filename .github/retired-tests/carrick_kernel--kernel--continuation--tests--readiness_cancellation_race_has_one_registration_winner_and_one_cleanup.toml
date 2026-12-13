@@ -1,4 +1,4 @@
 test = "carrick_kernel::kernel::continuation::tests::readiness_cancellation_race_has_one_registration_winner_and_one_cleanup"
 reason = "#4024: Ready remains cancellable until resume admission, so the race now asserts one publication winner and exact cancellation retirement."
 replaced_by = "carrick_kernel::kernel::continuation::tests::readiness_cancellation_race_retires_ready_before_resume_admission"
-pr = 4024
+pr = 4026

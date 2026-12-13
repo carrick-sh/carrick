@@ -1,4 +1,4 @@
 test = "carrick_kernel::kernel::continuation::tests::duplicate_ready_and_cancel_after_ready_are_rejected_without_extra_wake"
 reason = "#4024: a duplicate Ready remains refused while cancellation of the first Ready retires the registration before admission."
 replaced_by = "carrick_kernel::kernel::continuation::tests::duplicate_ready_is_rejected_and_cancel_after_ready_retires_without_extra_wake"
-pr = 4024
+pr = 4026
