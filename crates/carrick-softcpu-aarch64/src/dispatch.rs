@@ -2121,12 +2121,23 @@ mod tests {
         }
 
         let mut mem = LocalFlat(Flat::default());
-        // ENTRY: b ENTRY+0x20;
-        // ENTRY+0x20: ic iallu; tlbi vmalle1; hvc #2
-        // (b +0x20 = 0x1400_0008, ic iallu = 0xd508_751f, tlbi vmalle1 = 0xd508_871f, hvc #2 = 0xd400_0042)
-        mem.0.code(ENTRY, &[0x1400_0008]);
-        mem.0
-            .code(ENTRY + 0x20, &[0xd508_751f, 0xd508_871f, 0xd400_0042]);
+        // ENTRY: movz x1, #2; b ENTRY+0x20
+        // ENTRY+0x20: subs x1, x1, #1; b.ne ENTRY+0x20 (loops once -> table hit!)
+        // ENTRY+0x28: ic iallu; tlbi vmalle1; hvc #2
+        // (movz x1, #2 = 0xd280_0041, b +0x1c = 0x1400_0007,
+        //  subs x1, x1, #1 = 0xf100_0421, b.ne -4 = 0x54ff_ffe1,
+        //  ic iallu = 0xd508_751f, tlbi vmalle1 = 0xd508_871f, hvc #2 = 0xd400_0042)
+        mem.0.code(ENTRY, &[0xd280_0041, 0x1400_0007]);
+        mem.0.code(
+            ENTRY + 0x20,
+            &[
+                0xf100_0421,
+                0x54ff_ffe1,
+                0xd508_751f,
+                0xd508_871f,
+                0xd400_0042,
+            ],
+        );
 
         let mut cpu = el1();
         let mut monitor = ExclusiveMonitor::default();
@@ -2156,8 +2167,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(report.work.chain.table_misses(), 1);
-        assert_eq!(report.work.chain.links_written(), 4);
+        assert_eq!(report.work.chain.table_hits(), 1);
+        assert_eq!(report.work.chain.table_misses(), 2);
+        assert_eq!(report.work.chain.links_written(), 5);
         assert_eq!(
             report.work.chain.link_drops_for(LinkDropCause::Code),
             1,
