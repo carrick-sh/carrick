@@ -480,6 +480,19 @@ pub mod frame {
     pub const BYTES: usize = SLOTS * 8 + 32 * 16;
 }
 
+const _: () = {
+    use carrick_softmmu::block_cache::TargetRecord;
+    assert!(TargetRecord::SIZE == 16);
+    assert!(TargetRecord::ALIGN == 8);
+    assert!(TargetRecord::SHIFT == 4);
+    assert!(TargetRecord::TAG_OFFSET == 0);
+    assert!(TargetRecord::ENTRY_OFFSET == 8);
+    assert!(frame::LINK_PC as usize == TargetRecord::TAG_OFFSET);
+    assert!(frame::LINK_ENTRY as usize == TargetRecord::ENTRY_OFFSET);
+    assert!(frame::LINK_SHIFT == TargetRecord::SHIFT);
+    assert!((1usize << frame::LINK_SHIFT) == TargetRecord::SIZE);
+};
+
 /// The frame a block runs against. The host adapter places it at the top of a
 /// dedicated host stack region; this crate only defines its contents.
 #[derive(Debug, Clone, PartialEq, Eq)]

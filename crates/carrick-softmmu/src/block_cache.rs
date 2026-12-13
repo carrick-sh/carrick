@@ -29,10 +29,13 @@
 //! work (kicks, interrupts, timers): [`CHAIN_QUANTUM`] is that bound for
 //! every soft CPU.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
-use core::num::NonZeroUsize;
+use core::marker::PhantomData;
+use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The most blocks one chained launch runs before the dispatcher polls for
@@ -540,6 +543,420 @@ impl ChainSlots {
     }
 }
 
+/// One record in a [`TargetTable`], read directly by emitted code (#3863).
+///
+/// Emitted code indexes a contiguous array of these records by the ISA's
+/// slot hash, checks full-width `tag` equality against the guest target PC,
+/// and branches to `entry` only when `entry` is nonzero. Empty is `{0, 0}`.
+///
+/// Fields are private so an external crate cannot construct or mutate records
+/// directly:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::block_cache::TargetRecord;
+/// let _ = TargetRecord { tag: 0x1000, entry: 0x2000 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_softmmu::block_cache::TargetRecord;
+/// let mut record = TargetRecord::EMPTY;
+/// record.entry = 0x2000;
+/// ```
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TargetRecord {
+    tag: u64,
+    entry: u64,
+}
+
+impl TargetRecord {
+    /// Byte size of one record (`1 << Self::SHIFT`).
+    pub const SIZE: usize = 16;
+    /// Byte alignment of one record.
+    pub const ALIGN: usize = 8;
+    /// Log2 byte stride for emitted indexed addressing (`1 << 4 == 16`).
+    pub const SHIFT: u32 = 4;
+    /// Byte offset of `tag` inside [`TargetRecord`].
+    pub const TAG_OFFSET: usize = 0;
+    /// Byte offset of `entry` inside [`TargetRecord`].
+    pub const ENTRY_OFFSET: usize = 8;
+    /// An empty record: tag `0` and entry `0`.
+    pub const EMPTY: Self = Self { tag: 0, entry: 0 };
+
+    /// The full-width guest target tag stored in this record.
+    #[must_use]
+    pub const fn tag(self) -> u64 {
+        self.tag
+    }
+
+    /// The host entry address stored in this record, or `0` when empty.
+    #[must_use]
+    pub const fn entry(self) -> u64 {
+        self.entry
+    }
+
+    /// Whether this record is empty (`entry == 0`).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.entry == 0
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<TargetRecord>() == 16);
+    assert!(core::mem::align_of::<TargetRecord>() == 8);
+    assert!(core::mem::offset_of!(TargetRecord, tag) == 0);
+    assert!(core::mem::offset_of!(TargetRecord, entry) == 8);
+    assert!(TargetRecord::SIZE == 16);
+    assert!(TargetRecord::ALIGN == 8);
+    assert!(TargetRecord::SHIFT == 4);
+    assert!(TargetRecord::TAG_OFFSET == 0);
+    assert!(TargetRecord::ENTRY_OFFSET == 8);
+    assert!((1usize << TargetRecord::SHIFT) == 16);
+};
+
+/// Carrier-private owner brand for a [`TargetTable`] (#3863).
+///
+/// Separate from the table's payload type `O`: each soft CPU carrier defines
+/// its own brand type and a crate-private, non-[`Default`] [`Self::Seal`]
+/// token. Construction, mutation, owner lookup and record indexing all demand
+/// `&Self::Seal`, so no crate outside the owning carrier can build, read or
+/// mutate a carrier's table — even via generic type inference.
+///
+/// # Safety
+///
+/// [`Self::Seal`] must be unforgeable outside the owning carrier crate (a
+/// type with private fields, no public constructors, no [`Default`]
+/// implementation, and never returned from a public getter).
+///
+/// Safe external code cannot implement this trait for a foreign brand:
+///
+/// ```compile_fail,E0200
+/// use carrick_softmmu::block_cache::TargetTableBrand;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// impl TargetTableBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+/// ```
+///
+/// Nor can an external crate build a [`TargetTable`] with a foreign owner
+/// that does not implement [`TargetTableBrand`]:
+///
+/// ```compile_fail,E0277
+/// use carrick_softmmu::block_cache::TargetTable;
+///
+/// enum ForeignBrand {}
+/// struct ForeignSeal;
+/// let _table: TargetTable<ForeignBrand, (), 6> = TargetTable::new(&ForeignSeal);
+/// ```
+pub unsafe trait TargetTableBrand {
+    /// Carrier-private, non-[`Default`] capability token required for every
+    /// [`TargetTable`] operation.
+    type Seal;
+}
+
+const NO_OCCUPIED_POS: u32 = u32::MAX;
+
+/// Tagged, direct-mapped per-vCPU branch target table shared by soft AArch64
+/// and soft x86 (#3863, seam C2).
+///
+/// Holds `1 << BITS` contiguous [`TargetRecord`] entries for emitted code to
+/// probe, a parallel `owners` slice pinning resident code (for AArch64
+/// `Arc<ResidentBlock<HostCode>>`, or `()` for x86), and an occupied-slot list
+/// so [`Self::unlink_all`] and [`Self::unlink_where`] walk only the slots
+/// linked since the last unlink.
+///
+/// # Sealing
+///
+/// Every operation requires `&B::Seal`. Fields are private, and no public
+/// getter returns a seal or mutable access to records or owners.
+///
+/// Missing seal on construction:
+///
+/// ```compile_fail,E0061
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
+///     TargetTable::new()
+/// }
+/// ```
+///
+/// Wrong seal type on construction:
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
+///     TargetTable::new(&())
+/// }
+/// ```
+///
+/// Generic inference cannot conjure a carrier's non-[`Default`] seal:
+///
+/// ```compile_fail,E0277
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// mod carrier {
+///     use super::*;
+///     pub enum Brand {}
+///     pub struct Seal(());
+///     // SAFETY: `Seal` is private to `carrier` and non-`Default`.
+///     unsafe impl TargetTableBrand for Brand {
+///         type Seal = Seal;
+///     }
+///     pub fn accept(_: TargetTable<Brand, (), 6>) {}
+/// }
+/// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6>
+/// where
+///     B::Seal: Default,
+/// {
+///     TargetTable::new(&B::Seal::default())
+/// }
+/// fn attack() {
+///     carrier::accept(forge());
+/// }
+/// ```
+///
+/// Struct literal construction is refused:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn forge<B: TargetTableBrand>() -> TargetTable<B, (), 6> {
+///     TargetTable {
+///         records: Box::new([]),
+///         owners: Box::new([]),
+///         occupied: Vec::new(),
+///         occupied_pos: Box::new([]),
+///         _brand: core::marker::PhantomData,
+///     }
+/// }
+/// ```
+///
+/// Direct field access is refused:
+///
+/// ```compile_fail,E0616
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn peek<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) -> usize {
+///     table.records.len()
+/// }
+/// ```
+///
+/// Calling a mutator with a foreign seal is refused:
+///
+/// ```compile_fail,E0308
+/// use core::num::NonZeroU64;
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn mutate<B: TargetTableBrand>(table: &mut TargetTable<B, (), 6>) {
+///     let entry = NonZeroU64::new(0x1000).unwrap();
+///     let _ = table.link(&(), 0, 0x4000, entry, ());
+/// }
+/// ```
+///
+/// Calling owner lookup or record indexing with a foreign seal is refused:
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
+///     let _ = table.owner_at(&(), 0);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
+///     let _ = table.record_at(&(), 0);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn inspect<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
+///     let _ = table.records_ptr(&());
+/// }
+/// ```
+///
+/// Calling `unlink_all` with a foreign seal is refused:
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn clear<B: TargetTableBrand>(table: &mut TargetTable<B, (), 6>) {
+///     let _ = table.unlink_all(&());
+/// }
+/// ```
+///
+/// No public getter returns a seal or capability:
+///
+/// ```compile_fail,E0599
+/// use carrick_softmmu::block_cache::{TargetTable, TargetTableBrand};
+/// fn steal<B: TargetTableBrand>(table: &TargetTable<B, (), 6>) {
+///     let _ = table.seal();
+/// }
+/// ```
+pub struct TargetTable<B: TargetTableBrand, O, const BITS: u32> {
+    records: Box<[TargetRecord]>,
+    owners: Box<[Option<O>]>,
+    occupied: Vec<usize>,
+    occupied_pos: Box<[u32]>,
+    _brand: PhantomData<fn(B) -> B>,
+}
+
+impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
+    const _VALID_BITS: () = {
+        assert!(BITS > 0 && BITS <= 24);
+    };
+
+    /// Number of record slots in this table (`1 << BITS`).
+    pub const SLOTS: usize = {
+        let () = Self::_VALID_BITS;
+        1usize << BITS
+    };
+
+    /// Bitmask for a slot index (`Self::SLOTS - 1`).
+    pub const INDEX_MASK: usize = Self::SLOTS - 1;
+
+    /// Allocate an empty table of `1 << BITS` records and parallel owner slots.
+    #[must_use]
+    pub fn new(_seal: &B::Seal) -> Self {
+        let slots = Self::SLOTS;
+        Self {
+            records: vec![TargetRecord::EMPTY; slots].into_boxed_slice(),
+            owners: (0..slots).map(|_| None).collect(),
+            occupied: Vec::new(),
+            occupied_pos: vec![NO_OCCUPIED_POS; slots].into_boxed_slice(),
+            _brand: PhantomData,
+        }
+    }
+
+    /// Read-only base pointer to the contiguous `[TargetRecord; 1 << BITS]`
+    /// storage, lent to emitted code during a guarded launch.
+    #[must_use]
+    pub fn records_ptr(&self, _seal: &B::Seal) -> *const TargetRecord {
+        self.records.as_ptr()
+    }
+
+    /// Read the record at `index`, or `None` if `index >= Self::SLOTS`.
+    #[must_use]
+    pub fn record_at(&self, _seal: &B::Seal, index: usize) -> Option<TargetRecord> {
+        self.records.get(index).copied()
+    }
+
+    /// Borrow the owner pinned at `index`, or `None` when the slot is empty or
+    /// `index` is out of range (including a no-edge sentinel such as
+    /// `usize::MAX`).
+    #[must_use]
+    pub fn owner_at(&self, _seal: &B::Seal, index: usize) -> Option<&O> {
+        self.owners.get(index)?.as_ref()
+    }
+
+    /// Number of currently occupied slots tracked in the occupied list.
+    #[must_use]
+    pub fn occupied_len(&self, _seal: &B::Seal) -> usize {
+        self.occupied.len()
+    }
+
+    /// Publish `(tag, entry)` and its parallel `owner` into slot `index`.
+    ///
+    /// Returns `false` without mutating the table if `index >= Self::SLOTS`.
+    pub fn link(
+        &mut self,
+        _seal: &B::Seal,
+        index: usize,
+        tag: u64,
+        entry: NonZeroU64,
+        owner: O,
+    ) -> bool {
+        if index >= Self::SLOTS {
+            return false;
+        }
+        self.owners[index] = Some(owner);
+        self.records[index] = TargetRecord {
+            tag,
+            entry: entry.get(),
+        };
+        if self.occupied_pos[index] == NO_OCCUPIED_POS {
+            self.occupied_pos[index] = self.occupied.len() as u32;
+            self.occupied.push(index);
+        }
+        true
+    }
+
+    /// Clear slot `index` only if it still holds `(tag, entry)`.
+    ///
+    /// Used when a dying block revokes records that named it without
+    /// disturbing a slot that has since been overwritten or rebound. Returns
+    /// `true` if the slot matched and was cleared.
+    pub fn unlink_if(
+        &mut self,
+        _seal: &B::Seal,
+        index: usize,
+        tag: u64,
+        entry: NonZeroU64,
+    ) -> bool {
+        let Some(record) = self.records.get(index) else {
+            return false;
+        };
+        if record.tag != tag || record.entry != entry.get() {
+            return false;
+        }
+        self.clear_slot_at(index);
+        true
+    }
+
+    /// Clear every occupied slot whose owner satisfies `predicate`, walking only
+    /// the occupied list. Returns the number of records cleared.
+    pub fn unlink_where(
+        &mut self,
+        _seal: &B::Seal,
+        mut predicate: impl FnMut(&O) -> bool,
+    ) -> usize {
+        let mut cleared = 0;
+        let mut pos = 0;
+        while pos < self.occupied.len() {
+            let index = self.occupied[pos];
+            if self.owners[index].as_ref().is_some_and(&mut predicate) {
+                self.records[index] = TargetRecord::EMPTY;
+                self.owners[index] = None;
+                self.occupied_pos[index] = NO_OCCUPIED_POS;
+                self.occupied.swap_remove(pos);
+                if let Some(&moved) = self.occupied.get(pos) {
+                    self.occupied_pos[moved] = pos as u32;
+                }
+                cleared += 1;
+            } else {
+                pos += 1;
+            }
+        }
+        cleared
+    }
+
+    /// Clear every occupied slot, walking only the occupied list (bounded by
+    /// the links installed since the previous unlink-all). Returns the number
+    /// of records cleared.
+    pub fn unlink_all(&mut self, _seal: &B::Seal) -> usize {
+        let mut cleared = 0;
+        for index in self.occupied.drain(..) {
+            self.records[index] = TargetRecord::EMPTY;
+            self.owners[index] = None;
+            self.occupied_pos[index] = NO_OCCUPIED_POS;
+            cleared += 1;
+        }
+        cleared
+    }
+
+    fn clear_slot_at(&mut self, index: usize) {
+        self.records[index] = TargetRecord::EMPTY;
+        self.owners[index] = None;
+        let pos = self.occupied_pos[index];
+        if pos != NO_OCCUPIED_POS {
+            let pos = pos as usize;
+            self.occupied_pos[index] = NO_OCCUPIED_POS;
+            self.occupied.swap_remove(pos);
+            if let Some(&moved) = self.occupied.get(pos) {
+                self.occupied_pos[moved] = pos as u32;
+            }
+        }
+    }
+}
+
 /// Chained-block accounting for one launch (#3863).
 ///
 /// The dispatcher loads a launch's *fuel*: the number of blocks it may run.
@@ -622,6 +1039,259 @@ impl ChainFuel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    enum TestTargetBrand {}
+    struct TestTargetSeal(());
+
+    // SAFETY: `TestTargetSeal` is test-module-private and non-`Default`.
+    unsafe impl TargetTableBrand for TestTargetBrand {
+        type Seal = TestTargetSeal;
+    }
+
+    const TEST_TARGET_SEAL: TestTargetSeal = TestTargetSeal(());
+
+    #[test]
+    fn target_record_layout_is_pinned_by_literals() {
+        assert_eq!(core::mem::size_of::<TargetRecord>(), 16);
+        assert_eq!(core::mem::align_of::<TargetRecord>(), 8);
+        assert_eq!(core::mem::offset_of!(TargetRecord, tag), 0);
+        assert_eq!(core::mem::offset_of!(TargetRecord, entry), 8);
+        assert_eq!(TargetRecord::SIZE, 16);
+        assert_eq!(TargetRecord::ALIGN, 8);
+        assert_eq!(TargetRecord::SHIFT, 4);
+        assert_eq!(1usize << TargetRecord::SHIFT, 16);
+        assert_eq!(TargetRecord::TAG_OFFSET, 0);
+        assert_eq!(TargetRecord::ENTRY_OFFSET, 8);
+        assert!(TargetRecord::EMPTY.is_empty());
+        assert_eq!(TargetRecord::EMPTY.tag(), 0);
+        assert_eq!(TargetRecord::EMPTY.entry(), 0);
+
+        // Verify raw byte placement at offsets 0 and 8 using asymmetric
+        // high-bit values so a field swap or 32-bit truncation cannot pass.
+        let mut table = TargetTable::<TestTargetBrand, (), 6>::new(&TEST_TARGET_SEAL);
+        let tag = 0xfedc_ba98_7654_3210u64;
+        let entry = NonZeroU64::new(0x8000_1122_3344_5566).unwrap();
+        assert!(table.link(&TEST_TARGET_SEAL, 5, tag, entry, ()));
+        let base = table.records_ptr(&TEST_TARGET_SEAL).cast::<u8>();
+        // SAFETY: `base` points to `64` initialized `TargetRecord`s; slot 5
+        // sits at byte offset `5 * 16 = 80`, aligned to 8 bytes.
+        let (raw_tag, raw_entry) = unsafe {
+            let slot_base = base.add(5 * 16);
+            let raw_tag = core::ptr::read(slot_base.add(0).cast::<u64>());
+            let raw_entry = core::ptr::read(slot_base.add(8).cast::<u64>());
+            (raw_tag, raw_entry)
+        };
+        assert_eq!(raw_tag, tag);
+        assert_eq!(raw_entry, entry.get());
+    }
+
+    #[test]
+    fn target_table_link_overwrite_collision_and_sentinel_lookup() {
+        use alloc::rc::Rc;
+
+        let mut table = TargetTable::<TestTargetBrand, Rc<u64>, 6>::new(&TEST_TARGET_SEAL);
+        assert_eq!(TargetTable::<TestTargetBrand, Rc<u64>, 6>::SLOTS, 64);
+        assert_eq!(TargetTable::<TestTargetBrand, Rc<u64>, 6>::INDEX_MASK, 63);
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+        // No-edge sentinel and out-of-range indices miss without panicking.
+        assert!(table.owner_at(&TEST_TARGET_SEAL, usize::MAX).is_none());
+        assert!(table.record_at(&TEST_TARGET_SEAL, usize::MAX).is_none());
+        assert!(table.owner_at(&TEST_TARGET_SEAL, 64).is_none());
+        assert!(table.record_at(&TEST_TARGET_SEAL, 64).is_none());
+        assert!(table.owner_at(&TEST_TARGET_SEAL, 0).is_none());
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, 0),
+            Some(TargetRecord::EMPTY)
+        );
+
+        let owner_a = Rc::new(0x5000u64);
+        let owner_b = Rc::new(0x6000u64);
+        let entry_a = NonZeroU64::new(0xffff_0000_0001_0004).unwrap();
+        let entry_b = NonZeroU64::new(0xffff_0000_0002_0008).unwrap();
+
+        // Out-of-bounds link is refused and leaves table unchanged.
+        assert!(!table.link(&TEST_TARGET_SEAL, 64, 0x5000, entry_a, Rc::clone(&owner_a)));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+        assert_eq!(Rc::strong_count(&owner_a), 1);
+
+        // Link slot 5 with owner_a, including tag == 0 with nonzero entry.
+        assert!(table.link(&TEST_TARGET_SEAL, 5, 0, entry_a, Rc::clone(&owner_a)));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 1);
+        assert_eq!(Rc::strong_count(&owner_a), 2);
+        let rec = table.record_at(&TEST_TARGET_SEAL, 5).unwrap();
+        assert!(!rec.is_empty());
+        assert_eq!((rec.tag(), rec.entry()), (0, entry_a.get()));
+        assert_eq!(
+            table.owner_at(&TEST_TARGET_SEAL, 5).map(|o| **o),
+            Some(0x5000)
+        );
+
+        // Colliding link into slot 5 drops owner_a, installs owner_b, and does
+        // not duplicate slot 5 in the occupied list.
+        assert!(table.link(
+            &TEST_TARGET_SEAL,
+            5,
+            0x8000_0000_0000_600c,
+            entry_b,
+            Rc::clone(&owner_b)
+        ));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 1);
+        assert_eq!(Rc::strong_count(&owner_a), 1);
+        assert_eq!(Rc::strong_count(&owner_b), 2);
+        let rec = table.record_at(&TEST_TARGET_SEAL, 5).unwrap();
+        assert_eq!(
+            (rec.tag(), rec.entry()),
+            (0x8000_0000_0000_600c, entry_b.get())
+        );
+        assert_eq!(
+            table.owner_at(&TEST_TARGET_SEAL, 5).map(|o| **o),
+            Some(0x6000)
+        );
+    }
+
+    #[test]
+    fn target_table_unlink_where_and_unlink_all_drop_owners_selectively() {
+        use alloc::rc::Rc;
+
+        #[derive(Debug)]
+        struct FrameOwner {
+            frame: u64,
+            _pin: Rc<()>,
+        }
+
+        let pin_a = Rc::new(());
+        let pin_b = Rc::new(());
+        let mut table = TargetTable::<TestTargetBrand, FrameOwner, 6>::new(&TEST_TARGET_SEAL);
+        let e1 = NonZeroU64::new(0x1_0000_0004).unwrap();
+        let e2 = NonZeroU64::new(0x2_0000_0008).unwrap();
+        let e3 = NonZeroU64::new(0x3_0000_000c).unwrap();
+
+        assert!(table.link(
+            &TEST_TARGET_SEAL,
+            1,
+            0x4000,
+            e1,
+            FrameOwner {
+                frame: 0x4000,
+                _pin: Rc::clone(&pin_a),
+            }
+        ));
+        assert!(table.link(
+            &TEST_TARGET_SEAL,
+            17,
+            0x5000,
+            e2,
+            FrameOwner {
+                frame: 0x5000,
+                _pin: Rc::clone(&pin_b),
+            }
+        ));
+        assert!(table.link(
+            &TEST_TARGET_SEAL,
+            63,
+            0x4040,
+            e3,
+            FrameOwner {
+                frame: 0x4000,
+                _pin: Rc::clone(&pin_a),
+            }
+        ));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 3);
+        assert_eq!(Rc::strong_count(&pin_a), 3);
+        assert_eq!(Rc::strong_count(&pin_b), 2);
+
+        // Per-frame unlink removes only frame 0x4000 slots and drops their pins.
+        let removed = table.unlink_where(&TEST_TARGET_SEAL, |owner| owner.frame == 0x4000);
+        assert_eq!(removed, 2);
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 1);
+        assert_eq!(Rc::strong_count(&pin_a), 1);
+        assert_eq!(Rc::strong_count(&pin_b), 2);
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, 1),
+            Some(TargetRecord::EMPTY)
+        );
+        assert!(table.owner_at(&TEST_TARGET_SEAL, 1).is_none());
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, 63),
+            Some(TargetRecord::EMPTY)
+        );
+        assert!(table.owner_at(&TEST_TARGET_SEAL, 63).is_none());
+        // Unrelated frame 0x5000 stays intact.
+        assert_eq!(
+            table
+                .record_at(&TEST_TARGET_SEAL, 17)
+                .map(|r| (r.tag(), r.entry())),
+            Some((0x5000, e2.get()))
+        );
+        assert_eq!(
+            table.owner_at(&TEST_TARGET_SEAL, 17).map(|o| o.frame),
+            Some(0x5000)
+        );
+
+        // unlink_all clears the remaining slot and drops pin_b.
+        assert_eq!(table.unlink_all(&TEST_TARGET_SEAL), 1);
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+        assert_eq!(Rc::strong_count(&pin_b), 1);
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, 17),
+            Some(TargetRecord::EMPTY)
+        );
+        assert!(table.owner_at(&TEST_TARGET_SEAL, 17).is_none());
+        // Second unlink_all does nothing.
+        assert_eq!(table.unlink_all(&TEST_TARGET_SEAL), 0);
+    }
+
+    #[test]
+    fn target_table_unlink_if_only_clears_exact_match_and_supports_16bit_x86_table() {
+        let mut table = TargetTable::<TestTargetBrand, (), 16>::new(&TEST_TARGET_SEAL);
+        assert_eq!(TargetTable::<TestTargetBrand, (), 16>::SLOTS, 65_536);
+        assert_eq!(TargetTable::<TestTargetBrand, (), 16>::INDEX_MASK, 0xffff);
+
+        let tag_a = 0xffff_8000_1234_abcd_u64;
+        let tag_b = 0x0000_7fff_5678_abcd_u64;
+        let idx = (tag_a as usize) & TargetTable::<TestTargetBrand, (), 16>::INDEX_MASK;
+        assert_eq!(idx, 0xabcd);
+        let entry_a = NonZeroU64::new(0x7f00_0001_0000).unwrap();
+        let entry_b = NonZeroU64::new(0x7f00_0002_0000).unwrap();
+
+        assert!(table.link(&TEST_TARGET_SEAL, idx, tag_a, entry_a, ()));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 1);
+
+        // Mismatched tag, mismatched entry, or out-of-range index are refused.
+        assert!(!table.unlink_if(&TEST_TARGET_SEAL, idx, tag_b, entry_a));
+        assert!(!table.unlink_if(&TEST_TARGET_SEAL, idx, tag_a, entry_b));
+        assert!(!table.unlink_if(&TEST_TARGET_SEAL, 65_536, tag_a, entry_a));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 1);
+        assert_eq!(
+            table
+                .record_at(&TEST_TARGET_SEAL, idx)
+                .map(|r| (r.tag(), r.entry())),
+            Some((tag_a, entry_a.get()))
+        );
+
+        // Exact match clears the slot and removes it from occupied list.
+        assert!(table.unlink_if(&TEST_TARGET_SEAL, idx, tag_a, entry_a));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, idx),
+            Some(TargetRecord::EMPTY)
+        );
+
+        // Re-linking after unlink_if does not duplicate occupied entries.
+        assert!(table.link(&TEST_TARGET_SEAL, idx, tag_b, entry_b, ()));
+        assert!(table.link(&TEST_TARGET_SEAL, 0, 0x4000, entry_a, ()));
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 2);
+        assert_eq!(table.unlink_all(&TEST_TARGET_SEAL), 2);
+        assert_eq!(table.occupied_len(&TEST_TARGET_SEAL), 0);
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, idx),
+            Some(TargetRecord::EMPTY)
+        );
+        assert_eq!(
+            table.record_at(&TEST_TARGET_SEAL, 0),
+            Some(TargetRecord::EMPTY)
+        );
+    }
 
     #[test]
     fn chain_slots_link_unlink_and_recycle() {
