@@ -1,6 +1,6 @@
 # Carrick Crate Map
 
-Carrick is a 66-crate Cargo workspace. The product path is:
+Carrick is a 67-crate Cargo workspace. The product path is:
 
 ```text
 carrick-cli   -> carrick-engine -> { carrick-image, carrick-runtime -> carrick-kernel -> carrick-vfs } -> carrick-spec
@@ -94,6 +94,7 @@ lifecycle semantics.
 | Crate | Role |
 | --- | --- |
 | `carrick-aarch64` | Shared AArch64 engine (`Aarch64EngineCore`) used by the HVF AArch64 path (and shared with the KVM AArch64 lane). |
+| `carrick-cpl0-build-inputs` | Shared Cargo build dependency that tracks CPL0 image rebuild inputs for the KVM and soft-x86 backends. |
 | `carrick-el1` | Carrick guest EL1 runtime: neutral mechanisms compiled into AArch64 EL1 and x86_64 CPL0 images. Its `fault.rs`/`memory.rs` still name Linux policy (#673 layer 3). |
 | `carrick-el1-linux` | Linux personality client of `carrick-el1` (syscall dispatch, process owner, mm portal, signals) and the AArch64 EL1 image binary. |
 | `carrick-el1-image` | Precompiled in-guest EL1 kernel binary image embedded into the host runtime. |
