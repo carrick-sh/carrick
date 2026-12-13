@@ -811,7 +811,14 @@ the interrupted member, but the queue owner makes the selection and
 owns its dequeue. Derive the receipt from that dequeue and its
 handler/terminal decision, keyed to the same checkpoint. If the
 native event was already pending, consume its ring-side selection in
-that same checkpoint with no synthetic ingress event.
+that same checkpoint with no synthetic ingress event. Reuse the
+existing forwarded-wait mask slot protocol
+(`native_process_runtime.rs:12454–12471,15136–15147`) and the current
+ISA return/restart marker fields. Record operation attribution at the
+resume/selection/checkpoint owners. It does not need a new wire field
+on the native path. If the trace shows the existing checkpoint
+cannot represent the required authority, return to Q4 before making
+any ABI change.
 
 Route that fresh selection through
 `carrick-el1-linux/src/signal_delivery.rs:336–444`. Use the same
