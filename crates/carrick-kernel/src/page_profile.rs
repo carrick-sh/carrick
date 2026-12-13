@@ -95,8 +95,7 @@ fn resolve_execution_plan_for_host(
 /// Auto chooses soft ONLY for absent hypervisor capability (`ENOENT` on
 /// `/dev/kvm`), never after a permission, busy, or other hardware error
 /// (#1486, `docs/design/soft-x86-cpl0-bringup.md`).
-#[cfg(test)]
-fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
+pub fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
     !matches!(metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
