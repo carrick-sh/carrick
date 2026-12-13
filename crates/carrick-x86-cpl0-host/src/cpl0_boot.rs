@@ -6146,6 +6146,8 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     native_entropy: NativeEntropyService,
     cpu: CarrierCpu<M>,
     file_execution: Arc<FileExecution>,
+    idle_zone_wake:
+        Arc<dyn carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>>,
     _custody: Arc<std::sync::Mutex<Cpl0HostCustody<Mem>>>,
     /// The run root's settled exec this lane served, until the executor
     /// takes it (#2142).
@@ -6814,13 +6816,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let exit = self.cpu.run_idle_peer(armed)?;
         // The stopped physical lease owns this exact retained zone. A host
         // kick may have stopped the peer before its guest scheduler clears
-        // the switched record. Queue the existing guest KICK vector once
-        // before the shared issuer observes the slot; the issuer alone
-        // decides whether to retain the lease as owed or admit vacancy.
-        let stopped = self.stopped_idle_zone()?;
-        let (_, current, _) = stopped.proof_words();
-        if current.is_some() {
-            deliver_zone_reschedule(stopped.wake.as_ref(), stopped.slot, "idle reentry")?;
+        // the switched record. Queue the existing guest KICK vector once on
+        // a kick exit before the shared issuer observes the slot; normal
+        // traps and doorbells do not inject a spurious reschedule IRQ.
+        if matches!(exit, CarrierRunExit::Kick) {
+            let stopped = self.stopped_idle_zone()?;
+            let (_, current, _) = stopped.proof_words();
+            if current.is_some() {
+                deliver_zone_reschedule(stopped.wake.as_ref(), stopped.slot, "idle reentry")?;
+            }
         }
         Ok(exit)
     }
@@ -7115,18 +7119,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
 
     /// Authenticate this stopped peer's physical slot against its own
     /// retained guest zone. A missing or foreign physical slot mints no view.
+    /// Uses the lease's cached zone wake sink without locking `_custody`, so
+    /// an idle exit never stalls or deadlocks behind another custody holder.
     pub fn stopped_idle_zone(&self) -> Result<StoppedIdleZone<'_>, TrapError> {
         let cpu = self.idle_peer_cpu()?;
         let slot = SlotId::from_index(cpu.raw() as usize)
             .ok_or_else(|| fail("idle peer has no retained zone slot"))?;
-        let wake = self
-            ._custody
-            .lock()
-            .map_err(|_| fail("physical custody poisoned"))?
-            .carrier_zone_wake()?;
         Ok(StoppedIdleZone {
             slot,
-            wake,
+            wake: Arc::clone(&self.idle_zone_wake),
             _lease: std::marker::PhantomData,
         })
     }
@@ -8758,11 +8759,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuFactory<M, Mem> {
         if cpu.physical_slot() != Some(carrick_guest_arch::CpuId::new(slot as u32)) {
             return Err(fail("claimed CPU physical identity mismatch"));
         }
+        let idle_zone_wake = self
+            .custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?
+            .carrier_zone_wake()?;
         Ok(ProductionCpuLease {
             native_entropy: self.native_entropy,
             cpu,
             _custody: Arc::clone(&self.custody),
             file_execution: Arc::clone(&self.file_execution),
+            idle_zone_wake,
             root_exec: None,
         })
     }
