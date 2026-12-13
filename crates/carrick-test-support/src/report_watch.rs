@@ -57,10 +57,10 @@ impl ReportWatch {
     ) -> Result<String, String> {
         let deadline = Instant::now() + bound;
         loop {
-            if let Ok(report) = std::fs::read_to_string(&self.path) {
-                if matches(&report) {
-                    return Ok(report);
-                }
+            if let Ok(report) = std::fs::read_to_string(&self.path)
+                && matches(&report)
+            {
+                return Ok(report);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
