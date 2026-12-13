@@ -1190,13 +1190,20 @@ fn witness_hunks_cli_ignores_inherited_git_env_and_preserves_caller_checkout_and
         "caller staged diff changed!"
     );
 
-    // Also verify invoking with `--root` while GIT_DIR alone (no GIT_WORK_TREE)
-    // points elsewhere still discovers `--root` cleanly and leaves caller intact.
+    // Also verify invoking with `--root` while GIT_DIR + GIT_WORK_TREE point
+    // to a DIFFERENT repository still discovers `--root` cleanly and leaves
+    // both repositories untouched.
     let decoy = tempfile::tempdir().expect("decoy tempdir");
+    let decoy_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(decoy.path())
+        .status()
+        .expect("init decoy git");
+    assert!(decoy_init.success());
     let out2 = std::process::Command::new(env!("CARGO_BIN_EXE_carrick-xtask"))
         .current_dir(decoy.path())
-        .env("GIT_DIR", root.join(".git"))
-        .env_remove("GIT_WORK_TREE")
+        .env("GIT_DIR", decoy.path().join(".git"))
+        .env("GIT_WORK_TREE", decoy.path())
         .arg("--root")
         .arg(root)
         .args([
@@ -1211,10 +1218,10 @@ fn witness_hunks_cli_ignores_inherited_git_env_and_preserves_caller_checkout_and
         ])
         .arg(dir.path().join("target"))
         .output()
-        .expect("spawn carrick-xtask --root witness-hunks with GIT_DIR");
+        .expect("spawn carrick-xtask --root witness-hunks with foreign GIT_DIR");
     assert!(
         out2.status.success(),
-        "witness-hunks --root failed under inherited GIT_DIR:\nstdout:\n{}\nstderr:\n{}",
+        "witness-hunks --root failed under foreign GIT_DIR/GIT_WORK_TREE:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out2.stdout),
         String::from_utf8_lossy(&out2.stderr)
     );
