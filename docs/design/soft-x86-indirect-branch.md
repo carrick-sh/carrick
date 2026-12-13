@@ -525,9 +525,10 @@ re-executed instruction once; a signal taken on a fault steps the handler's
 first instruction (delivery keeps RF in the handler's flags,
 `carrick-el1-linux/src/x86_signal.rs:166`) and the instruction
 `rt_sigreturn` resumes at (`signal_return_flags` keeps bit 16,
-`carrick-sched-core/src/x86_context.rs:94`); each idle pass steps the `nop`
+`carrick-sched-core/src/x86_context.rs:94`); an idle pass steps the `nop`
 of `sti; nop; cli` and the `hlt` of `sti; hlt; cli`
-(`carrick-x86-cpl0/src/native_execution.rs:396`, `:478`). A new
+(`carrick-x86-cpl0/src/native_execution.rs:396`, `:478`): measured on main,
+6 `STI`s from IF=0 and 2 `HLT`s per pipe round trip ("No flush per exit"). A new
 `stepping_launches` counter reports it per row. Whether RF with no
 breakpoint armed needs to step at all is a separate, deferred question
 ("Reversible choices").
@@ -541,6 +542,9 @@ so an `INVLPG`-per-fault row still drops per fault. That is a real
 page-table invalidation and stays correct; whether it is frequent enough to
 filter by executable page is decided by the `link_drops` cause split on the
 demand-fault row below (follow-up #4036, not part of this design's claim).
+CR3 writes are the larger remaining cost: 6 per pipe round trip and 2 per
+`nanosleep` measured on main (follow-up #4038, likewise not part of this
+design's claim).
 
 ### Exit and fuel state machine
 
@@ -688,9 +692,11 @@ translation validity:
 `SoftCpuBackend`'s drop like the existing ones: `cflow_returns`,
 `cflow_indirect_jumps`, `cflow_indirect_calls` (resolver exits by kind),
 `ras_hits`, `ras_misses`, `table_hits`, `table_misses`, `links_written`,
-`link_drops` (drops that removed at least one link, also split by cause:
-identity, code, tlb, limits, off; on main the mode and the step bit are
-counted as two more causes), `stepping_launches` and
+`link_drops` (drops that removed at least one link, counted where
+`chain_unlink_count` is today, and also split by cause: identity, code,
+tlb, limits, off; on main the mode and the step bit are two more causes. A
+drop is attributed to a cause only when that component is the one that
+moved; a drop with no cause is in the total alone), `stepping_launches` and
 `predictor_set_evictions`. `links_written` is new: it counts each time the
 dispatcher writes a link into translated code's reach, that is each
 `ChainSlots::link` that newly links a direct-exit or return word and each
@@ -804,18 +810,27 @@ exit, run until it has taken E exits. The census gate gains
 exit status proves the loop ran: a row whose guest dies on its first exit
 fails on the status before any counter is read.
 
-| Fixture | The exit, E times | Stepping launches it forces | Enforcing bounds |
-|---|---|---|---|
-| `syscall-loop` | `getpid` (CPL3 → CPL0 → CPL3, back through `IRETQ`), E = 100 000 | not predicted; reported | `link_drops ≤ 100`, `links_written ≤ 2 000`, and `cflow_resolutions ≤ 1 %` of `blocks` |
-| `fault-loop` | a store to a `PROT_READ` anonymous page: `#PF`, `SIGSEGV` (`SEGV_ACCERR`) to a user handler that checks `si_addr`, moves the saved RIP past the store and returns through `rt_sigreturn`; no mapping changes. E = 100 000. Exit status 7 only if the handler ran exactly E times and the page is still zero. | RF: the handler's first instruction and the resumed instruction, about 2 E | the same three |
-| `timer-loop` | an `ITIMER_REAL` signal with a counting handler, no exit in the body, E = 10 000 | not predicted (an interrupt frame has RF=0, but the kernel's own `STI` sites on the path count); reported | `link_drops ≤ 100`, `links_written ≤ 2 000` |
-| `idle-loop` | `nanosleep` of 50 µs with no other runnable task, so the CPL0 kernel idles and is woken by its timer, E = 10 000. Exit status 7 only after E sleeps. | interrupt shadow: the `nop` of `sti; nop; cli` and the `hlt` of `sti; hlt; cli` on every idle pass, at least 2 E | `link_drops ≤ 100`, `links_written ≤ 2 000` |
+| Fixture | The exit, E times | Enforcing bounds |
+|---|---|---|
+| `syscall-loop` | `getpid` (CPL3 → CPL0 → CPL3, back through `IRETQ`), E = 100 000 | `link_drops ≤ 100`, `links_written ≤ 2 000`, and `cflow_resolutions ≤ 1 %` of `blocks` |
+| `fault-loop` | a store to a `PROT_READ` anonymous page: `#PF`, `SIGSEGV` (`SEGV_ACCERR`) to a user handler that checks `si_addr` and the saved RIP, moves the saved RIP past the store and returns through `rt_sigreturn`; no mapping changes. E = 10 000. Exit status 7 only if the handler ran exactly E times and the page is still zero. Covers **RF**: both `IRETQ`s of each fault load RF=1. | the same three |
+| `timer-loop` | an `ITIMER_REAL` signal with a counting handler, no exit in the body, E = 10 000 | `link_drops ≤ 100`, `links_written ≤ 2 000` |
+| `idle-loop` | a one-byte pipe round trip between the process and its forked child, E = 10 000 round trips. Each side blocks in `read`, so the CPL0 kernel idles through `sti; hlt; cli` and is woken. Covers **the interrupt shadow and the idle `HLT`**. Exit status 7 only after E round trips. | `link_drops − link_drops{tlb} ≤ 100`; `link_drops{tlb}` and `links_written` reported |
 
 The counts are allowances for start-up and warm-up, far below E: they say
 the cost does not scale with the number of exits. After warm-up an exit
 drops no link and relinks none. `stepping_launches` is reported on every
-row and bounded on none: it is O(E) by construction on the last two, and
-its cost is one dispatcher entry each.
+row and bounded on none: it is O(E) by construction on `fault-loop` and
+`idle-loop`, and its cost is one dispatcher entry each.
+
+`idle-loop` has a different bound because its exits include real root
+changes: two tasks with two address spaces take turns, and the kernel
+writes CR3. Those drops are the "TLB flush generation" row of the state
+machine and stay. The bound says the rest are gone: **no drop without a
+flush**. `link_drops{tlb}` counts drops whose only moved component is the
+flush generation; a drop taken with no component moved (which is what a
+restored step-bit or park drop would be) is counted in the total and in no
+cause, so it lands in the bounded difference.
 
 **Why `fault-loop` is a `#PF`.** In the CPL0 carrier only vector 14 has a
 handler that can return to user mode. `carrick_x86_user_page_fault`
@@ -835,25 +850,35 @@ host and spins, and the host ends the process
 guest-visible gap of its own, tracked by #1514, and no row here depends on
 it.
 
-This was run, not only read. The fixture described above (a direct call to
-an indirect call to the faulting store, N = 100 000) was built without libc
-and run on main `961ab565c` through `carrick run --platform linux/amd64
---vcpu soft`: results are in the PR's changelog comment. The same fixture
-with `ud2` and a `SIGILL` handler was run beside it as the control.
+**Run on main, not only read.** Each fixture was written without libc and
+run on main `961ab565c` through the production
+`carrick run --platform linux/amd64 --vcpu soft`, as
+`crates/carrick-cli/tests/x86_soft_run.rs` runs its fixtures. The
+`fault-loop` fixture at E = 100 000 exits 7: every fault reached the user
+handler and resumed, and the saved flags had RF set in all of them. The
+same fixture with `ud2` and a `SIGILL` handler exits 132 on its first
+iteration. The counts below are hits of the production sites under `gdb`
+at E = 1 000 and E = 2 000, given as the slope per exit; sources, commands
+and raw counts are in the PR's changelog comment.
 
-**Red on main, for the stated reason.** `link_drops` on main counts three
-causes that this design removes; the slice records each split out:
+| Row on main | link drops (`src/cpu.rs:616`) | TLB flush-generation moves | `IRETQ` | `STI` from IF=0 | `HLT` |
+|---|---:|---:|---:|---:|---:|
+| `syscall-loop` | 2.0 | 0 | 1 | 0 | 0 |
+| `fault-loop` | 14.0 | 0 | 2 | 0 | 0 |
+| `timer-loop` (measured with the body blocked in `pause`) | 12.4 | 0 | 2.9 | 0 | 0 |
+| `idle-loop` | 29.0 | 6.0 | 8 | 6 | 2 |
 
-| Row | Mode-key drops (two per CPL round trip) | Step-bit drops |
-|---|---|---|
-| `syscall-loop` | about 2 E | reported |
-| `fault-loop` | about 4 E (fault in and out, `rt_sigreturn` in and out) | about 2 E (RF) |
-| `timer-loop` | about 4 E | reported |
-| `idle-loop` | about 4 E | at least 2 E (interrupt shadow) |
-
-These are read from the code; a drop is counted only when a link existed,
-so the measured numbers can be lower, and slice 1 records them.
-`cflow_resolutions` is red until returns and indirect calls hit.
+So each row is red on main for the stated reason: the first three drop
+links on every exit although nothing flushes, and `idle-loop` drops 23
+times per round trip beyond its 6 flushes. Main cannot yet say which of
+those drops are the mode key and which the step bit; slice 1's cause split
+records that. Two things the measurement corrected: a single task sleeping
+in `nanosleep` does not reach the guest `HLT` at all (1 `HLT` in the whole
+run, and 2 CR3 flushes per sleep), so it cannot be the idle row; and every
+fixture that does reach `HLT` also writes CR3, which is why `idle-loop`
+bounds the drops that have no flush instead of all drops. The CR3 drops
+that remain (6 per round trip) are a cost this design does not remove;
+they are follow-up #4038.
 
 **Mutants, each turning rows red.** Drop links in `context_mut` (all
 four); put the tag bits back in the generation (all four); drop links on
@@ -865,9 +890,9 @@ reason: RF-only must turn `fault-loop` red and shadow-only must turn
 the other rows stay green under those mutants is recorded, not claimed: it
 depends on the kernel's own `STI` sites on each path.
 
-If the guest kernel itself flushes on one of these paths, the row stays red
-and the `link_drops` cause split names it; that is then a finding about the
-kernel path, not a reason to loosen the bound.
+If the guest kernel itself flushes on one of the first three paths, the row
+stays red and the `link_drops` cause split names it; that is then a finding
+about the kernel path, not a reason to loosen the bound.
 The `link_drops` and `links_written` bounds become enforcing in the slice
 that moves the mode into the key and the step bit out of the drop (slice 3
 below); the `cflow_resolutions` bound in slices 4-5.
@@ -906,8 +931,9 @@ Each is one PR against `main`, `Seam: C2`, "Part of #3863".
    launch (drops nothing; still drops on a moved generation), chaining
    off, the exit owner's mode key, limits, and "survives a syscall, timer
    and exception" for direct words. The `link_drops` and `links_written`
-   bounds of `syscall-loop`, `fault-loop`, `timer-loop` and `idle-loop` go
-   red → green and become enforcing here. Soft x86 only: A64's table has
+   bounds of `syscall-loop`, `fault-loop`, `timer-loop` and `idle-loop`
+   (for `idle-loop`, drops without a flush) go red → green and become
+   enforcing here. Soft x86 only: A64's table has
    no CPL-keyed generation.
 4. **x86 `RET` through the RAS and the table.** Direct calls push; returns
    probe. Predictor sets. The correctness rows for returns, the
