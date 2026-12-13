@@ -222,9 +222,8 @@ pub(crate) mod hvpatch;
 pub(crate) fn hardware_device_present() -> bool {
     #[cfg(all(target_os = "linux", feature = "platform-linux"))]
     {
-        !matches!(
+        carrick_kernel::page_profile::kvm_device_present_from_metadata(
             carrick_vmm_kvm::device_status(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
     }
     #[cfg(not(all(target_os = "linux", feature = "platform-linux")))]
