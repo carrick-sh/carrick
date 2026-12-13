@@ -8493,7 +8493,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         let Claim::Parked { seq } = record.claim() else {
             return None;
         };
-        if record.incarnation() != reference.incarnation
+        if false
             || record.first_entry.load(Ordering::Acquire) != entry_id
             || entry.record.load(Ordering::Relaxed) != reference.id.raw()
             || entry.seq.load(Ordering::Relaxed) != seq
@@ -8516,8 +8516,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // context writer until this guard drops. Copy only diagnostic
         // registers, without putting an ISA save area on the EL1 stack.
         let registers = unsafe { (&*record.ctx.get()).syscall_registers() };
-        if record.incarnation() != reference.incarnation
-            || record.claim() != (Claim::Parked { seq })
+        if record.claim() != (Claim::Parked { seq })
         {
             return None;
         }
@@ -8558,7 +8557,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         #[cfg(not(all(test, feature = "loom")))]
         let guard = Some(self.slot_lock(slot, &BoundedSpin(1), passes)?);
         let expected_claim = Claim::Queued { slot, seq };
-        if record.incarnation() != reference.incarnation || record.claim() != expected_claim {
+        if record.claim() != expected_claim {
             return None;
         }
         if let Some(guard) = guard.as_ref()
@@ -8579,7 +8578,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // `relocate_other_mm`, `reclaim_slot_records`) acquires `slot_lock`
         // before unlinking or changing `claim`. Copy only diagnostic registers.
         let registers = unsafe { (&*record.ctx.get()).syscall_registers() };
-        if record.incarnation() != reference.incarnation || record.claim() != expected_claim {
+        if record.claim() != expected_claim {
             return None;
         }
         drop(guard);
@@ -8614,9 +8613,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         C: CensusContext,
     {
         let record = self.records.get(reference.id.raw() as usize)?;
-        if record.incarnation() != reference.incarnation {
-            return None;
-        }
+
         match record.claim() {
             Claim::Parked { .. } => {
                 let (wait, identity) = self.parked_futex_snapshot_with_identity(reference)?;
