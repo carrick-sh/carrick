@@ -42,7 +42,7 @@ Locations below name mechanisms, not a pinned source snapshot.
 |---|---|---|
 | Block cache | `src/cpu.rs:73-78` (`X86_RESIDENT_BLOCKS` = 64 Ki blocks), `SoftCpu::blocks: BlockCache<BlockKey, CachedBlock>` (`src/cpu.rs:167`) | Keyed by `(rip, limits)`. The shared `BlockCache` owns residency. |
 | Dispatcher | `SoftCpu::step_block_in_run_inner`, `src/cpu.rs:714-1041` | Per launch: seat block entry (the invalidation safe point, `src/cpu.rs:742`), chain generation check (`src/cpu.rs:785-797`), lookup through the predecessor's `BlockLink` or the hash (`src/cpu.rs:813-823`), validation by code epoch, extents and executable TLB (`src/cpu.rs:826-847`), translation on a miss, linking of the exit the last launch left through (`src/cpu.rs:945-957`), the launch, and `conclude_block`. |
-| Chain generation | `type ChainGeneration`, `src/cpu.rs:121-127`; computed at `src/cpu.rs:786-793` | (domain code epoch, TLB `flush_generation`, TLB tag bits, block limits). Any change unlinks every link before translated code runs. CR3 counts through the TLB flush: every CR3 write flushes (`src/privileged.rs:333`). The tag bits (`SoftTlb::mode_tag_bits`, `carrick-softmmu/src/tlb.rs:184`) hold CPL3, AC, and the WP, SMEP, SMAP and NXE settings, so **today every CPL change drops every link**: `deliver_syscall` (`src/machine.rs:644`), each interrupt or exception taken from CPL3, each `SYSRET`/`IRETQ` back, and each `STAC`/`CLAC`. `chain_unlink_count` (`src/cpu.rs:590`) counts the drops. See "Context generation". |
+| Chain generation | `type ChainGeneration`, `src/cpu.rs:121-127`; computed at `src/cpu.rs:786-793` | (domain code epoch, TLB `flush_generation`, TLB tag bits, block limits). Any change unlinks every link before translated code runs. CR3 counts through the TLB flush: every CR3 write flushes (`src/privileged.rs:333`). The tag bits (`SoftTlb::mode_tag_bits`, `carrick-softmmu/src/tlb.rs:184`) hold CPL3, AC, and the WP, SMEP, SMAP and NXE settings, so **today every CPL change drops every link**: `deliver_syscall` (`src/machine.rs:644`), each interrupt or exception taken from CPL3, each `SYSRET`/`IRETQ` back, and each `STAC`/`CLAC` while SMAP is on. `chain_unlink_count` (`src/cpu.rs:590`) counts the drops. See "Context generation". |
 | In-JIT chaining of plain exits | `emit_plain_exit`, `src/emit.rs:1155-1198`; `emit_chained_entry`, `src/emit.rs:1128-1141` | A plain exit stores RIP, the exit VA, `EXIT_REASON_CONTINUE` and its link word's address, then a flag-free tail: take one fuel, leave on no fuel, leave on the vCPU's attention word, `jmp [word]`. The chained-entry prologue stores the block start and its instruction table. |
 | Link words | `BlockChain` and its `Drop`, `src/cpu.rs:100-118`; `CHAIN_SLOTS = 2 * X86_RESIDENT_BLOCKS`, `src/cpu.rs:120` | A block owns its exits' words and records the words pointed at it (`incoming`); its death releases the first and `unlink_if`s the second. |
 | Unlink-all | `SoftCpu::unlink_all_chains`, `src/cpu.rs:614-621`; `invalidate_translated_blocks`, `src/cpu.rs:627-633` | Resets every word linked since the last unlink-all. |
@@ -178,9 +178,10 @@ unlink-all, as `SoftCpu::chain_linked` does for words), never the whole
 table: its cost is bounded by the links made since the last one.
 
 **Invariant T.** Under one context generation, an occupied record `(R, E)`
-in the predictor set of mode `M` points to the resident block keyed
-`(R, current limits, M)` in its SIMD bank, validated by the dispatcher in
-mode `M`. Generation changes unlink all records; block death and per-frame
+points to the resident block keyed for `R` and the current limits in its
+SIMD bank, validated by the dispatcher. On x86 the record sits in the
+predictor set of a mode `M`, and the block is keyed for and was validated
+in `M`. Generation changes unlink all records; block death and per-frame
 unlink revoke them before code reuse. A64's owner pin and
 `CHAIN_LAST` identify the last executed block, including after a collision.
 
@@ -297,7 +298,10 @@ the dispatcher's validation already probes the TLB with.
   most four keys per launch, not per edge. When a fifth mode appears, the
   least recently launched set is evicted: its occupied records are unlinked
   and its ring cleared *before* it is rebound to the new key. Blocks and
-  their words are untouched by that; they carry their own key.
+  their words are untouched by that; they carry their own key. A block's
+  later death still uses `unlink_if`, which clears a record only while it
+  holds that block's entry, so a rebound record is never cleared by a
+  stranger.
 - A pending link request (a `chain_site` or a table-link request) records
   the mode key it was taken under and is honoured only by a launch of that
   key. An interrupt delivered to a handler at the very RIP the predecessor
@@ -416,7 +420,7 @@ generation for any VA, including a data page (`carrick-softmmu/src/tlb.rs:365`),
 so an `INVLPG`-per-fault row still drops per fault. That is a real
 page-table invalidation and stays correct; whether it is frequent enough to
 filter by executable page is decided by the `link_drops` cause split on the
-demand-fault row below (follow-up, not part of this design's claim).
+demand-fault row below (follow-up #4036, not part of this design's claim).
 
 ### Exit and fuel state machine
 
@@ -614,7 +618,7 @@ state and retired-block counts.
 | a replaced context drops every link, even with equal counters | warm a direct word, a table record and a RAS word on CPU A; park; `mem::swap` in a fresh context of the same domain whose CR3 maps other code at the same VAs; **assert the code epoch, flush generation and limits are numerically equal** to the old ones; resume: the new code runs, `link_drops{identity} == 1` | drop the identity from the generation; separately, skip the ring clear on an identity move |
 | an unchanged context keeps its links (refusal has a negative) | same warm-up; park, take `context_mut`, edit RIP/RSP/GPRs as a delivery does, swap the context out and back in unchanged, resume: exact result, `link_drops == 0`, hits continue | drop on `context_mut`, or drop on park |
 | warmed hits survive a syscall, a timer interrupt and an exception | through `SoftMachine`: warm a call/return pair and an indirect jump at CPL3; then per iteration take a `SYSCALL`/`SYSRET` round trip, an accepted APIC timer interrupt with `IRETQ`, and a `#UD` handled and resumed, in separate runs; assert `ras_hits` and `table_hits` advance every iteration, and `chain_unlink_count`, `link_drops` and `linked_entries` do not move after warm-up | clear in `context_mut`; put the tag bits back in the generation; drop on park, one at a time |
-| a link made in one mode is not followed in another | SMEP off; `P` on a user page, `S` on a supervisor page; at CPL0 warm `P → S` three ways (direct word, table record, return word); then run `P` at CPL3: each takes a fetch `#PF` at `S` with exact RIP, CR2 and error code, identical to the opt-out | key blocks without the mode; select the set without the mode; one site at a time |
+| a link made in one mode is not followed in another | SMEP off; `P` on a user page, `S` on a supervisor page; at CPL0 warm `P → S` three ways (direct word, table record, and a return word whose call is the last instruction of `P`'s page so the return address is on `S`'s); then run `P` at CPL3: each takes a fetch `#PF` at `S` with exact RIP, CR2 and error code, identical to the opt-out | key blocks without the mode; select the set without the mode; one site at a time |
 | a pending link is bound to its mode | a CPL3 block exits plainly toward VA `X`; an interrupt is delivered whose handler is at `X`; later run the CPL3 block again: it reaches the CPL3-keyed block at `X`, and its word was not linked by the CPL0 launch | omit the mode key on the pending request |
 | the mode key cannot change inside a launch | blocks ending in `STAC`, `CLAC`, `POPF` (AC flipped) and a CR4.SMAP write, each inside a warmed chain: the next block is a new launch under the new key (launch count and selected set asserted) | let each of the four chain, one at a time |
 | an evicted predictor set is empty when rebound | warm the CPL0 set as in the mode row; cycle four further mode keys so it is evicted and its storage rebound to CPL3; the CPL3 indirect jump and return to `S` fault as above | rebind without unlinking the records; without clearing the ring |
@@ -674,6 +678,9 @@ row (two generation moves per CPL round trip; read from the code, the slice
 records the measured value), and `cflow_resolutions` is red until returns
 and indirect calls hit. Mutants, each turning the rows red: drop links in
 `context_mut`; put the tag bits back in the generation; drop links on park.
+If the guest kernel itself flushes on one of these paths, the row stays red
+and the `link_drops` cause split names it; that is then a finding about the
+kernel path, not a reason to loosen the bound.
 The `link_drops` and `linked_entries` bounds become enforcing in the slice
 that moves the mode into the key (slice 3 below); the `cflow_resolutions`
 bound in slices 4-5.
