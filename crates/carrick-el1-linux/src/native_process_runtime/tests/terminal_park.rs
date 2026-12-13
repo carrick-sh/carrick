@@ -2406,11 +2406,19 @@ fn worker_raw_exit_with_record_index_still_filed_quarantines_aarch64() {
 /// checkpoint when the gate is already closed (leaving `clear_child_tid`
 /// untouched and waking the draining exec owner), and (b) wakes a draining
 /// exec owner that began while the leader's raw exit was already in flight.
+///
+/// #4022: with `fold`, a sibling's real `NativeProcessRegistry::for_entry`
+/// runs `fold_host_receipts` inside the backed-out leader's
+/// `retire_closing_member`,
+/// after its host retirement is published. The fold must mint the exact
+/// ring receipt the draining exec owner's `PendingExit` waits on, and the
+/// leader's own unregister must settle on that fold, never quarantine.
 #[cfg(test)]
 fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
     isa: carrick_personality_linux::crossing::HostCrossingSet,
     in_flight: bool,
+    fold: SiblingFold,
 ) where
     C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
@@ -2501,6 +2509,55 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
         successor_mm
     };
 
+    assert!(!in_flight || fold == SiblingFold::None);
+    let folded = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    if fold != SiblingFold::None {
+        let sibling_task = sibling.task;
+        let sibling_slot = sibling.slot;
+        let folded_hook = folded.clone();
+        let fold_now = move || {
+            let leader_record = fixture.record;
+            let filed = || {
+                fixture
+                    .registry
+                    .state
+                    .lock()
+                    .members
+                    .values()
+                    .any(|member| member.record == leader_record)
+            };
+            assert!(filed(), "the leader row is still filed before the fold");
+            // The production sibling entry: it folds every member whose
+            // exact host retirement is already published.
+            fixture
+                .registry
+                .for_entry(
+                    BornInZoneSource {
+                        zone: fixture.zone,
+                        slot: sibling_slot,
+                    },
+                    sibling_task,
+                    fixture.address,
+                )
+                .expect("the sibling is still registered");
+            assert!(!filed(), "the sibling entry folded the retiring leader");
+            folded_hook.store(true, Ordering::Release);
+        };
+        match fold {
+            // After the leader published its host retirement and before
+            // `retire_thread_identity` takes the graph lock.
+            SiblingFold::AfterCommit => {
+                *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(fold_now));
+            }
+            // After `retire_thread_identity` dropped the graph lock and
+            // before its `unregister_member` takes the registry lock.
+            SiblingFold::BeforeUnregister => {
+                *fixture.runtime.retire_before_unregister_hook.lock() = Some(Box::new(fold_now));
+            }
+            SiblingFold::None => unreachable!(),
+        }
+    }
+
     let successor_mm = if in_flight {
         let holder = std::sync::Arc::new(std::sync::Mutex::new(None));
         let holder_hook = holder.clone();
@@ -2588,6 +2645,8 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
         // `clear_child_tid`, and retire through the closing checkpoint.
         let ran_before_cancel = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
         let ran_before_cancel_hook = ran_before_cancel.clone();
+        let leader_failure = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let leader_failure_hook = leader_failure.clone();
         *fixture.runtime.pool_control_hook.lock() = Some(Box::new(move || {
             *fixture.runtime.closing_race_hook.lock() = Some(Box::new(move || {
                 assert!(
@@ -2626,7 +2685,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                     ),
                     CompletionRoute::Suspended
                 );
-                assert!(leader_entry.take_run_failure().is_none());
+                *leader_failure_hook.lock().unwrap() = leader_entry.take_run_failure();
                 assert_eq!(
                     leader_service.tid_words.get(&(1, 0x4000)).copied(),
                     Some(41),
@@ -2695,12 +2754,28 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                 &mut sibling_service,
             )
             .unwrap();
-        assert!(matches!(
-            entry.resume_checkpoint(|_| Ok(None)),
-            Ok(NativeResume::NoPending)
-        ));
-        assert!(entry.take_run_failure().is_none());
+        let resumed = entry.resume_checkpoint(|_| Ok(None));
         assert!(ran_before_cancel.load(Ordering::Acquire));
+        assert_eq!(
+            folded.load(Ordering::Acquire),
+            fold != SiblingFold::None,
+            "the sibling fold ran in its window"
+        );
+        let leader_failure = leader_failure.lock().unwrap().take();
+        // Both failure modes of the fold race in one bounded verdict: a
+        // spurious index-fault quarantine of the retiring leader, and an exec
+        // owner left parked (`Left(None)`) because no ring receipt was minted.
+        assert!(
+            leader_failure.is_none() && matches!(resumed, Ok(NativeResume::NoPending)),
+            "{fold:?}: leader_failure={leader_failure:?} exec_owner_resumed={}",
+            match &resumed {
+                Ok(NativeResume::NoPending) => "NoPending",
+                Ok(NativeResume::Left(None)) => "Left(None): parked, never woken",
+                Ok(_) => "other resume",
+                Err(_) => "run failure",
+            }
+        );
+        assert!(entry.take_run_failure().is_none());
         mm
     };
 
@@ -2708,6 +2783,52 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
         sibling.task.mm.key.load(Ordering::Acquire),
         successor_mm.raw(),
         "exec owner must fold the retired leader and adopt the successor MM"
+    );
+}
+
+/// Where a sibling's `for_entry` folds the retiring leader (#4022).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SiblingFold {
+    None,
+    AfterCommit,
+    BeforeUnregister,
+}
+
+#[cfg(test)]
+fn ring_leader_raw_exit_folded_by_sibling_entry<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    for fold in [SiblingFold::AfterCommit, SiblingFold::BeforeUnregister] {
+        ring_leader_raw_exit_settles_sibling_exec_drain::<C, B>(make_words, isa, false, fold);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_by_sibling_entry_settles_exec_drain_x86() {
+    ring_leader_raw_exit_folded_by_sibling_entry::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_by_sibling_entry_settles_exec_drain_aarch64() {
+    ring_leader_raw_exit_folded_by_sibling_entry::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
 }
 
@@ -2721,6 +2842,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain_x86() {
         words,
         carrick_personality_linux::crossing::HostCrossingSet::X86,
         false,
+        SiblingFold::None,
     );
     ring_leader_raw_exit_settles_sibling_exec_drain::<
         super::ParkedContextWords,
@@ -2729,6 +2851,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain_x86() {
         words,
         carrick_personality_linux::crossing::HostCrossingSet::X86,
         true,
+        SiblingFold::None,
     );
 }
 
@@ -2742,6 +2865,7 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain_aarch64() {
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
         false,
+        SiblingFold::None,
     );
     ring_leader_raw_exit_settles_sibling_exec_drain::<
         carrick_sched_core::Aarch64ParkedContext,
@@ -2750,5 +2874,6 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain_aarch64() {
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
         true,
+        SiblingFold::None,
     );
 }

@@ -3506,6 +3506,11 @@ struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
     groups: BTreeMap<NativeGroupKey, (Arc<NativeProcessRuntime<'a, M, C>>, TaskKey)>,
     records: BTreeMap<NativeRecordKey, NativeExecutionKey>,
     by_process: BTreeMap<(usize, TaskKey), (NativeGroupKey, Vec<NativeExecutionKey>)>,
+    /// Exact rows a sibling's `fold_host_receipts` removed (and whose ring
+    /// receipt it minted) while the member's own ring lane was still
+    /// retiring. The lane's later `unregister_member` consumes its entry as
+    /// [`MemberUnregister::Folded`]; `unregister_process` drops the rest.
+    folded: alloc::collections::BTreeSet<(usize, TaskKey, NativeRecordKey)>,
 }
 
 /// The admitted owner kind of a thread's group.
@@ -3525,6 +3530,10 @@ enum MemberUnregister {
     /// The group's close already removed every row of the process,
     /// this member's included, after the member left `resources.members`.
     GroupClosed,
+    /// A sibling's `fold_host_receipts` already removed this exact row
+    /// through `remove_exact_ring_member` (minting its ring receipt) after
+    /// the member published its host retirement: the race settled it.
+    Folded,
     /// The process is still registered, but the member's row is missing or
     /// its indexes disagree.
     Inconsistent,
@@ -3625,14 +3634,35 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .remove_member_child_waits(&process, *control_addr);
         }
         drop(graph);
+        let state = &mut *state;
         for (key, record, _, _) in completed {
-            state.members.remove(&key);
-            state
-                .records
-                .remove(&Self::record_key(runtime.zone, record));
-            if let Some((_, keys)) = state.by_process.get_mut(&(carrier, process)) {
-                keys.retain(|candidate| *candidate != key);
-            }
+            // The one exact removal every registry remover shares: it mints
+            // the ring receipt a Closing owner's `PendingExit` waits on. A
+            // row whose indexes disagree is left for its own lane's
+            // `unregister_member` to classify; a fold never quarantines.
+            let record_key = Self::record_key(runtime.zone, record);
+            let Some((member, receipt)) = carrick_core::terminal::remove_exact_ring_member::<
+                NativeRegistryRingBrand,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                &NativeRegistryRingSeal(()),
+                &mut state.members,
+                &mut state.records,
+                &mut state.by_process,
+                key,
+                record_key,
+                (carrier, process),
+            ) else {
+                continue;
+            };
+            *member.retirement.receipt.lock() = receipt;
+            // The member's ring lane may still be retiring: it settles on
+            // this exact fold instead of an index fault.
+            state.folded.insert((carrier, process, record_key));
         }
     }
 
@@ -3693,6 +3723,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 groups: BTreeMap::new(),
                 records: BTreeMap::new(),
                 by_process: BTreeMap::new(),
+                folded: alloc::collections::BTreeSet::new(),
             }),
         }
     }
@@ -5162,6 +5193,16 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             (key.carrier == carrier && member.process == process && member.record == record)
                 .then_some(*key)
         });
+        let record_key = Self::record_key(runtime.zone, record);
+        if state.folded.remove(&(carrier, process, record_key)) {
+            // A sibling's entry folded this member's published host
+            // retirement through the exact removal first (#4022).
+            return if key.is_none() {
+                MemberUnregister::Folded
+            } else {
+                MemberUnregister::Inconsistent
+            };
+        }
         let Some(key) = key else {
             // A retiring member leaves `resources.members` before it reaches
             // this registry lock. A sibling's group close in that window
@@ -5211,6 +5252,9 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     fn unregister_process(&self, runtime: &NativeProcessRuntime<'a, M, C>, process: TaskKey) {
         let mut state = self.state.lock();
         let carrier = core::ptr::from_ref(runtime.zone).addr();
+        state.folded.retain(|(folded_carrier, folded_process, _)| {
+            (*folded_carrier, *folded_process) != (carrier, process)
+        });
         let Some((group, members)) = state.by_process.remove(&(carrier, process)) else {
             return;
         };
