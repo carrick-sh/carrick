@@ -44,11 +44,8 @@ fn host_forwarded_policy_signal_death_publishes_no_core() {
     let observations = Arc::new(AtomicUsize::new(0));
     let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
     dispatcher.install_observer(Arc::new(KillForwardedGetcwd(Arc::clone(&observations))));
-    let outcome = kvm_pool_fixture::run_instrumented_pool_fixture_with_dispatcher(
-        &elf,
-        256,
-        dispatcher,
-    );
+    let outcome =
+        kvm_pool_fixture::run_instrumented_pool_fixture_with_dispatcher(&elf, 256, dispatcher);
     assert_eq!(observations.load(Ordering::SeqCst), 1);
     assert_eq!(
         outcome.published_owned_exit_status,
