@@ -24,7 +24,8 @@ cut from this document must repeat that.
 - #3980's delete-at-L4 list: `seat::RingLeaderHome` (#3965, recorded in
   #3948 comment 7657613665), and the physical custody lock held across
   the stdout writer in `ProductionCpuLease::capture_forward` (#3884).
-  The #3980 idle first-touch ruling adds the idle native fault to L4.
+  #3980 assigns both loaded and idle native Fault seat release to L4c;
+  L3a closed without a production change.
 - x86 L3b (#4008) is binding below L4c: its stopped-seat idle issuer,
   refused `Unexposed`, and physical phase-carrying
   `OwedKick(OwedKick)` re-entry are retained.
@@ -115,7 +116,7 @@ Path roots: `R` = `crates/carrick-runtime/src/vcpu_loop`. Lines at L1 head
 | P2 | OwnerWait samples cancellation on either side of dependency release | `R/owner_wait.rs:36–53` | HVF, soft A64 | **Moved** as the ReadyUnsettled settlement decision (§2.4); existing callers take the same decision. |
 | P3 | Native fatal transfer on an owner-memory wait | `R/owner_wait.rs:67–77`; HVF `R/binding.rs:4438`, soft A64 `soft_a64.rs:1767` | HVF, soft A64 | **Kept** for that origin. Native forwarded CPL0 goes through its ingress and ring terminal owner (§5.2). |
 | P4 | Typed owner-wait cancellation and query | `carrick-kernel/src/kernel/continuation/readiness.rs:1034,1040` | all | **Kept** with the origin-specific reason carried through settlement. |
-| P5 | Synchronous owner-memory wait on the first-touch paths | `carrick-kernel/src/dispatch/carrier_loop.rs:626–736`; `soft_a64.rs:1198–1215,2840–2845` | soft A64 first touch | **Deleted** at L3a for its loaded path, L4c for idle; unrelated synchronous consumers are outside this deletion claim. |
+| P5 | Synchronous owner-memory wait on both native Fault first-touch paths | `carrick-kernel/src/dispatch/carrier_loop.rs:626–736`; loaded `soft_a64.rs:1094` → `finish_fault_service` `:1124`; idle `:2844` → the same function; synchronous call `:1199` | soft A64 loaded and idle first touch | **Deleted at L4c for both callers**: prepare the same retained Fault operation using `BlockedContinuation::from_fault_owner_zone_park` (`carrick-kernel/src/kernel/continuation.rs:1934`); unrelated synchronous consumers are outside this deletion claim. |
 | P6 | Retained forward storage | `R/executor/carrier/forward.rs:573–643,747`; callers `R/executor/cpl0.rs:728`, soft A64 | CPL0, soft A64 | **Kept**, with an exact one-winner take of the receipt (§2.2). |
 | P7 | Retained forward resume | `forward.rs:789–873`; callers `cpl0.rs:1065/1080`, `soft_a64.rs:2570/2639` | CPL0, soft A64 | **Kept**, entered with settled admission and authenticated succession. |
 | P8 | Continuation registration before settlement | `R/executor.rs:1543–1578` | all executor backends | **Kept** as Preparing publication before custody transfer. |
@@ -181,7 +182,7 @@ lock held (`carrier_loop.rs:690–692`).
 | `StoppedTaskExit`, `SoftA64Stop`, `SoftA64IdleStop` | `carrier_cpu.rs:242`; `soft_a64.rs:85`, `:94` | L4b/L4c | `StopEnvelope<I>` |
 | Custody lock across the forward callback (capture and resume) | `cpl0_boot.rs:7058–7103`, `:7173–7192` | L4b | receipt minted under the lock, service under `MmVenue` |
 | `RingLeaderHome`, its parameters and the open-coded fallback | P: `seat.rs:217–240`; `carrick-core/src/{entry.rs:476–505,terminal.rs:1423,1441}`; `carrick-el1-linux/src/lifecycle.rs:1379–1405`; `carrick-personality-linux/src/lifecycle.rs:1931–1933` | L4d | Ring release proof, then host `MaintenanceRoot` projection |
-| Synchronous owner wait on idle first touch | `soft_a64.rs:1198–1215,2840–2845`; direct idle service consumption `R/executor.rs:1855–1858,1911–1914` | L4c | Guard-free parked native ticket; L3a owns the loaded equivalent |
+| Synchronous owner wait on loaded and idle native Fault first touch | loaded `soft_a64.rs:1094` → `finish_fault_service` `:1124`; idle `:2844` → the same function; synchronous wait `:1199`; direct idle service consumption `R/executor.rs:1855–1858,1911–1914` | L4c | One guard-free parked native Fault ticket and owner-zone continuation for both callers; neither caller waits with a seat held |
 | Host reservation refusal/drop sites, where trace and red prove reachability | `forward.rs:883–892`; `soft_a64.rs:1635,1656,1689` | L5a | Exact fresh signal through existing delivery owner (§5) |
 | `complete_native_signal_return(value, true)` constant | `soft_a64.rs:556` | L5a.1 | typed interruption eligibility |
 | Duplicate native-service ticket holders | `carrick-aarch64/src/persistent.rs:434`, `carrick-x86-cpl0-host/src/cpl0_native_service.rs:24–57` | L4c | moved HAL holder using original ABI ticket |
@@ -508,8 +509,9 @@ Any new required work records headroom and the gate affected.
 
 ## 4. Implementation slices and fences
 
-L4 joins the ARM and x86 stacks after L3a and L3c. L2c/#3961 and #3965
-both land: L2c owns admission; #3965 owns design-R and its release
+L4 joins the ARM and x86 stacks after L3c. L3a/#3997 closed without
+landing; its native Fault work is owned by L4c, so it is not a join
+dependency. L2c/#3961 and #3965 both land: L2c owns admission; #3965 owns design-R and its release
 consumer. L4 uses both as landed, and L4d waits for #3965. Stacked slices
 land in order, collapsed, each on one issue under #3980.
 
@@ -530,12 +532,13 @@ Fence: `carrick-sched-core/src/{seat.rs,seat/**,refusal.rs,lib.rs}`
 (operation, release and zone claim only);
 `carrick-kernel/src/kernel/{continuation.rs,continuation/wait_service.rs,scheduler.rs,objects/thread.rs}`
 (exact wait/lease transitions); `carrick-kernel/src/dispatch/carrier_loop.rs`
-(L3a consumer); runtime `R/{owner_wait.rs,executor.rs,executor/backend.rs,
+(existing owner-zone continuation); runtime `R/{owner_wait.rs,executor.rs,executor/backend.rs,
 executor/carrier.rs,executor/carrier/forward.rs,executor/carrier/soft_a64.rs}`
 (wait, admission and kick adapters); `carrick-hal/src/carrier.rs`;
 `carrick-runtime/src/prepare.rs` pool controls and a KVM pool test under
 `carrick-vmm-kvm/tests/` plus the soft A64 pool test in runtime.
-Scope excludes the L4c idle first-touch branch and the L4b receipt.
+Scope excludes L4c first-touch service for both loaded and idle native
+Fault tickets and the L4b receipt.
 
 Use `assemble_cpl0_root_pool` (`prepare.rs:904`) and `run_soft_a64_root`
 (`soft_a64.rs:2953`). Pause the actual handoff/entry edges with
@@ -655,40 +658,68 @@ Use production native-service intake, supply and reply on both ISAs
 with asymmetric request/payload values, a stale-incarnation negative,
 and deletion of each leaf's route and authentication. Use the existing
 `#3901` pipe custody, epoll-pwait custody and untouched-page soft A64
-controls (`a64_soft_run.rs:460,481,504`) plus real stops exercising each
+EL1-resolved negative controls (`a64_soft_run.rs:460,481,504`) plus real stops exercising each
 mapping, including Switched with and without own. Delete each mapping,
 its space validation and each dispatcher route separately. Restoring
 either old service implementation is a structural census mutant.
 
-**L4c idle first touch.** #3980 and #3997 leave loaded deferral with
-L3a and assign idle deferral here. Intercept the real
-`soft_a64.rs:2840–2845` fault branch before `finish_fault_service`
-enters `resolve_host_first_touch_with_owner_wait` at 1198–1215.
-The fallback at 2873 is currently consumed immediately through
-`R/executor.rs:1855–1858,1911–1914` and
-`R/executor/backend.rs:1189–1196`. Route the idle ticket to the
-same L3a first-touch preparation and op machine, before either
-immediate-finish path.
+**L4c native Fault first touch, loaded and idle.** Both callers own the
+same `ServiceOperation::Fault` obligation: the loaded `finish_service` at
+`soft_a64.rs:1094` calls `finish_fault_service` at `:1124`, and the idle
+service at `:2844` calls that same function. The synchronous
+`resolve_host_first_touch_with_owner_wait` call at `:1199` holds the
+execution seat through an owner-memory wait. L4c replaces that call for
+**both** callers with one retained Fault operation; L3a/#3997 landed no
+preparation or seat-release code. The idle fallback currently finishes
+immediately through `R/executor.rs:1855–1858,1911–1914` and
+`R/executor/backend.rs:1189–1196`; route its ticket into the same
+preparation before either immediate-finish path.
 
-| Step | Idle fault owner and transition |
+Prepare from the existing `BlockedContinuation::from_fault_owner_zone_park`
+(`carrick-kernel/src/kernel/continuation.rs:1934`) using the Fault origin,
+exact EL1 member execution lease and owner-zone wait. The retained operation
+owns the original native ticket, fault selection, request origin, MM/ASID,
+region pin and reply destination while the seat is released. The continuation
+is the single owner of wait/cancel admission (§2.4); this is not a second
+synchronous owner wait. Authenticate the ticket against the EL1 member
+identity and its current binding/record incarnation on preparation and again
+before edit and reply. A switched or parked stop may carry a member other
+than the loaded host thread, so the latter must never supply the identity.
+
+| Step | Loaded and idle Fault owner and transition |
 |---|---|
-| Intake | The idle leaf consumes the exact service notice, authenticates record incarnation, request identity/origin, MM and fault selection, and moves the existing ticket and region pin into the stop. This is native-service custody, independent of a loaded submission. |
-| Busy | Use the existing owner-release ticket. Preserve fault selection, reply destination, pin and original idle affiliation. Restore maintenance TTBR0 before returning from the leaf, even on failure. Release engine/MM, dispatcher and zone guards and the physical seat before Handoff. Retain the operation only. No reply or synchronous park on the worker. |
-| Wake | The op owner obtains Settled admission, then a seat eligible for the exact engine/zone/MM edit. A different task may have used even that seat meanwhile. Validate the original ticket's record/incarnation/request and current MM/ASID before installing target TTBR0. On another Busy, restore TTBR0, yield and re-enrol with the same ticket. |
+| Intake | The leaf consumes the exact service notice and validates request identity/origin, EL1 member binding, MM and fault selection. Move ticket and pin into the stop; retain loaded or idle affiliation for seat reacquisition, not as the semantic identity. |
+| Busy | Prepare the Fault owner-zone continuation and use the existing owner-release ticket. Preserve fault selection, reply destination and pin. Restore maintenance TTBR0 after any temporary target install, including failure. Release engine/MM, dispatcher and zone guards and the physical seat before Handoff. Retain the operation only; neither caller replies or synchronously parks a worker. |
+| Wake | The op owner obtains Settled admission, then a seat eligible for the exact engine/zone/MM edit. Another task may have used that seat. Revalidate the ticket's EL1 member record/incarnation/request and current MM/ASID before installing target TTBR0. On another Busy, restore TTBR0, yield and re-enrol with the same ticket. |
 | Finish | The authenticated engine owner makes the edit/TLBI, restores TTBR0, then supplies exactly one reply through the existing ticket transition and kicks the returned wake targets. Cancel/stale/exit withdraws and takes the exact ticket through its native cancellation/terminal owner without editing the stale MM or replying success. Hold the pin through reply or revocation; quarantine an irreconcilable ownership loss. |
 
-The dedicated red-first row creates a real idle native first-touch
-fault into untouched memory while another owner holds the required
-memory claim. Pause the actual holder; prove a distinct runnable guest
-claims the yielded capacity before release, and check its saved MM,
-the resumed fault's data and one reply. Run with the seat pool at
-capacity. A second schedule cancels before release, then reuses the
-seat/record and rejects the late wake; a stale-origin row attempts the
-same service against another request/incarnation and leaves both
-unchanged. Mutate yield (restore synchronous wait), each idle
-immediate-finish bypass, TTBR0 restoration, seat eligibility and ticket
-authentication separately, skip cancellation withdrawal, and suppress
-or duplicate reply independently. Hosted soft A64 live evidence;
+**First step of each red-first row: runtime reachability preflight.** At
+`finish_fault_service`, use an access that actually produces a native
+`ServiceOperation::Fault` ticket, such as a guest access to an unprepared
+file-backed page. Run it separately through loaded and idle callers. Record
+the caller, ticket's EL1 member/thread and MM binding, fault VA and access
+kind at that entry, plus the observed owner wait. An untouched anonymous
+page is an EL1-resolved negative control (`a64_soft_run.rs:460,481,504`),
+not the L4 red witness: preflight 49064929118 observed no loaded or idle
+native Fault ticket from that shape. If neither caller reaches the entry,
+mark the native Fault claim **unreachable**, as §5.3 does for R6; do not
+claim a red witness or land a deletion on that basis. A caller claimed as
+covered must have its own observed ticket and deletion red.
+
+For each reachable caller, pause the actual owner-memory holder after the
+ticket reaches `finish_fault_service`. Prove a distinct runnable guest
+claims the yielded capacity before release; check saved MM, resumed fault
+data and exactly one reply with the seat pool at capacity. For idle, also
+exercise the direct immediate-finish bypasses. A second schedule cancels
+before release, then reuses the seat/record and rejects the late wake; a
+stale-origin row presents another request/incarnation and leaves both
+unchanged. Mutate the **loaded** route to restore its synchronous
+`resolve_host_first_touch_with_owner_wait` at `:1199`, then mutate the
+**idle** route independently; each must make its own capacity row red.
+Delete each caller's preparation/seat-release site alone and require its
+row to fail. Mutate each idle immediate-finish bypass, TTBR0 restoration,
+seat eligibility, EL1-member ticket authentication, cancellation withdrawal,
+and suppressed or duplicate reply separately. Hosted soft A64 live evidence;
 KVM x86/soft x86 exercise the shared ticket holder and dispatcher.
 
 ### 4.4 L4d — ring exit authority precedes MaintenanceRoot
