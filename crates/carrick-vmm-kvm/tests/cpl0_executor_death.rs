@@ -10,11 +10,6 @@ use carrick_runtime::prepare::{KvmInjectedExecutorDeath, KvmPoolTestControl};
 
 /// Run `test` in a child bounded by a KILL timeout: a red run parks forever.
 fn bounded(test: &str) -> bool {
-    bounded_with_env(test, &[])
-}
-
-/// [`bounded`], with `env` set in the child before any of its threads start.
-fn bounded_with_env(test: &str, env: &[(&str, &str)]) -> bool {
     if std::env::var_os("CARRICK_EXECUTOR_DEATH_CHILD").is_some() {
         return false;
     }
@@ -23,7 +18,6 @@ fn bounded_with_env(test: &str, env: &[(&str, &str)]) -> bool {
         .arg(std::env::current_exe().expect("test executable"))
         .args(["--exact", test, "--nocapture", "--test-threads=1"])
         .env("CARRICK_EXECUTOR_DEATH_CHILD", "1")
-        .envs(env.iter().copied())
         .output()
         .expect("bounded executor-death witness");
     assert!(
@@ -190,16 +184,9 @@ fn exec_sealed_then_executor_death_drains_at_carrier_exit() {
 struct ExecEvent {
     message: String,
     cause: String,
-    wait_status: Option<i64>,
 }
 
 impl tracing::field::Visit for ExecEvent {
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        if field.name() == "wait_status" {
-            self.wait_status = Some(value);
-        }
-    }
-
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         match field.name() {
             "message" => self.message = format!("{value:?}"),
