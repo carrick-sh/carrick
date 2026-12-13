@@ -214,37 +214,30 @@ pub(super) enum PlanBusy {
     TableStock,
 }
 
-/// What an exclusion's owed-return settlement left a grant crossing to do
-/// (#3977). A settlement that met a held root (`Reservations`) or a pending
-/// fork loan (`PendingEdit`) while the MM still owes returns kept them owed:
+/// Classify what an exclusion's owed-return settlement left a grant crossing
+/// to do (#3977), using the shared neutral contention type (`Attempt` /
+/// `ReleaseCause` / `SpaceWaitCause`). A settlement that met a held root
+/// (`Reservations`) or a pending fork loan (`PendingEdit`) while the MM still
+/// owes returns returns `Err(Attempt::Contended(ReleaseCause::Space(..)))`:
 /// the crossing keeps its selection, enrols on that holder's release and
 /// probes once, never drops the reply and runs on with the returns owed.
-#[must_use = "a contended owed-return settlement must enrol on its holder's release (#3977)"]
-#[derive(::core::fmt::Debug)]
-pub(super) enum OwedAfterPause {
-    /// Nothing the settlement met still holds this MM's owed returns.
-    Clear,
-    /// The settlement met this holder and the MM still owes returns.
-    Contended(PlanBusy),
-}
-
-impl OwedAfterPause {
-    /// Classify `settlement`; `owes` reads whether the MM still holds a slot
-    /// of the shared owed-return table, asked only when it was contended.
-    pub(super) fn of(
-        settlement: &carrick_hal::return_settlement::PauseSettlement,
-        owes: impl FnOnce() -> bool,
-    ) -> Self {
-        let busy = match settlement.reply {
-            carrick_el1_abi::SettlementDoorbellReply::Reservations => PlanBusy::Reservations,
-            carrick_el1_abi::SettlementDoorbellReply::ForkLoanPending => PlanBusy::PendingEdit,
-            _ => return Self::Clear,
-        };
-        if owes() {
-            Self::Contended(busy)
-        } else {
-            Self::Clear
-        }
+/// `owes` reads whether the MM still holds a slot of the shared owed-return
+/// table, asked only when it was contended.
+pub(super) fn classify_owed_after_pause(
+    settlement: &carrick_hal::return_settlement::PauseSettlement,
+    owes: impl FnOnce() -> bool,
+) -> Result<(), carrick_sched_core::refusal::Attempt<core::convert::Infallible>> {
+    use carrick_sched_core::refusal::{Attempt, ReleaseCause};
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+    let cause = match settlement.reply {
+        carrick_el1_abi::SettlementDoorbellReply::Reservations => SpaceWaitCause::Reservations,
+        carrick_el1_abi::SettlementDoorbellReply::ForkLoanPending => SpaceWaitCause::PendingEdit,
+        _ => return Ok(()),
+    };
+    if owes() {
+        Err(Attempt::Contended(ReleaseCause::Space(cause)))
+    } else {
+        Ok(())
     }
 }
 
@@ -3813,10 +3806,21 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             !fresh_anonymous || self._vm.vacated_private(mm_key, reuse_len).is_none();
         let table = retained_reservations(&ram)?;
         if needs_settlement
-            && let OwedAfterPause::Contended(busy) = OwedAfterPause::of(&settlement, || {
+            && let Err(carrick_sched_core::refusal::Attempt::Contended(
+                carrick_sched_core::refusal::ReleaseCause::Space(cause),
+            )) = classify_owed_after_pause(&settlement, || {
                 table.mm_has_owed_returns(window.operation.mm)
             })
         {
+            let busy = match cause {
+                carrick_sched_core::spaces::notification::SpaceWaitCause::Reservations => {
+                    PlanBusy::Reservations
+                }
+                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit => {
+                    PlanBusy::PendingEdit
+                }
+                _ => return Err(fail("unexpected owed-return wait cause")),
+            };
             drop(pause);
             wake.finish()?;
             return Ok(Err(owner_wait(busy)));
@@ -5058,9 +5062,11 @@ mod custody_tests {
     fn contended_owed_settlement_enrols_only_while_returns_are_owed() {
         use carrick_el1_abi::SettlementDoorbellReply as Reply;
         use carrick_hal::return_settlement::PauseSettlement;
+        use carrick_sched_core::refusal::{Attempt, ReleaseCause};
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
         let classify = |reply, owes: bool| {
             let read = std::cell::Cell::new(false);
-            let after = OwedAfterPause::of(
+            let after = classify_owed_after_pause(
                 &PauseSettlement {
                     reply,
                     owed_remains: false,
@@ -5071,10 +5077,14 @@ mod custody_tests {
                 },
             );
             let enrols = match after {
-                OwedAfterPause::Contended(PlanBusy::Reservations) => Some("reservations"),
-                OwedAfterPause::Contended(PlanBusy::PendingEdit) => Some("pending-edit"),
-                OwedAfterPause::Contended(other) => panic!("unexpected wait {other:?}"),
-                OwedAfterPause::Clear => None,
+                Err(Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::Reservations))) => {
+                    Some("reservations")
+                }
+                Err(Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::PendingEdit))) => {
+                    Some("pending-edit")
+                }
+                Err(other) => panic!("unexpected wait {other:?}"),
+                Ok(()) => None,
             };
             (enrols, read.get())
         };
