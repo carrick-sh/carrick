@@ -157,14 +157,14 @@ pub(super) fn initial_sink_admits_peer_forward(
             .env("CARRICK_RUN_ID", run_id)
             .spawn()
             .expect("start isolated witness");
-        let status = child
+        let finished = child
             .wait_timeout(PEER_BOUND * 4)
-            .expect("wait for witness")
-            .unwrap_or_else(|| {
-                child.kill().expect("terminate timed-out witness");
-                child.wait().expect("reap timed-out witness");
-                panic!("cross-CPU forward progress witness timed out");
-            });
+            .expect("wait for witness");
+        if finished.is_none() {
+            child.kill().expect("terminate timed-out witness");
+            child.wait().expect("reap timed-out witness");
+        }
+        let status = finished.expect("cross-CPU forward progress witness timed out");
         assert!(
             status.success(),
             "cross-CPU forward progress witness: {status}"
