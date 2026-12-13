@@ -6621,7 +6621,13 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         (worker.join().expect("KVM pool worker"), occupied)
     });
     let (outcome, occupied) = result;
-    assert_eq!(outcome.expect("kicked production pool").run.exit_code, 7);
+    let outcome = outcome.unwrap_or_else(|failure| {
+        panic!(
+            "kicked production pool: {failure:?}; issuer events: {:?}",
+            proof_events.lock().expect("idle proof events")
+        )
+    });
+    assert_eq!(outcome.run.exit_code, 7);
     assert!(
         occupied.0.is_some() && occupied.1 != 0,
         "real occupied slot: {occupied:?}"
