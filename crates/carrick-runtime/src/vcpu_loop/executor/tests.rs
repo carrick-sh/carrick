@@ -6827,6 +6827,17 @@ fn pre_exit_executor_failure_publishes_an_error_instead_of_thread_done() {
     scheduler.wait_closed();
 }
 
+/// The vfork child's clean `exit(0)`, which releases its parent.
+fn exit_vfork_child_cleanly(kernel: &Arc<Kernel>, child: &KernelContext) {
+    kernel
+        .exit_task(
+            child.task().key().id,
+            carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
+            None,
+        )
+        .unwrap();
+}
+
 struct VforkTestFixture {
     kernel: Arc<Kernel>,
     parent: KernelContext,
@@ -7109,13 +7120,7 @@ fn vfork_deferred_child_activation_runs_after_parent_backend_saved() {
                 e.kind == BackendEventKind::Save && e.task.is_some_and(|(k, _)| k == parent_key)
             });
             observed_flag.store(parent_saved, Ordering::SeqCst);
-            kernel
-                .exit_task(
-                    child.task().key().id,
-                    carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
-                    None,
-                )
-                .unwrap();
+            exit_vfork_child_cleanly(&kernel, &child);
         });
 
     fixture
@@ -7227,13 +7232,7 @@ fn vfork_child_activation_runs_only_after_parent_registration_enrols() {
                     ThreadExecutionState::Blocked { .. }
                 ),
             ));
-            kernel
-                .exit_task(
-                    child.task().key().id,
-                    carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
-                    None,
-                )
-                .unwrap();
+            exit_vfork_child_cleanly(&kernel, &child);
         });
     let parent_auth = fixture.parent_authority.take().unwrap();
     parent_auth
@@ -7323,13 +7322,7 @@ fn vfork_release_during_child_activation_preserves_wake_edge_through_parent_sett
     // Release vfork during activation (after dormant.activate succeeds, before parent blocked settlement)
     let _guard =
         super::PreparedVforkChildActivation::set_test_hook(fixture.child.task(), move || {
-            kernel
-                .exit_task(
-                    child.task().key().id,
-                    carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
-                    None,
-                )
-                .unwrap();
+            exit_vfork_child_cleanly(&kernel, &child);
         });
 
     fixture
