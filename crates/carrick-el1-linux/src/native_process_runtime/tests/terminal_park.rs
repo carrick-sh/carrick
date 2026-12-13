@@ -2533,10 +2533,14 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
 
     assert!(!in_flight || fold == SiblingFold::None);
     let folded = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let reused_marker = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let newer =
+        (fold == SiblingFold::BeforeUnregisterSlotReuse).then(|| born_unregistered_member(fixture));
     if fold != SiblingFold::None {
         let sibling_task = sibling.task;
         let sibling_slot = sibling.slot;
         let folded_hook = folded.clone();
+        let reused_hook = reused_marker.clone();
         let fold_now = move || {
             let leader_record = fixture.record;
             let filed = || {
@@ -2549,6 +2553,53 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                     .any(|member| member.record == leader_record)
             };
             assert!(filed(), "the leader row is still filed before the fold");
+            let process = fixture
+                .registry
+                .state
+                .lock()
+                .members
+                .values()
+                .find_map(|member| (member.record == leader_record).then_some(member.process))
+                .unwrap();
+            let leader_record_key = super::NativeProcessRegistry::<
+                super::AddressContext<super::RootGpa>,
+                C,
+            >::record_key(fixture.zone, leader_record);
+            let leader_key = *fixture
+                .registry
+                .state
+                .lock()
+                .records
+                .get(&leader_record_key)
+                .unwrap();
+            let in_graph = || {
+                fixture
+                    .runtime
+                    .graph
+                    .lock()
+                    .owner
+                    .task(process)
+                    .unwrap()
+                    .native()
+                    .resources()
+                    .members
+                    .iter()
+                    .any(|member| member.record == leader_record)
+            };
+            if fold == SiblingFold::AfterCommitRecordsFault {
+                // The injected index fault: the record index loses the
+                // leader while the member and process indexes still file it.
+                assert!(
+                    fixture
+                        .registry
+                        .state
+                        .lock()
+                        .records
+                        .remove(&leader_record_key)
+                        .is_some()
+                );
+                assert!(in_graph(), "the leader is a graph member before the fold");
+            }
             // The production sibling entry: it folds every member whose
             // exact host retirement is already published.
             fixture
@@ -2562,18 +2613,52 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
                     fixture.address,
                 )
                 .expect("the sibling is still registered");
-            assert!(!filed(), "the sibling entry folded the retiring leader");
+            if fold == SiblingFold::AfterCommitRecordsFault {
+                assert!(
+                    filed(),
+                    "a fold leaves a row whose indexes disagree filed for its own lane"
+                );
+                assert!(
+                    in_graph(),
+                    "a fold retires nothing from the graph before the row is proven exact"
+                );
+                assert!(fixture.registry.state.lock().folded.is_empty());
+            } else {
+                assert!(!filed(), "the sibling entry folded the retiring leader");
+            }
+            if fold == SiblingFold::BeforeUnregisterStaleRecord {
+                // The fold's marker stands, but the record index files the
+                // leader's record again: the indexes disagree.
+                fixture
+                    .registry
+                    .state
+                    .lock()
+                    .records
+                    .insert(leader_record_key, leader_key);
+            }
+            if fold == SiblingFold::BeforeUnregisterSlotReuse {
+                *reused_hook.lock().unwrap() = Some(fold_ring_retiring_member_on_reused_slot(
+                    fixture,
+                    process,
+                    leader_record,
+                    newer.expect("born before the close"),
+                    sibling_task,
+                    sibling_slot,
+                ));
+            }
             folded_hook.store(true, Ordering::Release);
         };
         match fold {
             // After the leader published its host retirement and before
             // `retire_thread_identity` takes the graph lock.
-            SiblingFold::AfterCommit => {
+            SiblingFold::AfterCommit | SiblingFold::AfterCommitRecordsFault => {
                 *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(fold_now));
             }
             // After `retire_thread_identity` dropped the graph lock and
             // before its `unregister_member` takes the registry lock.
-            SiblingFold::BeforeUnregister => {
+            SiblingFold::BeforeUnregister
+            | SiblingFold::BeforeUnregisterSlotReuse
+            | SiblingFold::BeforeUnregisterStaleRecord => {
                 *fixture.runtime.retire_before_unregister_hook.lock() = Some(Box::new(fold_now));
             }
             SiblingFold::None => unreachable!(),
@@ -2784,6 +2869,19 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
             "the sibling fold ran in its window"
         );
         let leader_failure = leader_failure.lock().unwrap().take();
+        if matches!(
+            fold,
+            SiblingFold::AfterCommitRecordsFault | SiblingFold::BeforeUnregisterStaleRecord
+        ) {
+            // A true index fault is still classified by the leader's own
+            // lane: the run fails closed instead of parking forever.
+            assert_eq!(
+                leader_failure.map(|failure| failure.reason),
+                Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined),
+                "{fold:?}: a records-index fault around a sibling fold must quarantine the run"
+            );
+            return;
+        }
         // Both failure modes of the fold race in one bounded verdict: a
         // spurious index-fault quarantine of the retiring leader, and an exec
         // owner left parked (`Left(None)`) because no ring receipt was minted.
@@ -2800,10 +2898,33 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
         assert!(entry.take_run_failure().is_none());
         // The leader's own lane consumed the fold's marker in either window:
         // none outlives the member to misclassify a reused record's row.
-        assert!(
-            fixture.registry.state.lock().folded.is_empty(),
-            "{fold:?}: a fold marker outlived the retired leader"
-        );
+        let state = fixture.registry.state.lock();
+        if let Some(reused) = reused_marker.lock().unwrap().take() {
+            // The newer member on the reused slot never ran its own lane
+            // here: exactly its marker is left, and the leader's is gone.
+            assert!(
+                state.folded.len() == 1 && state.folded.holds(reused),
+                "{fold:?}: the reused slot's marker must be the only one left"
+            );
+            drop(state);
+            // Its lane never comes back in this run: the marker leaves with
+            // its process.
+            let process = fixture.runtime.graph.lock().root_key;
+            fixture
+                .registry
+                .unregister_process(&fixture.runtime, process);
+            assert!(
+                fixture.registry.state.lock().folded.is_empty(),
+                "{fold:?}: a fold marker outlived its process"
+            );
+            return;
+        } else {
+            assert!(
+                state.folded.is_empty(),
+                "{fold:?}: a fold marker outlived the retired leader"
+            );
+        }
+        drop(state);
         mm
     };
 
@@ -2821,6 +2942,172 @@ enum SiblingFold {
     None,
     AfterCommit,
     BeforeUnregister,
+    /// As `AfterCommit`, with the leader's record index entry removed
+    /// before the fold: a true index fault.
+    AfterCommitRecordsFault,
+    /// As `BeforeUnregister`, with the leader's record index entry filed
+    /// again after the fold: a true index fault beside a fold marker.
+    BeforeUnregisterStaleRecord,
+    /// As `BeforeUnregister`; then a newer ring-retiring member on the
+    /// leader's reused record slot is folded inside the same window.
+    BeforeUnregisterSlotReuse,
+}
+
+/// #4022 round 3: a third thread born on the lifecycle page before the
+/// close begins. It holds no record and no registry row yet.
+#[cfg(test)]
+fn born_unregistered_member<C: super::ProcessContext + 'static>(
+    fixture: &super::NativeSignalFixture<C>,
+) -> (
+    super::ExecutionBinding,
+    &'static carrick_el1_abi::ThreadControlSlot,
+) {
+    use carrick_el1_abi::Lifecycle;
+
+    let binding = super::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(43),
+        generation: carrick_core_abi::SnapshotGeneration::UNISSUED,
+        mm: carrick_core_abi::EntryMmKey::from_raw(1),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(103),
+    };
+    let control = Box::leak(Box::new(carrick_el1_abi::ThreadControlSlot::new()));
+    control
+        .reset_for_host_birth(carrick_el1_abi::BlockedMask(0))
+        .unwrap();
+    assert!(control.publish_visible_tid(43));
+    control.publish_host_birth_identity(
+        carrick_core::terminal::ThreadBirthIdentity::from_parts(
+            binding.task,
+            carrick_core_abi::BirthSerial::of_task(super::TaskSerial::from_raw_u64(13).unwrap()),
+            binding.thread_generation,
+        )
+        .unwrap(),
+    );
+    let born = fixture.page.reserve_host_birth().unwrap();
+    Lifecycle::thread_born(fixture.page).unwrap();
+    assert!(
+        fixture
+            .page
+            .publish_host_birth(born, control.host_birth_identity().unwrap())
+    );
+    (binding, control)
+}
+
+/// #4022 round 3: admit that third member on the retiring leader's freed
+/// record slot (a newer incarnation from the real zone allocator), commit
+/// its exit in ring through the losing-member sequence, publish its exact
+/// host retirement, and let the sibling's production entry fold it. Returns
+/// the fold marker that newer member is owed.
+#[cfg(test)]
+fn fold_ring_retiring_member_on_reused_slot<C>(
+    fixture: &'static super::NativeSignalFixture<C>,
+    process: super::TaskKey,
+    leader_record: carrick_sched_core::RecordRef,
+    (binding, control): (
+        super::ExecutionBinding,
+        &'static carrick_el1_abi::ThreadControlSlot,
+    ),
+    sibling_task: &'static carrick_el1_abi::CurrentTask,
+    sibling_slot: carrick_sched_core::SlotId,
+) -> super::fold_marker::RingFoldMarker
+where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+{
+    type Registry<C> =
+        super::NativeProcessRegistry<'static, super::AddressContext<super::RootGpa>, C>;
+    let birth = control.host_birth_identity().unwrap();
+
+    // The leader's `retire_zone_current` freed its record before its lane
+    // reached the registry: the allocator hands the slot out again.
+    let record = fixture
+        .zone
+        .alloc_record(carrick_sched_core::ThreadIdentity {
+            tid: 43,
+            serial: 103,
+            mm: 1,
+            file_table: 5,
+            generation: 0,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 0b11,
+            lifecycle_page: fixture.page as *const _ as u64,
+            control_slot: control as *const _ as u64,
+        })
+        .unwrap();
+    let record = fixture.zone.record_ref(record);
+    assert_eq!(record.id, leader_record.id, "the freed slot is reused");
+    assert!(
+        record.incarnation > leader_record.incarnation,
+        "a reused slot carries a newer incarnation"
+    );
+    control.bind_zone_record(record);
+
+    let key = super::NativeExecutionKey::new(fixture.zone, binding, fixture.address).unwrap();
+    let record_key = Registry::<C>::record_key(fixture.zone, record);
+    let carrier = core::ptr::from_ref(fixture.zone).addr();
+    {
+        let mut state = fixture.registry.state.lock();
+        state.members.insert(
+            key,
+            super::NativeOwnerMember {
+                runtime: fixture.runtime.clone(),
+                process,
+                address: fixture.address,
+                record,
+                control: super::Arc::new(
+                    carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap(),
+                ),
+                retirement: super::Arc::new(super::RingMemberRetirement::registered(control)),
+            },
+        );
+        state.records.insert(record_key, key);
+        state
+            .by_process
+            .get_mut(&(carrier, process))
+            .unwrap()
+            .1
+            .push(key);
+    }
+
+    // The member commits its exit in ring and publishes its exact host
+    // retirement, as `join_close_as_losing_member` does.
+    let identity = carrick_core::terminal::ThreadTerminalIdentity::from_exit(
+        binding,
+        None,
+        carrick_sched_core::process::TerminationStatus::exited(0),
+    )
+    .unwrap();
+    let custody = carrick_core::terminal::TerminalCustody::<
+        carrick_core::terminal::Thread,
+        carrick_core::terminal::Live,
+    >::admitted(identity)
+    .begin();
+    let Ok((custody, mut membership)) = custody.reserve_member(fixture.page, control) else {
+        panic!("the newer member reserves its exit membership");
+    };
+    custody
+        .commit_zone_membership(control, &mut membership)
+        .unwrap();
+    membership.publish();
+    fixture
+        .page
+        .publish_exact_host_retirement(control, birth.retirement());
+
+    fixture
+        .registry
+        .for_entry(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling_slot,
+            },
+            sibling_task,
+            fixture.address,
+        )
+        .expect("the sibling is still registered");
+    assert!(
+        !fixture.registry.state.lock().members.contains_key(&key),
+        "the sibling entry folded the newer member on the reused slot"
+    );
+    super::fold_marker::RingFoldMarker::of(process, record_key)
 }
 
 /// #4022 window 1: the sibling folds after the leader published its host
@@ -2927,4 +3214,159 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain_aarch64() {
         true,
         SiblingFold::None,
     );
+}
+
+/// #4022 round 3: a record slot reused by a newer retiring member inside the
+/// leader's window must not take the leader's fold marker.
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_then_slot_reused_settles_exec_drain_x86() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+        SiblingFold::BeforeUnregisterSlotReuse,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_then_slot_reused_settles_exec_drain_aarch64() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+        SiblingFold::BeforeUnregisterSlotReuse,
+    );
+}
+
+/// #4022 round 3: a true records-index fault met by a sibling's fold still
+/// quarantines on the leader's own lane; the fold retires nothing first.
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_fold_over_records_fault_quarantines_x86() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+        SiblingFold::AfterCommitRecordsFault,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_fold_over_records_fault_quarantines_aarch64() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+        SiblingFold::AfterCommitRecordsFault,
+    );
+}
+
+/// #4022 round 3: a fold marker beside a record index that still files the
+/// leader is an index fault, not a settled fold.
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_with_stale_record_index_quarantines_x86() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+        SiblingFold::BeforeUnregisterStaleRecord,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_folded_with_stale_record_index_quarantines_aarch64() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+        SiblingFold::BeforeUnregisterStaleRecord,
+    );
+}
+
+/// #4022 round 3: a member the host retired has no lane of its own coming
+/// back, so the fold that removes its row leaves no marker behind.
+#[cfg(test)]
+fn host_retired_member_fold_leaves_no_marker<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let sibling = super::add_ring_born_exec_sibling(fixture);
+    let filed = || {
+        fixture
+            .registry
+            .state
+            .lock()
+            .members
+            .values()
+            .any(|member| member.record == sibling.record)
+    };
+    assert!(filed());
+    let birth = super::member_host_identity(fixture.page, sibling.control).unwrap();
+    fixture
+        .page
+        .publish_exact_host_retirement(sibling.control, birth.retirement());
+    fixture
+        .registry
+        .for_entry(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+        )
+        .expect("the leader is registered");
+    assert!(
+        !filed(),
+        "the leader's entry folded the host-retired member"
+    );
+    assert!(
+        fixture.registry.state.lock().folded.is_empty(),
+        "a host-retired member's fold must leave no marker"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn host_retired_member_fold_leaves_no_marker_x86() {
+    host_retired_member_fold_leaves_no_marker::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn host_retired_member_fold_leaves_no_marker_aarch64() {
+    host_retired_member_fold_leaves_no_marker::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
 }
