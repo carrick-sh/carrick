@@ -531,6 +531,23 @@ fn soft_run_l2a_exit_group_61_matches_native() {
     assert!(executor_entries(&record) > 0, "summary: {record}");
 }
 
+/// #4005: a non-last member takes raw `exit(7)` and clears its child-tid
+/// word. Once joined, the root takes raw `exit(79)` as the last member, with
+/// no exit-group reservation. The task must report the last member's status.
+#[test]
+fn soft_run_last_member_raw_exit_reports_its_status() {
+    let rootfs = fixture_rootfs("a64_last_raw_exit.S", "last_raw_exit");
+    let (out, record, _) = soft_run_recorded(rootfs.path(), "/last_raw_exit");
+    assert_eq!(
+        out.status.code(),
+        Some(79),
+        "last raw exit did not report status 79: {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(record["exit_code"].as_i64(), Some(79), "{record}");
+    assert!(executor_entries(&record) > 0, "{record}");
+}
+
 /// #3901 Runtime P0-1: zero-sleep three-thread protocol (`root` -> `worker1` ->
 /// `worker2`) where each writer forces a host crossing (`mmap`+`munmap`) while
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
