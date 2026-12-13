@@ -329,7 +329,6 @@ pub(super) enum EntryWaitVenue {
     Loaded,
     Idle,
     /// An occupied physical idle lease waiting only for its admission holder.
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     OwedIdle,
 }
 
@@ -1627,7 +1626,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     fn owed_idle_entry_wait_ignores_host_work_but_accepts_release_and_shutdown() {
         let worker = WorkerKick::new(Arc::new(ReceiptLog::default()));
         let owed = worker.publish_entry_wait(EntryWaitVenue::OwedIdle);

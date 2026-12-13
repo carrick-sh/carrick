@@ -1868,7 +1868,6 @@ fn next_runnable<F: PersistentExecutor>(
             backend.disarm_guest_idle();
             drop(idle_wait);
             let waited = waited.map_err(NextError::from_idle_error)?;
-            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
             let waited = settle_owed_guest_idle(backend, kick, waited)?;
             match waited {
                 GuestIdleExit::DeferEntry(wait) => {
@@ -1891,7 +1890,6 @@ fn next_runnable<F: PersistentExecutor>(
                     return Ok(None);
                 }
                 GuestIdleExit::Unsupported => {}
-                #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
                 GuestIdleExit::OwedKick(owed) => {
                     return Err(NextError::Fatal(format!(
                         "physical idle lane leaked an owed KICK past reentry: phase={:?}",
@@ -1957,7 +1955,6 @@ fn next_runnable<F: PersistentExecutor>(
             Ok(None)
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
-        #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
         GuestIdleExit::OwedKick(owed) => Err(NextError::Fatal(format!(
             "zone idle lane returned a physical owed KICK: phase={:?}",
             owed.phase()
@@ -1974,7 +1971,6 @@ fn next_runnable<F: PersistentExecutor>(
 /// lane and never probes the host queue until the issuer proves vacancy.
 /// Exits that end or park the guest lane leave through the caller's
 /// ordinary idle-exit handling.
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 fn settle_owed_guest_idle<F: PersistentExecutor>(
     backend: &mut F,
     kick: &WorkerKick,

@@ -852,7 +852,6 @@ pub(crate) enum GuestIdleExit {
     /// queued a guest KICK vector when a switched record remained; an
     /// installed-space-only transition needs the same armed continuation
     /// without another vector. Neither state permits a host task load.
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     OwedKick(OwedKick),
     /// A parked native continuation; physical backing custody survives the lane.
     Service(Box<dyn PendingNativeService>),
@@ -936,19 +935,16 @@ pub(crate) struct SettledIdleSlot(());
 /// ```
 #[derive(Debug)]
 #[must_use = "retain the physical lease and enter its guest scheduler"]
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) struct OwedKick {
     phase: IdleSettlementPhase,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) enum IdleSettlementPhase {
     SwitchedRecord,
     InstalledSpace,
 }
 
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 impl OwedKick {
     pub(crate) fn phase(&self) -> IdleSettlementPhase {
         self.phase
@@ -957,7 +953,6 @@ impl OwedKick {
 
 /// A stopped carrier's authenticated physical idle slot. The carrier keeps
 /// the guest execution lease and retained zone alive for this projection.
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub(crate) trait RetainedIdleSlot {
     fn proof_words(
         &self,
