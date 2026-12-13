@@ -4261,8 +4261,9 @@ impl Scheduler {
     /// the existing control-wake owner changes scheduler state.
     pub(crate) fn wake_cancelled_continuation(
         &self,
-        target: ExactWakeTarget,
+        wake: crate::kernel::continuation::wait_service::CancelledContinuationWake,
     ) -> Result<WakeDisposition, SchedulerError> {
+        let target = wake.target();
         let _transition = self.generation_transition.lock();
         let Some(id) = target.continuation else {
             return Ok(WakeDisposition::Pending);
