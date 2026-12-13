@@ -595,7 +595,10 @@ impl<'a> FsView<'a> {
         {
             return Err(refuse(HeldLowerRefusal::NameReplaced));
         }
-        // 3. Mutate the verified inode through its descriptor.
+        // 3. Mutate the verified inode through its descriptor (a rename or
+        //    replace of the name from here on cannot redirect it).
+        #[cfg(test)]
+        super::test_pause::HELD_LOWER_VERIFIED.pause();
         // SAFETY: `dentry_fast_open` reported `upper` as a writable-layer
         // descriptor (checked above).
         let writable = unsafe {

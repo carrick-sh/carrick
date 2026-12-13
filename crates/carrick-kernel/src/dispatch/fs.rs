@@ -302,9 +302,9 @@ pub(crate) use proc_synthetic::*;
 pub(crate) mod rw;
 mod sendfile;
 mod stat;
-#[cfg(test)]
-pub(in crate::dispatch) use stat::host_fstat_pause;
 pub(in crate::dispatch) use stat::implicit_stdio_stat_record;
+#[cfg(test)]
+pub(in crate::dispatch) use stat::test_pause;
 pub mod state;
 mod transfer;
 mod xattr;

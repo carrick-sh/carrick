@@ -185,7 +185,7 @@ impl<'a> FsView<'a> {
             } => {
                 let mut host_st: libc::stat = unsafe { std::mem::zeroed() };
                 #[cfg(test)]
-                host_fstat_pause::pause();
+                test_pause::HOST_FSTAT.pause();
                 // SAFETY: host_fd is a live host fd; &host_st is a valid out-param.
                 if unsafe { libc::fstat(host_fd.get(), &mut host_st) } == 0 {
                     let inode_rec = self
@@ -1370,34 +1370,57 @@ pub(in crate::dispatch) fn implicit_stdio_stat_record(
     StatRecord::synthetic(&label, 0, mode).with_fs_identity(carrick_vfs::FsIdentity::Pipe)
 }
 
-/// A test-only pause between `description_stat_record` taking its raw view
-/// of a `HostFile` descriptor and the host `fstat` of that number, armed for
-/// one thread: the window a concurrent re-target of the description must not
-/// close the borrowed fd in (#3963).
+/// Test-only pauses at the windows of the #3963 held-lower witnesses, each
+/// armed for one thread so concurrently running tests never fire it.
 #[cfg(test)]
-pub(in crate::dispatch) mod host_fstat_pause {
+pub(in crate::dispatch) mod test_pause {
     type Hook = Box<dyn FnOnce() + Send>;
-    static HOOK: std::sync::Mutex<Option<(std::thread::ThreadId, Hook)>> =
-        std::sync::Mutex::new(None);
 
-    /// Run `hook` once, inside the next host-file `fstat` window of the
-    /// calling thread.
-    pub(in crate::dispatch) fn arm(hook: Hook) {
-        *HOOK.lock().unwrap() = Some((std::thread::current().id(), hook));
-    }
+    /// One pause site: hooks armed per thread, each run once on its own
+    /// thread (concurrent tests arming the same site never clobber each
+    /// other's hook).
+    pub(in crate::dispatch) struct ThreadPause(
+        std::sync::Mutex<Vec<(std::thread::ThreadId, Hook)>>,
+    );
 
-    pub(super) fn pause() {
-        let hook = {
-            let mut armed = HOOK.lock().unwrap();
-            match armed.as_ref() {
-                Some((thread, _)) if *thread == std::thread::current().id() => {
-                    armed.take().map(|(_, hook)| hook)
-                }
-                _ => None,
+    impl ThreadPause {
+        const fn new() -> Self {
+            Self(std::sync::Mutex::new(Vec::new()))
+        }
+
+        /// Run `hook` once, at this site's next window on the calling
+        /// thread.
+        pub(in crate::dispatch) fn arm(&self, hook: Hook) {
+            let me = std::thread::current().id();
+            let mut armed = self.0.lock().unwrap();
+            armed.retain(|(thread, _)| *thread != me);
+            armed.push((me, hook));
+        }
+
+        pub(in crate::dispatch) fn pause(&self) {
+            let me = std::thread::current().id();
+            let hook = {
+                let mut armed = self.0.lock().unwrap();
+                armed
+                    .iter()
+                    .position(|(thread, _)| *thread == me)
+                    .map(|at| armed.swap_remove(at).1)
+            };
+            if let Some(hook) = hook {
+                hook();
             }
-        };
-        if let Some(hook) = hook {
-            hook();
         }
     }
+
+    /// Between `description_stat_record` taking its raw view of a
+    /// `HostFile` descriptor and the host `fstat` of that number: the
+    /// window a concurrent re-target of the description must not close the
+    /// borrowed fd in.
+    pub(in crate::dispatch) static HOST_FSTAT: ThreadPause = ThreadPause::new();
+
+    /// Between `with_held_lower_copied_up` verifying the copied-up
+    /// descriptor as the held file and applying the change (and its set-ID
+    /// cleanup) through it: the window a rename or replace of the name
+    /// must not redirect the change in.
+    pub(in crate::dispatch) static HELD_LOWER_VERIFIED: ThreadPause = ThreadPause::new();
 }
