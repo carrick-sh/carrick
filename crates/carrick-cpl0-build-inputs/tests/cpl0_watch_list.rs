@@ -1,8 +1,8 @@
 //! Check the shared CPL0 image rebuild input discovery and publication.
 #![allow(clippy::expect_used)]
 
-#[path = "../cpl0_inputs.rs"]
-mod cpl0_inputs;
+#[path = "../src/x86/image_inputs.rs"]
+mod image_inputs;
 
 use std::path::{Path, PathBuf};
 
@@ -13,8 +13,8 @@ fn workspace() -> PathBuf {
         .expect("workspace root")
 }
 
-fn derive() -> cpl0_inputs::Cpl0Inputs {
-    cpl0_inputs::derive(&workspace()).expect("derive CPL0 image inputs")
+fn derive() -> image_inputs::KernelImageInputs {
+    image_inputs::derive(&workspace()).expect("derive CPL0 image inputs")
 }
 
 #[test]
@@ -60,14 +60,14 @@ fn carrick_x86_cpl0_sources_and_build_config_are_inputs() {
         );
     }
     let watched = inputs.watch_list(&root);
-    for file in cpl0_inputs::WORKSPACE_INPUTS {
+    for file in image_inputs::WORKSPACE_INPUTS {
         assert!(
             watched.contains(&root.join(file)),
             "{file} configures the image build but is not watched"
         );
     }
     assert!(
-        cpl0_inputs::WORKSPACE_INPUTS.contains(&".cargo/config.toml"),
+        image_inputs::WORKSPACE_INPUTS.contains(&".cargo/config.toml"),
         "code-model=kernel lives in .cargo/config.toml"
     );
     // The original target-filtered closure plus the conservative host-only
@@ -150,7 +150,7 @@ missing = { path = "../missing" }
         std::fs::create_dir_all(&dir).expect("fixture crate");
         std::fs::write(dir.join("Cargo.toml"), manifest).expect("fixture manifest");
     }
-    let inputs = cpl0_inputs::derive(root).expect("file-only closure");
+    let inputs = image_inputs::derive(root).expect("file-only closure");
     let expected = ["carrick-x86-cpl0", "shared", "optional", "builder"]
         .into_iter()
         .map(|name| {
