@@ -1395,11 +1395,6 @@ impl<'a> FsView<'a> {
         }
         let access = flags & LINUX_O_ACCMODE;
         let write = access == LINUX_O_WRONLY || access == LINUX_O_RDWR;
-        // A write-intent open of a lower child must take the layered copy-up
-        // path, never hand out a writable descriptor of the shared cache.
-        if write && matches!(trusted_dir.anchor, TrustedAnchor::ImmutableLower { .. }) {
-            return None;
-        }
         let name_c = std::ffi::CString::new(name).ok()?;
         // Mirrors `fast_open_for_guest`: O_NONBLOCK so a racing FIFO can
         // never block the dispatcher; O_NOFOLLOW so a symlink child is ELOOP
