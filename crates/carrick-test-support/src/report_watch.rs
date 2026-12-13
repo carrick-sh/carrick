@@ -17,7 +17,7 @@ pub struct ReportWatch {
 pub fn soft_root_has_host_wait(report: &str) -> bool {
     report
         .lines()
-        .any(|line| line == "root read wait evidence: ZoneParkedRead")
+        .any(|line| line == "root read wait evidence: ZoneParkedObjectWait")
 }
 
 #[cfg(test)]
@@ -27,7 +27,7 @@ mod tests {
     #[test]
     fn root_wait_report_requires_an_exact_settlement_verdict() {
         assert!(soft_root_has_host_wait(
-            "root read wait evidence: ZoneParkedRead\n"
+            "root read wait evidence: ZoneParkedObjectWait\n"
         ));
         assert!(!soft_root_has_host_wait(
             "root read wait evidence: SchedulerHostWait\n"
@@ -36,7 +36,7 @@ mod tests {
             "root thread: Running\nroot read wait evidence: Absent\n"
         ));
         assert!(!soft_root_has_host_wait(
-            "root read wait evidence: ZoneParkedReadForeign\n"
+            "root read wait evidence: ZoneParkedObjectWaitForeign\n"
         ));
     }
 }
