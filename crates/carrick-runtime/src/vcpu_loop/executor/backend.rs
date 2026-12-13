@@ -851,7 +851,7 @@ pub(crate) enum GuestIdleExit {
     /// The stopped physical slot still has a guest owner. Its retained zone
     /// queued the guest KICK vector; the shared lane owes one armed reentry
     /// before it may consider another host task load.
-    OwedKick,
+    OwedKick(OwedKick),
     /// A parked native continuation; physical backing custody survives the lane.
     Service(Box<dyn PendingNativeService>),
     /// The in-ring process owner crossed its authenticated root exit on this
@@ -925,6 +925,39 @@ impl IdleRootExit {
 #[derive(Debug)]
 pub(crate) struct SettledIdleSlot(());
 
+/// A stopped physical lease that still owes guest settlement. Only the
+/// shared issuer creates this token after reading the retained slot.
+///
+/// ```compile_fail,E0603
+/// use carrick_runtime::vcpu_loop::executor::backend::OwedKick;
+/// let _: OwedKick = panic!();
+/// ```
+#[derive(Debug)]
+#[must_use = "retain the physical lease and enter its guest scheduler"]
+pub(crate) struct OwedKick {
+    phase: IdleSettlementPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleSettlementPhase {
+    SwitchedRecord,
+    InstalledSpace,
+}
+
+impl OwedKick {
+    pub(crate) fn phase(&self) -> IdleSettlementPhase {
+        self.phase
+    }
+}
+
+impl IdleSettlementPhase {
+    /// The guest scheduler must clear the switched record before its idle
+    /// path can leave the installed address space.
+    pub(crate) fn advances_to(self, next: Self) -> bool {
+        matches!((self, next), (Self::SwitchedRecord, Self::InstalledSpace))
+    }
+}
+
 /// A stopped carrier's authenticated physical idle slot. The carrier keeps
 /// the guest execution lease and retained zone alive for this projection.
 pub(crate) trait RetainedIdleSlot {
@@ -935,7 +968,6 @@ pub(crate) trait RetainedIdleSlot {
         Option<carrick_el1_abi::RecordId>,
         u64,
     );
-    fn owe_reentry_kick(&self) -> Result<(), TrapError>;
 }
 
 /// The stopped seat's authority for one shared idle proof decision.
@@ -1006,12 +1038,15 @@ impl SettledIdleSlot {
                 );
                 match admitted {
                     Ok(proof) => Ok(GuestIdleExit::Idle(proof)),
-                    Err(
-                        UnsettledIdleSlot::SwitchedRecord { .. }
-                        | UnsettledIdleSlot::InstalledSpace { .. },
-                    ) => {
-                        zone.owe_reentry_kick()?;
-                        Ok(GuestIdleExit::OwedKick)
+                    Err(UnsettledIdleSlot::SwitchedRecord { .. }) => {
+                        Ok(GuestIdleExit::OwedKick(OwedKick {
+                            phase: IdleSettlementPhase::SwitchedRecord,
+                        }))
+                    }
+                    Err(UnsettledIdleSlot::InstalledSpace { .. }) => {
+                        Ok(GuestIdleExit::OwedKick(OwedKick {
+                            phase: IdleSettlementPhase::InstalledSpace,
+                        }))
                     }
                     Err(refused) => Err(refused.into()),
                 }

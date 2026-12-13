@@ -99,10 +99,6 @@ impl super::RetainedIdleSlot for StoppedIdleZone<'_> {
     ) {
         StoppedIdleZone::proof_words(self)
     }
-
-    fn owe_reentry_kick(&self) -> Result<(), TrapError> {
-        StoppedIdleZone::owe_reentry_kick(self)
-    }
 }
 
 /// A guest exception is an owned process outcome, separate from carrier failure.

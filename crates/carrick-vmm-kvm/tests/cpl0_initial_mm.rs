@@ -6665,12 +6665,12 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         "the shared issuer admitted an idle slot without an authenticated vacant CPL0 slot: {admissions:?}"
     );
     assert!(
-        admissions
-            .iter()
-            .filter(|event| event.accepted == Some(false))
-            .count()
-            <= 1,
-        "one armed guest KICK reentry settles the occupied slot: {admissions:?}"
+        admissions.iter().any(|event| {
+            event.accepted == Some(false)
+                && event.current_present == Some(false)
+                && event.installed.unwrap_or(0) != 0
+        }),
+        "a real KVM exit must expose the intermediate installed-space state: {admissions:?}"
     );
 }
 
