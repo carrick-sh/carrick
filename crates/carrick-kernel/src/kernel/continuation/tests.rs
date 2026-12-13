@@ -1949,6 +1949,46 @@ fn preparing_cancel_via_public_registration_refuses_late_producer_work() {
 }
 
 #[test]
+fn preparing_cancel_with_concurrent_recheck_clone_dequeues_futex_once() {
+    let (fixture, futex) = control_quantum_fixture(15_152, ContinuationFamily::FutexWait);
+    let futex = futex.expect("futex source");
+    let token = fixture.registration.wake_token();
+    let at_clone = Arc::new(Barrier::new(2));
+    let release_clone = Arc::new(Barrier::new(2));
+    let at_clone_hook = Arc::clone(&at_clone);
+    let release_hook = Arc::clone(&release_clone);
+    fixture.service.set_before_recheck_hook(move || {
+        at_clone_hook.wait();
+        release_hook.wait();
+    });
+    let inner = Arc::clone(&fixture.service.inner);
+    let recheck =
+        thread::spawn(move || inner.recheck_token(token, readiness::HostFdSample::Sample));
+    at_clone.wait();
+    fixture
+        .service
+        .cancel_registration_with_cause(fixture.registration, CancellationCause::ProcessExit)
+        .expect("cancel exact Prepared registration while a recheck owns a clone");
+    drop(fixture.continuation);
+    let counted = futex.wake(0xcafe, 1);
+    release_clone.wait();
+    assert_eq!(recheck.join().expect("recheck thread"), Ok(None));
+    fixture.service.clear_test_hooks();
+    assert_eq!(
+        counted, 0,
+        "cancel must remove queue membership even while a recheck retains a probe clone",
+    );
+    assert_eq!(
+        fixture.service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Cancelled(CancellationCause::ProcessExit),
+    );
+    assert_eq!(
+        await_event(&fixture.service, token),
+        Err(WaitServiceError::Cancelled(CancellationCause::ProcessExit)),
+    );
+}
+
+#[test]
 fn terminal_during_handoff_withdraws_prepared_wait_while_peer_runs() {
     let (fixture, futex) = control_quantum_fixture(15_150, ContinuationFamily::FutexWait);
     let futex = futex.expect("futex source");
