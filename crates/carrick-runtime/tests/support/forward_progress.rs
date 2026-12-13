@@ -113,20 +113,38 @@ static void *peer(void *unused) {
     if (write(2, "B2\n", 3) != 3) return (void *)1;
     return 0;
 }
-int main(void) {
+int main(int argc, char **argv) {
     pthread_t thread;
     void *peer_status = (void *)1;
+    (void)argv;
+    /* A duplicate of fd 1 is a different number for the same host object,
+       so its write crosses as the host-object doorbell, not as write(1). */
+    int out = argc > 1 ? dup(1) : 1;
+    if (out < 0) return 39;
     if (pthread_create(&thread, 0, peer, 0) != 0) return 40;
-    long written = write(1, "A\n", 2);
+    long written = write(out, "A\n", 2);
     if (pthread_join(thread, &peer_status) != 0) return 41;
     if (peer_status != 0) return 42;
     return written == 2 ? 37 : 38;
 }
 "#;
 
+/// How CPU A's stdout write leaves the ring.
+#[derive(Clone, Copy)]
+pub(super) enum StdoutCrossing {
+    /// `write(1)`: the normalized syscall dispatch.
+    Syscall,
+    /// `write(dup(1))`: the host-object write doorbell.
+    Doorbell,
+}
+
 /// The initial-site row: A blocks in the stdout sink reached by its first
 /// dispatch while B completes two forwards on another CPU.
-pub(super) fn initial_sink_admits_peer_forward(mut spec: RunSpec, run_id: &str) {
+pub(super) fn initial_sink_admits_peer_forward(
+    mut spec: RunSpec,
+    crossing: StdoutCrossing,
+    run_id: &str,
+) {
     const CHILD: &str = "CARRICK_FORWARD_PROGRESS_CHILD";
     if std::env::var(CHILD).as_deref() != Ok("1") {
         let current = std::thread::current();
@@ -177,6 +195,9 @@ pub(super) fn initial_sink_admits_peer_forward(mut spec: RunSpec, run_id: &str) 
     });
     spec.process.executable = "/fixture/forward-progress".into();
     spec.process.argv = vec![spec.process.executable.clone()];
+    if matches!(crossing, StdoutCrossing::Doorbell) {
+        spec.process.argv.push("dup".into());
+    }
     spec.process.pid = PidMode::Private;
     spec.process.stdio = StdioMode::Piped;
     let carrier = CarrierRuntime::new_explicit().expect("allocate carrier");
