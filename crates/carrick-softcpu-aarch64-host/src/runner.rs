@@ -903,10 +903,14 @@ where
 
 /// The soft carrier's census of a stalled run, read from the host's mapping
 /// of the EL1 region without stopping the vCPU: what slot 0 of the zone
-/// holds, the zone's event counters, and EL1's served and forwarded counts
-/// of the thread calls with its lifecycle declines. Every word is an
-/// atomic. The caller holds the carrier, so the region is mapped; with no
-/// region recorded the census is empty.
+/// holds, the zone's event counters, authenticated register snapshots of live
+/// `Parked` (futex) and `Queued` records taken under their owning queue locks
+/// (`ZoneTables::live_context_snapshot`), and EL1's served and forwarded
+/// counts of the thread calls with its lifecycle declines. Records without an
+/// owning queue lock (`Host`, `OnCpu`, object-wait `Parked`, `Free`, or busy /
+/// changed records) report `None` rather than performing an unsynchronized
+/// context read. The caller holds the carrier, so the region is mapped; with
+/// no region recorded the census is empty.
 pub fn soft_stall_census() -> String {
     use std::fmt::Write as _;
     use std::sync::atomic::Ordering::Relaxed;
@@ -926,40 +930,42 @@ pub fn soft_stall_census() -> String {
             zone.installed_space(SOFT_ZONE_SLOT),
             carrick_el1_abi::peek_pending_host_work(SOFT_ZONE_SLOT),
         );
+        let passes = carrick_el1_abi::OwedPasses::new();
         let records: Vec<_> = (1u32..=8)
             .filter_map(carrick_el1_abi::RecordId::from_raw)
             .map(|id| {
+                let reference = zone.record_ref(id);
                 let rec = zone.record(id);
-                let ident = rec.identity();
-                let claim = rec.claim();
-                let ctx_pc = if matches!(
-                    claim,
-                    carrick_el1_abi::Claim::Queued { .. }
-                        | carrick_el1_abi::Claim::Parked { .. }
-                        | carrick_el1_abi::Claim::Host { .. }
-                ) {
-                    // SAFETY: record is not OnCpu or Free; read-only diagnostic snapshot of EL0 PC/x0.
-                    let ctx = unsafe { rec.ctx_mut() };
-                    Some((
-                        ctx.native.pc,
-                        ctx.native.pstate,
-                        ctx.native.x[0],
-                        ctx.native.x[8],
-                        ctx.saved_syscall_pc(),
-                    ))
+                if let Some(snap) = zone.live_context_snapshot(reference, &passes) {
+                    (
+                        id.raw(),
+                        snap.claim,
+                        snap.identity.tid,
+                        snap.identity.serial,
+                        rec.holds_custody(),
+                        Some((
+                            snap.registers.pc,
+                            snap.registers.flags,
+                            snap.registers.args[0],
+                            snap.registers.number,
+                            snap.registers.saved_syscall_pc,
+                        )),
+                    )
                 } else {
-                    None
-                };
-                (
-                    id.raw(),
-                    claim,
-                    ident.tid,
-                    ident.serial,
-                    rec.holds_custody(),
-                    ctx_pc,
-                )
+                    let ident = rec.identity();
+                    let claim = rec.claim();
+                    (
+                        id.raw(),
+                        claim,
+                        ident.tid,
+                        ident.serial,
+                        rec.holds_custody(),
+                        None,
+                    )
+                }
             })
             .collect();
+        passes.deliver(|slot| zone.owe_resched(slot));
         let _ = writeln!(
             census,
             "records 1..=8 (id, claim, tid, serial, custody, ctx): {records:?}"

@@ -240,8 +240,10 @@ impl crate::CensusContext for ParkedContextWords {
                 gpr(X86ParkedGpr::R8),
                 gpr(X86ParkedGpr::R9),
             ],
-            pc: self.frame[15], // RIP
+            pc: self.frame[15],    // RIP
+            flags: self.frame[17], // RFLAGS
             lr: None,
+            saved_syscall_pc: self.saved_syscall_pc(),
         }
     }
 }
@@ -430,6 +432,8 @@ mod saved_syscall_tests {
             r15, r14, r13, r12, rbp, rbx, r11, r10, r9, r8, rax, rcx, rdx, rsi, rdi,
         ]);
         words.frame[15] = 0x40_1000;
+        words.frame[17] = 0x246;
+        words.replace_saved_pc(0x40_1000, carrick_guest_arch::SavedSyscallPc::AfterSyscall);
         assert_eq!(
             words.syscall_registers(),
             SavedSyscallRegisters {
@@ -437,7 +441,9 @@ mod saved_syscall_tests {
                 number: rax,
                 args: [rdi, rsi, rdx, r10, r8, r9],
                 pc: 0x40_1000,
+                flags: 0x246,
                 lr: None,
+                saved_syscall_pc: Some(carrick_guest_arch::SavedSyscallPc::AfterSyscall),
             }
         );
     }

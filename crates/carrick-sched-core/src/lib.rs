@@ -127,7 +127,12 @@ pub struct SavedSyscallRegisters {
     pub number: u64,
     pub args: [u64; 6],
     pub pc: u64,
+    /// Architectural processor flags (`PSTATE` on AArch64, `RFLAGS` on x86_64).
+    pub flags: u64,
     pub lr: Option<u64>,
+    /// Where `pc` sits relative to the syscall instruction, when the save area
+    /// records it (`Aarch64ParkedContext`, `ParkedContextWords`).
+    pub saved_syscall_pc: Option<SavedSyscallPc>,
 }
 
 /// Actual result of the compare that admitted the wait. The original address
@@ -217,6 +222,16 @@ pub struct ParkedFutexSnapshot {
     pub registers: SavedSyscallRegisters,
 }
 
+/// Authenticated diagnostic snapshot of a live scheduler record's state,
+/// identity, and saved registers, captured while holding the owning queue lock
+/// (`Parked` futex bucket lock or `Queued` slot run-queue lock).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveContextSnapshot {
+    pub claim: Claim,
+    pub identity: ThreadIdentity,
+    pub registers: SavedSyscallRegisters,
+}
+
 pub trait CensusContext {
     fn syscall_registers(&self) -> SavedSyscallRegisters;
 }
@@ -230,14 +245,19 @@ impl CensusContext for ThreadCtx {
                 self.x[0], self.x[1], self.x[2], self.x[3], self.x[4], self.x[5],
             ],
             pc: self.pc,
+            flags: self.pstate,
             lr: Some(self.x[30]),
+            saved_syscall_pc: None,
         }
     }
 }
 
 impl CensusContext for Aarch64ParkedContext {
     fn syscall_registers(&self) -> SavedSyscallRegisters {
-        self.native.syscall_registers()
+        SavedSyscallRegisters {
+            saved_syscall_pc: self.saved_syscall_pc(),
+            ..self.native.syscall_registers()
+        }
     }
 }
 
@@ -1032,6 +1052,8 @@ mod record {
         pub(super) object: object_wait::ObjectRecord,
         pub(super) affinity_source: AtomicU64,
         pub(super) ctx: UnsafeCell<C>,
+        #[cfg(all(test, feature = "loom"))]
+        pub(super) ctx_access: loom::cell::UnsafeCell<()>,
         /// The futex wake holding this record's `Transferring` custody chains it
         /// here, between collection and delivery ([`WakeLink`]).
         pub(super) wake: WakeLink,
@@ -1158,6 +1180,7 @@ mod record {
                 object: unsafe { core::mem::zeroed() },
                 native_owned: AtomicU32::new(0),
                 ctx: UnsafeCell::new(zerocopy::FromZeros::new_zeroed()),
+                ctx_access: loom::cell::UnsafeCell::new(()),
                 wake: WakeLink::default(),
             }
         }
@@ -1563,6 +1586,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
     /// claimed `Host`.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn ctx_mut(&self) -> &mut C {
+        #[cfg(all(test, feature = "loom"))]
+        self.ctx_access.with_mut(|_| ());
         // SAFETY: exclusive access is the caller's contract.
         unsafe { &mut *self.ctx.get() }
     }
@@ -3724,6 +3749,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return Err(Exhausted);
         }
         record.set_identity(identity);
+        #[cfg(all(test, feature = "loom"))]
+        record.ctx_access.with_mut(|_| ());
         // SAFETY: alloc_bit and advance_incarnation give this allocator
         // exclusive custody of the unpublished record before Claim::Free.
         unsafe {
@@ -5717,6 +5744,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         s.len.fetch_add(1, Ordering::AcqRel);
         self.queued_map[guard.slot.index() / 64]
             .fetch_or(1 << (guard.slot.index() % 64), Ordering::AcqRel);
+    }
+
+    /// Whether `record` is currently linked on the run queue `guard` holds.
+    fn is_queued_on_slot_locked(&self, guard: &SlotGuard<'_, C>, record: RecordId) -> bool {
+        let mut cursor = self.slot(guard.slot).head.load(Ordering::Relaxed);
+        let mut visited = 0usize;
+        while cursor != NIL && visited < ZONE_RECORDS {
+            if cursor == record.raw() {
+                return true;
+            }
+            visited += 1;
+            cursor = self.records[cursor as usize].next.load(Ordering::Relaxed);
+        }
+        false
     }
 
     /// Unlink `record` from the run queue `guard` holds, wherever it is.
@@ -8419,6 +8460,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     where
         C: CensusContext,
     {
+        let (snapshot, _identity) = self.parked_futex_snapshot_with_identity(reference)?;
+        Some(snapshot)
+    }
+
+    fn parked_futex_snapshot_with_identity(
+        &self,
+        reference: RecordRef,
+    ) -> Option<(ParkedFutexSnapshot, ThreadIdentity)>
+    where
+        C: CensusContext,
+    {
         let record = self.records.get(reference.id.raw() as usize)?;
         let entry_id = record.first_entry.load(Ordering::Acquire);
         if entry_id == NIL || entry_id as usize >= ZONE_ENTRIES {
@@ -8429,6 +8481,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         if bucket >= ZONE_BUCKETS {
             return None;
         }
+        #[cfg(all(test, feature = "loom"))]
+        let _guard = if carrick_model::mutant::is(Mutant::CensusSkipsQueueLock) {
+            None
+        } else {
+            Some(self.lock(bucket, &BoundedSpin(1))?)
+        };
+        #[cfg(not(all(test, feature = "loom")))]
         let _guard = self.lock(bucket, &BoundedSpin(1))?;
         let Claim::Parked { seq } = record.claim() else {
             return None;
@@ -8441,6 +8500,14 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         {
             return None;
         }
+        let identity = record.identity();
+        let mm = entry.mm.load(Ordering::Relaxed);
+        let scheduler_address = entry.uaddr.load(Ordering::Relaxed);
+        let bitset = entry.bitset.load(Ordering::Relaxed);
+        let deadline_ticks = record.deadline();
+        let enrollment = self.futex_enrollments[entry_id as usize].load();
+        #[cfg(all(test, feature = "loom"))]
+        record.ctx_access.with(|_| ());
         // SAFETY: the matching first entry remains linked under its bucket
         // lock. Guest wake/requeue needs that lock; a host transfer must unlink
         // ALL entries before publishing Host or retiring/reusing the record.
@@ -8448,15 +8515,130 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // context writer until this guard drops. Copy only diagnostic
         // registers, without putting an ISA save area on the EL1 stack.
         let registers = unsafe { (&*record.ctx.get()).syscall_registers() };
-        Some(ParkedFutexSnapshot {
-            sequence: seq,
-            mm: entry.mm.load(Ordering::Relaxed),
-            scheduler_address: entry.uaddr.load(Ordering::Relaxed),
-            bitset: entry.bitset.load(Ordering::Relaxed),
-            deadline_ticks: record.deadline(),
-            enrollment: self.futex_enrollments[entry_id as usize].load(),
+        if record.incarnation() != reference.incarnation
+            || record.claim() != (Claim::Parked { seq })
+        {
+            return None;
+        }
+        Some((
+            ParkedFutexSnapshot {
+                sequence: seq,
+                mm,
+                scheduler_address,
+                bitset,
+                deadline_ticks,
+                enrollment,
+                registers,
+            },
+            identity,
+        ))
+    }
+
+    fn queued_context_snapshot(
+        &self,
+        reference: RecordRef,
+        slot: SlotId,
+        seq: u32,
+        passes: &OwedPasses,
+    ) -> Option<LiveContextSnapshot>
+    where
+        C: CensusContext,
+    {
+        if slot.index() >= ZONE_SLOTS {
+            return None;
+        }
+        let record = self.records.get(reference.id.raw() as usize)?;
+        #[cfg(all(test, feature = "loom"))]
+        let guard = if carrick_model::mutant::is(Mutant::CensusSkipsQueueLock) {
+            None
+        } else {
+            Some(self.slot_lock(slot, &BoundedSpin(1), passes)?)
+        };
+        #[cfg(not(all(test, feature = "loom")))]
+        let guard = Some(self.slot_lock(slot, &BoundedSpin(1), passes)?);
+        let expected_claim = Claim::Queued { slot, seq };
+        if record.incarnation() != reference.incarnation || record.claim() != expected_claim {
+            return None;
+        }
+        if let Some(guard) = guard.as_ref()
+            && !self.is_queued_on_slot_locked(guard, reference.id)
+        {
+            return None;
+        }
+        let identity = record.identity();
+        #[cfg(all(test, feature = "loom"))]
+        record.ctx_access.with(|_| ());
+        // SAFETY: `guard` holds `slot`'s run-queue lock, and we authenticated
+        // under that lock that `reference.id` is still linked on `slot`'s run
+        // queue with matching `incarnation` and `Claim::Queued { slot, seq }`.
+        // Every context writer finishes before publishing `Claim::Queued` and
+        // pushing onto `slot`'s run queue, and every transition out of that
+        // link (`switch_in_full`, `steal_from`, `claim_for_host`, `drain_slot`,
+        // `migrate_queued_owing`, `take_queued_for_host`, `take_head_for_host`,
+        // `relocate_other_mm`, `reclaim_slot_records`) acquires `slot_lock`
+        // before unlinking or changing `claim`. Copy only diagnostic registers.
+        let registers = unsafe { (&*record.ctx.get()).syscall_registers() };
+        if record.incarnation() != reference.incarnation || record.claim() != expected_claim {
+            return None;
+        }
+        drop(guard);
+        Some(LiveContextSnapshot {
+            claim: expected_claim,
+            identity,
             registers,
         })
+    }
+
+    /// Authenticate a live record under its owning queue lock and copy its
+    /// diagnostic registers without claiming or waking it:
+    ///
+    /// - [`Claim::Parked`] on a futex wait queue: reuses
+    ///   [`Self::parked_futex_snapshot`] under the entry's futex bucket lock.
+    /// - [`Claim::Queued`]: acquires the owning slot's run-queue lock (bounded,
+    ///   non-blocking), verifies run-queue membership, incarnation, and claim
+    ///   before and after reading. Any idle-scan pass owed on lock release is
+    ///   recorded in `passes`.
+    ///
+    /// Returns `None` for any state without an owning queue lock (`Host`,
+    /// `FirstEntryHost`, `OnCpu`, `OnCpuRequested`, `Transferring`, `Held`,
+    /// `Placing`, `Activating`, `Retiring`, `Free`, or an object-wait park
+    /// without a completion venue), a busy lock, a detached `Queued` record,
+    /// or a changed incarnation.
+    pub fn live_context_snapshot(
+        &self,
+        reference: RecordRef,
+        passes: &OwedPasses,
+    ) -> Option<LiveContextSnapshot>
+    where
+        C: CensusContext,
+    {
+        let record = self.records.get(reference.id.raw() as usize)?;
+        if record.incarnation() != reference.incarnation {
+            return None;
+        }
+        match record.claim() {
+            Claim::Parked { .. } => {
+                let (wait, identity) = self.parked_futex_snapshot_with_identity(reference)?;
+                Some(LiveContextSnapshot {
+                    claim: Claim::Parked { seq: wait.sequence },
+                    identity,
+                    registers: wait.registers,
+                })
+            }
+            Claim::Queued { slot, seq } => {
+                self.queued_context_snapshot(reference, slot, seq, passes)
+            }
+            Claim::Free
+            | Claim::OnCpu { .. }
+            | Claim::OnCpuRequested { .. }
+            | Claim::Host { .. }
+            | Claim::FirstEntryHost { .. }
+            | Claim::Placing { .. }
+            | Claim::Activating { .. }
+            | Claim::Retiring { .. }
+            | Claim::Held { .. }
+            | Claim::Transferring { .. } => None,
+        }
     }
 
     /// A census of every live slot and every record in use, for a
@@ -8779,9 +8961,15 @@ enum Mutant {
     /// S1 (#3053, #3086): `migrate_queued`'s put-back skips
     /// `kick_idle_thieves`.
     PutBackNoKick,
+    /// #4027: `live_context_snapshot` skips its owning queue lock (futex bucket
+    /// lock or slot run-queue lock) before reading `ZoneRecord::ctx`.
+    CensusSkipsQueueLock,
 }
 #[cfg(all(test, feature = "loom"))]
-carrick_model::mutants!(Mutant { PutBackNoKick });
+carrick_model::mutants!(Mutant {
+    PutBackNoKick,
+    CensusSkipsQueueLock
+});
 #[cfg(all(test, not(feature = "loom")))]
 mod tests;
 
