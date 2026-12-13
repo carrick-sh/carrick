@@ -9156,6 +9156,69 @@ fn production_anonymous_mmap_parks_on_a_held_settlement_claim_until_its_epilogue
     );
 }
 
+/// #4029 (#3977 edge B), on the production KVM pool and its host-file
+/// service (`serve_captured_host_file` through the runtime's CPL0 executor):
+/// a shared-anonymous window grant whose exclusion's owed-return settlement
+/// meets the MM's settlement claim held by a sibling, while the MM still
+/// owes returns, parks on the holder's release, parks again after a release
+/// that does not end the settlement, and is granted once the carrier's
+/// epilogue releases the claim. Two live threads on two CPUs, ordered on the
+/// fixture image's hold of the leader's claimed doorbell. The run then ends
+/// with no live window slot. Before, the grant dropped the contended reply
+/// and ran on with the returns owed: it never parked, so the hold reached
+/// its bound (exit 96).
+#[test]
+fn production_window_grant_parks_on_a_held_settlement_claim_until_its_epilogue() {
+    // The holds order every step and the polls have no bound, so a
+    // regression can hang; this reporting bound names it. It orders nothing.
+    const REPORT_HANG_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+    let elf = native_exit_fixture("native_window_grant_settlement_held_park.S");
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("window-grant-settlement-held-park".into())
+        .spawn(move || {
+            let _ = done_tx.send(
+                kvm_pool_fixture::try_run_instrumented_pool_fixture(&elf, 4096)
+                    .map_err(|failure| failure.error),
+            );
+        })
+        .expect("spawn the fixture run");
+    let outcome = match done_rx.recv_timeout(REPORT_HANG_AFTER) {
+        Ok(run) => run.expect("window grant beside a held settlement claim run"),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+            "the window grant beside a held settlement claim never finished in \
+             {REPORT_HANG_AFTER:?} (see native_window_grant_settlement_held_park.S)"
+        ),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the fixture run panicked before reporting an outcome")
+        }
+    };
+    let counts = outcome
+        .physical
+        .return_settlement_counters()
+        .expect("settlement counts");
+    let windows = (
+        outcome.physical.live_window_slots().expect("live windows"),
+        outcome
+            .physical
+            .reclaimed_window_slots()
+            .expect("reclaimed windows"),
+    );
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.terminating_signal),
+        (7, None),
+        "96 = the window grant never parked on the held claim (#3977: the contended \
+         reply was dropped); see native_window_grant_settlement_held_park.S for the \
+         failed step: windows (live, reclaimed) {windows:?}, {counts:?}, {:?}",
+        outcome.run
+    );
+    assert_eq!(
+        windows.0, 0,
+        "every window slot is reclaimed by the run's end: (live, reclaimed) {windows:?}, \
+         {counts:?}"
+    );
+}
+
 /// #1482 P0-3: a sibling retires a COW replacement leaf while the COW's
 /// completion is outstanding. The fixture image holds the leader's user-fault
 /// COW after its guest copy and repoint completed, before its settlement
