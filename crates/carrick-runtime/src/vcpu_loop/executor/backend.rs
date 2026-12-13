@@ -989,6 +989,7 @@ impl SettledIdleSlot {
                     slot = ?Some(slot),
                     zone_present = true,
                     accepted = admitted.is_ok(),
+                    current_present = current.is_some(),
                     current = ?current,
                     installed,
                     "shared idle slot proof admission"
@@ -1162,6 +1163,7 @@ mod settled_idle_tests {
         zone.drive(slot, 2, &carrick_sched_core::OwedPasses::new());
         zone.publish_slot(slot, 0, None, 0, &carrick_sched_core::OwedPasses::new());
         assert!(SettledIdleSlot::admit_in(Some(&zone), Some(slot)).is_ok());
+        let before = (zone.slot(slot).current(), zone.installed_space(slot));
         assert_eq!(
             SettledIdleSlot::admit_in(Some(&zone), None).unwrap_err(),
             UnsettledIdleSlot::Unexposed
@@ -1169,6 +1171,15 @@ mod settled_idle_tests {
         assert_eq!(
             SettledIdleSlot::admit_in(None, Some(slot)).unwrap_err(),
             UnsettledIdleSlot::Unexposed
+        );
+        assert!(matches!(
+            SettledIdleSlot::admit_source(IdleProofSource::Unexposed(std::marker::PhantomData)),
+            Err(TrapError::Hypervisor(_))
+        ));
+        assert_eq!(
+            (zone.slot(slot).current(), zone.installed_space(slot)),
+            before,
+            "refusing an unexposed idle seat leaves its zone untouched"
         );
     }
 
