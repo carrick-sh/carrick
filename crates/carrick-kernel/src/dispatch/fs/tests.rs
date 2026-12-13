@@ -2495,10 +2495,7 @@ mod serial_host {
             let fd = lane_openat(&mut dispatcher, &mut memory, root as u64, "file.txt", 0);
             assert!(fd >= 0, "trusted lower child openat: {fd}");
             let open_file = dispatcher.open_file(fd as i32).unwrap();
-            assert_eq!(
-                open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower())),
-                Some(true), "{operation}: openat child lost lower provenance",
-            );
+            let lower_tag = open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower()));
             // utimensat(fd, NULL, times, 0) is Linux's futimens form.
             memory
                 .write_bytes(0x5000, &1_100_000_000_i64.to_le_bytes())
@@ -2554,6 +2551,11 @@ mod serial_host {
                     before.mtime_nsec()
                 ),
                 "{operation}: trusted openat metadata changed the immutable lower",
+            );
+            assert_eq!(
+                lower_tag,
+                Some(true),
+                "{operation}: openat child lost lower provenance"
             );
         }
         // A write-intent child must leave the trusted lower lane and open
