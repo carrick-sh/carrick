@@ -356,7 +356,7 @@ pub fn physical_alias_unlink_visits_only_touched_edges_at_three_populations(
         for _ in 0..population {
             memory.holds.alias(handle.slot, key(nz(1))).unwrap();
         }
-        memory.remove_aliases(nz(1), PageSpan::new(0x10000 + PAGE, PAGE), context);
+        let _ = memory.remove_aliases(nz(1), PageSpan::new(0x10000 + PAGE, PAGE), context);
         assert_eq!(
             memory.alias_visits, 1,
             "512 unrelated edges cannot amplify unlink"
@@ -738,7 +738,7 @@ pub fn inherited_inventory_edges_authorize_only_selected_child_pages(_make: fn()
             &*authority.physical_projection(Arc::clone(&ids)),
         )
         .unwrap();
-    memory.remove_aliases(
+    let _ = memory.remove_aliases(
         contexts[1].mm.raw(),
         PageSpan::new(0x4000, PAGE),
         contexts[1],
@@ -890,7 +890,7 @@ pub fn inherited_inventory_edges_authorize_only_selected_child_pages(_make: fn()
             .is_ok(),
         "protect advancing mapping generation must keep the inherited page live"
     );
-    memory.remove_aliases(
+    let _ = memory.remove_aliases(
         contexts[0].mm.raw(),
         PageSpan::new(0x4000, PAGE),
         contexts[0],
@@ -914,7 +914,7 @@ pub fn inherited_inventory_edges_authorize_only_selected_child_pages(_make: fn()
         "child alias must prevent physical inventory retirement"
     );
     assert_eq!(drain.calls, 0);
-    memory.remove_aliases(
+    let _ = memory.remove_aliases(
         contexts[1].mm.raw(),
         PageSpan::new(0x4000, PAGE),
         contexts[1],
@@ -1359,10 +1359,10 @@ pub fn an_owner_retired_slot_goes_with_the_retirement_that_drops_its_last_hold(
     assert_eq!(owner.revoked_slots, 0, "the inheritors still alias both");
     // Each inheritor unmaps the other's slot: the production unlink.
     let (two, three) = (fixture.context(2), fixture.context(3));
-    fixture
+    let _ = fixture
         .memory
         .remove_aliases(fixture.key(2), PageSpan::new(0x4000 + PAGE, PAGE), two);
-    fixture
+    let _ = fixture
         .memory
         .remove_aliases(fixture.key(3), PageSpan::new(0x4000, PAGE), three);
     assert!(!fixture.memory.is_quarantined());
@@ -1406,7 +1406,7 @@ pub fn a_released_slot_whose_frame_another_mm_maps_quarantines_the_carrier(
     let owner = fixture.retire(1).unwrap();
     assert_eq!(owner.revoked_slots, 0, "2 still aliases A");
     let two = fixture.context(2);
-    fixture
+    let _ = fixture
         .memory
         .remove_aliases(fixture.key(2), PageSpan::new(0x4000, PAGE), two);
     assert_eq!(
@@ -2026,6 +2026,42 @@ pub fn released_window_revokes_only_once_unaliased_and_drained(_make: fn() -> Me
     );
     assert!(fixture.allowed(window).is_empty());
     assert!(fixture.memory.record(window).is_err());
+    assert!(!fixture.memory.is_quarantined());
+}
+
+/// #3977: the settlement of an owed return is the release of the alias
+/// edges it names. Its receipt counts exactly the shared window slots it
+/// left with no alias of any MM: a window another MM still aliases, and a
+/// private slot, are not counted; the last alias holder's settlement is.
+pub fn settled_return_reports_only_windows_it_left_unaliased(_make: fn() -> MemoryTestIo) {
+    let mut fixture = RetireFixture::new(2, _make);
+    let (_file, prepared) = window_backing(0x3_0000_0000, 97);
+    let window = fixture.slot_with(prepared, &[1, 2]);
+    let private = fixture.slot(0x4_0000_0000, 98, &[1]);
+    fixture.alias(1, window, 0x4000, None);
+    fixture.alias(1, private, 0x5000, None);
+    fixture.alias(2, window, 0x8000, None);
+    let settle = |fixture: &mut RetireFixture, mm: u64, va: u64, len: u64| {
+        let root = fixture.context(mm).root;
+        fixture
+            .memory
+            .clear_settled_return(fixture.key(mm), root, PageSpan::new(va, len), &[])
+            .unwrap()
+    };
+
+    // MM 1 settles both its aliases: MM 2 still aliases the window, and the
+    // private slot is no window.
+    assert_eq!(settle(&mut fixture, 1, 0x4000, 2 * PAGE).count(), 0);
+    assert_eq!(
+        (fixture.alias_count(window), fixture.alias_count(private)),
+        (1, 0)
+    );
+    // A settlement naming no alias releases nothing.
+    assert_eq!(settle(&mut fixture, 2, 0x9000, PAGE).count(), 0);
+    assert_eq!(fixture.alias_count(window), 1);
+    // MM 2's settlement drops the window's last alias: its reclaim edge.
+    assert_eq!(settle(&mut fixture, 2, 0x8000, PAGE).count(), 1);
+    assert_eq!(fixture.alias_count(window), 0);
     assert!(!fixture.memory.is_quarantined());
 }
 

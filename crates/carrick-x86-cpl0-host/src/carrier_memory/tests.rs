@@ -303,6 +303,12 @@ fn released_window_revokes_only_once_unaliased_and_drained() {
     });
 }
 #[test]
+fn settled_return_reports_only_windows_it_left_unaliased() {
+    test_support::settled_return_reports_only_windows_it_left_unaliased(|| {
+        test_support::MemoryTestIo::new(TestMemoryIo::default())
+    });
+}
+#[test]
 fn forked_shared_file_window_leaf_is_never_an_inventoried_frame() {
     test_support::forked_shared_file_window_leaf_is_never_an_inventoried_frame(|| {
         test_support::MemoryTestIo::new(TestMemoryIo::default())
