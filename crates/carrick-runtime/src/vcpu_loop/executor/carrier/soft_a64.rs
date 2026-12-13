@@ -922,19 +922,10 @@ impl ForwardBinding<SoftA64Seat> for SoftA64TaskBinding {
 pub(crate) struct SoftA64ExitService {
     host: SharedForwardHost,
     capabilities: CarrierCapabilities,
-    report: Arc<super::CarrierRunReport<SoftA64RunTally>>,
+    report: Arc<super::CarrierRunReport<SoftRunTally>>,
     external_signals: HostSignalIngressProducer,
     native_terminal_wakes:
         parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
-}
-
-#[derive(Default)]
-pub(crate) struct SoftA64RunTally {
-    run: SoftRunTally,
-    #[cfg(test)]
-    idle_root_crossing: Option<IdleRootCrossing>,
-    #[cfg(test)]
-    idle_root_claimant: Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
 }
 
 #[cfg(test)]
@@ -945,6 +936,14 @@ struct IdleRootCrossing {
     installed_space: u64,
 }
 
+/// Test-only observations of the real crossing and claimant. The global
+/// host lease serializes the production-root witnesses that read this slot.
+#[cfg(test)]
+static IDLE_ROOT_OBSERVATIONS: parking_lot::Mutex<(
+    Option<IdleRootCrossing>,
+    Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
+)> = parking_lot::Mutex::new((None, None));
+
 impl SoftA64ExitService {
     fn unserved(what: &str) -> TrapError {
         TrapError::Hypervisor(format!(
@@ -952,7 +951,7 @@ impl SoftA64ExitService {
         ))
     }
 
-    fn report(&self, edit: impl FnOnce(&mut SoftA64RunTally)) -> Result<(), TrapError> {
+    fn report(&self, edit: impl FnOnce(&mut SoftRunTally)) -> Result<(), TrapError> {
         let mut report = self
             .report
             .tally
@@ -970,7 +969,7 @@ impl SoftA64ExitService {
         signum: i32,
         fault: Option<SoftFaultTermination>,
     ) -> Result<ExecutorExit, TrapError> {
-        self.report(|report| report.run.terminating_fault = fault)?;
+        self.report(|report| report.terminating_fault = fault)?;
         lane.publish_exit(GuestTerminal::Signaled(GuestDeathSignal::from_linux(
             signum,
         )?))?;
@@ -1516,9 +1515,7 @@ impl SoftA64ExitService {
         let _ = binding.retained().take();
         let exit = self.publish_native_root_exit(lane, status)?;
         #[cfg(test)]
-        self.report(|report| {
-            report.idle_root_claimant = Some((owner, task.shared().mm().id().entry_key()));
-        })?;
+        IDLE_ROOT_OBSERVATIONS.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
         Ok(Some(exit))
     }
 
@@ -2286,7 +2283,7 @@ impl SoftA64ExitService {
         ) {
             Some(carrick_el1_abi::ServedBoundary::Completed) => {
                 drop(dispatcher);
-                self.report(|report| report.run.reply_census.ring_completed += 1)?;
+                self.report(|report| report.reply_census.ring_completed += 1)?;
                 let frame = SoftA64ForwardFrame::of(&raw);
                 let value = raw.args[0] as i64;
                 lane.seat_mut().complete_forward(task, frame, value)?;
@@ -2367,9 +2364,8 @@ impl SoftA64ExitService {
         if let Some(errno) = refusal {
             drop(dispatcher);
             self.report(|report| {
-                report.run.reply_census.runner_refused += 1;
+                report.reply_census.runner_refused += 1;
                 *report
-                    .run
                     .refused_by_runner
                     .entry(raw.number.raw())
                     .or_default() += 1;
@@ -2391,7 +2387,7 @@ impl SoftA64ExitService {
             );
         }
         let reporter = &self.host.reporter;
-        self.report(|report| report.run.reply_census.kernel_dispatched += 1)?;
+        self.report(|report| report.reply_census.kernel_dispatched += 1)?;
         // The root's executor dispatches under its own participation.
         let seat = lane.seat_mut();
         seat.holding(task, "a dispatch")?;
@@ -2537,7 +2533,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     type Shared = (
         SharedForwardHost,
         CarrierCapabilities,
-        Arc<super::CarrierRunReport<SoftA64RunTally>>,
+        Arc<super::CarrierRunReport<SoftRunTally>>,
     );
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
@@ -2843,14 +2839,12 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                     TrapError::Hypervisor("soft A64 idle root exit without zone tables".into())
                 })?;
                 let ttbr0 = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
-                self.report(|report| {
-                    report.idle_root_crossing = Some(IdleRootCrossing {
-                        binding: exit.binding(),
-                        ttbr0,
-                        maintenance_root,
-                        installed_space: zone.installed_space(slot),
-                    });
-                })?;
+                IDLE_ROOT_OBSERVATIONS.lock().0 = Some(IdleRootCrossing {
+                    binding: exit.binding(),
+                    ttbr0,
+                    maintenance_root,
+                    installed_space: zone.installed_space(slot),
+                });
             }
             return Ok(IdleStop::RootExit(exit));
         }
@@ -3103,7 +3097,7 @@ struct SoftRootDriven {
     /// carrier's dispatcher that leaves the pool's driver. The summary
     /// drops that handle before it samples, so before the carrier retires.
     host: SharedForwardHost,
-    report: SoftA64RunTally,
+    report: SoftRunTally,
     metrics: CarrierRunMetrics,
 }
 
@@ -3111,22 +3105,6 @@ fn execute_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stop: RootDriverStop,
     stall_report: Option<&std::path::Path>,
-) -> Result<
-    (
-        SoftProcessRun<HostBlockRunner>,
-        CarrierRunMetrics,
-        GuestTerminal,
-    ),
-    String,
-> {
-    execute_root_reporting(config, stop, stall_report, |_| {})
-}
-
-fn execute_root_reporting(
-    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
-    stop: RootDriverStop,
-    stall_report: Option<&std::path::Path>,
-    observe: impl FnOnce(&SoftA64RunTally),
 ) -> Result<
     (
         SoftProcessRun<HostBlockRunner>,
@@ -3192,19 +3170,19 @@ fn execute_root_reporting(
             GuestTerminal::Exited(status) => status.code(),
             GuestTerminal::Signaled(signal) => signal.shell_status(),
         };
-        let census = driven.report.run.reply_census;
+        let census = driven.report.reply_census;
         let summary = finish_single_process_summary(
             engine,
             &mut dispatcher,
             kernel,
             reporter,
-            &driven.report.run.refused_by_runner,
+            &driven.report.refused_by_runner,
             exit_code,
             census.total(),
             census,
-            driven.report.run.terminating_fault,
+            driven.report.terminating_fault,
         );
-        Ok((summary, driven.terminal, driven.metrics, driven.report))
+        Ok((summary, driven.terminal, driven.metrics))
     });
     #[cfg(feature = "carrier-pool-test-control")]
     let stopped = root_driver_fault::at(stop.armed, root_driver_fault::Stage::Reclaimed);
@@ -3215,9 +3193,8 @@ fn execute_root_reporting(
     let retired = carrier.retire();
     #[cfg(feature = "carrier-pool-test-control")]
     stopped?;
-    let (summary, terminal, metrics, report) = summary?;
+    let (summary, terminal, metrics) = summary?;
     let engine = retired?;
-    observe(&report);
     Ok((
         SoftProcessRun {
             exit_code: summary.exit_code,
@@ -3334,7 +3311,7 @@ fn drive_root_pool(
     let shared = (
         SharedForwardHost::new(Arc::clone(dispatcher)),
         capabilities,
-        Arc::<super::CarrierRunReport<SoftA64RunTally>>::default(),
+        Arc::<super::CarrierRunReport<SoftRunTally>>::default(),
     );
     let budget = config.max_syscalls.max(1);
     let futex = Arc::new(carrick_thread::thread::FutexTable::new());
@@ -3521,7 +3498,8 @@ mod terminal_owner_tests {
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
     use super::{
-        GuestDeathSignal, GuestTerminal, RootDriverStop, ThreadKey, execute_root_reporting,
+        GuestDeathSignal, GuestTerminal, IDLE_ROOT_OBSERVATIONS, RootDriverStop, ThreadKey,
+        execute_root,
     };
 
     #[test]
@@ -3549,39 +3527,41 @@ mod terminal_owner_tests {
         config.el1_elf_override = el1.as_deref();
 
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        let (_, metrics, terminal) =
-            execute_root_reporting(&config, RootDriverStop::default(), None, |report| {
-                let crossing = report
-                    .idle_root_crossing
-                    .as_ref()
-                    .expect("the SIGKILL fixture must settle an idle root exit");
-                assert_eq!(
-                    crossing.ttbr0,
-                    crossing.maintenance_root.raw(),
-                    "the idle root exit must restore the maintenance TTBR0"
-                );
-                assert_eq!(
-                    crossing.installed_space, 0,
-                    "the idle root exit must retire the installed space"
-                );
-                let (claimant, mm) = report
-                    .idle_root_claimant
-                    .expect("the SIGKILL fixture must take the delivered root exit");
-                assert!(
-                    crossing.binding.issued(),
-                    "the crossing must carry an issued execution binding"
-                );
-                assert_eq!(
-                    ThreadKey::from_execution_binding(crossing.binding),
-                    Some(claimant),
-                    "the claimant must match the authenticated exiting thread"
-                );
-                assert_eq!(
-                    crossing.binding.mm, mm,
-                    "the claimant must match the authenticated exiting address space"
-                );
-            })
+        *IDLE_ROOT_OBSERVATIONS.lock() = (None, None);
+        let (_, metrics, terminal) = execute_root(&config, RootDriverStop::default(), None)
             .expect("the SIGKILL fixture must finish through the production root driver");
+        {
+            let observations = IDLE_ROOT_OBSERVATIONS.lock();
+            let crossing = observations
+                .0
+                .as_ref()
+                .expect("the SIGKILL fixture must settle an idle root exit");
+            assert_eq!(
+                crossing.ttbr0,
+                crossing.maintenance_root.raw(),
+                "the idle root exit must restore the maintenance TTBR0"
+            );
+            assert_eq!(
+                crossing.installed_space, 0,
+                "the idle root exit must retire the installed space"
+            );
+            let (claimant, mm) = observations
+                .1
+                .expect("the SIGKILL fixture must take the delivered root exit");
+            assert!(
+                crossing.binding.issued(),
+                "the crossing must carry an issued execution binding"
+            );
+            assert_eq!(
+                ThreadKey::from_execution_binding(crossing.binding),
+                Some(claimant),
+                "the claimant must match the authenticated exiting thread"
+            );
+            assert_eq!(
+                crossing.binding.mm, mm,
+                "the claimant must match the authenticated exiting address space"
+            );
+        }
         assert_eq!(
             terminal,
             GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
