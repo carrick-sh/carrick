@@ -509,7 +509,7 @@ pub struct CarrierWaitServiceInner {
 }
 
 impl CarrierWaitServiceInner {
-    fn recheck_token(
+    pub(super) fn recheck_token(
         &self,
         token: ContinuationWakeToken,
         host_fds: HostFdSample,
