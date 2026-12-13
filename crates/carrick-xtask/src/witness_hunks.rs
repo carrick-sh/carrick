@@ -570,24 +570,57 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), Witness
     Ok((os, oc, ns, nc))
 }
 
-fn finalize_hunk(mut h: DiffHunk) -> DiffHunk {
+fn finalize_hunk(mut h: DiffHunk) -> Result<DiffHunk, WitnessHunksError> {
+    if h.old_count == 0 && h.new_count == 0 {
+        return Err(WitnessHunksError::Msg(format!(
+            "truncated or malformed hunk in {} (@@ -{},0 +{},0 @@): zero old and new line counts",
+            h.path, h.old_start, h.new_start
+        )));
+    }
     let (mut cur_old, mut old_first, mut old_last, mut old_ins) = (h.old_start, None, None, None);
     let (mut cur_new, mut new_first, mut new_last, mut new_del) = (h.new_start, None, None, None);
+    let (mut seen_old, mut seen_new) = (0usize, 0usize);
     for line in &h.body_lines {
         if line.starts_with('+') {
             new_first.get_or_insert(cur_new);
             new_last = Some(cur_new);
             cur_new += 1;
+            seen_new += 1;
             old_ins.get_or_insert(cur_old.saturating_sub(1).max(h.old_start));
         } else if line.starts_with('-') {
             old_first.get_or_insert(cur_old);
             old_last = Some(cur_old);
             cur_old += 1;
+            seen_old += 1;
             new_del.get_or_insert(cur_new.saturating_sub(1).max(h.new_start));
         } else if line.starts_with(' ') {
             cur_old += 1;
             cur_new += 1;
+            seen_old += 1;
+            seen_new += 1;
+        } else if line.starts_with("\\ ") {
+            // `\ No newline at end of file` metadata line; does not count
+            // toward old or new line totals.
+        } else {
+            return Err(WitnessHunksError::Msg(format!(
+                "truncated or malformed hunk body line in {}: {line}",
+                h.path
+            )));
         }
+    }
+    if seen_old != h.old_count || seen_new != h.new_count {
+        return Err(WitnessHunksError::Msg(format!(
+            "truncated or malformed hunk in {} (@@ -{},{} +{},{} @@): expected {}/{} old/new lines, got {}/{}",
+            h.path,
+            h.old_start,
+            h.old_count,
+            h.new_start,
+            h.new_count,
+            h.old_count,
+            h.new_count,
+            seen_old,
+            seen_new
+        )));
     }
     if let (Some(a), Some(b)) = (old_first, old_last) {
         (h.changed_old_start, h.changed_old_count) = (a, b - a + 1);
@@ -599,7 +632,7 @@ fn finalize_hunk(mut h: DiffHunk) -> DiffHunk {
     } else if let Some(anchor) = new_del {
         (h.changed_new_start, h.changed_new_count) = (anchor, 0);
     }
-    h
+    Ok(h)
 }
 
 #[derive(Default)]
@@ -613,13 +646,17 @@ struct FileBlockState {
     is_del: bool,
     is_bin: bool,
     is_rename: bool,
+    saw_file_headers: bool,
     hunk_count: usize,
 }
 
 impl FileBlockState {
-    fn flush_structural(&mut self, out: &mut Vec<UnsupportedChange>) {
+    fn flush_structural(
+        &mut self,
+        out: &mut Vec<UnsupportedChange>,
+    ) -> Result<(), WitnessHunksError> {
         if !self.active {
-            return;
+            return Ok(());
         }
         let chosen = if self.is_del {
             self.old_p.clone().or_else(|| self.new_p.clone())
@@ -627,7 +664,10 @@ impl FileBlockState {
             self.new_p.clone().or_else(|| self.old_p.clone())
         };
         let Some(path) = chosen else {
-            return;
+            return Err(WitnessHunksError::Msg(
+                "truncated or malformed diff block without file path (not a valid unified diff)"
+                    .into(),
+            ));
         };
         let old_path = self.old_p.clone().filter(|p| p != &path);
         if self.is_bin {
@@ -638,7 +678,11 @@ impl FileBlockState {
                 detail: "binary file diff cannot be evaluated by hunk revert".into(),
             });
         } else if self.hunk_count == 0 {
-            if self.is_rename {
+            if self.saw_file_headers {
+                return Err(WitnessHunksError::Msg(format!(
+                    "truncated or malformed diff for {path}: file headers without hunks (not a valid unified diff)"
+                )));
+            } else if self.is_rename {
                 let from = self.old_p.as_deref().unwrap_or(&path);
                 out.push(UnsupportedChange {
                     detail: format!("renamed from {from} to {path} without textual hunks"),
@@ -666,6 +710,10 @@ impl FileBlockState {
                     kind: UnsupportedChangeKind::EmptyFileChange,
                     detail: format!("empty file {action} without textual hunks"),
                 });
+            } else {
+                return Err(WitnessHunksError::Msg(format!(
+                    "truncated or malformed diff for {path}: diff block without hunks or structural changes (not a valid unified diff)"
+                )));
             }
         } else {
             if self.is_rename
@@ -695,11 +743,13 @@ impl FileBlockState {
                 });
             }
         }
+        Ok(())
     }
 }
 
 /// Parse unified diff (`-U0` or with context) into [`DiffHunk`]s and
-/// structural/non-hunk file changes.
+/// structural/non-hunk file changes. Fails closed on any truncated or overlong
+/// hunk body or header-only truncated file block.
 pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
     let mut hunks = Vec::new();
     let mut structural_changes = Vec::new();
@@ -709,9 +759,9 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(h) = cur.take() {
-                hunks.push(finalize_hunk(h));
+                hunks.push(finalize_hunk(h)?);
             }
-            st.flush_structural(&mut structural_changes);
+            st.flush_structural(&mut structural_changes)?;
             let (old_p, new_p) = parse_diff_git_pair(rest)?;
             st = FileBlockState {
                 active: true,
@@ -721,7 +771,7 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
             };
         } else if line.starts_with("@@ ") {
             if let Some(h) = cur.take() {
-                hunks.push(finalize_hunk(h));
+                hunks.push(finalize_hunk(h)?);
             }
             if st.is_bin {
                 continue;
@@ -759,7 +809,13 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
             if line.starts_with(['+', '-', ' ', '\\']) {
                 h.body_lines.push(line.to_string());
             } else if let Some(done) = cur.take() {
-                hunks.push(finalize_hunk(done));
+                let path = done.path.clone();
+                hunks.push(finalize_hunk(done)?);
+                if !line.is_empty() {
+                    return Err(WitnessHunksError::Msg(format!(
+                        "truncated or malformed diff after hunk in {path}: unexpected line: {line}"
+                    )));
+                }
             }
         } else if let Some(mode) = line.strip_prefix("new file mode ") {
             st.is_new = true;
@@ -780,6 +836,7 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
         } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
             st.is_bin = true;
         } else if let Some(p) = line.strip_prefix("--- ") {
+            st.saw_file_headers = true;
             let p = parse_header_path(p, "a/")?;
             if p == "/dev/null" {
                 st.is_new = true;
@@ -788,6 +845,7 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
                 st.active = true;
             }
         } else if let Some(p) = line.strip_prefix("+++ ") {
+            st.saw_file_headers = true;
             let p = parse_header_path(p, "b/")?;
             if p == "/dev/null" {
                 st.is_del = true;
@@ -798,9 +856,9 @@ pub fn parse_diff(diff: &str) -> Result<ParsedDiff, WitnessHunksError> {
         }
     }
     if let Some(h) = cur.take() {
-        hunks.push(finalize_hunk(h));
+        hunks.push(finalize_hunk(h)?);
     }
-    st.flush_structural(&mut structural_changes);
+    st.flush_structural(&mut structural_changes)?;
     Ok(ParsedDiff {
         hunks,
         structural_changes,
@@ -3985,5 +4043,208 @@ mod tests {
             (3, 1),
             "expected 3 tests/fixtures.rs hunks skipped as test-only and 1 doc-comment hunk skipped"
         );
+    }
+
+    #[test]
+    fn refuses_truncated_and_overlong_hunk_bodies_including_new_file_and_header_only_blocks() {
+        // 1. Exact P0 #2 fixture: new file `crates/mini/src/extra.rs` with two
+        // leading comment lines followed by `pub fn one() -> u32 { 1 }`,
+        // truncated mid-hunk after the two comment lines. Must FAIL non-zero,
+        // never silently exit 0 as comment-only skipped.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let base_lib = concat!(
+            "pub fn ok() -> u32 { 0 }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 0); }\n",
+            "}\n",
+        );
+        let head_lib = concat!(
+            "mod extra;\n",
+            "pub fn ok() -> u32 { extra::one() }\n",
+            "#[cfg(test)]\nmod t {\n",
+            "    #[test]\n    fn check_ok() { assert_eq!(super::ok(), 1); }\n",
+            "}\n",
+        );
+        init_git(root);
+        fs::create_dir_all(root.join("crates/mini/src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/mini\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/Cargo.toml"),
+            "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/mini/src/lib.rs"), base_lib).unwrap();
+        let mut lock_cmd = Command::new("cargo");
+        sanitize_git_env(&mut lock_cmd);
+        command::sanitize_cargo_package_env(&mut lock_cmd);
+        assert!(
+            lock_cmd
+                .arg("generate-lockfile")
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let _base = git_commit(root, "base");
+        fs::write(
+            root.join("crates/mini/src/extra.rs"),
+            "// helper module\n// returns one\npub fn one() -> u32 { 1 }\n",
+        )
+        .unwrap();
+        fs::write(root.join("crates/mini/src/lib.rs"), head_lib).unwrap();
+        let head = git_commit(root, "add extra module");
+
+        let trunc_new_patch = dir.path().join("trunc_new_file.patch");
+        fs::write(
+            &trunc_new_patch,
+            concat!(
+                "diff --git a/crates/mini/src/extra.rs b/crates/mini/src/extra.rs\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/crates/mini/src/extra.rs\n",
+                "@@ -0,0 +1,3 @@\n",
+                "+// helper module\n",
+                "+// returns one\n",
+            ),
+        )
+        .unwrap();
+        let mut args = WitnessHunksArgs {
+            base: None,
+            head: head.clone(),
+            patch: Some(trunc_new_patch),
+            packages: vec!["mini".into()],
+            tests: vec!["check_ok".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let err_trunc = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err_trunc
+                .to_string()
+                .contains("truncated or malformed hunk"),
+            "expected truncated new-file hunk refusal, got: {err_trunc}"
+        );
+
+        // Full new-file patch on the same head succeeds by killing the hunk
+        // via compile error (lib.rs references `mod extra;`).
+        let full_new_patch = dir.path().join("full_new_file.patch");
+        fs::write(
+            &full_new_patch,
+            concat!(
+                "diff --git a/crates/mini/src/extra.rs b/crates/mini/src/extra.rs\n",
+                "new file mode 100644\n",
+                "--- /dev/null\n",
+                "+++ b/crates/mini/src/extra.rs\n",
+                "@@ -0,0 +1,3 @@\n",
+                "+// helper module\n",
+                "+// returns one\n",
+                "+pub fn one() -> u32 { 1 }\n",
+            ),
+        )
+        .unwrap();
+        args.patch = Some(full_new_patch);
+        let mut buf_full = Vec::new();
+        run(root, &args, &mut buf_full).expect("full new-file patch should be killed");
+        let md_full = String::from_utf8(buf_full).unwrap();
+        assert!(
+            md_full.contains("| `crates/mini/src/extra.rs:1-3` | KILLED (compile) |"),
+            "{md_full}"
+        );
+
+        // 2. Multi-file patch with a comment-only first hunk followed by a
+        // second file truncated after `---`/`+++` headers (no `@@` hunk) MUST
+        // fail non-zero rather than exiting 0 with 1 comment-only skip.
+        let trunc_second_file = dir.path().join("trunc_second_file.patch");
+        fs::write(
+            &trunc_second_file,
+            concat!(
+                "diff --git a/crates/mini/src/extra.rs b/crates/mini/src/extra.rs\n",
+                "--- a/crates/mini/src/extra.rs\n",
+                "+++ b/crates/mini/src/extra.rs\n",
+                "@@ -1 +1 @@\n",
+                "-// helper module\n",
+                "+// helper module\n",
+                "diff --git a/crates/mini/src/lib.rs b/crates/mini/src/lib.rs\n",
+                "--- a/crates/mini/src/lib.rs\n",
+                "+++ b/crates/mini/src/lib.rs\n",
+            ),
+        )
+        .unwrap();
+        args.patch = Some(trunc_second_file);
+        let err_hdr = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err_hdr.to_string().contains("without hunks"),
+            "expected truncated second-file header refusal, got: {err_hdr}"
+        );
+
+        // 3. Direct parser checks: short old count, short new count, short
+        // deleted-file hunk, overlong hunk, zero-count hunk, and truncated
+        // diff-header-only block.
+        for (label, bad_diff) in [
+            (
+                "short old count",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -1,2 +1,2 @@\n-a\n+x\n+y\n",
+            ),
+            (
+                "short new count",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -1,2 +1,2 @@\n-a\n-b\n+x\n",
+            ),
+            (
+                "short deleted-file hunk",
+                "diff --git a/crates/a/src/del.rs b/crates/a/src/del.rs\ndeleted file mode 100644\n--- a/crates/a/src/del.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-pub fn gone() {}\n",
+            ),
+            (
+                "overlong new-file hunk",
+                "diff --git a/crates/a/src/new.rs b/crates/a/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/crates/a/src/new.rs\n@@ -0,0 +1,2 @@\n+a\n+b\n+c\n",
+            ),
+            (
+                "overlong modified hunk",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -1 +1 @@\n-a\n+x\n+y\n",
+            ),
+            (
+                "zero-count hunk",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -0,0 +0,0 @@\n",
+            ),
+            (
+                "truncated diff-git-only block",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\nindex 1111111..2222222 100644\n",
+            ),
+            (
+                "truncated header line after valid hunk",
+                "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --gi\n",
+            ),
+        ] {
+            assert!(
+                parse_diff(bad_diff).is_err(),
+                "{label} must be rejected by parse_diff"
+            );
+        }
+
+        // 4. Valid hunk with context lines and `\ No newline at end of file`
+        // metadata line must still parse cleanly.
+        let valid_with_no_nl = concat!(
+            "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n",
+            "--- a/crates/a/src/lib.rs\n",
+            "+++ b/crates/a/src/lib.rs\n",
+            "@@ -1,2 +1,2 @@\n",
+            " pub fn keep() {}\n",
+            "-pub fn v() -> u8 { 1 }\n",
+            "\\ No newline at end of file\n",
+            "+pub fn v() -> u8 { 2 }\n",
+            "\\ No newline at end of file\n",
+        );
+        let parsed_ok = parse_diff(valid_with_no_nl).expect("valid diff with context & no-newline");
+        assert_eq!(parsed_ok.hunks.len(), 1);
+        assert_eq!(parsed_ok.hunks[0].changed_new_start, 2);
+        assert_eq!(parsed_ok.hunks[0].changed_new_count, 1);
     }
 }
