@@ -212,9 +212,11 @@ translated code reads both under the launch guard. An unlinked trampoline
 has no target class and remains valid as a miss exit.
 The current launch also carries its gateway-loaded SIMD class. Before every
 word use, including a warm word after another return block has relinked it,
-the emitted path checks the word's class against the launch class and the
-actual loaded return address against `rva`. A mismatch exits to the resolver
-without dereferencing the word. The dispatcher may link a word only after
+the emitted path checks the actual loaded return address against `rva` and,
+for a linked entry, its class against the launch class. A mismatch exits to
+the resolver without dereferencing the linked word. An unlinked trampoline
+may be taken after address and ownership checks, then resolved and linked
+by the dispatcher. The dispatcher may link a word only after
 validating the successor under the same class. A mode change invalidates
 its link; relinking publishes the new class and entry together. This keeps
 an XMM-using continuation from being reached by a launch whose gateway did
@@ -235,10 +237,11 @@ one return block and reused by another only with a fresh address and class
 check.
 
 **Invariant R.** A non-empty RAS entry names a live call-block word keyed
-for `rva`; every use checks `rva == loaded T`, the word's current owner and
-SIMD class, and the current translation generation. Death clears the owning
-CPU's ring before word reuse. Generation changes unlink words and tables
-before the next launch. Address equality alone never implies a hit.
+for `rva`. Every use compares `rva == loaded T` and the class of a linked
+word. The CPU's release-before-reuse ordering guarantees live ownership;
+its generation guard guarantees current translation validity. Death clears
+the owning CPU's ring before word reuse. Generation changes unlink words and
+tables before the next launch. Address equality alone never implies a hit.
 
 ### Exit and fuel state machine
 
