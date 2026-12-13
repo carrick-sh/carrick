@@ -86,8 +86,24 @@ use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTa
 use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
 use carrick_x86_cpl0_host::cpl0_boot::{
     ForwardSubject, ForwardVenue, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
-    ProductionCpuLease, ProductionForwardFrame,
+    ProductionCpuLease, ProductionForwardFrame, StoppedIdleZone,
 };
+
+impl super::RetainedIdleSlot for StoppedIdleZone<'_> {
+    fn proof_words(
+        &self,
+    ) -> (
+        carrick_el1_abi::SlotId,
+        Option<carrick_el1_abi::RecordId>,
+        u64,
+    ) {
+        StoppedIdleZone::proof_words(self)
+    }
+
+    fn owe_reentry_kick(&self) -> Result<(), TrapError> {
+        StoppedIdleZone::owe_reentry_kick(self)
+    }
+}
 
 /// A guest exception is an owned process outcome, separate from carrier failure.
 #[derive(Debug)]
@@ -917,7 +933,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M
     }
 
     fn idle_proof_source(&self) -> Result<super::IdleProofSource<'_>, TrapError> {
-        Ok(super::IdleProofSource::Cpl0(self.stopped_idle_zone()?))
+        Ok(super::IdleProofSource::Retained(Box::new(
+            self.stopped_idle_zone()?,
+        )))
     }
 
     fn arm_idle_kick(&mut self, kick: &M::Kick) -> Result<carrick_hal::ArmedKick<M>, TrapError> {
