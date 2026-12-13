@@ -6550,6 +6550,111 @@ fn idle_lane_exit_budget_failure_completes_the_run() {
     }
 }
 
+/// #925: a real KVM kick of the idle peer while its physical slot still has
+/// a switched native record must settle that slot before the next entry.
+/// The admission observer only reads the retained zone; the production pool
+/// still owns the arm, stop, and following load.
+#[test]
+fn idle_kick_with_switched_native_record_settles_before_next_load() {
+    use carrick_hal::VcpuKick;
+    use carrick_vmm_kvm::cpl0_boot::Cpl0BootCarrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+
+    carrick_test_support::require_kvm!();
+    let test = "idle_kick_with_switched_native_record_settles_before_next_load";
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(60),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "2");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+
+    let elf = native_exit_fixture("owed_reschedule_spin.S");
+    let (mut carrier, root, dispatcher) = boot_initial_mm_carrier(&elf, ROOT_AFFINITY_IDLE_PEER);
+    let ram = Arc::clone(carrier.custody().ram());
+    let slot_state = Arc::new(move || {
+        let ptr = ram
+            .host_ptr(
+                carrick_x86_cpl0_host::cpl0_boot::META_GPA + carrick_core_abi::X86_CPL0_ZONE_OFFSET,
+                std::mem::size_of::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>(),
+            )
+            .expect("retained initialized CPL0 zone");
+        // SAFETY: boot initialized this aligned zone before the pool starts;
+        // the cloned RAM owner retains it and these readers are atomic.
+        let zone = unsafe { &*ptr.cast::<carrick_x86_cpl0_host::cpl0_boot::X86Cpl0Zone>() };
+        let slot = carrick_sched_core::SlotId::new(1);
+        (zone.slot(slot).current(), zone.installed_space(slot))
+    });
+    let kicked = Arc::new(AtomicBool::new(false));
+    let after_kick = Arc::new(Mutex::new(Vec::new()));
+    let (kick_tx, kick_rx) = mpsc::sync_channel(1);
+    let kick_tx = Mutex::new(Some(kick_tx));
+    let observed = Arc::clone(&after_kick);
+    let sent = Arc::clone(&kicked);
+    let admission_slot_state = Arc::clone(&slot_state);
+    carrier.fixture_observe_worker_admission(move |cpu, error| {
+        if cpu != 1 || error.is_some() {
+            return;
+        }
+        if let Some(tx) = kick_tx.lock().expect("kick sender").take() {
+            tx.send(carrick_vmm_kvm::KvmKickHandle::for_current_thread())
+                .expect("idle worker kick handle");
+        }
+        if sent.load(Ordering::Acquire) {
+            observed
+                .lock()
+                .expect("admission observations")
+                .push(admission_slot_state());
+        }
+    });
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            carrick_runtime::prepare::try_run_prepared_kvm_pool(carrier, root, dispatcher, 64)
+        });
+        let handle = kick_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("idle worker admission");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let occupied = loop {
+            let state = slot_state();
+            if state.0.is_some() && state.1 != 0 {
+                break state;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "native record never occupied idle slot: {state:?}"
+            );
+            std::thread::yield_now();
+        };
+        kicked.store(true, Ordering::Release);
+        handle.kick();
+        (worker.join().expect("KVM pool worker"), occupied)
+    });
+    let (outcome, occupied) = result;
+    assert_eq!(outcome.expect("kicked production pool").run.exit_code, 7);
+    assert!(
+        occupied.0.is_some() && occupied.1 != 0,
+        "real occupied slot: {occupied:?}"
+    );
+    let admissions = after_kick.lock().expect("admission observations");
+    assert!(
+        !admissions.is_empty(),
+        "kick must return to the production idle executor"
+    );
+    assert!(
+        admissions
+            .iter()
+            .all(|(record, space)| record.is_none() && *space == 0),
+        "first post-kick KVM admission reused an occupied slot: {admissions:?}"
+    );
+}
+
 /// A shutdown arriving after the loaded lane's first reschedule check must be
 /// retained by KVM's `immediate_exit` byte until the impending `KVM_RUN`.
 #[test]
