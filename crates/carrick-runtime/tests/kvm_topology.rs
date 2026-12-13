@@ -242,8 +242,23 @@ fn compile_affinity_count_fixture(dir: &std::path::Path) -> &'static str {
 mod forward_progress;
 
 /// #4034 K1/K3 initial site: CPU B completes forwards while CPU A is inside
-/// the stdout sink reached by its first dispatch.
+/// the stdout sink reached by its first dispatch (`write(1)`).
 #[test]
 fn kvm_initial_sink_admits_peer_forward() {
-    forward_progress::initial_sink_admits_peer_forward(hvpatch_run_spec(), "4034-kvm-initial-sink");
+    forward_progress::initial_sink_admits_peer_forward(
+        hvpatch_run_spec(),
+        forward_progress::StdoutCrossing::Syscall,
+        "4034-kvm-initial-sink",
+    );
+}
+
+/// #4034 K1/K3 initial site through the host-object write doorbell
+/// (`write(dup(1))`).
+#[test]
+fn kvm_initial_doorbell_sink_admits_peer_forward() {
+    forward_progress::initial_sink_admits_peer_forward(
+        hvpatch_run_spec(),
+        forward_progress::StdoutCrossing::Doorbell,
+        "4034-kvm-initial-doorbell-sink",
+    );
 }
