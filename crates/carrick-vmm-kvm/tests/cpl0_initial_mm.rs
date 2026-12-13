@@ -6609,7 +6609,7 @@ impl tracing::Subscriber for IdleProofTraces {
                         && delivered.1 == 1
                         && delivered.2 == 1
                         && delivered.3 == u32::from(carrick_x86::interrupts::RESCHED_VECTOR),
-                    "the occupied idle peer did not receive its real APIC reschedule MSI before proof: before={before} delivered={delivered:?}"
+                    "the occupied idle peer did not submit its APIC reschedule MSI before proof: before={before} delivered={delivered:?}"
                 );
             }
             self.occupied_pending.store(
