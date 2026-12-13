@@ -62,6 +62,10 @@ fn make_zone() -> Arc<Box<ZoneTables>> {
         init!(buckets, core::array::from_fn(|_| ZoneBucket::default()));
         init!(slots, core::array::from_fn(|_| ZoneSlot::default()));
         init!(entries, core::array::from_fn(|_| ZoneEntry::default()));
+        init!(
+            futex_enrollments,
+            core::array::from_fn(|_| FutexEnrollmentWords::default())
+        );
         init!(counters, ZoneCounters::default());
         init!(timers, timer_index::Index::default());
         init!(record_map, core::array::from_fn(|_| AtomicU64::new(0)));
@@ -1172,4 +1176,244 @@ fn busy_victim_lock_never_lets_an_idle_scan_sleep_past_its_thread() {
             zone.record(record).claim()
         );
     });
+}
+
+fn live_context_snapshot_parked_wake_and_reuse_model() {
+    model(|| {
+        let zone = zone();
+        let uaddr = 0x7000_u64;
+        let bucket = ZoneTables::bucket_of(7, uaddr);
+        let id = zone
+            .alloc_record(ThreadIdentity {
+                tid: 11,
+                serial: 110,
+                mm: 7,
+                file_table: 1,
+                generation: 1,
+                lifecycle_page: 0,
+                control_slot: 0,
+                affinity_source: crate::AffinitySource::UNBOUND,
+                affinity: 0,
+            })
+            .unwrap();
+        let first_ref = zone.record_ref(id);
+        // SAFETY: freshly allocated unpublished record.
+        unsafe {
+            let ctx = zone.record(id).ctx_mut();
+            ctx.pc = 0x1111_0000;
+            ctx.pstate = 0x6000_0000;
+            ctx.x[0] = 0xaaaa_1111;
+            ctx.x[8] = 98;
+        }
+        {
+            let guard = zone.lock(bucket, &SpinForever).unwrap();
+            let seq = zone.next_seq(id);
+            zone.enqueue(&guard, id, seq, 7, uaddr, u32::MAX, 0)
+                .unwrap();
+            zone.publish_park(id, seq);
+        }
+
+        let census_zone = zone.clone();
+        let census = thread::spawn(move || {
+            let passes = OwedPasses::new();
+            let snap = census_zone.live_context_snapshot(first_ref, &passes);
+            passes.expect_none().unwrap();
+            snap
+        });
+
+        let mut woken = [const { WakeRecord::Empty }; 2];
+        {
+            let guard = zone.lock(bucket, &SpinForever).unwrap();
+            assert_eq!(zone.wake(&guard, 7, uaddr, u32::MAX, 1, &mut woken), 1);
+        }
+        let ready = woken[0]
+            .take_ready(&SpinForever, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        assert_eq!(ready, first_ref);
+        zone.free_record(id);
+
+        let reused = zone
+            .alloc_record(ThreadIdentity {
+                tid: 22,
+                serial: 220,
+                mm: 7,
+                file_table: 1,
+                generation: 1,
+                lifecycle_page: 0,
+                control_slot: 0,
+                affinity_source: crate::AffinitySource::UNBOUND,
+                affinity: 0,
+            })
+            .unwrap();
+        assert_eq!(reused, id);
+        // SAFETY: freshly allocated unpublished record.
+        unsafe {
+            let ctx = zone.record(reused).ctx_mut();
+            ctx.pc = 0x2222_0000;
+            ctx.pstate = 0x8000_0000;
+            ctx.x[0] = 0xbbbb_2222;
+            ctx.x[8] = 220;
+        }
+        {
+            let guard = zone.lock(bucket, &SpinForever).unwrap();
+            let seq = zone.next_seq(reused);
+            zone.enqueue(&guard, reused, seq, 7, uaddr, u32::MAX, 0)
+                .unwrap();
+            zone.publish_park(reused, seq);
+        }
+
+        if let Some(snap) = census.join().unwrap() {
+            assert_eq!(snap.claim, Claim::Parked { seq: 1 });
+            assert_eq!(snap.identity.tid, 11);
+            assert_eq!(snap.identity.serial, 110);
+            assert_eq!(snap.registers.pc, 0x1111_0000);
+            assert_eq!(snap.registers.flags, 0x6000_0000);
+            assert_eq!(snap.registers.args[0], 0xaaaa_1111);
+            assert_eq!(snap.registers.number, 98);
+        }
+    });
+}
+
+#[test]
+fn live_context_snapshot_parked_wake_and_reuse_is_race_free() {
+    live_context_snapshot_parked_wake_and_reuse_model();
+}
+
+#[test]
+fn live_context_snapshot_parked_without_bucket_lock_is_killed_by_loom() {
+    let payload = std::panic::catch_unwind(|| {
+        carrick_model::mutant::with(Mutant::CensusSkipsQueueLock, || {
+            live_context_snapshot_parked_wake_and_reuse_model();
+        });
+    })
+    .expect_err("mutant CensusSkipsQueueLock survived the parked wake/reuse loom model");
+    let message = payload
+        .downcast_ref::<std::string::String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).into()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("Causality") || message.contains("assertion"),
+        "unexpected failure for CensusSkipsQueueLock (parked): {message:?}"
+    );
+}
+
+fn live_context_snapshot_queued_switch_and_reuse_model() {
+    model(|| {
+        let zone = zone();
+        zone.drive(SLOT, 1, &OwedPasses::new());
+        zone.publish_slot(SLOT, 7, Some(0), 0, &OwedPasses::new());
+        let here = ExecutionSlot::zone(SLOT);
+        zone.occupancy.vacate_any(here);
+        assert!(zone.occupancy.replace(here, 0, 7));
+        zone.enter_guest(SLOT);
+
+        let id = zone
+            .alloc_record(ThreadIdentity {
+                tid: 31,
+                serial: 310,
+                mm: 7,
+                file_table: 1,
+                generation: 1,
+                lifecycle_page: 0,
+                control_slot: 0,
+                affinity_source: crate::AffinitySource::UNBOUND,
+                affinity: 0,
+            })
+            .unwrap();
+        let first_ref = zone.record_ref(id);
+        // SAFETY: freshly allocated unpublished record.
+        unsafe {
+            let ctx = zone.record(id).ctx_mut();
+            ctx.pc = 0x3333_0000;
+            ctx.pstate = 0x6000_0000;
+            ctx.x[0] = 0xcccc_3333;
+            ctx.x[8] = 64;
+        }
+        assert!(
+            zone.requeue_preempted(SLOT, id, &OwedPasses::new())
+                .is_queued()
+        );
+
+        let census_zone = zone.clone();
+        let census = thread::spawn(move || {
+            let passes = OwedPasses::new();
+            let snap = census_zone.live_context_snapshot(first_ref, &passes);
+            passes.expect_none().unwrap();
+            snap
+        });
+
+        assert_eq!(zone.switch_in(SLOT, &OwedPasses::new()), Some(id));
+        // SAFETY: SLOT exclusively owns the switched-in OnCpu record.
+        unsafe {
+            let ctx = zone.record(id).ctx_mut();
+            ctx.pc = 0xdead_0000;
+            ctx.x[0] = 0xdead_0001;
+        }
+        assert_eq!(zone.handback_current(SLOT, id), CurrentHandback::HandedBack);
+        zone.free_record(id);
+
+        let reused = zone
+            .alloc_record(ThreadIdentity {
+                tid: 42,
+                serial: 420,
+                mm: 7,
+                file_table: 1,
+                generation: 1,
+                lifecycle_page: 0,
+                control_slot: 0,
+                affinity_source: crate::AffinitySource::UNBOUND,
+                affinity: 0,
+            })
+            .unwrap();
+        assert_eq!(reused, id);
+        // SAFETY: freshly allocated unpublished record.
+        unsafe {
+            let ctx = zone.record(reused).ctx_mut();
+            ctx.pc = 0x4444_0000;
+            ctx.pstate = 0x8000_0000;
+            ctx.x[0] = 0xdddd_4444;
+            ctx.x[8] = 220;
+        }
+        assert!(
+            zone.requeue_preempted(SLOT, reused, &OwedPasses::new())
+                .is_queued()
+        );
+
+        if let Some(snap) = census.join().unwrap() {
+            assert_eq!(snap.claim, Claim::Queued { slot: SLOT, seq: 1 });
+            assert_eq!(snap.identity.tid, 31);
+            assert_eq!(snap.identity.serial, 310);
+            assert_eq!(snap.registers.pc, 0x3333_0000);
+            assert_eq!(snap.registers.flags, 0x6000_0000);
+            assert_eq!(snap.registers.args[0], 0xcccc_3333);
+            assert_eq!(snap.registers.number, 64);
+        }
+    });
+}
+
+#[test]
+fn live_context_snapshot_queued_switch_and_reuse_is_race_free() {
+    live_context_snapshot_queued_switch_and_reuse_model();
+}
+
+#[test]
+fn live_context_snapshot_queued_without_slot_lock_is_killed_by_loom() {
+    let payload = std::panic::catch_unwind(|| {
+        carrick_model::mutant::with(Mutant::CensusSkipsQueueLock, || {
+            live_context_snapshot_queued_switch_and_reuse_model();
+        });
+    })
+    .expect_err("mutant CensusSkipsQueueLock survived the queued switch/reuse loom model");
+    let message = payload
+        .downcast_ref::<std::string::String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).into()))
+        .unwrap_or_default();
+    assert!(
+        message.contains("Causality") || message.contains("assertion"),
+        "unexpected failure for CensusSkipsQueueLock (queued): {message:?}"
+    );
 }

@@ -146,6 +146,7 @@ pub struct FutexEnrollment {
 }
 
 #[repr(C)]
+#[cfg_attr(all(test, feature = "loom"), derive(Default))]
 struct FutexEnrollmentWords {
     address: AtomicU64,
     compared: AtomicU64,

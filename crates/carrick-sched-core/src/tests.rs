@@ -8318,3 +8318,601 @@ fn a_process_alarm_rides_the_hardware_deadline_and_is_claimed_once() {
     zone.publish_process_alarm(0);
     assert_eq!(zone.hardware_deadline(other), Some(1));
 }
+
+struct AnyHostWait;
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> LockWait<C> for AnyHostWait {
+    fn wait(&self, attempt: u32) -> bool {
+        if attempt > 64 {
+            std::thread::yield_now();
+        } else {
+            core::hint::spin_loop();
+        }
+        true
+    }
+}
+
+fn zone_for<C: Copy + Send + Sync + zerocopy::FromZeros>() -> Box<ZoneTables<C>> {
+    let layout = std::alloc::Layout::new::<ZoneTables<C>>();
+    // SAFETY: ZoneTables is atomics and plain data; all-zero is valid.
+    unsafe {
+        let ptr = std::alloc::alloc_zeroed(layout).cast::<ZoneTables<C>>();
+        assert!(!ptr.is_null());
+        Box::from_raw(ptr)
+    }
+}
+
+trait TestSeedContext: Copy + Send + Sync + zerocopy::FromZeros + CensusContext {
+    const EXPECTED_ISA: GuestIsa;
+    fn seed(pc: u64, flags: u64, arg0: u64, nr: u64, position: SavedSyscallPc) -> Self;
+}
+
+impl TestSeedContext for Aarch64ParkedContext {
+    const EXPECTED_ISA: GuestIsa = GuestIsa::Aarch64;
+
+    fn seed(pc: u64, flags: u64, arg0: u64, nr: u64, position: SavedSyscallPc) -> Self {
+        let mut native = ThreadCtx::ZERO;
+        native.pc = pc;
+        native.pstate = flags;
+        native.x[0] = arg0;
+        native.x[8] = nr;
+        Aarch64ParkedContext::trapped(native, position)
+    }
+}
+
+impl TestSeedContext for ParkedContextWords {
+    const EXPECTED_ISA: GuestIsa = GuestIsa::X86_64;
+
+    fn seed(pc: u64, flags: u64, arg0: u64, nr: u64, position: SavedSyscallPc) -> Self {
+        let mut words = ParkedContextWords::ZERO;
+        words.frame[X86ParkedGpr::Rax as usize] = nr;
+        words.frame[X86ParkedGpr::Rdi as usize] = arg0;
+        words.frame[17] = flags;
+        words.replace_saved_pc(pc, position);
+        words
+    }
+}
+
+fn assert_snapshot_matches<C: TestSeedContext>(
+    snap: LiveContextSnapshot,
+    expected_claim: Claim,
+    expected_tid: u64,
+    expected_serial: u64,
+    pc: u64,
+    flags: u64,
+    arg0: u64,
+    nr: u64,
+    position: SavedSyscallPc,
+) {
+    assert_eq!(snap.claim, expected_claim);
+    assert_eq!(snap.identity.tid, expected_tid);
+    assert_eq!(snap.identity.serial, expected_serial);
+    assert_eq!(snap.registers.isa, C::EXPECTED_ISA);
+    assert_eq!(snap.registers.pc, pc);
+    assert_eq!(snap.registers.flags, flags);
+    assert_eq!(snap.registers.args[0], arg0);
+    assert_eq!(snap.registers.number, nr);
+    assert_eq!(snap.registers.saved_syscall_pc, Some(position));
+}
+
+fn check_live_context_snapshot_negative_and_positive<C: TestSeedContext>() {
+    let zone = zone_for::<C>();
+    let passes = OwedPasses::new();
+    zone.drive(SLOT, u64::from(SLOT.raw()) + 1, &passes);
+    zone.publish_slot(SLOT, MM, Some(0), 0, &passes);
+    let here = ExecutionSlot::zone(SLOT);
+    zone.occupancy.vacate_any(here);
+    assert!(zone.occupancy.replace(here, 0, MM));
+    zone.enter_guest(SLOT);
+
+    // 1. Parked on a futex bucket: succeeds uncontended, refuses busy bucket, refuses stale ref.
+    let uaddr = 0x7000_4027_u64;
+    let bucket = ZoneTables::<C>::bucket_of_with_context(MM, uaddr);
+    let parked_id = zone.alloc_record(identity(11)).unwrap();
+    let parked_ref = zone.record_ref(parked_id);
+    // SAFETY: freshly allocated unpublished record.
+    unsafe {
+        *zone.record(parked_id).ctx_mut() = C::seed(
+            0x0000_7f11_0000_1234,
+            0x6000_0246,
+            0xdead_beef_8000_0011,
+            98,
+            SavedSyscallPc::AfterSyscall,
+        );
+    }
+    {
+        let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+        let seq = zone.next_seq(parked_id);
+        zone.enqueue(&guard, parked_id, seq, MM, uaddr, u32::MAX, 0)
+            .unwrap();
+        zone.publish_park(parked_id, seq);
+    }
+    let snap = zone.live_context_snapshot(parked_ref, &passes).unwrap();
+    assert_snapshot_matches::<C>(
+        snap,
+        Claim::Parked { seq: 1 },
+        11,
+        110,
+        0x0000_7f11_0000_1234,
+        0x6000_0246,
+        0xdead_beef_8000_0011,
+        98,
+        SavedSyscallPc::AfterSyscall,
+    );
+
+    // Busy bucket lock: must return None and leave claim/incarnation unchanged.
+    {
+        let _busy = zone.lock(bucket, &AnyHostWait).unwrap();
+        assert_eq!(zone.live_context_snapshot(parked_ref, &passes), None);
+        assert_eq!(zone.record(parked_id).claim(), Claim::Parked { seq: 1 });
+        assert_eq!(zone.record_ref(parked_id), parked_ref);
+    }
+
+    // Transferring state (host wake before take_ready): must return None.
+    let mut woken = [const { WakeRecord::Empty }; 4];
+    {
+        let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+        assert_eq!(zone.wake(&guard, MM, uaddr, u32::MAX, 1, &mut woken), 1);
+    }
+    assert!(matches!(
+        zone.record(parked_id).claim(),
+        Claim::Transferring { .. }
+    ));
+    assert_eq!(zone.live_context_snapshot(parked_ref, &passes), None);
+    let ready = woken[0]
+        .take_ready(&AnyHostWait, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+    assert_eq!(ready, parked_ref);
+
+    // Host state: must return None (no queue lock protects a host-owned record).
+    assert!(matches!(zone.record(parked_id).claim(), Claim::Host { .. }));
+    assert_eq!(zone.live_context_snapshot(parked_ref, &passes), None);
+
+    // Free + reuse at exact same RecordId: stale parked_ref must return None.
+    zone.free_record(parked_id);
+    assert_eq!(zone.record(parked_id).claim(), Claim::Free);
+    assert_eq!(zone.live_context_snapshot(parked_ref, &passes), None);
+    let reused_id = zone.alloc_record(identity(12)).unwrap();
+    assert_eq!(reused_id, parked_id);
+    let reused_ref = zone.record_ref(reused_id);
+    assert_ne!(reused_ref.incarnation, parked_ref.incarnation);
+    // SAFETY: freshly allocated unpublished record.
+    unsafe {
+        *zone.record(reused_id).ctx_mut() = C::seed(
+            0x0000_7f12_0000_5678,
+            0x4000_0202,
+            0xcafe_babe_9000_0012,
+            220,
+            SavedSyscallPc::AtSyscall,
+        );
+    }
+    {
+        let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+        let seq = zone.next_seq(reused_id);
+        zone.enqueue(&guard, reused_id, seq, MM, uaddr, u32::MAX, 0)
+            .unwrap();
+        zone.publish_park(reused_id, seq);
+    }
+    assert_eq!(
+        zone.live_context_snapshot(parked_ref, &passes),
+        None,
+        "stale incarnation must be refused even after same RecordId re-parks"
+    );
+    let reused_snap = zone.live_context_snapshot(reused_ref, &passes).unwrap();
+    assert_snapshot_matches::<C>(
+        reused_snap,
+        Claim::Parked { seq: 2 },
+        12,
+        120,
+        0x0000_7f12_0000_5678,
+        0x4000_0202,
+        0xcafe_babe_9000_0012,
+        220,
+        SavedSyscallPc::AtSyscall,
+    );
+
+    // 2. Queued on SLOT's run queue: succeeds uncontended, refuses busy slot, refuses detached.
+    let queued_id = zone.alloc_record(identity(21)).unwrap();
+    let queued_ref = zone.record_ref(queued_id);
+    // SAFETY: freshly allocated unpublished record.
+    unsafe {
+        *zone.record(queued_id).ctx_mut() = C::seed(
+            0x0000_7f21_0000_9abc,
+            0x8000_0246,
+            0xfeed_face_a000_0021,
+            64,
+            SavedSyscallPc::AtSyscall,
+        );
+    }
+    assert!(zone.requeue_preempted(SLOT, queued_id, &passes).is_queued());
+    let queued_snap = zone.live_context_snapshot(queued_ref, &passes).unwrap();
+    assert_snapshot_matches::<C>(
+        queued_snap,
+        Claim::Queued { slot: SLOT, seq: 1 },
+        21,
+        210,
+        0x0000_7f21_0000_9abc,
+        0x8000_0246,
+        0xfeed_face_a000_0021,
+        64,
+        SavedSyscallPc::AtSyscall,
+    );
+
+    // Busy slot lock: must return None and leave claim/incarnation unchanged.
+    {
+        let _busy = zone.slot_lock(SLOT, &AnyHostWait, &passes).unwrap();
+        assert_eq!(zone.live_context_snapshot(queued_ref, &passes), None);
+        assert_eq!(
+            zone.record(queued_id).claim(),
+            Claim::Queued { slot: SLOT, seq: 1 }
+        );
+        assert_eq!(zone.record_ref(queued_id), queued_ref);
+    }
+
+    // Detached Claim::Queued (removed from run queue via pop_head, exactly as
+    // switch_in_full does before its Queued -> OnCpu CAS): must return None.
+    assert_eq!(zone.pop_head(SLOT, &passes), Some(queued_id));
+    assert_eq!(
+        zone.record(queued_id).claim(),
+        Claim::Queued { slot: SLOT, seq: 1 }
+    );
+    assert_eq!(
+        zone.live_context_snapshot(queued_ref, &passes),
+        None,
+        "detached Queued record not linked on slot run queue must be refused"
+    );
+    // Push back and switch in -> OnCpu, then OnCpuRequested -> both must return None.
+    {
+        let guard = zone.slot_lock(SLOT, &AnyHostWait, &passes).unwrap();
+        zone.push_locked(&guard, queued_id, None);
+    }
+    assert_eq!(zone.switch_in(SLOT, &passes), Some(queued_id));
+    assert!(matches!(
+        zone.record(queued_id).claim(),
+        Claim::OnCpu { slot: SLOT, .. }
+    ));
+    assert_eq!(zone.live_context_snapshot(queued_ref, &passes), None);
+    assert_eq!(
+        zone.claim_for_host(
+            queued_ref,
+            None,
+            Handback::Signal,
+            &AnyHostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &passes,
+        ),
+        HostClaim::El1Held { slot: SLOT }
+    );
+    assert!(matches!(
+        zone.record(queued_id).claim(),
+        Claim::OnCpuRequested { slot: SLOT, .. }
+    ));
+    assert_eq!(zone.live_context_snapshot(queued_ref, &passes), None);
+    assert_eq!(
+        zone.handback_current(SLOT, queued_id),
+        CurrentHandback::HandedBack
+    );
+    assert_eq!(zone.live_context_snapshot(queued_ref, &passes), None);
+    zone.free_record(queued_id);
+
+    // 3. FirstEntryHost: must return None.
+    let birth_id = zone
+        .alloc_host_runnable(ThreadIdentity {
+            generation: 0,
+            lifecycle_page: 1,
+            control_slot: 1,
+            ..identity(31)
+        })
+        .unwrap();
+    let birth_ref = zone.record_ref(birth_id);
+    assert!(matches!(
+        zone.record(birth_id).claim(),
+        Claim::FirstEntryHost { .. }
+    ));
+    assert_eq!(zone.live_context_snapshot(birth_ref, &passes), None);
+
+    // 4. Held record: must return None.
+    let held_id = zone
+        .alloc_record(ThreadIdentity {
+            affinity: 1 << 60,
+            ..identity(33)
+        })
+        .unwrap();
+    let held_ref = zone.record_ref(held_id);
+    assert!(zone.mark_native_owned(held_id));
+    {
+        let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+        let seq = zone.next_seq(held_id);
+        zone.enqueue(&guard, held_id, seq, MM, uaddr + 64, u32::MAX, 0)
+            .unwrap();
+        zone.publish_park(held_id, seq);
+    }
+    assert_eq!(
+        zone.claim_for_host(
+            held_ref,
+            None,
+            Handback::Signal,
+            &AnyHostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &passes,
+        ),
+        HostClaim::Claimed
+    );
+    assert_eq!(
+        zone.place_native_handback(held_ref, &passes),
+        Some(NativePlacement::Held)
+    );
+    assert!(matches!(zone.record(held_id).claim(), Claim::Held { .. }));
+    assert_eq!(zone.live_context_snapshot(held_ref, &passes), None);
+
+    // 5. Object-wait Parked (first_entry == NIL): must return None without locking object queue.
+    let obj_id = zone.alloc_record(identity(41)).unwrap();
+    let obj_ref = zone.record_ref(obj_id);
+    let obj_key = object_wait::ObjectWaitKey::new(1, 1).unwrap();
+    let completion = |owned: object_wait::OwnedObjectWakeEffects<'_, C>| {
+        let _ = owned.into_parts();
+    };
+    zone.bind_object_wait(obj_key, &AnyHostWait, &completion)
+        .unwrap();
+    {
+        let guard = zone
+            .object_wait(obj_key, &AnyHostWait, &completion)
+            .unwrap();
+        let snap = guard.snapshot();
+        let token = object_wait::OperationToken::new(1, 1).unwrap();
+        guard.park(snap, obj_id, token).unwrap();
+    }
+    assert!(matches!(zone.record(obj_id).claim(), Claim::Parked { .. }));
+    assert_eq!(zone.live_context_snapshot(obj_ref, &passes), None);
+
+    passes
+        .expect_none()
+        .expect("single-slot test owes no passes");
+}
+
+#[test]
+fn live_context_snapshot_rejects_unowned_busy_detached_and_stale_records_aarch64() {
+    check_live_context_snapshot_negative_and_positive::<Aarch64ParkedContext>();
+}
+
+#[test]
+fn live_context_snapshot_rejects_unowned_busy_detached_and_stale_records_x86() {
+    check_live_context_snapshot_negative_and_positive::<ParkedContextWords>();
+}
+
+fn check_live_context_snapshot_concurrent_wake_and_reuse<C: TestSeedContext + 'static>() {
+    let zone = Arc::new(zone_for::<C>());
+    let setup_passes = OwedPasses::new();
+    zone.drive(SLOT, u64::from(SLOT.raw()) + 1, &setup_passes);
+    zone.publish_slot(SLOT, MM, Some(0), 0, &setup_passes);
+    let here = ExecutionSlot::zone(SLOT);
+    zone.occupancy.vacate_any(here);
+    assert!(zone.occupancy.replace(here, 0, MM));
+    zone.enter_guest(SLOT);
+    setup_passes.expect_none().unwrap();
+
+    const ROUNDS: u64 = 256;
+    let uaddr = 0x7000_8000_u64;
+    let bucket = ZoneTables::<C>::bucket_of_with_context(MM, uaddr);
+
+    // Phase 1: concurrent Parked (futex) wake + free + reuse + context rewrite vs live_context_snapshot.
+    // Phase 2: concurrent Queued (slot) switch_in + handback + free + reuse + context rewrite vs live_context_snapshot.
+    for mode in [0u8, 1u8] {
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let done = Arc::new(std::sync::Barrier::new(2));
+        let current_ref = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let current_id = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let census_zone = Arc::clone(&zone);
+        let census_start = Arc::clone(&start);
+        let census_done = Arc::clone(&done);
+        let census_ref = Arc::clone(&current_ref);
+        let census_id = Arc::clone(&current_id);
+
+        let census_thread = std::thread::spawn(move || {
+            let mut saw_some_first = 0u64;
+            let mut saw_none_first = 0u64;
+            for round in 0..ROUNDS {
+                let pc_a = 0x0000_7f10_0000_0000 | (round << 4);
+                let flags_a = 0x6000_0246_u64;
+                let arg0_a = 0xdead_beef_8000_0000 | round;
+                let nr_a = 98_u64;
+                let tid_a = 1000 + round;
+                let serial_a = tid_a * 10;
+
+                let pc_b = 0x0000_7f20_0000_0000 | (round << 4);
+                let flags_b = 0x8000_0302_u64;
+                let arg0_b = 0xcafe_babe_9000_0000 | round;
+                let nr_b = 220_u64;
+                let tid_b = 2000 + round;
+                let serial_b = tid_b * 10;
+
+                census_start.wait();
+                let id = RecordId::from_raw(census_id.load(Ordering::Acquire)).unwrap();
+                let first_ref = RecordRef {
+                    id,
+                    incarnation: census_ref.load(Ordering::Acquire),
+                };
+                let passes = OwedPasses::new();
+
+                // Sample with the pinned first incarnation AND with the live incarnation.
+                for _ in 0..16 {
+                    if let Some(snap) = census_zone.live_context_snapshot(first_ref, &passes) {
+                        saw_some_first += 1;
+                        assert_eq!(snap.identity.tid, tid_a, "first_ref returned foreign tid");
+                        assert_eq!(
+                            snap.identity.serial, serial_a,
+                            "first_ref returned foreign serial"
+                        );
+                        assert_eq!(snap.registers.isa, C::EXPECTED_ISA);
+                        assert_eq!(snap.registers.pc, pc_a, "first_ref returned torn/stale pc");
+                        assert_eq!(
+                            snap.registers.flags, flags_a,
+                            "first_ref returned torn/stale flags"
+                        );
+                        assert_eq!(
+                            snap.registers.args[0], arg0_a,
+                            "first_ref returned torn/stale arg0"
+                        );
+                        assert_eq!(
+                            snap.registers.number, nr_a,
+                            "first_ref returned torn/stale nr"
+                        );
+                        assert_eq!(
+                            snap.registers.saved_syscall_pc,
+                            Some(SavedSyscallPc::AfterSyscall)
+                        );
+                    } else {
+                        saw_none_first += 1;
+                    }
+
+                    let live_ref = census_zone.record_ref(id);
+                    if let Some(snap) = census_zone.live_context_snapshot(live_ref, &passes) {
+                        let matches_a = snap.identity.tid == tid_a
+                            && snap.identity.serial == serial_a
+                            && snap.registers.pc == pc_a
+                            && snap.registers.flags == flags_a
+                            && snap.registers.args[0] == arg0_a
+                            && snap.registers.number == nr_a
+                            && snap.registers.saved_syscall_pc
+                                == Some(SavedSyscallPc::AfterSyscall);
+                        let matches_b = snap.identity.tid == tid_b
+                            && snap.identity.serial == serial_b
+                            && snap.registers.pc == pc_b
+                            && snap.registers.flags == flags_b
+                            && snap.registers.args[0] == arg0_b
+                            && snap.registers.number == nr_b
+                            && snap.registers.saved_syscall_pc == Some(SavedSyscallPc::AtSyscall);
+                        assert!(
+                            matches_a || matches_b,
+                            "torn snapshot on round {round} mode {mode}: {snap:?}"
+                        );
+                    }
+                }
+                passes.expect_none().unwrap();
+                census_done.wait();
+            }
+            (saw_some_first, saw_none_first)
+        });
+
+        for round in 0..ROUNDS {
+            let pc_a = 0x0000_7f10_0000_0000 | (round << 4);
+            let flags_a = 0x6000_0246_u64;
+            let arg0_a = 0xdead_beef_8000_0000 | round;
+            let nr_a = 98_u64;
+            let tid_a = 1000 + round;
+
+            let pc_b = 0x0000_7f20_0000_0000 | (round << 4);
+            let flags_b = 0x8000_0302_u64;
+            let arg0_b = 0xcafe_babe_9000_0000 | round;
+            let nr_b = 220_u64;
+            let tid_b = 2000 + round;
+
+            let passes = OwedPasses::new();
+            let id = zone.alloc_record(identity(tid_a)).unwrap();
+            let first_ref = zone.record_ref(id);
+            // SAFETY: freshly allocated unpublished record.
+            unsafe {
+                *zone.record(id).ctx_mut() =
+                    C::seed(pc_a, flags_a, arg0_a, nr_a, SavedSyscallPc::AfterSyscall);
+            }
+            if mode == 0 {
+                let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+                let seq = zone.next_seq(id);
+                zone.enqueue(&guard, id, seq, MM, uaddr, u32::MAX, 0)
+                    .unwrap();
+                zone.publish_park(id, seq);
+            } else {
+                assert!(zone.requeue_preempted(SLOT, id, &passes).is_queued());
+            }
+            current_id.store(id.raw(), Ordering::Release);
+            current_ref.store(first_ref.incarnation, Ordering::Release);
+
+            // Release census thread and concurrently wake/switch-in, free, and reuse the record.
+            start.wait();
+            if mode == 0 {
+                let mut woken = [const { WakeRecord::Empty }; 4];
+                {
+                    let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+                    assert_eq!(zone.wake(&guard, MM, uaddr, u32::MAX, 1, &mut woken), 1);
+                }
+                let ready = woken[0]
+                    .take_ready(&AnyHostWait, &|owned| {
+                        let _ = owned.into_parts();
+                    })
+                    .unwrap();
+                assert_eq!(ready, first_ref);
+            } else {
+                assert_eq!(zone.switch_in(SLOT, &passes), Some(id));
+                // SAFETY: SLOT owns OnCpu record exclusively.
+                unsafe {
+                    *zone.record(id).ctx_mut() =
+                        C::seed(0xdead_0000, 0, 0xdead_0001, 0, SavedSyscallPc::AtSyscall);
+                }
+                assert_eq!(zone.handback_current(SLOT, id), CurrentHandback::HandedBack);
+            }
+            zone.free_record(id);
+
+            let reused = zone.alloc_record(identity(tid_b)).unwrap();
+            assert_eq!(reused, id);
+            assert_ne!(zone.record_ref(reused).incarnation, first_ref.incarnation);
+            // SAFETY: freshly allocated unpublished record.
+            unsafe {
+                *zone.record(reused).ctx_mut() =
+                    C::seed(pc_b, flags_b, arg0_b, nr_b, SavedSyscallPc::AtSyscall);
+            }
+            if mode == 0 {
+                let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+                let seq = zone.next_seq(reused);
+                zone.enqueue(&guard, reused, seq, MM, uaddr, u32::MAX, 0)
+                    .unwrap();
+                zone.publish_park(reused, seq);
+            } else {
+                assert!(zone.requeue_preempted(SLOT, reused, &passes).is_queued());
+            }
+
+            // Wait for census thread to finish sampling this round, then clean up reused record.
+            done.wait();
+            if mode == 0 {
+                let mut woken = [const { WakeRecord::Empty }; 4];
+                {
+                    let guard = zone.lock(bucket, &AnyHostWait).unwrap();
+                    assert_eq!(zone.wake(&guard, MM, uaddr, u32::MAX, 1, &mut woken), 1);
+                }
+                let _ = woken[0].take_ready(&AnyHostWait, &|owned| {
+                    let _ = owned.into_parts();
+                });
+            } else {
+                assert_eq!(zone.switch_in(SLOT, &passes), Some(reused));
+                assert_eq!(
+                    zone.handback_current(SLOT, reused),
+                    CurrentHandback::HandedBack
+                );
+            }
+            zone.free_record(reused);
+            passes.expect_none().unwrap();
+        }
+
+        let (_saw_some, saw_none) = census_thread.join().unwrap();
+        assert!(
+            saw_none > 0,
+            "mode {mode}: expected stale/reused samples to be skipped as None"
+        );
+    }
+}
+
+#[test]
+fn live_context_snapshot_concurrent_wake_and_reuse_aarch64() {
+    check_live_context_snapshot_concurrent_wake_and_reuse::<Aarch64ParkedContext>();
+}
+
+#[test]
+fn live_context_snapshot_concurrent_wake_and_reuse_x86() {
+    check_live_context_snapshot_concurrent_wake_and_reuse::<ParkedContextWords>();
+}

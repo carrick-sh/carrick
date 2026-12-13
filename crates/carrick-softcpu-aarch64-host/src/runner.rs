@@ -4250,4 +4250,202 @@ mod tests {
             .expect_none()
             .expect("1-slot test owes no scan passes");
     }
+
+    /// #4027 concurrent production-entry witness: two live OS threads ordered by
+    /// barriers (no sleeps) drive `soft_stall_census()` while a concurrent worker
+    /// wakes/switches-in, frees, and reuses record 1 across both `Parked` (futex)
+    /// and `Queued` (slot run-queue) cycles. Every `Some((...))` context line
+    /// emitted by `soft_stall_census()` must belong atomically to either the old
+    /// or the reused incarnation — never torn or mismatched.
+    #[test]
+    fn soft_stall_census_concurrent_wake_and_reuse_never_returns_torn_context() {
+        use carrick_el1_abi::{BoundedSpin, CurrentHandback, OwedPasses, WakeRecord};
+        use carrick_guest_arch::SavedSyscallPc;
+        use std::sync::Barrier;
+
+        let _lock = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let region = ScopedEl1Region::install();
+        let zone = region.zone();
+        let setup_passes = OwedPasses::new();
+        zone.drive(SOFT_ZONE_SLOT, 1, &setup_passes);
+        zone.publish_slot(SOFT_ZONE_SLOT, 0x4027, Some(0), 0, &setup_passes);
+        let here = execution_slot_for_current_thread(Some(SOFT_ZONE_SLOT.index()))
+            .expect("zone slot 0 execution slot");
+        zone.occupancy.vacate_any(here);
+        assert!(zone.occupancy.replace(here, 0, 0x4027));
+        zone.enter_guest(SOFT_ZONE_SLOT);
+        setup_passes
+            .expect_none()
+            .expect("1-slot setup owes no passes");
+
+        const ROUNDS: u64 = 128;
+        let uaddr = 0x7000_9000_u64;
+        let bucket = carrick_el1_abi::ZoneTables::bucket_of_with_context(0x4027, uaddr);
+
+        for mode in [0u8, 1u8] {
+            let start = Arc::new(Barrier::new(2));
+            let done = Arc::new(Barrier::new(2));
+
+            let census_start = Arc::clone(&start);
+            let census_done = Arc::clone(&done);
+            let census_thread = std::thread::spawn(move || {
+                for round in 0..ROUNDS {
+                    let tid_a = 1000 + round;
+                    let serial_a = tid_a * 10;
+                    let pc_a = 0x0000_7f10_0000_0000 | (round << 4);
+                    let pstate_a = 0x6000_1000_u64;
+                    let x0_a = 0xdead_beef_8000_0000 | round;
+                    let x8_a = 98_u64;
+
+                    let tid_b = 2000 + round;
+                    let serial_b = tid_b * 10;
+                    let pc_b = 0x0000_7f20_0000_0000 | (round << 4);
+                    let pstate_b = 0x8000_2000_u64;
+                    let x0_b = 0xcafe_babe_9000_0000 | round;
+                    let x8_b = 220_u64;
+
+                    let expect_a = format!(
+                        "{tid_a}, {serial_a}, false, Some(({pc_a}, {pstate_a}, {x0_a}, {x8_a}, Some(AfterSyscall)))"
+                    );
+                    let expect_b = format!(
+                        "{tid_b}, {serial_b}, false, Some(({pc_b}, {pstate_b}, {x0_b}, {x8_b}, Some(AtSyscall)))"
+                    );
+
+                    census_start.wait();
+                    for _ in 0..8 {
+                        let text = soft_stall_census();
+                        let line = text
+                            .lines()
+                            .find(|l| l.starts_with("records 1..=8 "))
+                            .expect("soft_stall_census must emit records line");
+                        // Extract record 1's tuple from `[(1, ...), (2, ...`.
+                        let rec1 = line
+                            .split_once("[(1, ")
+                            .and_then(|(_, rest)| rest.split_once("), (2, "))
+                            .map(|(entry, _)| entry)
+                            .unwrap_or_else(|| panic!("malformed records line: {line}"));
+                        if rec1.contains("Some((") {
+                            assert!(
+                                rec1.ends_with(&expect_a) || rec1.ends_with(&expect_b),
+                                "torn or mismatched soft_stall_census record 1 on mode {mode} round {round}: {rec1}"
+                            );
+                        }
+                    }
+                    census_done.wait();
+                }
+            });
+
+            for round in 0..ROUNDS {
+                let tid_a = 1000 + round;
+                let pc_a = 0x0000_7f10_0000_0000 | (round << 4);
+                let pstate_a = 0x6000_1000_u64;
+                let x0_a = 0xdead_beef_8000_0000 | round;
+                let x8_a = 98_u64;
+
+                let tid_b = 2000 + round;
+                let pc_b = 0x0000_7f20_0000_0000 | (round << 4);
+                let pstate_b = 0x8000_2000_u64;
+                let x0_b = 0xcafe_babe_9000_0000 | round;
+                let x8_b = 220_u64;
+
+                let passes = OwedPasses::new();
+                let id = zone
+                    .alloc_record(test_identity(tid_a, tid_a * 10))
+                    .expect("alloc round record");
+                assert_eq!(id.raw(), 1);
+                // SAFETY: freshly allocated unpublished record.
+                unsafe {
+                    *zone.record(id).ctx_mut() =
+                        seed_a64_context(pc_a, pstate_a, x0_a, x8_a, SavedSyscallPc::AfterSyscall);
+                }
+                if mode == 0 {
+                    let guard = zone.lock(bucket, &BoundedSpin(u32::MAX)).unwrap();
+                    let seq = zone.next_seq(id);
+                    zone.enqueue(&guard, id, seq, 0x4027, uaddr, u32::MAX, 0)
+                        .unwrap();
+                    zone.publish_park(id, seq);
+                } else {
+                    assert!(
+                        zone.requeue_preempted(SOFT_ZONE_SLOT, id, &passes)
+                            .is_queued()
+                    );
+                }
+
+                start.wait();
+                if mode == 0 {
+                    let mut woken = [const { WakeRecord::Empty }; 2];
+                    {
+                        let guard = zone.lock(bucket, &BoundedSpin(u32::MAX)).unwrap();
+                        assert_eq!(zone.wake(&guard, 0x4027, uaddr, u32::MAX, 1, &mut woken), 1);
+                    }
+                    let _ = woken[0].take_ready(&BoundedSpin(u32::MAX), &|owned| {
+                        let _ = owned.into_parts();
+                    });
+                } else {
+                    assert_eq!(zone.switch_in(SOFT_ZONE_SLOT, &passes), Some(id));
+                    // SAFETY: SOFT_ZONE_SLOT owns OnCpu record exclusively.
+                    unsafe {
+                        *zone.record(id).ctx_mut() = seed_a64_context(
+                            0xdead_0000,
+                            0,
+                            0xdead_0001,
+                            0,
+                            SavedSyscallPc::AtSyscall,
+                        );
+                    }
+                    assert_eq!(
+                        zone.handback_current(SOFT_ZONE_SLOT, id),
+                        CurrentHandback::HandedBack
+                    );
+                }
+                zone.free_record(id);
+
+                let reused = zone
+                    .alloc_record(test_identity(tid_b, tid_b * 10))
+                    .expect("realloc record 1");
+                assert_eq!(reused, id);
+                // SAFETY: freshly allocated unpublished record.
+                unsafe {
+                    *zone.record(reused).ctx_mut() =
+                        seed_a64_context(pc_b, pstate_b, x0_b, x8_b, SavedSyscallPc::AtSyscall);
+                }
+                if mode == 0 {
+                    let guard = zone.lock(bucket, &BoundedSpin(u32::MAX)).unwrap();
+                    let seq = zone.next_seq(reused);
+                    zone.enqueue(&guard, reused, seq, 0x4027, uaddr, u32::MAX, 0)
+                        .unwrap();
+                    zone.publish_park(reused, seq);
+                } else {
+                    assert!(
+                        zone.requeue_preempted(SOFT_ZONE_SLOT, reused, &passes)
+                            .is_queued()
+                    );
+                }
+
+                done.wait();
+                if mode == 0 {
+                    let mut woken = [const { WakeRecord::Empty }; 2];
+                    {
+                        let guard = zone.lock(bucket, &BoundedSpin(u32::MAX)).unwrap();
+                        assert_eq!(zone.wake(&guard, 0x4027, uaddr, u32::MAX, 1, &mut woken), 1);
+                    }
+                    let _ = woken[0].take_ready(&BoundedSpin(u32::MAX), &|owned| {
+                        let _ = owned.into_parts();
+                    });
+                } else {
+                    assert_eq!(zone.switch_in(SOFT_ZONE_SLOT, &passes), Some(reused));
+                    assert_eq!(
+                        zone.handback_current(SOFT_ZONE_SLOT, reused),
+                        CurrentHandback::HandedBack
+                    );
+                }
+                zone.free_record(reused);
+                passes.expect_none().expect("1-slot round owes no passes");
+            }
+
+            census_thread.join().unwrap();
+        }
+    }
 }
