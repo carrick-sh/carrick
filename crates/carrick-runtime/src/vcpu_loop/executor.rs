@@ -1854,19 +1854,17 @@ fn next_runnable<F: PersistentExecutor>(
             // A backend with a physical in-guest idle lane uses the same
             // publish/recheck/kick handshake as the EL1-zone path below.
             let idle_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
-            if let Err(error) = backend.arm_guest_idle() {
-                return Err(NextError::Fatal(error.to_string()));
-            }
             match scheduler.try_take(registration) {
                 Ok(Some(running)) => {
-                    backend.disarm_guest_idle();
                     return Ok(Some(running));
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    backend.disarm_guest_idle();
                     return Err(error.into());
                 }
+            }
+            if let Err(error) = backend.arm_guest_idle() {
+                return Err(NextError::Fatal(error.to_string()));
             }
             if kick.is_shutdown_interrupted() {
                 backend.disarm_guest_idle();
