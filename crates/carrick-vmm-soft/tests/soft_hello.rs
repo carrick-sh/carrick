@@ -117,6 +117,57 @@ impl HelloRun {
     }
 }
 
+/// Two one-byte stdout writes, then `exit_group(0)`: two forward stops whose
+/// order and bytes a receipt witness can tell apart.
+const TWO_WRITES: &[u8] = &[
+    0xbf, 1, 0, 0, 0, // mov edi, 1
+    0x48, 0x8d, 0x35, 0x21, 0, 0, 0, // lea rsi, [rip + message]
+    0xba, 1, 0, 0, 0, // mov edx, 1
+    0xb8, 1, 0, 0, 0, // mov eax, 1 (write)
+    0x0f, 0x05, // syscall
+    0x48, 0xff, 0xc6, // inc rsi
+    0xb8, 1, 0, 0, 0, // mov eax, 1 (write)
+    0x0f, 0x05, // syscall
+    0x31, 0xff, // xor edi, edi
+    0xb8, 0xe7, 0, 0, 0, // mov eax, 231 (exit_group)
+    0x0f, 0x05, // syscall
+    0x0f, 0x0b, // ud2
+    b'a', b'b',
+];
+
+/// What [`drive`] does to the first forward's crossing receipt (#3948 L4b).
+#[derive(Clone, Copy)]
+enum ReceiptProbe {
+    /// Capture the same stop again before completing its receipt.
+    RepeatCapture,
+    /// Serve the forward, keep its receipt across the next guest entry, and
+    /// complete it at the following stop.
+    HeldAcrossEntry,
+}
+
+/// What the probed seat answered.
+#[derive(Default)]
+struct ReceiptProbeResult {
+    /// The second capture's refusal, and whether its service callback ran.
+    repeat: Option<(Option<String>, bool)>,
+    /// The held receipt's completion refusal at the next stop.
+    stale: Option<Option<String>>,
+}
+
+thread_local! {
+    static RECEIPT_PROBE: std::cell::Cell<Option<ReceiptProbe>> =
+        const { std::cell::Cell::new(None) };
+    static RECEIPT_PROBE_RESULT: std::cell::RefCell<ReceiptProbeResult> =
+        std::cell::RefCell::new(ReceiptProbeResult::default());
+}
+
+fn run_with_receipt_probe(elf: &[u8], probe: ReceiptProbe) -> (HelloRun, ReceiptProbeResult) {
+    RECEIPT_PROBE.with(|cell| cell.set(Some(probe)));
+    let run = run_hello(elf);
+    RECEIPT_PROBE.with(|cell| cell.set(None));
+    (run, RECEIPT_PROBE_RESULT.with(|result| result.take()))
+}
+
 fn run_hello(elf: &[u8]) -> HelloRun {
     run_with_options(elf, None, None, None)
 }
@@ -262,10 +313,21 @@ fn drive(
             })
     }))
     .map_err(|error| format!("setup: stdio readiness {error}"))?;
+    let mut receipt_probe = RECEIPT_PROBE.with(|cell| cell.get());
+    let mut held_receipt = None;
     for _ in 0..MAX_EXITS {
         let stopped = lease
             .fixture_run_loaded(task)
             .map_err(|error| format!("run: {error}"))?;
+        if let Some((held, value)) = held_receipt.take() {
+            // The guest ran since this receipt's stop: the seat must refuse
+            // it without a frame write, and still serve the stop it holds.
+            let stale = lease
+                .complete_forward(task, held, value)
+                .err()
+                .map(|error| error.to_string());
+            RECEIPT_PROBE_RESULT.with(|result| result.borrow_mut().stale = Some(stale));
+        }
         match stopped.exit {
             CarrierRunExit::SyscallTrap => {
                 let (value, token) = lease
@@ -373,6 +435,27 @@ fn drive(
                     })
                     .map_err(|error| format!("forward capture: {error}"))?;
                 let (number, value) = value?;
+                match receipt_probe.take() {
+                    Some(ReceiptProbe::RepeatCapture) => {
+                        let mut served_again = false;
+                        let refusal = lease
+                            .capture_forward(task, |_, _| {
+                                served_again = true;
+                                Ok(())
+                            })
+                            .err()
+                            .map(|error| error.to_string());
+                        RECEIPT_PROBE_RESULT.with(|result| {
+                            result.borrow_mut().repeat = Some((refusal, served_again));
+                        });
+                    }
+                    Some(ReceiptProbe::HeldAcrossEntry) => {
+                        held_receipt = Some((token, STALE_COMPLETION_VALUE));
+                        run.exits.push(format!("forward {number:#x} held"));
+                        continue;
+                    }
+                    None => {}
+                }
                 lease
                     .complete_forward(task, token, value)
                     .map_err(|error| format!("forward completion: {error}"))?;
@@ -466,6 +549,59 @@ fn drive(
         run.stdout = stdout;
     }
     Ok(())
+}
+
+/// A value no served forward of [`TWO_WRITES`] returns: a stale completion
+/// that wrote its frame would hand it to the guest.
+const STALE_COMPLETION_VALUE: i64 = -0x5a5a_0000_0000_0123;
+
+/// One stop issues one crossing receipt (#3948 L4b, design §2.2): a second
+/// `capture_forward` of the same stop is refused before its service runs,
+/// and the refusal leaves the outstanding receipt and the seat intact, so
+/// the first receipt completes and the run ends with its exact output.
+#[test]
+fn production_stop_refuses_a_second_forward_receipt_on_soft_cpu() {
+    let (run, probe) = run_with_receipt_probe(&static_elf(TWO_WRITES), ReceiptProbe::RepeatCapture);
+    println!("[production, repeat capture] {}", run.summary());
+    let (refusal, served_again) = probe.repeat.expect("the first forward was probed");
+    let refusal = refusal.expect("a stop issues one receipt: the second capture is refused");
+    assert!(
+        refusal.contains("already issued its receipt"),
+        "refused for the issued stop, not another reason: {refusal}"
+    );
+    assert!(!served_again, "a refused capture runs no service");
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(run.stdout, b"ab", "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
+
+/// A receipt held across a guest entry of its own seat is stale: its frame
+/// is the guest's again. `complete_forward` refuses it without writing, the
+/// stop the seat holds then issues and completes its own receipt, and the
+/// run ends as the control does.
+#[test]
+fn production_stop_refuses_a_receipt_held_across_entry_on_soft_cpu() {
+    let (run, probe) =
+        run_with_receipt_probe(&static_elf(TWO_WRITES), ReceiptProbe::HeldAcrossEntry);
+    println!("[production, held receipt] {}", run.summary());
+    let refusal = probe
+        .stale
+        .expect("the held receipt was completed at the next stop")
+        .expect("a receipt held across an entry is refused");
+    assert!(
+        refusal.contains("is stale"),
+        "refused as stale, not for another reason: {refusal}"
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(run.stdout, b"ab", "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+    let control = run_hello(&static_elf(TWO_WRITES));
+    assert_eq!(
+        (control.stdout.as_slice(), control.exit),
+        (&b"ab"[..], Some(0)),
+        "{}",
+        control.summary()
+    );
 }
 
 #[test]
