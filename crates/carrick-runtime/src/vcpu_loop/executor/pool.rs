@@ -344,6 +344,28 @@ impl Drop for EntryWake<'_> {
     }
 }
 
+/// Pool-level test callback invoked right after a worker publishes its guest
+/// idle target (`None` for physical idle, `Some(slot)` for an EL1 zone slot).
+#[doc(hidden)]
+#[cfg(any(test, feature = "carrier-pool-test-control"))]
+pub type GuestIdleEnterHook =
+    Arc<dyn Fn(&Arc<Scheduler>, Option<carrick_el1_abi::SlotId>) + Send + Sync + 'static>;
+
+/// Pool-level test callback invoked after `wake_from_guest_idle` delivers its
+/// hardware or slot kick to an active guest-idle waiter.
+#[doc(hidden)]
+#[cfg(any(test, feature = "carrier-pool-test-control"))]
+pub type GuestIdleWokenHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// Guest-idle pause/handoff hooks for `ExecutorPool` test control.
+#[doc(hidden)]
+#[cfg(any(test, feature = "carrier-pool-test-control"))]
+#[derive(::core::clone::Clone, ::core::default::Default)]
+pub struct GuestIdleTestHooks {
+    pub on_enter: Option<GuestIdleEnterHook>,
+    pub on_woken: Option<GuestIdleWokenHook>,
+}
+
 pub(crate) struct WorkerKick {
     pub(crate) binding: Mutex<Option<ExecutorBinding>>,
     pub(crate) hardware: Mutex<Option<ExactHardwareKick>>,
@@ -360,6 +382,10 @@ pub(crate) struct WorkerKick {
     delivery_receipt_gate: Mutex<Option<Arc<std::sync::Barrier>>>,
     #[cfg(test)]
     before_guest_idle: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(any(test, feature = "carrier-pool-test-control"))]
+    guest_idle_enter_hook: Mutex<Option<(Arc<Scheduler>, GuestIdleEnterHook)>>,
+    #[cfg(any(test, feature = "carrier-pool-test-control"))]
+    guest_idle_woken_hook: Mutex<Option<GuestIdleWokenHook>>,
 }
 
 impl std::fmt::Debug for WorkerKick {
@@ -393,6 +419,10 @@ impl WorkerKick {
             delivery_receipt_gate: Mutex::new(None),
             #[cfg(test)]
             before_guest_idle: Mutex::new(None),
+            #[cfg(any(test, feature = "carrier-pool-test-control"))]
+            guest_idle_enter_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "carrier-pool-test-control"))]
+            guest_idle_woken_hook: Mutex::new(None),
         }
     }
 
@@ -516,7 +546,29 @@ impl WorkerKick {
             }
         }
         *self.guest_idle.lock() = Some(target);
-        GuestIdleWait(self)
+        let wait = GuestIdleWait(self);
+        #[cfg(any(test, feature = "carrier-pool-test-control"))]
+        if let Some((scheduler, hook)) = self.guest_idle_enter_hook.lock().clone() {
+            let zone_slot = match target {
+                GuestIdleTarget::Physical => None,
+                GuestIdleTarget::Zone(slot) => Some(slot),
+            };
+            hook(&scheduler, zone_slot);
+        }
+        wait
+    }
+
+    #[cfg(any(test, feature = "carrier-pool-test-control"))]
+    pub(crate) fn install_guest_idle_hooks(
+        &self,
+        scheduler: &Arc<Scheduler>,
+        hooks: &GuestIdleTestHooks,
+    ) {
+        *self.guest_idle_enter_hook.lock() = hooks
+            .on_enter
+            .as_ref()
+            .map(|hook| (Arc::clone(scheduler), Arc::clone(hook)));
+        *self.guest_idle_woken_hook.lock() = hooks.on_woken.clone();
     }
 
     #[cfg(test)]
@@ -631,14 +683,26 @@ impl ExecutorKick for WorkerKick {
         // retired or replaced while a wake still targets it. Zone kicks mark
         // durable work on the current mailbox before the physical interrupt,
         // including when the interrupt precedes effective guest entry.
-        match *self.guest_idle.lock() {
-            Some(GuestIdleTarget::Zone(slot)) => carrick_kernel::el1_zone::kick_slot(slot),
+        #[cfg_attr(
+            not(any(test, feature = "carrier-pool-test-control")),
+            allow(unused_variables)
+        )]
+        let woke_idle = match *self.guest_idle.lock() {
+            Some(GuestIdleTarget::Zone(slot)) => {
+                carrick_kernel::el1_zone::kick_slot(slot);
+                true
+            }
             Some(GuestIdleTarget::Physical) => {
                 if let Some(hardware) = self.hardware.lock().as_ref() {
                     hardware.handle.kick();
                 }
+                true
             }
-            None => {}
+            None => false,
+        };
+        #[cfg(any(test, feature = "carrier-pool-test-control"))]
+        if woke_idle && let Some(woken) = self.guest_idle_woken_hook.lock().clone() {
+            woken();
         }
     }
 
@@ -1193,7 +1257,48 @@ where
         scheduler: Arc<Scheduler>,
         factory: Arc<F>,
         resolver: Arc<R>,
+        audit: ExecutorBoundaryAudit,
+    ) -> Result<Self, ExecutorPoolStartError> {
+        Self::start_inner(
+            config,
+            scheduler,
+            factory,
+            resolver,
+            audit,
+            #[cfg(any(test, feature = "carrier-pool-test-control"))]
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "carrier-pool-test-control"))]
+    pub fn start_with_guest_idle_hooks(
+        config: ExecutorPoolConfig,
+        scheduler: Arc<Scheduler>,
+        factory: Arc<F>,
+        resolver: Arc<R>,
+        audit: ExecutorBoundaryAudit,
+        guest_idle_hooks: Option<GuestIdleTestHooks>,
+    ) -> Result<Self, ExecutorPoolStartError> {
+        Self::start_inner(
+            config,
+            scheduler,
+            factory,
+            resolver,
+            audit,
+            guest_idle_hooks,
+        )
+    }
+
+    fn start_inner(
+        config: ExecutorPoolConfig,
+        scheduler: Arc<Scheduler>,
+        factory: Arc<F>,
+        resolver: Arc<R>,
         _audit: ExecutorBoundaryAudit,
+        #[cfg(any(test, feature = "carrier-pool-test-control"))] guest_idle_hooks: Option<
+            GuestIdleTestHooks,
+        >,
     ) -> Result<Self, ExecutorPoolStartError> {
         config
             .validate_guest_cpus(scheduler.cpu_count())
@@ -1355,6 +1460,15 @@ where
                 driver_error: None,
                 config_error: None,
             });
+        }
+
+        #[cfg(any(test, feature = "carrier-pool-test-control"))]
+        if let Some(ref hooks) = guest_idle_hooks {
+            for handle in &handles {
+                if let Some(ref kick) = handle.kick {
+                    kick.install_guest_idle_hooks(&scheduler, hooks);
+                }
+            }
         }
 
         for handle in &handles {

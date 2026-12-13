@@ -790,6 +790,13 @@ impl KvmOffRootKickProbe {
 }
 
 #[doc(hidden)]
+#[cfg(feature = "carrier-pool-test-control")]
+pub use crate::vcpu_loop::executor::{
+    GuestIdleEnterHook as KvmGuestIdleEnterHook, GuestIdleTestHooks as KvmGuestIdleTestHooks,
+    GuestIdleWokenHook as KvmGuestIdleWokenHook,
+};
+
+#[doc(hidden)]
 #[cfg(all(
     feature = "platform-linux",
     feature = "carrier-pool-test-control",
@@ -800,6 +807,7 @@ pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync
     pub injected_death: Option<KvmInjectedExecutorDeath>,
     pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
     pub inject_root_exec_fail_past_no_return: bool,
+    pub guest_idle_hooks: Option<crate::vcpu_loop::executor::GuestIdleTestHooks>,
 }
 
 #[cfg(all(
@@ -814,6 +822,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0
             injected_death: self.injected_death,
             off_root_kick_probe: self.off_root_kick_probe.clone(),
             inject_root_exec_fail_past_no_return: self.inject_root_exec_fail_past_no_return,
+            guest_idle_hooks: self.guest_idle_hooks.clone(),
         }
     }
 }
@@ -832,6 +841,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
             injected_death: None,
             off_root_kick_probe: None,
             inject_root_exec_fail_past_no_return: false,
+            guest_idle_hooks: None,
         }
     }
 }
@@ -1262,6 +1272,8 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
             })?;
     }
     let census_scope = dispatcher.container().launch().carrier_scope_id.clone();
+    #[cfg(feature = "carrier-pool-test-control")]
+    let guest_idle_hooks = test_control.guest_idle_hooks.clone();
     let Cpl0RootPool {
         vcpu_budget,
         physical,
@@ -1290,13 +1302,25 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     }
     let _debug_server = debug_server;
     let cpu_count = scheduler.policy().cpu_count();
+    let pool_config = executor::ExecutorPoolConfig {
+        bound_workers: cpu_count,
+        spare_executors: 0,
+        vcpu_ceiling: vcpu_budget,
+        reserve: 0,
+    };
+    #[cfg(feature = "carrier-pool-test-control")]
+    let pool = executor::ExecutorPool::start_with_guest_idle_hooks(
+        pool_config,
+        Arc::clone(&scheduler),
+        Arc::clone(&factory),
+        Arc::clone(&directory),
+        executor::ExecutorBoundaryAudit,
+        guest_idle_hooks,
+    )
+    .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
+    #[cfg(not(feature = "carrier-pool-test-control"))]
     let pool = executor::ExecutorPool::start(
-        executor::ExecutorPoolConfig {
-            bound_workers: cpu_count,
-            spare_executors: 0,
-            vcpu_ceiling: vcpu_budget,
-            reserve: 0,
-        },
+        pool_config,
         Arc::clone(&scheduler),
         Arc::clone(&factory),
         Arc::clone(&directory),
