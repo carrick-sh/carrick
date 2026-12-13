@@ -3978,55 +3978,36 @@ mod tests {
 
     #[test]
     fn known_answer_5afed518d_reports_src_fixtures_production_hunks() {
-        const COMMIT_5AFED518D: &str = "5afed518dda4ac631ee526106a217db10b441de9";
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let head = git_checked(
-            &repo_root,
-            [
-                "rev-parse",
-                "--verify",
-                &format!("{COMMIT_5AFED518D}^{{commit}}"),
-            ],
-        )
-        .expect("5afed518d commit must be present in full repo checkout")
-        .stdout
-        .trim()
-        .to_string();
-        let base = git_checked(
-            &repo_root,
-            [
-                "rev-parse",
-                "--verify",
-                &format!("{COMMIT_5AFED518D}~1^{{commit}}"),
-            ],
-        )
-        .expect("5afed518d~1 commit must be present")
-        .stdout
-        .trim()
-        .to_string();
-        let diff = git_checked(
-            &repo_root,
-            [
-                "diff",
-                "-U0",
-                "--no-color",
-                "--no-ext-diff",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                &base,
-                &head,
-            ],
-        )
-        .unwrap()
-        .stdout;
-        let parsed = parse_diff(&diff).unwrap();
-        let scratch = ScratchWorktree::create(&repo_root, &head).unwrap();
+        // Captured verbatim from commit 5afed518dda4ac631ee526106a217db10b441de9
+        // (`git show --format= -U0 --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ 5afed518d`
+        // and `git show 5afed518d{~1,}:crates/carrick-xtask/src/fixtures/candidate_probes.rs`)
+        // so the unit test never depends on repository history in shallow CI checkouts.
+        const PATCH: &str = include_str!("../tests/fixtures/witness_hunks/5afed518d.patch");
+        const BASE_SRC: &str =
+            include_str!("../tests/fixtures/witness_hunks/5afed518d_base_candidate_probes.rs.txt");
+        const HEAD_SRC: &str =
+            include_str!("../tests/fixtures/witness_hunks/5afed518d_head_candidate_probes.rs.txt");
+
+        let base_dir = tempfile::tempdir().unwrap();
+        let head_dir = tempfile::tempdir().unwrap();
+        for (root, candidate_probes_src) in
+            [(base_dir.path(), BASE_SRC), (head_dir.path(), HEAD_SRC)]
+        {
+            let src_dir = root.join("crates/carrick-xtask/src");
+            fs::create_dir_all(src_dir.join("fixtures")).unwrap();
+            fs::write(src_dir.join("lib.rs"), "pub mod fixtures;\n").unwrap();
+            fs::write(src_dir.join("fixtures.rs"), "pub mod candidate_probes;\n").unwrap();
+            fs::write(
+                src_dir.join("fixtures/candidate_probes.rs"),
+                candidate_probes_src,
+            )
+            .unwrap();
+        }
+
+        let parsed = parse_diff(PATCH).unwrap();
         let (kept, skipped_test, skipped_comment) = filter_production_hunks(
-            scratch.path(),
-            BaseSource::GitRev {
-                repo_root: &repo_root,
-                rev: &base,
-            },
+            head_dir.path(),
+            BaseSource::Worktree(base_dir.path()),
             parsed.hunks,
         );
         let ids: Vec<String> = kept.iter().map(DiffHunk::id).collect();
