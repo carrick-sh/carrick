@@ -115,16 +115,12 @@ pub struct SoftCpuBackend {
 impl Drop for SoftCpuBackend {
     fn drop(&mut self) {
         let cpu = self.runner.machine().cpu();
+        let work = cpu.census_work();
         let records = carrick_softmmu::slow_path::CensusRecords {
             isa: "x86",
             vcpu: u64::from(self.run.slot.raw()),
             census: cpu.context().complex_step_census(),
-            work: &[
-                ("blocks", cpu.dispatch_count() + cpu.chained_block_count()),
-                ("dispatches", cpu.dispatch_count()),
-                ("cflow_resolutions", cpu.cflow_resolution_count()),
-                ("translations", cpu.translation_count()),
-            ],
+            work: &work,
             describe: Some(&carrick_softcpu_x86::slow_path::mnemonic_name),
         };
         // A census the host cannot write is lost, never a guest error.

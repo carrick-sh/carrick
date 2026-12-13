@@ -1223,6 +1223,17 @@ pub(crate) enum DebugCommand {
         /// Fail when any class passes this percent of its ISA's work.
         #[arg(long = "max-class-share", value_parser = crate::debug_soft_census::parse_class_share)]
         max_class_share: Option<f64>,
+        /// Fail when a work counter (or `<a-b>` difference) passes this percent
+        /// of `blocks`, formatted as `<counter>=<pct>` (repeatable, #3863).
+        #[arg(long = "max-work-share", value_parser = crate::debug_soft_census::parse_work_share)]
+        max_work_share: Vec<crate::debug_soft_census::WorkShareBound>,
+        /// Fail when a work counter (or `<a-b>` difference) passes this absolute
+        /// count, formatted as `<counter>=<n>` (repeatable, #3863).
+        #[arg(long = "max-work-count", value_parser = crate::debug_soft_census::parse_work_count)]
+        max_work_count: Vec<crate::debug_soft_census::WorkCountBound>,
+        /// Report gate verdicts in the JSON output without failing the command.
+        #[arg(long = "report-only")]
+        report_only: bool,
     },
     /// Parse a complete `CARRICK_EXEC_STAMPS` v2 export, validate every
     /// fork/exec/exit/reap relationship, and print CPU/wall attribution JSON.

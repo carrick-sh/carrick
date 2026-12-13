@@ -6,7 +6,9 @@
 //! [`carrick_softmmu::slow_path::SlowPathCensus`] counts them exactly as soft
 //! AArch64 counts its memory-handler exits.
 
-pub use carrick_softmmu::slow_path::{Privilege, SlowPathCensus, SlowPathClass, SlowPathSite};
+pub use carrick_softmmu::slow_path::{
+    ChainWorkCounters, LinkDropCause, Privilege, SlowPathCensus, SlowPathClass, SlowPathSite,
+};
 use iced_x86::{Instruction, Mnemonic, OpKind};
 
 /// Why an instruction left translated code for the complex-step helper.

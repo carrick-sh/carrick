@@ -222,6 +222,210 @@ impl<C: SlowPathClass> SlowPathCensus<C> {
     }
 }
 
+/// Why every in-JIT link was dropped on one transition (#3863, seam C2).
+///
+/// A drop is attributed to a cause only when that component is the sole reason
+/// that moved; a drop with zero or multiple moved components is counted in
+/// `link_drops` alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LinkDropCause {
+    /// Context identity changed (replaced, swapped, or migrated context).
+    Identity,
+    /// Domain code epoch moved (guest code write or clear).
+    Code,
+    /// TLB flush generation moved (CR3, INVLPG, unmap, mprotect, shootdown, TLBI).
+    Tlb,
+    /// Block translation limits changed.
+    Limits,
+    /// Chaining turned off (opt-out or saturated code epoch).
+    Off,
+    /// Execution mode or regime changed (TLB tag bits on x86, regime on A64).
+    Mode,
+    /// Stepping launch (`limits.2` on x86).
+    Step,
+}
+
+impl LinkDropCause {
+    /// Every drop cause, in [`Self::index`] order.
+    pub const ALL: &'static [Self] = &[
+        Self::Identity,
+        Self::Code,
+        Self::Tlb,
+        Self::Limits,
+        Self::Off,
+        Self::Mode,
+        Self::Step,
+    ];
+
+    /// Number of distinct [`LinkDropCause`] variants.
+    pub const COUNT: usize = Self::ALL.len();
+
+    /// Position of this cause in [`Self::ALL`].
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The census work-counter name for this drop cause.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Identity => "link_drops{identity}",
+            Self::Code => "link_drops{code}",
+            Self::Tlb => "link_drops{tlb}",
+            Self::Limits => "link_drops{limits}",
+            Self::Off => "link_drops{off}",
+            Self::Mode => "link_drops{mode}",
+            Self::Step => "link_drops{step}",
+        }
+    }
+
+    /// Attribute a drop when **exactly one** candidate cause triggered.
+    ///
+    /// Zero or two-or-more triggered causes return `None`, so the drop is
+    /// counted in `link_drops` alone and never misattributed to a single cause.
+    #[must_use]
+    pub fn single(candidates: &[(Self, bool)]) -> Option<Self> {
+        let mut found = None;
+        for &(cause, moved) in candidates {
+            if moved {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(cause);
+            }
+        }
+        found
+    }
+}
+
+/// Shared chaining and target-table work counters for both soft CPUs (#3863).
+///
+/// Both soft x86 and soft AArch64 report these work counters through
+/// [`CensusRecords`] under the exact same names via [`Self::work_entries`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChainWorkCounters {
+    table_hits: u64,
+    table_misses: u64,
+    links_written: u64,
+    link_drops: u64,
+    link_drops_by_cause: [u64; LinkDropCause::COUNT],
+}
+
+impl ChainWorkCounters {
+    /// Number of work-counter entries returned by [`Self::work_entries`].
+    pub const WORK_COUNT: usize = 4 + LinkDropCause::COUNT;
+
+    /// Target-table hits taken inside translated code.
+    #[must_use]
+    pub const fn table_hits(&self) -> u64 {
+        self.table_hits
+    }
+
+    /// Target-table misses leaving translated code.
+    #[must_use]
+    pub const fn table_misses(&self) -> u64 {
+        self.table_misses
+    }
+
+    /// Links newly written into translated code's reach.
+    #[must_use]
+    pub const fn links_written(&self) -> u64 {
+        self.links_written
+    }
+
+    /// Drops that removed at least one link.
+    #[must_use]
+    pub const fn link_drops(&self) -> u64 {
+        self.link_drops
+    }
+
+    /// Drops attributed exclusively to `cause`.
+    #[must_use]
+    pub const fn link_drops_for(&self, cause: LinkDropCause) -> u64 {
+        self.link_drops_by_cause[cause.index()]
+    }
+
+    /// Record `count` target-table hits taken inside translated code.
+    pub fn record_table_hits(&mut self, count: u64) {
+        self.table_hits = self.table_hits.saturating_add(count);
+    }
+
+    /// Record `count` target-table misses leaving translated code.
+    pub fn record_table_misses(&mut self, count: u64) {
+        self.table_misses = self.table_misses.saturating_add(count);
+    }
+
+    /// Record one newly written link (word or target-table record).
+    pub fn record_link_written(&mut self) {
+        self.links_written = self.links_written.saturating_add(1);
+    }
+
+    /// Record one drop that removed at least one link, attributed to `cause`
+    /// when a single cause applies.
+    pub fn record_link_drop(&mut self, cause: Option<LinkDropCause>) {
+        self.link_drops = self.link_drops.saturating_add(1);
+        if let Some(cause) = cause {
+            let slot = &mut self.link_drops_by_cause[cause.index()];
+            *slot = slot.saturating_add(1);
+        }
+    }
+
+    /// Add another run's or vCPU's counters into this total.
+    pub fn accumulate(&mut self, other: Self) {
+        self.table_hits = self.table_hits.saturating_add(other.table_hits);
+        self.table_misses = self.table_misses.saturating_add(other.table_misses);
+        self.links_written = self.links_written.saturating_add(other.links_written);
+        self.link_drops = self.link_drops.saturating_add(other.link_drops);
+        for (mine, theirs) in self
+            .link_drops_by_cause
+            .iter_mut()
+            .zip(other.link_drops_by_cause)
+        {
+            *mine = mine.saturating_add(theirs);
+        }
+    }
+
+    /// All shared chaining counters formatted for [`CensusRecords::work`].
+    #[must_use]
+    pub const fn work_entries(&self) -> [(&'static str, u64); Self::WORK_COUNT] {
+        [
+            ("table_hits", self.table_hits),
+            ("table_misses", self.table_misses),
+            ("links_written", self.links_written),
+            ("link_drops", self.link_drops),
+            (
+                LinkDropCause::Identity.name(),
+                self.link_drops_by_cause[LinkDropCause::Identity.index()],
+            ),
+            (
+                LinkDropCause::Code.name(),
+                self.link_drops_by_cause[LinkDropCause::Code.index()],
+            ),
+            (
+                LinkDropCause::Tlb.name(),
+                self.link_drops_by_cause[LinkDropCause::Tlb.index()],
+            ),
+            (
+                LinkDropCause::Limits.name(),
+                self.link_drops_by_cause[LinkDropCause::Limits.index()],
+            ),
+            (
+                LinkDropCause::Off.name(),
+                self.link_drops_by_cause[LinkDropCause::Off.index()],
+            ),
+            (
+                LinkDropCause::Mode.name(),
+                self.link_drops_by_cause[LinkDropCause::Mode.index()],
+            ),
+            (
+                LinkDropCause::Step.name(),
+                self.link_drops_by_cause[LinkDropCause::Step.index()],
+            ),
+        ]
+    }
+}
+
 /// The environment variable naming the file a soft vCPU appends its census
 /// records to when it is dropped. `carrick debug soft-census` ranks them.
 pub const SOFT_CENSUS_ENV: &str = "CARRICK_SOFT_CENSUS";
@@ -642,5 +846,83 @@ mod tests {
             lines.iter().all(|line| Record::parse(line).is_ok()),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn link_drop_cause_single_requires_exactly_one_trigger() {
+        for (i, cause) in LinkDropCause::ALL.iter().enumerate() {
+            assert_eq!(cause.index(), i, "{}", cause.name());
+        }
+        assert_eq!(
+            LinkDropCause::single(&[(LinkDropCause::Code, false), (LinkDropCause::Tlb, false)]),
+            None
+        );
+        assert_eq!(
+            LinkDropCause::single(&[(LinkDropCause::Code, false), (LinkDropCause::Tlb, true)]),
+            Some(LinkDropCause::Tlb)
+        );
+        assert_eq!(
+            LinkDropCause::single(&[(LinkDropCause::Mode, true), (LinkDropCause::Step, true)]),
+            None
+        );
+    }
+
+    #[test]
+    fn chain_work_counters_accumulate_and_round_trip_census_records() {
+        let mut a = ChainWorkCounters::default();
+        a.record_table_hits(17);
+        a.record_table_misses(3);
+        a.record_link_written();
+        a.record_link_drop(Some(LinkDropCause::Tlb));
+        a.record_link_drop(None);
+
+        let mut b = ChainWorkCounters::default();
+        b.record_table_hits(5);
+        b.record_table_misses(2);
+        b.record_link_written();
+        b.record_link_written();
+        b.record_link_drop(Some(LinkDropCause::Mode));
+        b.record_link_drop(Some(LinkDropCause::Tlb));
+
+        a.accumulate(b);
+        assert_eq!(a.table_hits(), 22);
+        assert_eq!(a.table_misses(), 5);
+        assert_eq!(a.links_written(), 3);
+        assert_eq!(a.link_drops(), 4);
+        assert_eq!(a.link_drops_for(LinkDropCause::Tlb), 2);
+        assert_eq!(a.link_drops_for(LinkDropCause::Mode), 1);
+        assert_eq!(a.link_drops_for(LinkDropCause::Step), 0);
+
+        let census = SlowPathCensus::<Probe>::classes_only();
+        let work = a.work_entries();
+        let text = alloc::format!(
+            "{}",
+            CensusRecords {
+                isa: "x86",
+                vcpu: 0,
+                census: &census,
+                work: &work,
+                describe: None,
+            }
+        );
+        let parsed: Vec<_> = text
+            .lines()
+            .map(|line| Record::parse(line).unwrap())
+            .collect();
+        assert_eq!(parsed.len(), ChainWorkCounters::WORK_COUNT);
+        assert!(parsed.iter().any(|r| {
+            r.entry
+                == RecordEntry::Work {
+                    name: "link_drops{tlb}",
+                    count: 2,
+                }
+        }));
+        assert!(parsed.iter().any(|r| {
+            r.entry
+                == RecordEntry::Work {
+                    name: "table_hits",
+                    count: 22,
+                }
+        }));
     }
 }

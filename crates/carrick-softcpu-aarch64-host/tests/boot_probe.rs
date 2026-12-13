@@ -592,7 +592,31 @@ fn indirect_call_and_direct_back_edge_share_a_resident_chain() {
             assert_same_execution(before, &report);
             assert_eq!(&cpu, state);
             assert!(report.work.dispatches <= 4 + (2 * ITERATIONS).div_ceil(CHAIN_QUANTUM));
+            assert_eq!(
+                report.work.chain.table_hits(),
+                report.work.executed_blocks - report.work.dispatches,
+                "every chained block edge is a target-table hit"
+            );
+            assert_eq!(
+                report.work.chain.table_misses(),
+                1,
+                "only the initial cold indirect call to CALLEE misses the table"
+            );
+            assert_eq!(
+                report.work.chain.links_written(),
+                2,
+                "CALLER and CALLEE are each linked once"
+            );
+            assert_eq!(
+                report.work.chain.link_drops(),
+                1,
+                "only the end-of-run unlink drops occupied records"
+            );
         } else {
+            assert_eq!(report.work.chain.table_hits(), 0);
+            assert_eq!(report.work.chain.table_misses(), 0);
+            assert_eq!(report.work.chain.links_written(), 0);
+            assert_eq!(report.work.chain.link_drops(), 0);
             previous = Some((report, cpu));
         }
     }
@@ -639,6 +663,16 @@ fn guest_store_unlinks_a_chained_to_code_frame() {
         memory.code_generation(FrameGpa::new(TARGET & !(PAGE - 1))),
         Some(CodeGeneration(2))
     );
+    assert_eq!(
+        report
+            .work
+            .chain
+            .link_drops_for(carrick_softcpu_aarch64::slow_path::LinkDropCause::Code),
+        1,
+        "guest store to TARGET's code frame must attribute one code link drop"
+    );
+    assert!(report.work.chain.link_drops() >= 1);
+    assert!(report.work.chain.links_written() >= 2);
 }
 
 struct RequestAtLaunch<'a> {
@@ -655,12 +689,12 @@ impl ExecuteBlock for RequestAtLaunch<'_> {
         true
     }
 
-    fn link_block(&mut self, resident: &std::sync::Arc<ResidentBlock<HostCode>>) {
-        self.inner.link_block(resident);
+    fn link_block(&mut self, resident: &std::sync::Arc<ResidentBlock<HostCode>>) -> bool {
+        self.inner.link_block(resident)
     }
 
-    fn unlink(&mut self, frame: Option<FrameGpa>) {
-        self.inner.unlink(frame);
+    fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
+        self.inner.unlink(frame)
     }
 
     fn prepare(&mut self, block: &TranslatedBlock) -> Result<HostCode, String> {

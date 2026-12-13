@@ -3487,17 +3487,20 @@ impl<X: ExecuteBlock> Drop for SoftAarch64Vcpu<X> {
         // names (#3935), as a dropped soft x86 vCPU's does.
         if let Some(code) = &self.code {
             let work = self.work;
+            let chain = work.chain.work_entries();
+            let mut counters =
+                [("", 0u64); 5 + carrick_softmmu::slow_path::ChainWorkCounters::WORK_COUNT];
+            counters[0] = ("retired_instructions", work.retired_instructions);
+            counters[1] = ("blocks", work.executed_blocks);
+            counters[2] = ("dispatches", work.dispatches);
+            counters[3] = ("memory_exits", work.memory_exits);
+            counters[4] = ("decoded_blocks", work.decoded_blocks);
+            counters[5..].copy_from_slice(&chain);
             let records = carrick_softmmu::slow_path::CensusRecords {
                 isa: "a64",
                 vcpu: self.seat_lease.as_ref().map_or(0, |(slot, _)| *slot as u64),
                 census: code.memory_exit_census(),
-                work: &[
-                    ("retired_instructions", work.retired_instructions),
-                    ("blocks", work.executed_blocks),
-                    ("dispatches", work.dispatches),
-                    ("memory_exits", work.memory_exits),
-                    ("decoded_blocks", work.decoded_blocks),
-                ],
+                work: &counters,
                 describe: None,
             };
             // A census the host cannot write is lost, never a guest error.

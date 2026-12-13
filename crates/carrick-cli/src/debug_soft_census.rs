@@ -15,13 +15,17 @@
 //! empty Go `main`): what remains is the row's steady state.
 //!
 //! **Gate.** `--max-class-share <percent>` exits non-zero when any class
-//! passes that share of the work counter, naming it, so a new hot slow path
-//! is reported rather than discovered.
+//! passes that share of the work counter, `--max-work-share <counter>=<pct>`
+//! checks a work counter (or `<a-b>` difference) as a share of `blocks`, and
+//! `--max-work-count <counter>=<n>` checks an absolute work-counter bound
+//! (#3863). `--report-only` prints the gate verdict and per-check results in
+//! the JSON output without failing the command.
 
 use anyhow::{Context, Result, bail, ensure};
 use carrick_softcpu_aarch64::slow_path::{Privilege, Record, RecordEntry, RecordError};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 /// Sites printed per ISA.
@@ -205,6 +209,106 @@ fn report(isa: &str, census: &IsaCensus) -> Value {
     })
 }
 
+/// A work counter or counter difference (`<a-b>`) evaluated by a census gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkMetric {
+    Counter(String),
+    Diff { minuend: String, subtrahend: String },
+}
+
+impl fmt::Display for WorkMetric {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Counter(name) => f.write_str(name),
+            Self::Diff {
+                minuend,
+                subtrahend,
+            } => write!(f, "{minuend}-{subtrahend}"),
+        }
+    }
+}
+
+impl WorkMetric {
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        if text.is_empty() || text.chars().any(char::is_whitespace) {
+            return Err(format!("invalid work counter '{text}'"));
+        }
+        let mut parts = text.split('-');
+        let first = parts.next().unwrap_or("");
+        match (parts.next(), parts.next()) {
+            (None, _) => Ok(Self::Counter(first.to_owned())),
+            (Some(second), None) if !first.is_empty() && !second.is_empty() => Ok(Self::Diff {
+                minuend: first.to_owned(),
+                subtrahend: second.to_owned(),
+            }),
+            _ => Err(format!(
+                "invalid work metric '{text}': expected <counter> or <counter>-<counter>"
+            )),
+        }
+    }
+
+    fn evaluate(&self, work: &BTreeMap<String, u64>) -> std::result::Result<u64, String> {
+        match self {
+            Self::Counter(name) => work
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("{name} missing")),
+            Self::Diff {
+                minuend,
+                subtrahend,
+            } => {
+                let a = work
+                    .get(minuend)
+                    .copied()
+                    .ok_or_else(|| format!("{minuend} missing"))?;
+                let b = work
+                    .get(subtrahend)
+                    .copied()
+                    .ok_or_else(|| format!("{subtrahend} missing"))?;
+                a.checked_sub(b)
+                    .ok_or_else(|| format!("{minuend}-{subtrahend} underflow ({a} < {b})"))
+            }
+        }
+    }
+}
+
+/// A `--max-work-share <counter>=<pct>` bound against `blocks`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WorkShareBound {
+    pub(crate) metric: WorkMetric,
+    pub(crate) max_pct: f64,
+}
+
+/// A `--max-work-count <counter>=<n>` absolute count bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkCountBound {
+    pub(crate) metric: WorkMetric,
+    pub(crate) max_count: u64,
+}
+
+/// Gate options for `carrick debug soft-census`.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SoftCensusGate {
+    pub(crate) max_class_share: Option<f64>,
+    pub(crate) max_work_share: Vec<WorkShareBound>,
+    pub(crate) max_work_count: Vec<WorkCountBound>,
+    pub(crate) report_only: bool,
+}
+
+impl SoftCensusGate {
+    fn is_active(&self) -> bool {
+        self.max_class_share.is_some()
+            || !self.max_work_share.is_empty()
+            || !self.max_work_count.is_empty()
+            || self.report_only
+    }
+}
+
+struct GateEvaluation {
+    checks: Vec<Value>,
+    failures: Vec<String>,
+}
+
 /// Classes whose share passes `max_pct`, as `isa/privilege/class=share%`.
 fn over_budget(by_isa: &BTreeMap<String, IsaCensus>, max_pct: f64) -> Vec<String> {
     let mut out = Vec::new();
@@ -231,6 +335,128 @@ fn over_budget(by_isa: &BTreeMap<String, IsaCensus>, max_pct: f64) -> Vec<String
     out
 }
 
+fn evaluate_gate(by_isa: &BTreeMap<String, IsaCensus>, gate: &SoftCensusGate) -> GateEvaluation {
+    let mut checks = Vec::new();
+    let mut failures = Vec::new();
+
+    if let Some(max_pct) = gate.max_class_share {
+        for failure in over_budget(by_isa, max_pct) {
+            checks.push(json!({
+                "kind": "class_share",
+                "bound_pct": max_pct,
+                "verdict": "red",
+                "detail": failure,
+            }));
+            failures.push(failure);
+        }
+    }
+
+    for (isa, census) in by_isa {
+        let blocks = census.work.get("blocks").copied().filter(|&v| v != 0);
+        for bound in &gate.max_work_share {
+            let metric = bound.metric.to_string();
+            match bound.metric.evaluate(&census.work) {
+                Err(reason) => {
+                    let detail = format!("{isa}/{reason}");
+                    checks.push(json!({
+                        "isa": isa,
+                        "kind": "work_share",
+                        "metric": metric,
+                        "denominator": "blocks",
+                        "observed_pct": Value::Null,
+                        "bound_pct": bound.max_pct,
+                        "verdict": "red",
+                        "detail": detail,
+                    }));
+                    failures.push(detail);
+                }
+                Ok(value) => match blocks {
+                    None => {
+                        let detail = format!("{isa}/{metric}={value} without blocks");
+                        checks.push(json!({
+                            "isa": isa,
+                            "kind": "work_share",
+                            "metric": metric,
+                            "denominator": "blocks",
+                            "count": value,
+                            "observed_pct": Value::Null,
+                            "bound_pct": bound.max_pct,
+                            "verdict": "red",
+                            "detail": detail,
+                        }));
+                        failures.push(detail);
+                    }
+                    Some(total) => {
+                        let pct = value as f64 * 100.0 / total as f64;
+                        let red = pct > bound.max_pct;
+                        let detail = if red {
+                            format!("{isa}/{metric}={pct:.3}% > {}%", bound.max_pct)
+                        } else {
+                            format!("{isa}/{metric}={pct:.3}% <= {}%", bound.max_pct)
+                        };
+                        checks.push(json!({
+                            "isa": isa,
+                            "kind": "work_share",
+                            "metric": metric,
+                            "denominator": "blocks",
+                            "count": value,
+                            "blocks": total,
+                            "observed_pct": pct,
+                            "bound_pct": bound.max_pct,
+                            "verdict": if red { "red" } else { "green" },
+                            "detail": detail,
+                        }));
+                        if red {
+                            failures.push(detail);
+                        }
+                    }
+                },
+            }
+        }
+
+        for bound in &gate.max_work_count {
+            let metric = bound.metric.to_string();
+            match bound.metric.evaluate(&census.work) {
+                Err(reason) => {
+                    let detail = format!("{isa}/{reason}");
+                    checks.push(json!({
+                        "isa": isa,
+                        "kind": "work_count",
+                        "metric": metric,
+                        "observed": Value::Null,
+                        "bound": bound.max_count,
+                        "verdict": "red",
+                        "detail": detail,
+                    }));
+                    failures.push(detail);
+                }
+                Ok(value) => {
+                    let red = value > bound.max_count;
+                    let detail = if red {
+                        format!("{isa}/{metric}={value} > {}", bound.max_count)
+                    } else {
+                        format!("{isa}/{metric}={value} <= {}", bound.max_count)
+                    };
+                    checks.push(json!({
+                        "isa": isa,
+                        "kind": "work_count",
+                        "metric": metric,
+                        "observed": value,
+                        "bound": bound.max_count,
+                        "verdict": if red { "red" } else { "green" },
+                        "detail": detail,
+                    }));
+                    if red {
+                        failures.push(detail);
+                    }
+                }
+            }
+        }
+    }
+
+    GateEvaluation { checks, failures }
+}
+
 /// Parse `--max-class-share`: a finite percent in `0..=100`. `NaN` would
 /// compare below every share and pass any census.
 pub(crate) fn parse_class_share(text: &str) -> std::result::Result<f64, String> {
@@ -242,11 +468,36 @@ pub(crate) fn parse_class_share(text: &str) -> std::result::Result<f64, String> 
     }
 }
 
+/// Parse `--max-work-share <counter>=<pct>` (or `<a-b>=<pct>`).
+pub(crate) fn parse_work_share(text: &str) -> std::result::Result<WorkShareBound, String> {
+    let Some((metric, pct)) = text.split_once('=') else {
+        return Err(format!("expected <counter>=<pct>, got '{text}'"));
+    };
+    Ok(WorkShareBound {
+        metric: WorkMetric::parse(metric)?,
+        max_pct: parse_class_share(pct)?,
+    })
+}
+
+/// Parse `--max-work-count <counter>=<n>` (or `<a-b>=<n>`).
+pub(crate) fn parse_work_count(text: &str) -> std::result::Result<WorkCountBound, String> {
+    let Some((metric, count)) = text.split_once('=') else {
+        return Err(format!("expected <counter>=<n>, got '{text}'"));
+    };
+    let max_count = count
+        .parse::<u64>()
+        .map_err(|e| format!("not a non-negative integer: {e}"))?;
+    Ok(WorkCountBound {
+        metric: WorkMetric::parse(metric)?,
+        max_count,
+    })
+}
+
 /// Run `carrick debug soft-census`.
 pub(crate) fn run(
     inputs: &[PathBuf],
     baseline: Option<&Path>,
-    max_class_share: Option<f64>,
+    gate: &SoftCensusGate,
 ) -> Result<()> {
     ensure!(
         !inputs.is_empty(),
@@ -270,20 +521,30 @@ pub(crate) fn run(
             }
         }
     }
-    let out = json!({
+    let eval = gate.is_active().then(|| evaluate_gate(&by_isa, gate));
+    let mut out = json!({
         "phase": if baseline.is_some() { "steady_state" } else { "whole_run" },
         "isas": by_isa
             .iter()
             .map(|(isa, census)| report(isa, census))
             .collect::<Vec<_>>(),
     });
+    if let Some(eval) = &eval {
+        out["gate"] = json!({
+            "mode": if gate.report_only { "report_only" } else { "enforcing" },
+            "verdict": if eval.failures.is_empty() { "green" } else { "red" },
+            "checks": eval.checks,
+            "failures": eval.failures,
+        });
+    }
     println!("{}", serde_json::to_string_pretty(&out)?);
-    if let Some(max) = max_class_share {
-        let over = over_budget(&by_isa, max);
+    if !gate.report_only
+        && let Some(eval) = eval
+    {
         ensure!(
-            over.is_empty(),
-            "slow-path classes over {max}% of their ISA's work: {}",
-            over.join(", ")
+            eval.failures.is_empty(),
+            "soft-census gate failed: {}",
+            eval.failures.join(", ")
         );
     }
     Ok(())
@@ -392,5 +653,124 @@ SOFTCENSUS1|isa=a64|vcpu=0|site|user|inline_read_miss|0x4000|0xf9400022|50
         for bad in ["NaN", "-1", "inf", "101", "x"] {
             assert!(parse_class_share(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn work_share_and_count_parsers_accept_counters_and_diffs_and_reject_malformed() {
+        assert_eq!(
+            parse_work_share("cflow_resolutions=1.5"),
+            Ok(WorkShareBound {
+                metric: WorkMetric::Counter("cflow_resolutions".into()),
+                max_pct: 1.5,
+            })
+        );
+        assert_eq!(
+            parse_work_count("link_drops-link_drops{tlb}=100"),
+            Ok(WorkCountBound {
+                metric: WorkMetric::Diff {
+                    minuend: "link_drops".into(),
+                    subtrahend: "link_drops{tlb}".into(),
+                },
+                max_count: 100,
+            })
+        );
+        for bad in [
+            "cflow_resolutions",
+            "=1",
+            "cflow_resolutions=NaN",
+            "cflow_resolutions=-1",
+            "cflow_resolutions=101",
+            "a-b-c=1",
+            "a-=1",
+            "-b=1",
+            "a b=1",
+        ] {
+            assert!(parse_work_share(bad).is_err(), "{bad}");
+        }
+        for bad in ["link_drops", "link_drops=-1", "link_drops=1.5", "=10"] {
+            assert!(parse_work_count(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn work_share_and_count_gates_enforce_bounds_diffs_and_missing_counters() {
+        let by_isa = parsed(
+            "SOFTCENSUS1|isa=x86|vcpu=0|work|blocks|1000\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|cflow_resolutions|50\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|dispatches|40\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|link_drops|300\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|link_drops{tlb}|250\n",
+        );
+        let pass_gate = SoftCensusGate {
+            max_work_share: vec![
+                parse_work_share("cflow_resolutions=5").unwrap(),
+                parse_work_share("dispatches=5").unwrap(),
+            ],
+            max_work_count: vec![
+                parse_work_count("link_drops=300").unwrap(),
+                parse_work_count("link_drops-link_drops{tlb}=50").unwrap(),
+            ],
+            ..SoftCensusGate::default()
+        };
+        let eval = evaluate_gate(&by_isa, &pass_gate);
+        assert!(eval.failures.is_empty(), "{:?}", eval.failures);
+        assert_eq!(eval.checks.len(), 4);
+        assert!(eval.checks.iter().all(|c| c["verdict"] == "green"));
+
+        let fail_gate = SoftCensusGate {
+            max_work_share: vec![
+                parse_work_share("cflow_resolutions=1").unwrap(),
+                parse_work_share("missing_counter=10").unwrap(),
+            ],
+            max_work_count: vec![
+                parse_work_count("link_drops-link_drops{tlb}=49").unwrap(),
+                parse_work_count("link_drops{tlb}-link_drops=0").unwrap(),
+            ],
+            ..SoftCensusGate::default()
+        };
+        let eval = evaluate_gate(&by_isa, &fail_gate);
+        assert_eq!(
+            eval.failures,
+            [
+                "x86/cflow_resolutions=5.000% > 1%",
+                "x86/missing_counter missing",
+                "x86/link_drops-link_drops{tlb}=50 > 49",
+                "x86/link_drops{tlb}-link_drops underflow (250 < 300)",
+            ]
+        );
+    }
+
+    #[test]
+    fn work_share_without_blocks_fails_closed() {
+        let by_isa = parsed(
+            "SOFTCENSUS1|isa=x86|vcpu=0|work|blocks|0\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|cflow_resolutions|0\n",
+        );
+        let gate = SoftCensusGate {
+            max_work_share: vec![parse_work_share("cflow_resolutions=100").unwrap()],
+            ..SoftCensusGate::default()
+        };
+        let eval = evaluate_gate(&by_isa, &gate);
+        assert_eq!(eval.failures, ["x86/cflow_resolutions=0 without blocks"]);
+    }
+
+    #[test]
+    fn report_only_exits_ok_even_when_verdict_is_red() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("census.records");
+        std::fs::write(
+            &file,
+            "SOFTCENSUS1|isa=x86|vcpu=0|work|blocks|1000\n\
+             SOFTCENSUS1|isa=x86|vcpu=0|work|cflow_resolutions|500\n",
+        )
+        .unwrap();
+        let mut gate = SoftCensusGate {
+            max_work_share: vec![parse_work_share("cflow_resolutions=1").unwrap()],
+            report_only: true,
+            ..SoftCensusGate::default()
+        };
+        assert!(run(std::slice::from_ref(&file), None, &gate).is_ok());
+        gate.report_only = false;
+        assert!(run(&[file], None, &gate).is_err());
     }
 }

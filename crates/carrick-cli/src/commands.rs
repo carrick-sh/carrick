@@ -919,7 +919,19 @@ pub(crate) fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 inputs,
                 baseline,
                 max_class_share,
-            } => crate::debug_soft_census::run(&inputs, baseline.as_deref(), max_class_share)?,
+                max_work_share,
+                max_work_count,
+                report_only,
+            } => crate::debug_soft_census::run(
+                &inputs,
+                baseline.as_deref(),
+                &crate::debug_soft_census::SoftCensusGate {
+                    max_class_share,
+                    max_work_share,
+                    max_work_count,
+                    report_only,
+                },
+            )?,
             DebugCommand::ExecStampCensus { input, workload_ns } => {
                 crate::debug_exec_stamps::run_exec_stamp_census(&input, workload_ns)?
             }

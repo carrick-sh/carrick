@@ -4,6 +4,7 @@ use carrick_softmmu::block_cache::{
     BlockCache, BlockLink, ChainSlot, ChainSlots, CodeBytes, ResidencyBudget, ResidencyCensus,
     ResidentBlocks,
 };
+use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
 use iced_x86::{Instruction, Mnemonic};
 
@@ -174,7 +175,7 @@ pub struct SoftCpu {
     chain_next_rip: u64,
     chain_links: bool,
     linked_entries: u64,
-    cflow_resolutions: u64,
+    cflow: CflowCounters,
     last_exit_plain: bool,
     gateway_ready: bool,
     /// In-JIT chaining (#3863): the link words, the ones linked since the
@@ -189,9 +190,35 @@ pub struct SoftCpu {
     chained_blocks: u64,
     chained_total: u64,
     dispatches: u64,
-    chain_unlinks: u64,
+    chain_work: ChainWorkCounters,
+    ras_hits: u64,
+    ras_misses: u64,
+    stepping_launches: u64,
+    predictor_set_evictions: u64,
     pub max_block_insns: usize,
     pub max_block_span: usize,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CflowCounters {
+    resolutions: u64,
+    returns: u64,
+    indirect_jumps: u64,
+    indirect_calls: u64,
+}
+
+impl CflowCounters {
+    fn record(&mut self, kind: crate::decode::CflowKind) {
+        self.resolutions += 1;
+        match kind {
+            crate::decode::CflowKind::Return { .. } => self.returns += 1,
+            crate::decode::CflowKind::IndirectJump => self.indirect_jumps += 1,
+            crate::decode::CflowKind::IndirectCall { .. } => self.indirect_calls += 1,
+            crate::decode::CflowKind::DirectJump { .. }
+            | crate::decode::CflowKind::ConditionalBranch { .. }
+            | crate::decode::CflowKind::DirectCall { .. } => {}
+        }
+    }
 }
 
 /// Scoped mutable view of architectural state on a [`RunningCpu`] that
@@ -414,7 +441,7 @@ impl SoftCpu {
             chain_next_rip: 0,
             chain_links: true,
             linked_entries: 0,
-            cflow_resolutions: 0,
+            cflow: CflowCounters::default(),
             last_exit_plain: false,
             gateway_ready: false,
             chain_slots,
@@ -425,7 +452,11 @@ impl SoftCpu {
             chained_blocks: 0,
             chained_total: 0,
             dispatches: 0,
-            chain_unlinks: 0,
+            chain_work: ChainWorkCounters::default(),
+            ras_hits: 0,
+            ras_misses: 0,
+            stepping_launches: 0,
+            predictor_set_evictions: 0,
             max_block_insns: 64,
             max_block_span: 4096,
         })
@@ -545,7 +576,79 @@ impl SoftCpu {
     /// resolves inside its translated block and is not counted.
     #[must_use]
     pub fn cflow_resolution_count(&self) -> u64 {
-        self.cflow_resolutions
+        self.cflow.resolutions
+    }
+
+    /// Resolver exits for `RET` / `RET imm16`.
+    #[must_use]
+    pub fn cflow_return_count(&self) -> u64 {
+        self.cflow.returns
+    }
+
+    /// Resolver exits for indirect `JMP r/m64`.
+    #[must_use]
+    pub fn cflow_indirect_jump_count(&self) -> u64 {
+        self.cflow.indirect_jumps
+    }
+
+    /// Resolver exits for indirect `CALL r/m64`.
+    #[must_use]
+    pub fn cflow_indirect_call_count(&self) -> u64 {
+        self.cflow.indirect_calls
+    }
+
+    /// Return-address-stack hits taken inside translated code.
+    #[must_use]
+    pub fn ras_hit_count(&self) -> u64 {
+        self.ras_hits
+    }
+
+    /// Return-address-stack misses leaving translated code.
+    #[must_use]
+    pub fn ras_miss_count(&self) -> u64 {
+        self.ras_misses
+    }
+
+    /// Dispatcher launches that entered with the stepping bit (`limits.2`) set.
+    #[must_use]
+    pub fn stepping_launch_count(&self) -> u64 {
+        self.stepping_launches
+    }
+
+    /// Predictor-set evictions when more than four mode keys are active.
+    #[must_use]
+    pub fn predictor_set_eviction_count(&self) -> u64 {
+        self.predictor_set_evictions
+    }
+
+    /// Shared chaining and target-table work counters (#3863).
+    #[must_use]
+    pub fn chain_work(&self) -> ChainWorkCounters {
+        self.chain_work
+    }
+
+    /// All x86 work counters in [`carrick_softmmu::slow_path::CensusRecords`] order.
+    #[must_use]
+    pub fn census_work(&self) -> [(&'static str, u64); 11 + ChainWorkCounters::WORK_COUNT] {
+        let chain = self.chain_work.work_entries();
+        let mut out = [("", 0u64); 11 + ChainWorkCounters::WORK_COUNT];
+        out[0] = ("blocks", self.dispatches + self.chained_total);
+        out[1] = ("dispatches", self.dispatches);
+        out[2] = ("cflow_resolutions", self.cflow.resolutions);
+        out[3] = ("translations", self.translations);
+        out[4] = ("cflow_returns", self.cflow.returns);
+        out[5] = ("cflow_indirect_jumps", self.cflow.indirect_jumps);
+        out[6] = ("cflow_indirect_calls", self.cflow.indirect_calls);
+        out[7] = ("ras_hits", self.ras_hits);
+        out[8] = ("ras_misses", self.ras_misses);
+        out[9] = ("stepping_launches", self.stepping_launches);
+        out[10] = ("predictor_set_evictions", self.predictor_set_evictions);
+        let mut i = 0;
+        while i < ChainWorkCounters::WORK_COUNT {
+            out[11 + i] = chain[i];
+            i += 1;
+        }
+        out
     }
 
     /// Instructions that left translated code for the complex-step helper.
@@ -567,7 +670,8 @@ impl SoftCpu {
     pub fn set_jit_chaining(&mut self, enabled: bool) {
         self.jit_chaining = enabled;
         self.chain_site = None;
-        self.unlink_all_chains();
+        let cause = (!enabled).then_some(LinkDropCause::Off);
+        self.unlink_all_chains(cause);
     }
 
     /// Block entries made by the dispatcher (the slow path). A launch that
@@ -588,7 +692,13 @@ impl SoftCpu {
     /// moved (a code write, a TLB flush, a mode or root change).
     #[must_use]
     pub fn chain_unlink_count(&self) -> u64 {
-        self.chain_unlinks
+        self.chain_work.link_drops()
+    }
+
+    /// Times the dispatcher newly wrote an in-JIT link word or table record.
+    #[must_use]
+    pub fn links_written_count(&self) -> u64 {
+        self.chain_work.links_written()
     }
 
     /// Link words that currently name a successor's entry.
@@ -611,9 +721,9 @@ impl SoftCpu {
         core::mem::take(&mut self.chained_blocks)
     }
 
-    fn unlink_all_chains(&mut self) {
+    fn unlink_all_chains(&mut self, cause: Option<LinkDropCause>) {
         if !self.chain_linked.is_empty() {
-            self.chain_unlinks += 1;
+            self.chain_work.record_link_drop(cause);
         }
         for slot in self.chain_linked.drain(..) {
             self.chain_slots.unlink(slot);
@@ -627,7 +737,7 @@ impl SoftCpu {
     fn invalidate_translated_blocks(&mut self) {
         self.chain_site = None;
         self.chain_pred = BlockLink::NONE;
-        self.unlink_all_chains();
+        self.unlink_all_chains(None);
         self.chain_generation = None;
         self.blocks.clear();
     }
@@ -665,7 +775,7 @@ impl SoftCpu {
             ctx: &mut self.ctx,
             cpuid: &*self.cpuid,
             last_exit_plain: &mut self.last_exit_plain,
-            cflow_resolutions: &mut self.cflow_resolutions,
+            cflow: &mut self.cflow,
         }
     }
 
@@ -773,10 +883,15 @@ impl SoftCpu {
                 || (self.ctx.dr[7] & 0xff) != 0
                 || (self.ctx.cr0 & 0xc) != 0,
         );
+        if limits.2 {
+            self.stepping_launches += 1;
+        }
         // Re-authenticate execute permission and physical identity through the live
         // TLB. Retirement/shootdown invalidates that TLB; writes/clears bump the
         // domain's code_epoch. No guest pointer or mapping authority is cached here.
         let domain_code_epoch = self.ctx.seat.code_epoch();
+        let tlb_flush_generation = self.ctx.tlb.flush_generation();
+        let tlb_tag_bits = self.ctx.tlb_tag_bits;
         // The in-JIT links' generation check (#3863). The dispatcher is the
         // only place links are made, and it validates the block it links to
         // below, under this generation. Whatever that validation reads is in
@@ -785,14 +900,32 @@ impl SoftCpu {
         let chainable = self.jit_chaining && !limits.2 && domain_code_epoch != 0;
         let generation = (
             domain_code_epoch,
-            self.ctx.tlb.flush_generation(),
-            self.ctx.tlb_tag_bits,
+            tlb_flush_generation,
+            tlb_tag_bits,
             max_i,
             max_s,
         );
         let same_generation = self.chain_generation == Some(generation);
         if !same_generation || !chainable {
-            self.unlink_all_chains();
+            let cause = if !self.jit_chaining || domain_code_epoch == 0 {
+                Some(LinkDropCause::Off)
+            } else if let Some((prev_code, prev_tlb, prev_mode, prev_max_i, prev_max_s)) =
+                self.chain_generation
+            {
+                LinkDropCause::single(&[
+                    (LinkDropCause::Code, prev_code != domain_code_epoch),
+                    (LinkDropCause::Tlb, prev_tlb != tlb_flush_generation),
+                    (LinkDropCause::Mode, prev_mode != tlb_tag_bits),
+                    (
+                        LinkDropCause::Limits,
+                        (prev_max_i, prev_max_s) != (max_i, max_s),
+                    ),
+                    (LinkDropCause::Step, limits.2),
+                ])
+            } else {
+                None
+            };
+            self.unlink_all_chains(cause);
             self.chain_generation = Some(generation);
         }
         // An exit taken under another generation is not linked: its block
@@ -949,6 +1082,7 @@ impl SoftCpu {
         {
             if newly {
                 self.chain_linked.push(slot);
+                self.chain_work.record_link_written();
             }
             let mut incoming = chain.incoming.borrow_mut();
             if !incoming.contains(&slot) {
@@ -978,7 +1112,7 @@ impl SoftCpu {
             ctx: &mut self.ctx,
             cpuid: &*self.cpuid,
             last_exit_plain: &mut self.last_exit_plain,
-            cflow_resolutions: &mut self.cflow_resolutions,
+            cflow: &mut self.cflow,
         };
         let launched = engine.launch_block_at(&block.plan, prepared, mem, block.entry);
         // Chained blocks are counted before anything reads a counter.
@@ -1088,7 +1222,7 @@ struct Engine<'a> {
     ctx: &'a mut SoftCpuContext,
     cpuid: &'a dyn CpuidAuthority,
     last_exit_plain: &'a mut bool,
-    cflow_resolutions: &'a mut u64,
+    cflow: &'a mut CflowCounters,
 }
 
 impl Engine<'_> {
@@ -1183,7 +1317,7 @@ impl Engine<'_> {
             }
             EXIT_REASON_CFLOW => match &planned.exit {
                 BlockExit::ControlFlow { va, kind, raw, .. } => {
-                    *self.cflow_resolutions += 1;
+                    self.cflow.record(*kind);
                     match resolve_cflow(raw, *va, *kind, self.ctx, mem) {
                         Ok(target) => {
                             *self.last_exit_plain = true;

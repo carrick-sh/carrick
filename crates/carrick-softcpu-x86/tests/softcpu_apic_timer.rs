@@ -4353,3 +4353,208 @@ fn a_tpr_write_inside_a_chained_loop_is_followed_by_the_interrupt_it_unmasks() {
         "the handler runs right after the block that lowered TPR"
     );
 }
+
+/// #3863 slice 1: resolver exits split by kind (`cflow_returns`,
+/// `cflow_indirect_jumps`, `cflow_indirect_calls`) with distinct counts
+/// through the production `SoftMachine` / `SoftCpu` dispatcher.
+#[test]
+fn cflow_resolution_counters_split_returns_indirect_jumps_and_indirect_calls() {
+    // Program layout at CODE_VA:
+    //   0x00: call r8          (ff d0)          -> 2 indirect calls -> 0x20
+    //   0x02: call r8          (ff d0)
+    //   0x04: jmp r9           (41 ff e1)       -> 1 indirect jump -> 0x30
+    //   ...
+    //   0x20: inc rcx; ret     (48 ff c1 c3)    -> 2 returns
+    //   0x30: call +0; ret     -> 3rd return (direct call is not an indirect call)
+    //         actually: call 0x40 (e8 0b 00 00 00); out 0x80, al (e6 80)
+    //   0x40: inc rdx; ret     (48 ff c2 c3)
+    let mut code = vec![0x90u8; 0x50];
+    // 0x00: call r8; call r8; jmp r9
+    code[0x00..0x09].copy_from_slice(&[
+        0x41, 0xff, 0xd0, // call r8
+        0x41, 0xff, 0xd0, // call r8
+        0x41, 0xff, 0xe1, // jmp r9
+    ]);
+    // 0x20: inc rcx; ret
+    code[0x20..0x24].copy_from_slice(&[0x48, 0xff, 0xc1, 0xc3]);
+    // 0x30: call 0x40 (rel32 = 0x40 - 0x35 = 0x0b); out 0x80, al
+    code[0x30..0x37].copy_from_slice(&[0xe8, 0x0b, 0x00, 0x00, 0x00, 0xe6, 0x80]);
+    // 0x40: inc rdx; ret
+    code[0x40..0x44].copy_from_slice(&[0x48, 0xff, 0xc2, 0xc3]);
+
+    let (mut machine, _, _) = setup_apic_machine(0, &code);
+    machine.context_mut().gpr[reg::R8] = CODE_VA + 0x20;
+    machine.context_mut().gpr[reg::R9] = CODE_VA + 0x30;
+    let launch = machine
+        .running()
+        .run_chain(64, &|| false, |_, _| {})
+        .unwrap();
+    assert!(
+        matches!(launch.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
+        "{launch:?}"
+    );
+    assert_eq!(machine.context().gpr[reg::RCX], 2);
+    assert_eq!(machine.context().gpr[reg::RDX], 1);
+    let cpu = machine.cpu();
+    assert_eq!(cpu.cflow_indirect_call_count(), 2);
+    assert_eq!(cpu.cflow_indirect_jump_count(), 1);
+    assert_eq!(cpu.cflow_return_count(), 3);
+    assert_eq!(cpu.cflow_resolution_count(), 6);
+    let work: std::collections::BTreeMap<_, _> = cpu.census_work().into_iter().collect();
+    assert_eq!(work["cflow_indirect_calls"], 2);
+    assert_eq!(work["cflow_indirect_jumps"], 1);
+    assert_eq!(work["cflow_returns"], 3);
+    assert_eq!(work["cflow_resolutions"], 6);
+}
+
+/// #3863 slice 1: `links_written`, `stepping_launches`, and single-cause
+/// `link_drops` attribution (`code`, `tlb`, `limits`, `mode`, `step`, `off`,
+/// and multi-cause unattributed) through the production `SoftMachine` entry.
+#[test]
+fn chain_work_counters_attribute_links_written_drops_by_cause_and_stepping() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    let warm = |machine: &mut SoftMachine<ApicTestMemory>| {
+        let before = machine.cpu().links_written_count();
+        let launch = machine
+            .running()
+            .run_chain(8, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!((launch.blocks, launch.exit), (8, None));
+        assert!(machine.cpu().chain_link_count() >= 1);
+        assert!(
+            machine.cpu().links_written_count() > before,
+            "re-warming must write at least one link"
+        );
+    };
+
+    let mut machine = spinning_machine();
+    warm(&mut machine);
+    assert_eq!(machine.cpu().links_written_count(), 1);
+    assert_eq!(machine.cpu().chain_unlink_count(), 0);
+    assert_eq!(machine.cpu().stepping_launch_count(), 0);
+
+    // 1. TLB-only drop: flush TLB, re-warm.
+    machine.context_mut().flush_tlb();
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 1);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Tlb),
+        1
+    );
+    assert_eq!(machine.cpu().links_written_count(), 2);
+
+    // 2. Limits-only drop: change max_block_insns, re-warm.
+    machine.cpu_mut().max_block_insns = 32;
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 2);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Limits),
+        1
+    );
+    assert_eq!(machine.cpu().links_written_count(), 3);
+
+    // 3. Mode-only drop: flip AC in RFLAGS (with SMAP/AC tracked in tlb_tag_bits).
+    machine.context_mut().rflags ^= 1 << 18;
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 3);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Mode),
+        1
+    );
+    assert_eq!(machine.cpu().links_written_count(), 4);
+
+    // 4. Step-only drop + stepping_launches: set RF=1 for one stepping launch.
+    machine.context_mut().rflags |= 1 << 16;
+    let stepped = machine
+        .running()
+        .run_chain(1, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(stepped.blocks, 1);
+    assert_eq!(machine.cpu().stepping_launch_count(), 1);
+    assert_eq!(machine.cpu().chain_unlink_count(), 4);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Step),
+        1
+    );
+    // Re-warm after RF cleared (RIP is mid-loop at `jmp`, so both `jmp -> top`
+    // and `top -> top` are linked).
+    warm(&mut machine);
+
+    // 5. Multi-cause drop (mode + step simultaneously, like IRETQ with RF=1):
+    // increments link_drops total, but neither mode nor step alone.
+    machine.context_mut().rflags ^= 1 << 18;
+    machine.context_mut().rflags |= 1 << 16;
+    let stepped2 = machine
+        .running()
+        .run_chain(1, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(stepped2.blocks, 1);
+    assert_eq!(machine.cpu().stepping_launch_count(), 2);
+    assert_eq!(machine.cpu().chain_unlink_count(), 5);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Mode),
+        1,
+        "multi-cause drop must not attribute to mode alone"
+    );
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Step),
+        1,
+        "multi-cause drop must not attribute to step alone"
+    );
+    warm(&mut machine);
+
+    // 6. Code-only drop: commit a write to the code page, re-warm.
+    let code_gpa = Pml4Lookup::code_gpa(&machine);
+    machine
+        .mem_mut()
+        .write_gpa(code_gpa, &[0x48, 0xff, 0xc1, 0xeb, 0xfb]);
+    warm(&mut machine);
+    assert_eq!(machine.cpu().chain_unlink_count(), 6);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Code),
+        1
+    );
+
+    // 7. Off drop: disable chaining while a link is live -> link_drops{off} == 1;
+    // disabling again with no live links must not double-count.
+    machine.cpu_mut().set_jit_chaining(false);
+    assert_eq!(machine.cpu().chain_unlink_count(), 7);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Off),
+        1
+    );
+    machine.cpu_mut().set_jit_chaining(false);
+    assert_eq!(machine.cpu().chain_unlink_count(), 7);
+    assert_eq!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Off),
+        1
+    );
+}
