@@ -2798,6 +2798,12 @@ fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
             }
         );
         assert!(entry.take_run_failure().is_none());
+        // The leader's own lane consumed the fold's marker in either window:
+        // none outlives the member to misclassify a reused record's row.
+        assert!(
+            fixture.registry.state.lock().folded.is_empty(),
+            "{fold:?}: a fold marker outlived the retired leader"
+        );
         mm
     };
 
