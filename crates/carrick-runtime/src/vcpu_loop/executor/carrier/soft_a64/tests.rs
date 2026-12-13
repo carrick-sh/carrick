@@ -641,6 +641,7 @@ fn run_root_pool(elf: &[u8]) -> (PoolCompletion, Result<(), String>, KernelConte
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
                 capabilities,
                 Arc::default(),
+                None,
             ))
         },
     )
@@ -746,8 +747,9 @@ fn soft_a64_native_root_reports_its_death_signal() {
         .map(|path| std::fs::read(path).expect("read the production EL1 image"));
     config.el1_elf_override = el1.as_deref();
     config.max_syscalls = 128;
-    let (run, _, terminal) = super::execute_root(&config, super::RootDriverStop::default(), None)
-        .expect("run self-killing soft A64 root");
+    let (run, _, terminal) =
+        super::execute_root(&config, super::RootDriverStop::default(), None, None)
+            .expect("run self-killing soft A64 root");
     assert_eq!(
         terminal,
         GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
@@ -810,7 +812,7 @@ fn run_root_stopped_at(
         let stop = super::RootDriverStop { armed: fault };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The run (and the engine it hands back) is dropped in here.
-            super::execute_root(&config, stop, None).map(|(run, _, _)| run.exit_code)
+            super::execute_root(&config, stop, None, None).map(|(run, _, _)| run.exit_code)
         }));
         let _ = done.send(match run {
             Ok(Ok(code)) => RootRun::Exited(code),
@@ -1085,6 +1087,7 @@ fn soft_a64_busy_raw_exit_defers_clear_tid_and_continuation_until_reservation_re
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
                 capabilities,
                 Arc::default(),
+                None,
             ))
         },
     )
@@ -1412,6 +1415,7 @@ fn soft_a64_ipc_handback_route_completes_via_complete_forward_and_preserves_el0_
                 SharedForwardHost::new(Arc::clone(&dispatcher)),
                 capabilities,
                 Arc::default(),
+                None,
             ))
         },
     )
@@ -1594,6 +1598,7 @@ fn native_owner_cancel(
         SharedForwardHost::new(dispatcher),
         capabilities,
         Arc::default(),
+        None,
     ));
     assert!(
         carrick_el1_abi::signal_ingress_host()
