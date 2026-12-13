@@ -6167,6 +6167,14 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
 ///     _lease: std::marker::PhantomData,
 /// };
 /// ```
+/// A valid stopped view is read-only outside its owner; the runtime's issuer
+/// observes it but cannot expose a separate wake authority.
+///
+/// ```compile_fail,E0599
+/// use carrick_x86_cpl0_host::cpl0_boot::StoppedIdleZone;
+/// let stopped: StoppedIdleZone<'static> = panic!();
+/// stopped.owe_reentry_kick();
+/// ```
 pub struct StoppedIdleZone<'lease> {
     slot: SlotId,
     wake: Arc<dyn carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>>,
@@ -6184,13 +6192,6 @@ impl StoppedIdleZone<'_> {
             zone.slot(self.slot).current(),
             zone.installed_space(self.slot),
         )
-    }
-
-    /// Owe the guest scheduler its existing KICK vector before this stopped
-    /// physical peer reenters. The retained sink owns the APIC route on KVM
-    /// and on the soft x86 carrier.
-    pub fn owe_reentry_kick(&self) -> Result<(), TrapError> {
-        deliver_zone_reschedule(self.wake.as_ref(), self.slot, "idle reentry")
     }
 }
 
@@ -6810,7 +6811,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         &mut self,
         armed: &carrick_hal::ArmedKick<M>,
     ) -> Result<CarrierRunExit, TrapError> {
-        self.cpu.run_idle_peer(armed)
+        let exit = self.cpu.run_idle_peer(armed)?;
+        // The stopped physical lease owns this exact retained zone. A host
+        // kick may have stopped the peer before its guest scheduler clears
+        // the switched record. Queue the existing guest KICK vector once
+        // before the shared issuer observes the slot; the issuer alone
+        // decides whether to retain the lease as owed or admit vacancy.
+        let stopped = self.stopped_idle_zone()?;
+        let (_, current, _) = stopped.proof_words();
+        if current.is_some() {
+            deliver_zone_reschedule(stopped.wake.as_ref(), stopped.slot, "idle reentry")?;
+        }
+        Ok(exit)
     }
 
     pub fn audit_unloaded_peer(&self) -> Result<(), TrapError> {

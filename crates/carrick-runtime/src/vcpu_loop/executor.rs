@@ -466,6 +466,11 @@ where
                 );
                 return Err(error);
             }
+            Err(NextError::IdleNoProgress { before, after }) => {
+                return Err(format!(
+                    "physical idle guest exit made no settlement progress: before={before:?} after={after:?}"
+                ));
+            }
         };
         let mut running = match taken {
             Ok(Some(running)) => running,
@@ -1709,6 +1714,10 @@ enum NextError {
     Queue(carrick_kernel::kernel::RunQueueError),
     Fatal(String),
     CarrierClosing,
+    IdleNoProgress {
+        before: IdleSettlementPhase,
+        after: IdleSettlementPhase,
+    },
 }
 
 impl NextError {
@@ -1867,30 +1876,36 @@ fn next_runnable<F: PersistentExecutor>(
             let waited = backend.wait_in_guest();
             backend.disarm_guest_idle();
             drop(idle_wait);
-            let waited = match waited.map_err(NextError::from_idle_error)? {
-                GuestIdleExit::OwedKick => {
-                    // The stopped physical peer retained its guest owner. Its
-                    // zone queued the scheduler vector; enter that same peer
-                    // once under a fresh arm before touching the host run
-                    // queue or loading another task on the occupied slot.
-                    let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
-                    backend
-                        .arm_guest_idle()
-                        .map_err(NextError::from_idle_error)?;
-                    let reentered = backend.wait_in_guest();
-                    backend.disarm_guest_idle();
-                    drop(reentry_wait);
-                    match reentered.map_err(NextError::from_idle_error)? {
-                        GuestIdleExit::OwedKick => {
-                            return Err(NextError::Fatal(
-                                "guest idle peer retained its owner after owed KICK reentry".into(),
-                            ));
-                        }
-                        settled => settled,
+            let mut waited = waited.map_err(NextError::from_idle_error)?;
+            while let GuestIdleExit::OwedKick(owed) = waited {
+                // Keep the exact physical lease. Every turn enters the
+                // guest once, then the issuer reads its stopped words.
+                // No host run-queue probe occurs until the issuer proves
+                // vacancy. The first occupied verdict queued KICK; an
+                // installed-space-only verdict does not queue it again.
+                let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
+                backend
+                    .arm_guest_idle()
+                    .map_err(NextError::from_idle_error)?;
+                let reentered = backend.wait_in_guest();
+                backend.disarm_guest_idle();
+                drop(reentry_wait);
+                waited = reentered.map_err(NextError::from_idle_error)?;
+                match &waited {
+                    GuestIdleExit::OwedKick(next) if !owed.phase().advances_to(next.phase()) => {
+                        return Err(NextError::IdleNoProgress {
+                            before: owed.phase(),
+                            after: next.phase(),
+                        });
+                    }
+                    GuestIdleExit::OwedKick(_) | GuestIdleExit::Idle(_) => {}
+                    _ => {
+                        return Err(NextError::Fatal(
+                            "physical idle guest reentry left before slot settlement".into(),
+                        ));
                     }
                 }
-                settled => settled,
-            };
+            }
             match waited {
                 GuestIdleExit::DeferEntry(wait) => {
                     return wait_for_idle_admission(wait, kick, || {
@@ -1912,7 +1927,7 @@ fn next_runnable<F: PersistentExecutor>(
                     return Ok(None);
                 }
                 GuestIdleExit::Unsupported => {}
-                GuestIdleExit::OwedKick => {
+                GuestIdleExit::OwedKick(_) => {
                     return Err(NextError::Fatal(
                         "physical idle lane leaked an owed KICK past reentry".into(),
                     ));
@@ -1976,7 +1991,7 @@ fn next_runnable<F: PersistentExecutor>(
             Ok(None)
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
-        GuestIdleExit::OwedKick => Err(NextError::Fatal(
+        GuestIdleExit::OwedKick(_) => Err(NextError::Fatal(
             "zone idle lane returned a physical owed KICK".into(),
         )),
     }
