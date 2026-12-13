@@ -5169,10 +5169,14 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             // (`unregister_process`), this one included: the close settled
             // it. A process that is still registered without this row is an
             // index fault.
-            return if state.by_process.contains_key(&(carrier, process)) {
-                MemberUnregister::Inconsistent
-            } else {
+            let closed = !state.by_process.contains_key(&(carrier, process))
+                && !state
+                    .records
+                    .contains_key(&Self::record_key(runtime.zone, record));
+            return if closed {
                 MemberUnregister::GroupClosed
+            } else {
+                MemberUnregister::Inconsistent
             };
         };
         let state = &mut *state;
