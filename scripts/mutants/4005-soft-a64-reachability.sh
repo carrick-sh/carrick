@@ -2,7 +2,10 @@
 # Observe the production soft A64 retirement probe during a real CLI guest run.
 set -euo pipefail
 
-[ -z "$(git status --porcelain)" ] || { echo 'reachability: dirty checkout' >&2; exit 2; }
+git diff --quiet && git diff --cached --quiet || {
+    echo 'reachability: tracked source changed before trace' >&2
+    exit 2
+}
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 binary="$PWD/target/debug/carrick"
