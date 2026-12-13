@@ -2180,6 +2180,188 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_a
     );
 }
 
+/// #4022: a worker's raw `exit` leaves `resources.members` and drops the
+/// graph before it removes its registry row. The leader's `exit_group` on
+/// another CPU then finds no live member, closes the group and removes every
+/// registry row of the process. The worker's later exact removal finds its
+/// row already retired by that close: the close settled the worker's
+/// retirement, so the worker must not quarantine the run (carrier `RunFailed`
+/// exit 125 on hosted KVM, `cpl0_thread_stock`).
+#[cfg(test)]
+fn worker_raw_exit_after_group_close_unregister_is_settled<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+    close_group: bool,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, sibling_control, sibling_slot, sibling_record) =
+        spawn_born_sibling(fixture, make_words);
+    assert_eq!(fixture.page.live(), 2);
+    assert!(
+        fixture
+            .registry
+            .state
+            .lock()
+            .members
+            .values()
+            .any(|member| member.record == sibling_record),
+        "the worker starts registered"
+    );
+
+    let closed = std::sync::Arc::new(AtomicBool::new(false));
+    let closed_hook = closed.clone();
+    *fixture.runtime.retire_before_unregister_hook.lock() = Some(Box::new(move || {
+        if !close_group {
+            // Negative control: the process stays registered, but the
+            // worker's member row alone has vanished. That index fault must
+            // still quarantine the run.
+            let mut state = fixture.registry.state.lock();
+            let key = state
+                .members
+                .iter()
+                .find_map(|(key, member)| (member.record == sibling_record).then_some(*key))
+                .expect("worker row before the fault");
+            state.members.remove(&key);
+            drop(state);
+            closed_hook.store(true, Ordering::Release);
+            return;
+        }
+        let mut leader_service = fixture.service();
+        let mut leader_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut leader_service,
+            )
+            .unwrap();
+        let _ = leader_entry.exit_group(7);
+        assert!(
+            leader_entry.take_run_failure().is_none(),
+            "the leader's close itself is healthy"
+        );
+        drop(leader_entry);
+        let state = fixture.registry.state.lock();
+        assert!(
+            !state
+                .members
+                .values()
+                .any(|member| member.record == sibling_record),
+            "the group close must have removed the worker's registry row first"
+        );
+        drop(state);
+        closed_hook.store(true, Ordering::Release);
+    }));
+
+    let mut worker_service = fixture.service();
+    let mut worker_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling_slot,
+            },
+            sibling_task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut worker_service,
+        )
+        .unwrap();
+    let _ = dispatch_raw_exit(
+        BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling_slot,
+        },
+        sibling_task,
+        fixture.page,
+        sibling_control,
+        worker_entry.as_mut(),
+        isa,
+        0,
+    );
+    assert!(
+        closed.load(Ordering::Acquire),
+        "the leader's close ran between member removal and registry removal"
+    );
+    let failure = worker_entry.take_run_failure();
+    if close_group {
+        assert!(
+            failure.is_none(),
+            "a worker whose row the group close already retired must not fail the run: {failure:?}"
+        );
+    } else {
+        assert!(
+            failure.is_some(),
+            "a registered process missing the worker's row must quarantine the run"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_after_group_close_unregister_is_settled_x86() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_with_registered_process_missing_row_quarantines_x86() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_after_group_close_unregister_is_settled_aarch64() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_with_registered_process_missing_row_quarantines_aarch64() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+    );
+}
+
 /// #3984: an entryless ring leader's raw `exit` racing a sibling's native
 /// `execve` drain both (a) backs out of nonfinal raw exit into the closing
 /// checkpoint when the gate is already closed (leaving `clear_child_tid`
