@@ -144,9 +144,12 @@ impl RunResult {
     /// A normal exit is `(code & 0xff) << 8`. Encoding a signal death in the
     /// exit form is what made `WIFSIGNALED` false for a guest SIGSEGV.
     #[must_use]
-    pub fn wait_status_encoding(&self, core_dumped: bool) -> i32 {
+    pub fn wait_status_encoding(
+        &self,
+        core: crate::dispatch::core_publication::CoreReceipt,
+    ) -> i32 {
         match self.terminating_signal {
-            Some(signum) => (signum & 0x7f) | if core_dumped { 0x80 } else { 0 },
+            Some(signum) => (signum & 0x7f) | if core.core_dumped() { 0x80 } else { 0 },
             None => (self.exit_code & 0xff) << 8,
         }
     }
@@ -228,8 +231,10 @@ mod tests {
     /// with SIGSEGV there, which is `WIFSIGNALED` and unambiguous.
     #[test]
     fn a_signalled_exec_failure_is_distinguishable_from_exit_127() {
-        let signalled = result(128 + 11, Some(11)).wait_status_encoding(false);
-        let exited_127 = result(127, None).wait_status_encoding(false);
+        use crate::dispatch::core_publication::CoreReceipt;
+
+        let signalled = result(128 + 11, Some(11)).wait_status_encoding(CoreReceipt::UNPUBLISHED);
+        let exited_127 = result(127, None).wait_status_encoding(CoreReceipt::UNPUBLISHED);
 
         // WIFSIGNALED: the low 7 bits carry the signal and are nonzero.
         assert_eq!(signalled & 0x7f, 11, "SIGSEGV in the signal field");
@@ -254,8 +259,10 @@ mod tests {
     /// alongside the signal cannot leak into the status word.
     #[test]
     fn the_signal_form_ignores_the_companion_exit_code() {
-        let with_code = result(139, Some(11)).wait_status_encoding(false);
-        let without_code = result(0, Some(11)).wait_status_encoding(false);
+        use crate::dispatch::core_publication::CoreReceipt;
+
+        let with_code = result(139, Some(11)).wait_status_encoding(CoreReceipt::UNPUBLISHED);
+        let without_code = result(0, Some(11)).wait_status_encoding(CoreReceipt::UNPUBLISHED);
         assert_eq!(with_code, without_code);
     }
 }

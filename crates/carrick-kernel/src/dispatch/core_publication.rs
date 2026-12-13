@@ -1308,6 +1308,41 @@ mod tests {
             "no publication, no core-dumped bit"
         );
         assert_ne!(publication.receipt(), CoreReceipt::UNPUBLISHED);
+        let sigsegv = crate::run_result::RunResult {
+            exit_code: 128 + 11,
+            terminating_signal: Some(11),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            traps: 0,
+            report: Default::default(),
+            trap_limit_hit: false,
+            terminal_reason: None,
+        };
+        assert_eq!(
+            sigsegv.wait_status_encoding(publication.receipt()),
+            11 | 0x80,
+            "published core receipt sets WCOREDUMP in wait status"
+        );
+        assert_eq!(
+            sigsegv.wait_status_encoding(CoreReceipt::UNPUBLISHED),
+            11,
+            "unpublished core receipt leaves WCOREDUMP clear in wait status"
+        );
+        let exited = crate::run_result::RunResult {
+            exit_code: 7,
+            terminating_signal: None,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            traps: 0,
+            report: Default::default(),
+            trap_limit_hit: false,
+            terminal_reason: None,
+        };
+        assert_eq!(
+            exited.wait_status_encoding(publication.receipt()),
+            7 << 8,
+            "normal exit never encodes a core-dumped bit"
+        );
         assert_eq!(
             dispatcher
                 .fs
