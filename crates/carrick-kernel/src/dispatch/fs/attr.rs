@@ -559,7 +559,9 @@ impl<'a> FsView<'a> {
         }
         // 1. Snapshot the held file: an owner clone keeps the lower fd open
         //    for the whole operation.
-        let (path, held, held_guest_ino) = description
+        #[cfg(test)]
+        super::test_pause::HELD_LOWER_BEFORE_SNAPSHOT.pause();
+        let snapshot = description
             .inspect_kind(|open| match open {
                 OpenDescription::HostFile {
                     host_fd,
@@ -576,8 +578,26 @@ impl<'a> FsView<'a> {
                 }
                 _ => None,
             })
-            .flatten()
-            .ok_or(LINUX_EBADF)?;
+            .flatten();
+        let Some((path, held, held_guest_ino)) = snapshot else {
+            // The caller observed LowerHeld before this function, but its
+            // peer may have already published UpperBound. Apply the owned
+            // operation to that current description, without re-resolving
+            // the name or exposing contention as EBADF.
+            let current = description
+                .inspect_kind(|open| match open {
+                    OpenDescription::HostFile { host_fd, .. } => Some(host_fd.clone()),
+                    _ => None,
+                })
+                .flatten()
+                .ok_or(LINUX_EBADF)?;
+            return match current.layer_fd() {
+                carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(upper) => {
+                    apply(upper).map(Some)
+                }
+                carrick_vfs::vfs::rootfs::DescriptionHostFd::ImmutableLower(_) => Err(LINUX_EBADF),
+            };
+        };
         // 2. Copy the name up, open the copy and verify it is the held file.
         //    A name that no longer leads to the held file is a counted,
         //    named refusal (`HeldLowerRefusal`), never a write elsewhere.

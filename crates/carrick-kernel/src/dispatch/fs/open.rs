@@ -7,7 +7,9 @@
 
 use super::*;
 use crate::compat::CompatReporter;
-use crate::dispatch::fd_table::{FileContents, HostFdRef, HostWriteKind, TrustedHostDir};
+use crate::dispatch::fd_table::{
+    FileContents, HostFdRef, HostWriteKind, TrustedAnchor, TrustedHostDir,
+};
 use parking_lot::RwLock;
 use std::path::Path;
 use std::sync::Arc;
@@ -1171,7 +1173,6 @@ impl<'a> FsView<'a> {
         flags: u64,
         reservation: &mut Option<crate::kernel::objects::FileSlotReservation>,
     ) -> Option<DispatchOutcome> {
-        use std::os::fd::IntoRawFd;
         // Default ON with an exact `=0` escape hatch (AGENTS.md): this is the
         // SEED of the whole trusted-dirfd lane — with no directory ever
         // trusted, every dependent fast path (`try_trusted_dirfd_openat`,
@@ -1216,7 +1217,7 @@ impl<'a> FsView<'a> {
                 if self.fs.rootfs_vfs.overlay.structural_generation() != generation {
                     return None;
                 }
-                TrustedHostDir::immutable_lower(HostFdRef::new(host_fd.into_raw_fd()), generation)
+                TrustedHostDir::immutable_lower(host_fd, generation)
             } else {
                 // The upper holds something here. If the IMMUTABLE lower has
                 // no entry at this path — `NotFound` is the only authoritative
@@ -1232,11 +1233,11 @@ impl<'a> FsView<'a> {
                     return None;
                 }
                 let host_fd = self.fs.rootfs_vfs.overlay.open_trusted_dir_fd(path)?;
-                TrustedHostDir::merged_upper(HostFdRef::new(host_fd.into_raw_fd()))
+                TrustedHostDir::merged_upper(host_fd)
             }
         } else {
             let host_fd = self.fs.rootfs_vfs.overlay.open_trusted_dir_fd(path)?;
-            TrustedHostDir::merged_upper(HostFdRef::new(host_fd.into_raw_fd()))
+            TrustedHostDir::merged_upper(host_fd)
         };
         crate::probes::path_open(path, 0, 0);
         let metadata = RootFsMetadata {
@@ -1360,7 +1361,7 @@ impl<'a> FsView<'a> {
         flags: u64,
         reservation: &mut Option<crate::kernel::objects::FileSlotReservation>,
     ) -> Option<DispatchOutcome> {
-        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        use std::os::fd::{FromRawFd, OwnedFd};
         let open_flags = LinuxOpenFlags::from_bits_retain(flags);
         // Creating/truncating opens and the special modes keep the full path
         // (sandboxed parent creation, exact O_TRUNC, O_TMPFILE/O_PATH
@@ -1394,6 +1395,11 @@ impl<'a> FsView<'a> {
         }
         let access = flags & LINUX_O_ACCMODE;
         let write = access == LINUX_O_WRONLY || access == LINUX_O_RDWR;
+        // A write-intent open of a lower child must take the layered copy-up
+        // path, never hand out a writable descriptor of the shared cache.
+        if write && matches!(trusted_dir.anchor, TrustedAnchor::ImmutableLower { .. }) {
+            return None;
+        }
         let name_c = std::ffi::CString::new(name).ok()?;
         // Mirrors `fast_open_for_guest`: O_NONBLOCK so a racing FIFO can
         // never block the dispatcher; O_NOFOLLOW so a symlink child is ELOOP
@@ -1481,7 +1487,7 @@ impl<'a> FsView<'a> {
                 // Single-component + O_NOFOLLOW under a trusted dir preserves
                 // the byte-exact anchor: the served dir is itself trusted on
                 // the same layer.
-                trusted_host_dir: Some(trusted_dir.child(HostFdRef::new(fd.into_raw_fd()))),
+                trusted_host_dir: Some(trusted_dir.child(fd)),
             };
             let status = flags & !LINUX_O_CLOEXEC;
             let open_file =
@@ -1545,7 +1551,7 @@ impl<'a> FsView<'a> {
             None,
         );
         let description = OpenDescription::HostFile {
-            host_fd: HostFdRef::new(fd.into_raw_fd()),
+            host_fd: trusted_dir.adopt_child_file(fd),
             metadata,
             base,
             writable: write,
