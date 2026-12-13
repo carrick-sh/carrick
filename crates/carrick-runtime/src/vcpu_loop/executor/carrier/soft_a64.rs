@@ -3704,13 +3704,21 @@ mod terminal_owner_tests {
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .expect("start witnessed root driver");
-            if let Err(error) = watch.wait_for(
+            let settled_report = match watch.wait_for(
                 std::time::Duration::from_secs(30),
                 carrick_test_support::report_watch::soft_root_has_host_wait,
             ) {
+                Ok(report) => report,
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("SIGKILL fixture never established the root host wait: {error}");
+                }
+            };
+            if !carrick_test_support::report_watch::soft_root_has_host_wait(&settled_report) {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("SIGKILL fixture never established the root host wait: {error}");
+                panic!("release requires a report of the root's settled host wait");
             }
             use std::io::Write as _;
             child
@@ -3757,7 +3765,10 @@ mod terminal_owner_tests {
             Some(std::sync::Arc::clone(&observations)),
         )
         .expect("the SIGKILL fixture must finish through the production root driver");
-        assert_eq!(run.stdout, b"K", "the worker must take the observed release");
+        assert_eq!(
+            run.stdout, b"K",
+            "the worker must take the observed release"
+        );
         {
             let observations = observations.lock();
             let crossing = observations
