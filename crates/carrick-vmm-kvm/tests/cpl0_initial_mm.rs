@@ -4733,6 +4733,76 @@ fn production_stop_refuses_a_receipt_held_across_entry() {
     run_root_to_retirement(&mut lease, task);
 }
 
+/// A load publishes no stop (#4048): a seat that gave up its task at an
+/// unserved stop and loaded it again holds no crossing authority, so
+/// `capture_forward` refuses before any frame read or service until the
+/// guest runs again. The stop's unissued authority does not survive a load.
+#[test]
+fn production_reloaded_seat_issues_no_receipt_before_it_runs() {
+    let elf = native_exit_fixture("native_forward_receipt.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut lease = factory.claim(0).expect("root executor");
+    let task = root.binding().task();
+    lease.cpu_mut().load(root).expect("load root");
+    run_to_marker(&mut lease, task, 1, &factory);
+    // The second marker's stop, its crossing never captured.
+    let exit = loop {
+        let exit = lease.fixture_run_loaded(task).expect("second marker").exit;
+        if !matches!(exit, carrick_vmm_kvm::carrier_cpu::CarrierRunExit::Kick) {
+            break exit;
+        }
+    };
+    assert_eq!(
+        exit,
+        carrick_vmm_kvm::carrier_cpu::CarrierRunExit::SyscallTrap
+    );
+    let saved = lease
+        .cpu_mut()
+        .save_and_detach(task)
+        .expect("give up the stopped task");
+    lease.cpu_mut().load(saved).expect("load it again");
+
+    let mut served = false;
+    let refusal = lease
+        .capture_forward(task, |_, _| {
+            served = true;
+            Ok(())
+        })
+        .expect_err("a loaded seat that has not run holds no stop")
+        .to_string();
+    assert!(
+        refusal.contains("the seat holds no stop"),
+        "refused for the missing stop, not another reason: {refusal}"
+    );
+    assert!(!served, "a refused capture runs no service");
+}
+
+/// A retained receipt completes on its task's reloaded seat (#4048): the
+/// seat gives the task up after issuing the first marker's receipt, loads
+/// it again, and `complete_forward` commits the frame before any entry. The
+/// guest then reaches its second marker and retires.
+#[test]
+fn production_retained_receipt_completes_on_its_reloaded_seat() {
+    let elf = native_exit_fixture("native_forward_receipt.S");
+    let (parts, _root_tid, _dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let mut lease = factory.claim(0).expect("root executor");
+    let task = root.binding().task();
+    lease.cpu_mut().load(root).expect("load root");
+    let retained = stopped_first_receipt(&mut lease, task);
+    let saved = lease
+        .cpu_mut()
+        .save_and_detach(task)
+        .expect("park the stopped task");
+    lease.cpu_mut().load(saved).expect("load it again");
+    lease
+        .complete_forward(task, retained, 1)
+        .expect("the retained receipt completes on the reloaded seat");
+    run_to_marker(&mut lease, task, 2, &factory);
+    run_root_to_retirement(&mut lease, task);
+}
+
 /// Production KVM authenticates the retained native control against the
 /// scheduler record at every stopped boundary. Retirement revokes that
 /// record before a later host signal can treat the old control as a target.
