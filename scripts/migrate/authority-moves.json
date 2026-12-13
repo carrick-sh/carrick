@@ -651,8 +651,8 @@
     {
       "family": "backend_cfg",
       "crate_name": "carrick-runtime",
-      "ceiling": 320,
-      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631). 318: #3901 restores the precise cfg_attr(expect(dead_code)) in deadline_driver.rs excluding Linux arm64 platform-linux now that soft A64 runs DeadlineDriver, avoiding a weakened unconditional allow. 320: #925/#4008 keeps the owed idle reentry mechanism (OwedKick, IdleSettlementPhase, RetainedIdleSlot, settle_owed_guest_idle, EntryWaitVenue::OwedIdle) ISA-neutral and gates only IdleProofSource::Retained and its one issuer arm in SettledIdleSlot::admit_source on Linux x86_64, because only the CPL0 seat (executor/cpl0.rs) constructs that retained physical-peer view; both retire when the CPL0 seat moves behind the #3592 carrier-lifecycle interface into its backend crate",
+      "ceiling": 319,
+      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631). 318: #3901 restores the precise cfg_attr(expect(dead_code)) in deadline_driver.rs excluding Linux arm64 platform-linux now that soft A64 runs DeadlineDriver, avoiding a weakened unconditional allow. 319: #925/#4008 compiles the owed idle reentry mechanism (OwedKick, IdleSettlementPhase, RetainedIdleSlot, IdleProofSource::Retained, settle_owed_guest_idle, EntryWaitVenue::OwedIdle) on every target; one cfg_attr(expect(dead_code)) on IdleProofSource::Retained off Linux x86_64 remains, because only the CPL0 seat (executor/cpl0.rs) constructs that retained physical-peer view; it retires when the CPL0 seat moves behind the #3592 carrier-lifecycle interface into its backend crate",
       "issue": 3816
     },
     {
