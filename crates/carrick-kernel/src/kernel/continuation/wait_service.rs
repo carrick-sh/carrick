@@ -468,6 +468,12 @@ thread_local! {
     static REACTOR_OF: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Clone, Copy)]
+enum PublishWakeOwner {
+    WaitService,
+    SchedulerHeld,
+}
+
 #[derive(Debug)]
 pub struct CarrierWaitServiceInner {
     scheduler: Arc<Scheduler>,
@@ -674,7 +680,7 @@ impl CarrierWaitServiceInner {
         token: ContinuationWakeToken,
         cause: CancellationCause,
     ) -> bool {
-        let (gate, task_waker) = {
+        let (gate, task_waker, retired_probe, retired_subscriptions, retired_event) = {
             let mut state = self.state.lock();
             let Some(mut entry) = state.registration_mut(token.continuation) else {
                 return false;
@@ -693,17 +699,29 @@ impl CarrierWaitServiceInner {
             }
             entry.operation_gate.close_admission_cancelled();
             entry.state = RegistrationState::Cancelled(cause);
-            let _ = entry.event.take();
-            entry.subscriptions.clear();
+            let retired_event = entry.event.take();
+            let retired_subscriptions = std::mem::take(&mut entry.subscriptions);
+            let retired_probe =
+                std::mem::replace(&mut entry.probe, ReadinessProbe::Passive { deadline: None });
+            entry.deadline = None;
             let task_waker = entry.task_waker.take();
             let enqueue_wake = entry.enrolment_complete;
             drop(entry);
             if enqueue_wake {
                 state.cancel_wakes.insert(token.continuation, token);
             }
-            (gate, task_waker)
+            (
+                gate,
+                task_waker,
+                retired_probe,
+                retired_subscriptions,
+                retired_event,
+            )
         };
         gate.drain();
+        drop(retired_event);
+        drop(retired_subscriptions);
+        drop(retired_probe);
         self.nudge_reactor();
         if let Some(waker) = task_waker {
             waker.wake();
@@ -793,6 +811,25 @@ impl CarrierWaitServiceInner {
         token: ContinuationWakeToken,
         event: ContinuationEvent,
     ) -> WakePublishReceipt {
+        self.publish_event_owned(token, event, PublishWakeOwner::WaitService)
+    }
+
+    /// The scheduler already owns the transition lock at this call site. It
+    /// publishes the same exact registration event without reentering itself.
+    pub(crate) fn publish_event_from_scheduler(
+        &self,
+        token: ContinuationWakeToken,
+        event: ContinuationEvent,
+    ) -> WakePublishReceipt {
+        self.publish_event_owned(token, event, PublishWakeOwner::SchedulerHeld)
+    }
+
+    fn publish_event_owned(
+        &self,
+        token: ContinuationWakeToken,
+        event: ContinuationEvent,
+        wake_owner: PublishWakeOwner,
+    ) -> WakePublishReceipt {
         if !self.zone_event_admitted(token, &event) {
             return WakePublishReceipt::rejected();
         }
@@ -819,17 +856,19 @@ impl CarrierWaitServiceInner {
             };
             (true, task_waker, wake_now)
         };
-        if wake_now {
+        if wake_now && matches!(wake_owner, PublishWakeOwner::WaitService) {
             let _ = self.scheduler.wake_exact(token.exact_target());
         }
-        crate::schedule_point!(
-            self.schedule_hooks,
-            crate::kernel::schedule::Event {
-                point: crate::kernel::schedule::Point::WakePublished,
-                actor: None,
-                authority: crate::kernel::schedule::Authority::Wait(token),
-            }
-        );
+        if matches!(wake_owner, PublishWakeOwner::WaitService) {
+            crate::schedule_point!(
+                self.schedule_hooks,
+                crate::kernel::schedule::Event {
+                    point: crate::kernel::schedule::Point::WakePublished,
+                    actor: None,
+                    authority: crate::kernel::schedule::Authority::Wait(token),
+                }
+            );
+        }
         // The nudge tells the reactor to rebuild its work set without this
         // registration. The reactor itself never needs one: every cycle
         // rebuilds the set under the state lock after it has processed its
@@ -841,7 +880,7 @@ impl CarrierWaitServiceInner {
         if let Some(waker) = task_waker {
             waker.wake();
         }
-        if won {
+        if won && matches!(wake_owner, PublishWakeOwner::WaitService) {
             self.add_metric(
                 carrick_observability::work_meter::WorkMetric::WakePublications,
                 1,
