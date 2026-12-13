@@ -3,6 +3,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
+use alloc::collections::btree_map::{Entry, OccupiedEntry};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::num::{NonZeroI32, NonZeroU64};
@@ -300,18 +301,113 @@ impl<'a, O: RingRegistryBrand> BrandedRingClosing<'a, O> {
     }
 }
 
+/// Whose lane still owes a removed registry row its own unregister.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovedRowLane {
+    /// The member committed its exit in ring: its own lane is still retiring
+    /// and will come back for this row.
+    RingRetiring,
+    /// The host retired the member: no lane of its own comes back.
+    HostRetired,
+}
+
+/// Proof that one registry row is filed exactly once in all three indexes.
+/// Proving mutates nothing; only consuming the proof removes the row, and
+/// that removal cannot fail. A remover with other state to retire for the
+/// member takes the proof first, so an index fault leaves everything
+/// untouched for the member's own lane to classify.
+pub struct ExactRingRow<'m, O, K, R, M> {
+    member: OccupiedEntry<'m, K, M>,
+    record: OccupiedEntry<'m, R, K>,
+    filed: &'m mut Vec<K>,
+    index: usize,
+    brand: PhantomData<O>,
+}
+
+impl<'m, O, K, R, M> ExactRingRow<'m, O, K, R, M>
+where
+    O: RingRegistryBrand,
+    K: Ord + Copy + Eq,
+    R: Ord,
+    M: RingRegistryRow<O>,
+{
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove<P: Ord, G>(
+        _seal: &O::Seal,
+        members: &'m mut BTreeMap<K, M>,
+        records: &'m mut BTreeMap<R, K>,
+        by_process: &'m mut BTreeMap<P, (G, Vec<K>)>,
+        key: K,
+        record_key: R,
+        process_key: P,
+    ) -> Option<Self> {
+        let Entry::Occupied(record) = records.entry(record_key) else {
+            return None;
+        };
+        if *record.get() != key {
+            return None;
+        }
+        let (_, filed) = by_process.get_mut(&process_key)?;
+        let mut positions = filed
+            .iter()
+            .enumerate()
+            .filter_map(|(index, candidate)| (*candidate == key).then_some(index));
+        let index = positions.next()?;
+        if positions.next().is_some() {
+            return None;
+        }
+        let Entry::Occupied(member) = members.entry(key) else {
+            return None;
+        };
+        Some(Self {
+            member,
+            record,
+            filed,
+            index,
+            brand: PhantomData,
+        })
+    }
+
+    /// Remove the proven row from all three indexes and issue the branded
+    /// ring proof from its unique registration token.
+    pub fn remove(
+        self,
+    ) -> (
+        M,
+        Option<RingLeaderIdentityRetirementReceipt<O>>,
+        RemovedRowLane,
+    ) {
+        let member = self.member.remove();
+        self.record.remove();
+        self.filed.remove(self.index);
+        let lane = if member.ring_member().exit_custody().native_zone_terminal() {
+            RemovedRowLane::RingRetiring
+        } else {
+            RemovedRowLane::HostRetired
+        };
+        let receipt = member
+            .take_ring_registration()
+            .and_then(|registration| registration.retire(member.ring_member()));
+        (member, receipt, lane)
+    }
+}
+
 /// Consume the exact three registry indexes in neutral code, then issue the
 /// branded ring proof from the removed row's unique registration token.
 #[allow(clippy::too_many_arguments)]
 pub fn remove_exact_ring_member<O, K, R, P, G, M>(
-    _seal: &O::Seal,
+    seal: &O::Seal,
     members: &mut BTreeMap<K, M>,
     records: &mut BTreeMap<R, K>,
     by_process: &mut BTreeMap<P, (G, Vec<K>)>,
     key: K,
     record_key: R,
     process_key: P,
-) -> Option<(M, Option<RingLeaderIdentityRetirementReceipt<O>>)>
+) -> Option<(
+    M,
+    Option<RingLeaderIdentityRetirementReceipt<O>>,
+    RemovedRowLane,
+)>
 where
     O: RingRegistryBrand,
     K: Ord + Copy + Eq,
@@ -319,25 +415,16 @@ where
     P: Ord,
     M: RingRegistryRow<O>,
 {
-    if records.get(&record_key) != Some(&key)
-        || !by_process.get(&process_key).is_some_and(|(_, keys)| {
-            keys.iter().filter(|candidate| **candidate == key).count() == 1
-        })
-        || !members.contains_key(&key)
-    {
-        return None;
-    }
-    let member = members.remove(&key)?;
-    records.remove(&record_key);
-    if let Some((_, keys)) = by_process.get_mut(&process_key)
-        && let Some(index) = keys.iter().position(|candidate| *candidate == key)
-    {
-        keys.remove(index);
-    }
-    let receipt = member
-        .take_ring_registration()
-        .and_then(|registration| registration.retire(member.ring_member()));
-    Some((member, receipt))
+    ExactRingRow::prove(
+        seal,
+        members,
+        records,
+        by_process,
+        key,
+        record_key,
+        process_key,
+    )
+    .map(ExactRingRow::remove)
 }
 
 fn task_id_from_binding(binding: ExecutionBinding) -> Option<TaskId> {
