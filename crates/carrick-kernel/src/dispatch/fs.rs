@@ -3857,3 +3857,13 @@ pub enum PreparedStdio {
     /// The write owes a host sink; run it outside every carrier guard.
     Sink(StdioSinkWork),
 }
+
+impl PreparedStdio {
+    /// The sink work, or the guest return value of a write already done.
+    pub fn into_sink(self) -> Result<StdioSinkWork, i64> {
+        match self {
+            Self::Done(outcome) => Err(stdio_retval(outcome)),
+            Self::Sink(work) => Ok(work),
+        }
+    }
+}

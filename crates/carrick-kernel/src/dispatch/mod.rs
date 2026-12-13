@@ -3159,10 +3159,9 @@ impl SyscallDispatcher {
     /// Complete a shared-kernel host-crossing fd 1/2 write through this run's
     /// existing stdio route after its guest MM owner has copied the bytes.
     pub fn forward_stdio_bytes(&self, fd: i32, bytes: &[u8]) -> i64 {
-        match self.prepare_stdio_bytes(fd, bytes) {
-            PreparedStdio::Done(outcome) => fs::stdio_retval(outcome),
-            PreparedStdio::Sink(work) => work.run(),
-        }
+        self.prepare_stdio_bytes(fd, bytes)
+            .into_sink()
+            .map_or_else(|value| value, StdioSinkWork::run)
     }
 
     /// Prepare a shared-kernel host-crossing fd 1/2 write after its guest MM
