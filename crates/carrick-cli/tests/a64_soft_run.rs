@@ -548,6 +548,23 @@ fn soft_run_last_member_raw_exit_reports_its_status() {
     assert!(executor_entries(&record) > 0, "{record}");
 }
 
+/// #4005: reverse the membership order. The root's raw `exit(7)` is
+/// non-last; the sibling joins its clear-tid word and then takes the final
+/// raw `exit(79)`. This is the host-loaded sibling variant of the row.
+#[test]
+fn soft_run_last_sibling_raw_exit_reports_its_status() {
+    let rootfs = fixture_rootfs("a64_last_sibling_raw_exit.S", "last_sibling_raw_exit");
+    let (out, record, _) = soft_run_recorded(rootfs.path(), "/last_sibling_raw_exit");
+    assert_eq!(
+        (out.status.code(), out.stdout.as_slice()),
+        (Some(79), b"S\n".as_slice()),
+        "last sibling raw exit did not report status 79: {record}; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(record["exit_code"].as_i64(), Some(79), "{record}");
+    assert!(executor_entries(&record) > 0, "{record}");
+}
+
 /// #3901 Runtime P0-1: zero-sleep three-thread protocol (`root` -> `worker1` ->
 /// `worker2`) where each writer forces a host crossing (`mmap`+`munmap`) while
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
