@@ -27,7 +27,7 @@ run_row() {
 }
 runtime_row=soft_a64_terminal_owner_idle_receipt_carries_sigkill
 cli_row=soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9
-negative_row=soft_run_terminal_owner_refuses_a_running_root_on_a_futex_wait
+negative_row=soft_run_terminal_owner_refuses_a_root_on_a_futex_wait
 run_row lib baseline-runtime "$runtime_row"
 run_row a64_soft_run baseline-cli "$cli_row"
 run_row a64_soft_run baseline-negative "$negative_row"
@@ -67,7 +67,7 @@ elif name == 'M-no-take-observation':
     p, before, after = Path(runtime), 'observations.lock().1 = Some((owner, task.shared().mm().id().entry_key()));', 'observations.lock().1 = None;'
 elif name == 'M-cli-early-release':
     p, before, after = Path(cli), 'match watch.wait_for(\n            bound,\n            carrick_test_support::report_watch::soft_root_has_host_wait,\n        )', 'match Ok::<String, String>(String::new())'
-elif name == 'M-cli-running-release':
+elif name == 'M-cli-state-only-release':
     p, before, after = Path(watcher), 'line == "root read wait evidence: ZoneParkedObjectWait"', 'line.starts_with("root thread")'
 elif name == 'M-runtime-early-release':
     p, before, after = Path(runtime), 'match watch.wait_for(\n                std::time::Duration::from_secs(30),\n                carrick_test_support::report_watch::soft_root_has_host_wait,\n            )', 'match Ok::<String, String>(String::new())'
@@ -80,14 +80,14 @@ p.write_text(s.replace(before, after, 1))
 PY
 }
 if (( $# == 0 )); then
-    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-cli-running-release M-runtime-early-release
+    set -- M-no-worker-wait M-no-idle-observation M-no-take-observation M-cli-early-release M-cli-state-only-release M-runtime-early-release
 fi
 for mutant in "$@"; do
     restore
     mutate "$mutant"
     selection=lib; filter=$runtime_row
     [[ "$mutant" == M-cli-early-release ]] && { selection=a64_soft_run; filter=$cli_row; }
-    [[ "$mutant" == M-cli-running-release ]] && { selection=a64_soft_run; filter=$negative_row; }
+    [[ "$mutant" == M-cli-state-only-release ]] && { selection=a64_soft_run; filter=$negative_row; }
     rc=0
     run_row "$selection" "$mutant" "$filter" || rc=$?
     case "$mutant" in
@@ -95,7 +95,7 @@ for mutant in "$@"; do
         M-no-idle-observation) expected='must settle an idle root exit' ;;
         M-no-take-observation) expected='must take the delivered root exit' ;;
         M-cli-early-release|M-runtime-early-release) expected="release requires a report of the root's settled host wait" ;;
-        M-cli-running-release) expected='a root futex park must not release the SIGKILL worker' ;;
+        M-cli-state-only-release) expected='a root futex park must not release the SIGKILL worker' ;;
     esac
     log="$log_dir/$mutant/runtime-lib.log"
     [[ "$selection" == a64_soft_run ]] && log="$log_dir/$mutant/lane-1.log"

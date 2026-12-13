@@ -3665,11 +3665,13 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     let Some(zone) = carrick_kernel::el1_zone::zone() else {
         return RootReadWaitEvidence::Absent;
     };
-    let Some(record) = zone.slot(carrick_el1_abi::SlotId::new(0)).host_record() else {
+    let Some(reference) = root.control_slot().zone_record() else {
         return RootReadWaitEvidence::Absent;
     };
-    let parked = zone.record(record);
-    if !matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. }) || !parked.holds_custody() {
+    let Some(parked) = zone.live(reference) else {
+        return RootReadWaitEvidence::Absent;
+    };
+    if !matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. }) {
         return RootReadWaitEvidence::Absent;
     }
     let identity = parked.identity();
@@ -3683,14 +3685,20 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     if key != root.key() {
         return RootReadWaitEvidence::Absent;
     }
+    if zone
+        .parked_futex_snapshot(reference)
+        .is_some_and(|wait| wait.registers.number == 98)
+    {
+        return RootReadWaitEvidence::ZoneParkedFutexWait;
+    }
+    if !parked.holds_custody() {
+        return RootReadWaitEvidence::Absent;
+    }
     match parked.object_wait_census() {
         Some(wait) if wait.queue != 0 && wait.operation != 0 => {
             RootReadWaitEvidence::ZoneParkedObjectWait
         }
-        _ => match zone.parked_futex_snapshot(zone.record_ref(record)) {
-            Some(wait) if wait.registers.number == 98 => RootReadWaitEvidence::ZoneParkedFutexWait,
-            _ => RootReadWaitEvidence::Absent,
-        },
+        _ => RootReadWaitEvidence::Absent,
     }
 }
 
@@ -3710,11 +3718,12 @@ fn stalled(
         .map(|(key, record)| (*key, record.active))
         .collect();
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot read wait evidence: {:?}\nbindings (thread, generation, active): {bindings:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nbindings (thread, generation, active): {bindings:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
         root.execution_state(),
+        root.control_slot().zone_record(),
         root_read_wait_evidence(root),
         carrick_softcpu_aarch64_host::soft_stall_census(),
     )

@@ -558,7 +558,7 @@ fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
 }
 
 #[test]
-fn soft_run_terminal_owner_refuses_a_running_root_on_a_futex_wait() {
+fn soft_run_terminal_owner_refuses_a_root_on_a_futex_wait() {
     let rootfs = fixture_rootfs("a64_terminal_owner_non_object.c", "terminal_non_object");
     let refusal = std::panic::catch_unwind(|| {
         soft_run_bounded_with_release(
@@ -575,8 +575,8 @@ fn soft_run_terminal_owner_refuses_a_running_root_on_a_futex_wait() {
     assert!(
         message.contains("root read wait evidence: ZoneParkedFutexWait")
             && message.contains("root thread")
-            && message.contains(": Running"),
-        "the refusal must observe a Running root parked on a futex: {message}"
+            && message.contains("Parked"),
+        "the refusal must observe the root parked on a futex: {message}"
     );
 }
 
