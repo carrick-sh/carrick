@@ -3062,7 +3062,94 @@ fn run_to_marker(
     expected: u8,
     factory: &carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory,
 ) {
+    run_to_marker_with(cpu, task, expected, factory, None);
+}
+
+/// The issued root's host-file authority, for a harness run whose guest maps
+/// windows (#4029): the dispatcher that issued the root and the host-root
+/// resources its process resolves host files through.
+struct HarnessHostFiles<'a> {
+    dispatcher: &'a carrick_kernel::dispatch::SyscallDispatcher,
+    resources: carrick_kernel::dispatch::resources::HostRootResources,
+}
+
+impl<'a> HarnessHostFiles<'a> {
+    fn of(dispatcher: &'a carrick_kernel::dispatch::SyscallDispatcher) -> Self {
+        let root = dispatcher.capture_one_task_context().expect("issued root");
+        Self {
+            dispatcher,
+            resources: carrick_kernel::dispatch::resources::HostRootResources::capture(&root),
+        }
+    }
+}
+
+/// The rendezvous write's marker byte, and the guest's `%r12`.
+fn marker_crossing<M, Mem>(
+    venue: &mut carrick_x86_cpl0_host::cpl0_boot::ForwardVenue<'_, M, Mem>,
+    frame: &carrick_x86::cpl0_entry::NativeFrame,
+) -> Result<(Vec<u8>, i32), carrick_hal::TrapError>
+where
+    M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
+    Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo,
+{
     use carrick_guest_mem::GuestMemory;
+    if frame.rax != 1 {
+        return Err(carrick_hal::TrapError::Hypervisor(format!(
+            "only the rendezvous write may cross, got rax={:#x}",
+            frame.rax
+        )));
+    }
+    assert_eq!((frame.rdi, frame.rdx), (1, 1));
+    Ok((
+        venue.read_bytes_raw(frame.rsi, 1).expect("marker byte"),
+        frame.r12 as i32,
+    ))
+}
+
+type CapturedMarker = (
+    (Vec<u8>, i32),
+    carrick_x86_cpl0_host::cpl0_boot::ProductionForwardFrame,
+);
+
+/// Capture the stopped leader's crossing. With `host_files`, a host-file
+/// (window) crossing is served and completed by the runtime's own
+/// settlement (`settle_captured_host_file`, the live trap's): `Ok(None)`.
+/// Otherwise only the rendezvous write may cross.
+fn try_capture_marker_crossing(
+    cpu: &mut carrick_vmm_kvm::cpl0_boot::ProductionCpuLease,
+    task: carrick_guest_arch::TaskIdentity,
+    host_files: Option<&HarnessHostFiles<'_>>,
+) -> Result<Option<CapturedMarker>, carrick_hal::TrapError> {
+    match host_files {
+        Some(host) => carrick_runtime::prepare::fixture_capture_forward_serving_host_file(
+            cpu,
+            task,
+            task,
+            host.dispatcher,
+            &host.resources,
+            marker_crossing,
+        ),
+        None => cpu.capture_forward(task, marker_crossing).map(Some),
+    }
+}
+
+fn capture_marker_crossing(
+    cpu: &mut carrick_vmm_kvm::cpl0_boot::ProductionCpuLease,
+    task: carrick_guest_arch::TaskIdentity,
+    host_files: Option<&HarnessHostFiles<'_>>,
+) -> Option<CapturedMarker> {
+    try_capture_marker_crossing(cpu, task, host_files).expect("host-file or write crossing")
+}
+
+/// [`run_to_marker`], serving the guest's host-file (window) crossings on
+/// the way when `host_files` names the issued root's authority.
+fn run_to_marker_with(
+    cpu: &mut carrick_vmm_kvm::cpl0_boot::ProductionCpuLease,
+    task: carrick_guest_arch::TaskIdentity,
+    expected: u8,
+    factory: &carrick_vmm_kvm::cpl0_boot::ProductionCpuFactory,
+    host_files: Option<&HarnessHostFiles<'_>>,
+) {
     use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
     for _ in 0..128 {
         let exit = cpu
@@ -3071,16 +3158,11 @@ fn run_to_marker(
             .exit;
         match exit {
             CarrierRunExit::SyscallTrap => {
-                let ((bytes, fork_result), token) = cpu
-                    .capture_forward(task, |venue, frame| {
-                        assert_eq!(frame.rax, 1, "only the rendezvous write may cross");
-                        assert_eq!((frame.rdi, frame.rdx), (1, 1));
-                        Ok((
-                            venue.read_bytes_raw(frame.rsi, 1).expect("marker byte"),
-                            frame.r12 as i32,
-                        ))
-                    })
-                    .expect("real write crossing");
+                let Some(((bytes, fork_result), token)) =
+                    capture_marker_crossing(cpu, task, host_files)
+                else {
+                    continue;
+                };
                 assert!(
                     expected == 0 || fork_result > 0,
                     "guest fork result: {fork_result}; refusal {:?}; stock {:?}",
@@ -11620,6 +11702,119 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     assert_eq!(
         after_reuse, before_sibling_resume,
         "after fork commit, sibling reclaims old_map's vacated slot with zero fresh memslots: {before_sibling_resume} -> {after_reuse}"
+    );
+}
+
+/// #4029: harness witness that `run_to_marker_with` serves shared-anonymous
+/// window `mmap` (`HostFileCrossing`) through the runtime's own
+/// `serve_captured_host_file` settlement (`settle_captured_host_file`),
+/// installs real window slots, persists stores, and reclaims slots down to
+/// zero. Negative check: without host-file authority (`None`), the harness
+/// refuses a `HostFileCrossing` without advancing or mutating the stopped CPU.
+#[test]
+fn production_kvm_asm_harness_serves_shared_window_crossings() {
+    use carrick_vmm_kvm::carrier_cpu::CarrierRunExit;
+
+    let elf = native_exit_fixture("native_window_harness_smoke.S");
+    let (parts, _root_tid, dispatcher) = native_exit_workers(&elf);
+    let (root, factory) = parts.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+    let host_files = HarnessHostFiles::of(&dispatcher);
+    let mut leader = factory.claim(0).expect("leader executor");
+    let task = root.binding().task();
+    leader.cpu_mut().load(root).expect("load leader");
+    let windows = || factory.live_window_slots().expect("live window slots");
+    let reclaimed = || {
+        factory
+            .reclaimed_window_slots()
+            .expect("reclaimed window slots")
+    };
+    let extents = || {
+        factory
+            .return_settlement_counters()
+            .expect("settlement counters")
+            .extents
+    };
+
+    run_to_marker(&mut leader, task, 9, &factory);
+    assert_eq!((windows(), reclaimed()), (0, 0), "no window before OLD");
+
+    // Negative check: stop at OLD's HostFileCrossing and confirm that the
+    // non-window harness (`host_files = None`) refuses it cleanly without
+    // consuming the crossing, so serving the same stop with `Some(&host_files)`
+    // installs OLD's window slot.
+    let mut saw_host_file = false;
+    for _ in 0..128 {
+        let exit = leader
+            .fixture_run_loaded(task)
+            .expect("leader reaches OLD's host-file crossing")
+            .exit;
+        match exit {
+            CarrierRunExit::SyscallTrap => {
+                let refusal = match try_capture_marker_crossing(&mut leader, task, None) {
+                    Err(refusal) => refusal,
+                    Ok(_) => panic!("non-window harness must refuse a host-file crossing"),
+                };
+                assert!(
+                    refusal
+                        .to_string()
+                        .contains("only the rendezvous write may cross"),
+                    "unexpected refusal for host-file crossing: {refusal}"
+                );
+                assert_eq!(windows(), 0, "refused crossing must not install a window");
+                assert!(
+                    try_capture_marker_crossing(&mut leader, task, Some(&host_files))
+                        .expect("window-capable harness serves OLD's host-file crossing")
+                        .is_none(),
+                    "host-file crossing must be settled internally, not returned as a marker"
+                );
+                saw_host_file = true;
+                break;
+            }
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                assert!(
+                    leader
+                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .expect("leader doorbell before OLD")
+                        .is_none()
+                );
+            }
+            CarrierRunExit::Kick => {}
+            other => panic!("unexpected leader exit before OLD: {other:?}"),
+        }
+    }
+    assert!(saw_host_file, "guest must issue a HostFileCrossing for OLD");
+    assert_eq!(
+        (windows(), reclaimed()),
+        (1, 0),
+        "serving OLD's HostFileCrossing installs one live window slot"
+    );
+
+    // Marker 1: OLD stored and read back.
+    run_to_marker_with(&mut leader, task, 1, &factory, Some(&host_files));
+    assert_eq!((windows(), reclaimed()), (1, 0));
+
+    // Marker 2: OLD unmapped, NEW mapped and stored (settling OLD's owed
+    // return and reclaiming OLD).
+    let extents_before = extents();
+    run_to_marker_with(&mut leader, task, 2, &factory, Some(&host_files));
+    assert!(
+        extents() > extents_before,
+        "NEW's grant must settle OLD's owed return: {extents_before} -> {}",
+        extents()
+    );
+    assert_eq!(
+        (windows(), reclaimed()),
+        (1, 1),
+        "OLD is reclaimed leaving only NEW live"
+    );
+
+    // Marker 3: NEW unmapped, settled via a private grant, and its source
+    // release flushed via stdin MapPrivate.
+    run_to_marker_with(&mut leader, task, 3, &factory, Some(&host_files));
+    assert_eq!(
+        (windows(), reclaimed()),
+        (0, 2),
+        "both windows are reclaimed with zero live windows at the end"
     );
 }
 

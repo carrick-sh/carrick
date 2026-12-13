@@ -533,18 +533,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             // Only the bound task may park, and only on the lease this lane holds.
             let host_context = authority.host_context_crossing(has_submission);
             let can_block = host_context == Some(HostContextCrossing::Owner { may_park: true });
-            if frame.rax == carrick_el1_abi::HostFileCrossing::NUMBER {
-                stats.record(ForwardClass::Host("host-file"))?;
-                if frame.rcx != carrick_el1_abi::HostFileCrossing::FRAME_TAG {
-                    return Err(TrapError::Hypervisor("host file crossing tag".into()));
-                }
-                let address = carrick_guest_arch::KernelVa::new(frame.rdi);
-                let len = usize::try_from(frame.rsi)
-                    .map_err(|_| TrapError::Hypervisor("host file crossing length".into()))?;
-                return Ok(Cpl0ForwardDecision::HostFile {
-                    address,
-                    record: venue.capture_host_file(address, len)?,
-                });
+            if let Some((address, record)) = capture_host_file_crossing(venue, frame, stats)? {
+                return Ok(Cpl0ForwardDecision::HostFile { address, record });
             }
 
             if frame.rax == carrick_el1_abi::HostObjectReleaseCrossing::NUMBER
@@ -736,19 +726,21 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     binding.arch().task(),
                     stopped_subject(token.subject()),
                 );
-                let source = serve_captured_host_file(
-                    &dispatcher,
-                    authority,
-                    &binding.host_root_resources,
-                    &mut record,
-                    &self.stats,
+                settle_captured_host_file(
+                    lane.seat_mut(),
+                    task,
+                    &token,
+                    CapturedHostFile {
+                        address,
+                        record: &mut record,
+                    },
+                    HostFileService {
+                        dispatcher: &dispatcher,
+                        authority,
+                        resources: &binding.host_root_resources,
+                        stats: &self.stats,
+                    },
                 )?;
-                lane.seat_mut()
-                    .with_retained_forward(task, &token, |venue| {
-                        venue.complete_host_file(address, &mut record, source, |fd| {
-                            dispatcher.admit_window_inode(fd)
-                        })
-                    })?;
                 Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(0))
             }
             // A memory-model or host-alias outcome edits the stopped CPU:
@@ -2176,6 +2168,115 @@ fn root_fork_seed(
         Ok(dispatcher) => (true, dispatcher.root_executable_seed()),
         Err(_) => (false, None),
     }
+}
+
+/// Decode a stopped CPL0 syscall frame as a host-file crossing and capture
+/// its record; `None` for any other crossing. Counted once in the run census.
+fn capture_host_file_crossing<M: CarrierCpuIo, Mem: CarrierMemoryIo>(
+    venue: &mut ForwardVenue<'_, M, Mem>,
+    frame: &carrick_x86::cpl0_entry::NativeFrame,
+    stats: &ForwardStats,
+) -> Result<Option<(carrick_guest_arch::KernelVa, Vec<u8>)>, TrapError> {
+    if frame.rax != carrick_el1_abi::HostFileCrossing::NUMBER {
+        return Ok(None);
+    }
+    stats.record(ForwardClass::Host("host-file"))?;
+    if frame.rcx != carrick_el1_abi::HostFileCrossing::FRAME_TAG {
+        return Err(TrapError::Hypervisor("host file crossing tag".into()));
+    }
+    let address = carrick_guest_arch::KernelVa::new(frame.rdi);
+    let len = usize::try_from(frame.rsi)
+        .map_err(|_| TrapError::Hypervisor("host file crossing length".into()))?;
+    Ok(Some((address, venue.capture_host_file(address, len)?)))
+}
+
+/// One captured host-file record and the ring address it is copied back to.
+struct CapturedHostFile<'a> {
+    address: carrick_guest_arch::KernelVa,
+    record: &'a mut [u8],
+}
+
+/// Who serves a captured host-file record, and the census that counts it.
+struct HostFileService<'a> {
+    dispatcher: &'a SyscallDispatcher,
+    authority: ForwardAuthority,
+    resources: &'a carrick_kernel::dispatch::resources::HostRootResources,
+    stats: &'a ForwardStats,
+}
+
+/// Serve one captured host-file record and copy it back through the stopped
+/// seat's retained forward. The one host-file settlement: the live trap and
+/// the KVM asm harness (`fixture_capture_forward_serving_host_file`, #4029)
+/// both end here.
+fn settle_captured_host_file<M: CarrierCpuIo, Mem: CarrierMemoryIo>(
+    seat: &mut ProductionCpuLease<M, Mem>,
+    task: TaskIdentity,
+    token: &ProductionForwardFrame,
+    captured: CapturedHostFile<'_>,
+    host: HostFileService<'_>,
+) -> Result<(), TrapError> {
+    let CapturedHostFile { address, record } = captured;
+    let source = serve_captured_host_file(
+        host.dispatcher,
+        host.authority,
+        host.resources,
+        record,
+        host.stats,
+    )?;
+    seat.with_retained_forward(task, token, |venue| {
+        venue.complete_host_file(address, record, source, |fd| {
+            host.dispatcher.admit_window_inode(fd)
+        })
+    })
+}
+
+/// #4029: the hand-driven KVM asm harness's forward capture, with host-file
+/// (window) crossings served by the runtime's own settlement. A stopped
+/// host-file crossing of `task` (a task of the process bound to `bound`) is
+/// decoded, served by `dispatcher` under `resources`, copied back and
+/// completed exactly as the live trap does: `Ok(None)`. Any other crossing
+/// goes to `other` with its frame token, for the harness to complete.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn fixture_capture_forward_serving_host_file<M: CarrierCpuIo, Mem: CarrierMemoryIo, R>(
+    seat: &mut ProductionCpuLease<M, Mem>,
+    task: TaskIdentity,
+    bound: TaskIdentity,
+    dispatcher: &SyscallDispatcher,
+    resources: &carrick_kernel::dispatch::resources::HostRootResources,
+    other: impl FnOnce(
+        &mut ForwardVenue<'_, M, Mem>,
+        &carrick_x86::cpl0_entry::NativeFrame,
+    ) -> Result<R, TrapError>,
+) -> Result<Option<(R, ProductionForwardFrame)>, TrapError> {
+    let stats = ForwardStats::default();
+    let (captured, token) = seat.capture_forward(task, |venue, frame| {
+        match capture_host_file_crossing(venue, frame, &stats)? {
+            Some(host_file) => Ok(Ok(host_file)),
+            None => other(venue, frame).map(Err),
+        }
+    })?;
+    let (address, mut record) = match captured {
+        Ok(host_file) => host_file,
+        Err(other) => return Ok(Some((other, token))),
+    };
+    settle_captured_host_file(
+        seat,
+        task,
+        &token,
+        CapturedHostFile {
+            address,
+            record: &mut record,
+        },
+        HostFileService {
+            dispatcher,
+            authority: ForwardAuthority::of(task, bound, stopped_subject(token.subject())),
+            resources,
+            stats: &stats,
+        },
+    )?;
+    seat.complete_forward(task, token, 0)?;
+    Ok(None)
 }
 
 /// Settle a captured record after the stopped seat has released physical custody.
