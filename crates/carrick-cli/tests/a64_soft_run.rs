@@ -478,9 +478,15 @@ fn assert_terminal_owner(
     record
 }
 
-/// #3988 (a): a thread blocked in a pipe read into an untouched mmap page
-/// while its sibling calls `kill(getpid(), SIGKILL)`: the run dies by
+/// #3988 (a) and (d): a thread blocked in a pipe read into an untouched mmap
+/// page while its sibling calls `kill(getpid(), SIGKILL)`: the run dies by
 /// signal 9 (shell status 137), never a member's fabricated exit 0.
+///
+/// It is also the idle-lane row (d): the blocked reader retires last, from
+/// the zone, with no host task loaded, so the in-ring owner's root exit
+/// crosses on the idle seat, is settled there (`IdleRootExit::settle`) and is
+/// taken by its exact owner (`take_delivered_root_exit`); the receipt names
+/// that crossing. Hosted arm64 took this crossing in 8 of 8 runs (#3988).
 #[test]
 fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
     let record = assert_terminal_owner(
@@ -489,14 +495,17 @@ fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
         128 + 9,
         "SIGKILL beside a blocked soft A64 reader did not end the run by signal 9",
     );
-    assert!(
-        ["loaded_root_exit", "idle_root_exit"].contains(&terminal_owner(&record)),
-        "the signal-9 terminal was not the in-ring closing owner's root exit: {record}"
+    assert_eq!(
+        terminal_owner(&record),
+        "idle_root_exit",
+        "the signal-9 terminal did not cross on the idle seat and reach its exact owner \
+         through IdleRootExit::settle: {record}"
     );
 }
 
 /// #3988 (b): the same blocked reader while its sibling calls
-/// `exit_group(42)`: the run's status is the caller's 42.
+/// `exit_group(42)`: the run's status is the caller's 42, published by the
+/// in-ring closing owner's root exit on the caller's loaded seat.
 #[test]
 fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
     let record = assert_terminal_owner(
@@ -505,9 +514,10 @@ fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
         42,
         "exit_group(42) beside a blocked soft A64 reader did not end the run with 42",
     );
-    assert!(
-        ["loaded_root_exit", "idle_root_exit"].contains(&terminal_owner(&record)),
-        "the 42 terminal was not the in-ring closing owner's root exit: {record}"
+    assert_eq!(
+        terminal_owner(&record),
+        "loaded_root_exit",
+        "the 42 terminal was not the in-ring closing owner's loaded root exit: {record}"
     );
 }
 
@@ -521,26 +531,10 @@ fn soft_run_terminal_owner_last_member_exit_group_is_its_nonzero_code() {
         77,
         "the last soft A64 member's exit_group(77) did not end the run with 77",
     );
-    assert!(
-        ["loaded_root_exit", "idle_root_exit"].contains(&terminal_owner(&record)),
-        "the 77 terminal was not the in-ring closing owner's root exit: {record}"
-    );
-}
-
-/// #3988 (d): the closing owner runs from the zone while its only sibling
-/// is parked in a futex wait, so no host task of the process is loaded when
-/// the owner crosses its root exit: the run's status is the owner's 61.
-#[test]
-fn soft_run_terminal_owner_exit_group_beside_a_parked_sibling_is_its_code() {
-    let record = assert_terminal_owner(
-        "a64_terminal_owner_idle_owner.c",
-        "terminal_idle_owner",
-        61,
-        "exit_group(61) beside a futex-parked soft A64 root did not end the run with 61",
-    );
-    assert!(
-        ["idle_root_exit"].contains(&terminal_owner(&record)),
-        "the 61 terminal did not cross on the idle seat and reach its exact owner through IdleRootExit::settle: {record}"
+    assert_eq!(
+        terminal_owner(&record),
+        "loaded_root_exit",
+        "the 77 terminal was not the in-ring closing owner's loaded root exit: {record}"
     );
 }
 
