@@ -321,6 +321,8 @@ impl Drop for GuestIdleWait<'_> {
 pub(super) enum EntryWaitVenue {
     Loaded,
     Idle,
+    /// An occupied physical idle lease waiting only for its admission holder.
+    OwedIdle,
 }
 
 /// Host-side wake route while a physical entry is refused. It is separate
@@ -1600,6 +1602,22 @@ mod tests {
         assert_eq!(idle.receive.try_recv(), Ok(()));
         worker.interrupt_for_shutdown();
         assert_eq!(idle.receive.try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn owed_idle_entry_wait_ignores_host_work_but_accepts_release_and_shutdown() {
+        let worker = WorkerKick::new(Arc::new(ReceiptLog::default()));
+        let owed = worker.publish_entry_wait(EntryWaitVenue::OwedIdle);
+        worker.wake_from_guest_idle();
+        assert_eq!(
+            owed.receive.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "host runnable work cannot wake an occupied physical lease"
+        );
+        owed.notify.try_send(()).expect("holder release wake");
+        assert_eq!(owed.receive.try_recv(), Ok(()));
+        worker.interrupt_for_shutdown();
+        assert_eq!(owed.receive.try_recv(), Ok(()));
     }
 
     #[test]

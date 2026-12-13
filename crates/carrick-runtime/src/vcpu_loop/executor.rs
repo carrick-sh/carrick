@@ -1981,9 +1981,16 @@ fn next_runnable<F: PersistentExecutor>(
 fn settle_owed_guest_idle<F: PersistentExecutor>(
     backend: &mut F,
     kick: &WorkerKick,
-    mut waited: GuestIdleExit,
+    waited: GuestIdleExit,
 ) -> Result<GuestIdleExit, NextError> {
-    while let GuestIdleExit::OwedKick(owed) = waited {
+    let mut owed = match waited {
+        GuestIdleExit::OwedKick(owed) => owed,
+        other => return Ok(other),
+    };
+    loop {
+        if kick.is_shutdown_interrupted() {
+            return Err(NextError::CarrierClosing);
+        }
         let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
         backend
             .arm_guest_idle()
@@ -1997,15 +2004,32 @@ fn settle_owed_guest_idle<F: PersistentExecutor>(
         let reentered = backend.wait_in_guest();
         backend.disarm_guest_idle();
         drop(reentry_wait);
-        waited = reentered.map_err(NextError::from_idle_error)?;
-        match &waited {
-            GuestIdleExit::OwedKick(next) if !owed.phase().advances_to(next.phase()) => {
-                return Err(NextError::IdleNoProgress {
-                    before: owed.phase(),
-                    after: next.phase(),
-                });
+        match reentered.map_err(NextError::from_idle_error)? {
+            GuestIdleExit::DeferEntry(wait) => {
+                // This was an admission refusal, not a guest exit. Retain the
+                // owed token and this physical seat until the holder releases.
+                // An ordinary runnable kick cannot wake OwedIdle while the
+                // guest slot is still occupied.
+                let wake = kick.publish_entry_wait(pool::EntryWaitVenue::OwedIdle);
+                let released = wait.enroll(&wake.notify);
+                if !released && !kick.is_shutdown_interrupted() {
+                    wake.wait();
+                }
+                drop(wake);
+                if kick.is_shutdown_interrupted() {
+                    return Err(NextError::CarrierClosing);
+                }
             }
-            GuestIdleExit::OwedKick(_) | GuestIdleExit::Idle(_) => {}
+            GuestIdleExit::OwedKick(next) => {
+                if !owed.phase().advances_to(next.phase()) {
+                    return Err(NextError::IdleNoProgress {
+                        before: owed.phase(),
+                        after: next.phase(),
+                    });
+                }
+                owed = next;
+            }
+            settled @ GuestIdleExit::Idle(_) => return Ok(settled),
             _ => {
                 return Err(NextError::Fatal(
                     "physical idle guest reentry left before slot settlement".into(),
@@ -2013,7 +2037,6 @@ fn settle_owed_guest_idle<F: PersistentExecutor>(
             }
         }
     }
-    Ok(waited)
 }
 
 fn wait_for_idle_admission(
