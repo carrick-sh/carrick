@@ -448,7 +448,7 @@ fn soft_run_exit_group_ends_a_running_worker() {
 }
 
 /// Run a #3988 terminal fixture through `carrick debug soft-run`.
-fn assert_terminal_status(source: &str, name: &str, expected: i32) {
+fn assert_terminal_status(source: &str, name: &str, expected: i32) -> serde_json::Value {
     let rootfs = fixture_rootfs(source, name);
     let command = format!("/{name}");
     let (status, out, stderr, record, stall) =
@@ -462,22 +462,29 @@ fn assert_terminal_status(source: &str, name: &str, expected: i32) {
         executor_entries(&record) > 0,
         "the soft threads did not run in the shared executor pool: {record}"
     );
+    record
 }
 
 // The runtime's typed receipt witness distinguishes signal death from exit 137.
 #[test]
 fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
-    assert_terminal_status("a64_terminal_owner_sigkill.c", "terminal_sigkill", 128 + 9);
+    let record =
+        assert_terminal_status("a64_terminal_owner_sigkill.c", "terminal_sigkill", 128 + 9);
+    assert_eq!(
+        record["terminal_owner"].as_str(),
+        Some("idle_root_exit"),
+        "SIGKILL idle root exit must publish its settlement receipt: {record}"
+    );
 }
 
 #[test]
 fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
-    assert_terminal_status("a64_terminal_owner_exit_group.c", "terminal_exit_group", 42);
+    let _ = assert_terminal_status("a64_terminal_owner_exit_group.c", "terminal_exit_group", 42);
 }
 
 #[test]
 fn soft_run_terminal_owner_last_member_exit_group_is_its_nonzero_code() {
-    assert_terminal_status(
+    let _ = assert_terminal_status(
         "a64_terminal_owner_last_member.c",
         "terminal_last_member",
         77,
