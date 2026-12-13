@@ -1592,6 +1592,36 @@ impl CarrierWaitService {
         self.inner.fail_next_enroll.store(true, Ordering::Release);
     }
 
+    /// Registrations whose subscriptions are attached (`Enrolled`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn enrolled_registration_count_for_test(&self) -> usize {
+        self.registration_count_for_test(|state| matches!(state, RegistrationState::Enrolled))
+    }
+
+    /// Registrations that can still be woken or consumed
+    /// (`Prepared`, `Enrolled` or `Ready`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn live_registration_count_for_test(&self) -> usize {
+        self.registration_count_for_test(|state| {
+            matches!(
+                state,
+                RegistrationState::Prepared
+                    | RegistrationState::Enrolled
+                    | RegistrationState::Ready
+            )
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn registration_count_for_test(&self, keep: impl Fn(&RegistrationState) -> bool) -> usize {
+        let state = self.inner.state.lock();
+        state
+            .entries
+            .values()
+            .filter(|entry| keep(&entry.state))
+            .count()
+    }
+
     fn install_producer_subscriptions(
         &self,
         token: ContinuationWakeToken,

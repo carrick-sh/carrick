@@ -7157,6 +7157,7 @@ fn vfork_continuation_enrollment_failure_releases_job_reservation() {
         1,
     );
     pool.control.wait_service.fail_next_enroll_for_test();
+    let control = Arc::clone(&pool.control);
     let parent_auth = fixture.parent_authority.take().unwrap();
     parent_auth
         .publish(&fixture.scheduler, Arc::clone(fixture.parent.thread()))
@@ -7165,9 +7166,124 @@ fn vfork_continuation_enrollment_failure_releases_job_reservation() {
 
     let _ = pool.shutdown();
 
+    assert_eq!(control.wait_service.live_registration_count_for_test(), 0);
+
     assert_eq!(fixture.runtime_directory.live_job_group_count(), 0);
     assert_eq!(fixture.runtime_directory.live_process_job_count(), 0);
     assert!(fixture.child_threads.is_empty());
+}
+
+#[test]
+fn vfork_child_activation_runs_only_after_parent_registration_enrols() {
+    let mut fixture = VforkTestFixture::new(14_509, 24_509);
+    let continuation = fixture.make_continuation();
+    let activation = fixture.make_activation(None);
+    let kernel = Arc::clone(&fixture.kernel);
+    let child = fixture.child.retain_exact();
+    let parent_thread = Arc::clone(fixture.parent.thread());
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    fixture
+        .parent_binding
+        .notify_on_terminal_settlement(terminal_tx);
+    fixture
+        .parent_binding
+        .block_with_vfork_continuation(continuation, activation);
+
+    let pool = start_pool(
+        Arc::clone(&fixture.scheduler),
+        Arc::clone(&fixture.factory),
+        1,
+    );
+    let control = Arc::clone(&pool.control);
+    let observed = Arc::new(parking_lot::Mutex::new(None));
+    let observed_in_hook = Arc::clone(&observed);
+    let _guard =
+        super::PreparedVforkChildActivation::set_test_hook(fixture.child.task(), move || {
+            *observed_in_hook.lock() = Some((
+                control.wait_service.enrolled_registration_count_for_test(),
+                matches!(
+                    parent_thread.execution_state(),
+                    ThreadExecutionState::Blocked { .. }
+                ),
+            ));
+            kernel
+                .exit_task(
+                    child.task().key().id,
+                    carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
+                    None,
+                )
+                .unwrap();
+        });
+    let parent_auth = fixture.parent_authority.take().unwrap();
+    parent_auth
+        .publish(&fixture.scheduler, Arc::clone(fixture.parent.thread()))
+        .unwrap();
+    drop(parent_auth);
+
+    terminal_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("parent terminal settlement after vfork release");
+    pool.shutdown().expect("clean pool shutdown");
+
+    assert_eq!(
+        *observed.lock(),
+        Some((1, true)),
+        "vfork child activated before the parked parent's registration enrolled"
+    );
+}
+
+#[test]
+fn vfork_child_activation_failure_after_enrol_fails_parent_once_and_retires_registration() {
+    let mut fixture = VforkTestFixture::new(14_510, 24_510);
+    let continuation = fixture.make_continuation();
+    let activation = fixture.make_activation(None);
+    let _failpoint = super::super::install_hvpatch_process_failpoint(
+        fixture.child.task(),
+        super::super::HvpatchProcessFailpoint::Activation,
+    );
+    fixture
+        .parent_binding
+        .block_with_vfork_continuation(continuation, activation);
+
+    let pool = start_pool(
+        Arc::clone(&fixture.scheduler),
+        Arc::clone(&fixture.factory),
+        1,
+    );
+    let control = Arc::clone(&pool.control);
+    let parent_auth = fixture.parent_authority.take().unwrap();
+    parent_auth
+        .publish(&fixture.scheduler, Arc::clone(fixture.parent.thread()))
+        .unwrap();
+    drop(parent_auth);
+
+    let shutdown = pool.shutdown();
+    assert!(
+        shutdown.is_err(),
+        "activation failure must publish the worker death: {shutdown:?}"
+    );
+
+    // Parked at parent+1, failed exactly once at parent+2.
+    let failed_at = ExecutionGeneration::from_raw(fixture.parent_generation.raw() + 2);
+    assert!(
+        matches!(
+            fixture.parent.thread().execution_state(),
+            ThreadExecutionState::Failed {
+                generation,
+                reason: ExecutionFailure::SnapshotRestoreFailed,
+            } if generation == failed_at
+        ),
+        "parent must be failed once, at its parked successor: {:?}",
+        fixture.parent.thread().execution_state()
+    );
+    assert_eq!(control.wait_service.live_registration_count_for_test(), 0);
+    assert!(matches!(
+        fixture.child.thread().execution_state(),
+        ThreadExecutionState::Failed { .. }
+    ));
+    assert!(fixture.child_threads.is_empty());
+    assert_eq!(fixture.runtime_directory.live_job_group_count(), 0);
+    assert_eq!(fixture.runtime_directory.live_process_job_count(), 0);
 }
 
 #[test]
