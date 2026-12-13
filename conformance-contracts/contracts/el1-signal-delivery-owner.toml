@@ -94,6 +94,7 @@ structural_budgets = []
 
 [bindings]
 vm_free = [
+  "carrick-kernel::kernel::continuation::tests::host_signal_during_prepared_handoff_stays_hidden_until_enrol (#4024: exact SIGUSR1 posted to the blocked thread is withheld from resume admission until wait enrolment completes)",
   "carrick-personality-linux::sigaction_contract::{a_handler_the_owner_cannot_deliver_stays_unrouted,dispositions_and_queries_need_no_frame_delivery,a_deliverable_handler_is_installed}",
   "carrick-kernel::run_result::tests::{native_terminal_exit_keeps_codes_and_names_signals,native_terminal_exit_rejects_non_linux_death_signals}",
   "carrick-el1-linux::aarch64_process_tests::native_signal_work_return_tests::*",
@@ -144,6 +145,7 @@ vm_free = [
 ]
 
 embed = [
+  "carrick-runtime::vcpu_loop::executor::carrier::soft_a64::tests::serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler (#4024: hosted soft A64 production pool receives SIGTERM after loaded arm and before guest entry; raw-syscall ELF handler exits zero)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_host_object_write_crossing_restarts_after_eintr (real host SIGTERM interrupts a real blocked host-socket HostObjectWriteCrossing through production KVM pool and CarrierWaitService; SA_RESTART restarts the write and delivers payload while non-SA_RESTART surfaces -EINTR, matching native Linux)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_retained_signal_owner_authenticates_live_then_retired_root (production KVM lease samples the retained native owner while live, then refuses the retired scheduler record after a real exit_group boundary)",
   "carrick-vmm-kvm::cpl0_initial_mm::serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reaches_the_ring (#3380: production KVM pool marks pending_host_work when host SIGTERM is pending while ingress.target is None so the guest returns at ring admission instead of losing the signal)",
