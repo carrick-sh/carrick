@@ -1089,7 +1089,7 @@ mod tests {
         fs::create_dir_all(root.join("crates/demo/src")).unwrap();
         fs::write(root.join(rel), "top\nfn a() -> u32 {\n    1\n}\n\nfn b() -> u32 {\n    2\n}\n\nfn c() -> u32 {\n    3\n}\n").unwrap();
         let base = git_commit(root, "base");
-        let head_src = "fn a() -> u32 {\n    10\n    + 1\n}\n\nfn b() -> u32 {\n    20\n}\n\nfn c() -> u32 {\n}\n";
+        let head_src = "fn a() -> u32 {\n    10\n    + 1\n    + 2\n}\n\nfn b() -> u32 {\n    20\n}\n\nfn c() -> u32 {\n}\n";
         fs::write(root.join(rel), head_src).unwrap();
         let head = git_commit(root, "head");
         let diff = command::run_checked(
@@ -1108,7 +1108,7 @@ mod tests {
             assert!(match i {
                 0 => m.starts_with("top\nfn a()"),
                 1 => m.contains("fn a() -> u32 {\n    1\n}") && m.contains("    20\n}"),
-                2 => m.contains("    10\n    + 1\n}") && m.contains("    2\n}"),
+                2 => m.contains("    10\n    + 1\n    + 2\n}") && m.contains("    2\n}"),
                 3 => m.contains("fn c() -> u32 {\n    3\n}"),
                 _ => false,
             });
