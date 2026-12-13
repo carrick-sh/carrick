@@ -316,6 +316,27 @@ pub enum RemovedRowLane {
 /// that removal cannot fail. A remover with other state to retire for the
 /// member takes the proof first, so an index fault leaves everything
 /// untouched for the member's own lane to classify.
+///
+/// Only the registry that holds the brand's seal can prove a row:
+///
+/// ```compile_fail,E0308
+/// extern crate alloc;
+/// use alloc::{collections::BTreeMap, vec::Vec};
+/// use carrick_core::terminal::{ExactRingRow, RingRegistryBrand, RingRegistryRow};
+/// struct Foreign;
+/// struct Other;
+/// impl RingRegistryBrand for Foreign { type Seal = (); }
+/// impl RingRegistryBrand for Other { type Seal = u8; }
+/// # fn probe<M: RingRegistryRow<Foreign>>(
+/// #     members: &mut BTreeMap<u64, M>,
+/// #     records: &mut BTreeMap<u64, u64>,
+/// #     by_process: &mut BTreeMap<u64, ((), Vec<u64>)>,
+/// # ) {
+/// let _ = ExactRingRow::<Foreign, _, _, _>::prove(
+///     &0_u8, members, records, by_process, 1, 2, 3,
+/// );
+/// # }
+/// ```
 pub struct ExactRingRow<'m, O, K, R, M> {
     member: OccupiedEntry<'m, K, M>,
     record: OccupiedEntry<'m, R, K>,
@@ -1986,7 +2007,97 @@ mod tests {
             members.get(&7).unwrap().registration.borrow().is_some(),
             "a refused removal must retain the unique registration token"
         );
-        let (row, receipt) = remove_exact_ring_member::<Brand, _, _, _, _, _>(
+        // Each single index fault refuses the proof and changes nothing: a
+        // record filed for another key, a key filed twice in its process,
+        // and a key the member index lost.
+        records.insert(91, 8);
+        assert!(
+            ExactRingRow::<Brand, _, _, _>::prove(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_none()
+        );
+        records.insert(91, 7);
+        by_process.get_mut(&2).unwrap().1.push(7);
+        assert!(
+            ExactRingRow::<Brand, _, _, _>::prove(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_none()
+        );
+        by_process.get_mut(&2).unwrap().1.pop();
+        let held = members.remove(&7).unwrap();
+        assert!(
+            ExactRingRow::<Brand, _, _, _>::prove(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_none()
+        );
+        members.insert(7, held);
+        assert_eq!(records.get(&91), Some(&7));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![7]);
+        assert!(members.get(&7).unwrap().registration.borrow().is_some());
+
+        // A second, host-retired row beside it: removing one exact row
+        // leaves the other filed, and names whose lane still owes it.
+        let host_birth = birth_receipt(
+            0x8123_4567_89ab_cdee,
+            0x9234_5678_9abc_def1,
+            0xa345_6789_abcd_ef14,
+        );
+        let host_member = Box::new(Member {
+            birth: host_birth,
+            exit: MemberExitCustody::new(),
+        });
+        host_member
+            .exit
+            .commit_host_zone_terminal(&crate::lifecycle::RegistryWriteHeld::for_test());
+        members.insert(
+            9,
+            Row {
+                member: host_member,
+                registration: RefCell::new(None),
+            },
+        );
+        records.insert(93, 9);
+        by_process.get_mut(&2).unwrap().1.insert(0, 9);
+
+        // Proving alone mutates nothing.
+        assert!(
+            ExactRingRow::<Brand, _, _, _>::prove(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_some()
+        );
+        assert_eq!(members.len(), 2);
+        assert_eq!(records.get(&91), Some(&7));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![9, 7]);
+
+        let (row, receipt, lane) = remove_exact_ring_member::<Brand, _, _, _, _, _>(
             &Seal(()),
             &mut members,
             &mut records,
@@ -1997,9 +2108,30 @@ mod tests {
         )
         .unwrap();
         assert!(receipt.is_some_and(|receipt| receipt.acknowledges(birth)));
+        assert_eq!(lane, RemovedRowLane::RingRetiring);
+        assert!(row.registration.borrow().is_none());
+        assert!(members.contains_key(&9) && !members.contains_key(&7));
+        assert_eq!(records.get(&93), Some(&9));
+        assert!(!records.contains_key(&91));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![9]);
+
+        let (_, receipt, lane) = remove_exact_ring_member::<Brand, _, _, _, _, _>(
+            &Seal(()),
+            &mut members,
+            &mut records,
+            &mut by_process,
+            9,
+            93,
+            2,
+        )
+        .unwrap();
+        assert!(
+            receipt.is_none(),
+            "a host-retired row mints no ring receipt"
+        );
+        assert_eq!(lane, RemovedRowLane::HostRetired);
         assert!(members.is_empty() && records.is_empty());
         assert!(by_process.get(&2).unwrap().1.is_empty());
-        assert!(row.registration.borrow().is_none());
     }
 
     struct Page {
