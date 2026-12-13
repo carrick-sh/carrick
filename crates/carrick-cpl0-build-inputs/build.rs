@@ -1,4 +1,4 @@
-#[path = "src/x86/image_inputs.rs"]
+#[path = "x86/image_inputs.rs"]
 mod image_inputs;
 
 use std::path::{Path, PathBuf};
