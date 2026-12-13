@@ -2542,6 +2542,7 @@ impl PreparedRun {
                         argv,
                         envp,
                         rootfs_dir: None,
+                        upper_dir: None,
                         workdir: None,
                         el1_elf_override: None,
                         max_syscalls: max_traps,
