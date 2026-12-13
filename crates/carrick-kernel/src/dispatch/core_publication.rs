@@ -22,22 +22,20 @@ pub struct CoreProcessSnapshot {
 /// A core file this dispatcher published in the guest filesystem.
 ///
 /// Only [`SyscallDispatcher::publish_core_atomic`]'s rename mints one: the
-/// private field keeps every other crate from building it.
+/// private artifact path keeps other modules from building it.
 ///
 /// ```compile_fail,E0451
 /// let _ = carrick_kernel::dispatch::core_publication::CorePublication {
 ///     path: String::new(),
 ///     bytes: 0,
 ///     generation: 0,
-///     published: (),
 /// };
 /// ```
 #[derive(Clone, Debug)]
 pub struct CorePublication {
-    pub path: String,
+    path: String,
     pub bytes: usize,
     pub generation: u64,
-    published: (),
 }
 
 impl CorePublication {
@@ -442,7 +440,6 @@ impl SyscallDispatcher {
                         path: final_path.clone(),
                         bytes: bytes_len,
                         generation,
-                        published: (),
                     })
                 })();
                 if publication.is_err() {
@@ -588,7 +585,6 @@ impl SyscallDispatcher {
                                     path: final_path.clone(),
                                     bytes: bytes_len,
                                     generation,
-                                    published: (),
                                 })
                             })();
                             if publication.is_err() {
