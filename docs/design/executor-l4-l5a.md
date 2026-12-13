@@ -635,16 +635,21 @@ keeps L3b’s physical `OwedKick(OwedKick)` re-entry of the same peer under
 a fresh arm before **any** host queue probe, task selection or task load
 on its occupied slot. The Linux x86 `settle_owed_guest_idle` helper retains the exact
 physical lease across each guest scheduler entry, called before the
-host queue probe. `IdleSettlementPhase` must advance from
-SwitchedRecord to InstalledSpace or settle to `Idle`; a repeated phase
-fails as `IdleNoProgress`, and a non-idle exit during re-entry is fatal.
+host queue probe. Every real exit with an occupied slot re-enters the
+same lease under a fresh arm: a runnable native thread keeps its switched
+record across a syscall trap, a doorbell, or a second host kick that lands
+before the guest takes its reschedule vector, so a repeated
+`IdleSettlementPhase` is the guest still owning its CPU, not a failure
+(#4008 hosted soft x86). A vacant `Idle` proof, a parked `Service`, a
+`RootExit` or an `Unsupported` stop leaves through the caller's ordinary
+idle-exit handling.
 The CPL0 leaf queues the guest vector once on a switched record in
 `run_idle_peer` before the issuer reads the stopped words. No new
 wait/retry budget or host polling is introduced. The joined match keeps
 `OwedKick` fatal on the Linux x86 zone lane and refuses
 `Unexposed` on every lane; the envelope merely projects `IdleProofSource` via
 `SettledIdleSlot::admit_source`, without another issuer. Delete the
-CPL0 guest-vector route, physical re-entry, phase progress check, move
+CPL0 guest-vector route, physical re-entry, move
 the re-entry after the host-queue probe, accept `Unexposed`, and accept
 zone `OwedKick` one site at a time; each has a production red
 row on KVM and soft x86. Soft A64 exercises the shared `Zone`/`Unexposed`

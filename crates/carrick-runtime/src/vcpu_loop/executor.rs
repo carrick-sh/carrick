@@ -466,12 +466,6 @@ where
                 );
                 return Err(error);
             }
-            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-            Err(NextError::IdleNoProgress { before, after }) => {
-                return Err(format!(
-                    "physical idle guest exit made no settlement progress: before={before:?} after={after:?}"
-                ));
-            }
         };
         let mut running = match taken {
             Ok(Some(running)) => running,
@@ -1715,11 +1709,6 @@ enum NextError {
     Queue(carrick_kernel::kernel::RunQueueError),
     Fatal(String),
     CarrierClosing,
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    IdleNoProgress {
-        before: IdleSettlementPhase,
-        after: IdleSettlementPhase,
-    },
 }
 
 impl NextError {
@@ -1903,10 +1892,11 @@ fn next_runnable<F: PersistentExecutor>(
                 }
                 GuestIdleExit::Unsupported => {}
                 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-                GuestIdleExit::OwedKick(_) => {
-                    return Err(NextError::Fatal(
-                        "physical idle lane leaked an owed KICK past reentry".into(),
-                    ));
+                GuestIdleExit::OwedKick(owed) => {
+                    return Err(NextError::Fatal(format!(
+                        "physical idle lane leaked an owed KICK past reentry: phase={:?}",
+                        owed.phase()
+                    )));
                 }
             }
         }
@@ -1968,15 +1958,22 @@ fn next_runnable<F: PersistentExecutor>(
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
         #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-        GuestIdleExit::OwedKick(_) => Err(NextError::Fatal(
-            "zone idle lane returned a physical owed KICK".into(),
-        )),
+        GuestIdleExit::OwedKick(owed) => Err(NextError::Fatal(format!(
+            "zone idle lane returned a physical owed KICK: phase={:?}",
+            owed.phase()
+        ))),
     }
 }
 
 /// Keep the same physical lease until the CPL0 guest scheduler has cleared
 /// both occupancy words. Each iteration performs one armed guest entry and
-/// observes one real exit; the phase must advance before another entry.
+/// observes one real exit. An occupied slot after a real exit is the guest
+/// still owning its CPU (a runnable native thread keeps its switched record
+/// across a syscall trap, a doorbell, or a host kick that arrived before the
+/// guest took its reschedule vector): the lease re-enters the same guest
+/// lane and never probes the host queue until the issuer proves vacancy.
+/// Exits that end or park the guest lane leave through the caller's
+/// ordinary idle-exit handling.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 fn settle_owed_guest_idle<F: PersistentExecutor>(
     backend: &mut F,
@@ -2020,21 +2017,8 @@ fn settle_owed_guest_idle<F: PersistentExecutor>(
                     return Err(NextError::CarrierClosing);
                 }
             }
-            GuestIdleExit::OwedKick(next) => {
-                if !owed.phase().advances_to(next.phase()) {
-                    return Err(NextError::IdleNoProgress {
-                        before: owed.phase(),
-                        after: next.phase(),
-                    });
-                }
-                owed = next;
-            }
-            settled @ GuestIdleExit::Idle(_) => return Ok(settled),
-            _ => {
-                return Err(NextError::Fatal(
-                    "physical idle guest reentry left before slot settlement".into(),
-                ));
-            }
+            GuestIdleExit::OwedKick(next) => owed = next,
+            settled => return Ok(settled),
         }
     }
 }

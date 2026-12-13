@@ -955,15 +955,6 @@ impl OwedKick {
     }
 }
 
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-impl IdleSettlementPhase {
-    /// The guest scheduler must clear the switched record before its idle
-    /// path can leave the installed address space.
-    pub(crate) fn advances_to(self, next: Self) -> bool {
-        matches!((self, next), (Self::SwitchedRecord, Self::InstalledSpace))
-    }
-}
-
 /// A stopped carrier's authenticated physical idle slot. The carrier keeps
 /// the guest execution lease and retained zone alive for this projection.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
