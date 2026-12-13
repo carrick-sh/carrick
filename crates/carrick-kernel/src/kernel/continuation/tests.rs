@@ -1989,6 +1989,63 @@ fn preparing_cancel_with_concurrent_recheck_clone_dequeues_futex_once() {
 }
 
 #[test]
+fn preparing_cancel_with_concurrent_recheck_clone_dequeues_shared_word_once() {
+    let (kernel, context) = bootstrap(15_153);
+    let generation = publish(&context, 0x3153);
+    let word = Box::new(std::sync::atomic::AtomicU32::new(42));
+    let location = direct_shared_word_location(&word);
+    let key = shared_queue_key(location);
+    let table = kernel.shared_futex().table();
+    let continuation = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::WaitOnSharedWord {
+            location,
+            waiter_key: location.waiter_key(),
+            generation: table.prepare_wait(key),
+            value: 42,
+            sysv: None,
+        },
+        capture(&context, generation),
+    )
+    .expect("shared word continuation");
+    let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+    let service = CarrierWaitService::new(scheduler);
+    let registration = service.prepare_registration(&continuation);
+    let token = registration.wake_token();
+    let at_clone = Arc::new(Barrier::new(2));
+    let release_clone = Arc::new(Barrier::new(2));
+    let at_clone_hook = Arc::clone(&at_clone);
+    let release_hook = Arc::clone(&release_clone);
+    service.set_before_recheck_hook(move || {
+        at_clone_hook.wait();
+        release_hook.wait();
+    });
+    let inner = Arc::clone(&service.inner);
+    let recheck =
+        thread::spawn(move || inner.recheck_token(token, readiness::HostFdSample::Sample));
+    at_clone.wait();
+    service
+        .cancel_registration_with_cause(registration, CancellationCause::ProcessExit)
+        .expect("cancel exact Prepared shared-word registration");
+    drop(continuation);
+    let counted = table.wake(key, 1);
+    release_clone.wait();
+    assert_eq!(recheck.join().expect("recheck thread"), Ok(None));
+    service.clear_test_hooks();
+    assert_eq!(
+        counted, 0,
+        "cancel must remove shared queue membership despite the retained clone",
+    );
+    assert_eq!(
+        service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Cancelled(CancellationCause::ProcessExit),
+    );
+    assert_eq!(
+        await_event(&service, token),
+        Err(WaitServiceError::Cancelled(CancellationCause::ProcessExit)),
+    );
+}
+
+#[test]
 fn terminal_during_handoff_withdraws_prepared_wait_while_peer_runs() {
     let (fixture, futex) = control_quantum_fixture(15_150, ContinuationFamily::FutexWait);
     let futex = futex.expect("futex source");
