@@ -20,30 +20,6 @@ pub fn soft_root_has_host_wait(report: &str) -> bool {
         .any(|line| line == "root read wait evidence: ZoneParkedObjectWait")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::soft_root_has_host_wait;
-
-    #[test]
-    fn root_wait_report_requires_an_exact_settlement_verdict() {
-        assert!(soft_root_has_host_wait(
-            "root read wait evidence: ZoneParkedObjectWait\n"
-        ));
-        assert!(!soft_root_has_host_wait(
-            "root read wait evidence: SchedulerHostWait\n"
-        ));
-        assert!(!soft_root_has_host_wait(
-            "root thread: Running\nroot read wait evidence: Absent\n"
-        ));
-        assert!(!soft_root_has_host_wait(
-            "root thread: Running\nroot read wait evidence: ZoneParkedFutexWait\n"
-        ));
-        assert!(!soft_root_has_host_wait(
-            "root read wait evidence: ZoneParkedObjectWaitForeign\n"
-        ));
-    }
-}
-
 impl ReportWatch {
     pub fn new(path: &Path) -> Result<Self, String> {
         let parent = path.parent().ok_or("report has no parent directory")?;
@@ -133,5 +109,29 @@ impl ReportWatch {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soft_root_has_host_wait;
+
+    #[test]
+    fn root_wait_report_requires_an_exact_settlement_verdict() {
+        assert!(soft_root_has_host_wait(
+            "root read wait evidence: ZoneParkedObjectWait\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root read wait evidence: SchedulerHostWait\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root thread: Running\nroot read wait evidence: Absent\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root thread: Running\nroot read wait evidence: ZoneParkedFutexWait\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root read wait evidence: ZoneParkedObjectWaitForeign\n"
+        ));
     }
 }
