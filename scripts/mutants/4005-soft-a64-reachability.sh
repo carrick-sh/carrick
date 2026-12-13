@@ -23,6 +23,7 @@ elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64
 [ -n "$elf" ] || { echo 'reachability: missing production EL1 image' >&2; exit 2; }
 cc -nostdlib -static -no-pie -o "$root/close_worker" crates/carrick-cli/tests/fixtures/a64_exit_group_running_worker.S
 cc -nostdlib -static -no-pie -o "$root/last_raw_exit" crates/carrick-cli/tests/fixtures/a64_last_raw_exit.S
+cc -nostdlib -static -no-pie -o "$root/last_sibling_raw_exit" crates/carrick-cli/tests/fixtures/a64_last_sibling_raw_exit.S
 
 run_row() {
     local name=$1 expected=$2
@@ -68,30 +69,33 @@ PY
 
 run_row close_worker 42
 run_row last_raw_exit 79
+run_row last_sibling_raw_exit 79
 
 # Exercise the two-thread handoff with deliberate local CPU load. The
 # CARRICK_ALLOW_LOAD admission is explicit, and the exact load PIDs are reaped.
 yes > /dev/null & load_pids+=("$!")
 yes > /dev/null & load_pids+=("$!")
-for sample in $(seq 1 10); do
-    CARRICK_ALLOW_LOAD=1 CARRICK_RUN_ID="4005-raw-load-$sample-$$" \
-        "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" \
-        --summary-out "$root/raw-load-$sample.json" -- /last_raw_exit \
-        > "$root/raw-load-$sample.log" 2>&1 || cli_status=$?
-    [ "${cli_status:-0}" -eq 0 ] || [ "$cli_status" -eq 79 ] || {
-        cat "$root/raw-load-$sample.log"
-        echo "reachability: loaded raw exit sample $sample failed with $cli_status" >&2
-        exit 1
-    }
-    python3 - "$root/raw-load-$sample.json" "$sample" <<'PY'
+for name in last_raw_exit last_sibling_raw_exit; do
+    for sample in $(seq 1 10); do
+        CARRICK_ALLOW_LOAD=1 CARRICK_RUN_ID="4005-$name-load-$sample-$$" \
+            "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" \
+            --summary-out "$root/$name-load-$sample.json" -- "/$name" \
+            > "$root/$name-load-$sample.log" 2>&1 || cli_status=$?
+        [ "${cli_status:-0}" -eq 0 ] || [ "$cli_status" -eq 79 ] || {
+            cat "$root/$name-load-$sample.log"
+            echo "reachability: loaded $name sample $sample failed with $cli_status" >&2
+            exit 1
+        }
+        python3 - "$root/$name-load-$sample.json" "$sample" <<'PY'
 import json, sys
 summary = json.load(open(sys.argv[1]))
 assert summary['exit_code'] == 79, (sys.argv[2], summary)
 assert summary['executor_entries'] > 0, (sys.argv[2], summary)
 PY
-    unset cli_status
+        unset cli_status
+    done
+    echo "$name under CARRICK_ALLOW_LOAD=1 local CPU load: 10/10 status 79"
 done
-echo 'raw last exit under CARRICK_ALLOW_LOAD=1 local CPU load: 10/10 status 79'
 for pid in "${load_pids[@]}"; do
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
@@ -129,4 +133,6 @@ PY
 run_status_mutant close_worker crates/carrick-cli/tests/fixtures/a64_exit_group_running_worker.S \
     'mov x20, #42' 'mov x20, #43' 42 43
 run_status_mutant last_raw_exit crates/carrick-cli/tests/fixtures/a64_last_raw_exit.S \
+    'mov x0, #79' 'mov x0, #80' 79 80
+run_status_mutant last_sibling_raw_exit crates/carrick-cli/tests/fixtures/a64_last_sibling_raw_exit.S \
     'mov x0, #79' 'mov x0, #80' 79 80
