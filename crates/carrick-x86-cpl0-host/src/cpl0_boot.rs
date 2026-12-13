@@ -6157,6 +6157,16 @@ pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
 /// Only [`ProductionCpuLease::stopped_idle_zone`] can issue this view. The
 /// borrow keeps the physical lease alive, and the wake sink keeps its zone
 /// mapping alive while the shared idle proof reads both occupancy words.
+/// A foreign crate cannot fabricate the view or select another slot:
+///
+/// ```compile_fail,E0451
+/// use carrick_x86_cpl0_host::cpl0_boot::StoppedIdleZone;
+/// let _: StoppedIdleZone<'static> = StoppedIdleZone {
+///     slot: carrick_sched_core::SlotId::from_index(7).unwrap(),
+///     wake: panic!(),
+///     _lease: std::marker::PhantomData,
+/// };
+/// ```
 pub struct StoppedIdleZone<'lease> {
     slot: SlotId,
     wake: Arc<dyn carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>>,
