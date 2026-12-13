@@ -3,7 +3,7 @@
 //! `carrick_usdt_probes` is emitted when BOTH hold:
 //!
 //! 1. the target is one where carrick fires real probes at all: `macos` (any
-//!    arch), `x86_64`/`aarch64` `linux`, or `x86_64` `freebsd`. This is the same set the manifest
+//!    arch), or `x86_64` `linux`/`freebsd`. This is the same set the manifest
 //!    scopes the `usdt` dependency to; keep the two in step.
 //! 2. the BUILD HOST would make `usdt` generate code for that same target.
 //!
@@ -28,7 +28,7 @@
 //! the arm instead.
 //!
 //! Effect: native builds (host == target backend and arch, which includes every
-//! signed macOS release and the Linux/FreeBSD x86_64 and Linux aarch64 lanes, gnu or musl) keep
+//! signed macOS release and the Linux/FreeBSD x86_64 lanes, gnu or musl) keep
 //! exactly the real provider they had. A cross build whose host would emit the
 //! wrong asm gets the stub (no probes) instead of failing to compile; before
 //! this it could not be built at all, so no working configuration loses probes.
@@ -41,8 +41,7 @@ fn main() {
     let host = std::env::var("HOST").unwrap_or_default();
 
     let target_fires_probes = target_os == "macos"
-        || (target_os == "linux" && matches!(target_arch.as_str(), "x86_64" | "aarch64"))
-        || (target_os == "freebsd" && target_arch == "x86_64");
+        || (matches!(target_os.as_str(), "linux" | "freebsd") && target_arch == "x86_64");
     if !target_fires_probes {
         return;
     }
