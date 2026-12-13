@@ -189,6 +189,17 @@ fn retired_conflicts_with_root(
 impl ExtentTable {
     /// Create an empty extent table with no registered roots and a fresh
     /// invalidation domain.
+    ///
+    /// Code epochs cannot be forged or set to arbitrary values from outside
+    /// this crate, even with `test-support` enabled:
+    /// ```compile_fail,E0599
+    /// use carrick_softmmu::ExtentTable;
+    /// let _ = ExtentTable::with_initial_code_epoch(0);
+    /// ```
+    #[cfg_attr(
+        not(feature = "test-support"),
+        doc = "\nWithout `test-support`, the boundary saturation constructor is absent:\n```compile_fail,E0599\nuse carrick_softmmu::ExtentTable;\nlet _ = ExtentTable::new_near_code_epoch_saturation();\n```"
+    )]
     pub fn new() -> Result<Self, GenerationExhausted> {
         Ok(Self {
             by_base: BTreeMap::new(),
@@ -196,6 +207,25 @@ impl ExtentTable {
             code_pages: BTreeMap::new(),
             extents_visited: AtomicU64::new(0),
             domain: SoftDomainHandle::new()?,
+            reclaim: ReclaimQueue::new(),
+            terminal: false,
+        })
+    }
+
+    /// Create an empty extent table whose invalidation domain starts at
+    /// `u64::MAX - 1`, two real code-epoch bumps below saturation (`0`).
+    ///
+    /// Sealed to `test-support` and fixed to the two-writes-before-saturation
+    /// boundary (no arbitrary epoch argument or live setter) so witnesses still
+    /// drive real guest code writes through production paths to reach `0`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new_near_code_epoch_saturation() -> Result<Self, GenerationExhausted> {
+        Ok(Self {
+            by_base: BTreeMap::new(),
+            root_generations: BTreeMap::new(),
+            code_pages: BTreeMap::new(),
+            extents_visited: AtomicU64::new(0),
+            domain: SoftDomainHandle::with_initial_code_epoch(u64::MAX - 1)?,
             reclaim: ReclaimQueue::new(),
             terminal: false,
         })

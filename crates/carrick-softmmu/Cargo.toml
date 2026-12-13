@@ -15,6 +15,8 @@ workspace = true
 [features]
 # Thread identity for refusing a CPU's own thread waiting on itself.
 std = []
+# Sealed test-only constructors for boundary states (code-epoch saturation).
+test-support = []
 
 [dependencies]
 carrick-core = { path = "../carrick-core" }

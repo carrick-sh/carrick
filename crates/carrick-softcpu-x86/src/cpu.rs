@@ -58,7 +58,19 @@ pub enum SoftCpuExit {
 
 pub use carrick_host_jit::JitCodeBuffer;
 
-type BlockKey = (u64, (usize, usize, bool));
+/// Access-mode tag bits captured once per dispatcher launch (`SoftCpuContext::tlb_tag_bits`).
+///
+/// Keying translated blocks and pending link requests by mode keeps CPL, AC,
+/// WP, SMEP, SMAP, and NXE transitions from dropping in-JIT links (#3863).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ModeKey(u64);
+
+type BlockKey = (u64, (usize, usize, bool), ModeKey);
+
+#[inline(always)]
+const fn block_key_hash(rip: u64, mode: ModeKey) -> usize {
+    ((rip ^ mode.0.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+}
 
 /// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
 /// Each block owns one slot of the CPU's shared code arena (#3710), and
@@ -120,12 +132,38 @@ impl Drop for BlockChain {
 /// Link words per soft x86 CPU: two chained exits for every resident block.
 const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
-/// Everything a link's validity depends on (#3863): the domain's code epoch,
-/// this CPU's TLB flush count, its TLB tag bits (CPL, SMAP, AC) and the
-/// block limits (they are part of a block's key). Links made under one value
-/// are dropped under any other. CR3 is not here: the dispatcher validates a
-/// block through the TLB, so a root change counts when it flushes.
-type ChainGeneration = (u64, u64, u64, usize, usize);
+/// Everything a link's validity depends on (#3863): the context identity,
+/// the domain's code epoch, this CPU's TLB flush count, and the block limits
+/// (`max_block_insns`, `max_block_span`). Mode is part of [`BlockKey`], not
+/// the generation, and stepping (`limits.2`) is launch-local rather than a
+/// generation transition. CR3 counts through the TLB flush.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChainGeneration {
+    identity: crate::context::ContextIdentity,
+    code_epoch: u64,
+    tlb_flush_generation: u64,
+    max_block_insns: usize,
+    max_block_span: usize,
+}
+
+/// Lifecycle state of in-JIT links owned by [`SoftCpu`] (#3863).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainState {
+    /// No link exists: fresh CPU, after `invalidate_translated_blocks`, or
+    /// while chaining is off (`jit_chaining` false or code epoch saturated to 0).
+    Unbound,
+    /// Every linked word was validated under this generation.
+    Bound(ChainGeneration),
+}
+
+/// Pending direct-exit link request left by the previous launch (#3863).
+/// Bound to the launch's native SIMD class and [`ModeKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingChainSite {
+    slot: ChainSlot,
+    simd: bool,
+    mode: ModeKey,
+}
 
 impl CachedBlock {
     #[inline(always)]
@@ -179,14 +217,14 @@ pub struct SoftCpu {
     last_exit_plain: bool,
     gateway_ready: bool,
     /// In-JIT chaining (#3863): the link words, the ones linked since the
-    /// last unlink-all, and the generation they were linked under.
+    /// last unlink-all, and the generation state they were linked under.
     chain_slots: std::sync::Arc<ChainSlots>,
     chain_linked: Vec<ChainSlot>,
-    chain_generation: Option<ChainGeneration>,
+    chain_state: ChainState,
     jit_chaining: bool,
-    /// The link word the last launch left through and whether that launch
-    /// ran with native SIMD state loaded.
-    chain_site: Option<(ChainSlot, bool)>,
+    /// The link word the last launch left through, its native SIMD class,
+    /// and the launch mode key it was taken under.
+    chain_site: Option<PendingChainSite>,
     chained_blocks: u64,
     chained_total: u64,
     dispatches: u64,
@@ -446,7 +484,7 @@ impl SoftCpu {
             gateway_ready: false,
             chain_slots,
             chain_linked: Vec::new(),
-            chain_generation: None,
+            chain_state: ChainState::Unbound,
             jit_chaining: true,
             chain_site: None,
             chained_blocks: 0,
@@ -665,13 +703,14 @@ impl SoftCpu {
     }
 
     /// Chain blocks inside translated code (the default, #3863), or return
-    /// to the dispatcher on every block edge. Turning it off unlinks every
-    /// link; blocks translated meanwhile carry no chained exits.
+    /// to the dispatcher on every block edge. Turning it off drops all links
+    /// on the next dispatcher entry (`Bound(g) -> Unbound`); blocks
+    /// translated meanwhile carry no chained exits.
     pub fn set_jit_chaining(&mut self, enabled: bool) {
         self.jit_chaining = enabled;
-        self.chain_site = None;
-        let cause = (!enabled).then_some(LinkDropCause::Off);
-        self.unlink_all_chains(cause);
+        if !enabled {
+            self.chain_site = None;
+        }
     }
 
     /// Block entries made by the dispatcher (the slow path). A launch that
@@ -738,7 +777,7 @@ impl SoftCpu {
         self.chain_site = None;
         self.chain_pred = BlockLink::NONE;
         self.unlink_all_chains(None);
-        self.chain_generation = None;
+        self.chain_state = ChainState::Unbound;
         self.blocks.clear();
     }
 
@@ -853,6 +892,10 @@ impl SoftCpu {
             .map_err(|InventoryTerminal| EmitError::InventoryTerminal { va: self.ctx.rip })?;
         self.ctx.reset_bounce();
         self.ctx.sync_tlb_tag_bits();
+        // Capture the launch's mode key once at dispatcher entry so every
+        // block lookup (including `last_key` after a `POPFQ` that flips AC)
+        // and pending link request uses the mode under which this launch ran.
+        let mode = ModeKey(self.ctx.tlb_tag_bits);
 
         let (rip, max_i, max_s) = (self.ctx.rip, self.max_block_insns, self.max_block_span);
         // SDM Vol. 3A §17.3.1.1 / §18.2.4: instruction-execution breakpoints (DR0..DR3 with
@@ -891,50 +934,62 @@ impl SoftCpu {
         // domain's code_epoch. No guest pointer or mapping authority is cached here.
         let domain_code_epoch = self.ctx.seat.code_epoch();
         let tlb_flush_generation = self.ctx.tlb.flush_generation();
-        let tlb_tag_bits = self.ctx.tlb_tag_bits;
-        // The in-JIT links' generation check (#3863). The dispatcher is the
-        // only place links are made, and it validates the block it links to
-        // below, under this generation. Whatever that validation reads is in
-        // the generation, so a link made under it holds until it moves; when
-        // it has moved, every link goes before any translated code runs.
-        let chainable = self.jit_chaining && !limits.2 && domain_code_epoch != 0;
-        let generation = (
-            domain_code_epoch,
+        // The in-JIT links' generation state machine (#3863 slice 3).
+        // Mode is in `BlockKey`, not here; `limits.2` (stepping) is
+        // launch-local and never triggers a drop, though a stepping launch
+        // still observes and executes a generation-move or chaining-off drop.
+        let chaining_enabled = self.jit_chaining && domain_code_epoch != 0;
+        let chainable = chaining_enabled && !limits.2;
+        let generation = ChainGeneration {
+            identity: self.ctx.identity(),
+            code_epoch: domain_code_epoch,
             tlb_flush_generation,
-            tlb_tag_bits,
-            max_i,
-            max_s,
-        );
-        let same_generation = self.chain_generation == Some(generation);
-        if !same_generation || !chainable {
-            let cause = if !self.jit_chaining || domain_code_epoch == 0 {
-                Some(LinkDropCause::Off)
-            } else if let Some((prev_code, prev_tlb, prev_mode, prev_max_i, prev_max_s)) =
-                self.chain_generation
-            {
-                LinkDropCause::single(&[
-                    (LinkDropCause::Code, prev_code != domain_code_epoch),
-                    (LinkDropCause::Tlb, prev_tlb != tlb_flush_generation),
-                    (LinkDropCause::Mode, prev_mode != tlb_tag_bits),
+            max_block_insns: max_i,
+            max_block_span: max_s,
+        };
+        let same_generation = self.chain_state == ChainState::Bound(generation);
+        match (self.chain_state, chaining_enabled) {
+            (ChainState::Unbound, false) => {}
+            (ChainState::Bound(_), false) => {
+                self.unlink_all_chains(Some(LinkDropCause::Off));
+                self.chain_state = ChainState::Unbound;
+            }
+            (ChainState::Unbound, true) => {
+                self.chain_state = ChainState::Bound(generation);
+            }
+            (ChainState::Bound(prev), true) if prev == generation => {}
+            (ChainState::Bound(prev), true) => {
+                let cause = LinkDropCause::single(&[
+                    (
+                        LinkDropCause::Identity,
+                        prev.identity != generation.identity,
+                    ),
+                    (
+                        LinkDropCause::Code,
+                        prev.code_epoch != generation.code_epoch,
+                    ),
+                    (
+                        LinkDropCause::Tlb,
+                        prev.tlb_flush_generation != generation.tlb_flush_generation,
+                    ),
                     (
                         LinkDropCause::Limits,
-                        (prev_max_i, prev_max_s) != (max_i, max_s),
+                        (prev.max_block_insns, prev.max_block_span)
+                            != (generation.max_block_insns, generation.max_block_span),
                     ),
-                    (LinkDropCause::Step, limits.2),
-                ])
-            } else {
-                None
-            };
-            self.unlink_all_chains(cause);
-            self.chain_generation = Some(generation);
+                ]);
+                self.unlink_all_chains(cause);
+                self.chain_state = ChainState::Bound(generation);
+            }
         }
-        // An exit taken under another generation is not linked: its block
-        // may belong to other limits or another mode. It links the next
-        // time it is taken.
-        let chain_site =
-            chain_site.filter(|_| chainable && same_generation && self.chain_next_rip == rip);
-        let key = (rip, limits);
-        let key_hash = ((rip.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+        // An exit taken under another generation or another mode is not
+        // linked; a stepping launch (`!chainable`) also discards any pending
+        // link request. It links the next time it is taken normally.
+        let chain_site = chain_site.filter(|site| {
+            chainable && same_generation && self.chain_next_rip == rip && site.mode == mode
+        });
+        let key = (rip, limits, mode);
+        let key_hash = block_key_hash(rip, mode);
         // A predecessor that flowed here by plain control flow names its
         // successor's slot. Anything else moved RIP (an interrupt delivery,
         // the embedder): then the predecessor says nothing about this entry.
@@ -1075,7 +1130,7 @@ impl SoftCpu {
         // validated above under the current generation. Only a block with a
         // chained entry can be a target, and only from a launch with the
         // same native SIMD state (the gateway loads XMM once per launch).
-        if let Some((slot, simd)) = chain_site
+        if let Some(PendingChainSite { slot, simd, .. }) = chain_site
             && let Some(chain) = block.chain.as_ref()
             && block.prepared.uses_native_simd == simd
             && let Some(newly) = self.chain_slots.link(slot, chain.entry)
@@ -1128,8 +1183,8 @@ impl SoftCpu {
         let last = if chained == 0 {
             block
         } else {
-            let last_key = (engine.ctx.block_start_va, limits);
-            let last_hash = ((last_key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+            let last_key = (engine.ctx.block_start_va, limits, mode);
+            let last_hash = block_key_hash(last_key.0, mode);
             let Some((link, last)) = self.blocks.get_hashed_link(&last_key, last_hash) else {
                 return Err(EmitError::EncodeFailed {
                     va: last_key.0,
@@ -1168,7 +1223,11 @@ impl SoftCpu {
             if raw_exit == EXIT_REASON_CONTINUE {
                 self.chain_site = left_through
                     .and_then(|word| self.chain_slots.slot_at(word))
-                    .map(|slot| (slot, launch_simd));
+                    .map(|slot| PendingChainSite {
+                        slot,
+                        simd: launch_simd,
+                        mode,
+                    });
             }
         }
         Ok(result)
