@@ -1,3 +1,6 @@
+# #4005: soft A64 retirement adds only a USDT diagnostic receipt after the
+# existing host retirement publication. Task load, admission, work budgets and
+# guest output are unchanged; the existing bindings remain authoritative.
 # #2645 slice A: behaviour-preserving move of the HVF BIND/open helpers,
 # stopped zone-slot publication and retained lifecycle publication into
 # carrick-kernel dispatch/{carrier_loop,carrier_lifecycle}.rs behind
