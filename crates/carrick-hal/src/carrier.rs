@@ -16,6 +16,8 @@ pub struct CarrierProfile {
     pub policies: ImplementedPolicies,
 }
 
+pub mod stop;
+
 mod sealed {
     pub trait Sealed {}
 }
