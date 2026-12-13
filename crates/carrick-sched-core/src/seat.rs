@@ -31,6 +31,10 @@
 
 use crate::refusal::InvariantKind;
 
+/// Pure decisions for an operation parked after its execution seat yields.
+/// Exact registration and load admission remain with their existing owners.
+pub mod op;
+
 /// The domain every seat invariant refusal names.
 pub const SEAT_INVARIANT_DOMAIN: &str = "sched-core.seat";
 
