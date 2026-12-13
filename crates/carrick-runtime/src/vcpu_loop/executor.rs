@@ -1867,7 +1867,31 @@ fn next_runnable<F: PersistentExecutor>(
             let waited = backend.wait_in_guest();
             backend.disarm_guest_idle();
             drop(idle_wait);
-            match waited.map_err(NextError::from_idle_error)? {
+            let waited = match waited.map_err(NextError::from_idle_error)? {
+                GuestIdleExit::OwedKick => {
+                    // The stopped physical peer retained its guest owner. Its
+                    // zone queued the scheduler vector; enter that same peer
+                    // once under a fresh arm before touching the host run
+                    // queue or loading another task on the occupied slot.
+                    let reentry_wait = kick.enter_guest_idle(GuestIdleTarget::Physical);
+                    backend
+                        .arm_guest_idle()
+                        .map_err(NextError::from_idle_error)?;
+                    let reentered = backend.wait_in_guest();
+                    backend.disarm_guest_idle();
+                    drop(reentry_wait);
+                    match reentered.map_err(NextError::from_idle_error)? {
+                        GuestIdleExit::OwedKick => {
+                            return Err(NextError::Fatal(
+                                "guest idle peer retained its owner after owed KICK reentry".into(),
+                            ));
+                        }
+                        settled => settled,
+                    }
+                }
+                settled => settled,
+            };
+            match waited {
                 GuestIdleExit::DeferEntry(wait) => {
                     return wait_for_idle_admission(wait, kick, || {
                         Ok(match scheduler.try_take(registration)? {
@@ -1888,6 +1912,7 @@ fn next_runnable<F: PersistentExecutor>(
                     return Ok(None);
                 }
                 GuestIdleExit::Unsupported => {}
+                GuestIdleExit::OwedKick => unreachable!("handled by the one owed reentry"),
             }
         }
         // A vCPU with no guest idle entry is out of the guest for this whole
@@ -1947,6 +1972,9 @@ fn next_runnable<F: PersistentExecutor>(
             Ok(None)
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
+        GuestIdleExit::OwedKick => Err(NextError::Fatal(
+            "zone idle lane returned a physical owed KICK".into(),
+        )),
     }
 }
 
