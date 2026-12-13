@@ -132,7 +132,25 @@ for mutant in "$@"; do
     if [[ "$rc" == 1 ]] &&
         grep -Eq "^test .*::${witness} \.\.\. FAILED$" "$log" &&
         grep -Ei "$detail" "$log"; then
-        echo "$mutant: KILLED (exit $rc)"
+        if [[ "$mutant" == M-bypass-idle-settle ]]; then
+            # The promoted W row drives the same deleted settlement site
+            # through the production CLI, with its own status and receipt
+            # assertion. A library-only failure does not prove that claim.
+            cli=soft_run_l2a_idle_root_exit_publishes_settlement
+            cli_rc=0
+            run_witness a64_soft_run "$mutant-cli" "$cli" || cli_rc=$?
+            cli_log="$log_dir/$mutant-cli.log"
+            if [[ "$cli_rc" == 1 ]] &&
+                grep -Eq "^test ${cli} \.\.\. FAILED$" "$log_dir/$mutant-cli/lane-1.log" &&
+                grep -Eq 'idle terminal did not finish with 61|idle root exit did not publish its settlement receipt' "$cli_log"; then
+                echo "$mutant: KILLED (runtime exit $rc; CLI exit $cli_rc)"
+            else
+                echo "$mutant: CLI settlement witness did not fail as expected (exit $cli_rc, log $cli_log)"
+                status=1
+            fi
+        else
+            echo "$mutant: KILLED (exit $rc)"
+        fi
     else
         echo "$mutant: missing the expected witness failure (exit $rc, log $log)"
         status=1
