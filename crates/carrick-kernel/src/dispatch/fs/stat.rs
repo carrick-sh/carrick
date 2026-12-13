@@ -1423,4 +1423,8 @@ pub(in crate::dispatch) mod test_pause {
     /// cleanup) through it: the window a rename or replace of the name
     /// must not redirect the change in.
     pub(in crate::dispatch) static HELD_LOWER_VERIFIED: ThreadPause = ThreadPause::new();
+
+    /// After an earlier caller classified the description as lower, before
+    /// this operation snapshots it. A peer can publish the upper here.
+    pub(in crate::dispatch) static HELD_LOWER_BEFORE_SNAPSHOT: ThreadPause = ThreadPause::new();
 }

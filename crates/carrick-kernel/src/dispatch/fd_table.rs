@@ -1328,25 +1328,43 @@ pub(super) enum TrustedAnchor {
 }
 
 impl TrustedHostDir {
-    pub(super) fn merged_upper(fd: HostFdRef) -> Self {
+    /// Adopt a child opened relative to this proven directory. The caller
+    /// cannot choose a different layer for the child.
+    pub(super) fn adopt_child_file(&self, fd: std::os::fd::OwnedFd) -> HostFdRef {
+        let source = match self.anchor {
+            TrustedAnchor::MergedUpper => carrick_guest_mem::PrivateFileSource::Mutable,
+            TrustedAnchor::ImmutableLower { .. } => {
+                carrick_guest_mem::PrivateFileSource::ImmutableLower
+            }
+        };
+        HostFdRef::with_private_file_source(std::os::fd::IntoRawFd::into_raw_fd(fd), source)
+    }
+
+    pub(super) fn merged_upper(fd: std::os::fd::OwnedFd) -> Self {
         Self {
-            fd,
+            fd: HostFdRef::with_private_file_source(
+                std::os::fd::IntoRawFd::into_raw_fd(fd),
+                carrick_guest_mem::PrivateFileSource::Mutable,
+            ),
             anchor: TrustedAnchor::MergedUpper,
         }
     }
 
-    pub(super) fn immutable_lower(fd: HostFdRef, generation: u64) -> Self {
+    pub(super) fn immutable_lower(fd: std::os::fd::OwnedFd, generation: u64) -> Self {
         Self {
-            fd,
+            fd: HostFdRef::with_private_file_source(
+                std::os::fd::IntoRawFd::into_raw_fd(fd),
+                carrick_guest_mem::PrivateFileSource::ImmutableLower,
+            ),
             anchor: TrustedAnchor::ImmutableLower { generation },
         }
     }
 
     /// Re-anchor a child fd served through this dir: the child inherits the
     /// parent's layer proof.
-    pub(super) fn child(&self, fd: HostFdRef) -> Self {
+    pub(super) fn child(&self, fd: std::os::fd::OwnedFd) -> Self {
         Self {
-            fd,
+            fd: self.adopt_child_file(fd),
             anchor: self.anchor,
         }
     }

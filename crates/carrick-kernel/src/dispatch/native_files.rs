@@ -5228,6 +5228,44 @@ mod tests {
         fstat_in_flight_across_a_retarget_keeps_the_held_file(true);
     }
 
+    /// Two callers observed one lower description. The first is stopped
+    /// before its own snapshot while the other publishes the upper; both
+    /// metadata operations must complete, with the resumed caller's mode
+    /// visible on the held description and the lower unchanged.
+    fn concurrent_fchmod_after_lower_retarget(x86: bool) {
+        let held = HeldLower::new(x86, &["racing"]);
+        let fd = held.open(b"/usr/lib/racing");
+        let (paused_tx, paused_rx) = std::sync::mpsc::channel::<()>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                crate::dispatch::fs::test_pause::HELD_LOWER_BEFORE_SNAPSHOT.arm(Box::new(
+                    move || {
+                        paused_tx.send(()).unwrap();
+                        resume_rx.recv().unwrap();
+                    },
+                ));
+                held.call(FCHMOD, [fd as u64, 0o640, 0, 0, 0, 0], &[])
+            });
+            paused_rx.recv().unwrap();
+            assert_eq!(held.call(FCHMOD, [fd as u64, 0o600, 0, 0, 0, 0], &[]), 0);
+            resume_tx.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), 0, "x86={x86}: racing fchmod");
+        });
+        assert_eq!(held.fstat(fd).2 & 0o7777, 0o640);
+        held.assert_lower_unchanged();
+    }
+
+    #[test]
+    fn concurrent_fchmod_after_lower_retarget_arm() {
+        concurrent_fchmod_after_lower_retarget(false);
+    }
+
+    #[test]
+    fn concurrent_fchmod_after_lower_retarget_x86() {
+        concurrent_fchmod_after_lower_retarget(true);
+    }
+
     /// Every staged copy left in `upper`: a staging file in the guest
     /// namespace (the pre-#3615-round-2 `.carrick-copyup.*` name) or any file
     /// in the Carrick work directory other than its sweep and mount locks.
