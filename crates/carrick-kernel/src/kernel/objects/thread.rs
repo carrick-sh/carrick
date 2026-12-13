@@ -1323,6 +1323,21 @@ impl Thread {
     /// producer can publish into — and a watchdog wedge snapshot is normally
     /// the only evidence available. See
     /// [`BlockedContinuation::diagnostic`](crate::kernel::continuation::BlockedContinuation::diagnostic).
+    #[cfg(test)]
+    pub(crate) fn blocked_ready_event_for_test(
+        &self,
+    ) -> Result<
+        crate::kernel::continuation::ContinuationEvent,
+        crate::kernel::continuation::ContinuationResumeError,
+    > {
+        self.execution
+            .lock()
+            .blocked_continuation
+            .as_ref()
+            .ok_or(crate::kernel::continuation::ContinuationResumeError::MissingContinuation)?
+            .ready_event()
+    }
+
     pub fn continuation_diagnostic(
         &self,
     ) -> Option<crate::kernel::continuation::ContinuationDiagnostic> {
