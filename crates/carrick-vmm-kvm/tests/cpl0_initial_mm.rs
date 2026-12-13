@@ -6582,14 +6582,13 @@ impl tracing::Subscriber for IdleProofTraces {
             .sequence
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if event.metadata().target() == "carrick::idle_reentry_armed" {
-            if let Some(handle) = &self.reentry_kick {
-                if !self
+            if let Some(handle) = &self.reentry_kick
+                && !self
                     .reentry_kicked
                     .swap(true, std::sync::atomic::Ordering::AcqRel)
-                {
-                    let handle = handle.lock().expect("reentry kick handle").clone();
-                    carrick_hal::VcpuKick::kick(&handle.expect("admitted idle peer kick handle"));
-                }
+            {
+                let handle = handle.lock().expect("reentry kick handle").clone();
+                carrick_hal::VcpuKick::kick(&handle.expect("admitted idle peer kick handle"));
             }
             return;
         }
@@ -6629,8 +6628,10 @@ impl tracing::Subscriber for IdleProofTraces {
             }
             return;
         }
-        let mut observed = IdleProofTrace::default();
-        observed.sequence = sequence;
+        let mut observed = IdleProofTrace {
+            sequence,
+            ..Default::default()
+        };
         event.record(&mut observed);
         if observed.slot_id == Some(1) {
             if observed.current_present == Some(true)
