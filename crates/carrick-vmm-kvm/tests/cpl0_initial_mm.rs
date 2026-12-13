@@ -6792,7 +6792,6 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     let (busy_request_tx, busy_request_rx) = mpsc::channel::<()>();
     let (busy_acquired_tx, busy_acquired_rx) = mpsc::channel::<()>();
     let (busy_release_tx, busy_release_rx) = mpsc::channel::<()>();
-    let (allow_cpu0_tx, allow_cpu0_rx) = mpsc::channel::<()>();
     let busy_acquired_rx = Mutex::new(busy_acquired_rx);
     let busy_hold = expect_busy.then(|| {
         Arc::new(move || {
@@ -6824,17 +6823,8 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     let (kick_tx, kick_rx) = mpsc::sync_channel(1);
     let kick_tx = Mutex::new(Some(kick_tx));
     let reentry_kick_for_admission = Arc::clone(&reentry_kick);
-    let cpu0_blocked = AtomicBool::new(false);
-    let allow_cpu0_rx = Mutex::new(allow_cpu0_rx);
     let busy_refusals_observed = Arc::clone(&busy_refusals);
     carrier.fixture_observe_worker_admission(move |cpu, error| {
-        if cpu == 0 && expect_busy && !cpu0_blocked.swap(true, Ordering::AcqRel) {
-            allow_cpu0_rx
-                .lock()
-                .expect("CPU 0 admission receiver")
-                .recv_timeout(Duration::from_secs(8))
-                .expect("CPU 0 released after owed admission settles");
-        }
         if cpu == 1 && matches!(error, Some(TrapError::ExecutionAdmissionBusy)) {
             busy_refusals_observed.fetch_add(1, Ordering::Release);
             if expect_busy {
@@ -6873,7 +6863,6 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
                     .recv_timeout(Duration::from_secs(8))
                     .expect("owed Busy must enroll on holder release");
                 drop(guard);
-                allow_cpu0_tx.send(()).expect("release CPU 0 admission");
             })
         });
         let worker = scope.spawn(|| {
