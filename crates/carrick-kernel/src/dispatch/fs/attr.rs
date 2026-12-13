@@ -10,11 +10,23 @@ use crate::linux_abi::{
 use std::path::Path;
 use std::sync::Arc;
 
+/// Linux clears a regular file's set-user-ID (and set-group-ID, when the
+/// file is group-executable) bits on chown — a security measure so a
+/// chowned setuid binary can't grant the new owner's privileges. setgid
+/// without group-exec is a mandatory-locking marker and is left alone.
+/// The mode to write, or `None` when chown leaves `mode` as it is.
+fn setid_cleared_on_chown(mode: u32) -> Option<u32> {
+    let mut cleared = mode & !0o4000;
+    if cleared & 0o2000 != 0 && cleared & 0o0010 != 0 {
+        cleared &= !0o2000;
+    }
+    (cleared != mode).then_some(cleared)
+}
+
 impl<'a> FsView<'a> {
-    /// Linux clears a regular file's set-user-ID (and set-group-ID, when the
-    /// file is group-executable) bits on chown — a security measure so a
-    /// chowned setuid binary can't grant the new owner's privileges. setgid
-    /// without group-exec is a mandatory-locking marker and is left alone.
+    /// [`setid_cleared_on_chown`] for the file `path` names. Only for a
+    /// change applied by path; an fd change clears through its verified
+    /// descriptor ([`Self::fclear_setid_on_chown`]).
     fn clear_setid_on_chown(&self, path: &str) {
         let Some(real) = self.fs.rootfs_vfs.overlay.real_stat(path, false) else {
             return;
@@ -22,18 +34,22 @@ impl<'a> FsView<'a> {
         if !matches!(real.kind, RootFsEntryKind::File) {
             return;
         }
-        let mut mode = real.mode;
-        let mut changed = false;
-        if mode & 0o4000 != 0 {
-            mode &= !0o4000;
-            changed = true;
-        }
-        if mode & 0o2000 != 0 && mode & 0o0010 != 0 {
-            mode &= !0o2000;
-            changed = true;
-        }
-        if changed {
+        if let Some(mode) = setid_cleared_on_chown(real.mode) {
             let _ = self.fs.rootfs_vfs.set_mode(path, mode);
+        }
+    }
+
+    /// [`setid_cleared_on_chown`] through the writable descriptor `fd`
+    /// (#3963): the inode the caller verified, never whatever its name now
+    /// resolves to. Strict: the host's refusal as a Linux errno.
+    fn fclear_setid_on_chown(
+        &self,
+        fd: carrick_vfs::vfs::rootfs::MutableHostFd<'_>,
+    ) -> Result<(), LinuxErrno> {
+        let (mode, regular) = self.fs.rootfs_vfs.fget_mode(fd)?;
+        match setid_cleared_on_chown(mode) {
+            Some(mode) if regular => self.fs.rootfs_vfs.fset_mode(fd, mode),
+            _ => Ok(()),
         }
     }
 
@@ -451,24 +467,27 @@ impl<'a> FsView<'a> {
                 // A description of the immutable cached lower (#3963): the
                 // owner lands on the verified copy of the HELD file, never
                 // on the name (which may now be another file) or on the
-                // shared image-layer cache file this fd names.
-                let result = self
-                    .with_held_lower_copied_up(description, |upper| {
-                        self.fs.rootfs_vfs.fset_owner(upper, uid, gid);
-                        Ok(())
-                    })
-                    .and_then(|bound| match bound {
-                        Some(()) => Ok(()),
-                        None => self
-                            .fs
-                            .rootfs_vfs
-                            .set_owner(path, uid, gid)
-                            .or_else(backend_errno),
-                    });
+                // shared image-layer cache file this fd names. The set-ID
+                // cleanup goes through the same verified descriptor.
+                let bound = self.with_held_lower_copied_up(description, |upper| {
+                    self.fs.rootfs_vfs.fset_owner(upper, uid, gid)?;
+                    self.fclear_setid_on_chown(upper)
+                });
+                let result = match bound {
+                    Ok(Some(())) => Ok(()),
+                    // A memory upper holds no descriptor: the change and its
+                    // cleanup go by path.
+                    Ok(None) => self
+                        .fs
+                        .rootfs_vfs
+                        .set_owner(path, uid, gid)
+                        .or_else(backend_errno)
+                        .map(|()| self.clear_setid_on_chown(path)),
+                    Err(errno) => Err(errno),
+                };
                 if let Err(errno) = result {
                     return DispatchOutcome::errno(errno);
                 }
-                self.clear_setid_on_chown(path);
                 if let Some(context) = context {
                     self.dnotify_attrib(context, path);
                 }
@@ -494,7 +513,11 @@ impl<'a> FsView<'a> {
             && let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
                 host_fd.layer_fd()
         {
-            self.fs.rootfs_vfs.fset_owner(writable, uid, gid);
+            // Strict (#3963): a refused owner write is the host's errno,
+            // never a success with the owner lost.
+            if let Err(errno) = self.fs.rootfs_vfs.fset_owner(writable, uid, gid) {
+                return DispatchOutcome::errno(errno);
+            }
         }
         DispatchOutcome::Returned { value: 0 }
     }
@@ -599,8 +622,9 @@ impl<'a> FsView<'a> {
         //    replace of the name from here on cannot redirect it).
         #[cfg(test)]
         super::test_pause::HELD_LOWER_VERIFIED.pause();
-        // SAFETY: `dentry_fast_open` reported `upper` as a writable-layer
-        // descriptor (checked above).
+        // SAFETY: `source` is the layer `dentry_fast_open` reported for this
+        // very descriptor `upper`, checked to be `Mutable` above (a lower
+        // opener tag returned `NotWritable` before reaching here).
         let writable = unsafe {
             carrick_vfs::vfs::rootfs::DescriptionHostFd::classify(
                 std::os::fd::AsFd::as_fd(&upper),
@@ -674,8 +698,7 @@ impl<'a> FsView<'a> {
             // name or on the shared image-layer cache file this fd names.
             let result = self
                 .with_held_lower_copied_up(description, |upper| {
-                    self.fs.rootfs_vfs.fset_mode(upper, mode);
-                    Ok(())
+                    self.fs.rootfs_vfs.fset_mode(upper, mode)
                 })
                 .and_then(|bound| match bound {
                     Some(()) => Ok(()),
@@ -713,15 +736,18 @@ impl<'a> FsView<'a> {
                 OpenDescription::HostFile {
                     host_fd, metadata, ..
                 } => {
-                    metadata.mode = mode;
                     // A held lower's mode already landed on its verified
                     // copy above (#3963).
                     if !held_lower
                         && let carrick_vfs::vfs::rootfs::DescriptionHostFd::Mutable(writable) =
                             host_fd.layer_fd()
+                        // Strict (#3963): a refused mode write is the
+                        // host's errno, never a success with the mode lost.
+                        && let Err(errno) = self.fs.rootfs_vfs.fset_mode(writable, mode)
                     {
-                        self.fs.rootfs_vfs.fset_mode(writable, mode);
+                        return DispatchOutcome::errno(errno);
                     }
+                    metadata.mode = mode;
                 }
                 _ => {}
             }

@@ -1058,14 +1058,33 @@ impl RootFsVfs {
     }
 
     /// Set mode on an open host file descriptor and update dentry cache.
-    pub fn fset_mode(&self, fd: MutableHostFd<'_>, mode: u32) {
+    /// Strict (#3963): the host's refusal, as a Linux errno, never a
+    /// success with the mode lost.
+    pub fn fset_mode(&self, fd: MutableHostFd<'_>, mode: u32) -> Result<(), LinuxErrno> {
         let raw_fd = fd.raw();
-        crate::fs_backend::fset_mode(Some(&self.dentry_cache.coherence), raw_fd, mode);
+        let result = crate::fs_backend::fset_mode(Some(&self.dentry_cache.coherence), raw_fd, mode)
+            .map_err(crate::host_to_linux_errno);
         self.overlay.note_meta_xattr_written();
         self.invalidate_host_fd(raw_fd);
+        result
     }
 
-    /// Set owner on an open host file descriptor and update dentry cache.
+    /// The guest-visible permission bits (`mode & 0o7777`) of an open
+    /// writable-layer host descriptor and whether it is a regular file, as
+    /// `fstat` reports them: the guest-mode xattr, else the host mode.
+    pub fn fget_mode(&self, fd: MutableHostFd<'_>) -> Result<(u32, bool), LinuxErrno> {
+        let raw_fd = fd.raw();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is a live borrowed host descriptor; `st` a valid
+        // out-param.
+        if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
+            return Err(crate::host_to_linux_errno(carrick_portable::errno()));
+        }
+        let regular = st.st_mode as u32 & libc::S_IFMT as u32 == libc::S_IFREG as u32;
+        let mode = crate::fs_backend::fget_mode_xattr(raw_fd).unwrap_or(st.st_mode as u32);
+        Ok((mode & 0o7777, regular))
+    }
+
     /// The guest-visible (uid, gid) of an open host fd, as fstat reports
     /// it: its owner xattrs, root for either one unset.
     pub fn fget_owner(
@@ -1079,16 +1098,26 @@ impl RootFsVfs {
         )
     }
 
+    /// Set owner on an open host file descriptor and update dentry cache.
+    /// Strict (#3963): the host's refusal of either owner xattr, as a
+    /// Linux errno, never a success with the owner lost.
     pub fn fset_owner(
         &self,
         fd: MutableHostFd<'_>,
         uid: Option<carrick_abi::NsUid>,
         gid: Option<carrick_abi::NsGid>,
-    ) {
+    ) -> Result<(), LinuxErrno> {
         let raw_fd = fd.raw();
-        crate::fs_backend::fset_owner_xattr(Some(&self.dentry_cache.coherence), raw_fd, uid, gid);
+        let result = crate::fs_backend::try_fset_owner_xattr(
+            Some(&self.dentry_cache.coherence),
+            raw_fd,
+            uid,
+            gid,
+        )
+        .map_err(crate::host_to_linux_errno);
         self.overlay.note_meta_xattr_written();
         self.invalidate_host_fd(raw_fd);
+        result
     }
 
     /// `futimens(2)` on an open writable-layer host descriptor (`None` is
@@ -4991,7 +5020,7 @@ mod tests {
         assert_eq!(st.gid, carrick_abi::NsGid::ROOT);
 
         // Mutate mode via fset_mode
-        vfs.fset_mode(MutableHostFd(fd.as_fd()), 0o755);
+        vfs.fset_mode(MutableHostFd(fd.as_fd()), 0o755).unwrap();
         let st2 = vfs.dentry_stat("/testfile", false).unwrap();
         assert_eq!(st2.mode & 0o777, 0o755);
 
@@ -5000,7 +5029,8 @@ mod tests {
             MutableHostFd(fd.as_fd()),
             Some(carrick_abi::NsUid::new(1001)),
             Some(carrick_abi::NsGid::new(1002)),
-        );
+        )
+        .unwrap();
         let st3 = vfs.dentry_stat("/testfile", false).unwrap();
         assert_eq!(st3.uid, carrick_abi::NsUid::new(1001));
         assert_eq!(st3.gid, carrick_abi::NsGid::new(1002));

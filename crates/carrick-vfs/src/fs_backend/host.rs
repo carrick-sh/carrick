@@ -4394,30 +4394,40 @@ pub(crate) fn fset_mode_xattr(
     fset_u32_xattr(coherence, fd, CARRICK_MODE_XATTR, mode);
 }
 
+/// Set the guest-visible mode of an open host fd: the host mode when it
+/// keeps owner access, else the guest-mode xattr over an owner-accessible
+/// host mode. Strict (#3963): the host errno of a refused `fstat`,
+/// `fchmod` or mode-xattr write, never a success with the mode lost.
 pub(crate) fn fset_mode(
     coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
     fd: std::os::fd::RawFd,
     mode: u32,
-) {
+) -> Result<(), i32> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { host_fstat!(fd, &mut st) };
-    if rc == 0 {
-        let kind = st.st_mode as u32 & libc::S_IFMT as u32;
-        let owner_ok = if kind == libc::S_IFDIR as u32 {
-            mode & 0o700 == 0o700
-        } else {
-            mode & 0o600 == 0o600
-        };
-        if kind != libc::S_IFLNK as u32 {
-            let native_mode = if owner_ok { mode } else { mode | 0o700 };
-            let _ = unsafe { libc::fchmod(fd, native_mode as libc::mode_t) };
-            if owner_ok {
-                fremove_xattr(coherence, fd, CARRICK_MODE_XATTR);
-                return;
-            }
+    // SAFETY: `fd` is a live host descriptor and `st` a valid out-param.
+    if unsafe { host_fstat!(fd, &mut st) } != 0 {
+        return Err(carrick_portable::errno());
+    }
+    let kind = st.st_mode as u32 & libc::S_IFMT as u32;
+    let owner_ok = if kind == libc::S_IFDIR as u32 {
+        mode & 0o700 == 0o700
+    } else {
+        mode & 0o600 == 0o600
+    };
+    if kind != libc::S_IFLNK as u32 {
+        let native_mode = if owner_ok { mode } else { mode | 0o700 };
+        // SAFETY: `fd` is a live host descriptor.
+        if unsafe { libc::fchmod(fd, native_mode as libc::mode_t) } != 0 {
+            return Err(carrick_portable::errno());
+        }
+        if owner_ok {
+            // A stale override is usually absent; removing it is
+            // best-effort, as the host mode now carries the guest mode.
+            fremove_xattr(coherence, fd, CARRICK_MODE_XATTR);
+            return Ok(());
         }
     }
-    fset_mode_xattr(coherence, fd, mode);
+    try_fset_u32_xattr(coherence, fd, CARRICK_MODE_XATTR, mode)
 }
 
 /// 8-byte little-endian xattr write/read, mirroring the u32 helpers above. Used
@@ -4541,16 +4551,6 @@ pub(crate) fn fget_owner_xattr(fd: std::os::fd::RawFd) -> (Option<NsUid>, Option
         fget_u32_xattr(fd, CARRICK_UID_XATTR).map(NsUid::new),
         fget_u32_xattr(fd, CARRICK_GID_XATTR).map(NsGid::new),
     )
-}
-
-/// Set the (uid, gid) owner xattrs on an open fd.
-pub(crate) fn fset_owner_xattr(
-    coherence: Option<&crate::fs_resolve_cache::FsCacheCoherence>,
-    fd: std::os::fd::RawFd,
-    uid: Option<carrick_abi::NsUid>,
-    gid: Option<carrick_abi::NsGid>,
-) {
-    let _ = try_fset_owner_xattr(coherence, fd, uid, gid);
 }
 
 /// Open a short-lived fd for `rel` (file or dir) and run `f` on it.
