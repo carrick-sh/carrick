@@ -17,3 +17,5 @@ pub mod guest_run_lane;
 pub mod host_readiness;
 #[cfg(target_arch = "x86_64")]
 pub mod ring_panic;
+#[cfg(target_arch = "x86_64")]
+mod window_reclaim_probe;

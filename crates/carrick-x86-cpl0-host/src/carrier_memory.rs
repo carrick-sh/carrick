@@ -2375,6 +2375,12 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     }
                 }
             }
+            crate::window_reclaim_probe::carrick_window_reclaim_probe(
+                4,
+                alias.slot as u64,
+                self.holds.alias_count(alias.slot) as u64,
+                mm.get(),
+            );
         }
     }
     /// Clear the retired terminals of one settled owed return of `mm` and
@@ -2496,14 +2502,26 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         if !slot.backing.extent.is_host_file_window() {
             return Err(error("released window names a non-window slot"));
         }
-        if self.holds.alias_count(handle.slot) != 0
-            || self
-                .holds
-                .drains(handle.slot)
-                .iter()
-                .any(|&SlotDrain(context)| owes_drain(context))
-        {
+        let aliases = self.holds.alias_count(handle.slot);
+        if aliases != 0 {
+            crate::window_reclaim_probe::carrick_window_reclaim_probe(
+                1,
+                handle.slot as u64,
+                aliases as u64,
+                0,
+            );
             return Ok(false);
+        }
+        for &SlotDrain(context) in self.holds.drains(handle.slot) {
+            if owes_drain(context) {
+                crate::window_reclaim_probe::carrick_window_reclaim_probe(
+                    2,
+                    handle.slot as u64,
+                    context.root.address().raw(),
+                    0,
+                );
+                return Ok(false);
+            }
         }
         /// Every debt was checked served above, under the same `&mut`.
         struct ServedDrain;
@@ -2525,6 +2543,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             }
         }
         self.revoke(handle, &mut ServedDrain, &mut WindowInventory)?;
+        crate::window_reclaim_probe::carrick_window_reclaim_probe(3, handle.slot as u64, 0, 0);
         Ok(true)
     }
     pub fn read(&self, pa: FrameGpa, len: usize) -> Result<Vec<u8>, MemoryError> {

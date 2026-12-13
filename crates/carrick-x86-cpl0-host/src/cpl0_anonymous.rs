@@ -3599,8 +3599,15 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .map(|(key, entry)| (*key, entry.handle, entry.gpa))
             .collect();
         if released.is_empty() {
+            crate::window_reclaim_probe::carrick_window_reclaim_probe(
+                5,
+                self.window_slots.len() as u64,
+                0,
+                0,
+            );
             return Ok(0);
         }
+        let released_count = released.len();
         // Highest GPAs first, so a contiguous tail rewinds the cursor.
         released.sort_by_key(|(_, _, gpa)| std::cmp::Reverse(gpa.raw()));
         let ram = Arc::clone(&self.ram);
@@ -3626,6 +3633,12 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             reclaimed += 1;
         }
         self.reclaimed_window_slots += reclaimed as u64;
+        crate::window_reclaim_probe::carrick_window_reclaim_probe(
+            5,
+            self.window_slots.len() as u64,
+            (released_count - reclaimed) as u64,
+            reclaimed as u64,
+        );
         Ok(reclaimed)
     }
 
