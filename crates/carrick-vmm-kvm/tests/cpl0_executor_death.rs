@@ -257,7 +257,7 @@ fn root_exec_killed_past_no_return_claims_no_unpublished_core() {
     // The guest's root is this directory: a published core would land in it.
     let dir = tempfile::tempdir().expect("guest root directory");
     carrick_test_support::executable::write_executable_mode(
-        &dir.path().join("successor"),
+        dir.path().join("successor"),
         kvm_pool_fixture::assemble_fixture("native_root_exec_successor.S", &[]),
         0o700,
     );
