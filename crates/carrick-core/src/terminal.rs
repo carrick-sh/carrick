@@ -2,6 +2,7 @@
 //! nonfinal member; lanes apply the resulting verdict.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::num::{NonZeroI32, NonZeroU64};
@@ -146,6 +147,189 @@ pub enum HostMemberObservation<'a> {
         identity: ThreadBirthIdentity,
         index: usize,
     },
+}
+
+/// Unique registration authority for an exact entryless member. A registry
+/// stores this in its member row; removing that row consumes the token.
+///
+/// ```compile_fail,E0451
+/// use carrick_core::terminal::RingMemberRegistration;
+/// let _token = RingMemberRegistration { birth: todo!(), member_address: 1 };
+/// ```
+///
+/// ```compile_fail,E0133
+/// use carrick_core::terminal::RingMemberRegistration;
+/// # fn probe(member: &dyn carrick_core::lifecycle::MemberControl,
+/// #          birth: carrick_core::terminal::ThreadBirthIdentity) {
+/// let _ = RingMemberRegistration::register(member, birth);
+/// # }
+/// ```
+pub struct RingMemberRegistration {
+    birth: ThreadBirthIdentity,
+    member_address: usize,
+}
+
+impl RingMemberRegistration {
+    /// # Safety
+    /// The caller must own the authoritative registry write guard and insert
+    /// this unique token in the exact member row before releasing the guard.
+    /// It must only consume the token after that row and its indexes leave the
+    /// registry. An unlocked or duplicate registration breaks close authority.
+    pub unsafe fn register(member: &dyn MemberControl, birth: ThreadBirthIdentity) -> Option<Self> {
+        (member.member_entry().is_none() && member.host_birth_identity() == Some(birth)).then_some(
+            Self {
+                birth,
+                member_address: core::ptr::from_ref(member).addr(),
+            },
+        )
+    }
+
+    /// Consume the unique row token after exact registry removal. Core owns
+    /// the terminal/birth validation and the receipt constructor.
+    fn retire<O: RingRegistryBrand>(
+        self,
+        member: &dyn MemberControl,
+    ) -> Option<RingLeaderIdentityRetirementReceipt<O>> {
+        (self.member_address == core::ptr::from_ref(member).addr()
+            && member.member_entry().is_none()
+            && member.host_birth_identity() == Some(self.birth)
+            && member.exit_custody().native_zone_terminal())
+        .then_some(RingLeaderIdentityRetirementReceipt {
+            birth: self.birth,
+            member_address: self.member_address,
+            brand: PhantomData,
+        })
+    }
+}
+
+/// The real registry's private seal brands both its removal and its receipt.
+pub trait RingRegistryBrand {
+    type Seal;
+}
+
+pub trait RingRegistryRow {
+    fn ring_member(&self) -> &dyn MemberControl;
+    fn take_ring_registration(&self) -> Option<RingMemberRegistration>;
+}
+
+/// The receipt's fields remain private even for a foreign generic brand.
+///
+/// ```compile_fail,E0451
+/// use carrick_core::terminal::{RingLeaderIdentityRetirementReceipt, RingRegistryBrand};
+/// struct Foreign;
+/// impl RingRegistryBrand for Foreign { type Seal = (); }
+/// let _receipt = RingLeaderIdentityRetirementReceipt::<Foreign> {
+///     birth: todo!(), member_address: 1, brand: core::marker::PhantomData,
+/// };
+/// ```
+pub struct RingLeaderIdentityRetirementReceipt<O: RingRegistryBrand> {
+    birth: ThreadBirthIdentity,
+    member_address: usize,
+    brand: PhantomData<fn() -> O>,
+}
+
+impl<O: RingRegistryBrand> Copy for RingLeaderIdentityRetirementReceipt<O> {}
+impl<O: RingRegistryBrand> Clone for RingLeaderIdentityRetirementReceipt<O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O: RingRegistryBrand> RingLeaderIdentityRetirementReceipt<O> {
+    pub fn acknowledges(self, birth: ThreadBirthIdentity) -> bool {
+        self.birth == birth
+    }
+}
+
+pub struct RingEntrylessObservation<'a, O: RingRegistryBrand> {
+    receipt: RingLeaderIdentityRetirementReceipt<O>,
+    member: &'a dyn MemberControl,
+}
+
+impl<'a, O: RingRegistryBrand> RingEntrylessObservation<'a, O> {
+    pub fn after_registry_retirement(
+        receipt: RingLeaderIdentityRetirementReceipt<O>,
+        member: &'a dyn MemberControl,
+    ) -> Self {
+        Self { receipt, member }
+    }
+}
+
+/// A closing view branded by the registry that owns its member rows.
+pub struct BrandedRingClosing<'a, O: RingRegistryBrand> {
+    closing: &'a TerminalCustody<Process, Closing>,
+    _seal: &'a O::Seal,
+}
+
+impl<'a, O: RingRegistryBrand> BrandedRingClosing<'a, O> {
+    pub fn from_registry(
+        seal: &'a O::Seal,
+        closing: &'a TerminalCustody<Process, Closing>,
+    ) -> Self {
+        Self {
+            closing,
+            _seal: seal,
+        }
+    }
+
+    pub fn observe_members_verdict(
+        &self,
+        page: &impl Lifecycle,
+        members: &MemberSet,
+        pool: &[PoolMemberObservation<'_>],
+        host: &[HostMemberObservation<'_>],
+        ring: &[RingEntrylessObservation<'_, O>],
+    ) -> Result<CompletedMemberReceipts, ReadinessFailure> {
+        let verified: Vec<_> = ring
+            .iter()
+            .map(|observation| VerifiedRingObservation {
+                birth: observation.receipt.birth,
+                member_address: observation.receipt.member_address,
+                member: observation.member,
+            })
+            .collect();
+        observe_members_verdict(self.closing.identity, page, members, pool, host, &verified)
+    }
+}
+
+/// Consume the exact three registry indexes in neutral code, then issue the
+/// branded ring proof from the removed row's unique registration token.
+#[allow(clippy::too_many_arguments)]
+pub fn remove_exact_ring_member<O, K, R, P, G, M>(
+    _seal: &O::Seal,
+    members: &mut BTreeMap<K, M>,
+    records: &mut BTreeMap<R, K>,
+    by_process: &mut BTreeMap<P, (G, Vec<K>)>,
+    key: K,
+    record_key: R,
+    process_key: P,
+) -> Option<(M, Option<RingLeaderIdentityRetirementReceipt<O>>)>
+where
+    O: RingRegistryBrand,
+    K: Ord + Copy + Eq,
+    R: Ord,
+    P: Ord,
+    M: RingRegistryRow,
+{
+    if records.get(&record_key) != Some(&key)
+        || !by_process.get(&process_key).is_some_and(|(_, keys)| {
+            keys.iter().filter(|candidate| **candidate == key).count() == 1
+        })
+        || !members.contains_key(&key)
+    {
+        return None;
+    }
+    let member = members.remove(&key)?;
+    records.remove(&record_key);
+    if let Some((_, keys)) = by_process.get_mut(&process_key)
+        && let Some(index) = keys.iter().position(|candidate| *candidate == key)
+    {
+        keys.remove(index);
+    }
+    let receipt = member
+        .take_ring_registration()
+        .and_then(|registration| registration.retire::<O>(member.ring_member()));
+    Some((member, receipt))
 }
 
 fn task_id_from_binding(binding: ExecutionBinding) -> Option<TaskId> {
@@ -846,12 +1030,19 @@ impl TerminalCustody<Process, Live> {
     }
 }
 
+struct VerifiedRingObservation<'a> {
+    birth: ThreadBirthIdentity,
+    member_address: usize,
+    member: &'a dyn MemberControl,
+}
+
 fn observe_members_verdict(
     identity: ProcessTerminalIdentity,
     page: &impl Lifecycle,
     members: &MemberSet,
     pool: &[PoolMemberObservation<'_>],
     host: &[HostMemberObservation<'_>],
+    ring: &[VerifiedRingObservation<'_>],
 ) -> Result<CompletedMemberReceipts, ReadinessFailure> {
     let mut completed_pool = Vec::with_capacity(pool.len());
     for observation in pool {
@@ -877,20 +1068,16 @@ fn observe_members_verdict(
         }
         completed_pool.push(observation.entry);
     }
-    let mut completed_host = Vec::with_capacity(host.len());
+    let mut completed_host = Vec::with_capacity(host.len() + ring.len());
     for (index, observation) in host.iter().enumerate() {
         let member = match observation {
             HostMemberObservation::Adopted { birth, member } => {
                 let kind =
                     crate::lifecycle::recorded_member_exit_kind(*member, member.member_entry());
                 let observed = member.host_retirement();
-                let ring_committed = member.member_entry().is_none()
-                    && member.host_birth_identity() == Some(*birth)
-                    && member.exit_custody().native_zone_terminal()
-                    && kind == MemberExitKind::InZone;
-                let host_retired = kind != MemberExitKind::InZone
-                    && observed.is_some_and(|receipt| receipt.acknowledges(*birth));
-                if !(ring_committed || host_retired) {
+                if kind == MemberExitKind::InZone
+                    || !observed.is_some_and(|receipt| receipt.acknowledges(*birth))
+                {
                     return Err(ReadinessFailure::Adopted {
                         position: index,
                         kind,
@@ -911,6 +1098,24 @@ fn observe_members_verdict(
             }
         };
         completed_host.push(member);
+    }
+    for (index, observation) in ring.iter().enumerate() {
+        let member = observation.member;
+        let birth = observation.birth;
+        let kind = crate::lifecycle::recorded_member_exit_kind(member, None);
+        if observation.member_address != core::ptr::from_ref(member).addr()
+            || member.member_entry().is_some()
+            || member.host_birth_identity() != Some(birth)
+            || !member.exit_custody().native_zone_terminal()
+        {
+            return Err(ReadinessFailure::Adopted {
+                position: host.len() + index,
+                kind,
+                observed: member.host_retirement(),
+                expected: birth,
+            });
+        }
+        completed_host.push(birth);
     }
     (members.process == identity)
         .then(|| members.completed(&completed_pool, &completed_host))
@@ -955,7 +1160,7 @@ impl TerminalCustody<Process, Closing> {
         pool: &[PoolMemberObservation<'_>],
         host: &[HostMemberObservation<'_>],
     ) -> Result<CompletedMemberReceipts, ReadinessFailure> {
-        observe_members_verdict(self.identity, page, members, pool, host)
+        observe_members_verdict(self.identity, page, members, pool, host, &[])
     }
     pub fn can_settle(&self, page: &impl Lifecycle, receipts: &CompletedMemberReceipts) -> bool {
         self.identity == receipts.process
@@ -1582,6 +1787,125 @@ mod tests {
             EntryThreadGeneration::from_raw(thread),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ring_registry_receipt_requires_exact_removal_and_birth() {
+        use crate::lifecycle::{MemberControl, MemberExitCustody};
+        use core::cell::RefCell;
+
+        struct Brand;
+        struct Seal(());
+        impl RingRegistryBrand for Brand {
+            type Seal = Seal;
+        }
+        struct Member {
+            birth: ThreadBirthIdentity,
+            exit: MemberExitCustody,
+        }
+        impl MemberControl for Member {
+            fn member_entry(&self) -> Option<EntryRef> {
+                None
+            }
+            fn exit_custody(&self) -> &MemberExitCustody {
+                &self.exit
+            }
+            fn host_retirement(&self) -> Option<HostThreadRetirementReceipt> {
+                None
+            }
+            fn host_birth_identity(&self) -> Option<ThreadBirthIdentity> {
+                Some(self.birth)
+            }
+        }
+        struct Row {
+            member: Box<Member>,
+            registration: RefCell<Option<RingMemberRegistration>>,
+        }
+        impl RingRegistryRow for Row {
+            fn ring_member(&self) -> &dyn MemberControl {
+                &*self.member
+            }
+            fn take_ring_registration(&self) -> Option<RingMemberRegistration> {
+                self.registration.borrow_mut().take()
+            }
+        }
+        let birth = birth_receipt(
+            0x8123_4567_89ab_cdef,
+            0x9234_5678_9abc_def1,
+            0xa345_6789_abcd_ef12,
+        );
+        let stale = birth_receipt(
+            0x8123_4567_89ab_cdef,
+            0x9234_5678_9abc_def1,
+            0xa345_6789_abcd_ef13,
+        );
+        let member = Box::new(Member {
+            birth,
+            exit: MemberExitCustody::new(),
+        });
+        member
+            .exit
+            .commit_zone_terminal(crate::lifecycle::NativeExitCompletion::Member);
+        // Even at the terminal marker, a stale generation cannot register.
+        assert!(unsafe { RingMemberRegistration::register(&*member, stale) }.is_none());
+        // SAFETY: this test inserts the unique token into its row before
+        // releasing the single-threaded registry state.
+        let registration = unsafe { RingMemberRegistration::register(&*member, birth) }.unwrap();
+        let mut members = BTreeMap::new();
+        members.insert(
+            7_u64,
+            Row {
+                member,
+                registration: RefCell::new(Some(registration)),
+            },
+        );
+        let mut records = BTreeMap::from([(91_u64, 7_u64)]);
+        let mut by_process = BTreeMap::from([(2_u64, ((), alloc::vec![7_u64]))]);
+        assert!(
+            remove_exact_ring_member::<Brand, _, _, _, _, _>(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                92,
+                2,
+            )
+            .is_none()
+        );
+        assert!(
+            remove_exact_ring_member::<Brand, _, _, _, _, _>(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                3,
+            )
+            .is_none()
+        );
+        assert_eq!(members.len(), 1);
+        assert_eq!(records.get(&91), Some(&7));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![7]);
+        assert!(
+            members.get(&7).unwrap().registration.borrow().is_some(),
+            "a refused removal must retain the unique registration token"
+        );
+        let (row, receipt) = remove_exact_ring_member::<Brand, _, _, _, _, _>(
+            &Seal(()),
+            &mut members,
+            &mut records,
+            &mut by_process,
+            7,
+            91,
+            2,
+        )
+        .unwrap();
+        assert!(receipt.is_some_and(|receipt| receipt.acknowledges(birth)));
+        assert!(members.is_empty() && records.is_empty());
+        assert!(by_process.get(&2).unwrap().1.is_empty());
+        assert!(row.registration.borrow().is_none());
     }
 
     struct Page {
