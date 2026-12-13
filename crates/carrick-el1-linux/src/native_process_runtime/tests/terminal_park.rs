@@ -2214,6 +2214,7 @@ fn worker_raw_exit_after_group_close_unregister_is_settled<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
     isa: carrick_personality_linux::crossing::HostCrossingSet,
     close_group: bool,
+    keep_record_index: bool,
 ) where
     C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
@@ -2249,7 +2250,13 @@ fn worker_raw_exit_after_group_close_unregister_is_settled<C, B>(
                 .iter()
                 .find_map(|(key, member)| (member.record == sibling_record).then_some(*key))
                 .expect("worker row before the fault");
+            let process = state.members[&key].process;
             state.members.remove(&key);
+            if keep_record_index {
+                // The process index is gone too, but the record index still
+                // files this worker: no group close removed it.
+                state.by_process.retain(|(_, owner), _| *owner != process);
+            }
             drop(state);
             closed_hook.store(true, Ordering::Release);
             return;
@@ -2342,6 +2349,7 @@ fn worker_raw_exit_after_group_close_unregister_is_settled_x86() {
         words,
         carrick_personality_linux::crossing::HostCrossingSet::X86,
         true,
+        false,
     );
 }
 
@@ -2354,6 +2362,7 @@ fn worker_raw_exit_with_registered_process_missing_row_quarantines_x86() {
     >(
         words,
         carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
         false,
     );
 }
@@ -2368,6 +2377,7 @@ fn worker_raw_exit_after_group_close_unregister_is_settled_aarch64() {
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
         true,
+        false,
     );
 }
 
@@ -2381,6 +2391,35 @@ fn worker_raw_exit_with_registered_process_missing_row_quarantines_aarch64() {
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
         false,
+        false,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_with_record_index_still_filed_quarantines_x86() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn worker_raw_exit_with_record_index_still_filed_quarantines_aarch64() {
+    worker_raw_exit_after_group_close_unregister_is_settled::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+        true,
     );
 }
 
