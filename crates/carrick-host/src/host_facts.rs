@@ -17,6 +17,39 @@
 
 use std::sync::OnceLock;
 
+#[cfg(target_os = "linux")]
+enum LinuxMetadataTarget {
+    Process(u32),
+    KvmDevice,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMetadataTarget {
+    fn metadata(self) -> std::io::Result<std::fs::Metadata> {
+        let path = match self {
+            Self::Process(pid) => std::borrow::Cow::Owned(format!("/proc/{pid}")),
+            Self::KvmDevice => std::borrow::Cow::Borrowed("/dev/kvm"),
+        };
+        std::fs::metadata(path.as_ref())
+    }
+}
+
+/// Check the Linux KVM device's presence without opening it.
+/// The backend selector uses the original errno to classify absence.
+#[cfg(target_os = "linux")]
+pub fn kvm_device_status() -> std::io::Result<()> {
+    LinuxMetadataTarget::KvmDevice.metadata().map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_owner_ids(pid: u32) -> std::io::Result<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    LinuxMetadataTarget::Process(pid)
+        .metadata()
+        .map(|metadata| (metadata.uid(), metadata.gid()))
+}
+
 static LOGICAL_CPUS: OnceLock<usize> = OnceLock::new();
 static PHYSICAL_CPUS: OnceLock<usize> = OnceLock::new();
 static HOST_HOSTNAME: OnceLock<Option<String>> = OnceLock::new();

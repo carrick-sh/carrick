@@ -1392,6 +1392,7 @@ dependencies = [
  "carrick-guest-mem",
  "carrick-hal",
  "carrick-kernel",
+ "carrick-kernel-arena",
  "carrick-mem",
  "carrick-sched-core",
  "carrick-softcpu-x86",

@@ -884,6 +884,7 @@ dependencies = [
  "carrick-el1-abi",
  "carrick-guest-arch",
  "carrick-hal",
+ "carrick-kernel-arena",
  "carrick-mem",
  "carrick-softcpu-x86",
  "carrick-softmmu",

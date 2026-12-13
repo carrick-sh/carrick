@@ -1881,12 +1881,7 @@ mod imp {
         let (comm, leader_state, ppid, pgid) = read_stat(&format!("/proc/{pid}/stat"))?;
         // Real uid/gid of the host process (`/proc/<pid>` is owned by it). The
         // guest-facing renderers substitute container creds where it matters.
-        let (uid, gid) = std::fs::metadata(format!("/proc/{pid}"))
-            .map(|m| {
-                use std::os::unix::fs::MetadataExt;
-                (m.uid(), m.gid())
-            })
-            .unwrap_or((0, 0));
+        let (uid, gid) = crate::host_facts::process_owner_ids(pid).unwrap_or((0, 0));
         Some(GuestProcInfo {
             state: aggregate_state(pid, leader_state),
             ppid,
