@@ -1515,7 +1515,9 @@ impl SoftA64ExitService {
         let _ = binding.retained().take();
         let exit = self.publish_native_root_exit(lane, status)?;
         #[cfg(test)]
-        IDLE_ROOT_OBSERVATIONS.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
+        {
+            IDLE_ROOT_OBSERVATIONS.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
+        }
         Ok(Some(exit))
     }
 
