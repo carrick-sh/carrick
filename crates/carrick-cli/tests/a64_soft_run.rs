@@ -2009,25 +2009,40 @@ fn dispatch_l2a_ignored_witnesses() {
     if !std::env::args_os().any(|arg| arg == "dispatch_l2a_ignored_witnesses") {
         return;
     }
-    let output = Command::new(std::env::current_exe().unwrap())
-        .env(
-            "CARRICK_RUN_ID",
-            format!("w3990-soft-a64-{}", std::process::id()),
-        )
-        .timeout(Duration::from_secs(300))
-        .args([
-            "soft_run_l2a_",
-            "--ignored",
-            "--nocapture",
-            "--test-threads=1",
-        ])
-        .output()
-        .expect("run L2a ignored witnesses");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        output.status.success() && stdout.contains("test result: ok. 3 passed;"),
-        "L2a ignored witnesses ({}):\n{stdout}\n{stderr}",
-        output.status
-    );
+    // Exercise each race ten times while a separate host thread consumes
+    // execution capacity. The load thread is test-only and cannot change the
+    // guest-visible path or satisfy any terminal assertion.
+    let load = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let load_flag = load.clone();
+    let worker = std::thread::spawn(move || {
+        while load_flag.load(std::sync::atomic::Ordering::Relaxed) {
+            std::hint::spin_loop();
+        }
+    });
+    for population in 0..10 {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env("CARRICK_ALLOW_LOAD", "1")
+            .env(
+                "CARRICK_RUN_ID",
+                format!("w3990-soft-a64-{}-{population}", std::process::id()),
+            )
+            .timeout(Duration::from_secs(300))
+            .args([
+                "soft_run_l2a_",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .expect("run L2a ignored witnesses under load");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 3 passed;"),
+            "L2a ignored witnesses under load, population {population} ({}):\n{stdout}\n{stderr}",
+            output.status
+        );
+    }
+    load.store(false, std::sync::atomic::Ordering::Relaxed);
+    worker.join().expect("join deliberate load worker");
 }
