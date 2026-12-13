@@ -20,10 +20,19 @@ launch grants separately from user mapping transaction identities.
 
 The production KVM binding is
 `mounted_static_x86_two_live_mms_have_private_anonymous_leaves`: shared-owner
-fork, CPU1 child, CPL0 wait/exit, sixteen new PRIVATE pages in each MM, distinct
-roots and physical pages, and an active peer: the peer CPU was in its guest
-run at some point between a grant's prepare and its settlement, read from the
-peer's guest-run sequence rather than two instant samples (#3638). Kernel-owned user-copy crossings
-carry their selected user address explicitly; hardware CR2 is not their demand.
-The existing five-second bound is unchanged. No ARM runtime or ratio claim is
-conferred by this x86 binding.
+fork, CPU1 child, CPL0 wait/exit, sixteen fresh PRIVATE pages at the same VA in
+each of two live MMs, and distinct roots and physical pages. Each guest checks
+initial zero-fill and reads its marker back again after both have written.
+Either MM can touch first, and the grant windows can overlap.
+
+The `peer_active_private_grants` diagnostic reports whether a peer ran guest
+code between a grant's prepare and settlement. Both CPUs can spend that interval
+servicing their own faults, so a zero count is compatible with correct
+isolation (#3982). The CPL0 host tests
+`peer_run_inside_the_grant_lifetime_counts_as_overlap` and
+`peer_run_outside_the_grant_lifetime_is_not_overlap` check the interval
+measurement (#3638).
+
+Kernel-owned user-copy crossings carry their selected user address explicitly;
+hardware CR2 is not their demand. The existing five-second bound is unchanged.
+No ARM runtime or ratio claim is conferred by this x86 binding.

@@ -1,16 +1,9 @@
-# Linux fork isolation witness. Both live tasks first-touch the same fresh
-# anonymous VA; no page in that range is populated before fork. The KVM
-# receipt additionally requires each MM's private grant to overlap the
-# other production CPU lane running guest code (#3982). Each touch phase
-# therefore runs while the peer is already spinning in user mode, waiting
-# for a signal that only the toucher sends after its own stores: the child
-# announces its spin with SIGUSR1 and the parent touches; the parent then
-# releases the child with SIGUSR2 and spins while the child touches.
-# Touching both at once instead made both first-touch faults reach the
-# carrier together, so each grant's lifetime could fall wholly inside the
-# peer's own host crossing. Neither actor exits before the other
-# acknowledges completing its own stores. Distinct signals for each phase
-# avoid standard-signal coalescing.
+# Linux fork isolation witness. Both live tasks map and first-touch the same
+# fresh anonymous VA after fork. The start signals rendezvous after fork and
+# neither task waits for the other's map or first touch. Completion signals
+# keep both tasks alive through both sets of stores. Each checks zero-fill
+# and reads back its own marker, then checks again after the peer's stores.
+# The two phases use distinct signals in each direction to avoid coalescing.
 # Exit 91 identifies fork refusal separately from grant/leaf failures.
 .global _start
 .text
@@ -44,83 +37,31 @@ _start:
     cmp $-4095, %rax
     jae fork_fail
     mov %rax, %r12
-    mov $0x51, %r13
+    movabs $0x8e3617b54cd92051, %r13
     test %r12, %r12
     jz child_ready
-    # Parent: the child's SIGUSR1 says it is spinning in user mode.
 parent_ready_wait:
     cmpq $1, ready(%rip)
     jb parent_ready_wait
-    call map_touch
-    # Release the child to touch while this task spins.
     mov $62, %eax
     mov %r12, %rdi
     mov $12, %esi
     syscall
     test %rax, %rax
     jne wait_fail
-parent_done_wait:
-    cmpq $2, ready(%rip)
-    jb parent_done_wait
-    mov $62, %eax
-    mov %r12, %rdi
-    mov $10, %esi
-    syscall
-    test %rax, %rax
-    jne wait_fail
-    sub $16, %rsp
-    mov %r12, %rdi
-    mov %rsp, %rsi
-    xor %rdx, %rdx
-    xor %r10, %r10
-    mov $61, %rax
-    syscall
-    cmp %r12, %rax
-    jne wait_fail
-    cmpl $0, (%rsp)
-    jne wait_fail
-    # Recheck after the child has completed all stores, too.
-    xor %r15, %r15
-final_verify:
-    cmp %r13, (%r14,%r15)
-    jne leaf_fail
-    add $4096, %r15
-    cmp $65536, %r15
-    jne final_verify
-    mov $1, %rax
-    mov $1, %rdi
-    lea ok(%rip), %rsi
-    mov $2, %rdx
-    syscall
-    mov $7, %rdi
-    jmp exit
+    jmp map
 child_ready:
-    mov $0xa2, %r13
+    movabs $0x4abde2806713f9a2, %r13
     mov $62, %eax
     mov %rbp, %rdi
     mov $10, %esi
     syscall
     test %rax, %rax
     jne wait_fail
-    # Spin in user mode while the parent touches; its SIGUSR2 releases us.
 child_go_wait:
     cmpq $1, ready(%rip)
     jb child_go_wait
-    call map_touch
-    mov $62, %eax
-    mov %rbp, %rdi
-    mov $12, %esi
-    syscall
-    test %rax, %rax
-    jne wait_fail
-child_done_wait:
-    cmpq $2, ready(%rip)
-    jne child_done_wait
-    xor %rdi, %rdi
-    jmp exit
-# Map the fresh range, first-touch every page with this task's marker and
-# verify it; leaves the base in r14.
-map_touch:
+map:
     mov $0x40000000, %rdi
     mov $65536, %rsi
     mov $3, %rdx
@@ -147,7 +88,59 @@ verify:
     add $4096, %r15
     cmp $65536, %r15
     jne verify
-    ret
+    test %r12, %r12
+    jz child_exit
+    mov $62, %eax
+    mov %r12, %rdi
+    mov $10, %esi
+    syscall
+    test %rax, %rax
+    jne wait_fail
+parent_done_wait:
+    cmpq $2, ready(%rip)
+    jne parent_done_wait
+    sub $16, %rsp
+    mov %r12, %rdi
+    mov %rsp, %rsi
+    xor %rdx, %rdx
+    xor %r10, %r10
+    mov $61, %rax
+    syscall
+    cmp %r12, %rax
+    jne wait_fail
+    cmpl $0, (%rsp)
+    jne wait_fail
+verify_after_peer_done:
+    xor %r15, %r15
+final_verify:
+    cmp %r13, (%r14,%r15)
+    jne leaf_fail
+    add $4096, %r15
+    cmp $65536, %r15
+    jne final_verify
+    test %r12, %r12
+    jz child_success
+    mov $1, %rax
+    mov $1, %rdi
+    lea ok(%rip), %rsi
+    mov $2, %rdx
+    syscall
+    mov $7, %rdi
+    jmp exit
+child_exit:
+    mov $62, %eax
+    mov %rbp, %rdi
+    mov $12, %esi
+    syscall
+    test %rax, %rax
+    jne wait_fail
+child_done_wait:
+    cmpq $2, ready(%rip)
+    jne child_done_wait
+    jmp verify_after_peer_done
+child_success:
+    xor %rdi, %rdi
+    jmp exit
 fork_fail:
     mov $91, %rdi
     jmp exit
