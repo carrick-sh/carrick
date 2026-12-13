@@ -129,12 +129,21 @@ unsafe impl<W: ServedWord> TableHandle<SOFT_VCPU_MEMBERS, W> for SoftDomainHandl
 
 impl<W: ServedWord> SoftDomainHandle<W> {
     pub(crate) fn new() -> Result<Self, GenerationExhausted> {
+        Self::with_code_epoch(1)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn with_initial_code_epoch(initial: u64) -> Result<Self, GenerationExhausted> {
+        Self::with_code_epoch(initial)
+    }
+
+    fn with_code_epoch(initial: u64) -> Result<Self, GenerationExhausted> {
         let nonce = issue_domain_nonce()?;
         Ok(Self(Arc::new(SoftDomain {
             table: ServedTable::with_domain(nonce),
             slots: [const { MemberSlot::new() }; SOFT_VCPU_MEMBERS],
             terminal: TerminalLine(AtomicBool::new(false)),
-            code_epoch: CodeEpochLine(AtomicU64::new(1)),
+            code_epoch: CodeEpochLine(AtomicU64::new(initial)),
             kicks: AtomicU64::new(0),
         })))
     }

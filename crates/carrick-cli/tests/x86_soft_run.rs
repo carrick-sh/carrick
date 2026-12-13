@@ -728,7 +728,8 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
             define: "ROW_FIB_SWITCH",
             iterations: None,
             extra_defines: &[],
-            enforcing_gate_args: &[],
+            // Measured CPL0 boot + ELF load baseline: 3,818 links (+5% ceil = 4,009).
+            enforcing_gate_args: &["--max-work-count", "links_written=4009"],
             report_only_red_args: &[
                 "--max-work-share",
                 "cflow_resolutions=1",
@@ -741,11 +742,12 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
             define: "ROW_SYSCALL",
             iterations: Some(100_000),
             extra_defines: &[],
+            // Measured boot + warm-up: 4,076 links (+5% ceil = 4,280); zero-slope checked below.
             enforcing_gate_args: &[
                 "--max-work-count",
                 "link_drops=100",
                 "--max-work-count",
-                "links_written=2000",
+                "links_written=4280",
             ],
             report_only_red_args: &["--max-work-share", "cflow_resolutions=1"],
         },
@@ -754,11 +756,12 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
             define: "ROW_FAULT",
             iterations: Some(10_000),
             extra_defines: &["-DREQUIRE_RF"],
+            // Measured boot + warm-up: 7,037 links (+5% ceil = 7,389); zero-slope checked below.
             enforcing_gate_args: &[
                 "--max-work-count",
                 "link_drops=100",
                 "--max-work-count",
-                "links_written=2000",
+                "links_written=7389",
             ],
             report_only_red_args: &["--max-work-share", "cflow_resolutions=1"],
         },
@@ -767,11 +770,12 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
             define: "ROW_TIMER",
             iterations: Some(10_000),
             extra_defines: &[],
+            // Measured boot + warm-up: 5,388 links (+5% ceil = 5,658); zero-slope checked below.
             enforcing_gate_args: &[
                 "--max-work-count",
                 "link_drops=100",
                 "--max-work-count",
-                "links_written=2000",
+                "links_written=5658",
             ],
             report_only_red_args: &[],
         },
@@ -804,28 +808,100 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
         assert!(count("blocks") > 0, "{}: {report}", spec.name);
         match spec.name {
             "fib-switch" => {
+                assert!(count("links_written") <= 4_009, "{report}");
                 assert!(count("cflow_returns") > 10_000, "{report}");
                 assert!(count("cflow_indirect_calls") > 10_000, "{report}");
                 assert!(count("cflow_indirect_jumps") >= 20_000, "{report}");
             }
             "syscall-loop" => {
                 assert!(count("link_drops") <= 100, "{report}");
-                assert!(count("links_written") <= 2_000, "{report}");
+                assert!(count("links_written") <= 4_280, "{report}");
                 assert_eq!(count("link_drops{mode}"), 0, "{report}");
                 assert_eq!(count("link_drops{step}"), 0, "{report}");
+                // Strictly stronger two-point zero-slope check: links_written
+                // and link_drops must not grow between E=1,000 and E=100,000.
+                let warm = run_soft_cost_row(
+                    &cli,
+                    &home,
+                    dir.path(),
+                    &SoftCostRowSpec {
+                        name: "syscall-loop-1k",
+                        define: "ROW_SYSCALL",
+                        iterations: Some(1_000),
+                        extra_defines: &[],
+                        enforcing_gate_args: spec.enforcing_gate_args,
+                        report_only_red_args: &[],
+                    },
+                );
+                assert_eq!(
+                    count("links_written"),
+                    warm["isas"][0]["work"]["links_written"].as_u64().unwrap(),
+                    "syscall-loop must write zero new links across 99,000 extra exits"
+                );
+                assert_eq!(
+                    count("link_drops"),
+                    warm["isas"][0]["work"]["link_drops"].as_u64().unwrap(),
+                    "syscall-loop must drop zero links across 99,000 extra exits"
+                );
             }
             "fault-loop" => {
                 assert!(count("link_drops") <= 100, "{report}");
-                assert!(count("links_written") <= 2_000, "{report}");
+                assert!(count("links_written") <= 7_389, "{report}");
                 assert_eq!(count("link_drops{mode}"), 0, "{report}");
                 assert_eq!(count("link_drops{step}"), 0, "{report}");
                 assert!(count("stepping_launches") >= 20_000, "{report}");
+                let warm = run_soft_cost_row(
+                    &cli,
+                    &home,
+                    dir.path(),
+                    &SoftCostRowSpec {
+                        name: "fault-loop-1k",
+                        define: "ROW_FAULT",
+                        iterations: Some(1_000),
+                        extra_defines: &["-DREQUIRE_RF"],
+                        enforcing_gate_args: spec.enforcing_gate_args,
+                        report_only_red_args: &[],
+                    },
+                );
+                assert_eq!(
+                    count("links_written"),
+                    warm["isas"][0]["work"]["links_written"].as_u64().unwrap(),
+                    "fault-loop must write zero new links across 9,000 extra RF faults"
+                );
+                assert_eq!(
+                    count("link_drops"),
+                    warm["isas"][0]["work"]["link_drops"].as_u64().unwrap(),
+                    "fault-loop must drop zero links across 9,000 extra RF faults"
+                );
             }
             "timer-loop" => {
                 assert!(count("link_drops") <= 100, "{report}");
-                assert!(count("links_written") <= 2_000, "{report}");
+                assert!(count("links_written") <= 5_658, "{report}");
                 assert_eq!(count("link_drops{mode}"), 0, "{report}");
                 assert_eq!(count("link_drops{step}"), 0, "{report}");
+                let warm = run_soft_cost_row(
+                    &cli,
+                    &home,
+                    dir.path(),
+                    &SoftCostRowSpec {
+                        name: "timer-loop-1k",
+                        define: "ROW_TIMER",
+                        iterations: Some(1_000),
+                        extra_defines: &[],
+                        enforcing_gate_args: spec.enforcing_gate_args,
+                        report_only_red_args: &[],
+                    },
+                );
+                assert_eq!(
+                    count("links_written"),
+                    warm["isas"][0]["work"]["links_written"].as_u64().unwrap(),
+                    "timer-loop must write zero new links across 9,000 extra timer signals"
+                );
+                assert_eq!(
+                    count("link_drops"),
+                    warm["isas"][0]["work"]["link_drops"].as_u64().unwrap(),
+                    "timer-loop must drop zero links across 9,000 extra timer signals"
+                );
             }
             "idle-loop" => {
                 let drops = count("link_drops");

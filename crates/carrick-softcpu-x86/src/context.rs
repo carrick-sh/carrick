@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
+use std::num::NonZeroU64;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use iced_x86::{Instruction, Mnemonic, OpKind, Register};
@@ -451,12 +453,50 @@ impl Default for FxsaveArea {
 /// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_step_complex};
 /// softcpu_step_complex(&mut SoftCpuContext::new(), 0);
 /// ```
-#[repr(C, align(64))]
+/// Unique, non-reusable identity of one [`SoftCpuContext`] instance (#3863).
+///
+/// Allocated monotonically from a process-wide counter in
+/// [`SoftCpuContext::new`], stored privately with no setter, and moved with
+/// the context when a parked context is swapped or migrated. Because
+/// `SoftCpuContext` is not `Clone` and its `tlb` and `seat` are `pub(crate)`,
+/// equal identity guarantees the same TLB and invalidation seat vouched for
+/// any cached chain links.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ContextIdentity(NonZeroU64);
+
+impl ContextIdentity {
+    fn allocate() -> Result<Self, SoftSeatError> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(1)
+            })
+            .map_err(|_| SoftSeatError::Full)?;
+        NonZeroU64::new(id).map(Self).ok_or(SoftSeatError::Full)
+    }
+}
+
 /// The raw translated entry is internal even for callers using unsafe Rust.
 /// ```compile_fail
 /// use carrick_softcpu_x86::context::softcpu_enter_translated;
 /// let _ = softcpu_enter_translated;
 /// ```
+/// Contexts carry a unique, non-reusable identity and cannot be cloned:
+/// ```compile_fail,E0277
+/// use carrick_softcpu_x86::SoftCpuContext;
+/// fn assert_clone<T: Clone>() {}
+/// fn main() { assert_clone::<SoftCpuContext>(); }
+/// ```
+/// Context identity is private and has no external getter or setter:
+/// ```compile_fail,E0616
+/// use carrick_softcpu_x86::SoftCpuContext;
+/// fn read_field(ctx: &SoftCpuContext) { let _ = ctx.identity; }
+/// ```
+/// ```compile_fail,E0624
+/// use carrick_softcpu_x86::SoftCpuContext;
+/// fn read_id(ctx: &SoftCpuContext) { let _ = ctx.identity(); }
+/// ```
+#[repr(C, align(64))]
 pub struct SoftCpuContext {
     pub gpr: [u64; 16],
     pub rip: u64,
@@ -563,6 +603,8 @@ pub struct SoftCpuContext {
     pub(crate) debug_register_fault: bool,
     pub(crate) lapic_mmio_offset: u16,
     pub(crate) lapic_mmio_size: u8,
+    /// Unique, non-reusable identity of this context instance (#3863).
+    identity: ContextIdentity,
 }
 
 const _: () = {
@@ -666,6 +708,7 @@ impl SoftCpuContext {
     /// A context seated in `extents`' invalidation domain. Its TLB starts
     /// empty and the CPU starts parked.
     pub fn new(extents: &ExtentTable) -> Result<Self, SoftSeatError> {
+        let identity = ContextIdentity::allocate()?;
         let mut tlb = SoftTlb::new();
         // SAFETY: `SoftCpuContext` owns `tlb` and `seat` in private fields and
         // never replaces either, preserving their 1:1 pairing.
@@ -761,6 +804,7 @@ impl SoftCpuContext {
             debug_register_fault: false,
             lapic_mmio_offset: 0,
             lapic_mmio_size: 0,
+            identity,
         };
         ctx.walker
             .set_nxe((ctx.msrs.efer() & crate::msr::EFER_NXE) != 0);
@@ -771,6 +815,22 @@ impl SoftCpuContext {
     #[must_use]
     pub const fn tlb_stats(&self) -> SoftTlbStats {
         self.tlb.stats()
+    }
+
+    /// Current local TLB flush generation (read-only diagnostic).
+    #[must_use]
+    pub const fn tlb_flush_generation(&self) -> u64 {
+        self.tlb.flush_generation()
+    }
+
+    /// Current invalidation-domain code epoch (read-only diagnostic).
+    #[must_use]
+    pub fn code_epoch(&self) -> u64 {
+        self.seat.code_epoch()
+    }
+
+    pub(crate) const fn identity(&self) -> ContextIdentity {
+        self.identity
     }
 
     /// `mov cr3`-style local flush of this CPU's whole TLB.
