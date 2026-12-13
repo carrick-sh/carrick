@@ -606,7 +606,7 @@ impl CarrierWaitServiceInner {
         token: ContinuationWakeToken,
         cause: CancellationCause,
     ) -> bool {
-        let (gate, task_waker, was_active) = {
+        let (gate, task_waker) = {
             let mut state = self.state.lock();
             let Some(mut entry) = state.registration_mut(token.continuation) else {
                 return false;
@@ -615,30 +615,27 @@ impl CarrierWaitServiceInner {
                 return false;
             }
             let gate = Arc::clone(&entry.operation_gate);
-            let was_active = matches!(
-                entry.state,
-                RegistrationState::Prepared | RegistrationState::Enrolled
-            );
-            if matches!(
+            if !matches!(
                 entry.state,
                 RegistrationState::Prepared
                     | RegistrationState::Enrolled
                     | RegistrationState::Ready
             ) {
-                entry.operation_gate.close_admission_cancelled();
-                entry.state = RegistrationState::Cancelled(cause);
-                let _ = entry.event.take();
-                entry.subscriptions.clear();
+                return false;
             }
+            entry.operation_gate.close_admission_cancelled();
+            entry.state = RegistrationState::Cancelled(cause);
+            let _ = entry.event.take();
+            entry.subscriptions.clear();
             let task_waker = entry.task_waker.take();
-            (gate, task_waker, was_active)
+            (gate, task_waker)
         };
         gate.drain();
         self.nudge_reactor();
         if let Some(waker) = task_waker {
             waker.wake();
         }
-        was_active
+        true
     }
 
     pub(crate) fn consume_ready_exact(
