@@ -26,7 +26,8 @@ cut from this document must repeat that.
   the stdout writer in `ProductionCpuLease::capture_forward` (#3884).
   The #3980 idle first-touch ruling adds the idle native fault to L4.
 - x86 L3b (#4008) is binding below L4c: its stopped-seat idle issuer,
-  refused `Unexposed`, and physical `OwedKick(OwedKick)` phase-carrying re-entry are retained.
+  refused `Unexposed`, and physical phase-carrying
+  `OwedKick(OwedKick)` re-entry are retained.
 
 ## 0. Decisions in one place
 
@@ -92,7 +93,7 @@ loops are L9a/L9b's (v2 §C).
 | C9 | Soft seat run: zone `run_guest` → `settle_exit_for_stop` → service ticket taken | `soft_a64.rs:385–420` (ticket `:414`), idle `:468–497` (`:488`); `runner.rs:493–534`, `:1682–1699` | soft A64 | `runner.rs:2464` `enter_soft_root` | **Moved** into `SoftA64Leaf::decode`; ticket lands in `pending` |
 | C10 | `SoftA64ExitService::service_loaded_stop` / `service_idle_stop` | `soft_a64.rs:2676–2766`, `:2768–2891`; impl `:2484` | soft A64 | `runner.rs:2623–2860`; HVF `R/binding.rs:5387–5530` | **Deleted** with `IsaExitService` |
 | C11 | `IsaExitService` trait, `LoadedStop`, `IdleStop` | `R/executor/carrier.rs:274` (`:334`, `:346`), `:228`, `:235`; callers `:929–1095`; test impls `carrier/tests.rs:430`, `:1876` | CPL0, soft A64 | HVF `PersistentExecutor` | **Deleted** at L4c; tests move to the dispatcher |
-| C12 | `IdleStop` → `GuestIdleExit` remap; duplicated `GuestIdleExit` match | `R/executor/carrier.rs:1005–1012`; L3b `R/executor.rs:1871–1920,1979` | all pool backends | each other | **Moved** into the envelope’s idle projection and one match; preserve L3b physical `OwedKick(OwedKick)` re-entry and zone fatal arm |
+| C12 | `IdleStop` → `GuestIdleExit` remap; duplicated `GuestIdleExit` match | `R/executor/carrier.rs:1005–1012`; L3b `R/executor.rs:1880–1927,1994–1995` | all pool backends | each other | **Moved** into the envelope’s idle projection and one match; preserve L3b physical `OwedKick(OwedKick)` re-entry and zone fatal arm |
 | C13 | `CarrierSeat`, `IsaTaskBinding`, `Lane` | `R/executor/carrier.rs:100`, `:189`, `:705` | CPL0, soft A64 | — | **Kept**; `CarrierSeat::Stopped` becomes `StopEnvelope<I>` |
 | C14 | `CarrierCpu`, `ArmedKick::run`, `VcpuExit` | `carrick-hal/src/carrier.rs:469`, `:400–454`; `carrick-hal/src/hypervisor.rs:42` | all carrier seats | `Aarch64Exit` `carrick-aarch64/src/vmm.rs:125`, `X86Exit` `carrick-x86/src/vmm.rs:144` | **Mechanics** |
 | C15 | ARM exit lowering `run_to_next_syscall` | `carrick-aarch64/src/engine.rs:2567`, `:5198–5282` | HVF, KVM ARM, soft A64 | x86 `carrick-x86/src/engine.rs:1119` | **Mechanics** (already one per ISA) |
@@ -120,7 +121,7 @@ Path roots: `R` = `crates/carrick-runtime/src/vcpu_loop`. Lines at L1 head
 | P8 | Continuation registration before settlement | `R/executor.rs:1543–1578` | all executor backends | **Kept** as Preparing publication before custody transfer. |
 | P9 | HVF persistent continuation resume | `R/mod.rs:1556`; `R/binding.rs:5105–5113`, `:210–235` | HVF | Untouched by L4/L5a; deleted at L7b |
 | P10 | Zone park and handback | `carrier_loop.rs:1027–1052` (`settle_zone_exit`); `R/zone.rs:929`, `:1113–1157`, `:1166`, `:1232`, `:1256`, `:1357`, `:1387`; soft A64 twins `carrick-softcpu-aarch64-host/src/runner.rs:498`, `:602`, `soft_a64.rs:1302`, `:1578` | HVF, soft A64; CPL0 after L3b/L3c | Kept as `ZoneVenue` (v2 §B.2); not an op-machine path: a zone-parked record is a ring object, not a host operation |
-| P11 | Idle arm, probe, wait, disarm | L3b `R/executor.rs:1818–1982`: phase-carrying physical `OwedKick(OwedKick)` re-entry `:1879–1926` precedes host queue probe/load; zone fatal `:1994–1995` | all executor backends | **Kept**. W3 covers arm/probe and physical re-entry ordering at production entries; zone never accepts `OwedKick`. |
+| P11 | Idle arm, probe, wait, disarm | L3b `R/executor.rs:1818–1996`: phase-carrying physical `OwedKick(OwedKick)` re-entry `:1879–1926` precedes host queue probe/load; zone fatal `:1994–1995` | all executor backends | **Kept**. W3 covers arm/probe and physical re-entry ordering at production entries; zone never accepts `OwedKick`. |
 | P12 | `ArmedKick` arm CAS and `SeqCst` fence, `KickCustody` | `carrick-hal/src/carrier.rs:351`, `:400–454` | all `CarrierCpu` | Kept; W3 drives it |
 | P13 | Kick mechanics per backend | HVF `carrick-vmm-hvf/src/vcpu_kick.rs:32–49` (1 ms re-kick `:657–692`); KVM `carrick-vmm-kvm/src/kvm_kicker.rs:35`, `carrier_cpu.rs:99–110`; CPL0 `carrick-x86-cpl0-host/src/carrier_cpu.rs:214–223`, `cpl0_boot.rs:12827`; soft x86 `carrick-vmm-soft/src/backend.rs:35–43`, `:303–326`; soft A64 `carrick-softcpu-aarch64/src/dispatch.rs:48–53`, `carrick-softcpu-aarch64-host/src/facade.rs:2207–2245`, `:3337–3356`; bhyve `carrick-vmm-bhyve/src/bhyve_kicker.rs:24–36`; NVMM `carrick-vmm-nvmm/src/nvmm_kicker.rs:29` | per backend | Mechanics: stay below `IsaLeaf`. The HVF re-kick is L7b's |
 | P14 | Admission Busy versus custody and entry deferral | `carrick-x86-cpl0-host/src/{carrier_cpu.rs:930–938,cpl0_boot.rs:12841–12851}`; P: `R/executor/carrier.rs:116–123,1025–1030` | KVM x86, soft x86 | **Kept** as the two landed layers: L2c admission and #3965 entry-release consumer. L4 adds no third path. |
@@ -267,13 +268,13 @@ consumes the projection and corresponding ticket together.
 Venue describes the physical seat. Subject describes whose frame stopped.
 A loaded lease may hold its leader, a switched member, a native child or
 the maintenance root. An idle peer may carry a crossing and a zone
-obligation at the same time. The idle venue is a projection of L3b’s `IdleProofSource`: `Zone`
-uses the seat’s authenticated global slot; `Retained` holds the stopped
+obligation at the same time. The idle venue is a projection of
+L3b’s `IdleProofSource`: `Zone` uses the seat’s authenticated global slot; `Retained` holds the stopped
 physical zone and its lease; `Unexposed` is refused by
 `SettledIdleSlot::admit_source`. There is no absent-slot success
 state or second idle proof issuer. The envelope may carry the resulting
-`GuestIdleExit::Idle(SettledIdleSlot)` or physical `OwedKick(OwedKick)`; neither
-changes the subject of a concurrent crossing.
+`GuestIdleExit::Idle(SettledIdleSlot)` or physical
+`OwedKick(OwedKick)`; neither changes the subject of a concurrent crossing.
 
 On soft A64 the **loaded** seat runs and settles a real zone slot
 (`R/executor/carrier/soft_a64.rs:399–409`). Project
@@ -333,7 +334,8 @@ crossing token. Do not mint a second idle epoch or infer authority from
 a numeric epoch. The binding owner invalidates the incarnation on
 replacement/retirement. This venue has no `ExecutionGeneration` from a
 submission (`R/executor/cpl0.rs:1286–1290`). Its reply must revalidate
-the exact binding, stopped seat and MM before any frame write. A blocking forward must enter the shared parked-operation owner
+the exact binding, stopped seat and MM before any frame write. A
+blocking forward must enter the shared parked-operation owner
 with that registered native record, not fail for lack of a loaded
 submission. L4b owns removal of the `service_syscall_trap(.., None)`
 `Blocked` fatal arm (`R/executor/cpl0.rs:724–727,1309`): it transfers
@@ -471,8 +473,7 @@ Post-enrolment cancellation detaches the exact waiter through the
 object-wait owner’s existing detach operation
 (`carrick-sched-core/src/object_wait.rs:785,921`);
 `ReleaseTicket::cancel` handles only pre-park custody. Both paths
-sample the typed cause before pin release. Before pin release,
-prove the last admitted edit relinquished custody. The memory-owner
+sample the typed cause before pin release. Prove the last admitted edit relinquished custody. The memory-owner
 holder need never release its independent resource for cancellation to
 finish.
 
@@ -492,12 +493,7 @@ Record each negative's unchanged state, each mutant independently, and
 | W3 | L4a: runtime `executor.rs:1830–1851,1882–1907` physical and zone arm/probe scopes, `carrier.rs:945–967` loaded entry, HAL's actual `ArmedKick`. Publish work between arm and probe. Include a physical idle peer, a zone idle peer and loaded pre-entry. | Move each arm after its probe on its own, delete each post-arm recheck on its own, and clear the ARM owed kick at each halt boundary independently (P20). For P20’s L3b x86 path, independently suppress the guest vector in `run_idle_peer`, remove physical `OwedKick` re-entry, move that re-entry after the host-queue probe, accept `Unexposed` as idle, remove the SwitchedRecord → InstalledSpace progress check, or accept `OwedKick` on the zone lane; each must make a real physical/zone idle witness red. W3 covers KVM and soft x86 as well as soft A64. |
 | W4 | L4a kernel succession, L4b receipt adapter: a real retained read resumes through both +1 (ready at handoff) and +2 (parked then woken), with distinct event/lease stamps. Force multiple real admission deferrals and re-parks of the same continuation, then a redispatch/re-park with a replacement registration. Assert original operation and exact bytes/offset once. Try foreign/stale succession; see W6 for actual exec. | Delete grant transfer (exercise both edges), drop rebind on unconsumed re-park, omit transfer to the new registration, remove exact operation/lease check, or substitute capture-generation equality. Mutate stale-image rejection separately in W6. |
 | W5 | L4b after receipt introduction: `RetainedForwardSlot` production arbitration in runtime, coupled to resume and termination (L4c adds ARM adapters). Resume races cancel on the same captured crossing. Test duplicate capture and stale refusal followed by explicit retirement through the real seat API. Add two consecutive blocking forwards by the same live thread; the second must retain and complete after the first commit and drain. | Split the slot claim into observation then take; remove one-use issuance; skip terminal discharge at each terminal site; skip refusal cleanup, or leave `Discharged(id)` behind after normal commit. Clone and brand/constructor compile-fail probes are separate from the runtime model. |
-| W6 | L5a: CPL0 exec through real kernel publication, scheduler retarget, runtime resolver and loaded backend, while a sibling's predecessor forward is retained. Also hold the leader's retained forward while a non-leader execs: `terminate_siblings`
-drains that leader before `transfer_runner_to` and
-`publish_visible_tid(replacement_tid)` (`carrick-kernel/src/kernel/exec.rs:644–682`),
-and `Cpl0TaskBinding::exec_transferred` (`R/executor/cpl0.rs:1362–1365`)
-prevents its old binding from replying under the reused TID. Include
-pre-publication refusal and independent post-publication resolver/retarget failure arms at `executor.rs:391–426` (§5.4). | Delete predecessor drain; remove stale-image rejection with the predecessor receipt still presented at guarded admission/reply; remove resolver/publication check, loaded retarget, transferred-binding guard or fail-stop branches independently. |
+| W6 | L5a: real CPL0 exec publication and retarget while a sibling forward is retained. Include identity reuse: a leader's forward is retained while a non-leader execs; `terminate_siblings` drains the leader before `transfer_runner_to` and `publish_visible_tid(replacement_tid)` (`kernel/exec.rs:644–682`), and `Cpl0TaskBinding::exec_transferred` refuses the old binding. Cover pre-publication refusal and post-publication resolver/retarget failure (`executor.rs:391–426`). | Delete predecessor drain, stale-image rejection, resolver/publication check, loaded retarget, transferred-binding guard or each fail-stop branch separately. |
 | W7 | L5a: runtime `route_resume_effects` and the ring pre-frame decision at their owners. Couple exact wake/selection/return through trace-backed rows. If the crossing is required, model ingress and its acknowledgement at the production queue and escrow owners. | Restore refusal only on a witnessed reservation path. Delete the fresh pre-frame adapter, exact attribution or each reachable ingress ownership edge independently (§5). |
 
 Place W1/W2/W4's neutral parts in the sched-core and kernel owner test
@@ -580,7 +576,8 @@ receipt compile probes.
   idle context; task B runs and wakes it; A gets the exact reply.
   Send a signal during A's park in a second row and verify typed §2.4
   cancellation. Restore the fatal `Blocked` arm and remove the
-  cancellation edge separately; each row must go red. Run W4/W5, including group exit beside a live worker and
+  cancellation edge separately; each row must go red. Run W4/W5,
+  including group exit beside a live worker and
   terminal dispatch that bypasses frame completion. Test external
   receipt/envelope construction, field mutation, foreign brand,
   repeated consume and clone with and without test-support. Pin the
@@ -716,8 +713,7 @@ it. A failed slot release or registration removal leaves no close
 receipt, notification or terminal settlement. Witness each ordering
 edge and reject wrong-registration removal before any close effect.
 
-A caller
-receives a release proof from the current slot owner API; it cannot
+A caller receives a release proof from the current slot owner API; it cannot
 construct one from a record number or host stop subject. Use
 `ZoneTables` slot/current/host-record and the exact exiting
 `RecordRef` and binding already read by
@@ -1032,8 +1028,8 @@ real retained forward. Include the identity-reuse schedule from W6:
 a leader held in a retained forward while a non-leader sibling execs,
 then reuses the leader’s visible TID. Assert the leader receipt drains
 before the transferred binding can enter or reply, and delete the
-predecessor drain and `exec_transferred` check separately. Pause actual readiness or completion
-admission, publish the replacement and exercise the old wake/receipt
+predecessor drain and `exec_transferred` check separately. Pause
+actual readiness or completion admission, publish the replacement and exercise the old wake/receipt
 at the guarded boundary. Assert distinct successor image/MM and
 its own entry and output, predecessor continuation/receipt retired
 once, and no predecessor store, restart or signal redirected to a
