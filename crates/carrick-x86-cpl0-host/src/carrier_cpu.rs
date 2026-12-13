@@ -92,6 +92,43 @@ mod sealed {
     pub trait Sealed {}
 }
 
+mod stop_seal {
+    /// Constructible only in this crate: the CPL0 leaf's stop authority.
+    pub struct Cpl0StopSeal(pub(crate) ());
+}
+pub(crate) use stop_seal::Cpl0StopSeal;
+pub(crate) const CPL0_STOP_SEAL: Cpl0StopSeal = Cpl0StopSeal(());
+
+/// The x86 CPL0 leaf of the stop envelope (#3948 L4b). Its crossing is the
+/// forward frame copied out of a stopped CPU's private stack; only this
+/// crate holds the seal that issues or discharges its receipts.
+///
+/// ```compile_fail,E0603
+/// let _ = carrick_x86_cpl0_host::carrier_cpu::stop_seal::Cpl0StopSeal(());
+/// ```
+/// Without the seal a foreign crate cannot advance or issue from an issuer
+/// of this leaf, even one it built itself:
+/// ```compile_fail,E0061
+/// use carrick_hal::carrier::stop::StopIssuer;
+/// use carrick_x86_cpl0_host::carrier_cpu::Cpl0Leaf;
+/// let mut stops = StopIssuer::<Cpl0Leaf>::new();
+/// let _ = stops.publish_stop();
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_hal::carrier::stop::StopIssuer;
+/// use carrick_x86_cpl0_host::carrier_cpu::Cpl0Leaf;
+/// let mut stops = StopIssuer::<Cpl0Leaf>::new();
+/// let _ = stops.publish_stop(&());
+/// ```
+pub struct Cpl0Leaf;
+
+impl carrick_hal::carrier::stop::IsaLeaf for Cpl0Leaf {
+    type Seal = Cpl0StopSeal;
+    type Crossing = crate::cpl0_boot::Cpl0Crossing;
+}
+
+pub(crate) type Cpl0StopIssuer = carrick_hal::carrier::stop::StopIssuer<Cpl0Leaf>;
+
 /// Physical I/O retained exclusively by the carrier CPU.
 pub trait CarrierCpuIo:
     carrick_hal::CarrierCpu<
@@ -497,9 +534,19 @@ pub struct CarrierCpu<I: CarrierCpuIo> {
     /// move is still owed (#2142). Guest entry is refused until
     /// [`Self::retarget_loaded_exec`] moves the loaded root to it.
     root_exec_settling: Option<MmGeneration>,
+    /// This seat's stop epochs and the one crossing receipt each may issue.
+    stops: Cpl0StopIssuer,
 }
 
 impl<I: CarrierCpuIo> CarrierCpu<I> {
+    /// A real guest entry returned: publish its stop, crossing unissued.
+    fn publish_stop(&mut self) -> Result<(), TrapError> {
+        self.stops
+            .publish_stop(&CPL0_STOP_SEAL)
+            .map(|_| ())
+            .map_err(|_| boundary_error("carrier stop epochs exhausted"))
+    }
+
     pub(crate) fn child_binding_authority(&self) -> CarrierChildBindings {
         self.child_bindings.clone()
     }
@@ -521,6 +568,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             maintenance_root: None,
             debug: None,
             root_exec_settling: None,
+            stops: Cpl0StopIssuer::new(),
         })
     }
 
@@ -630,6 +678,9 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         let armed = self.arm_unshared_kick()?;
         let result = armed.run(&mut self.io).and_then(CarrierRunExit::from_raw);
         drop(armed);
+        if !matches!(result, Err(TrapError::ExecutionAdmissionBusy)) {
+            self.publish_stop()?;
+        }
         match result {
             Ok(CarrierRunExit::Kick) => {
                 if let Custody::Loaded { pending_io, .. } = &mut self.custody {
@@ -693,6 +744,9 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             debug.phase.store(1, Ordering::Release);
         }
         let result = armed.run(&mut self.io).and_then(CarrierRunExit::from_raw);
+        if !matches!(result, Err(TrapError::ExecutionAdmissionBusy)) {
+            self.publish_stop()?;
+        }
         if let Some(debug) = &self.debug {
             debug.phase.store(
                 if matches!(&result, Ok(CarrierRunExit::Halt)) {
@@ -772,7 +826,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
     pub(crate) fn with_forward_io<R>(
         &mut self,
         task: TaskIdentity,
-        service: impl FnOnce(&mut I, GuestArchBinding) -> Result<R, TrapError>,
+        service: impl FnOnce(&mut I, GuestArchBinding, &mut Cpl0StopIssuer) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
         if self.is_physical_peer() && matches!(self.custody, Custody::Idle) {
             self.audit_unloaded_peer()?;
@@ -805,7 +859,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             }
             binding
         };
-        service(&mut self.io, active)
+        service(&mut self.io, active, &mut self.stops)
     }
 
     pub(crate) fn attach_debug(&mut self, debug: Arc<CarrierCpuDebug>) {
@@ -898,6 +952,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             debug.bound(binding.task());
             debug.phase.store(2, Ordering::Release);
         }
+        self.stops.publish_load(&CPL0_STOP_SEAL);
         self.custody = Custody::Loaded {
             binding,
             resume,
@@ -944,6 +999,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 return Err(error);
             }
         };
+        self.publish_stop()?;
         let pending_io = matches!(raw, VcpuExit::IoOut { .. });
         let exit = match CarrierRunExit::from_raw(raw) {
             Ok(exit) => exit,
@@ -1126,6 +1182,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         let saved = X86ArchContext::capture(stopped_binding, &image, resume)?;
         self.io.write_image(&self.neutral)?;
         audit_image(&self.io.read_image()?, &self.neutral)?;
+        self.stops.publish_vacant(&CPL0_STOP_SEAL);
         self.custody = Custody::Idle;
         if let Some(debug) = &self.debug {
             debug.image(&self.neutral);
@@ -1199,6 +1256,7 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         }
         self.io.write_image(&self.neutral)?;
         audit_image(&self.io.read_image()?, &self.neutral)?;
+        self.stops.publish_vacant(&CPL0_STOP_SEAL);
         self.custody = Custody::Idle;
         if let Some(debug) = &self.debug {
             debug.image(&self.neutral);

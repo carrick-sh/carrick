@@ -745,7 +745,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 let authority = ForwardAuthority::of(
                     task,
                     binding.arch().task(),
-                    stopped_subject(token.subject()),
+                    stopped_subject(token.crossing().subject()),
                 );
                 settle_captured_host_file(
                     lane.seat_mut(),
