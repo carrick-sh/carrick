@@ -1241,6 +1241,46 @@ struct RegistrationBinding {
     service: Weak<CarrierWaitServiceInner>,
 }
 
+/// A prepared registration carried past the scheduler's seat release.
+/// Its owner must attach subscriptions after the execution claim is gone.
+pub(crate) struct RegistrationEnrolHandoff {
+    registration: Option<ContinuationRegistration>,
+}
+
+impl RegistrationEnrolHandoff {
+    pub(crate) fn enrol(mut self) -> Result<(), WaitServiceError> {
+        let mut registration = self
+            .registration
+            .take()
+            .ok_or(WaitServiceError::StaleRegistration)?;
+        let inner = registration
+            .service
+            .upgrade()
+            .ok_or(WaitServiceError::StaleRegistration)?;
+        let service = CarrierWaitService::from_inner_for_handoff(inner);
+        let result = service.enroll(&mut registration);
+        if matches!(result, Err(WaitServiceError::Cancelled(_))) {
+            return Ok(());
+        }
+        if result.is_err() {
+            service
+                .inner
+                .cancel_exact(registration.token, CancellationCause::ServiceShutdown);
+        }
+        result
+    }
+}
+
+impl Drop for RegistrationEnrolHandoff {
+    fn drop(&mut self) {
+        if let Some(registration) = self.registration.take()
+            && let Some(service) = registration.service.upgrade()
+        {
+            service.cancel_exact(registration.token, CancellationCause::ServiceShutdown);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ContinuationState {
     pub(crate) id: ContinuationId,
@@ -2346,9 +2386,33 @@ impl BlockedContinuation {
         &mut self,
         mut registration: ContinuationRegistration,
     ) -> Result<(), WaitServiceError> {
+        if !registration.enrolled {
+            return Err(WaitServiceError::StaleRegistration);
+        }
+        self.bind_registration(&mut registration)
+    }
+
+    pub(crate) fn attach_registration_for_handoff(
+        &mut self,
+        mut registration: ContinuationRegistration,
+    ) -> Result<Option<RegistrationEnrolHandoff>, WaitServiceError> {
+        let needs_enrol = !registration.enrolled;
+        self.bind_registration(&mut registration)?;
+        if needs_enrol {
+            Ok(Some(RegistrationEnrolHandoff {
+                registration: Some(registration),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn bind_registration(
+        &mut self,
+        registration: &mut ContinuationRegistration,
+    ) -> Result<(), WaitServiceError> {
         let state = self.state();
-        if !registration.enrolled
-            || registration.token.continuation != state.id
+        if registration.token.continuation != state.id
             || registration.token.thread != state.authority.thread()
             || registration.token.thread_serial != state.authority.thread().serial.raw()
             || registration.token.execution != state.authority.execution_generation()
