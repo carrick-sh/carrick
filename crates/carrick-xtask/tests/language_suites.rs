@@ -466,12 +466,12 @@ sys.exit(2)
     )
     .expect("write body");
 
-    // 1. No existing marker comment -> POST create.
-    std::fs::write(
-        &list_fixture_path,
-        r#"[[{"id": 100, "body": "unrelated comment"}]]"#,
-    )
-    .expect("write list");
+    // 1. No bot marker comment (even when a human quotes the marker) -> POST create.
+    let create_list = serde_json::json!([[
+        {"id": 100, "user": {"login": "reviewer"}, "body": "unrelated comment"},
+        {"id": 101, "user": {"login": "reviewer"}, "body": format!("quoting {NIGHTLY_SUMMARY_MARKER}")}
+    ]]);
+    std::fs::write(&list_fixture_path, create_list.to_string()).expect("write list");
     let create_out = Command::new(xtask_bin())
         .env("PATH", &path_env)
         .args([
@@ -517,11 +517,16 @@ sys.exit(2)
             .any(|v| v == "repos/carrick-sh/carrick/issues/3948/comments")
     );
 
-    // 2. Existing marker comment on page 2 -> PATCH update in place (never POST).
+    // 2. Human quote on page 1 + bot marker comment on page 2 -> PATCH bot comment in place (never POST, never duplicate).
     std::fs::write(&log_path, "").expect("clear log");
     let page_json = serde_json::json!([
-        [{"id": 100, "body": "page 1 comment"}],
-        [{"id": 7777, "body": format!("old table\n{NIGHTLY_SUMMARY_MARKER}")}]
+        [
+            {"id": 100, "user": {"login": "reviewer"}, "body": "page 1 comment"},
+            {"id": 101, "user": {"login": "reviewer"}, "body": format!("review quoting {NIGHTLY_SUMMARY_MARKER}")}
+        ],
+        [
+            {"id": 7777, "user": {"login": "github-actions[bot]"}, "body": format!("old table\n{NIGHTLY_SUMMARY_MARKER}")}
+        ]
     ]);
     std::fs::write(&list_fixture_path, page_json.to_string()).expect("write paginated list");
     let update_out = Command::new(xtask_bin())
@@ -598,12 +603,12 @@ sys.exit(2)
         .collect();
     assert_eq!(dry_calls.len(), 1, "dry-run must not mutate GitHub");
 
-    // 4. Duplicate marker comments -> refused with zero mutating calls.
+    // 4. Duplicate bot marker comments -> refused with zero mutating calls.
     std::fs::write(&log_path, "").expect("clear log");
     let dup_json = serde_json::json!([
         [
-            {"id": 111, "body": format!("a {NIGHTLY_SUMMARY_MARKER}")},
-            {"id": 222, "body": format!("b {NIGHTLY_SUMMARY_MARKER}")}
+            {"id": 111, "user": {"login": "github-actions[bot]"}, "body": format!("a {NIGHTLY_SUMMARY_MARKER}")},
+            {"id": 222, "user": {"login": "github-actions[bot]"}, "body": format!("b {NIGHTLY_SUMMARY_MARKER}")}
         ]
     ]);
     std::fs::write(&list_fixture_path, dup_json.to_string()).expect("write dup list");
@@ -684,5 +689,30 @@ sys.exit(2)
             .expect("read log")
             .is_empty(),
         "must reject bad repo before calling gh"
+    );
+
+    // 7. Empty --author -> refused before calling gh.
+    let bad_author = Command::new(xtask_bin())
+        .env("PATH", &path_env)
+        .args([
+            "language-suites",
+            "publish-comment",
+            "--repo",
+            "carrick-sh/carrick",
+            "--issue",
+            "3948",
+            "--author",
+            "   ",
+            "--body-file",
+            body_path.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("run publish-comment empty author");
+    assert!(!bad_author.status.success(), "empty author must fail");
+    assert!(
+        std::fs::read_to_string(&log_path)
+            .expect("read log")
+            .is_empty(),
+        "must reject empty author before calling gh"
     );
 }
