@@ -352,13 +352,21 @@ fn soft_run_bounded_with_release(
         .spawn()
         .expect("run carrick debug soft-run");
     if let Some(watch) = watch {
-        if let Err(error) = watch.wait_for(
+        let settled_report = match watch.wait_for(
             bound,
             carrick_test_support::report_watch::soft_root_has_host_wait,
         ) {
+            Ok(report) => report,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGKILL fixture never established the root host wait: {error}");
+            }
+        };
+        if !carrick_test_support::report_watch::soft_root_has_host_wait(&settled_report) {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("SIGKILL fixture never established the root host wait: {error}");
+            panic!("release requires a report of the root's settled host wait");
         }
         use std::io::Write as _;
         child

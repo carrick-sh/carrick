@@ -50,11 +50,17 @@ impl ReportWatch {
         })
     }
 
-    pub fn wait_for(&self, bound: Duration, matches: impl Fn(&str) -> bool) -> Result<(), String> {
+    pub fn wait_for(
+        &self,
+        bound: Duration,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<String, String> {
         let deadline = Instant::now() + bound;
         loop {
-            if std::fs::read_to_string(&self.path).is_ok_and(|report| matches(&report)) {
-                return Ok(());
+            if let Ok(report) = std::fs::read_to_string(&self.path) {
+                if matches(&report) {
+                    return Ok(report);
+                }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
