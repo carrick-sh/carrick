@@ -291,6 +291,11 @@ fn root_exec_killed_past_no_return_claims_no_unpublished_core() {
         (Some(11), 128 + 11),
         "the root is killed by SIGSEGV, never an exit code; stdout: {stdout}"
     );
+    assert_eq!(
+        outcome.published_owned_exit_status,
+        Some(11),
+        "the executor's published OwnedExit status has no core-dumped bit"
+    );
     assert!(
         !stdout.contains("root-exec-ok"),
         "the killed successor never runs: {stdout}"
@@ -331,11 +336,5 @@ fn root_exec_killed_past_no_return_claims_no_unpublished_core() {
         entries,
         ["successor"],
         "no core file (or core temporary) was published in the guest's root"
-    );
-    assert_eq!(
-        killed[0].wait_status,
-        Some(11),
-        "no core was published, so the published wait status is SIGSEGV \
-         without the core-dumped bit (0x80): {killed:?}"
     );
 }
