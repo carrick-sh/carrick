@@ -4659,8 +4659,7 @@ fn production_stop_refuses_a_second_forward_receipt() {
             served_again = true;
             Ok(())
         })
-        .err()
-        .expect("a stop issues one receipt: the second capture is refused")
+        .expect_err("a stop issues one receipt: the second capture is refused")
         .to_string();
     assert!(
         refusal.contains("already issued its receipt"),
@@ -4712,8 +4711,7 @@ fn production_stop_refuses_a_receipt_held_across_entry() {
     );
     let refusal = lease
         .complete_forward(task, held, STALE_VALUE)
-        .err()
-        .expect("a receipt held across an entry is refused")
+        .expect_err("a receipt held across an entry is refused")
         .to_string();
     assert!(
         refusal.contains("is stale"),
