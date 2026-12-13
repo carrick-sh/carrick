@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Observe the production soft A64 retirement probe during a real CLI guest run.
+set -euo pipefail
+
+[ -z "$(git status --porcelain)" ] || { echo 'reachability: dirty checkout' >&2; exit 2; }
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+binary="$PWD/target/debug/carrick"
+[ -x "$binary" ] || { echo 'reachability: missing production carrick binary' >&2; exit 2; }
+elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
+[ -n "$elf" ] || { echo 'reachability: missing production EL1 image' >&2; exit 2; }
+cc -nostdlib -static -no-pie -o "$root/close_worker" crates/carrick-cli/tests/fixtures/a64_exit_group_running_worker.S
+
+if ! command -v bpftrace >/dev/null; then
+    sudo apt-get update -qq
+    sudo apt-get install -y -qq bpftrace
+fi
+sudo bpftrace -l "usdt:$binary:carrick:soft*" > "$root/list"
+[ -s "$root/list" ] || { echo 'reachability: USDT probe absent' >&2; exit 1; }
+
+printf -v command '%q ' "$binary" debug soft-run --rootfs "$root" --el1-elf "$PWD/$elf" --summary-out "$root/summary.json" -- /close_worker
+probe='usdt:'"$binary"':carrick:soft* { printf("retire phase=%d tid=%d closing=%d status=%d\n", arg0, arg1, arg2, arg3); }'
+set +e
+sudo CARRICK_RUN_ID="4005-reachability-$$" timeout 90 bpftrace -q -e "$probe" -c "$command" > "$root/probes.log" 2> "$root/trace.err"
+trace_status=$?
+set -e
+cat "$root/probes.log"
+cat "$root/trace.err"
+[ "$trace_status" -eq 0 ] || { echo "reachability: tracer exit $trace_status" >&2; exit "$trace_status"; }
+[ -f "$root/summary.json" ] || { echo 'reachability: missing CLI summary' >&2; exit 1; }
+python3 - "$root/summary.json" <<'PY'
+import json, sys
+summary = json.load(open(sys.argv[1]))
+assert summary['exit_code'] == 42, summary
+assert summary['executor_entries'] > 0, summary
+print('closing owner CLI receipt: exit_code=42, executor_entries=', summary['executor_entries'])
+PY
+rg -q 'retire phase=1 .*closing=1 ' "$root/probes.log" || { echo 'reachability: no retired closing member' >&2; exit 1; }
+if rg -q 'retire phase=2 .*closing=1 ' "$root/probes.log"; then
+    echo 'reachability: fallback reached with closing reservation' >&2
+    exit 1
+fi
+echo 'reachability: closing member retired; fallback not observed under closing custody'
