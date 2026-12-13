@@ -2,6 +2,7 @@
 //! Root admission adopts the existing execution incarnation as a local process
 //! incarnation; it does not import a host TaskSerial or launcher credentials.
 extern crate alloc;
+mod fold_marker;
 mod futex;
 mod service;
 mod vfork_loans;
@@ -3506,14 +3507,10 @@ struct NativeRegistryState<'a, M: Clone, C: ProcessContext> {
     groups: BTreeMap<NativeGroupKey, (Arc<NativeProcessRuntime<'a, M, C>>, TaskKey)>,
     records: BTreeMap<NativeRecordKey, NativeExecutionKey>,
     by_process: BTreeMap<(usize, TaskKey), (NativeGroupKey, Vec<NativeExecutionKey>)>,
-    /// The exact row (process and record incarnation) a sibling's
-    /// `fold_host_receipts` last removed, minting its ring receipt, per
-    /// carrier record slot. A member whose own ring lane is still retiring
-    /// settles on its entry ([`MemberUnregister::Folded`]). A host-retired
-    /// member's lane never comes back: keyed by slot, its entry is replaced
-    /// by the slot's next fold, so this stays bounded by the carrier's
-    /// records; `unregister_process` drops the process's entries.
-    folded: BTreeMap<(usize, u32), (usize, TaskKey, NativeRecordKey)>,
+    /// The retiring ring members whose exact rows a sibling's
+    /// `fold_host_receipts` removed before their own lanes unregistered
+    /// ([`MemberUnregister::Folded`]).
+    folded: fold_marker::RingFoldMarkers,
 }
 
 /// The admitted owner kind of a thread's group.
@@ -3599,27 +3596,46 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         if completed.is_empty() {
             return;
         }
-        let mut graph = runtime.graph.lock();
-        if let Ok(row) = graph.owner.task_mut(process) {
-            for (key, record, visible_tid, _) in &completed {
+        let state = &mut *state;
+        for (key, record, visible_tid, control_addr) in completed {
+            // Prove the row exact before anything is retired. A row whose
+            // indexes disagree stays filed, with its graph membership
+            // intact, for its own lane's `unregister_member` to classify:
+            // a fold never quarantines, and never hides an index fault.
+            let record_key = Self::record_key(runtime.zone, record);
+            let Some(exact) =
+                carrick_core::terminal::ExactRingRow::<NativeRegistryRingBrand, _, _, _>::prove(
+                    &NativeRegistryRingSeal(()),
+                    &mut state.members,
+                    &mut state.records,
+                    &mut state.by_process,
+                    key,
+                    record_key,
+                    (carrier, process),
+                )
+            else {
+                continue;
+            };
+            let mut graph = runtime.graph.lock();
+            if let Ok(row) = graph.owner.task_mut(process) {
                 if let Some(tid) = visible_tid {
-                    row.remove_thread(*tid);
-                    if let Ok(tid) = i32::try_from(*tid) {
+                    row.remove_thread(tid);
+                    if let Ok(tid) = i32::try_from(tid) {
                         carrick_signal_core::wait::clear_non_interrupting_for(tid);
                     }
                 }
                 carrick_signal_core::wait::clear_non_interrupting_for(key.task.id().raw());
                 let resources = row.native_mut().resources_mut();
-                resources.interrupted_child_waits.remove(record);
-                resources.pending_signal_deliveries.remove(record);
+                resources.interrupted_child_waits.remove(&record);
+                resources.pending_signal_deliveries.remove(&record);
                 // A thread that died between the venue's reply and its retry:
                 // its sources stay in the carrier until the MM is torn down.
-                resources.map_stash.remove(record);
+                resources.map_stash.remove(&record);
                 resources._thread_claim.release_thread(key.task.id().raw());
                 let now = live_cpu_now(resources.zone);
                 let mut retired_records = Vec::new();
                 resources.members.retain(|member| {
-                    let keep = member.record != *record && member.thread.id() != key.task.id();
+                    let keep = member.record != record && member.thread.id() != key.task.id();
                     if !keep {
                         retired_records.push(member.record);
                     }
@@ -3629,45 +3645,20 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                     resources.retire_record_cpu(retired_record, now);
                 }
             }
-        }
-        for (_, record, _, control_addr) in &completed {
-            graph.retire_member_retained(record);
+            graph.retire_member_retained(&record);
             graph
                 .pending
-                .remove_member_child_waits(&process, *control_addr);
-        }
-        drop(graph);
-        let state = &mut *state;
-        for (key, record, _, _) in completed {
+                .remove_member_child_waits(&process, control_addr);
+            drop(graph);
             // The one exact removal every registry remover shares: it mints
-            // the ring receipt a Closing owner's `PendingExit` waits on. A
-            // row whose indexes disagree is left for its own lane's
-            // `unregister_member` to classify; a fold never quarantines.
-            let record_key = Self::record_key(runtime.zone, record);
-            let Some((member, receipt)) = carrick_core::terminal::remove_exact_ring_member::<
-                NativeRegistryRingBrand,
-                _,
-                _,
-                _,
-                _,
-                _,
-            >(
-                &NativeRegistryRingSeal(()),
-                &mut state.members,
-                &mut state.records,
-                &mut state.by_process,
-                key,
-                record_key,
-                (carrier, process),
-            ) else {
-                continue;
-            };
+            // the ring receipt a Closing owner's `PendingExit` waits on.
+            let (member, receipt, lane) = exact.remove();
             *member.retirement.receipt.lock() = receipt;
-            // The member's ring lane may still be retiring: it settles on
-            // this exact fold instead of an index fault.
+            // A member still retiring on its own ring lane settles on this
+            // exact fold instead of an index fault.
             state
                 .folded
-                .insert((record_key.0, record_key.1), (carrier, process, record_key));
+                .record(fold_marker::RingFoldMarker::of(process, record_key), lane);
         }
     }
 
@@ -3728,7 +3719,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 groups: BTreeMap::new(),
                 records: BTreeMap::new(),
                 by_process: BTreeMap::new(),
-                folded: BTreeMap::new(),
+                folded: fold_marker::RingFoldMarkers::new(),
             }),
         }
     }
@@ -5199,10 +5190,13 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .then_some(*key)
         });
         let record_key = Self::record_key(runtime.zone, record);
-        if Self::take_folded(&mut state, carrier, process, record_key) {
+        if state
+            .folded
+            .consume(fold_marker::RingFoldMarker::of(process, record_key))
+        {
             // A sibling's entry folded this member's published host
             // retirement through the exact removal first (#4022).
-            return if key.is_none() {
+            return if key.is_none() && !state.records.contains_key(&record_key) {
                 MemberUnregister::Folded
             } else {
                 MemberUnregister::Inconsistent
@@ -5226,7 +5220,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             };
         };
         let state = &mut *state;
-        let Some((member, receipt)) = carrick_core::terminal::remove_exact_ring_member::<
+        let Some((member, receipt, _)) = carrick_core::terminal::remove_exact_ring_member::<
             NativeRegistryRingBrand,
             _,
             _,
@@ -5248,35 +5242,21 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         MemberUnregister::Removed
     }
 
-    /// A retiring member whose row a sibling's `fold_host_receipts` folded
-    /// before its own lane reached `retire_thread_identity` finds nothing to
-    /// unregister: it consumes the fold's marker so the marker can never
-    /// outlive the member and misclassify a later row on a reused record.
-    fn discard_folded(
+    /// A retiring member that a sibling's `fold_host_receipts` already
+    /// retired from the graph and the registry finds nothing of its own to
+    /// unregister: its lane consumes the fold's marker here.
+    fn settle_folded(
         &self,
         runtime: &NativeProcessRuntime<'a, M, C>,
         process: TaskKey,
         record: RecordRef,
     ) {
-        let carrier = core::ptr::from_ref(runtime.zone).addr();
         let record_key = Self::record_key(runtime.zone, record);
-        let _ = Self::take_folded(&mut self.state.lock(), carrier, process, record_key);
-    }
-
-    /// Consume the fold entry only if it names exactly this process and
-    /// record incarnation.
-    fn take_folded(
-        state: &mut NativeRegistryState<'a, M, C>,
-        carrier: usize,
-        process: TaskKey,
-        record_key: NativeRecordKey,
-    ) -> bool {
-        let slot = (record_key.0, record_key.1);
-        if state.folded.get(&slot) != Some(&(carrier, process, record_key)) {
-            return false;
-        }
-        state.folded.remove(&slot);
-        true
+        let _ = self
+            .state
+            .lock()
+            .folded
+            .consume(fold_marker::RingFoldMarker::of(process, record_key));
     }
 
     #[cfg(test)]
@@ -5288,11 +5268,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
     fn unregister_process(&self, runtime: &NativeProcessRuntime<'a, M, C>, process: TaskKey) {
         let mut state = self.state.lock();
         let carrier = core::ptr::from_ref(runtime.zone).addr();
-        state
-            .folded
-            .retain(|_, (folded_carrier, folded_process, _)| {
-                (*folded_carrier, *folded_process) != (carrier, process)
-            });
+        state.folded.drop_process(carrier, process);
         let Some((group, members)) = state.by_process.remove(&(carrier, process)) else {
             return;
         };
@@ -13785,7 +13761,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             if retired.is_empty() {
                 // A sibling's fold already retired this member's graph and
                 // registry rows (#4022): settle on that fold.
-                registry.discard_folded(self.runtime, self.key, self.record);
+                registry.settle_folded(self.runtime, self.key, self.record);
             }
             for record in retired {
                 if registry.unregister_member(self.runtime, self.key, record)
