@@ -6,10 +6,6 @@
 #[allow(dead_code)]
 mod kvm_pool_fixture;
 
-#[path = "common/bounded_child.rs"]
-#[allow(dead_code)]
-mod bounded_child;
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -34,7 +30,7 @@ impl SyscallObserver for KillForwardedGetcwd {
 /// made the policy decision, and the forward census proves it reached CPL0.
 #[test]
 fn host_forwarded_policy_signal_death_publishes_no_core() {
-    if !bounded_child::in_bounded_child(
+    if !kvm_pool_fixture::bounded_child::in_bounded_child(
         "host_forwarded_policy_signal_death_publishes_no_core",
         std::time::Duration::from_secs(60),
     ) {
