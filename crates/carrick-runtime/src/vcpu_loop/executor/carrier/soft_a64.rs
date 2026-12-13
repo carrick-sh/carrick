@@ -3742,18 +3742,19 @@ mod terminal_owner_tests {
             let report = dir.path().join("root-wait-report");
             let watch = carrick_test_support::report_watch::ReportWatch::new(&report)
                 .expect("watch report before starting the root driver");
-            let mut child = std::process::Command::new("timeout")
-                .args(["--signal=KILL", "45s"])
-                .arg(std::env::current_exe().expect("test binary"))
-                .args(["--exact", "vcpu_loop::executor::carrier::soft_a64::terminal_owner_tests::soft_a64_terminal_owner_idle_receipt_carries_sigkill", "--nocapture"])
-                .env("CARRICK_4014_RELEASE_CHILD", "1")
-                .env("CARRICK_4014_REPORT", &report)
-                .env("CARRICK_RUN_ID", format!("4014-runtime-{}", std::process::id()))
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("start witnessed root driver");
+            let mut child = carrick_test_support::report_watch::bounded_self_test_command(
+                45,
+                "vcpu_loop::executor::carrier::soft_a64::terminal_owner_tests::soft_a64_terminal_owner_idle_receipt_carries_sigkill",
+            )
+            .expect("build witnessed root driver command")
+            .env("CARRICK_4014_RELEASE_CHILD", "1")
+            .env("CARRICK_4014_REPORT", &report)
+            .env(
+                "CARRICK_RUN_ID",
+                format!("4014-runtime-{}", std::process::id()),
+            )
+            .spawn()
+            .expect("start witnessed root driver");
             let settled_report = match watch.wait_for(
                 std::time::Duration::from_secs(30),
                 carrick_test_support::report_watch::soft_root_has_host_wait,

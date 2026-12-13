@@ -112,9 +112,28 @@ impl ReportWatch {
     }
 }
 
+/// Build a `timeout --signal=KILL <seconds>s` command that re-executes the
+/// current test binary on one exact test with piped stdio, so a runtime test
+/// can watch a report file and release its child over stdin without creating
+/// a host process directly inside `carrick-runtime/src`.
+pub fn bounded_self_test_command(
+    timeout_secs: u64,
+    test_name: &str,
+) -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new("timeout");
+    command
+        .args(["--signal=KILL", &format!("{timeout_secs}s")])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", test_name, "--nocapture"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    Ok(command)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::soft_root_has_host_wait;
+    use super::{bounded_self_test_command, soft_root_has_host_wait};
 
     #[test]
     fn root_wait_report_requires_an_exact_settlement_verdict() {
@@ -133,5 +152,24 @@ mod tests {
         assert!(!soft_root_has_host_wait(
             "root read wait evidence: ZoneParkedObjectWaitForeign\n"
         ));
+    }
+
+    #[test]
+    fn bounded_self_test_command_targets_current_exe_with_kill_timeout() {
+        let command = bounded_self_test_command(45, "example::exact_test").unwrap();
+        assert_eq!(command.get_program(), "timeout");
+        let args: Vec<_> = command.get_args().collect();
+        let current_exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsStr::new("--signal=KILL"),
+                std::ffi::OsStr::new("45s"),
+                current_exe.as_os_str(),
+                std::ffi::OsStr::new("--exact"),
+                std::ffi::OsStr::new("example::exact_test"),
+                std::ffi::OsStr::new("--nocapture"),
+            ]
+        );
     }
 }
