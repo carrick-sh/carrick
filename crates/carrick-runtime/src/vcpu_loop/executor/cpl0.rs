@@ -2307,7 +2307,11 @@ pub fn fixture_capture_forward_serving_host_file<M: CarrierCpuIo, Mem: CarrierMe
         },
         HostFileService {
             dispatcher,
-            authority: ForwardAuthority::of(task, bound, stopped_subject(token.subject())),
+            authority: ForwardAuthority::of(
+                task,
+                bound,
+                stopped_subject(token.crossing().subject()),
+            ),
             resources,
             stats: &stats,
         },
