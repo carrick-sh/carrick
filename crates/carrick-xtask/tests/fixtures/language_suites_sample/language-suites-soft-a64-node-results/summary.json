@@ -1,0 +1,30 @@
+{
+  "backend": "soft-a64",
+  "suite": "node",
+  "head": "f3870e0c2e13d021c2f830f418e363c307b76c4d",
+  "carrick_sha256": "deadbeef06",
+  "image_pin": "localhost:5005/carrick-nodejs-conformance@sha256:0004",
+  "total_manifest_rows": 3,
+  "rows_with_verdict": 2,
+  "pass": 0,
+  "fail_abort": 2,
+  "timeout": 0,
+  "hung": 0,
+  "incomplete": 1,
+  "divergent": 2,
+  "capped": 0,
+  "not_run": 1,
+  "shard_crash": 0,
+  "skip": 0,
+  "completed_paired_rows": 0,
+  "completed_guest_ms": 0,
+  "completed_docker_ms": 0,
+  "completed_aggregate_ratio": null,
+  "pathological_rows": [],
+  "timed_out_rows": [],
+  "capped_rows": [],
+  "not_run_rows": [
+    "node-cancelled"
+  ],
+  "shard_crash_rows": []
+}
