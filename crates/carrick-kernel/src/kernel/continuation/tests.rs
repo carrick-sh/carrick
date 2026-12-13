@@ -3149,7 +3149,7 @@ fn shared_reactor_observes_real_fd_and_timer_readiness_without_private_waiters()
         await_event(&service, fd_token).expect("fd event"),
         ContinuationEvent::Ready
     );
-    assert!(service.cancel_registration(fd_registration).is_err());
+    assert!(service.cancel_registration(fd_registration).is_ok());
     drop(fd_continuation);
     close_pair(fds);
 
@@ -3758,7 +3758,12 @@ fn kernel_owned_continuation_does_not_form_a_thread_or_kernel_arc_cycle() {
 #[test]
 fn readiness_cancellation_race_retires_ready_before_resume_admission() {
     for pid in 15_300..15_364 {
-        let fixture = race_fixture(pid);
+        let mut fixture = race_fixture(pid);
+        // Ready reaches the task only once enrolment has completed.
+        fixture
+            .service
+            .enroll(&mut fixture.registration)
+            .expect("enrol before the race");
         let token = fixture.registration.wake_token();
         let barrier = Arc::new(Barrier::new(4));
         let publish_service = Arc::clone(&fixture.service);
@@ -3823,7 +3828,12 @@ fn readiness_cancellation_race_retires_ready_before_resume_admission() {
 
 #[test]
 fn duplicate_ready_is_rejected_and_cancel_after_ready_retires_without_extra_wake() {
-    let fixture = race_fixture(15_365);
+    let mut fixture = race_fixture(15_365);
+    // Ready reaches the task only once enrolment has completed.
+    fixture
+        .service
+        .enroll(&mut fixture.registration)
+        .expect("enrol before publication");
     let token = fixture.registration.wake_token();
     let first = fixture.service.publish_ready(token);
     assert!(first.accepted());
@@ -8754,9 +8764,10 @@ fn retained_pipe2_lock_park_keeps_caught_signal_pending_until_release() {
         );
         context.task().wake();
         service.publish_signal_for_thread(context.thread().key());
+        let early = await_event_timeout(&service, token, Duration::from_millis(20));
         assert!(
-            await_event_timeout(&service, token, Duration::from_millis(20)).is_none(),
-            "a caught signal must not interrupt a retained pipe2 create"
+            early.is_none(),
+            "a caught signal must not interrupt a retained pipe2 create: {early:?}"
         );
         if fatal {
             context.signal_authority().enqueue_thread_standard(
