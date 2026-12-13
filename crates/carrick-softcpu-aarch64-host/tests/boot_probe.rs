@@ -800,9 +800,12 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
     // `CHAIN_LAST` lookup selects `SIMD_C`'s pinned owner, not `SIMD_A`.
     {
         const SIMD_A: u64 = 0x7000;
-        const SIMD_B: u64 = 0x7800;
+        const SIMD_B: u64 = 0x7804;
         const SIMD_C: u64 = 0x8008;
         const ITERATIONS: u64 = 87;
+        assert_ne!(frame::chain_slot(SIMD_A), frame::chain_slot(SIMD_B));
+        assert_ne!(frame::chain_slot(SIMD_A), frame::chain_slot(SIMD_C));
+        assert_ne!(frame::chain_slot(SIMD_B), frame::chain_slot(SIMD_C));
         let lane_a = (0x0000_0003_0000_0001_u128) | (0x0000_0007_0000_0005_u128 << 64);
         let lane_b = (0x0000_000b_0000_0002_u128) | (0x0000_0013_0000_000d_u128 << 64);
 
