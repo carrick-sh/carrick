@@ -262,3 +262,14 @@ fn kvm_initial_doorbell_sink_admits_peer_forward() {
         "4034-kvm-initial-doorbell-sink",
     );
 }
+
+/// #4034 K3 at the native host-file service: a `writev(1)` crosses as a
+/// host-file `Write` record, and its sink runs after the dispatcher drops.
+#[test]
+fn kvm_host_file_writev_sink_admits_peer_forward() {
+    forward_progress::initial_sink_admits_peer_forward(
+        hvpatch_run_spec(),
+        forward_progress::StdoutCrossing::Writev,
+        "4034-kvm-host-file-writev-sink",
+    );
+}
