@@ -142,12 +142,6 @@ pub enum HostMemberObservation<'a> {
         birth: ThreadBirthIdentity,
         member: &'a dyn MemberControl,
     },
-    /// An entryless member whose retirement is committed by the ring.
-    RingEntryless {
-        birth: ThreadBirthIdentity,
-        observed_birth: Option<ThreadBirthIdentity>,
-        member: &'a dyn MemberControl,
-    },
     HostBorn {
         identity: ThreadBirthIdentity,
         index: usize,
@@ -890,36 +884,17 @@ fn observe_members_verdict(
                 let kind =
                     crate::lifecycle::recorded_member_exit_kind(*member, member.member_entry());
                 let observed = member.host_retirement();
-                if kind == MemberExitKind::InZone
-                    || !observed.is_some_and(|receipt| receipt.acknowledges(*birth))
-                {
+                let ring_committed = member.member_entry().is_none()
+                    && member.host_birth_identity() == Some(*birth)
+                    && member.exit_custody().native_zone_terminal()
+                    && kind == MemberExitKind::InZone;
+                let host_retired = kind != MemberExitKind::InZone
+                    && observed.is_some_and(|receipt| receipt.acknowledges(*birth));
+                if !(ring_committed || host_retired) {
                     return Err(ReadinessFailure::Adopted {
                         position: index,
                         kind,
                         observed,
-                        expected: *birth,
-                    });
-                }
-                *birth
-            }
-            HostMemberObservation::RingEntryless {
-                birth,
-                observed_birth,
-                member,
-            } => {
-                let kind = crate::lifecycle::recorded_member_exit_kind(*member, None);
-                if member.member_entry().is_some()
-                    || *observed_birth != Some(*birth)
-                    || kind != MemberExitKind::InZone
-                {
-                    return Err(ReadinessFailure::Adopted {
-                        position: index,
-                        kind: if *observed_birth != Some(*birth) {
-                            MemberExitKind::Stale
-                        } else {
-                            kind
-                        },
-                        observed: member.host_retirement(),
                         expected: *birth,
                     });
                 }
