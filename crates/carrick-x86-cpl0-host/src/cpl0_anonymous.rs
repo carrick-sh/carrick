@@ -214,6 +214,40 @@ pub(super) enum PlanBusy {
     TableStock,
 }
 
+/// What an exclusion's owed-return settlement left a grant crossing to do
+/// (#3977). A settlement that met a held root (`Reservations`) or a pending
+/// fork loan (`PendingEdit`) while the MM still owes returns kept them owed:
+/// the crossing keeps its selection, enrols on that holder's release and
+/// probes once, never drops the reply and runs on with the returns owed.
+#[must_use = "a contended owed-return settlement must enrol on its holder's release (#3977)"]
+#[derive(::core::fmt::Debug)]
+pub(super) enum OwedAfterPause {
+    /// Nothing the settlement met still holds this MM's owed returns.
+    Clear,
+    /// The settlement met this holder and the MM still owes returns.
+    Contended(PlanBusy),
+}
+
+impl OwedAfterPause {
+    /// Classify `settlement`; `owes` reads whether the MM still holds a slot
+    /// of the shared owed-return table, asked only when it was contended.
+    pub(super) fn of(
+        settlement: &carrick_hal::return_settlement::PauseSettlement,
+        owes: impl FnOnce() -> bool,
+    ) -> Self {
+        let busy = match settlement.reply {
+            carrick_el1_abi::SettlementDoorbellReply::Reservations => PlanBusy::Reservations,
+            carrick_el1_abi::SettlementDoorbellReply::ForkLoanPending => PlanBusy::PendingEdit,
+            _ => return Self::Clear,
+        };
+        if owes() {
+            Self::Contended(busy)
+        } else {
+            Self::Clear
+        }
+    }
+}
+
 /// Why the read-only table plan made nothing guest-visible.
 enum PlanDecline {
     Refused(carrick_mmu_core::descriptor_refusal::DescriptorRefusal),
@@ -3759,24 +3793,24 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     Err(_) => return Err(fail("native preparation MM changed")),
                 };
             }
-            if self._vm.vacated_private(mm_key, reuse_len).is_none() {
-                let busy = match settlement.reply {
-                    carrick_el1_abi::SettlementDoorbellReply::Reservations => {
-                        Some(PlanBusy::Reservations)
-                    }
-                    carrick_el1_abi::SettlementDoorbellReply::ForkLoanPending => {
-                        Some(PlanBusy::PendingEdit)
-                    }
-                    _ => None,
-                };
-                if let Some(busy) = busy
-                    && retained_reservations(&ram)?.mm_has_owed_returns(window.operation.mm)
-                {
-                    drop(pause);
-                    wake.finish()?;
-                    return Ok(Err(owner_wait(busy)));
-                }
-            }
+        }
+        // A fresh private grant needs the settlement only while no vacated
+        // slot serves it. Every other grant (a shared window, a file page, a
+        // prepared range) never needs it for itself, but the returns it met
+        // contended are still owed: dropping that reply left them owed with
+        // no enrolment, so a window whose last alias they hold outlived the
+        // run (#3977). Keep the selection and enrol on the holder's release.
+        let needs_settlement =
+            !fresh_anonymous || self._vm.vacated_private(mm_key, reuse_len).is_none();
+        let table = retained_reservations(&ram)?;
+        if needs_settlement
+            && let OwedAfterPause::Contended(busy) = OwedAfterPause::of(&settlement, || {
+                table.mm_has_owed_returns(window.operation.mm)
+            })
+        {
+            drop(pause);
+            wake.finish()?;
+            return Ok(Err(owner_wait(busy)));
         }
         // Keep this exclusion through allocation and the read-only table plan:
         // a contended native call waits before creating any physical journal.
@@ -5006,6 +5040,49 @@ mod custody_tests {
     use carrick_el1_abi::{
         EntryMmKey, EntryTaskKey, EntryThreadGeneration, ExecutionBinding, SnapshotGeneration,
     };
+
+    /// #3977: a settlement that met a held root or a pending fork loan while
+    /// the MM still owes returns must enrol the crossing on that holder's
+    /// release; any other reply, or no owed return left, lets it run on, and
+    /// the owed-return table is read only for a contended reply.
+    #[test]
+    fn contended_owed_settlement_enrols_only_while_returns_are_owed() {
+        use carrick_el1_abi::SettlementDoorbellReply as Reply;
+        use carrick_hal::return_settlement::PauseSettlement;
+        let classify = |reply, owes: bool| {
+            let read = std::cell::Cell::new(false);
+            let after = OwedAfterPause::of(
+                &PauseSettlement {
+                    reply,
+                    owed_remains: false,
+                },
+                || {
+                    read.set(true);
+                    owes
+                },
+            );
+            let enrols = match after {
+                OwedAfterPause::Contended(PlanBusy::Reservations) => Some("reservations"),
+                OwedAfterPause::Contended(PlanBusy::PendingEdit) => Some("pending-edit"),
+                OwedAfterPause::Contended(other) => panic!("unexpected wait {other:?}"),
+                OwedAfterPause::Clear => None,
+            };
+            (enrols, read.get())
+        };
+        assert_eq!(
+            classify(Reply::Reservations, true),
+            (Some("reservations"), true)
+        );
+        assert_eq!(
+            classify(Reply::ForkLoanPending, true),
+            (Some("pending-edit"), true)
+        );
+        assert_eq!(classify(Reply::Reservations, false), (None, true));
+        assert_eq!(classify(Reply::ForkLoanPending, false), (None, true));
+        for reply in [Reply::Settled, Reply::Editor, Reply::Stale] {
+            assert_eq!(classify(reply, true), (None, false), "{reply:?}");
+        }
+    }
 
     /// One map-source record as `complete_host_file` sees it: the host
     /// service has replied.
