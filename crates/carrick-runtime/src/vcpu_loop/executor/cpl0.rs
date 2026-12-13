@@ -79,8 +79,7 @@ use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::core_publication::CoreReceipt;
 use carrick_kernel::dispatch::{
-    DispatchOutcome, FdWaitCompletion, PreparedStdio, StdioReadiness, SyscallDispatcher,
-    SyscallRequest, WaitFds,
+    DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTaskExit};
@@ -573,13 +572,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         .map_err(|error| {
                             TrapError::Hypervisor(format!("host object write copy: {error}"))
                         })?;
-                    let value = match dispatcher.prepare_stdio_bytes(stdio_fd, &bytes) {
-                        PreparedStdio::Done(outcome) => match outcome {
-                            DispatchOutcome::Returned { value } => value,
-                            DispatchOutcome::Errno { errno } => errno.guest_retval(),
-                            _ => carrick_abi::LINUX_EIO.guest_retval(),
-                        },
-                        PreparedStdio::Sink(work) => sink.stash(work)?,
+                    let value = match dispatcher.prepare_stdio_bytes(stdio_fd, &bytes).into_sink() {
+                        Ok(work) => sink.stash(work)?,
+                        Err(value) => value,
                     };
                     return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
                         value,
