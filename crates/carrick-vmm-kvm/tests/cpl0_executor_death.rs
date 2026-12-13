@@ -248,10 +248,7 @@ impl tracing::Subscriber for ExecEvents {
 /// `11 | 0x80`.
 #[test]
 fn root_exec_killed_past_no_return_claims_no_unpublished_core() {
-    if bounded_with_env(
-        "root_exec_killed_past_no_return_claims_no_unpublished_core",
-        &[("CARRICK_TEST_ROOT_EXEC_FAIL_PAST_NO_RETURN", "1")],
-    ) {
+    if bounded("root_exec_killed_past_no_return_claims_no_unpublished_core") {
         return;
     }
     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -280,7 +277,10 @@ fn root_exec_killed_past_no_return_claims_no_unpublished_core() {
             256,
             inventory,
             dispatcher,
-            KvmPoolTestControl::default(),
+            KvmPoolTestControl {
+                inject_root_exec_fail_past_no_return: true,
+                ..KvmPoolTestControl::default()
+            },
             || {},
         )
         .map_err(|failure| failure.error.to_string())

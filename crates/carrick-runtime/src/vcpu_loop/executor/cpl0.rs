@@ -234,6 +234,8 @@ pub(crate) struct Cpl0ServiceShared {
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick_probe: Option<crate::prepare::KvmOffRootKickProbe>,
+    #[cfg(feature = "carrier-pool-test-control")]
+    inject_root_exec_fail_past_no_return: bool,
 }
 
 impl Cpl0ServiceShared {
@@ -261,6 +263,8 @@ impl Cpl0ServiceShared {
             bound_host_fds,
             #[cfg(feature = "carrier-pool-test-control")]
             off_root_kick_probe: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            inject_root_exec_fail_past_no_return: false,
         })
     }
 
@@ -270,6 +274,12 @@ impl Cpl0ServiceShared {
         probe: Option<crate::prepare::KvmOffRootKickProbe>,
     ) -> Self {
         self.off_root_kick_probe = probe;
+        self
+    }
+
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) fn with_root_exec_fail_past_no_return(mut self, enabled: bool) -> Self {
+        self.inject_root_exec_fail_past_no_return = enabled;
         self
     }
 }
@@ -283,6 +293,8 @@ pub(crate) struct Cpl0ExitService<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     bound_host_fds: Arc<BoundHostFds>,
     #[cfg(feature = "carrier-pool-test-control")]
     off_root_kick: Option<OffRootKickTracker>,
+    #[cfg(feature = "carrier-pool-test-control")]
+    inject_root_exec_fail_past_no_return: bool,
     external_signals: HostSignalIngressProducer,
     seat: PhantomData<fn() -> (M, Mem)>,
 }
@@ -1074,6 +1086,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 .off_root_kick_probe
                 .clone()
                 .map(OffRootKickTracker::new),
+            #[cfg(feature = "carrier-pool-test-control")]
+            inject_root_exec_fail_past_no_return: shared.inject_root_exec_fail_past_no_return,
             external_signals: HostSignalIngressProducer::new(),
             seat: PhantomData,
         }
@@ -1257,7 +1271,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         let dispatcher = self.dispatcher.lock().map_err(|_| {
                             TrapError::Hypervisor("CPL0 dispatcher poisoned".into())
                         })?;
-                        root_exec::serve_root_exec(&dispatcher, binding, settled, submission)?
+                        root_exec::serve_root_exec(
+                            &dispatcher,
+                            binding,
+                            settled,
+                            submission,
+                            #[cfg(feature = "carrier-pool-test-control")]
+                            self.inject_root_exec_fail_past_no_return,
+                        )?
                     };
                     match killed {
                         None => ExecutorExit::ResumeEl1,

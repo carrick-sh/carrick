@@ -799,6 +799,7 @@ pub struct Cpl0PoolTestControl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync
     pub loaded_pre_entry_hook: Option<crate::vcpu_loop::executor::carrier::LoadedPreEntryHook<K>>,
     pub injected_death: Option<KvmInjectedExecutorDeath>,
     pub off_root_kick_probe: Option<KvmOffRootKickProbe>,
+    pub inject_root_exec_fail_past_no_return: bool,
 }
 
 #[cfg(all(
@@ -812,6 +813,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Clone for Cpl0
             loaded_pre_entry_hook: self.loaded_pre_entry_hook.clone(),
             injected_death: self.injected_death,
             off_root_kick_probe: self.off_root_kick_probe.clone(),
+            inject_root_exec_fail_past_no_return: self.inject_root_exec_fail_past_no_return,
         }
     }
 }
@@ -829,6 +831,7 @@ impl<K: carrick_hal::VcpuKickDyn + Clone + Send + Sync + 'static> Default
             loaded_pre_entry_hook: None,
             injected_death: None,
             off_root_kick_probe: None,
+            inject_root_exec_fail_past_no_return: false,
         }
     }
 }
@@ -969,6 +972,10 @@ fn assemble_cpl0_root_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Ca
             )?;
             #[cfg(feature = "carrier-pool-test-control")]
             let service = service.with_off_root_kick_probe(test_control.off_root_kick_probe);
+            #[cfg(feature = "carrier-pool-test-control")]
+            let service = service.with_root_exec_fail_past_no_return(
+                test_control.inject_root_exec_fail_past_no_return,
+            );
             Ok(service)
         },
     )?;
