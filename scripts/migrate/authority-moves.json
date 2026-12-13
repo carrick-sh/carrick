@@ -340,6 +340,11 @@
       "from": "carrick_kernel::kernel::scheduler::publish_guest_cpu_count",
       "to": "carrick_kernel::kernel::core::Kernel::publish_guest_cpu_count",
       "issue": 3635
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::executor::pool::ExecutorPool<F,R>::start",
+      "to": "carrick_runtime::vcpu_loop::executor::pool::ExecutorPool<F,R>::start_inner",
+      "issue": 4024
     }
   ],
   "authority_debt_admissions": [
