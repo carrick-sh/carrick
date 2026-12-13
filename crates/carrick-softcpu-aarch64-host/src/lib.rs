@@ -25,7 +25,7 @@ pub use runner::{
     SoftEl0FaultVerdict, SoftFaultTermination, SoftHostSignalScope, SoftNativeService,
     SoftProcessRun, SoftRetirementStep, SoftRootBoot, SoftRootEnd, SoftRootPublication,
     SoftRootTaskState, SoftRootView, SoftRunTally, SoftSeatCarrier, SoftSeatView,
-    SoftSingleProcessConfig, SoftTerminalOwner, SoftZone, SoftZoneExit, boot_soft_root,
+    SoftSingleProcessConfig, SoftZone, SoftZoneExit, boot_soft_root,
     boot_soft_root_with_dispatcher, drive_single_process_engine, finalize_soft_root_image,
     finish_single_process_summary, run_single_process, run_single_process_with_executor,
     run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
