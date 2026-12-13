@@ -217,6 +217,8 @@ where
     pub syscalls_dispatched: u64,
     pub reply_census: Hvc2ReplyCensus,
     pub terminating_fault: Option<SoftFaultTermination>,
+    /// The authenticated owner whose settled terminal ended this run.
+    pub terminal_owner: Option<SoftTerminalOwner>,
     /// `(aarch64_nr, syscall_name, count)` refused with `ENOSYS` in EL1 ring or host dispatch.
     pub counted_enosys: Vec<(u64, &'static str, u64)>,
     pub vmas: Vec<VmaSummary>,
@@ -1813,6 +1815,23 @@ pub struct SoftRunTally {
     pub refused_by_runner: std::collections::BTreeMap<u64, u64>,
     /// The synchronous fault whose default action ended the run.
     pub terminating_fault: Option<SoftFaultTermination>,
+    /// Set only after the idle root-exit crossing has settled successfully.
+    pub terminal_owner: Option<SoftTerminalOwner>,
+}
+
+/// The authenticated terminal source observed by the soft AArch64 carrier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoftTerminalOwner {
+    /// A root exit crossed on the idle lane and settled through `IdleRootExit`.
+    IdleRootExit,
+}
+
+impl SoftTerminalOwner {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::IdleRootExit => "idle_root_exit",
+        }
+    }
 }
 
 /// Who publishes the booted root's first image.
@@ -2291,6 +2310,7 @@ where
         syscalls_dispatched: summary.syscalls_dispatched,
         reply_census: summary.reply_census,
         terminating_fault: summary.terminating_fault,
+        terminal_owner: None,
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
@@ -2421,6 +2441,7 @@ where
         syscalls_dispatched: summary.syscalls_dispatched,
         reply_census: summary.reply_census,
         terminating_fault: summary.terminating_fault,
+        terminal_owner: None,
         counted_enosys: summary.counted_enosys,
         vmas: summary.vmas,
         frame_inventory: summary.frame_inventory,
