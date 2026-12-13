@@ -2481,26 +2481,38 @@ enum OutstandingExitReceipt<'a> {
 /// Shared by the registry row and a Closing snapshot of that exact row.
 /// Only removal of that row publishes this private typed retirement receipt.
 struct RingMemberRetirement {
-    receipt: SpinLock<Option<RingMemberRetirementReceipt>>,
+    registration: SpinLock<Option<carrick_core::terminal::RingMemberRegistration>>,
+    receipt: SpinLock<
+        Option<
+            carrick_core::terminal::RingLeaderIdentityRetirementReceipt<NativeRegistryRingBrand>,
+        >,
+    >,
 }
 
-#[derive(Clone, Copy)]
-struct RingMemberRetirementReceipt(carrick_core::terminal::ThreadBirthIdentity);
-
-impl RingMemberRetirementReceipt {
-    fn acknowledges(self, birth: carrick_core::terminal::ThreadBirthIdentity) -> bool {
-        self.0 == birth
-    }
+struct NativeRegistryRingBrand;
+struct NativeRegistryRingSeal(());
+impl carrick_core::terminal::RingRegistryBrand for NativeRegistryRingBrand {
+    type Seal = NativeRegistryRingSeal;
 }
 
 impl RingMemberRetirement {
-    fn new() -> Self {
+    fn registered(control: &ThreadControlSlot) -> Self {
+        // SAFETY: this constructor is used only while inserting the exact
+        // NativeOwnerMember under the registry write guard. Its token remains
+        // in that row until exact member/index removal consumes it.
+        let registration = control.host_birth_identity().and_then(|birth| unsafe {
+            carrick_core::terminal::RingMemberRegistration::register(control, birth)
+        });
         Self {
+            registration: SpinLock::new(registration),
             receipt: SpinLock::new(None),
         }
     }
 
-    fn receipt(&self) -> Option<RingMemberRetirementReceipt> {
+    fn receipt(
+        &self,
+    ) -> Option<carrick_core::terminal::RingLeaderIdentityRetirementReceipt<NativeRegistryRingBrand>>
+    {
         *self.receipt.lock()
     }
 }
@@ -2583,21 +2595,7 @@ impl<'a> PendingExit<'a> {
                         member: control.control(),
                     });
                 }
-                OutstandingExitReceipt::RingEntryless {
-                    birth,
-                    control,
-                    retirement,
-                } => {
-                    debug_assert!(
-                        retirement
-                            .receipt()
-                            .is_some_and(|receipt| receipt.acknowledges(*birth))
-                    );
-                    host.push(carrick_core::terminal::HostMemberObservation::Adopted {
-                        birth: *birth,
-                        member: control.control(),
-                    });
-                }
+                OutstandingExitReceipt::RingEntryless { .. } => {}
                 OutstandingExitReceipt::HostBorn { identity, index } => {
                     host.push(carrick_core::terminal::HostMemberObservation::HostBorn {
                         identity: *identity,
@@ -2639,6 +2637,7 @@ impl<'a> PendingExit<'a> {
             carrick_core::terminal::ReadinessFailure,
         >,
     > {
+        let mut ring = Vec::new();
         for (position, receipt) in self.outstanding.iter().enumerate() {
             if let OutstandingExitReceipt::RingEntryless {
                 birth,
@@ -2661,16 +2660,25 @@ impl<'a> PendingExit<'a> {
                         expected: *birth,
                     }));
                 }
+                if let Some(observed) = observed {
+                    ring.push(carrick_core::terminal::RingEntrylessObservation::<
+                        NativeRegistryRingBrand,
+                    >::after_registry_retirement(
+                        observed, control.control()
+                    ));
+                }
             }
         }
         let mut pool = Vec::new();
         let mut host = Vec::new();
         self.observations(&mut pool, &mut host);
-        Some(
-            self.custody
-                .as_ref()?
-                .observe_members_verdict(page, &self.members, &pool, &host),
-        )
+        let seal = NativeRegistryRingSeal(());
+        let closing =
+            carrick_core::terminal::BrandedRingClosing::<NativeRegistryRingBrand>::from_registry(
+                &seal,
+                self.custody.as_ref()?,
+            );
+        Some(closing.observe_members_verdict(page, &self.members, &pool, &host, &ring))
     }
 
     fn exec(&self) -> Option<&PendingExecAdoption<'a>> {
@@ -3452,6 +3460,18 @@ impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
     }
 }
 
+impl<M: Clone, C: ProcessContext> carrick_core::terminal::RingRegistryRow
+    for NativeOwnerMember<'_, M, C>
+{
+    fn ring_member(&self) -> &dyn carrick_core::lifecycle::MemberControl {
+        self.control.control()
+    }
+
+    fn take_ring_registration(&self) -> Option<carrick_core::terminal::RingMemberRegistration> {
+        self.retirement.registration.lock().take()
+    }
+}
+
 /// One signal admitted to a registered member (#3821 shares this with
 /// external ingress).
 struct MemberSignal {
@@ -3747,7 +3767,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address,
                 record: owned.record,
                 control: retained,
-                retirement: Arc::new(RingMemberRetirement::new()),
+                retirement: Arc::new(RingMemberRetirement::registered(control)),
             },
         );
         state.groups.insert(group_key, (runtime.clone(), process));
@@ -4686,7 +4706,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address: child.address,
                 record: child.record,
                 control: retain_member_control(control)?,
-                retirement: Arc::new(RingMemberRetirement::new()),
+                retirement: Arc::new(RingMemberRetirement::registered(control)),
             },
         );
         state
@@ -5011,7 +5031,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address,
                 record: source.zone.record_ref(record),
                 control: registry_control.clone(),
-                retirement: Arc::new(RingMemberRetirement::new()),
+                retirement: Arc::new(RingMemberRetirement::registered(control)),
             },
         );
         state.records.insert(record_key, key);
@@ -5113,7 +5133,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         runtime: &NativeProcessRuntime<'a, M, C>,
         process: TaskKey,
         record: RecordRef,
-    ) {
+    ) -> bool {
         let mut state = self.state.lock();
         runtime.graph.lock().retire_member_retained(&record);
         let carrier = core::ptr::from_ref(runtime.zone).addr();
@@ -5121,38 +5141,30 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             (key.carrier == carrier && member.process == process && member.record == record)
                 .then_some(*key)
         });
-        if let Some(key) = key {
-            let member = state.members.remove(&key);
-            let record_removed = state
-                .records
-                .remove(&Self::record_key(runtime.zone, record))
-                == Some(key);
-            let process_removed =
-                state
-                    .by_process
-                    .get_mut(&(carrier, process))
-                    .is_some_and(|(_, keys)| {
-                        if let Some(index) = keys.iter().position(|candidate| *candidate == key) {
-                            keys.remove(index);
-                            true
-                        } else {
-                            false
-                        }
-                    });
-            if let Some(member) = member.filter(|_| record_removed && process_removed) {
-                // Exact member, record, and process indexes are gone before
-                // this private proof becomes visible to a Closing snapshot.
-                if let Some(birth) = member.control.control().host_birth_identity()
-                    && member.control.entry().is_none()
-                    && carrick_core::lifecycle::recorded_member_exit_kind(
-                        member.control.control(),
-                        None,
-                    ) == carrick_core::lifecycle::MemberExitKind::InZone
-                {
-                    *member.retirement.receipt.lock() = Some(RingMemberRetirementReceipt(birth));
-                }
-            }
-        }
+        let Some(key) = key else {
+            return false;
+        };
+        let state = &mut *state;
+        let Some((member, receipt)) = carrick_core::terminal::remove_exact_ring_member::<
+            NativeRegistryRingBrand,
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(
+            &NativeRegistryRingSeal(()),
+            &mut state.members,
+            &mut state.records,
+            &mut state.by_process,
+            key,
+            Self::record_key(runtime.zone, record),
+            (carrier, process),
+        ) else {
+            return false;
+        };
+        *member.retirement.receipt.lock() = receipt;
+        true
     }
 
     #[cfg(test)]
@@ -13648,7 +13660,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         drop(graph);
         if let Some(registry) = self.runtime.registry.get() {
             for record in retired {
-                registry.unregister_member(self.runtime, self.key, record);
+                if !registry.unregister_member(self.runtime, self.key, record) {
+                    self.run_failure =
+                        Some(NativeFailure::Quarantined.run_failure_reason().at_caller());
+                }
             }
         }
         self.clear_thread_stock_wait();

@@ -1929,15 +1929,26 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
             &mut sibling_service,
         )
         .unwrap();
-    assert!(matches!(
-        sibling_entry.resume_checkpoint(|_| Ok(None)),
-        Ok(NativeResume::Left(None))
-    ));
+    let resumed = sibling_entry.resume_checkpoint(|_| Ok(None));
+    let resume_kind = match &resumed {
+        Ok(NativeResume::NoPending) => "NoPending",
+        Ok(NativeResume::RetrySavedSyscall) => "RetrySavedSyscall",
+        Ok(NativeResume::RetrySyscall) => "RetrySyscall",
+        Ok(NativeResume::Returned(_)) => "Returned",
+        Ok(NativeResume::Left(None)) => "Left(None)",
+        Ok(NativeResume::Left(Some(_))) => "Left(Some)",
+        Ok(NativeResume::Invalid) => "Invalid",
+        Err(_) => "Err",
+    };
+    assert!(
+        matches!(resumed, Ok(NativeResume::Left(Some(status))) if status == LinuxWaitStatus::exited(7)),
+        "unexpected resumed close outcome: {resume_kind}"
+    );
     assert!(sibling_entry.take_run_failure().is_none());
     assert_eq!(
         sibling_entry.take_root_exit(),
-        Some(LinuxWaitStatus::exited(7)),
-        "resumed exit_group owner must observe the retired leader's receipt and settle status 7"
+        None,
+        "resumed close delivered its status exactly once in Left(Some)"
     );
 }
 
@@ -2121,14 +2132,27 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
             &mut sibling_service,
         )
         .unwrap();
-    assert!(matches!(
-        sibling_entry.resume_checkpoint(|_| Ok(None)),
-        Ok(NativeResume::Left(None))
-    ));
+    let resumed = sibling_entry.resume_checkpoint(|_| Ok(None));
+    let resume_kind = match &resumed {
+        Ok(NativeResume::NoPending) => "NoPending",
+        Ok(NativeResume::RetrySavedSyscall) => "RetrySavedSyscall",
+        Ok(NativeResume::RetrySyscall) => "RetrySyscall",
+        Ok(NativeResume::Returned(_)) => "Returned",
+        Ok(NativeResume::Left(None)) => "Left(None)",
+        Ok(NativeResume::Left(Some(_))) => "Left(Some)",
+        Ok(NativeResume::Invalid) => "Invalid",
+        Err(_) => "Err",
+    };
+    assert!(
+        matches!(resumed, Ok(NativeResume::Left(Some(status))) if status == LinuxWaitStatus::exited(7)),
+        "unexpected resumed close outcome: {resume_kind}; run failure: {:?}",
+        sibling_entry.take_run_failure()
+    );
     assert!(sibling_entry.take_run_failure().is_none());
     assert_eq!(
         sibling_entry.take_root_exit(),
-        Some(LinuxWaitStatus::exited(7))
+        None,
+        "resumed close delivered its status exactly once in Left(Some)"
     );
 }
 
