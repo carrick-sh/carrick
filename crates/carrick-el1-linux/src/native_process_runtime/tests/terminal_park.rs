@@ -1195,7 +1195,7 @@ impl crate::thread_setup::LifecycleVenue for RawExitVenue<'_> {
 /// Dispatch one raw `exit(status)` through the production personality
 /// dispatch, with `process` as the member's native process venue.
 #[cfg(test)]
-fn dispatch_raw_exit<'ipc, C>(
+pub(super) fn dispatch_raw_exit<'ipc, C>(
     source: BornInZoneSource<'static, C>,
     task: &'static carrick_el1_abi::CurrentTask,
     page: &'static carrick_el1_abi::ThreadLifecyclePage,
