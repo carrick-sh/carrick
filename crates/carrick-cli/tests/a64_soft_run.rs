@@ -2022,6 +2022,10 @@ fn dispatch_l2a_ignored_witnesses() {
         return;
     }
     let output = Command::new(std::env::current_exe().unwrap())
+        .env(
+            "CARRICK_RUN_ID",
+            format!("w3990-soft-a64-{}", std::process::id()),
+        )
         .timeout(Duration::from_secs(300))
         .args([
             "soft_run_l2a_",
