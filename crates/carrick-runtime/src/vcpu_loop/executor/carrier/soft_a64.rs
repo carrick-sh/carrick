@@ -935,6 +935,16 @@ pub(crate) struct SoftA64RunTally {
     idle_root_crossing: Option<IdleRootCrossing>,
     #[cfg(test)]
     idle_root_claimant: Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
+    #[cfg(test)]
+    loaded_el0_faults: Vec<LoadedEl0Fault>,
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+struct LoadedEl0Fault {
+    syndrome: u64,
+    elr: u64,
+    far: u64,
 }
 
 #[cfg(test)]
@@ -1031,6 +1041,19 @@ impl SoftA64ExitService {
         fault: TrapError,
     ) -> Result<ExecutorExit, TrapError> {
         let context = binding.fresh_context()?;
+        #[cfg(test)]
+        if let TrapError::EL0Fault {
+            syndrome, elr, far, ..
+        } = &fault
+        {
+            self.report(|report| {
+                report.loaded_el0_faults.push(LoadedEl0Fault {
+                    syndrome: *syndrome,
+                    elr: *elr,
+                    far: *far,
+                });
+            })?;
+        }
         let verdict = {
             let mut dispatcher = self
                 .host
@@ -3590,6 +3613,115 @@ mod terminal_owner_tests {
         assert!(
             metrics.executor_entries > 0,
             "the SIGKILL fixture must enter the shared executor"
+        );
+    }
+}
+
+#[cfg(test)]
+mod loaded_first_touch_tests {
+    use carrick_abi::{
+        LINUX_MAP_ANONYMOUS, LINUX_MAP_FIXED, LINUX_MAP_GROWSDOWN, LINUX_MAP_PRIVATE,
+        mm::LINUX_MMAP_BASE,
+    };
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    use super::{GuestExitStatus, GuestTerminal, RootDriverStop, execute_root_reporting};
+
+    #[test]
+    fn soft_a64_loaded_first_touch_growsdown_store_reaches_the_host() {
+        const PAGE: u64 = 4096;
+        const STACK: u64 = LINUX_MMAP_BASE + 16 * PAGE;
+        const FAULT_OFFSET: u64 = 0x80;
+        const FLAGS: u64 =
+            LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED | LINUX_MAP_GROWSDOWN | LINUX_MAP_PRIVATE;
+        let rootfs = tempfile::tempdir().expect("create the grow-down fixture rootfs");
+        let source = rootfs.path().join("growdown.S");
+        let binary = rootfs.path().join("growdown");
+        let asm = format!(
+            r"
+            .text
+            .global _start
+            _start:
+                ldr x9, ={STACK:#x}
+                mov x0, x9
+                mov x1, #{PAGE}
+                mov x2, #3
+                mov x3, #{FLAGS}
+                mov x4, #-1
+                mov x5, #0
+                mov x8, #222
+                svc #0
+                cmp x0, x9
+                b.ne bad_map
+                sub x10, x0, #{PAGE}
+                ldr x11, =0xd351e7a95402ba86
+                b touch
+            .org {FAULT_OFFSET}
+            touch:
+                str x11, [x10, #0x80]
+                ldr x12, [x10, #0x80]
+                cmp x12, x11
+                mov x0, #42
+                mov x1, #92
+                csel x0, x0, x1, eq
+                b done
+            bad_map:
+                mov x0, #91
+            done:
+                mov x8, #94
+                svc #0
+                brk #0
+            "
+        );
+        std::fs::write(&source, asm).expect("write the grow-down fixture");
+        let compile = std::process::Command::new("cc")
+            .args(["-nostdlib", "-static", "-no-pie", "-o"])
+            .arg(&binary)
+            .arg(&source)
+            .output()
+            .expect("compile the soft A64 grow-down fixture");
+        assert!(
+            compile.status.success(),
+            "grow-down fixture compilation failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let elf = std::fs::read(binary).expect("read the grow-down fixture ELF");
+        let entry = u64::from_le_bytes(elf[24..32].try_into().expect("read the AArch64 entry PC"));
+        let el1 = std::env::var_os("CARRICK_A64_ELF")
+            .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+        let mut config = SoftSingleProcessConfig::new(&elf, "/growdown");
+        config.rootfs_dir = Some(rootfs.path());
+        config.el1_elf_override = el1.as_deref();
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (_, metrics, terminal) =
+            execute_root_reporting(&config, RootDriverStop::default(), None, |report| {
+                let expected_far = STACK - PAGE + 0x80;
+                let expected_elr = entry + FAULT_OFFSET;
+                let fault = report
+                    .loaded_el0_faults
+                    .iter()
+                    .find(|fault| fault.far == expected_far && fault.elr == expected_elr)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "grow-down store at PC {expected_elr:#x} did not reach loaded EL0 fault service for {expected_far:#x}: {:?}",
+                            report.loaded_el0_faults
+                        )
+                    });
+                assert_eq!(
+                    carrick_aarch64::esr::el0_fault_access(fault.syndrome),
+                    Some(carrick_mmu_core::aarch64::LeafAccess::Write)
+                );
+            })
+            .expect("the grow-down fixture must finish through the production root driver");
+        assert_eq!(
+            terminal,
+            GuestTerminal::Exited(GuestExitStatus::from_linux_code(42)),
+            "the grow-down fixture must read the stored word back"
+        );
+        assert!(
+            metrics.executor_entries > 0,
+            "the grow-down fixture must enter the shared executor"
         );
     }
 }
