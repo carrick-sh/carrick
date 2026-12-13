@@ -968,10 +968,14 @@ pub(crate) enum IdleProofSource<'seat> {
     /// The process-global ARM zone, authenticated by the seat's slot binding.
     Zone(carrick_el1_abi::SlotId),
     /// A physical peer's retained zone, tied to its stopped CPU lease.
-    /// Only the CPL0 seat (`executor/cpl0.rs`) issues this view today.
+    /// Only the CPL0 seat (`executor/cpl0.rs`) and executor unit tests issue
+    /// this view today.
     #[cfg_attr(
-        not(all(feature = "platform-linux", target_arch = "x86_64")),
-        expect(dead_code, reason = "only the CPL0 seat issues a retained idle view")
+        not(any(test, all(feature = "platform-linux", target_arch = "x86_64"))),
+        expect(
+            dead_code,
+            reason = "only the CPL0 seat and executor unit tests issue a retained idle view"
+        )
     )]
     Retained(Box<dyn RetainedIdleSlot + 'seat>),
     /// No authenticated zone exposure was supplied by this seat.

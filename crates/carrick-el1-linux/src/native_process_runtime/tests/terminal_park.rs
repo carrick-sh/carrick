@@ -11,9 +11,26 @@ pub struct NativeTerminalFailure {
     pub cause: carrick_core_abi::NativeRunFailureCause,
 }
 
+/// Terminal exit status together with the stopped fixture slot's real
+/// occupancy words for `SettledIdleSlot::admit_source`.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeTerminalOutcome {
+    pub status: LinuxWaitStatus,
+    pub slot: carrick_el1_abi::SlotId,
+    pub current: Option<carrick_el1_abi::RecordId>,
+    pub installed: u64,
+}
+
 /// Run two real native members through terminal park, handback and exit.
 /// Only physical memory service is substituted by the enclosing host fixture.
 pub fn run() -> Result<LinuxWaitStatus, NativeTerminalFailure> {
+    run_with_idle_slot().map(|outcome| outcome.status)
+}
+
+/// Same as [`run`], also returning the fixture's real stopped slot occupancy
+/// words so the host executor test double authenticates through the shared
+/// idle proof issuer.
+pub fn run_with_idle_slot() -> Result<NativeTerminalOutcome, NativeTerminalFailure> {
     let fixture = native_exec_fixture();
     let sibling = add_service_sibling(&fixture, None);
     assert!(sibling.service_ticket.is_none());
@@ -205,7 +222,12 @@ pub fn run() -> Result<LinuxWaitStatus, NativeTerminalFailure> {
     let NativeResume::Left(Some(status)) = resumed else {
         panic!("terminal owner did not publish its status");
     };
-    Ok(status)
+    Ok(NativeTerminalOutcome {
+        status,
+        slot: fixture.slot,
+        current: fixture.zone.slot(fixture.slot).current(),
+        installed: fixture.zone.installed_space(fixture.slot),
+    })
 }
 
 #[cfg(test)]

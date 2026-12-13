@@ -493,7 +493,21 @@ struct BackendEvent {
 /// fake backend when a task loads onto an executor.
 type InheritedStateRow = (u64, u64, u64, u64, u64);
 
-type NativeTerminalIdleEntry = Box<dyn FnOnce() -> Result<(), TrapError> + Send>;
+type FixtureIdleWords = (
+    carrick_el1_abi::SlotId,
+    Option<carrick_el1_abi::RecordId>,
+    u64,
+);
+
+struct FixtureRetainedIdleSlot(FixtureIdleWords);
+
+impl super::RetainedIdleSlot for FixtureRetainedIdleSlot {
+    fn proof_words(&self) -> FixtureIdleWords {
+        self.0
+    }
+}
+
+type NativeTerminalIdleEntry = Box<dyn FnOnce() -> Result<FixtureIdleWords, TrapError> + Send>;
 
 /// An authenticated root exit status and its exiting MM.
 type IdleRootExit = (
@@ -1060,10 +1074,10 @@ impl PersistentExecutor for FakeExecutor {
             .as_ref()
             .and_then(|entry| entry.lock().take())
         {
-            entry()?;
-            return Ok(super::GuestIdleExit::Idle(super::SettledIdleSlot::admit(
-                self.idle_slot,
-            )?));
+            let words = entry()?;
+            return super::SettledIdleSlot::admit_source(super::IdleProofSource::Retained(
+                Box::new(FixtureRetainedIdleSlot(words)),
+            ));
         }
         if let Some(entry) = self.idle_entry.take() {
             entry();
@@ -1081,8 +1095,13 @@ impl PersistentExecutor for FakeExecutor {
         let Some(native) = &self.factory.native_services else {
             return Ok(super::GuestIdleExit::Unsupported);
         };
-        let progress = native.lock().park_next();
-        if let Some(progress) = progress {
+        let progress = {
+            let mut native = native.lock();
+            native
+                .park_next()
+                .map(|progress| (progress, native.idle_proof_words()))
+        };
+        if let Some((progress, words)) = progress {
             self.factory
                 .native_progress
                 .as_ref()
@@ -1090,10 +1109,12 @@ impl PersistentExecutor for FakeExecutor {
                 .send(progress)
                 .unwrap();
             // The real ring owner has parked and transferred the ticket to
-            // the external fixture. The idle quantum now releases this worker.
-            Ok(super::GuestIdleExit::Idle(super::SettledIdleSlot::admit(
-                self.idle_slot,
-            )?))
+            // the external fixture. Authenticate its real retained zone slot
+            // through the single shared idle proof issuer before releasing
+            // this worker.
+            super::SettledIdleSlot::admit_source(super::IdleProofSource::Retained(Box::new(
+                FixtureRetainedIdleSlot(words),
+            )))
         } else {
             Ok(super::GuestIdleExit::Unsupported)
         }
@@ -9584,29 +9605,32 @@ fn native_exit_group_host_request_shuts_down_pool_cleanly() {
     let scheduler = Arc::new(single_cpu_scheduler(kernel));
     let (status_tx, status_rx) = std::sync::mpsc::channel();
     let entry: NativeTerminalIdleEntry = Box::new(move || {
-        let result = terminal_park_tests::run();
+        let result = terminal_park_tests::run_with_idle_slot();
         status_tx
             .send(
                 result
                     .as_ref()
-                    .copied()
+                    .map(|outcome| outcome.status)
                     .map_err(|failure| failure.cause.reason),
             )
             .unwrap();
-        result.map(|_| ()).map_err(|failure| {
-            // The VM-free backend substitutes physical entry only. Exercise
-            // the production wire codec and one-shot carrier consumer using
-            // the execution binding retained by the actual failed native entry.
-            let record = carrick_core_abi::NativeRunFailure::new(failure.binding, failure.cause);
-            let (cause, crossings) = carrick_core_abi::NativeRunFailureConsumer::default()
-                .consume(&record, failure.binding)
-                .unwrap();
-            TrapError::NativeRunFailure {
-                reason: cause.reason.as_str(),
-                site: cause.site,
-                crossings,
-            }
-        })
+        result
+            .map(|outcome| (outcome.slot, outcome.current, outcome.installed))
+            .map_err(|failure| {
+                // The VM-free backend substitutes physical entry only. Exercise
+                // the production wire codec and one-shot carrier consumer using
+                // the execution binding retained by the actual failed native entry.
+                let record =
+                    carrick_core_abi::NativeRunFailure::new(failure.binding, failure.cause);
+                let (cause, crossings) = carrick_core_abi::NativeRunFailureConsumer::default()
+                    .consume(&record, failure.binding)
+                    .unwrap();
+                TrapError::NativeRunFailure {
+                    reason: cause.reason.as_str(),
+                    site: cause.site,
+                    crossings,
+                }
+            })
     });
     let factory = Arc::new(FakeFactory {
         native_terminal_entry: Some(Arc::new(parking_lot::Mutex::new(Some(entry)))),
