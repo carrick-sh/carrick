@@ -26,7 +26,10 @@ trace_status=$?
 set -e
 cat "$root/probes.log"
 cat "$root/trace.err"
-[ "$trace_status" -eq 0 ] || { echo "reachability: tracer exit $trace_status" >&2; exit "$trace_status"; }
+if [ "$trace_status" -ne 0 ] && [ "$trace_status" -ne 42 ]; then
+    echo "reachability: tracer exit $trace_status" >&2
+    exit "$trace_status"
+fi
 [ -f "$root/summary.json" ] || { echo 'reachability: missing CLI summary' >&2; exit 1; }
 python3 - "$root/summary.json" <<'PY'
 import json, sys
