@@ -15,8 +15,8 @@
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
- * 95 the blocked read returned, 96 join failed, 97 no release byte,
- * 98 the terminal call returned.
+ * 95 the blocked read returned, 96 join failed, 97 release EOF,
+ * 98 the terminal call returned, 99 wrong release byte, 100+errno read error.
  */
 
 typedef unsigned long u64;
@@ -142,8 +142,15 @@ static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 static __attribute__((noreturn, used)) void worker_entry(void) {
 #if TERMINAL_OWNER_MODE == 1
     char release = 0;
-    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
+    i64 received = read_into_page(0, &release, 1);
+    if (received < 0) {
+        exit_group((int)(100 - received));
+    }
+    if (received != 1) {
         exit_group(97);
+    }
+    if (release != 'K') {
+        exit_group(99);
     }
     if (sys3(64, 1, (u64)&release, 1) != 1) {
         exit_group(97);

@@ -16,10 +16,30 @@ pub struct ReportWatch {
 /// sibling; a blocked worker alone cannot release the SIGKILL fixture.
 pub fn soft_root_has_host_wait(report: &str) -> bool {
     report.lines().any(|line| {
-        line.starts_with("root thread ")
-            && line.contains("Blocked {")
-            && line.contains("reason: HostWait")
+        line == "root read wait evidence: SchedulerHostWait"
+            || line == "root read wait evidence: ZoneParkedRead"
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::soft_root_has_host_wait;
+
+    #[test]
+    fn root_wait_report_requires_an_exact_settlement_verdict() {
+        assert!(soft_root_has_host_wait(
+            "root read wait evidence: SchedulerHostWait\n"
+        ));
+        assert!(soft_root_has_host_wait(
+            "root read wait evidence: ZoneParkedRead\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root thread: Running\nroot read wait evidence: Absent\n"
+        ));
+        assert!(!soft_root_has_host_wait(
+            "root read wait evidence: ZoneParkedReadForeign\n"
+        ));
+    }
 }
 
 impl ReportWatch {
