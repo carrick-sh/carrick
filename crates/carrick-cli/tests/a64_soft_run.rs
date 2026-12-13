@@ -45,13 +45,12 @@ fn fixture_rootfs(source: &str, name: &str) -> tempfile::TempDir {
         .join("tests/fixtures")
         .join(source);
     let elf = rootfs.path().join(name);
-    let compile = Command::new("cc")
-        .timeout(Duration::from_secs(30))
-        .args(["-nostdlib", "-static", "-no-pie", "-o"])
-        .arg(&elf)
-        .arg(&source)
-        .output()
-        .expect("run cc");
+    let compile = Command::from_std(carrick_test_support::static_fixture_cc_command(
+        &source, &elf,
+    ))
+    .timeout(Duration::from_secs(30))
+    .output()
+    .expect("run cc");
     assert!(
         compile.status.success(),
         "compile {}: {}; stderr: {}",
