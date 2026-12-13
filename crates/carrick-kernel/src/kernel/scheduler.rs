@@ -4762,6 +4762,12 @@ pub(super) fn recompute_demand_state(
 
 impl Scheduler {
     pub fn take(&self, executor: &ExecutorRegistration) -> Result<RunnableThread, RunQueueError> {
+        #[cfg(feature = "test-support")]
+        tracing::trace!(
+            target: "carrick::scheduler_take",
+            cpu = u64::from(executor.bound_cpu().map_or(u32::MAX, GuestCpuId::as_u32)),
+            "host scheduler take"
+        );
         self.executors.authenticate(executor)?;
         let recorder = self.discard_recorder.lock().clone();
         let auditors = self.kernel.auditors();
@@ -4778,6 +4784,12 @@ impl Scheduler {
         &self,
         executor: &ExecutorRegistration,
     ) -> Result<Option<RunnableThread>, RunQueueError> {
+        #[cfg(feature = "test-support")]
+        tracing::trace!(
+            target: "carrick::scheduler_probe",
+            cpu = u64::from(executor.bound_cpu().map_or(u32::MAX, GuestCpuId::as_u32)),
+            "host scheduler probe"
+        );
         self.executors.authenticate(executor)?;
         let recorder = self.discard_recorder.lock().clone();
         let auditors = self.kernel.auditors();

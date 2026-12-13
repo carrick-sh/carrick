@@ -6470,7 +6470,9 @@ fn idle_lane_exit_budget_failure_completes_the_run() {
 
 #[derive(Debug, Default)]
 struct IdleProofTrace {
+    sequence: u64,
     slot: String,
+    slot_id: Option<u64>,
     zone_present: Option<bool>,
     accepted: Option<bool>,
     current_present: Option<bool>,
@@ -6488,8 +6490,10 @@ impl tracing::field::Visit for IdleProofTrace {
     }
 
     fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
-        if field.name() == "installed" {
-            self.installed = Some(value);
+        match field.name() {
+            "installed" => self.installed = Some(value),
+            "slot_id" => self.slot_id = Some(value),
+            _ => {}
         }
     }
 
@@ -6502,12 +6506,34 @@ impl tracing::field::Visit for IdleProofTrace {
 
 struct IdleProofTraces {
     events: std::sync::Arc<std::sync::Mutex<Vec<IdleProofTrace>>>,
+    host_probes: std::sync::Arc<std::sync::Mutex<Vec<(u64, u64)>>>,
+    sequence: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    occupied_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Default)]
+struct HostProbeTrace {
+    cpu: Option<u64>,
+}
+
+impl tracing::field::Visit for HostProbeTrace {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "cpu" {
+            self.cpu = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
 }
 
 impl tracing::Subscriber for IdleProofTraces {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target() == "carrick::idle_proof"
+        metadata.is_event()
+            && matches!(
+                metadata.target(),
+                "carrick::idle_proof" | "carrick::scheduler_probe" | "carrick::scheduler_take"
+            )
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -6522,8 +6548,42 @@ impl tracing::Subscriber for IdleProofTraces {
         if !self.kicked.load(std::sync::atomic::Ordering::Acquire) {
             return;
         }
+        let sequence = self
+            .sequence
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if matches!(
+            event.metadata().target(),
+            "carrick::scheduler_probe" | "carrick::scheduler_take"
+        ) {
+            let mut observed = HostProbeTrace::default();
+            event.record(&mut observed);
+            if let Some(cpu) = observed.cpu {
+                if event.metadata().target() == "carrick::scheduler_take" {
+                    assert!(
+                        cpu != 1
+                            || !self
+                                .occupied_pending
+                                .load(std::sync::atomic::Ordering::Acquire),
+                        "CPU 1 entered host scheduler take before its physical slot was vacant"
+                    );
+                } else {
+                    self.host_probes
+                        .lock()
+                        .expect("host probe events")
+                        .push((sequence, cpu));
+                }
+            }
+            return;
+        }
         let mut observed = IdleProofTrace::default();
+        observed.sequence = sequence;
         event.record(&mut observed);
+        if observed.slot_id == Some(1) {
+            self.occupied_pending.store(
+                observed.accepted == Some(false),
+                std::sync::atomic::Ordering::Release,
+            );
+        }
         self.events
             .lock()
             .expect("idle proof events")
@@ -6579,8 +6639,12 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
     });
     let kicked = Arc::new(AtomicBool::new(false));
     let proof_events = Arc::new(Mutex::new(Vec::new()));
+    let host_probes = Arc::new(Mutex::new(Vec::new()));
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
+        host_probes: Arc::clone(&host_probes),
+        sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        occupied_pending: Arc::new(AtomicBool::new(false)),
         kicked: Arc::clone(&kicked),
     })
     .expect("one bounded child tracing subscriber");
@@ -6671,6 +6735,23 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
                 && event.installed.unwrap_or(0) != 0
         }),
         "a real KVM exit must expose the intermediate installed-space state: {admissions:?}"
+    );
+    let vacant = admissions
+        .iter()
+        .find(|event| event.accepted == Some(true))
+        .expect("vacant idle proof");
+    let premature_probes: Vec<_> = host_probes
+        .lock()
+        .expect("host probe events")
+        .iter()
+        .copied()
+        .filter(|(sequence, cpu)| {
+            *cpu == 1 && *sequence > first.sequence && *sequence < vacant.sequence
+        })
+        .collect();
+    assert!(
+        premature_probes.is_empty(),
+        "CPU 1 probed the host scheduler before its physical slot was vacant: {premature_probes:?}; proofs: {admissions:?}"
     );
 }
 
