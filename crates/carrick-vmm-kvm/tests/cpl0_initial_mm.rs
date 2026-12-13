@@ -6511,6 +6511,7 @@ struct IdleProofTraces {
     occupied_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reentry_kick: Option<std::sync::Arc<std::sync::Mutex<Option<carrick_vmm_kvm::KvmKickHandle>>>>,
     reentry_kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    resched_before: std::sync::Arc<std::sync::atomic::AtomicU64>,
     kicked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -6596,6 +6597,21 @@ impl tracing::Subscriber for IdleProofTraces {
         observed.sequence = sequence;
         event.record(&mut observed);
         if observed.slot_id == Some(1) {
+            if observed.current_present == Some(true)
+                && self.events.lock().expect("idle proof events").is_empty()
+            {
+                let delivered = carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::fixture_resched_msi_observation();
+                let before = self
+                    .resched_before
+                    .load(std::sync::atomic::Ordering::Acquire);
+                assert!(
+                    delivered.0 > before
+                        && delivered.1 == 1
+                        && delivered.2 == 1
+                        && delivered.3 == u32::from(carrick_x86::interrupts::RESCHED_VECTOR),
+                    "the occupied idle peer did not receive its real APIC reschedule MSI before proof: before={before} delivered={delivered:?}"
+                );
+            }
             self.occupied_pending.store(
                 observed.accepted == Some(false),
                 std::sync::atomic::Ordering::Release,
@@ -6672,6 +6688,7 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
     let host_probes = Arc::new(Mutex::new(Vec::new()));
     let reentry_kick = Arc::new(Mutex::new(None));
     let reentry_kicked = Arc::new(AtomicBool::new(false));
+    let resched_before = Arc::new(std::sync::atomic::AtomicU64::new(0));
     tracing::subscriber::set_global_default(IdleProofTraces {
         events: Arc::clone(&proof_events),
         host_probes: Arc::clone(&host_probes),
@@ -6679,6 +6696,7 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
         occupied_pending: Arc::new(AtomicBool::new(false)),
         reentry_kick: expect_nonprogress.then(|| Arc::clone(&reentry_kick)),
         reentry_kicked: Arc::clone(&reentry_kicked),
+        resched_before: Arc::clone(&resched_before),
         kicked: Arc::clone(&kicked),
     })
     .expect("one bounded child tracing subscriber");
@@ -6718,6 +6736,10 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool) {
             );
             std::thread::yield_now();
         };
+        resched_before.store(
+            carrick_x86_cpl0_host::cpl0_boot::anonymous_owner::fixture_resched_msi_observation().0,
+            Ordering::Release,
+        );
         kicked.store(true, Ordering::Release);
         handle.kick();
         (worker.join().expect("KVM pool worker"), occupied)

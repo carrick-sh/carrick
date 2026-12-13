@@ -471,7 +471,28 @@ fn signal_resched<M: CarrierMemoryIo>(
     let address_lo = 0xfee0_0000 | (u32::from(apic.0) << 12);
     let data = u32::from(carrick_x86::interrupts::RESCHED_VECTOR);
     vm.signal_msi(address_lo, data)
-        .map_err(|error| fail(format!("host wake MSI: {error}")))
+        .map_err(|error| fail(format!("host wake MSI: {error}")))?;
+    #[cfg(feature = "test-support")]
+    {
+        let mut observed = RESCHED_MSI_OBSERVATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *observed = (observed.0 + 1, u32::from(slot.raw()), apic.0, data);
+    }
+    Ok(())
+}
+
+/// Read-only observation of the last successfully delivered carrier APIC
+/// reschedule MSI: sequence, physical slot, APIC destination, and vector.
+#[cfg(feature = "test-support")]
+static RESCHED_MSI_OBSERVATION: std::sync::Mutex<(u64, u32, u8, u32)> =
+    std::sync::Mutex::new((0, 0, 0, 0));
+
+#[cfg(feature = "test-support")]
+pub fn fixture_resched_msi_observation() -> (u64, u32, u8, u32) {
+    *RESCHED_MSI_OBSERVATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Test-support seam over the carrier sink's MSI delivery: every carrier
