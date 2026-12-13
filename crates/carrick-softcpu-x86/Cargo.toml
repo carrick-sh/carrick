@@ -20,6 +20,7 @@ libc = { workspace = true }
 
 [dev-dependencies]
 carrick-host-jit = { path = "../carrick-host-jit", features = ["test-hooks"] }
+carrick-softmmu = { path = "../carrick-softmmu", features = ["std", "test-support"] }
 carrick-conformance-contract = { path = "../carrick-conformance-contract" }
 carrick-hal = { path = "../carrick-hal" }
 goblin = { workspace = true }

@@ -813,10 +813,23 @@ fails on the status before any counter is read.
 
 | Fixture | The exit, E times | Enforcing bounds |
 |---|---|---|
-| `syscall-loop` | `getpid` (CPL3 → CPL0 → CPL3, back through `IRETQ`), E = 100 000 | `link_drops ≤ 100`, `links_written ≤ 2 000`, and `cflow_resolutions ≤ 1 %` of `blocks` |
-| `fault-loop` | a store to a `PROT_READ` anonymous page: `#PF`, `SIGSEGV` (`SEGV_ACCERR`) to a user handler that checks `si_addr` and the saved RIP, moves the saved RIP past the store and returns through `rt_sigreturn`; no mapping changes. E = 10 000. Exit status 7 only if the handler ran exactly E times and the page is still zero. Covers **RF**: both `IRETQ`s of each fault load RF=1. | the same three |
-| `timer-loop` | an `ITIMER_REAL` signal with a counting handler, no exit in the body, E = 10 000 | `link_drops ≤ 100`, `links_written ≤ 2 000` |
+| `syscall-loop` | `getpid` (CPL3 → CPL0 → CPL3, back through `IRETQ`), E = 100 000 | `link_drops ≤ 100`, `links_written ≤ 4 280`, zero two-point slope (`E = 100 000` vs `E = 1 000`: `Δlinks_written == 0`, `Δlink_drops == 0`), and `cflow_resolutions ≤ 1 %` of `blocks` |
+| `fault-loop` | a store to a `PROT_READ` anonymous page: `#PF`, `SIGSEGV` (`SEGV_ACCERR`) to a user handler that checks `si_addr` and the saved RIP, moves the saved RIP past the store and returns through `rt_sigreturn`; no mapping changes. E = 10 000. Exit status 7 only if the handler ran exactly E times and the page is still zero. Covers **RF**: both `IRETQ`s of each fault load RF=1. | `link_drops ≤ 100`, `links_written ≤ 7 389`, zero two-point slope (`E = 10 000` vs `E = 1 000`: `Δlinks_written == 0`, `Δlink_drops == 0`), and `cflow_resolutions ≤ 1 %` of `blocks` |
+| `timer-loop` | an `ITIMER_REAL` signal with a counting handler, no exit in the body, E = 10 000 | `link_drops ≤ 100`, `links_written ≤ 5 658`, zero two-point slope (`E = 10 000` vs `E = 1 000`: `Δlinks_written == 0`, `Δlink_drops == 0`) |
 | `idle-loop` | a one-byte pipe round trip between the process and its forked child, E = 10 000 round trips. Each side blocks in `read`, so the CPL0 kernel idles through `sti; hlt; cli` and is woken. Covers **the interrupt shadow and the idle `HLT`**. Exit status 7 only after E round trips. | `link_drops − link_drops{tlb} ≤ 100`; `link_drops{tlb}` and `links_written` reported |
+
+*Slice-3 ceiling amendment (2026-12-13, director ruling):* The original
+`links_written ≤ 2 000` figure was an estimate made before CPL0 boot was
+measured. Measured on slice 3, CPL0 kernel boot plus ELF load alone writes
+3 818 one-time links (`fib-switch` = 3 818, `syscall-loop` = 4 076 at both
+`E = 1 000` and `E = 100 000`, `timer-loop` = 5 388 at both `E = 1 000` and
+`E = 10 000`, `fault-loop` = 7 037 at both `E = 1 000` and `E = 10 000`).
+Each row's absolute ceiling is therefore set to its measured boot/warm-up
+count plus at most 5 % rounded up (`fib-switch` ≤ 4 009, `syscall-loop`
+≤ 4 280, `timer-loop` ≤ 5 658, `fault-loop` ≤ 7 389), paired with a strictly
+stronger two-point zero-slope check (`Δlinks_written == 0` and
+`Δlink_drops == 0` between `E = 1 000` and full `E`) proving zero per-exit
+relinking.
 
 The counts are allowances for start-up and warm-up, far below E: they say
 the cost does not scale with the number of exits. After warm-up an exit
