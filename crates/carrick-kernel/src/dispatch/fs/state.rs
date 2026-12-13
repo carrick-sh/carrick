@@ -706,10 +706,26 @@ pub(in crate::dispatch) type SharedWriter = Arc<PipedOutput>;
 /// The dispatcher-side form of [`StdioSink`]: cheap to clone (only `Arc`s), so
 /// a write reads the route once and drops the lock BEFORE the possibly
 /// blocking host/caller write.
+/// One writer lock per inherited host stdio stream (fd 1, fd 2), shared by
+/// every logical child of the run: it keeps one guest write contiguous on
+/// the host fd across partial writes, as a Linux tty write is (#4034).
+#[derive(::core::default::Default)]
+pub(in crate::dispatch) struct InheritedStreams([Mutex<()>; 2]);
+
+impl InheritedStreams {
+    /// Hold the writer lock of inherited stream `fd` (1 or 2).
+    pub(in crate::dispatch) fn lock_stream(&self, fd: i32) -> parking_lot::MutexGuard<'_, ()> {
+        self.0[usize::from(fd == 2)].lock()
+    }
+}
+
+/// The run's inherited stream locks.
+pub(in crate::dispatch) type InheritedWriters = Arc<InheritedStreams>;
+
 #[derive(::core::clone::Clone)]
 pub(in crate::dispatch) enum StdioRoute {
     Captured,
-    Inherit,
+    Inherit(InheritedWriters),
     Piped {
         stdout: SharedWriter,
         stderr: SharedWriter,
@@ -720,7 +736,7 @@ impl From<StdioSink> for StdioRoute {
     fn from(sink: StdioSink) -> Self {
         match sink {
             StdioSink::Captured => StdioRoute::Captured,
-            StdioSink::Inherit => StdioRoute::Inherit,
+            StdioSink::Inherit => StdioRoute::Inherit(InheritedWriters::default()),
             StdioSink::Piped { stdout, stderr } => StdioRoute::Piped {
                 stdout: Arc::new(stdout),
                 stderr: Arc::new(stderr),
@@ -814,7 +830,7 @@ impl RuntimeIo {
     /// Whether fd 1/2 are the carrier's real host fds (the only mode in which
     /// a guest `F_SETFL` on stdio must reach the host descriptor).
     pub(in crate::dispatch) fn inherits_host_stdio(&self) -> bool {
-        ::std::matches!(*self.route.lock(), StdioRoute::Inherit)
+        ::std::matches!(*self.route.lock(), StdioRoute::Inherit(_))
     }
 
     pub(in crate::dispatch) fn stdio_readiness(&self, fd: i32) -> Option<StdioReadiness> {
@@ -822,7 +838,7 @@ impl RuntimeIo {
             0 => carrick_el1_abi::HostBoundFd::new(0).map(StdioReadiness::Host),
             1 | 2 => match self.route() {
                 StdioRoute::Captured => Some(StdioReadiness::AlwaysWritable),
-                StdioRoute::Inherit => {
+                StdioRoute::Inherit(_) => {
                     carrick_el1_abi::HostBoundFd::new(fd).map(StdioReadiness::Host)
                 }
                 StdioRoute::Piped { stdout, stderr } => {
@@ -1315,7 +1331,7 @@ mod fork_clone_tests {
 
         assert_eq!(&*child.stdout.lock(), b"parent");
         assert!(child.stderr.lock().is_empty());
-        assert!(matches!(child.route(), StdioRoute::Inherit));
+        assert!(matches!(child.route(), StdioRoute::Inherit(_)));
         assert_eq!(&*parent.stdout.lock(), b"parent");
     }
 }
