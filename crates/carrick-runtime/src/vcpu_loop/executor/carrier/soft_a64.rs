@@ -3651,6 +3651,60 @@ fn drive_root_pool(
 /// one. A report never ends or fails a run.
 const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A root read is settled either in the host scheduler or in EL1's parked
+/// host record while the executor still owns the idle entry. Both are
+/// production states; the fixture must not mistake the latter for an
+/// unentered read.
+#[derive(Debug, PartialEq, Eq)]
+enum RootReadWaitEvidence {
+    SchedulerHostWait,
+    ZoneParkedRead,
+    Absent,
+}
+
+fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWaitEvidence {
+    use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
+
+    if matches!(
+        root.execution_state(),
+        ThreadExecutionState::Blocked {
+            reason: BlockedReason::HostWait,
+            ..
+        }
+    ) {
+        return RootReadWaitEvidence::SchedulerHostWait;
+    }
+    let Some(zone) = carrick_kernel::el1_zone::zone() else {
+        return RootReadWaitEvidence::Absent;
+    };
+    let Some(record) = zone.slot(carrick_el1_abi::SlotId::new(0)).host_record() else {
+        return RootReadWaitEvidence::Absent;
+    };
+    let parked = zone.record(record);
+    if !matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. }) || !parked.holds_custody() {
+        return RootReadWaitEvidence::Absent;
+    }
+    let identity = parked.identity();
+    let Some(key) = i32::try_from(identity.tid)
+        .ok()
+        .and_then(|tid| std::num::NonZeroU64::new(identity.serial).map(|serial| (tid, serial)))
+        .and_then(|(tid, serial)| ThreadKey::from_zone_identity(tid, serial))
+    else {
+        return RootReadWaitEvidence::Absent;
+    };
+    if key != root.key() {
+        return RootReadWaitEvidence::Absent;
+    }
+    // SAFETY: a Parked record is not current on a guest CPU, so its saved
+    // syscall frame is stable for this diagnostic snapshot.
+    let frame = unsafe { parked.ctx_mut() };
+    if frame.native.x[8] == 63 {
+        RootReadWaitEvidence::ZoneParkedRead
+    } else {
+        RootReadWaitEvidence::Absent
+    }
+}
+
 /// Where a stalled soft A64 run stands, read without stopping it: the
 /// pool's scheduler, its run queue and its bindings, the root thread, and
 /// the soft carrier's own census of slot 0, the zone and EL1's thread
@@ -3667,11 +3721,12 @@ fn stalled(
         .map(|(key, record)| (*key, record.active))
         .collect();
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nbindings (thread, generation, active): {bindings:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot read wait evidence: {:?}\nbindings (thread, generation, active): {bindings:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
         root.execution_state(),
+        root_read_wait_evidence(root),
         carrick_softcpu_aarch64_host::soft_stall_census(),
     )
 }
@@ -3774,6 +3829,12 @@ mod terminal_owner_tests {
         )
         .expect("the SIGKILL fixture must finish through the production root driver");
         assert_eq!(
+            terminal,
+            GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
+            "the idle root exit must publish a signal-9 terminal; worker output: {:?}",
+            run.stdout
+        );
+        assert_eq!(
             run.stdout, b"K",
             "the worker must take the observed release"
         );
@@ -3809,11 +3870,6 @@ mod terminal_owner_tests {
                 "the claimant must match the authenticated exiting address space"
             );
         }
-        assert_eq!(
-            terminal,
-            GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
-            "the idle root exit must publish a signal-9 terminal"
-        );
         assert!(
             metrics.executor_entries > 0,
             "the SIGKILL fixture must enter the shared executor"
