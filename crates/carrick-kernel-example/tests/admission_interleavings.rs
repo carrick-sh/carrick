@@ -366,11 +366,11 @@ fn wait_service_keeps_a_wake_published_before_enrollment() {
                         .unwrap()
                         .unwrap();
                         assert_eq!(event, ContinuationEvent::Ready);
-                        // Ready has already won publication. Cancellation
-                        // closes it, but reports no still-active enrollment.
+                        // Ready has already won publication. Exact cancellation
+                        // closes this registration before its event is consumed.
                         assert!(matches!(
                             service.cancel_registration(registration),
-                            Err(carrick_kernel::kernel::continuation::WaitServiceError::StaleRegistration)
+                            Ok(())
                         ));
                         assert!(matches!(
                             carrick_kernel_example::block_on_timeout(
