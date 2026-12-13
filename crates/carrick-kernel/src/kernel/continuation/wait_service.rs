@@ -191,6 +191,9 @@ impl RegistrationOperationGate {
 pub struct RegistrationEntry {
     pub(crate) token: ContinuationWakeToken,
     pub(crate) state: RegistrationState,
+    /// Ready may be published during handoff, before subscriptions are live.
+    /// It cannot admit a resume or publish a runnable row until enrol ends.
+    pub(crate) enrolment_complete: bool,
     pub(crate) event: Option<ContinuationEvent>,
     pub(crate) probe: ReadinessProbe,
     pub(crate) deadline: Option<Instant>,
@@ -329,6 +332,9 @@ fn membership_inputs(
 pub struct CarrierWaitState {
     pub(super) entries: BTreeMap<ContinuationId, RegistrationEntry>,
     pub(super) reactor_work: ReactorWorkSet,
+    /// Exact cancelled registrations awaiting scheduler publication by the
+    /// reactor, after the handoff has completed.
+    cancel_wakes: BTreeMap<ContinuationId, ContinuationWakeToken>,
     /// Native members' host-readiness waits (#231), polled by this same
     /// reactor: a native member has no continuation, only a ring record to
     /// notify.
@@ -463,6 +469,8 @@ pub struct CarrierWaitServiceInner {
     /// already counted before installation cannot satisfy it.
     reactor_poll_observer: Mutex<Option<(u64, Arc<std::sync::Barrier>)>>,
     #[cfg(test)]
+    cancel_wake_observer: Mutex<Option<Arc<std::sync::Barrier>>>,
+    #[cfg(test)]
     test_hooks: ReactorTestHooks,
     #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
     schedule_hooks: crate::kernel::schedule::Hooks,
@@ -569,6 +577,41 @@ impl CarrierWaitServiceInner {
         }
     }
 
+    pub(super) fn complete_enrolment(
+        &self,
+        token: ContinuationWakeToken,
+    ) -> Result<(), WaitServiceError> {
+        let (ready, cancelled, task_waker) = {
+            let mut state = self.state.lock();
+            let mut entry = state
+                .registration_mut(token.continuation)
+                .filter(|entry| entry.token == token)
+                .ok_or(WaitServiceError::StaleRegistration)?;
+            if entry.enrolment_complete {
+                return Err(WaitServiceError::StaleRegistration);
+            }
+            entry.enrolment_complete = true;
+            let ready = entry.state == RegistrationState::Ready;
+            let cancelled = matches!(entry.state, RegistrationState::Cancelled(_));
+            let task_waker = if ready { entry.task_waker.take() } else { None };
+            drop(entry);
+            if cancelled {
+                state.cancel_wakes.insert(token.continuation, token);
+            }
+            (ready, cancelled, task_waker)
+        };
+        if ready {
+            let _ = self.scheduler.wake_exact(token.exact_target());
+            if let Some(waker) = task_waker {
+                waker.wake();
+            }
+        }
+        if cancelled {
+            self.nudge_reactor();
+        }
+        Ok(())
+    }
+
     fn publish_task_wake(&self, token: ContinuationWakeToken) {
         let (probe, task_event_fired) = {
             let state = self.state.lock();
@@ -628,6 +671,11 @@ impl CarrierWaitServiceInner {
             let _ = entry.event.take();
             entry.subscriptions.clear();
             let task_waker = entry.task_waker.take();
+            let enqueue_wake = entry.enrolment_complete;
+            drop(entry);
+            if enqueue_wake {
+                state.cancel_wakes.insert(token.continuation, token);
+            }
             (gate, task_waker)
         };
         gate.drain();
@@ -648,7 +696,7 @@ impl CarrierWaitServiceInner {
                 .registration_mut(token.continuation)
                 .filter(|entry| entry.token == token)
                 .ok_or(ContinuationResumeError::MissingContinuation)?;
-            if entry.state != RegistrationState::Ready {
+            if entry.state != RegistrationState::Ready || !entry.enrolment_complete {
                 return Err(ContinuationResumeError::MissingContinuation);
             }
             entry.operation_gate.close_admission_consumed();
@@ -723,7 +771,7 @@ impl CarrierWaitServiceInner {
         if !self.zone_event_admitted(token, &event) {
             return WakePublishReceipt::rejected();
         }
-        let (won, task_waker) = {
+        let (won, task_waker, wake_now) = {
             let mut state = self.state.lock();
             let Some(mut entry) = state.registration_mut(token.continuation) else {
                 return WakePublishReceipt::rejected();
@@ -738,10 +786,17 @@ impl CarrierWaitServiceInner {
             }
             entry.state = RegistrationState::Ready;
             entry.event = Some(event);
-            let task_waker = entry.task_waker.take();
-            (true, task_waker)
+            let wake_now = entry.enrolment_complete;
+            let task_waker = if wake_now {
+                entry.task_waker.take()
+            } else {
+                None
+            };
+            (true, task_waker, wake_now)
         };
-        let _ = self.scheduler.wake_exact(token.exact_target());
+        if wake_now {
+            let _ = self.scheduler.wake_exact(token.exact_target());
+        }
         crate::schedule_point!(
             self.schedule_hooks,
             crate::kernel::schedule::Event {
@@ -867,6 +922,32 @@ impl CarrierWaitServiceInner {
             };
             if inner.shutdown.load(Ordering::Acquire) {
                 return;
+            }
+            let cancelled = {
+                let mut state = inner.state.lock();
+                std::mem::take(&mut state.cancel_wakes)
+            };
+            for (id, token) in cancelled {
+                if inner.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let exact_cancel = {
+                    let state = inner.state.lock();
+                    state.entries.get(&id).is_some_and(|entry| {
+                        entry.token == token
+                            && entry.enrolment_complete
+                            && matches!(entry.state, RegistrationState::Cancelled(_))
+                    })
+                };
+                if exact_cancel {
+                    let _ = inner
+                        .scheduler
+                        .wake_cancelled_continuation(token.exact_target());
+                    #[cfg(test)]
+                    if let Some(observer) = inner.cancel_wake_observer.lock().take() {
+                        observer.wait();
+                    }
+                }
             }
             let control_fd = inner.control_read.as_raw_fd();
             // The cycle reads the reactor work set, never the registration map:
@@ -1217,6 +1298,10 @@ impl Drop for CarrierWaitService {
 }
 
 impl CarrierWaitService {
+    pub(super) fn from_inner_for_handoff(inner: Arc<CarrierWaitServiceInner>) -> Self {
+        inner.service_handles.fetch_add(1, Ordering::Relaxed);
+        Self { inner }
+    }
     #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
     pub fn schedule_hooks(&self) -> &crate::kernel::schedule::Hooks {
         &self.inner.schedule_hooks
@@ -1238,6 +1323,8 @@ impl CarrierWaitService {
             fail_next_enroll: AtomicBool::new(false),
             #[cfg(test)]
             reactor_poll_observer: Mutex::new(None),
+            #[cfg(test)]
+            cancel_wake_observer: Mutex::new(None),
             #[cfg(test)]
             test_hooks: ReactorTestHooks::default(),
             #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
@@ -1301,6 +1388,7 @@ impl CarrierWaitService {
             RegistrationEntry {
                 token,
                 state: RegistrationState::Prepared,
+                enrolment_complete: false,
                 event: None,
                 probe,
                 deadline: continuation.deadline(),
@@ -1359,12 +1447,24 @@ impl CarrierWaitService {
             .registration_mut(registration.token.continuation)
             .filter(|entry| entry.token == registration.token)
             .ok_or(WaitServiceError::StaleRegistration)?;
-        if entry.state == RegistrationState::Prepared {
-            entry.state = RegistrationState::Enrolled;
-        }
-        registration.enrolled = true;
+        let terminal_before_enrol = match entry.state {
+            RegistrationState::Prepared => {
+                entry.state = RegistrationState::Enrolled;
+                None
+            }
+            RegistrationState::Ready => Some(Ok(())),
+            RegistrationState::Cancelled(cause) => Some(Err(WaitServiceError::Cancelled(cause))),
+            RegistrationState::Enrolled | RegistrationState::Consumed => {
+                return Err(WaitServiceError::StaleRegistration);
+            }
+        };
+        registration.enrolled = !matches!(terminal_before_enrol, Some(Err(_)));
         drop(entry);
         drop(state);
+        if let Some(result) = terminal_before_enrol {
+            self.inner.complete_enrolment(registration.token)?;
+            return result;
+        }
         self.install_producer_subscriptions(registration.token)?;
         // A producer edge may already be reflected in authoritative state by
         // the time the continuation captures its observed generations. In
@@ -1377,7 +1477,29 @@ impl CarrierWaitService {
         // below, and the reactor's level-triggered `poll` after that nudge
         // observes any readiness the host fd already has. Sampling it here too
         // was a second host `poll` per blocked wait.
-        let _ = self.recheck_registration_scoped(registration, HostFdSample::ReactorPolls)?;
+        if let Err(error) =
+            self.recheck_registration_scoped(registration, HostFdSample::ReactorPolls)
+        {
+            let cancelled = {
+                let state = self.inner.state.lock();
+                state
+                    .entries
+                    .get(&registration.token.continuation)
+                    .filter(|entry| entry.token == registration.token)
+                    .and_then(|entry| match entry.state {
+                        RegistrationState::Cancelled(cause) => Some(cause),
+                        _ => None,
+                    })
+            };
+            if let Some(cause) = cancelled {
+                self.inner.complete_enrolment(registration.token)?;
+                return Err(WaitServiceError::Cancelled(cause));
+            }
+            self.inner
+                .cancel_exact(registration.token, CancellationCause::ServiceShutdown);
+            return Err(error);
+        }
+        self.inner.complete_enrolment(registration.token)?;
         self.inner.nudge_reactor();
         self.inner.add_metric(
             carrick_observability::work_meter::WorkMetric::ContinuationEnrollments,
@@ -1935,6 +2057,13 @@ impl CarrierWaitService {
     }
 
     #[cfg(test)]
+    pub(crate) fn observe_next_cancel_wake(&self) -> Arc<std::sync::Barrier> {
+        let observer = Arc::new(std::sync::Barrier::new(2));
+        *self.inner.cancel_wake_observer.lock() = Some(Arc::clone(&observer));
+        observer
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_before_host_write_hook<F: Fn() + Send + Sync + 'static>(&self, hook: F) {
         *self.inner.test_hooks.before_host_write_drive.lock() = Some(Arc::new(hook));
     }
@@ -1988,12 +2117,17 @@ impl Future for ContinuationEventFuture {
                 return Poll::Ready(Err(WaitServiceError::StaleRegistration));
             };
             match entry.state {
-                RegistrationState::Ready => Poll::Ready(
+                RegistrationState::Ready if entry.enrolment_complete => Poll::Ready(
                     entry
                         .event
                         .clone()
                         .ok_or(WaitServiceError::StaleRegistration),
                 ),
+                RegistrationState::Ready => {
+                    old_task_waker =
+                        std::mem::replace(&mut entry.task_waker, incoming_task_waker.take());
+                    Poll::Pending
+                }
                 RegistrationState::Cancelled(cause) => {
                     let gate = Arc::clone(&entry.operation_gate);
                     let (is_in_flight, drain_waker_displaced) = {
