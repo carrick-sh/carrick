@@ -1529,7 +1529,10 @@ impl ExecutionPlan {
 }
 
 pub fn resolve_plan(spec: &RunSpec, launch: LaunchContext) -> Result<ExecutionPlan, RuntimeError> {
-    let page = carrick_kernel::page_profile::resolve_execution_plan(spec)?;
+    let page = carrick_kernel::page_profile::resolve_execution_plan(
+        spec,
+        crate::hardware_device_present(),
+    )?;
     debug_assert_eq!(
         page.page_geometry.linux_page_size,
         carrick_kernel::page_profile::DEFAULT_LINUX_PAGE_SIZE
@@ -2841,7 +2844,10 @@ mod tests {
     /// a backend they prepare, and without one `prepare` refuses with
     /// [`RuntimeError::Unsupported`] and must roll back just the same.
     fn host_has_execution_backend() -> bool {
-        match carrick_kernel::page_profile::resolve_execution_plan(&hvpatch_run_spec()) {
+        match carrick_kernel::page_profile::resolve_execution_plan(
+            &hvpatch_run_spec(),
+            crate::hardware_device_present(),
+        ) {
             Ok(_) => true,
             Err(RuntimeError::Unsupported(_)) => false,
             Err(error) => panic!("the plan resolver only refuses an unsupported host: {error}"),

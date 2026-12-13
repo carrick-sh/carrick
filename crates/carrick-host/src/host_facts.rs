@@ -17,36 +17,28 @@
 
 use std::sync::OnceLock;
 
+/// Paths admitted to the Linux host metadata owner. The backend supplies its
+/// own device path; this host facility does not select a backend.
 #[cfg(target_os = "linux")]
-enum LinuxMetadataTarget {
+pub enum LinuxMetadataTarget {
     Process(u32),
-    KvmDevice,
+    Device(&'static str),
 }
 
 #[cfg(target_os = "linux")]
-impl LinuxMetadataTarget {
-    fn metadata(self) -> std::io::Result<std::fs::Metadata> {
-        let path = match self {
-            Self::Process(pid) => std::borrow::Cow::Owned(format!("/proc/{pid}")),
-            Self::KvmDevice => std::borrow::Cow::Borrowed("/dev/kvm"),
-        };
-        std::fs::metadata(path.as_ref())
-    }
-}
-
-/// Check the Linux KVM device's presence without opening it.
-/// The backend selector uses the original errno to classify absence.
-#[cfg(target_os = "linux")]
-pub fn kvm_device_status() -> std::io::Result<()> {
-    LinuxMetadataTarget::KvmDevice.metadata().map(|_| ())
+pub fn linux_metadata(target: LinuxMetadataTarget) -> std::io::Result<std::fs::Metadata> {
+    let path = match target {
+        LinuxMetadataTarget::Process(pid) => std::borrow::Cow::Owned(format!("/proc/{pid}")),
+        LinuxMetadataTarget::Device(path) => std::borrow::Cow::Borrowed(path),
+    };
+    std::fs::metadata(path.as_ref())
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn process_owner_ids(pid: u32) -> std::io::Result<(u32, u32)> {
     use std::os::unix::fs::MetadataExt;
 
-    LinuxMetadataTarget::Process(pid)
-        .metadata()
+    linux_metadata(LinuxMetadataTarget::Process(pid))
         .map(|metadata| (metadata.uid(), metadata.gid()))
 }
 

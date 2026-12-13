@@ -217,6 +217,22 @@ pub mod vcpu_loop;
 pub mod debug_state;
 pub mod execute;
 pub(crate) mod hvpatch;
+/// Live hardware availability supplied by the selected backend to the
+/// neutral execution-plan resolver.
+pub(crate) fn hardware_device_present() -> bool {
+    #[cfg(all(target_os = "linux", feature = "platform-linux"))]
+    {
+        !matches!(
+            carrick_vmm_kvm::device_status(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        )
+    }
+    #[cfg(not(all(target_os = "linux", feature = "platform-linux")))]
+    {
+        false
+    }
+}
+
 pub mod prepare;
 #[cfg(feature = "platform-macos")]
 pub mod runtime;

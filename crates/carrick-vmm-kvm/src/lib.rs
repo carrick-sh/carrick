@@ -12,6 +12,15 @@
 //! both together under the `platform-linux` feature.
 #![cfg(target_os = "linux")]
 
+/// Probe the backend device without opening it. ENOENT alone means absent;
+/// other errors leave the hardware backend selected to report the real error.
+pub fn device_status() -> std::io::Result<()> {
+    carrick_host::host_facts::linux_metadata(carrick_host::host_facts::LinuxMetadataTarget::Device(
+        "/dev/kvm",
+    ))
+    .map(|_| ())
+}
+
 pub mod guest_setup;
 pub mod kvm;
 pub mod kvm_fork_coord;

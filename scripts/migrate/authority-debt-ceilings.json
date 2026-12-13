@@ -22467,7 +22467,7 @@
     {
       "family": "host_forbidden_semantic",
       "operation": "std::fs::metadata",
-      "owner": "carrick_host::host_facts::LinuxMetadataTarget::metadata",
+      "owner": "carrick_host::host_facts::linux_metadata",
       "lane": "linux_cli",
       "ceiling": 1
     },
@@ -22481,7 +22481,7 @@
     {
       "family": "host_forbidden_semantic",
       "operation": "std::fs::metadata",
-      "owner": "carrick_host::host_facts::LinuxMetadataTarget::metadata",
+      "owner": "carrick_host::host_facts::linux_metadata",
       "lane": "linux_runtime",
       "ceiling": 1
     },

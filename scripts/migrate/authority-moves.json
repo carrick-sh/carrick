@@ -3,7 +3,7 @@
   "authority_debt": [
     {
       "from": "carrick_host::host_proc::imp::pid_info",
-      "to": "carrick_host::host_facts::LinuxMetadataTarget::metadata",
+      "to": "carrick_host::host_facts::linux_metadata",
       "issue": 3823
     },
     {

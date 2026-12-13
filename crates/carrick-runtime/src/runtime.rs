@@ -277,6 +277,7 @@ where
     let plan = carrick_kernel::page_profile::resolve_execution_plan_for_request(
         carrick_spec::Platform::host_native(),
         options.exec_backend,
+        crate::hardware_device_present(),
     )?;
     // Kept for its capability check: it refuses a non-macOS/AArch64 lane
     // before the guest is built. HVPatch is the only backend, so the plan
