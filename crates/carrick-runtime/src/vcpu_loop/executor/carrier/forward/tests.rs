@@ -433,11 +433,39 @@ fn cpl0_forward_trap_routes_captured_host_file_to_run_census() {
     );
     let host_file: String = host_file.split_whitespace().collect();
     assert!(
-        host_file.contains(concat!(
+        host_file.contains("settle_captured_host_file(lane.seat_mut(),task,&token,")
+            && host_file.contains(concat!(
+                "HostFileService{dispatcher:&dispatcher,authority,",
+                "resources:&binding.host_root_resources,stats:&self.stats,},"
+            )),
+        "the live CPL0 host-file stop must settle its record under the run census"
+    );
+    // The one settlement the trap and the KVM asm harness share (#4029).
+    let settle: String = between(
+        include_str!("../../cpl0.rs"),
+        "fn settle_captured_host_file<",
+        "pub fn fixture_capture_forward_serving_host_file<",
+    )
+    .split_whitespace()
+    .collect();
+    assert!(
+        settle.contains(concat!(
             "letsource=serve_captured_host_file(",
-            "&dispatcher,authority,&binding.host_root_resources,&mutrecord,&self.stats,)?;"
-        )) && host_file.contains("venue.complete_host_file(address,&mutrecord,source,"),
-        "the live CPL0 host-file stop must serve and copy back the same record using the run census"
+            "host.dispatcher,host.authority,host.resources,record,host.stats,)?;"
+        )) && settle.contains("venue.complete_host_file(address,record,source,"),
+        "the host-file settlement must serve and copy back the same record using the run census"
+    );
+    let fixture: String = between(
+        include_str!("../../cpl0.rs"),
+        "pub fn fixture_capture_forward_serving_host_file<",
+        "/// Settle a captured record after the stopped seat",
+    )
+    .split_whitespace()
+    .collect();
+    assert!(
+        fixture.contains("capture_host_file_crossing(venue,frame,&stats)?")
+            && fixture.contains("settle_captured_host_file(seat,task,&token,"),
+        "the KVM asm harness must decode and settle through the trap's own functions"
     );
 }
 

@@ -109,6 +109,14 @@ pub struct Runtime;
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub use crate::vcpu_loop::executor::carrier::forward::ForwardAuthorityRefusal;
 
+#[cfg(all(
+    feature = "platform-linux",
+    feature = "test-support",
+    target_arch = "x86_64"
+))]
+#[doc(hidden)]
+pub use crate::vcpu_loop::executor::cpl0::fixture_capture_forward_serving_host_file as fixture_kvm_capture_forward_serving_host_file;
+
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
 pub struct PreparedCpl0PoolOutcome<
     M: carrick_x86_cpl0_host::carrier_cpu::CarrierCpuIo,
