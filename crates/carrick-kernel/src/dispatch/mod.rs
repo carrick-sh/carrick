@@ -658,6 +658,8 @@ mod copyout_tests;
 #[cfg(test)]
 mod ipc_lock_contention_tests;
 #[cfg(test)]
+mod stdio_deferral_tests;
+#[cfg(test)]
 mod synchronous_fault_tests;
 pub(crate) use archive::{
     ArchiveEntryMetadata, ArchiveFsAuthority, ArchiveFsError, MAX_ARCHIVE_BYTES,
