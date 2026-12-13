@@ -34,6 +34,8 @@
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use std::io::Write;
+use std::path::Path;
+use std::process::Command;
 
 mod el1_region;
 pub mod executable;
@@ -44,6 +46,17 @@ pub mod guest_user;
 pub mod kvm_host;
 pub use carrick_zeroed_pages::{ZeroedBox, ZeroedPages};
 pub use guest_user::{GuestUserBuffer, GuestUserValue, assert_guest_args, user_arg};
+
+/// Build the compiler command for a trusted static guest fixture. Callers
+/// choose how to bound and collect it for their test runner.
+pub fn static_fixture_cc_command(source: &Path, binary: &Path) -> Command {
+    let mut command = Command::new("cc");
+    command
+        .args(["-nostdlib", "-static", "-no-pie", "-o"])
+        .arg(binary)
+        .arg(source);
+    command
+}
 
 pub fn gzip_tar<const N: usize>(files: [(&str, &[u8]); N]) -> Vec<u8> {
     gzip_tar_with_modes(files.map(|(path, contents)| (path, contents, 0o644)))

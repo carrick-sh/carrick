@@ -3657,10 +3657,7 @@ mod terminal_owner_tests {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../carrick-cli/tests/fixtures/a64_terminal_owner_sigkill.c");
         let binary = rootfs.path().join("terminal_sigkill");
-        let compile = std::process::Command::new("cc")
-            .args(["-nostdlib", "-static", "-no-pie", "-o"])
-            .arg(&binary)
-            .arg(source)
+        let compile = carrick_test_support::static_fixture_cc_command(&source, &binary)
             .output()
             .expect("compile the soft A64 SIGKILL fixture");
         assert!(
