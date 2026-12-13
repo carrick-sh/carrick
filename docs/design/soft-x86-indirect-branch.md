@@ -34,7 +34,7 @@ its successor inside translated code, and the dispatcher stays the slow path.
 
 ## Existing-mechanism inventory
 
-Line numbers are at `f3870e0c2`.
+Locations below name mechanisms, not a pinned source snapshot.
 
 ### Soft x86 (`crates/carrick-softcpu-x86`)
 
@@ -50,6 +50,8 @@ Line numbers are at `f3870e0c2`.
 | Attention word | `ApicNode::attention`, `src/apic.rs:515`, set at `src/apic.rs:621` | Kick and interrupt requests end a chain at the next edge. |
 | Branch resolver | `resolve_cflow`, `src/cflow.rs:128-187` | Interprets `RET`/`RET imm16` (`src/cflow.rs:176-185`), indirect `JMP` and `CALL` (`read_indirect_target`, `src/cflow.rs:111-125`), `JRCXZ`/`LOOP*`, non-canonical targets. Reached from `conclude_block` on `EXIT_REASON_CFLOW`, `src/cpu.rs:1184-1197`, counted in `cflow_resolutions`. |
 | Gateway | `softcpu_enter_translated`, `src/context.rs:2948`; `prepare_gateway`, `src/context.rs:3196` | Enters and leaves translated code. |
+| Parked context | `SoftCpu::park` (`src/cpu.rs`), `SoftMachine` parked-context access (`src/machine.rs`) | Callers can replace a parked `SoftCpuContext` without moving its owning `SoftCpu`, `BlockChain` or `ChainSlots`. Predictor ownership therefore cannot live in the context. |
+| Operand access | inline split-page RAM probe (`src/context.rs`); `read_guest_bytes` / `write_guest_bytes` in the resolver (`src/mmu.rs`) | The resolver can span RAM and xAPIC MMIO; a device read may poll the timer. A speculative probe must not read the device and then rerun the resolver. |
 | Inline stack ops (#3644, #3946) | `InlineStackOp`, `emit_inline_stack_op`, `emit_inline_leave`, `src/emit.rs:286-404` | `PUSH r64`, `POP r64`, 64-bit `LEAVE` through the block's soft-TLB probe, fault-precise (the load or store comes before the RSP update). |
 
 ### How #3888 handles direct calls
@@ -96,6 +98,14 @@ Soft A64 already runs `BR`, `BLR` and `RET` inside translated code, through a
   block's code (`Arc<ResidentBlock<HostCode>>`). `unlink(frame)` clears the
   records of one code frame, or all of them. One bank per SIMD mode
   (`lib.rs:184-186`), the same split x86 makes with `uses_native_simd`.
+- The parallel owner at `CHAIN_LAST` identifies the **last executed block**,
+  not just the lifetime of the linked entry. `HostBlockRunner::run_controlled`
+  clones that owner and `dispatch.rs` interprets the exit against it. The
+  no-edge sentinel must continue to select the launch block. The shared
+  table move preserves record and owner indices, both SIMD banks, linked
+  entry addresses and this exit-owner lookup.
+- `HostBlockRunner::new` uses `CARRICK_SOFT_AARCH64_CHAIN`; the x86
+  `CARRICK_SOFT_JIT_CHAIN` setting does not control A64.
 - Unlinks in `run_controlled`, `crates/carrick-softcpu-aarch64/src/dispatch.rs`:
   regime change (`:1043-1050`), stale cached block (`:1066-1068`), guest code
   writes (`:1214-1220`), `IC` (`:1236-1241`), `IC` by frame (`:1242`), `TLBI`
@@ -120,105 +130,151 @@ instruction actually computed, and every miss is today's exit.
 
 ### 1. The shared target table
 
-`carrick-softmmu::block_cache::TargetTable<O, const BITS: u32>` replaces
-`LinkBank`:
+Move the existing A64 `LinkBank` implementation to
+`carrick-softmmu::block_cache::TargetTable`; delete `LinkBank` and
+`NativeLink` in the same slice. This is one mechanism with carrier-owned
+operations, not two implementations with matching layouts. The A64 migration
+preserves the two SIMD banks, 64-record index, linked-entry address, owner
+pin, `CHAIN_LAST` lookup including its no-edge sentinel, per-frame unlink,
+and every existing A64 test. A multi-block A64 differential uses different
+exit indices and colliding tags to prove exit ownership after the move.
 
-- `TargetRecord { tag: u64, entry: u64 }`, `#[repr(C)]`, size 16, `tag` at
-  0, `entry` at 8. Both emitters address it, so the layout is pinned with
-  literal size, alignment and offsets (not `size_of::<Self>()`), on both
-  image ABIs. An empty record is `{0, 0}`; a hit needs the tag to match *and*
-  the entry to be non-zero, so a target of 0 never hits an empty record (the
-  A64 tail already checks both: `mismatch` and `empty`, `translate.rs:1029-1033`, `:1061-1067`).
-- `owners: [Option<O>; 1 << BITS]`: A64 keeps `O = Arc<ResidentBlock<HostCode>>`
-  (the pin). x86 blocks are not reference counted, so x86 uses the
-  `BlockChain` rule instead: a block records the records linked to it and
-  clears them with `unlink_if(index, entry)` when it dies (`O = ()`).
-- `link(index, tag, entry, owner)`, `unlink_where(|owner| ..)` (A64's
-  per-frame unlink), `unlink_if(index, entry)`, `unlink_all()`. Like
-  `ChainSlots`, unlink-all walks a list of the indices linked since the last
-  unlink-all, not the whole table.
-- The index function is ISA mechanics and stays with each ISA, behind a
-  sealed `TargetIndex` trait implemented by the ISA crate, so the Rust side
-  and the emitted hash cannot drift: A64 keeps `frame::chain_slot`
-  (`BITS = 6`); x86 uses `RIP[15:0]` (`BITS = 16`), because the x86 tail must
-  leave the guest flags alone and `MOVZX r32, r16` is the cheapest flag-free
-  extraction. 64 Ki records are 1 MiB of reserved, lazily touched memory per
-  SIMD bank per vCPU.
-- Constructors and mutators are crate-private to the owner through the
-  `alias_registry` seal pattern (`O::Seal` carrier-private), so a foreign key
-  or owner type cannot instantiate a table (#3503 rule; compile-fail doctests
-  with pinned codes).
+- `TargetRecord { tag: u64, entry: u64 }`, `#[repr(C)]`, size 16,
+  alignment 8, offsets 0 and 8. Pin literals on both image ABIs. Empty is
+  `{0, 0}`; a hit requires both full-width tag equality and nonzero entry.
+- `owners: [Option<O>; 1 << BITS]` pins A64 resident code. X86 uses
+  `O = ()`; its block records each table record naming it and clears it on
+  death. An occupied record's owner and entry are published together before
+  the emitted branch may read it; the single runner writes it.
+- Carrier-private owner capabilities, separate from payload `O`, guard
+  construction, mutation, owner lookup and indexing. A64 and x86 each hold
+  an unforgeable private seal supplied to the shared table API. The seal is
+  not blanket-implemented, inferred from `O`, or returned by a public
+  getter. An external crate, with and without `test-support`, cannot create
+  a table with a foreign owner, mutate a record, call a mutator, or derive a
+  capability from a getter. Pin the error codes in `compile_fail` doctests.
+  The A64 `AliasRowBrand` pattern illustrates an associated private seal;
+  its permissive foreign brands alone do not provide this authority.
+- Index calculation stays ISA mechanics, checked against the emitted hash:
+  A64 retains `frame::chain_slot` (6 bits); x86 uses `RIP[15:0]` (16 bits)
+  with flag-free `MOVZX`. No new open `TargetIndex` trait is needed.
+- X86 needs an allocation fallback: emission may request a word before
+  cache insertion evicts its predecessor, so `ChainSlots::allocate` can
+  return `None` even though the steady-state bound is two words per block.
+  Emit a resolver-only exit for that site on exhaustion. Never evict a live
+  word, enlarge the capacity to hide this case, or make compilation fail.
+  An at-capacity production-entry witness must execute the fallback.
 
-**Invariant T.** Under one chain generation, a non-empty record `(R, E)`
-means `E` is the chained entry of the resident block keyed
-`(R, current limits)`, validated by the dispatcher under that generation,
-and of the record's SIMD bank. The dispatcher is the only writer and links
-a record only to the block it just validated (as `src/cpu.rs:945-957` does
-for words). Unlink-all on any generation change and `unlink_if` on block
-death keep it.
+**Invariant T.** Under one chain generation, an occupied record `(R, E)`
+points to the resident block keyed `(R, current limits)` in its SIMD bank,
+validated by the dispatcher. Generation changes unlink all records; block
+death and per-frame unlink revoke them before code reuse. A64's owner pin and
+`CHAIN_LAST` identify the last executed block, including after a collision.
 
 ### 2. The x86 return-address stack
 
-A ring of 256 entries `{ rva: u64, word: u64 }` in `SoftCpuContext`, with a
-byte-wide top index (`LEA` then `MOVZX r32, r8` wraps it without touching the
-flags). 4 KiB per vCPU.
+A 256-entry ring `{ rva: u64, word: u64 }` belongs to **`SoftCpu`**, the
+owner of `BlockChain` and `ChainSlots`. The JIT borrows a pointer to this
+ring only during a guarded launch; the pointer is installed after the CPU
+and context are bound and cleared before the guard ends. `SoftCpu::park` may
+expose or replace `SoftCpuContext` without moving the predictor. A context
+swap starts a new launch against the owning CPU's ring; no pointer or word
+address travels with the parked context. On block release, the CPU clears
+its ring synchronously before releasing/reusing any return word. A
+parked-context replacement plus eviction witness exercises that ordering.
 
-- **Return words.** Each translated call site (direct `CALL rel32`, and
-  `CALL r/m64` once slice 4 lands) allocates one `ChainSlots` word, its
-  *return word*, owned by the call's `BlockChain` like its exit words. A call
-  block has one chained exit, so `CHAIN_SLOTS = 2 * X86_RESIDENT_BLOCKS`
-  already covers it; no capacity changes.
-- **Push.** After the inline return-address store and `LEA RSP,[RSP-8]`
-  commit, the call pushes `{rva = return_va, word}`. The emitter pushes only
-  when `return_va` is canonical.
-- **Return.** A `RET` / `RET imm16` with 64-bit operand size:
-  1. Load `T = [RSP]` through the block's soft-TLB probe into the context's
-     chain-target word (the inline `POP` load; a fault or AC check takes the
-     cold path with RSP and RIP unchanged).
-  2. Pop the RAS top `{rva, word}`. If `word != 0` and `rva == T`: commit
-     `RSP += 8 + imm16` (`LEA`), store `RIP = T` and the chain site `word`,
-     and run the existing chain tail (fuel, attention, `jmp [word]`).
-  3. Otherwise probe the target table at `index(T)`. On a hit: commit, store
-     `RIP = T`, run the fuel/attention tail, jump to `entry`.
-  4. Otherwise exit `EXIT_REASON_CFLOW` **with nothing committed**: the
-     dispatcher runs `resolve_cflow` exactly as today (its re-read of `[RSP]`
-     is the instruction executing then; nothing retired).
-- Equality tests are flag-free: `NOT T; LEA rcx,[T' + rva + 1]` is
-  `rva - T`, then `JRCXZ`.
-- **Linking.** A return word starts unlinked, so the first hit jumps to the
-  exit trampoline with `RIP = T` committed and the chain site set: a plain
-  exit, which the dispatcher links on its next entry to the block at `T`
-  (the existing `chain_site` path). A step-3 or step-4 exit tells the
-  dispatcher, through a new `ChainSite::Table(bank)` value, to link
-  `index(T)` to the block it validates next.
+A return word is allocated to each translated call site and owned by the
+call block. The ordinary exit and return word consume the existing two-word
+per-block budget; allocation failure takes the resolver-only fallback above.
+It starts at the exit trampoline. Its first matching return commits the
+architectural return, takes the ordinary tail, and exits through that
+trampoline; the dispatcher links it only to the newly validated block at
+`return_va`. A later return can take the linked entry after all per-use
+checks. A table miss instead asks the dispatcher to link the block selected
+by the authoritative resolver, through the separate pending request below.
+A call pushes `{return_va, word}` only after its return-address store and RSP
+update have committed, and only if `return_va` is canonical. This applies to
+both emitted and dispatcher-side call pushes. Otherwise it leaves no RAS
+entry. The ring may contain stale logical frames; target equality alone is
+not a lifetime or mode proof.
 
-**Invariant R.** A non-empty RAS entry names a word owned by a live block,
-and that word, when linked, names the block at that call site's `return_va`
-(it is only ever linked to a block keyed there). Its owner's death would
-release the word for reuse by a site with another `return_va`, so **every
-release of a return word clears the RAS** before the next launch (a
-dispatcher-side flag set in `BlockChain::drop`; blocks die only in the
-dispatcher, on insert, eviction or `clear`). A generation change does not
-need to clear it: unlink-all resets the words, and a word relinked under the
-new generation names `block(return_va)` again.
+A linked return word is **tagged by the SIMD state class of its target**.
+Keep the class in slot-owner metadata parallel to the word, indexed by the
+word's slot, and clear it before release. It is not packed into the host
+entry address or inferred from the source block. The dispatcher publishes
+the class before publishing the entry in the same single-runner phase;
+translated code reads both under the launch guard. An unlinked trampoline
+has no target class and remains valid as a miss exit.
+The current launch also carries its gateway-loaded SIMD class. Before every
+word use, including a warm word after another return block has relinked it,
+the emitted path checks the word's class against the launch class and the
+actual loaded return address against `rva`. A mismatch exits to the resolver
+without dereferencing the word. The dispatcher may link a word only after
+validating the successor under the same class. A mode change invalidates
+its link; relinking publishes the new class and entry together. This keeps
+an XMM-using continuation from being reached by a launch whose gateway did
+not load XMM. A warmed call site alternating scalar and SIMD return blocks
+must observe both classes and the continuation's XMM result.
+
+`RET` / `RET imm16` first loads `T = [RSP]` via the existing checked path.
+A load fault or noncanonical `T` leaves RSP and RIP unchanged. It then pops
+one RAS entry. A matching live word and compatible class commit
+`RSP += 8 + imm16`, set `RIP = T`, and run the existing fuel/attention tail.
+Otherwise a table hit in the compatible bank does the same. A miss takes a
+**resolver miss** exit before any architectural commit or fuel decrement.
+The resolver performs its own authoritative load; the speculative load was
+RAM-only and had no device effects. Its resolved target, which may differ
+from the speculative T, is the sole target eligible for linking. The
+resolver owns the commit and any exception. Thus the RAS may be trained by
+one return block and reused by another only with a fresh address and class
+check.
+
+**Invariant R.** A non-empty RAS entry names a live call-block word keyed
+for `rva`; every use checks `rva == loaded T`, the word's current owner and
+SIMD class, and the current translation generation. Death clears the owning
+CPU's ring before word reuse. Generation changes unlink words and tables
+before the next launch. Address equality alone never implies a hit.
+
+### Exit and fuel state machine
+
+The CPU owns the transition from an emitted edge to a dispatcher decision.
+There are three distinct states: **miss before tail** (no decrement, no
+chained site; resolver executes the instruction), **refused after decrement**
+(the edge was not taken; `finish_chain` subtracts that one refused edge), and
+**taken edge** (successor prologue records its owner; the edge retires once).
+A separate pending table-link request carries the resolved target and bank;
+it is never encoded as a nonzero `chain_site`. The request is fulfilled only
+after the resolver has completed and the dispatcher validates the block at
+its *actual* target. `finish_chain` receives an explicit refused-edge state,
+not `site != 0`. A cold miss after a successful direct edge therefore keeps
+the direct predecessor in the retired total and selects its exit owner. A
+refused table or RAS hit subtracts exactly its own decrement. A successful
+hit counts once. The existing first-block versus chained-owner selection
+uses this exact count; a three-case witness uses distinct final instructions
+and exact retired counts.
 
 ### 3. Indirect `JMP` and `CALL`
 
-`JMP r/m64` and `CALL r/m64` with 64-bit operand size:
+The fast path may speculate **only a RAM operand**. A register operand has
+no read side effect. For memory, the probe must establish that *every byte*
+of the eight-byte span is ordinary RAM before reading it; this includes both
+pages of a split operand. If either part may be MMIO, the emitted path exits
+before touching the device and lets the existing `read_guest_bytes` resolver
+perform the one authoritative read, fault and timer/device effect. A
+single-page xAPIC load must likewise never call `lapic_mmio_read` once and
+then reread on a miss. A RAM-only miss may reread in the resolver: if another
+actor changes the operand, the resolver's value is authoritative and only
+that value may populate a table record. The test compares memory-indirect
+CALL and JMP against the opt-out for split RAM, split RAM/MMIO and xAPIC
+operands, including device read counts and fault order.
 
-1. Compute `T` (a register read, or a load through the soft-TLB probe for a
-   memory operand; a fault takes the cold path with nothing committed).
-2. Probe the target table. On a miss, exit `EXIT_REASON_CFLOW` with nothing
-   committed (today's path).
-3. On a hit, `CALL` first does the inline return-address store (fault-precise
-   as in #3888) and the RAS push. Then store `RIP = T` and run the
-   fuel/attention tail to `entry`.
-
-A tag match implies `T` is a canonical block start, so the hit path needs no
-canonical check: a non-canonical `T` always misses and `resolve_cflow`
-raises `#GP` with RSP unchanged, as today. When the dispatcher resolves an
-indirect `CALL` on a miss, it pushes the RAS entry itself, so the matching
-return can still hit.
+A hit with a validated canonical target commits the indirect JMP. For CALL,
+its return-address store must complete before RSP, RIP or a RAS push changes;
+a faulting store leaves all three unchanged. The tail then handles fuel and
+attention exactly once. A miss or noncanonical target exits before any
+commit and lets `resolve_cflow` decide. Dispatcher-side RAS admission after
+a resolved CALL checks canonical `return_va` and successful push. A resolver
+miss never assumes the speculative memory value remains current.
 
 A per-site inline cache (one tagged record per site, probed first) is the
 rejected alternative for now: CPython's evaluation loop dispatches through a
@@ -258,23 +314,28 @@ exit to the dispatcher.
 
 ### Stack switches, signals, `longjmp`, exceptions
 
-The RAS is a hint keyed by the loaded target, so an unbalanced stack costs
-misses, never a wrong branch:
+The RAS is a hint. An unbalanced stack may hit or miss. Safety follows from
+the loaded address, live word ownership, compatible launch class and current
+translation validity:
 
 - **`longjmp`, C++ and Python unwinding, Go `gogo`:** the target is reached
   by `JMP r64` (table) after RSP is reloaded. Later returns pop entries for
-  frames that no longer exist; `rva != T`, so they fall to the table. No
-  resynchronisation is attempted; the census counts mismatches.
+  frames that no longer exist; `rva != T` usually falls to the table. An
+  equal address is safe only under Invariant R. No resynchronisation is
+  attempted; the census counts mismatches.
 - **Stack switched under the predictor** (guest thread switch in the
   Carrick kernel, `swapcontext`, goroutine switch, a return address
   rewritten on the stack): the comparison is against the value actually
-  loaded from the current `[RSP]`, so a rewritten or switched stack misses.
+  loaded from the current `[RSP]`, so a different address misses. An equal
+  address still obeys Invariant R.
 - **Signals:** delivery and `rt_sigreturn` run in Carrick's guest kernel and
   leave through `IRETQ`, a sensitive exit. The handler's `RET` to
-  `sa_restorer` misses the RAS (no matching call) and resolves through the
-  table or the resolver.
+  `sa_restorer` may match a stale prediction by address, but still obeys
+  Invariant R. A signal/restorer plus `rt_sigreturn` differential checks
+  restored RSP, RIP and XMM state.
 - **Deep recursion beyond 256 frames:** the ring wraps and overwrites the
-  oldest entries; the deep returns miss and take the table.
+  oldest entries; the deep returns may miss and take the table. An equal
+  surviving entry still obeys Invariant R.
 - **CET shadow stacks:** the soft x86 CPU profile does not advertise CET;
   slice 3 adds an assertion that `CPUID.(7,0):ECX[7]` is clear, so a future
   profile that sets it must revisit `RET`.
@@ -289,9 +350,13 @@ misses, never a wrong branch:
 - The successor reached is the block keyed at `T` under the current
   generation (Invariants T and R), which is the block the dispatcher would
   have found and validated.
-- Faults happen before any commit and from the same probes and cold paths as
-  inline `POP`/`CALL`. A non-canonical `T` never hits.
-- A miss exits with nothing committed, to the unchanged resolver.
+- Operand and call-push faults happen before their architectural commit, using
+  the existing checked paths. A target instruction-fetch fault occurs after
+  `RET` has committed the pop (including `imm16`) and RIP, as in the resolver.
+  A non-canonical `T` never hits.
+- A RAM-only speculative miss exits with nothing committed and no device
+  effects. MMIO or uncertain spans exit before any read. The unchanged
+  resolver supplies the authoritative target and fault order.
 - Retired-block accounting, timer polling and interrupt latency are those of
   direct chaining: one fuel per edge, the attention check per edge, the
   chained-entry prologue's block start for the exit's owner.
@@ -305,17 +370,26 @@ misses, never a wrong branch:
 `ras_hits`, `ras_misses`, `table_hits`, `table_misses`. On A64:
 `table_hits`/`table_misses` from the shared table.
 
-**Rows.** CPython compute (json + re loop), `python3 -c "import abc,json,re,decimal,collections,asyncio"`,
-`cpython-fnmatch`, `gofmt -l` over fmt/strings/bytes, `go version`; the
-#3935 commands with `CARRICK_SOFT_CENSUS=<file>`.
+**Rows.** CPython compute (json + re loop),
+`python3 -c "import abc,json,re,decimal,collections,asyncio"`,
+`cpython-fnmatch`, **`cpython-getpass`**, `gofmt -l` over
+fmt/strings/bytes, and `go version`. Run the matching native Docker rows on
+the same host, sequentially rather than concurrently with Carrick. Publish
+wall times, pass populations and Carrick/Docker ratios; the original
+#3863 rows were 123x and 225x, so dispatch share alone is not acceptance.
 
-**A/B.** Paired and interleaved on one host: base, head, base, head, 5
-pairs per row, the same binary for both halves with `CARRICK_SOFT_JIT_CHAIN=0`
-as the A64 control and a new exact `CARRICK_SOFT_JIT_INDIRECT=0` for the x86
-change alone (base = head binary with the opt-out, so only the mechanism
-differs; a separate main-binary pair confirms the opt-out matches main).
-Under `CARRICK_ALLOW_LOAD=1` for the correctness rows; the timed pairs on an
-otherwise idle worker VM, stated as "suggests" if not interleaved.
+**A/B.** Pair and interleave base/head for five pairs per row on one host;
+record raw timings and head SHA. The x86 mechanism control is the new exact
+`CARRICK_SOFT_JIT_INDIRECT=0`, with chaining still enabled. Existing
+`CARRICK_SOFT_JIT_CHAIN=0` turns off all x86 chaining. For A64, use its
+actual existing `CARRICK_SOFT_AARCH64_CHAIN=0` for an all-chain control; the
+x86 setting does not affect it. The table move itself is a before/after A64
+differential, with the same chain setting on both sides. A separate x86
+**table-only** control disables RAS while retaining table probes, to measure
+the RAS contribution in slice 5. Instrumented census runs are separate from
+wall-time pairs. Correctness under load uses `CARRICK_ALLOW_LOAD=1`; any
+performance result without paired same-host Docker denominators only
+*suggests* improvement.
 
 **Expected.** On CPython compute, `cflow_resolutions` from 16 % of blocks to
 under 2 % and dispatches from 22 % to under 8 %; dispatcher host share from
@@ -334,21 +408,35 @@ witness direct chaining) and `carrick run --vcpu soft` for the CLI rows
 runs with `CARRICK_SOFT_JIT_INDIRECT=0` and asserts identical architectural
 state and retired-block counts.
 
-| Claim | Witness (red first) | Mutant that must turn it red |
+| Claim | Production-entry witness (red first) | Mutant that must turn it red |
 |---|---|---|
-| a return to a rewritten address goes to the new address | call `f`; `f` stores `L2` over its own return slot and returns; assert RIP reaches `L2`, the RAS hit counter did not move for that return | trust the RAS (skip `rva == T`) → runs `L1` |
-| a stack switched under the predictor is followed | call `f`; `f` loads RSP from a second stack whose top holds `L3` and returns; then 1,000 returns on the original stack | take the RAS `rva` as the target without loading `[RSP]` → returns to the first stack's caller |
-| `longjmp` across frames then returns | 3 nested calls, `JMP r64` to a saved context two frames up, then returns; state equals opt-out run | skip the table's tag compare → wrong block |
-| self-modifying code at a cached target | indirect `JMP rax` to `T` until linked in the table (`table_hits > 0`); rewrite `T` from the same CPU; jump again; the new code runs. Second form: a peer vCPU writes `T`, the first runs `CPUID` then jumps | drop the target table from `unlink_all_chains` → old code runs |
-| unmap / `mprotect` of a linked target | link a `RET` target; `munmap` (CLI) or `INVLPG`+PTE clear (SoftMachine) its page; return faults at `T` with RSP unchanged | drop the table unlink on a `flush_generation` move → runs the stale block |
-| a dead call block cannot misdirect a return | resident-block budget at its minimum: call, evict the call block, refill its words with another call site, return | do not clear the RAS on return-word release → runs the other site's continuation |
-| non-canonical `RET`/`JMP r64` target raises `#GP` with RSP unchanged (negative) | `[RSP] = 0x8000_0000_0000_0000`, `RET`; `JMP` to the same | commit RSP before the probe → RSP moved |
-| a faulting `RET` load leaves RSP and RIP | RSP on an unmapped page | commit before load → RSP moved |
-| a target of 0 never hits an empty record (negative) | `JMP` to a mapped block at VA 0 at CPL0 with an empty table: dispatcher path, correct block | drop the empty-entry check → jumps to address 0 of the host |
-| kick and interrupt end a hot return loop | a recursion loop at chain fuel `u64::MAX`; kick and inject from a second thread (as `:3394`) | skip the attention check on the RAS/table tail → hangs to the test bound |
-| accounting equal on and off | recursion and `JMP r64` loop: retired blocks, `IA32_TSC`-visible counters and output equal with the opt-out | count a table edge twice → unequal |
-| SIMD bank split | integer `RET` into a vector block and back | one bank for both → vector state lost |
-| A64 behaviour unchanged by the move | `boot_probe.rs::indirect_call_and_direct_back_edge_share_a_resident_chain`, `::guest_store_unlinks_a_chained_to_code_frame` on hosted arm64 | per-frame unlink a no-op → red |
+| rewritten return slot selects the loaded target | warm a call-site word for L1; rewrite `[RSP]` to distinct L2 and RET; assert L2 and RAS-miss count | omit `rva == T` |
+| switched stack remains safe | switch RSP to a stack with distinct L3; run returns; compare exact state with opt-out | use predicted address without loading stack |
+| collision checks full tag | train two distinct targets with the same x86 table index, then `longjmp` across frames and branch to each; assert both distinct results | omit the full-width tag compare |
+| scalar/SIMD reuse is safe | warm one call-site return word via a SIMD return, then execute a scalar return to the same PC and back; assert the continuation's XMM value and exact launch class, reverse the order too | omit the per-use class check |
+| parked context cannot carry predictor authority | park CPU A, exchange its context with CPU B, evict A's call block and reuse its word, resume both; assert no foreign-word hit and exact result | put RAS in exchangeable context or omit clear-before-reuse |
+| cold miss, refused hit, taken hit account exactly | after a successful direct chained edge, execute a cold indirect miss, a fuel-refused warm hit, then a taken hit in separate runs; distinct exit instructions, exact owner and retired counts | encode pending table link as `chain_site` or subtract on miss |
+| resolver value owns a changed operand | change a RAM indirect operand between speculative read and resolver read; assert the resolver's target is linked and subsequent execution reaches it | link speculative T |
+| MMIO read happens once | single-page xAPIC operand and split RAM/MMIO operand for JMP/CALL; compare device events, timer state and result with opt-out | allow speculative device read before resolver |
+| split RAM and faulting call push preserve ordering | split RAM operand works; separately make CALL return-address store fault; assert RIP, RSP and RAS unchanged | update RSP or push RAS before store |
+| same-CPU and peer code writes invalidate | warm table hit, write code at T on same CPU; separately peer writes and first CPU executes CPUID before reentry; new code runs | omit code-epoch unlink at that site |
+| table invalidation after mapping changes | warm **table** hit with no RAS entry; same-VA remap to different code, remove execute permission, and root/exec replacement; each observes new code or fetch fault | remove each corresponding table unlink separately |
+| return-word invalidation after mapping changes | warm **RAS-word** hit, then repeat same-VA remap, execute removal and root/exec replacement; each observes new code or fetch fault | remove each word unlink separately |
+| target fetch fault follows committed RET | warm return target, remove its execute permission; RET and RET imm16 each fault at T with RSP advanced by 8 or 8+imm16 | restore old RSP at target-fetch fault |
+| noncanonical target and faulting load do not commit | noncanonical `[RSP]` and unmapped stack load; assert `#GP` or page fault with original RSP/RIP | commit before validation/load |
+| target zero is not an empty-table hit | jump to mapped VA 0 with empty table, assert resolver path and result | omit nonzero-entry check |
+| canonical dispatcher push only | resolver CALL with noncanonical return VA leaves RAS unchanged; later return cannot hit it | omit dispatcher canonical check |
+| word exhaustion degrades to resolver | fill slots before replacement emission; execute call/return through production entry with correct result and no allocation failure | require a word or reuse a live one |
+| attention and fuel cut every hot edge | warm return and table loops with known pending kick/interrupt; assert next-edge stop and exact retired bound directly, not just eventual completion | omit the relevant edge's attention check or decrement |
+| A64 table move preserves ownership | hosted A64 multi-block run with distinct exit indices, collision, no-edge sentinel, both SIMD banks and per-frame unlink; compare owner, exit and result before/after move | omit `CHAIN_LAST` lookup, tag check or per-frame unlink, one site at a time |
+| signal return is architectural | handler/restorer and `rt_sigreturn` with restored RSP/RIP/XMM; compare opt-out | use RAS address without ownership/class check |
+
+Every named site above is mutated separately, including each invalidation
+trigger and the RAS/table tails. A green run on main or with the production
+site deleted is not evidence; slices add a discriminating production-entry
+fixture before claiming that row. The A64 migration ports the existing
+`LinkBank` tests into `carrick-softmmu` and keeps only true emitted-code and
+host-runner tests in A64. Both ISAs run their production-entry witnesses.
 
 **Cost witness.** A census share gate: `carrick debug soft-census` gains
 `--max-work-share <counter>=<pct>` (share of `blocks`), and a unit-sized
@@ -356,8 +444,12 @@ fixture (recursive `fib` with an indirect call per level, and a `switch`
 through `JMP [table]`) runs under `carrick run --vcpu soft` with
 `cflow_resolutions ≤ 1 %` and `dispatches ≤ 5 %` of blocks. It is red on
 main (about 50 % and 50 %). Mutant: emit `RET` as a resolver exit → red.
-The suite workflow patch from #3946 gains the CPython-compute gate once the
-A/B shows the expected shares.
+Slice 1 records the fixture and census row **report-only** while no
+implementation can satisfy them. The first slice that makes each bound green
+changes that bound to enforcing in the same PR, with its own red then green
+run; no green row remains report-only. The CPython rows receive enforcing
+bounds only after paired measurements establish a defensible ceiling and
+headroom.
 
 Load: the kick, interrupt and peer-write witnesses run 10 of 10 under
 `CARRICK_ALLOW_LOAD=1` before review.
@@ -377,11 +469,12 @@ Each is one PR against `main`, `Seam: C2`, "Part of #3863".
    is the only table soft x86 will use. Witnessed on hosted arm64.
 3. **x86 `RET` through the RAS and the table.** Direct calls push; returns
    probe. The correctness rows for returns, the dead-call-block row, the
-   kick row, `CARRICK_SOFT_JIT_INDIRECT=0`. The cost fixture's return half
-   goes green.
+   kick row, `CARRICK_SOFT_JIT_INDIRECT=0`. Any return-specific cost bound
+   that turns green becomes enforcing here, with red and green evidence.
 4. **x86 `JMP r/m64` and `CALL r/m64` through the table.** Indirect calls
    push; the dispatcher pushes on a resolver call. The `longjmp`, SMC, unmap
-   and `switch` rows. The cost gate goes fully green and becomes enforcing.
+   and `switch` rows. Each remaining cost bound becomes enforcing here when
+   it first turns green, with red and green evidence.
 5. **Measure and decide the RAS.** The paired A/B on the rows above. If the
    RAS does not beat the table alone, delete it; if it does and A64's 64
    records collide on the same rows, port the RAS to A64 through the shared
