@@ -925,14 +925,25 @@ impl IdleRootExit {
 #[derive(Debug)]
 pub(crate) struct SettledIdleSlot(());
 
+/// A stopped carrier's authenticated physical idle slot. The carrier keeps
+/// the guest execution lease and retained zone alive for this projection.
+pub(crate) trait RetainedIdleSlot {
+    fn proof_words(
+        &self,
+    ) -> (
+        carrick_el1_abi::SlotId,
+        Option<carrick_el1_abi::RecordId>,
+        u64,
+    );
+    fn owe_reentry_kick(&self) -> Result<(), TrapError>;
+}
+
 /// The stopped seat's authority for one shared idle proof decision.
 pub(crate) enum IdleProofSource<'seat> {
     /// The process-global ARM zone, authenticated by the seat's slot binding.
     Zone(carrick_el1_abi::SlotId),
-    /// The physical CPL0 peer and its retained carrier zone are tied to the
-    /// stopped CPU lease for this borrow.
-    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    Cpl0(carrick_x86_cpl0_host::cpl0_boot::StoppedIdleZone<'seat>),
+    /// A physical peer's retained zone, tied to its stopped CPU lease.
+    Retained(Box<dyn RetainedIdleSlot + 'seat>),
     /// No authenticated zone exposure was supplied by this seat.
     Unexposed(std::marker::PhantomData<&'seat ()>),
 }
@@ -979,8 +990,7 @@ impl SettledIdleSlot {
             IdleProofSource::Zone(slot) => Self::admit(Some(slot))
                 .map(GuestIdleExit::Idle)
                 .map_err(TrapError::from),
-            #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-            IdleProofSource::Cpl0(zone) => {
+            IdleProofSource::Retained(zone) => {
                 let (slot, current, installed) = zone.proof_words();
                 let admitted = Self::admit_words(slot, current, installed);
                 #[cfg(feature = "carrier-pool-test-control")]
