@@ -2612,6 +2612,8 @@ impl NativeServiceCapacityFixture {
         ));
         assert!(entry.take_handoff_receipt().is_some());
         assert!(fixture.zone.slot(fixture.slot).current().is_none());
+        let _ = fixture.zone.release_space(fixture.slot);
+        assert_eq!(fixture.zone.installed_space(fixture.slot), 0);
         if self.hold_notice {
             self.parked_count += 1;
             return Some(self.parked_count);
@@ -2643,6 +2645,23 @@ impl NativeServiceCapacityFixture {
         } else {
             self.pending.len()
         }
+    }
+
+    /// Stopped occupancy words of this fixture's retained zone slot, for the
+    /// shared executor's `SettledIdleSlot::admit_source` proof issuer.
+    pub fn idle_proof_words(
+        &self,
+    ) -> (
+        carrick_el1_abi::SlotId,
+        Option<carrick_el1_abi::RecordId>,
+        u64,
+    ) {
+        let fixture = &self.fixture;
+        (
+            fixture.slot,
+            fixture.zone.slot(fixture.slot).current(),
+            fixture.zone.installed_space(fixture.slot),
+        )
     }
 
     pub fn acknowledge_contended_and_retire(&mut self) {
