@@ -1236,6 +1236,34 @@ fn soft_run_dropped_vcpu_writes_its_slow_path_census() {
     let retired = work("retired_instructions");
     let exits = work("memory_exits");
     assert!(retired > 0 && exits > 0, "{text}");
+    // #3863 slice 1: shared chaining/target-table work counters are emitted on
+    // soft A64 alongside the existing work counters.
+    for required in [
+        "table_hits",
+        "table_misses",
+        "links_written",
+        "link_drops",
+        "link_drops{code}",
+        "link_drops{tlb}",
+        "link_drops{mode}",
+    ] {
+        assert!(
+            records
+                .iter()
+                .any(|r| matches!(r.entry, RecordEntry::Work { name, .. } if name == required)),
+            "missing shared work counter {required}: {text}"
+        );
+    }
+    assert!(work("table_hits") > 0, "expected A64 table hits: {text}");
+    assert!(
+        work("table_misses") > 0,
+        "expected A64 table misses: {text}"
+    );
+    assert!(
+        work("links_written") > 0,
+        "expected A64 links_written: {text}"
+    );
+    assert!(work("link_drops") > 0, "expected A64 link_drops: {text}");
     // The census counts exactly the exits the work counters do.
     let classes: u64 = records
         .iter()

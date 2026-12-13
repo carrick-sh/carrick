@@ -134,20 +134,28 @@ impl LinkBank {
         }
     }
 
-    fn link(&mut self, pc: u64, entry: usize, resident: &Arc<ResidentBlock<HostCode>>) {
+    fn link(&mut self, pc: u64, entry: usize, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
         let index = frame::chain_slot(pc);
         if self.owners[index]
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, resident))
         {
-            return;
+            return false;
         }
         self.native[index] = NativeLink { pc, entry };
         self.owners[index] = Some(Arc::clone(resident));
+        true
     }
 
-    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) {
+    fn contains(&self, pc: u64) -> bool {
+        let slot = self.native[frame::chain_slot(pc)];
+        slot.pc == pc && slot.entry != 0
+    }
+
+    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
+        let mut removed = false;
         if frame.is_none() {
+            removed = self.owners.iter().any(Option::is_some);
             self.native.fill(NativeLink::default());
             self.owners.fill(None);
         } else {
@@ -158,9 +166,11 @@ impl LinkBank {
                 {
                     *link = NativeLink::default();
                     *owner = None;
+                    removed = true;
                 }
             }
         }
+        removed
     }
 }
 
@@ -313,18 +323,22 @@ impl ExecuteBlock for HostBlockRunner {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    fn link_block(&mut self, resident: &Arc<ResidentBlock<HostCode>>) {
+    fn link_block(&mut self, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
         let (_, code) = resident.prepared();
         if let Some((pc, entry)) = code.linked {
-            self.links[usize::from(code.simd)].link(pc.0, entry, resident);
+            self.links[usize::from(code.simd)].link(pc.0, entry, resident)
+        } else {
+            false
         }
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) {
+    fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
+        let mut removed = false;
         for bank in self.links.as_mut() {
-            bank.unlink(frame);
+            removed |= bank.unlink(frame);
         }
+        removed
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -378,24 +392,24 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn execute_with_memory(
         &mut self,
-        _block: &TranslatedBlock,
+        block: &TranslatedBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
     ) -> Result<usize, HostError> {
-        Ok(self.launch(code, cpu, memory, None).exit)
+        Ok(self.launch(block, code, cpu, memory, None).exit)
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn execute_chain(
         &mut self,
-        _block: &TranslatedBlock,
+        block: &TranslatedBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         memory: BlockMemory<'_>,
         budget: ChainBudget<'_>,
     ) -> Result<ChainExit<HostCode>, HostError> {
-        Ok(self.launch(code, cpu, memory, Some(budget)))
+        Ok(self.launch(block, code, cpu, memory, Some(budget)))
     }
 
     #[cfg(not(all(target_arch = "aarch64", target_os = "linux")))]
@@ -414,6 +428,7 @@ impl HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn launch(
         &mut self,
+        block: &TranslatedBlock,
         code: &HostCode,
         cpu: &mut CpuState,
         mut memory: BlockMemory<'_>,
@@ -472,15 +487,26 @@ impl HostBlockRunner {
         if budget.is_some() {
             let last = bank
                 .owners
-                .get(slots[frame::CHAIN_LAST as usize / 8] as usize);
+                .get(slots[frame::CHAIN_LAST as usize / 8] as usize)
+                .and_then(Clone::clone);
+            let target = slots[frame::CHAIN_TARGET as usize / 8];
+            let final_block = last.as_ref().map_or(block, |last| last.prepared().0);
+            let table_miss = matches!(
+                final_block.exits().get(index as usize),
+                Some(
+                    carrick_softcpu_aarch64::translate::BlockExit::Continue(_)
+                        | carrick_softcpu_aarch64::translate::BlockExit::Indirect
+                )
+            ) && !bank.contains(target);
             slots[frame::CHAIN_TABLE as usize / 8] = 0;
             slots[frame::CHAIN_PENDING as usize / 8] = 0;
             ChainExit {
                 exit: index as usize,
-                last: last.and_then(Clone::clone),
+                last,
                 preceding_blocks: remaining - slots[frame::CHAIN_REMAINING as usize / 8],
                 preceding_instructions: slots[frame::CHAIN_RETIRED as usize / 8],
-                indirect_target: ProgramCounter(slots[frame::CHAIN_TARGET as usize / 8]),
+                indirect_target: ProgramCounter(target),
+                table_miss,
             }
         } else {
             ChainExit::single(index as usize, cpu.pc)

@@ -529,3 +529,270 @@ fn two_soft_vcpus_agree_on_clock_monotonic_matching_native() {
     let witness = &json["report"]["execution_witness"];
     assert_eq!(witness["backend"], "soft-x86-cpl0", "report: {json}");
 }
+
+struct SoftCostRowSpec<'a> {
+    name: &'a str,
+    define: &'a str,
+    iterations: Option<u64>,
+    extra_defines: &'a [&'a str],
+    gate_args: &'a [&'a str],
+    expected_red: bool,
+}
+
+fn run_soft_cost_row(
+    cli: &std::path::Path,
+    home: &std::path::Path,
+    dir: &std::path::Path,
+    spec: &SoftCostRowSpec<'_>,
+) -> serde_json::Value {
+    let elf = dir.join(spec.name);
+    let mut flags = vec![
+        "-O1".to_owned(),
+        "-fno-stack-protector".to_owned(),
+        "-fno-asynchronous-unwind-tables".to_owned(),
+        format!("-D{}", spec.define),
+    ];
+    if let Some(n) = spec.iterations {
+        flags.push(format!("-DN={n}"));
+    }
+    for def in spec.extra_defines {
+        flags.push((*def).to_owned());
+    }
+    let flag_refs: Vec<&str> = flags.iter().map(String::as_str).collect();
+    compile_fixture("x86_soft_cost_rows.c", &elf, &flag_refs);
+
+    let native = Command::new(&elf)
+        .timeout(Duration::from_secs(30))
+        .output()
+        .unwrap_or_else(|e| panic!("run native {} oracle: {e}", spec.name));
+    assert_eq!(
+        native.status.code(),
+        Some(7),
+        "{} native oracle exited {:?}; stderr: {}",
+        spec.name,
+        native.status,
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let census = dir.join(format!("{}.records", spec.name));
+    let run = Command::new(cli)
+        .current_dir(dir)
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env_remove("CARRICK_VCPU")
+        .timeout(Duration::from_secs(180))
+        .env("CARRICK_HOME", home)
+        .env("CARRICK_RUN_ID", format!("x86-soft-cost-{}", spec.name))
+        .env("CARRICK_SOFT_CENSUS", &census)
+        .args([
+            "run",
+            "--platform",
+            "linux/amd64",
+            "--vcpu",
+            "soft",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/hello:ro", elf.display()),
+            "x86-soft-hello:latest",
+        ])
+        .output()
+        .unwrap_or_else(|e| panic!("run {} under carrick --vcpu soft: {e}", spec.name));
+    assert_eq!(
+        run.status.code(),
+        Some(7),
+        "{} soft run exited {:?}; stdout: {}; stderr: {}",
+        spec.name,
+        run.status,
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let report_only = Command::new(cli)
+        .timeout(Duration::from_secs(10))
+        .args(["debug", "soft-census", "--report-only"])
+        .args(spec.gate_args)
+        .arg(&census)
+        .output()
+        .unwrap_or_else(|e| panic!("run report-only soft-census for {}: {e}", spec.name));
+    assert!(
+        report_only.status.success(),
+        "{} report-only soft-census failed: {}",
+        spec.name,
+        String::from_utf8_lossy(&report_only.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&report_only.stdout)
+        .unwrap_or_else(|e| panic!("parse soft-census JSON for {}: {e}", spec.name));
+    assert_eq!(report["isas"][0]["isa"], "x86", "{report}");
+    assert_eq!(report["gate"]["mode"], "report_only", "{report}");
+
+    if spec.expected_red {
+        assert_eq!(
+            report["gate"]["verdict"], "red",
+            "{} must be red in report-only mode on main: {report}",
+            spec.name
+        );
+        let enforcing = Command::new(cli)
+            .timeout(Duration::from_secs(10))
+            .args(["debug", "soft-census"])
+            .args(spec.gate_args)
+            .arg(&census)
+            .output()
+            .unwrap_or_else(|e| panic!("run enforcing soft-census for {}: {e}", spec.name));
+        assert!(
+            !enforcing.status.success(),
+            "{} enforcing soft-census must reject the red row: stdout={} stderr={}",
+            spec.name,
+            String::from_utf8_lossy(&enforcing.stdout),
+            String::from_utf8_lossy(&enforcing.stderr)
+        );
+    } else {
+        assert_eq!(
+            report["gate"]["verdict"], "green",
+            "{} has no bound claim and should report green: {report}",
+            spec.name
+        );
+    }
+    report
+}
+
+/// #3863 slice 1 (Seam C2): the red cost fixture rows from
+/// `docs/design/soft-x86-indirect-branch.md` run through production
+/// `carrick run --vcpu soft` with `CARRICK_SOFT_CENSUS`, prove their loop
+/// ran via oracle exit status 7, and report red through `carrick debug
+/// soft-census --report-only` without failing CI until slices 3–5 enforce
+/// each bound.
+#[test]
+fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, empty_image_archive()).unwrap();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let home = dir.path().join("home");
+    let load = Command::new(&cli)
+        .timeout(Duration::from_secs(10))
+        .env("CARRICK_HOME", &home)
+        .args(["load", "--input", archive.to_str().unwrap()])
+        .output()
+        .expect("load local image");
+    assert!(
+        load.status.success(),
+        "load stderr: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+
+    let specs = [
+        SoftCostRowSpec {
+            name: "fib-switch",
+            define: "ROW_FIB_SWITCH",
+            iterations: None,
+            extra_defines: &[],
+            gate_args: &[
+                "--max-work-share",
+                "cflow_resolutions=1",
+                "--max-work-share",
+                "dispatches=5",
+            ],
+            expected_red: true,
+        },
+        SoftCostRowSpec {
+            name: "syscall-loop",
+            define: "ROW_SYSCALL",
+            iterations: Some(100_000),
+            extra_defines: &[],
+            gate_args: &[
+                "--max-work-count",
+                "link_drops=100",
+                "--max-work-count",
+                "links_written=2000",
+                "--max-work-share",
+                "cflow_resolutions=1",
+            ],
+            expected_red: true,
+        },
+        SoftCostRowSpec {
+            name: "fault-loop",
+            define: "ROW_FAULT",
+            iterations: Some(10_000),
+            extra_defines: &["-DREQUIRE_RF"],
+            gate_args: &[
+                "--max-work-count",
+                "link_drops=100",
+                "--max-work-count",
+                "links_written=2000",
+                "--max-work-share",
+                "cflow_resolutions=1",
+            ],
+            expected_red: true,
+        },
+        SoftCostRowSpec {
+            name: "timer-loop",
+            define: "ROW_TIMER",
+            iterations: Some(10_000),
+            extra_defines: &[],
+            gate_args: &[
+                "--max-work-count",
+                "link_drops=100",
+                "--max-work-count",
+                "links_written=2000",
+            ],
+            expected_red: true,
+        },
+        SoftCostRowSpec {
+            name: "idle-loop",
+            define: "ROW_IDLE",
+            iterations: Some(10_000),
+            extra_defines: &[],
+            gate_args: &["--max-work-count", "link_drops-link_drops{tlb}=100"],
+            expected_red: true,
+        },
+        SoftCostRowSpec {
+            name: "demand-fault-loop",
+            define: "ROW_DEMAND_FAULT",
+            iterations: Some(1_024),
+            extra_defines: &[],
+            gate_args: &[],
+            expected_red: false,
+        },
+    ];
+
+    for spec in &specs {
+        let report = run_soft_cost_row(&cli, &home, dir.path(), spec);
+        let work = &report["isas"][0]["work"];
+        let count = |k: &str| {
+            work[k]
+                .as_u64()
+                .unwrap_or_else(|| panic!("{} missing work counter {k}: {report}", spec.name))
+        };
+        assert!(count("blocks") > 0, "{}: {report}", spec.name);
+        match spec.name {
+            "fib-switch" => {
+                assert!(count("cflow_returns") > 10_000, "{report}");
+                assert!(count("cflow_indirect_calls") > 10_000, "{report}");
+                assert!(count("cflow_indirect_jumps") >= 20_000, "{report}");
+            }
+            "syscall-loop" => {
+                assert!(count("link_drops") >= 200_000, "{report}");
+                assert!(count("link_drops{mode}") >= 200_000, "{report}");
+                assert!(count("link_drops{tlb}") < 100, "{report}");
+            }
+            "fault-loop" => {
+                assert!(count("link_drops") >= 140_000, "{report}");
+                assert!(count("stepping_launches") >= 20_000, "{report}");
+            }
+            "timer-loop" => {
+                assert!(count("link_drops") >= 100_000, "{report}");
+                assert!(count("link_drops{mode}") >= 100_000, "{report}");
+            }
+            "idle-loop" => {
+                assert!(count("link_drops{tlb}") >= 50_000, "{report}");
+                assert!(count("link_drops{mode}") >= 150_000, "{report}");
+                assert!(count("link_drops{step}") >= 50_000, "{report}");
+                assert!(count("stepping_launches") >= 50_000, "{report}");
+            }
+            "demand-fault-loop" => {
+                assert!(count("link_drops") > 0, "{report}");
+            }
+            other => panic!("unexpected row {other}"),
+        }
+    }
+}

@@ -23,7 +23,9 @@ use carrick_softmmu::block_cache::{
     BlockCache, CodeBytes, CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
-use carrick_softmmu::slow_path::{Privilege, SlowPathCensus, SlowPathClass};
+use carrick_softmmu::slow_path::{
+    ChainWorkCounters, LinkDropCause, Privilege, SlowPathCensus, SlowPathClass,
+};
 use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -242,6 +244,10 @@ pub struct ChainExit<C> {
     pub preceding_blocks: u64,
     pub preceding_instructions: u64,
     pub indirect_target: ProgramCounter,
+    /// Whether the final block left `chain_tail` because the target table missed
+    /// (tag mismatch or empty slot), rather than budget exhaustion, a pending
+    /// request, or a handler exit.
+    pub table_miss: bool,
 }
 
 impl<C> ChainExit<C> {
@@ -252,6 +258,7 @@ impl<C> ChainExit<C> {
             preceding_blocks: 0,
             preceding_instructions: 0,
             indirect_target: pc,
+            table_miss: false,
         }
     }
 }
@@ -293,10 +300,16 @@ pub trait ExecuteBlock {
 
     /// The dispatcher admits links only after checking the current execute
     /// translation and code generation. All admitted links share one regime.
-    fn link_block(&mut self, _resident: &Arc<ResidentBlock<Self::Code>>) {}
+    /// Returns `true` when a new or updated link record was written.
+    fn link_block(&mut self, _resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
+        false
+    }
 
     /// Revoke links to a frame, or all links at a regime or TLBI boundary.
-    fn unlink(&mut self, _frame: Option<FrameGpa>) {}
+    /// Returns `true` when at least one occupied link record was removed.
+    fn unlink(&mut self, _frame: Option<FrameGpa>) -> bool {
+        false
+    }
 
     fn execute_chain(
         &mut self,
@@ -382,6 +395,8 @@ pub struct RunWork {
     pub code_flushes: u64,
     /// Stage-1 TLB invalidations taken (`TLBI` events).
     pub tlb_invalidations: u64,
+    /// Shared target-table and chaining counters (#3863).
+    pub chain: ChainWorkCounters,
 }
 
 impl RunWork {
@@ -397,6 +412,7 @@ impl RunWork {
             memory_exits,
             code_flushes,
             tlb_invalidations,
+            chain,
         } = other;
         self.retired_instructions = self
             .retired_instructions
@@ -409,6 +425,7 @@ impl RunWork {
         self.memory_exits = self.memory_exits.saturating_add(memory_exits);
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
+        self.chain.accumulate(chain);
     }
 }
 
@@ -943,12 +960,12 @@ fn run_inner<X: ExecuteBlock>(
     let retain_blocks = executor.retain_blocks();
     let retain_stage1 = executor.retain_stage1() && memory.stage1_is_local();
     let chaining = retain_blocks && retain_stage1 && executor.chain_blocks();
-    let mut chain_regime = None;
-    if chaining {
-        executor.unlink(None);
-    }
     let mut blocks = 0;
     let mut work = RunWork::default();
+    let mut chain_regime = None;
+    if chaining && executor.unlink(None) {
+        work.chain.record_link_drop(None);
+    }
     let memory = &mut MeasuredMemory {
         retain_stage1,
         inner: memory,
@@ -1045,8 +1062,9 @@ fn run_inner<X: ExecuteBlock>(
             if chain_regime
                 .replace(regime)
                 .is_some_and(|previous| previous != regime)
+                && executor.unlink(None)
             {
-                executor.unlink(None);
+                work.chain.record_link_drop(Some(LinkDropCause::Mode));
             }
         }
         let frame = Gpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1)).to_frame_gpa();
@@ -1064,8 +1082,11 @@ fn run_inner<X: ExecuteBlock>(
             if let Some(resident) = cached.filter(|r| Some(r.identity) == code) {
                 (Some(resident), resident.prepared())
             } else {
-                if chaining && let Some(stale) = cached {
-                    executor.unlink(Some(stale.identity.frame));
+                if chaining
+                    && let Some(stale) = cached
+                    && executor.unlink(Some(stale.identity.frame))
+                {
+                    work.chain.record_link_drop(Some(LinkDropCause::Code));
                 }
                 let Ok(first) = read_word(memory, pa) else {
                     break Stop::Fetch(VirtualAddress(cpu.pc.0));
@@ -1117,8 +1138,11 @@ fn run_inner<X: ExecuteBlock>(
                     (None, (&uncached.0, &uncached.1))
                 }
             };
-        if chaining && let Some(resident) = resident {
-            executor.link_block(resident);
+        if chaining
+            && let Some(resident) = resident
+            && executor.link_block(resident)
+        {
+            work.chain.record_link_written();
         }
         work.dispatches += 1;
         // Every successor inherits these loans. The memory owner refuses
@@ -1183,6 +1207,12 @@ fn run_inner<X: ExecuteBlock>(
         }
         work.executed_blocks += result.preceding_blocks;
         work.retired_instructions += result.preceding_instructions;
+        if chain_exit {
+            work.chain.record_table_hits(result.preceding_blocks);
+            if result.table_miss {
+                work.chain.record_table_misses(1);
+            }
+        }
         let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
         let index = result.exit;
         let Some(exit) = block.exits().get(index).copied() else {
@@ -1213,10 +1243,12 @@ fn run_inner<X: ExecuteBlock>(
                 let outcome = handler::execute(cpu, monitor, memory, &i);
                 if let Some(frames) = &mut memory.code_writes {
                     for frame in frames.drain(..) {
-                        executor.unlink(Some(frame));
+                        if executor.unlink(Some(frame)) {
+                            work.chain.record_link_drop(Some(LinkDropCause::Code));
+                        }
                     }
-                    if core::mem::take(&mut memory.code_write_failed) {
-                        executor.unlink(None);
+                    if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
+                        work.chain.record_link_drop(Some(LinkDropCause::Code));
                     }
                 }
                 match outcome {
@@ -1235,15 +1267,19 @@ fn run_inner<X: ExecuteBlock>(
                             Event::Ic(_) => {
                                 work.code_flushes += 1;
                                 cache.clear();
-                                if chaining {
-                                    executor.unlink(None);
+                                if chaining && executor.unlink(None) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Code));
                                 }
                             }
-                            Event::IcFrame(frame) if chaining => executor.unlink(Some(frame)),
+                            Event::IcFrame(frame) if chaining => {
+                                if executor.unlink(Some(frame)) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Code));
+                                }
+                            }
                             Event::Tlbi(_) => {
                                 work.tlb_invalidations += 1;
-                                if chaining {
-                                    executor.unlink(None);
+                                if chaining && executor.unlink(None) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Tlb));
                                 }
                                 // One local seat. A full flush also covers every
                                 // cached 4 KiB subpage of a large stage-1 leaf.
@@ -1274,8 +1310,8 @@ fn run_inner<X: ExecuteBlock>(
             }
         }
     };
-    if chaining {
-        executor.unlink(None);
+    if chaining && executor.unlink(None) {
+        work.chain.record_link_drop(None);
     }
     if context.is_none() {
         // Without an inventory identity the code is not valid past this call.
@@ -1493,6 +1529,7 @@ mod tests {
                 memory_exits: 1,
                 code_flushes: 0,
                 tlb_invalidations: 0,
+                chain: ChainWorkCounters::default(),
             }
         );
 
@@ -2001,6 +2038,140 @@ mod tests {
             write_ptrs,
             [0, rw_addr],
             "read-only InlinePage must never yield a non-zero write pointer"
+        );
+    }
+
+    #[test]
+    fn run_controlled_accounts_chain_table_hits_misses_links_and_drop_causes() {
+        struct ChainRecording {
+            linked: std::collections::BTreeSet<u64>,
+        }
+
+        impl ExecuteBlock for ChainRecording {
+            type Error = &'static str;
+            type Code = ();
+
+            fn chain_blocks(&self) -> bool {
+                true
+            }
+
+            fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
+                self.linked.insert(resident.prepared().0.guest().start().0)
+            }
+
+            fn unlink(&mut self, _frame: Option<FrameGpa>) -> bool {
+                let had = !self.linked.is_empty();
+                self.linked.clear();
+                had
+            }
+
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &(),
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                GuestSemantics.execute(block, code, cpu)
+            }
+
+            fn execute_chain(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &(),
+                cpu: &mut CpuState,
+                _memory: BlockMemory<'_>,
+                budget: ChainBudget<'_>,
+            ) -> Result<ChainExit<()>, Self::Error> {
+                let exit = GuestSemantics.execute(block, code, cpu)?;
+                let mut out = ChainExit::single(exit, cpu.pc);
+                if let Some(crate::translate::BlockExit::Continue(target)) =
+                    block.exits().get(exit).copied()
+                {
+                    if self.linked.contains(&target.0) && budget.steps > 1 {
+                        out.preceding_blocks = 1;
+                    } else {
+                        out.table_miss = true;
+                    }
+                }
+                Ok(out)
+            }
+        }
+
+        struct LocalFlat(Flat);
+        impl GuestMemory for LocalFlat {
+            fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.read(a, bytes)
+            }
+            fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+                self.0.write(a, bytes)
+            }
+            fn stage1_is_local(&self) -> bool {
+                true
+            }
+            fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
+                Some(CodeGeneration(1))
+            }
+            fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
+                Some(CodeGeneration(1))
+            }
+        }
+
+        let mut mem = LocalFlat(Flat::default());
+        // ENTRY: b ENTRY+0x20;
+        // ENTRY+0x20: ic iallu; tlbi vmalle1; hvc #2
+        // (b +0x20 = 0x1400_0008, ic iallu = 0xd508_751f, tlbi vmalle1 = 0xd508_871f, hvc #2 = 0xd400_0042)
+        mem.0.code(ENTRY, &[0x1400_0008]);
+        mem.0
+            .code(ENTRY + 0x20, &[0xd508_751f, 0xd508_871f, 0xd400_0042]);
+
+        let mut cpu = el1();
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = ChainRecording {
+            linked: std::collections::BTreeSet::new(),
+        };
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            32,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert_eq!(report.work.chain.table_misses(), 1);
+        assert_eq!(report.work.chain.links_written(), 4);
+        assert_eq!(
+            report.work.chain.link_drops_for(LinkDropCause::Code),
+            1,
+            "IC IALLU attributes one code drop"
+        );
+        assert_eq!(
+            report.work.chain.link_drops_for(LinkDropCause::Tlb),
+            1,
+            "TLBI attributes one tlb drop"
+        );
+        assert_eq!(
+            report.work.chain.link_drops(),
+            3,
+            "IC + TLBI + end-of-run unlink"
         );
     }
 }
