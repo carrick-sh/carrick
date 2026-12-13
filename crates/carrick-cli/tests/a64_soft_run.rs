@@ -309,10 +309,29 @@ fn soft_run_bounded(
     serde_json::Value,
     Option<String>,
 ) {
+    soft_run_bounded_with_release(rootfs, command, bound, false)
+}
+
+fn soft_run_bounded_with_release(
+    rootfs: &Path,
+    command: &str,
+    bound: Duration,
+    release_after_host_wait: bool,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
     let dir = tempfile::tempdir().unwrap();
     let summary = dir.path().join("summary.json");
     let (stdout, stderr) = (dir.path().join("stdout"), dir.path().join("stderr"));
     let stall_report = dir.path().join("stall");
+    let watch = release_after_host_wait.then(|| {
+        carrick_test_support::report_watch::ReportWatch::new(&stall_report)
+            .expect("watch the root settlement report before starting the run")
+    });
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("carrick"))
         .args(["debug", "soft-run", "--rootfs"])
         .arg(rootfs)
@@ -323,11 +342,32 @@ fn soft_run_bounded(
         .arg("--stall-report")
         .arg(&stall_report)
         .args(["--", command])
-        .stdin(std::process::Stdio::null())
+        .stdin(if release_after_host_wait {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stdout(std::fs::File::create(&stdout).unwrap())
         .stderr(std::fs::File::create(&stderr).unwrap())
         .spawn()
         .expect("run carrick debug soft-run");
+    if let Some(watch) = watch {
+        if let Err(error) = watch.wait_for(
+            bound,
+            carrick_test_support::report_watch::soft_root_has_host_wait,
+        ) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("SIGKILL fixture never established the root host wait: {error}");
+        }
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("release pipe")
+            .write_all(b"K")
+            .expect("release the guest worker after the root's host wait");
+    }
     let wait = |child: &mut std::process::Child, bound: Duration| {
         let started = std::time::Instant::now();
         loop {
@@ -468,8 +508,18 @@ fn assert_terminal_status(source: &str, name: &str, expected: i32) -> serde_json
 // The runtime's typed receipt witness distinguishes signal death from exit 137.
 #[test]
 fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
-    let record =
-        assert_terminal_status("a64_terminal_owner_sigkill.c", "terminal_sigkill", 128 + 9);
+    let rootfs = fixture_rootfs("a64_terminal_owner_sigkill.c", "terminal_sigkill");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded_with_release(rootfs.path(), "/terminal_sigkill", THREAD_RUN_BOUND, true);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(128 + 9), &b"K"[..], None),
+        "SIGKILL fixture failed after the observed root wait: {record}; stderr: {stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "no shared executor entry: {record}"
+    );
     assert_eq!(
         record["terminal_owner"].as_str(),
         Some("idle_root_exit"),
