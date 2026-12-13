@@ -952,3 +952,201 @@ impl Drop for ReservationRootHold {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::cpl0_boot::forward_execution_tests::ForwardVenueFixture;
+    use carrick_core_abi::mm::reservation::{
+        Placement, ReservationBackingReceipt, ReservationCompletion,
+    };
+    use carrick_el1::memory::reservations::{Decision, NoRootWait, X86Cpl0RootReleaseVenue};
+    use carrick_el1_abi::{
+        HostBackingIdentity, ReservationMm, ReservationProtection, ReservationRange,
+    };
+    use std::os::fd::AsFd;
+
+    const WINDOW_VA: u64 = 0x2000_0000;
+    const PAGE: u64 = 4096;
+
+    /// #3977 edge A, through the production settlement entry: the
+    /// doorbell's `ring_settlement`, which takes the MM's exclusion
+    /// (`settled_pause`) and runs the one exclusion sequence
+    /// (`settle_cow_then_returns`) whose last step is
+    /// `Cpl0HostCustody::settle_owed_returns`.
+    ///
+    /// Real state, no timing: the MM's root is published and admitted in
+    /// the carrier's own CPL0 reservation table, and its ring `munmap` of a
+    /// shared window page is journalled there as an owed return through the
+    /// reservation owner's `complete_deferring_return`, as EL1 does. The
+    /// window slot is installed through `install_window_slots` with its
+    /// last source already released (the next map request released it).
+    /// Its one alias is the edge `publish` records for the window leaf the
+    /// ring has since unlinked (`record_published_alias_for_test`: the
+    /// guest page tables a real publication checks are the guest's half).
+    ///
+    /// Schedule: a reclaim pass runs while the owed return still holds the
+    /// alias and defers the window; then the settlement drops the alias.
+    /// The exclusion's own reclaim (`reclaim_retired_holders`) runs before
+    /// the settlement too. Only the rerun in `settle_owed_returns` can
+    /// reclaim the window at its last alias's release.
+    #[test]
+    fn settlement_of_last_alias_reclaims_a_deferred_window() {
+        let mut fx = ForwardVenueFixture::with_pod();
+        let context = fx.root_binding.context();
+        let key = context.mm.raw();
+        let mm = ReservationMm::new(key.get()).unwrap();
+        let custody = &mut fx.custody.0;
+
+        // The MM's root, published and admitted in the carrier's table.
+        let ram = Arc::clone(&custody.ram);
+        let table = retained_reservations(&ram).unwrap();
+        let zone = retained_cow_zone(&ram).unwrap();
+        let index = zone
+            .spaces
+            .publish_closed(mm.raw(), context.root.address().raw(), 0)
+            .unwrap();
+        let layout = crate::cpl0_boot::initial_reservation_layout(
+            carrick_guest_arch::UserVa::new(0x0040_0000),
+            carrick_guest_arch::UserVa::new(0x7000_0000),
+            crate::cpl0_boot::InitialReservationLimits::UNLIMITED,
+        )
+        .unwrap();
+        table.publish(index.index(), mm, layout).unwrap();
+        let deliver = |_: &X86Cpl0Zone,
+                       _: Waker,
+                       _: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_sched_core::ParkedContextWords,
+        >| {};
+        let release = SpaceReleaseVenue {
+            zone,
+            waker: Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &deliver,
+            ),
+        };
+        let range = ReservationRange::new(WINDOW_VA, WINDOW_VA + PAGE).unwrap();
+        {
+            let mut model = X86Cpl0RootReleaseVenue::new(table, release)
+                .unwrap()
+                .lock(index.index(), mm, &NoRootWait)
+                .unwrap();
+            model.finish_import().unwrap();
+            let complete = |request: carrick_el1_abi::ReservationRequest| {
+                // SAFETY: VM-free test models the ring's completed
+                // descriptor step for `request`.
+                unsafe {
+                    ReservationCompletion::after_descriptor_and_backing_commit(
+                        request,
+                        ReservationBackingReceipt {
+                            receipt: request.sequence.raw(),
+                            granted_bytes: 0,
+                            returned_bytes: 0,
+                        },
+                    )
+                }
+                .unwrap()
+            };
+            // mmap(MAP_SHARED) of the file page, then its ring munmap: the
+            // window leaf unlinked, the range journalled as an owed return.
+            let Decision::Work(map) = model
+                .mmap_private_file(
+                    Placement::NoReplace(WINDOW_VA),
+                    PAGE,
+                    ReservationProtection::READ_WRITE,
+                    HostBackingIdentity::new(
+                        NonZeroU64::new(0x7000_0001).unwrap(),
+                        NonZeroU64::MIN,
+                        0,
+                    ),
+                    carrick_core_abi::FileMapSharing::Shared,
+                )
+                .unwrap()
+            else {
+                panic!("a window mmap is a transaction");
+            };
+            let receipt = complete(map);
+            model.complete(receipt).unwrap();
+            let Decision::Work(unmap) = model.munmap(range).unwrap() else {
+                panic!("a window munmap is a transaction");
+            };
+            let slot = model.reserve_return(unmap.range).unwrap();
+            let receipt = complete(unmap);
+            model.complete_deferring_return(receipt, slot).unwrap();
+            assert!(model.owed_return_at(WINDOW_VA));
+        }
+        SpaceAccess::notified(release).open(index);
+        assert!(table.mm_has_owed_returns(mm));
+
+        // The window slot, its last source released, still aliased by MM's
+        // unlinked leaf until the owed return settles.
+        let path = std::env::temp_dir().join(format!(
+            "carrick-3977-window-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(&path).unwrap();
+        file.set_len(PAGE).unwrap();
+        let gpa = custody.anonymous_next_gpa;
+        let extent = BackingExtent::host_file_window(gpa, file.as_fd(), 0, PAGE as usize).unwrap();
+        let identity = crate::cpl0_boot::backing_identity(&*custody.frame_inventory).unwrap();
+        let budget = custody._vm.admit_window_slots(1).unwrap();
+        let handle = custody
+            ._vm
+            .install_window_slots(
+                budget,
+                &[PreparedBacking {
+                    extent: Arc::new(extent),
+                    identity,
+                }],
+            )
+            .unwrap()[0];
+        custody.window_slots.insert(
+            (1, 2, 0),
+            crate::cpl0_boot::WindowSlotEntry {
+                handle,
+                gpa,
+                identity,
+                _inode_lease: Arc::new(()),
+                committed: true,
+                pending_holders: std::collections::BTreeSet::new(),
+                sources: Vec::new(),
+            },
+        );
+        custody
+            ._vm
+            .record_published_alias_for_test(key, handle, PageSpan::new(WINDOW_VA, PAGE))
+            .unwrap();
+        let windows = custody._vm.window_slots();
+        assert_eq!(custody._vm.alias_count_for_test(handle), 1);
+
+        // A reclaim pass while the owed return holds the alias: not now.
+        assert_eq!(custody.reclaim_released_windows().unwrap(), 0);
+        assert_eq!(custody.window_slots.len(), 1, "the alias defers the window");
+        assert_eq!(custody._vm.window_slots(), windows);
+
+        // The settlement of the last alias holder: the production entry.
+        assert_eq!(
+            custody.ring_settlement(mm).unwrap(),
+            SettlementDoorbellReply::Settled
+        );
+        assert!(!table.mm_has_owed_returns(mm), "the owed return settled");
+        assert_eq!(custody._vm.alias_count_for_test(handle), 0);
+        assert!(
+            custody.window_slots.is_empty(),
+            "the settlement that dropped the window's last alias reclaims it: zero live windows"
+        );
+        assert_eq!(custody._vm.window_slots(), windows - 1);
+        assert_eq!(custody.reclaimed_window_slots, 1);
+        assert!(!custody._vm.is_quarantined());
+        drop(file);
+    }
+}

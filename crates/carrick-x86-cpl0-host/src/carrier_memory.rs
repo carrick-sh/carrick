@@ -2335,6 +2335,40 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         }
         Ok(())
     }
+    /// The alias edge [`Self::publish`] records for a published leaf of
+    /// `mm` at `span` naming `handle`: the admission on first use, the
+    /// slot hold and the per-MM alias row, nothing else. For VM-free
+    /// custody witnesses whose state needs a window leaf already published
+    /// (#3977); building the guest page tables a real publication checks
+    /// is the guest's half, not the settlement under test.
+    #[cfg(test)]
+    pub(crate) fn record_published_alias_for_test(
+        &mut self,
+        mm: NonZeroU64,
+        handle: BackingHandle,
+        span: PageSpan,
+    ) -> Result<(), MemoryError> {
+        self.record(handle)?;
+        let hold = key(mm);
+        if self.holds.admitted(handle.slot).is_empty() {
+            self.holds.admit(handle.slot, hold).map_err(hold_error)?;
+        }
+        self.holds.alias(handle.slot, hold).map_err(hold_error)?;
+        self.aliases.entry(mm).or_default().insert(
+            span.va,
+            Alias {
+                slot: handle.slot,
+                span,
+                inherited: None,
+            },
+        );
+        Ok(())
+    }
+    /// How many alias edges of any MM name `handle`'s slot (a witness count).
+    #[cfg(test)]
+    pub(crate) fn alias_count_for_test(&self, handle: BackingHandle) -> usize {
+        self.holds.alias_count(handle.slot)
+    }
     /// Drop `mm`'s alias edges intersecting `span`, and report the shared
     /// window slots this left with no alias of any MM (#3977).
     fn remove_aliases(
