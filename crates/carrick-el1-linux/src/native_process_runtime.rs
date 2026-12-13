@@ -3326,6 +3326,8 @@ pub struct NativeProcessRuntime<'a, M: Clone, C: ProcessContext> {
     #[cfg(test)]
     raw_exit_after_commit_hook: SpinLock<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
+    retire_before_unregister_hook: SpinLock<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
     yield_receipt_race_hook: SpinLock<Option<Box<dyn FnOnce() + Send + 'a>>>,
     registry: RegistryPointer<'a, M, C>,
 }
@@ -6214,6 +6216,8 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             settle_race_hook: SpinLock::new(None),
             #[cfg(test)]
             raw_exit_after_commit_hook: SpinLock::new(None),
+            #[cfg(test)]
+            retire_before_unregister_hook: SpinLock::new(None),
             #[cfg(test)]
             yield_receipt_race_hook: SpinLock::new(None),
             registry: RegistryPointer::new(),
@@ -13663,6 +13667,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .remove_member_child_waits(&self.key, core::ptr::from_ref(self.control).addr());
         }
         drop(graph);
+        #[cfg(test)]
+        if let Some(hook) = self.runtime.retire_before_unregister_hook.lock().take() {
+            hook();
+        }
         if let Some(registry) = self.runtime.registry.get() {
             for record in retired {
                 if !registry.unregister_member(self.runtime, self.key, record) {
