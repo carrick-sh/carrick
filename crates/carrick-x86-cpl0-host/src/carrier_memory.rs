@@ -672,6 +672,22 @@ pub struct RetiredChild {
     pub revoked_slots: usize,
 }
 
+/// What a settled owed return released (#3977): how many shared window
+/// slots lost their last descriptor alias to it. Each is now a candidate for
+/// [`CarrierMemory::revoke_released_window`], and the release that dropped
+/// the alias is that window's reclaim edge: the settlement's owner reclaims
+/// under the same exclusion, never a later, unrelated pass.
+#[must_use = "a window whose last alias this release dropped must be reclaimed now (#3977)"]
+#[derive(::core::fmt::Debug, ::core::default::Default, ::core::cmp::Eq, ::core::cmp::PartialEq)]
+pub struct UnaliasedWindows(usize);
+
+impl UnaliasedWindows {
+    /// Window slots whose last alias this release dropped.
+    pub fn count(&self) -> usize {
+        self.0
+    }
+}
+
 /// Drain for a retired child's own contexts only.
 struct QuarantinedContextDrain {
     context: AddressContext<RootGpa>,
@@ -2105,7 +2121,11 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             txn.op,
             DescriptorOp::Unmap(_) | DescriptorOp::UnmapWindow(_) | DescriptorOp::CowRepoint { .. }
         ) {
-            self.remove_aliases(txn.id.mm_key, txn.op.span(), context);
+            // A window's descriptors leave only by ring munmap, which
+            // journals an owed return (`carrick_el1::memory::unmap_x86_window`):
+            // its settlement, not this publication, is the window's
+            // reclaim edge (#3977, `clear_settled_return`).
+            let _private_only = self.remove_aliases(txn.id.mm_key, txn.op.span(), context);
             if self.quarantined {
                 return Err(error("guest alias publication became indeterminate"));
             }
@@ -2315,10 +2335,17 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
         }
         Ok(())
     }
-    fn remove_aliases(&mut self, mm: NonZeroU64, span: PageSpan, context: AddressContext<RootGpa>) {
+    /// Drop `mm`'s alias edges intersecting `span`, and report the shared
+    /// window slots this left with no alias of any MM (#3977).
+    fn remove_aliases(
+        &mut self,
+        mm: NonZeroU64,
+        span: PageSpan,
+        context: AddressContext<RootGpa>,
+    ) -> UnaliasedWindows {
         self.alias_visits = 0;
         let Some(aliases) = self.aliases.get_mut(&mm) else {
-            return;
+            return UnaliasedWindows::default();
         };
         let end = span.va + span.len;
         // One predecessor plus only intersecting physical edges. Unrelated
@@ -2337,12 +2364,14 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 }
             })
             .collect();
+        let mut touched = Vec::with_capacity(affected.len());
         for alias in affected {
             self.alias_visits += 1;
+            touched.push(alias.slot);
             aliases.remove(&alias.span.va);
             let Some(slot) = self.slots.get_mut(&alias.slot) else {
                 self.quarantined = true;
-                return;
+                return UnaliasedWindows::default();
             };
             if self
                 .holds
@@ -2350,7 +2379,7 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                 .is_err()
             {
                 self.quarantined = true;
-                return;
+                return UnaliasedWindows::default();
             }
             if let Some(gpa) = alias.inherited {
                 slot.inherited_identities.remove(&(mm, gpa.raw()));
@@ -2371,11 +2400,25 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
                     );
                     if self.holds.alias(alias.slot, key(mm)).is_err() {
                         self.quarantined = true;
-                        return;
+                        return UnaliasedWindows::default();
                     }
                 }
             }
         }
+        touched.sort_unstable();
+        touched.dedup();
+        UnaliasedWindows(
+            touched
+                .into_iter()
+                .filter(|slot| {
+                    self.holds.alias_count(*slot) == 0
+                        && self
+                            .slots
+                            .get(slot)
+                            .is_some_and(|record| record.backing.extent.is_host_file_window())
+                })
+                .count(),
+        )
     }
     /// Clear the retired terminals of one settled owed return of `mm` and
     /// drop the physical alias edges they kept (#1369 slice 3). `terminals`
@@ -2384,13 +2427,15 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
     /// The backing slots stay registered and admitted for `mm`: their frames
     /// return with the MM's own retirement, as on HVF. A word that changed
     /// under the exclusion quarantines the carrier (a broken invariant).
+    /// The receipt names the window slots whose last alias this settlement
+    /// dropped: their reclaim edge (#3977).
     pub fn clear_settled_return(
         &mut self,
         mm: NonZeroU64,
         root: RootGpa,
         span: PageSpan,
         terminals: &[carrick_el1::memory::RetiredTerminal],
-    ) -> Result<(), MemoryError> {
+    ) -> Result<UnaliasedWindows, MemoryError> {
         self.admit()?;
         let context = self
             .root(mm)
@@ -2406,11 +2451,11 @@ impl<M: CarrierMemoryIo> CarrierMemory<M> {
             self.quarantined = true;
             return Err(error("owed return terminal changed under exclusion"));
         }
-        self.remove_aliases(mm, span, context);
+        let unaliased = self.remove_aliases(mm, span, context);
         if self.quarantined {
             return Err(error("owed return alias release became indeterminate"));
         }
-        Ok(())
+        Ok(unaliased)
     }
     /// Delete physical custody only after descriptor unlink and exact-context
     /// acknowledgements. Failure retains the old registration for a later drain;

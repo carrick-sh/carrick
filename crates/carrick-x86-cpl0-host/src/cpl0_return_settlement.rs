@@ -140,6 +140,8 @@ struct Cpl0OwedReturns<'a, M: CarrierMemoryIo> {
     root: RootGpa,
     failed: Option<String>,
     pages: u64,
+    /// Window slots whose last alias this settlement dropped (#3977).
+    unaliased_windows: usize,
 }
 impl<M: CarrierMemoryIo> OwedReturnRetirement for Cpl0OwedReturns<'_, M> {
     type Prepared = Vec<(PageSpan, Vec<RetiredTerminal>)>;
@@ -168,11 +170,14 @@ impl<M: CarrierMemoryIo> OwedReturnRetirement for Cpl0OwedReturns<'_, M> {
     }
     fn apply(&mut self, prepared: Self::Prepared) {
         for (span, terminals) in prepared {
-            if let Err(error) = self
+            match self
                 .memory
                 .clear_settled_return(self.mm, self.root, span, &terminals)
             {
-                self.failed.get_or_insert(error.to_string());
+                Ok(unaliased) => self.unaliased_windows += unaliased.count(),
+                Err(error) => {
+                    self.failed.get_or_insert(error.to_string());
+                }
             }
         }
     }
@@ -345,6 +350,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             root: context.root,
             failed: None,
             pages: 0,
+            unaliased_windows: 0,
         };
         let outcome =
             settle_ring_owned_returns(excluded, cow, &guard, loan_pending, &journal, &mut backend);
@@ -352,11 +358,21 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .return_settlement_counters
             .max_pause_pages
             .max(backend.pages);
+        let unaliased_windows = backend.unaliased_windows;
         if let Some(error) = backend.failed {
             return Err(TrapError::ServiceBroken {
                 reason: BrokenReason::OwedReturnChangedUnderExclusion,
                 detail: format!("owed return of MM {key}: {error}"),
             });
+        }
+        // This settlement was the last alias holder of these windows: their
+        // release is the reclaim edge, run here under the same exclusion
+        // (#3977). The exclusion's earlier reclaim (`reclaim_retired_holders`)
+        // ran while the alias still named them, and no later pass is owed.
+        // A window still owed a shootdown stays for that drain ("not now").
+        drop(guard);
+        if unaliased_windows != 0 {
+            self.reclaim_released_windows()?;
         }
         match &outcome {
             Ok(carrick_el1_abi::SettlementOutcome::Settled(receipt)) => {
