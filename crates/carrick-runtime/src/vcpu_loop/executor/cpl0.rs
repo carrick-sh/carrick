@@ -118,17 +118,12 @@ impl InitialProcessExit {
     /// core-class default action is not one, and a literal is not either.
     fn signaled(signal: u8, core: CoreReceipt, exits: usize) -> Self {
         Self::OwnedExit {
-            status: Self::signaled_status(signal, core),
+            status: carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(
+                signal,
+                core.core_dumped(),
+            ),
             exits,
         }
-    }
-
-    /// The wait status [`Self::signaled`] publishes.
-    fn signaled_status(
-        signal: u8,
-        core: CoreReceipt,
-    ) -> carrick_personality_linux::lifecycle::LinuxWaitStatus {
-        carrick_personality_linux::lifecycle::LinuxWaitStatus::signaled(signal, core.core_dumped())
     }
 }
 
@@ -1263,20 +1258,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                         None => ExecutorExit::ResumeEl1,
                         Some(killed) => {
                             let signal = carrick_signal_core::policy::ExecPastNoReturn::SIGNAL;
-                            let status = InitialProcessExit::signaled_status(
-                                signal.number() as u8,
-                                killed.core,
-                            );
                             tracing::error!(
                                 target: "carrick::exec",
                                 cause = %killed.cause,
-                                wait_status = status.raw(),
                                 "x86 root exec failed past its point of no return"
                             );
-                            lane.publish_exit(InitialProcessExit::OwnedExit {
-                                status,
-                                exits: exited,
-                            })?;
+                            lane.publish_exit(InitialProcessExit::signaled(
+                                signal.number() as u8,
+                                killed.core,
+                                exited,
+                            ))?;
                             ExecutorExit::Exited
                         }
                     }
