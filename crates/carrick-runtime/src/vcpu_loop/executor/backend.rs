@@ -848,9 +848,10 @@ pub(crate) enum GuestIdleExit {
     /// a queued thread that needs this executor. The proof says the slot
     /// holds no switched record, so the executor may park or load on it.
     Idle(SettledIdleSlot),
-    /// The stopped physical slot still has a guest owner. Its retained zone
-    /// queued the guest KICK vector; the shared lane owes one armed reentry
-    /// before it may consider another host task load.
+    /// The stopped physical slot still has a guest owner. The CPL0 leaf
+    /// queued a guest KICK vector when a switched record remained; an
+    /// installed-space-only transition needs the same armed continuation
+    /// without another vector. Neither state permits a host task load.
     OwedKick(OwedKick),
     /// A parked native continuation; physical backing custody survives the lane.
     Service(Box<dyn PendingNativeService>),
@@ -1142,7 +1143,7 @@ impl SettledIdleSlot {
 
 #[cfg(test)]
 mod settled_idle_tests {
-    use super::{SettledIdleSlot, UnsettledIdleSlot};
+    use super::{IdleProofSource, SettledIdleSlot, TrapError, UnsettledIdleSlot};
     use carrick_el1_abi::{SlotId, ThreadIdentity, ZoneTables};
 
     fn zone() -> Box<ZoneTables> {
