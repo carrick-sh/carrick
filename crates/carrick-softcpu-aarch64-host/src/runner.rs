@@ -4026,4 +4026,222 @@ mod tests {
         assert_eq!(SoftSignalGlue::host_to_linux(15), 15);
         assert_eq!(SoftSignalGlue::linux_to_host(15), 15);
     }
+
+    struct ScopedEl1Region {
+        _storage: carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
+        base: usize,
+    }
+
+    impl ScopedEl1Region {
+        fn install() -> Self {
+            let storage = carrick_test_support::TestEl1Region::zeroed();
+            let base = std::ptr::from_ref(&*storage).addr();
+            record_el1_region_host_ptr(base);
+            Self {
+                _storage: storage,
+                base,
+            }
+        }
+
+        fn zone(&self) -> &'static carrick_el1_abi::ZoneTables {
+            carrick_el1_abi::zone_tables().expect("installed test EL1 region publishes zone tables")
+        }
+    }
+
+    impl Drop for ScopedEl1Region {
+        fn drop(&mut self) {
+            let _ = carrick_el1_abi::clear_el1_region_host_ptr_if(self.base);
+        }
+    }
+
+    fn seed_a64_context(
+        pc: u64,
+        pstate: u64,
+        x0: u64,
+        x8: u64,
+        position: carrick_guest_arch::SavedSyscallPc,
+    ) -> carrick_el1_abi::Aarch64ParkedContext {
+        let mut native = carrick_el1_abi::ThreadCtx::ZERO;
+        native.pc = pc;
+        native.pstate = pstate;
+        native.x[0] = x0;
+        native.x[8] = x8;
+        carrick_el1_abi::Aarch64ParkedContext::trapped(native, position)
+    }
+
+    fn test_identity(tid: u64, serial: u64) -> carrick_el1_abi::ThreadIdentity {
+        carrick_el1_abi::ThreadIdentity {
+            tid,
+            serial,
+            mm: 0x4027,
+            file_table: 1,
+            generation: 1,
+            affinity: 0,
+            affinity_source: carrick_el1_abi::ThreadIdentity::default().affinity_source,
+            lifecycle_page: 0,
+            control_slot: 0,
+        }
+    }
+
+    /// #4027 red witness: `soft_stall_census()` must never read record context
+    /// without owning queue-lock authentication (`Host` records and records
+    /// whose owning futex bucket or slot run-queue lock is held must report
+    /// `None`, while authenticated uncontended `Parked` and `Queued` records
+    /// preserve their full `(pc, pstate, x0, x8, saved_syscall_pc)` snapshot).
+    #[test]
+    fn soft_stall_census_requires_queue_lock_ownership_for_context_reads() {
+        use carrick_el1_abi::{BoundedSpin, Claim, OwedPasses, ThreadIdentity};
+        use carrick_guest_arch::SavedSyscallPc;
+
+        let _lock = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let region = ScopedEl1Region::install();
+        let zone = region.zone();
+        let passes = OwedPasses::new();
+
+        zone.drive(SOFT_ZONE_SLOT, 1, &passes);
+        zone.publish_slot(SOFT_ZONE_SLOT, 0x4027, Some(0), 0, &passes);
+        zone.enter_guest(SOFT_ZONE_SLOT);
+
+        const PARKED_PC: u64 = 0x0000_7f81_2345_6780;
+        const PARKED_PSTATE: u64 = 0x0000_0000_6000_1000;
+        const PARKED_X0: u64 = 0xdead_beef_8000_1234;
+        const PARKED_X8: u64 = 98;
+        const QUEUED_PC: u64 = 0x0000_7f82_3456_7894;
+        const QUEUED_PSTATE: u64 = 0x0000_0000_8000_0000;
+        const QUEUED_X0: u64 = 0xcafe_babe_9000_5678;
+        const QUEUED_X8: u64 = 220;
+        const HOST_PC: u64 = 0x0000_7f83_4567_89a8;
+        const HOST_PSTATE: u64 = 0x0000_0000_4000_0000;
+        const HOST_X0: u64 = 0xfeed_face_a000_9abc;
+        const HOST_X8: u64 = 93;
+
+        // Record 1: Parked on a futex bucket.
+        let parked_id = zone
+            .alloc_record(test_identity(101, 201))
+            .expect("alloc parked record");
+        let parked_ctx = seed_a64_context(
+            PARKED_PC,
+            PARKED_PSTATE,
+            PARKED_X0,
+            PARKED_X8,
+            SavedSyscallPc::AfterSyscall,
+        );
+        // SAFETY: freshly allocated unpublished record exclusively owned by this test.
+        unsafe {
+            *zone.record(parked_id).ctx_mut() = parked_ctx;
+        }
+        let uaddr = 0x7000_4027_u64;
+        let bucket = carrick_el1_abi::ZoneTables::bucket_of_with_context(0x4027, uaddr);
+        {
+            let guard = zone
+                .lock(bucket, &BoundedSpin(1))
+                .expect("lock futex bucket");
+            let seq = zone.next_seq(parked_id);
+            zone.enqueue(&guard, parked_id, seq, 0x4027, uaddr, u32::MAX, 0)
+                .expect("enqueue futex wait");
+            zone.publish_park(parked_id, seq);
+        }
+
+        // Record 2: Queued on slot 0's run queue.
+        let queued_id = zone
+            .alloc_record(test_identity(102, 202))
+            .expect("alloc queued record");
+        let queued_ctx = seed_a64_context(
+            QUEUED_PC,
+            QUEUED_PSTATE,
+            QUEUED_X0,
+            QUEUED_X8,
+            SavedSyscallPc::AtSyscall,
+        );
+        // SAFETY: freshly allocated unpublished record exclusively owned by this test.
+        unsafe {
+            *zone.record(queued_id).ctx_mut() = queued_ctx;
+        }
+        assert!(
+            zone.requeue_preempted(SOFT_ZONE_SLOT, queued_id, &passes)
+                .is_queued()
+        );
+
+        // Record 3: Host-owned (`Claim::Host`) — no queue lock protects its context.
+        let host_id = zone
+            .alloc_host_runnable(ThreadIdentity {
+                generation: 1,
+                ..test_identity(103, 203)
+            })
+            .expect("alloc host record");
+        let host_ctx = seed_a64_context(
+            HOST_PC,
+            HOST_PSTATE,
+            HOST_X0,
+            HOST_X8,
+            SavedSyscallPc::AfterSyscall,
+        );
+        // SAFETY: host record exclusively owned by this test.
+        unsafe {
+            *zone.record(host_id).ctx_mut() = host_ctx;
+        }
+        let host_claim = zone.record(host_id).claim();
+        assert!(matches!(host_claim, Claim::Host { .. }));
+
+        // Uncontended census: Parked and Queued report their exact 5-tuples; Host reports None.
+        let uncontended = soft_stall_census();
+        let expected_parked = format!(
+            "({}, Parked {{ seq: 1 }}, 101, 201, false, Some(({PARKED_PC}, {PARKED_PSTATE}, {PARKED_X0}, {PARKED_X8}, Some(AfterSyscall))))",
+            parked_id.raw()
+        );
+        let expected_queued = format!(
+            "({}, Queued {{ slot: SlotId(0), seq: 1 }}, 102, 202, false, Some(({QUEUED_PC}, {QUEUED_PSTATE}, {QUEUED_X0}, {QUEUED_X8}, Some(AtSyscall))))",
+            queued_id.raw()
+        );
+        let expected_host_none =
+            format!("({}, {host_claim:?}, 103, 203, false, None)", host_id.raw());
+        assert!(
+            uncontended.contains(&expected_parked),
+            "expected parked snapshot {expected_parked} in:\n{uncontended}"
+        );
+        assert!(
+            uncontended.contains(&expected_queued),
+            "expected queued snapshot {expected_queued} in:\n{uncontended}"
+        );
+        assert!(
+            uncontended.contains(&expected_host_none),
+            "Host record must never be read unsynchronized (expected {expected_host_none}) in:\n{uncontended}"
+        );
+
+        // Busy futex bucket lock: Parked record must be skipped (`None`), never read live.
+        let bucket_guard = zone
+            .lock(bucket, &BoundedSpin(1))
+            .expect("hold futex bucket");
+        let busy_bucket = soft_stall_census();
+        drop(bucket_guard);
+        let expected_parked_none = format!(
+            "({}, Parked {{ seq: 1 }}, 101, 201, false, None)",
+            parked_id.raw()
+        );
+        assert!(
+            busy_bucket.contains(&expected_parked_none),
+            "Parked record under busy bucket lock must be skipped (expected {expected_parked_none}) in:\n{busy_bucket}"
+        );
+
+        // Busy slot run-queue lock: Queued record must be skipped (`None`), never read live.
+        let slot_guard = zone
+            .slot_lock(SOFT_ZONE_SLOT, &BoundedSpin(1), &passes)
+            .expect("hold slot lock");
+        let busy_slot = soft_stall_census();
+        drop(slot_guard);
+        let expected_queued_none = format!(
+            "({}, Queued {{ slot: SlotId(0), seq: 1 }}, 102, 202, false, None)",
+            queued_id.raw()
+        );
+        assert!(
+            busy_slot.contains(&expected_queued_none),
+            "Queued record under busy slot lock must be skipped (expected {expected_queued_none}) in:\n{busy_slot}"
+        );
+
+        passes
+            .expect_none()
+            .expect("1-slot test owes no scan passes");
+    }
 }
