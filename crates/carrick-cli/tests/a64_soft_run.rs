@@ -448,93 +448,40 @@ fn soft_run_exit_group_ends_a_running_worker() {
     );
 }
 
-/// The owner whose status became the run's terminal, from its record
-/// (`SoftTerminalOwner::name`).
-fn terminal_owner(record: &serde_json::Value) -> &str {
-    record["terminal_owner"].as_str().unwrap_or("<none>")
-}
-
-/// One #3988 terminal-owner fixture (`a64_terminal_owner.h`) through
-/// `carrick debug soft-run`: the run's status is exactly the closing
-/// owner's, with no stdout, and it ended on its own (no stall).
-fn assert_terminal_owner(
-    source: &str,
-    name: &str,
-    expected: i32,
-    claim: &str,
-) -> serde_json::Value {
+/// Run a #3988 terminal fixture through `carrick debug soft-run`.
+fn assert_terminal_status(source: &str, name: &str, expected: i32) {
     let rootfs = fixture_rootfs(source, name);
+    let command = format!("/{name}");
     let (status, out, stderr, record, stall) =
-        soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
+        soft_run_bounded(rootfs.path(), &command, THREAD_RUN_BOUND);
     assert_eq!(
         (status, out.as_slice(), stall.as_deref()),
         (Some(expected), &b""[..], None),
-        "{claim} (a64_terminal_owner.h names the 91..98 failure exits): {record}; stderr: {stderr}"
+        "{command} did not finish with status {expected}: {record}; stderr: {stderr}"
     );
     assert!(
         executor_entries(&record) > 0,
         "the soft threads did not run in the shared executor pool: {record}"
     );
-    record
 }
 
-/// #3988 (a) and (d): a thread blocked in a pipe read into an untouched mmap
-/// page while its sibling calls `kill(getpid(), SIGKILL)`: the run dies by
-/// signal 9 (shell status 137), never a member's fabricated exit 0.
-///
-/// It is also the idle-lane row (d): the blocked reader retires last, from
-/// the zone, with no host task loaded, so the in-ring owner's root exit
-/// crosses on the idle seat, is settled there (`IdleRootExit::settle`) and is
-/// taken by its exact owner (`take_delivered_root_exit`); the receipt names
-/// that crossing. Hosted arm64 took this crossing in 8 of 8 runs (#3988).
+// The runtime's typed receipt witness distinguishes signal death from exit 137.
 #[test]
 fn soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9() {
-    let record = assert_terminal_owner(
-        "a64_terminal_owner_sigkill.c",
-        "terminal_sigkill",
-        128 + 9,
-        "SIGKILL beside a blocked soft A64 reader did not end the run by signal 9",
-    );
-    assert_eq!(
-        terminal_owner(&record),
-        "idle_root_exit",
-        "the signal-9 terminal did not cross on the idle seat and reach its exact owner \
-         through IdleRootExit::settle: {record}"
-    );
+    assert_terminal_status("a64_terminal_owner_sigkill.c", "terminal_sigkill", 128 + 9);
 }
 
-/// #3988 (b): the same blocked reader while its sibling calls
-/// `exit_group(42)`: the run's status is the caller's 42, published by the
-/// in-ring closing owner's root exit on the caller's loaded seat.
 #[test]
 fn soft_run_terminal_owner_exit_group_beside_a_blocked_reader_is_its_code() {
-    let record = assert_terminal_owner(
-        "a64_terminal_owner_exit_group.c",
-        "terminal_exit_group",
-        42,
-        "exit_group(42) beside a blocked soft A64 reader did not end the run with 42",
-    );
-    assert_eq!(
-        terminal_owner(&record),
-        "loaded_root_exit",
-        "the 42 terminal was not the in-ring closing owner's loaded root exit: {record}"
-    );
+    assert_terminal_status("a64_terminal_owner_exit_group.c", "terminal_exit_group", 42);
 }
 
-/// #3988 (c): the last live member (root left by raw `exit(5)`) calls
-/// `exit_group(77)`: the run's status is 77, not root's 5 and not 0.
 #[test]
 fn soft_run_terminal_owner_last_member_exit_group_is_its_nonzero_code() {
-    let record = assert_terminal_owner(
+    assert_terminal_status(
         "a64_terminal_owner_last_member.c",
         "terminal_last_member",
         77,
-        "the last soft A64 member's exit_group(77) did not end the run with 77",
-    );
-    assert_eq!(
-        terminal_owner(&record),
-        "loaded_root_exit",
-        "the 77 terminal was not the in-ring closing owner's loaded root exit: {record}"
     );
 }
 

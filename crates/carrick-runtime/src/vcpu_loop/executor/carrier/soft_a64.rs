@@ -38,9 +38,8 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding};
 use carrick_softcpu_aarch64_host::{
     HostBlockRunner, SoftA64Kick, SoftAarch64Engine, SoftEl0FaultVerdict, SoftFaultTermination,
-    SoftNativeService, SoftProcessRun, SoftRunTally, SoftSeatCarrier, SoftSeatView,
-    SoftTerminalOwner, SoftZone, SoftZoneExit, serve_soft_el0_fault, soft_native_signal_checkpoint,
-    soft_root_entry_verdict,
+    SoftNativeService, SoftProcessRun, SoftRunTally, SoftSeatCarrier, SoftSeatView, SoftZone,
+    SoftZoneExit, serve_soft_el0_fault, soft_native_signal_checkpoint, soft_root_entry_verdict,
 };
 
 use super::aarch64::Aarch64LoadIdentity;
@@ -620,27 +619,10 @@ impl ForwardSeat for SoftA64Seat {
     }
 }
 
-/// Whose decision retires a thread through [`SoftA64ExitService::settle_thread_exit`],
-/// and so who may publish the process terminal if that thread turns out to
-/// be the group's last (#3988).
-///
-/// A member that a closing group cancelled carries no status: the closing
-/// owner's root exit is the only source of the run's terminal, so this type
-/// gives a cancelled member nothing to publish.
-#[derive(Clone, Copy, Debug)]
-enum ThreadExitAuthority {
-    /// The thread's own forwarded `exit`: when it is the last member, the
-    /// status it passed is the process's.
-    Own(GuestExitStatus),
-    /// A closing group (`exit_group`, a fatal signal, an exec) asked this
-    /// member to retire. It publishes only its own retirement.
-    ClosingOwner,
-}
-
 /// A non-last thread exit parked on `TaskBusy` until the holding task
 /// reservation releases and `reservation_epoch` advances.
 struct PendingThreadExitRetry {
-    authority: ThreadExitAuthority,
+    status: GuestExitStatus,
     _subscription: Option<carrick_kernel::kernel::ReservationChangeSubscription>,
 }
 
@@ -940,10 +922,27 @@ impl ForwardBinding<SoftA64Seat> for SoftA64TaskBinding {
 pub(crate) struct SoftA64ExitService {
     host: SharedForwardHost,
     capabilities: CarrierCapabilities,
-    report: Arc<super::CarrierRunReport<SoftRunTally>>,
+    report: Arc<super::CarrierRunReport<SoftA64RunTally>>,
     external_signals: HostSignalIngressProducer,
     native_terminal_wakes:
         parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
+}
+
+#[derive(Default)]
+pub(crate) struct SoftA64RunTally {
+    run: SoftRunTally,
+    #[cfg(test)]
+    idle_root_crossing: Option<IdleRootCrossing>,
+    #[cfg(test)]
+    idle_root_claimant: Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
+}
+
+#[cfg(test)]
+struct IdleRootCrossing {
+    binding: carrick_core_abi::ExecutionBinding,
+    ttbr0: u64,
+    maintenance_root: carrick_mem::memory::CarrierMaintenanceRoot,
+    installed_space: u64,
 }
 
 impl SoftA64ExitService {
@@ -953,7 +952,7 @@ impl SoftA64ExitService {
         ))
     }
 
-    fn report(&self, edit: impl FnOnce(&mut SoftRunTally)) -> Result<(), TrapError> {
+    fn report(&self, edit: impl FnOnce(&mut SoftA64RunTally)) -> Result<(), TrapError> {
         let mut report = self
             .report
             .tally
@@ -971,10 +970,7 @@ impl SoftA64ExitService {
         signum: i32,
         fault: Option<SoftFaultTermination>,
     ) -> Result<ExecutorExit, TrapError> {
-        self.report(|report| {
-            report.terminating_fault = fault;
-            report.terminal_owner = Some(SoftTerminalOwner::SignalDeath);
-        })?;
+        self.report(|report| report.run.terminating_fault = fault)?;
         lane.publish_exit(GuestTerminal::Signaled(GuestDeathSignal::from_linux(
             signum,
         )?))?;
@@ -999,11 +995,11 @@ impl SoftA64ExitService {
             .control_slot()
             .terminal_requested(&context.lifecycle_page())
         {
-            return self.settle_thread_exit(
+            return Self::settle_thread_exit(
                 lane,
                 binding,
                 &context,
-                ThreadExitAuthority::ClosingOwner,
+                GuestExitStatus::from_linux_code(0),
             );
         }
         let end = {
@@ -1411,7 +1407,9 @@ impl SoftA64ExitService {
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<LoadedStop, TrapError> {
         if let Err(TrapError::NativeRootExit { status, .. }) = next {
-            return self.publish_native_root_exit(lane, status, SoftTerminalOwner::LoadedRootExit);
+            return self
+                .publish_native_root_exit(lane, status)
+                .map(LoadedStop::Settled);
         }
         let exit = match &next {
             Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
@@ -1456,14 +1454,11 @@ impl SoftA64ExitService {
         Ok(parked)
     }
 
-    /// Publish the closing owner's root-exit `status` as the run's terminal
-    /// from a loaded lane, recording which crossing `owner` it came through.
     fn publish_native_root_exit(
         &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         status: carrick_sched_core::process::TerminationStatus,
-        owner: SoftTerminalOwner,
-    ) -> Result<LoadedStop, TrapError> {
+    ) -> Result<ExecutorExit, TrapError> {
         let (code, signal) =
             carrick_kernel::run_result::native_terminal_exit(status).ok_or_else(|| {
                 TrapError::Hypervisor(format!(
@@ -1493,46 +1488,31 @@ impl SoftA64ExitService {
             Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
             None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
         };
-        self.report(|report| report.terminal_owner = Some(owner))?;
         lane.publish_exit(terminal)?;
-        Ok(LoadedStop::Settled(ExecutorExit::Exited))
+        Ok(ExecutorExit::Exited)
     }
 
-    /// The loaded thread is the exact owner of a root exit that crossed on
-    /// the idle seat (`IdleRootExit`, delivered by the pool's
-    /// `deliver_idle_root_exit`): take the status owed to it and publish the
-    /// run's terminal, before any continuation, retry or guest state of a
-    /// thread whose zone record the crossing already retired. Any other
-    /// thread, and a task that only shares the MM, takes nothing.
+    /// The idle seat settled this crossing without a task loaded. The pool
+    /// wakened the exact owner to take its status before trying to resume
+    /// the zone record that EL1 already retired. The scheduler cancels the
+    /// blocked continuation as part of settling this lease exited.
     fn take_delivered_root_exit(
         &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
-        binding: &Arc<SoftA64TaskBinding>,
-        submission: &mut ExecutorSubmissionContext<'_>,
+        binding: &SoftA64TaskBinding,
     ) -> Result<Option<ExecutorExit>, TrapError> {
         let context = binding.fresh_context()?;
-        let Some(status) = context
-            .task()
-            .take_native_root_exit_for(context.thread().key())
-        else {
+        let owner = context.thread().key();
+        let Some(status) = context.task().take_native_root_exit_for(owner) else {
             return Ok(None);
         };
-        if submission
-            .execution_lease_mut()?
-            .blocked_continuation()
-            .is_some()
-        {
-            // The owner was woken out of its record's continuation only to
-            // take this terminal; nothing of the wait is resumed.
-            let _ = super::resume_blocked_lease(submission, &context)?;
-        }
         let _ = binding.retained().take();
-        match self.publish_native_root_exit(lane, status, SoftTerminalOwner::IdleRootExit)? {
-            LoadedStop::Settled(exit) => Ok(Some(exit)),
-            _ => Err(TrapError::Hypervisor(
-                "soft A64 root exit publication did not settle the lane".into(),
-            )),
-        }
+        let exit = self.publish_native_root_exit(lane, status)?;
+        #[cfg(test)]
+        self.report(|report| {
+            report.idle_root_claimant = Some((owner, context.shared().mm().id().entry_key()));
+        })?;
+        Ok(Some(exit))
     }
 
     /// Clear and futex-wake `clear_child_tid` after graph retirement has
@@ -1586,11 +1566,10 @@ impl SoftA64ExitService {
     /// the syscall continuation; only once retirement commits, clear and wake
     /// `clear_child_tid`, discard the continuation, and publish host retirement.
     fn settle_thread_exit(
-        &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         binding: &Arc<SoftA64TaskBinding>,
         context: &KernelContext,
-        authority: ThreadExitAuthority,
+        status: GuestExitStatus,
     ) -> Result<ExecutorExit, TrapError> {
         use carrick_kernel::kernel::KernelOperationError;
 
@@ -1605,24 +1584,10 @@ impl SoftA64ExitService {
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
-                // The last member's retirement is the process's close, and
-                // only the closing owner holds its status. A thread's own
-                // `exit` is that owner. A member the closing group cancelled
-                // is not: with no status to give, it refuses, and the run
-                // ends as a carrier error rather than a fabricated Linux
-                // status (#3988).
-                let ThreadExitAuthority::Own(status) = authority else {
-                    return Err(TrapError::Hypervisor(format!(
-                        "soft A64 thread {:?} was cancelled by a closing group and is its last \
-                         member, but only the closing owner's root exit carries the process status",
-                        context.thread().key()
-                    )));
-                };
                 lane.seat_mut()
                     .engine_mut()?
                     .discard_terminal_syscall_continuation()?;
                 crate::vcpu_loop::threads::publish_host_thread_retirement(context);
-                self.report(|report| report.terminal_owner = Some(SoftTerminalOwner::OwnExit))?;
                 lane.publish_exit(GuestTerminal::Exited(status))?;
                 Ok(ExecutorExit::Exited)
             }
@@ -1633,7 +1598,7 @@ impl SoftA64ExitService {
                     observed_epoch,
                 );
                 *binding.pending_thread_exit()? = Some(PendingThreadExitRetry {
-                    authority,
+                    status,
                     _subscription: subscription,
                 });
                 Ok(ExecutorExit::Blocked(
@@ -1886,7 +1851,7 @@ impl SoftA64ExitService {
                             "soft A64 IPC handback completion settled non-immediately".into(),
                         ));
                     };
-                    self.settle_immediate(lane, binding, task, frame, disposition)
+                    Self::settle_immediate(lane, binding, task, frame, disposition)
                 }
                 NativeOwnerWaitOrigin::HostEl0 => {
                     let engine = lane.seat_mut().engine_mut()?;
@@ -1987,11 +1952,11 @@ impl SoftA64ExitService {
                 cancellation,
                 origin,
             } => match cancellation {
-                OwnerWaitCancellation::GroupExit => self.settle_thread_exit(
+                OwnerWaitCancellation::GroupExit => Self::settle_thread_exit(
                     lane,
                     binding,
                     context,
-                    ThreadExitAuthority::ClosingOwner,
+                    GuestExitStatus::from_linux_code(0),
                 ),
                 // A native signal owner's pending SIGKILL: transfer the
                 // obligation to native custody through the shared step HVF
@@ -2271,7 +2236,6 @@ impl SoftA64ExitService {
     /// End the run with `disposition`'s terminal, retire a non-last exiting
     /// thread, or complete the stopped `frame` with its value.
     fn settle_immediate(
-        &self,
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         binding: &Arc<SoftA64TaskBinding>,
         task: SoftA64Task,
@@ -2282,15 +2246,9 @@ impl SoftA64ExitService {
             ForwardAction::Complete(value) => value,
             ForwardAction::RetireThread(status) => {
                 let context = binding.fresh_context()?;
-                return self.settle_thread_exit(
-                    lane,
-                    binding,
-                    &context,
-                    ThreadExitAuthority::Own(status),
-                );
+                return Self::settle_thread_exit(lane, binding, &context, status);
             }
             ForwardAction::EndProcess(terminal) => {
-                self.report(|report| report.terminal_owner = Some(SoftTerminalOwner::OwnExit))?;
                 lane.publish_exit(terminal)?;
                 return Ok(ExecutorExit::Exited);
             }
@@ -2321,7 +2279,7 @@ impl SoftA64ExitService {
         ) {
             Some(carrick_el1_abi::ServedBoundary::Completed) => {
                 drop(dispatcher);
-                self.report(|report| report.reply_census.ring_completed += 1)?;
+                self.report(|report| report.run.reply_census.ring_completed += 1)?;
                 let frame = SoftA64ForwardFrame::of(&raw);
                 let value = raw.args[0] as i64;
                 lane.seat_mut().complete_forward(task, frame, value)?;
@@ -2402,8 +2360,9 @@ impl SoftA64ExitService {
         if let Some(errno) = refusal {
             drop(dispatcher);
             self.report(|report| {
-                report.reply_census.runner_refused += 1;
+                report.run.reply_census.runner_refused += 1;
                 *report
+                    .run
                     .refused_by_runner
                     .entry(raw.number.raw())
                     .or_default() += 1;
@@ -2416,7 +2375,7 @@ impl SoftA64ExitService {
                     carrick_kernel::compat::SyscallArgs::new(raw.args),
                     "soft_a64_capability_refused",
                 ));
-            return self.settle_immediate(
+            return Self::settle_immediate(
                 lane,
                 binding,
                 task,
@@ -2425,7 +2384,7 @@ impl SoftA64ExitService {
             );
         }
         let reporter = &self.host.reporter;
-        self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+        self.report(|report| report.run.reply_census.kernel_dispatched += 1)?;
         // The root's executor dispatches under its own participation.
         let seat = lane.seat_mut();
         seat.holding(task, "a dispatch")?;
@@ -2539,7 +2498,7 @@ impl SoftA64ExitService {
                                     return Err(TrapError::Hypervisor(refusal.to_string()));
                                 }
                             };
-                            return self.settle_immediate(lane, binding, task, frame, disposition);
+                            return Self::settle_immediate(lane, binding, task, frame, disposition);
                         }
                     }
                 }
@@ -2561,7 +2520,7 @@ impl SoftA64ExitService {
             }
         };
         drop(dispatcher);
-        self.settle_immediate(lane, binding, task, frame, disposition)
+        Self::settle_immediate(lane, binding, task, frame, disposition)
     }
 }
 
@@ -2571,7 +2530,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     type Shared = (
         SharedForwardHost,
         CarrierCapabilities,
-        Arc<super::CarrierRunReport<SoftRunTally>>,
+        Arc<super::CarrierRunReport<SoftA64RunTally>>,
     );
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
@@ -2635,14 +2594,12 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
         task: SoftA64Task,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<Option<ExecutorExit>, TrapError> {
-        if let Some(exit) = self.take_delivered_root_exit(lane, binding, submission)? {
+        if let Some(exit) = self.take_delivered_root_exit(lane, binding)? {
             return Ok(Some(exit));
         }
         if let Some(retry) = binding.pending_thread_exit()?.take() {
             let context = binding.fresh_context()?;
-            return self
-                .settle_thread_exit(lane, binding, &context, retry.authority)
-                .map(Some);
+            return Self::settle_thread_exit(lane, binding, &context, retry.status).map(Some);
         }
         if let Some(owner_physical) = binding.pending_ipc_owner_physical()?.take() {
             let exit =
@@ -2713,11 +2670,11 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
             }
             let _ = binding.retained().take();
-            return self.settle_thread_exit(
+            return Self::settle_thread_exit(
                 lane,
                 binding,
                 &context,
-                ThreadExitAuthority::ClosingOwner,
+                GuestExitStatus::from_linux_code(0),
             );
         }
         if let Some(record) = zone_wait {
@@ -2845,11 +2802,9 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
             // The in-ring root owner retired the process: its terminal
             // status is the run's result.
             Err(TrapError::NativeRootExit { status, .. }) => {
-                return self.publish_native_root_exit(
-                    lane,
-                    status,
-                    SoftTerminalOwner::LoadedRootExit,
-                );
+                return self
+                    .publish_native_root_exit(lane, status)
+                    .map(LoadedStop::Settled);
             }
             Err(error) => return Err(Self::unserved(&format!("the stop {error}"))),
         };
@@ -2865,12 +2820,6 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     ) -> Result<IdleStop, TrapError> {
         use carrick_aarch64::persistent::Aarch64NativeService as _;
         if let Err(TrapError::NativeRootExit { status, binding }) = stopped.next {
-            // No host task is loaded here, so this lane owns no process
-            // terminal. Settle the crossing (`IdleRootExit::settle`: no
-            // switched record, the vCPU on the maintenance root, then the
-            // exiting space retired from the slot) and hand the receipt to
-            // the pool, which owes the status to the exact exiting thread
-            // (`take_delivered_root_exit`).
             let slot = lane.seat().zone_slot().ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 idle root exit without zone slot".into())
             })?;
@@ -2881,6 +2830,21 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                     .vcpu_mut()
                     .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
             })?;
+            #[cfg(test)]
+            {
+                let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+                    TrapError::Hypervisor("soft A64 idle root exit without zone tables".into())
+                })?;
+                let ttbr0 = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                self.report(|report| {
+                    report.idle_root_crossing = Some(IdleRootCrossing {
+                        binding: exit.binding(),
+                        ttbr0,
+                        maintenance_root,
+                        installed_space: zone.installed_space(slot),
+                    });
+                })?;
+            }
             return Ok(IdleStop::RootExit(exit));
         }
         let switched = if let Some(current) = stopped.switched_current {
@@ -3132,7 +3096,7 @@ struct SoftRootDriven {
     /// carrier's dispatcher that leaves the pool's driver. The summary
     /// drops that handle before it samples, so before the carrier retires.
     host: SharedForwardHost,
-    report: SoftRunTally,
+    report: SoftA64RunTally,
     metrics: CarrierRunMetrics,
 }
 
@@ -3140,6 +3104,22 @@ fn execute_root(
     config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
     stop: RootDriverStop,
     stall_report: Option<&std::path::Path>,
+) -> Result<
+    (
+        SoftProcessRun<HostBlockRunner>,
+        CarrierRunMetrics,
+        GuestTerminal,
+    ),
+    String,
+> {
+    execute_root_reporting(config, stop, stall_report, |_| {})
+}
+
+fn execute_root_reporting(
+    config: &carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'_>,
+    stop: RootDriverStop,
+    stall_report: Option<&std::path::Path>,
+    observe: impl FnOnce(&SoftA64RunTally),
 ) -> Result<
     (
         SoftProcessRun<HostBlockRunner>,
@@ -3205,20 +3185,19 @@ fn execute_root(
             GuestTerminal::Exited(status) => status.code(),
             GuestTerminal::Signaled(signal) => signal.shell_status(),
         };
-        let census = driven.report.reply_census;
-        let terminal_owner = driven.report.terminal_owner;
+        let census = driven.report.run.reply_census;
         let summary = finish_single_process_summary(
             engine,
             &mut dispatcher,
             kernel,
             reporter,
-            &driven.report.refused_by_runner,
+            &driven.report.run.refused_by_runner,
             exit_code,
             census.total(),
             census,
-            driven.report.terminating_fault,
+            driven.report.run.terminating_fault,
         );
-        Ok((summary, driven.terminal, driven.metrics, terminal_owner))
+        Ok((summary, driven.terminal, driven.metrics, driven.report))
     });
     #[cfg(feature = "carrier-pool-test-control")]
     let stopped = root_driver_fault::at(stop.armed, root_driver_fault::Stage::Reclaimed);
@@ -3229,8 +3208,9 @@ fn execute_root(
     let retired = carrier.retire();
     #[cfg(feature = "carrier-pool-test-control")]
     stopped?;
-    let (summary, terminal, metrics, terminal_owner) = summary?;
+    let (summary, terminal, metrics, report) = summary?;
     let engine = retired?;
+    observe(&report);
     Ok((
         SoftProcessRun {
             exit_code: summary.exit_code,
@@ -3239,7 +3219,6 @@ fn execute_root(
             syscalls_dispatched: summary.syscalls_dispatched,
             reply_census: summary.reply_census,
             terminating_fault: summary.terminating_fault,
-            terminal_owner,
             counted_enosys: summary.counted_enosys,
             vmas: summary.vmas,
             frame_inventory: summary.frame_inventory,
@@ -3348,7 +3327,7 @@ fn drive_root_pool(
     let shared = (
         SharedForwardHost::new(Arc::clone(dispatcher)),
         capabilities,
-        Arc::<super::CarrierRunReport<SoftRunTally>>::default(),
+        Arc::<super::CarrierRunReport<SoftA64RunTally>>::default(),
     );
     let budget = config.max_syscalls.max(1);
     let futex = Arc::new(carrick_thread::thread::FutexTable::new());
@@ -3526,3 +3505,84 @@ fn stalled(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod terminal_owner_tests {
+    use std::path::Path;
+
+    use carrick_abi::LINUX_SIGKILL;
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    use super::{
+        GuestDeathSignal, GuestTerminal, RootDriverStop, ThreadKey, execute_root_reporting,
+    };
+
+    #[test]
+    fn soft_a64_terminal_owner_idle_receipt_carries_sigkill() {
+        let rootfs = tempfile::tempdir().expect("create the SIGKILL fixture rootfs");
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../carrick-cli/tests/fixtures/a64_terminal_owner_sigkill.c");
+        let binary = rootfs.path().join("terminal_sigkill");
+        let compile = std::process::Command::new("cc")
+            .args(["-nostdlib", "-static", "-no-pie", "-o"])
+            .arg(&binary)
+            .arg(source)
+            .output()
+            .expect("compile the soft A64 SIGKILL fixture");
+        assert!(
+            compile.status.success(),
+            "SIGKILL fixture compilation failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let elf = std::fs::read(binary).expect("read the SIGKILL fixture ELF");
+        let el1 = std::env::var_os("CARRICK_A64_ELF")
+            .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+        let mut config = SoftSingleProcessConfig::new(&elf, "/terminal_sigkill");
+        config.rootfs_dir = Some(rootfs.path());
+        config.el1_elf_override = el1.as_deref();
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (_, metrics, terminal) =
+            execute_root_reporting(&config, RootDriverStop::default(), None, |report| {
+                let crossing = report
+                    .idle_root_crossing
+                    .as_ref()
+                    .expect("the SIGKILL fixture must settle an idle root exit");
+                assert_eq!(
+                    crossing.ttbr0,
+                    crossing.maintenance_root.raw(),
+                    "the idle root exit must restore the maintenance TTBR0"
+                );
+                assert_eq!(
+                    crossing.installed_space, 0,
+                    "the idle root exit must retire the installed space"
+                );
+                let (claimant, mm) = report
+                    .idle_root_claimant
+                    .expect("the SIGKILL fixture must take the delivered root exit");
+                assert!(
+                    crossing.binding.issued(),
+                    "the crossing must carry an issued execution binding"
+                );
+                assert_eq!(
+                    ThreadKey::from_execution_binding(crossing.binding),
+                    Some(claimant),
+                    "the claimant must match the authenticated exiting thread"
+                );
+                assert_eq!(
+                    crossing.binding.mm, mm,
+                    "the claimant must match the authenticated exiting address space"
+                );
+            })
+            .expect("the SIGKILL fixture must finish through the production root driver");
+        assert_eq!(
+            terminal,
+            GuestTerminal::Signaled(GuestDeathSignal::from_linux(LINUX_SIGKILL).expect("SIGKILL")),
+            "the idle root exit must publish a signal-9 terminal"
+        );
+        assert!(
+            metrics.executor_entries > 0,
+            "the SIGKILL fixture must enter the shared executor"
+        );
+    }
+}
