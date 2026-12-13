@@ -130,7 +130,6 @@ Path roots: `R` = `crates/carrick-runtime/src/vcpu_loop`. Lines at L1 head
 | P18 | Scheduler continuation transfer and re-park | `carrick-kernel/src/kernel/scheduler.rs:5104–5154,6695–6719`; `kernel/continuation.rs:418–426,2962–3005` | host forwards | **Kept**, with explicit same-operation grant to receipt custody. |
 | P19 | Zone handback arbitration | `carrick-sched-core/src/lib.rs:8112–8198` | zone waits | **Kept**, proof includes cancellation intent and retained/parked custody. |
 | P20 | ARM owed kick | `carrick-aarch64/src/owed_kick.rs:61–83,249–259`; soft `carrick-softcpu-aarch64-host/src/facade.rs:2484`, HVF `carrick-vmm-hvf/src/trap.rs:7812` | soft A64, HVF | **Kept** as existing zone obligation independent of the seat entry kick. |
-
 | P21 | L3b idle proof source and issuer | `R/executor/carrier.rs:1064–1091` `CarrierExecutor::run_idle_lane` (issuer); `R/executor/backend.rs:930–1019` `RetainedIdleSlot`, `IdleProofSource { Zone, Retained, Unexposed }`, `SettledIdleSlot::admit_source`; `R/executor/cpl0.rs:92,935–938` retained physical zone | KVM x86, soft x86; `Zone` on soft A64 | **Kept** as the sole stopped-seat idle proof path. `Unexposed` refuses; occupied retained physical slots issue `GuestIdleExit::OwedKick`, never `Idle`. |
 
 bhyve and NVMM have no park or resume path beyond the kick (P13): their
