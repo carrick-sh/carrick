@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use carrick_hal::{OsError, TrapError};
+use carrick_kernel_arena::wait::SpinYield;
 use carrick_softcpu_x86::apic::MonotonicTscClock;
 use carrick_softcpu_x86::{
     ApicCluster, ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration,
@@ -223,16 +224,8 @@ impl SoftVm {
                     .map_err(|error| fail(format!("soft slot retirement {base:?}: {error:?}")))?
             };
             if let Some(retirement) = retirement {
-                let mut pending = retirement.pending;
-                let completion = loop {
-                    match pending.try_complete() {
-                        Ok(completion) => break completion,
-                        Err(next) => {
-                            pending = next;
-                            std::thread::yield_now();
-                        }
-                    }
-                };
+                let completion =
+                    SpinYield.until_ready(retirement.pending, |pending| pending.try_complete());
                 let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
                 extents.reclaim(&completion);
             }
@@ -456,14 +449,13 @@ impl SoftCarrierMemory {
 // before replacing the placement or releasing the previous snapshot.
 unsafe impl SoftMmuMemory for SoftCarrierMemory {
     fn acquire_split_lock(&self) {
-        while self
-            .vm
-            .split_lock
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            std::thread::yield_now();
-        }
+        SpinYield.until_ready((), |()| {
+            self.vm
+                .split_lock
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .map(|_| ())
+                .map_err(|_| ())
+        });
     }
 
     fn release_split_lock(&self) {

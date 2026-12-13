@@ -2,6 +2,16 @@
   "schema": 1,
   "authority_debt": [
     {
+      "from": "carrick_host::host_proc::imp::pid_info",
+      "to": "carrick_host::host_facts::LinuxMetadataTarget::metadata",
+      "issue": 3823
+    },
+    {
+      "from": "carrick_kernel_arena::wait::<SpinYield as WaitWake>::wait",
+      "to": "carrick_kernel_arena::wait::SpinYield::until_ready",
+      "issue": 3823
+    },
+    {
       "from": "carrick_vmm_hvf::trap::foreign_mm::MmAccessState::bind_cow_runtime",
       "to": "carrick_aarch64::foreign_mm::MmAccessCore<B>::register_deferred_anonymous",
       "issue": 3499

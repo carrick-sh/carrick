@@ -25,6 +25,7 @@ carrick-abi = { path = "../carrick-abi" }
 carrick-el1-abi = { path = "../carrick-el1-abi" }
 carrick-guest-arch = { path = "../carrick-guest-arch" }
 carrick-hal = { path = "../carrick-hal" }
+carrick-kernel-arena = { path = "../carrick-kernel-arena" }
 carrick-mem = { path = "../carrick-mem" }
 carrick-softcpu-x86 = { path = "../carrick-softcpu-x86" }
 carrick-softmmu = { path = "../carrick-softmmu", features = ["std"] }

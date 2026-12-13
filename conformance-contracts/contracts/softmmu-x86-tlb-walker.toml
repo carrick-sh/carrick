@@ -113,6 +113,7 @@ vm_free = [
   "carrick-softmmu::softmmu_contract::permission_classes_not_present_write_cow_nx_and_upper_half_va",
   "carrick-softmmu::softmmu_contract::red_first_non_present_precedence_ignored_nonleaf_bits_and_reserved_bits",
   "carrick-softmmu::softmmu_contract::two_thread_invlpg_eviction_and_cr3_root_switch_flush_match_hardware",
+  "carrick-vmm-soft::soft_hello::production_ring_resumes_after_retiring_a_child_slot",
 ]
 
 [bindings.unresolved]

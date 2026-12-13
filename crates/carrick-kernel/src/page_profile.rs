@@ -99,7 +99,7 @@ fn kvm_device_present_from_metadata<T>(metadata: std::io::Result<T>) -> bool {
 fn host_kvm_device_present() -> bool {
     #[cfg(target_os = "linux")]
     {
-        kvm_device_present_from_metadata(std::fs::metadata("/dev/kvm"))
+        kvm_device_present_from_metadata(carrick_host::host_facts::kvm_device_status())
     }
     #[cfg(not(target_os = "linux"))]
     {
