@@ -521,6 +521,7 @@ surfaces = [
   { path = "crates/carrick-el1-linux/src/native_process_runtime.rs", contract = "process.native.arm-admission" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime.rs", contract = "process.native.short-lock" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime.rs", contract = "process.native.terminal-child" },
+  { path = "crates/carrick-el1-linux/src/native_process_runtime/fold_marker.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime/futex.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime/futex.rs", contract = "kernel.futex.contention" },
   { path = "crates/carrick-el1-linux/src/native_process_runtime/futex.rs", contract = "kernel.memory.owner-wait" },
