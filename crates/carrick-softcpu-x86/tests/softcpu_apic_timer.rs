@@ -5243,6 +5243,20 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
         let target_rip = CODE_VA + 3;
         let frame_words = [target_rip, 0x08u64, 0x2 | (1 << 16), STACK_VA + 0x800, 0x10];
         let frame_bytes: Vec<u8> = frame_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        // Second IRETQ frame targeting `jmp B` (CODE_VA + 6 -> already-chained B at CODE_VA + 8).
+        let jmp_frame_rsp = STACK_VA + 0x580;
+        let jmp_target_rip = CODE_VA + 6;
+        let jmp_frame_words = [
+            jmp_target_rip,
+            0x08u64,
+            0x2 | (1 << 16),
+            STACK_VA + 0x800,
+            0x10,
+        ];
+        let jmp_frame_bytes: Vec<u8> = jmp_frame_words
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
         let stack_gpa = {
             let pte = machine
                 .mem()
@@ -5250,6 +5264,9 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
             pte & 0x000f_ffff_ffff_f000
         };
         machine.mem_mut().write_gpa(stack_gpa + 0x600, &frame_bytes);
+        machine
+            .mem_mut()
+            .write_gpa(stack_gpa + 0x580, &jmp_frame_bytes);
 
         let warm = machine
             .running()
@@ -5301,8 +5318,29 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
             assert_eq!(machine.cpu().chain_link_count(), warmed_links);
         }
 
-        // Resume at CODE_VA: warmed links still work without relinking!
-        machine.context_mut().rip = CODE_VA;
+        // Next, step `jmp B` (CODE_VA + 6) with RF=1, then continue NATURALLY
+        // into already-chained B (CODE_VA + 8) with RF=0. The stepping block
+        // must not have allocated/published a pending chain slot into B, and
+        // a second RF=1 step at `jmp B` with full fuel must still retire only
+        // that 1 instruction.
+        machine.context_mut().gpr[reg::RSP] = jmp_frame_rsp;
+        machine.context_mut().rip = CODE_VA + 0x1000;
+        let iret_jmp = machine
+            .running()
+            .run_chain(1, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(iret_jmp.blocks, 1);
+        assert_eq!(machine.context().rip, jmp_target_rip);
+        let rf_jmp_step = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .unwrap();
+        assert_eq!(rf_jmp_step.blocks, 1);
+        assert_eq!(machine.context().rip, CODE_VA + 8);
+        assert_eq!(machine.context().rflags & (1 << 16), 0);
+
+        // Continue naturally at B (CODE_VA + 8): warmed links still hit with
+        // zero relinking and zero new link written from the stepping block!
         let chained_before = machine.cpu().chained_block_count();
         let resume = machine
             .running()
@@ -5312,8 +5350,31 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
         assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
         assert_eq!(machine.cpu().links_written_count(), written_before);
         if jit {
+            assert_eq!(machine.cpu().chain_link_count(), warmed_links);
             assert!(machine.cpu().chained_block_count() > chained_before + 10);
         }
+
+        // Repeat RF=1 step on `jmp B` with full CHAIN_QUANTUM fuel: must still
+        // execute 1 block and stop at B (never chain out of a stepping block).
+        machine.context_mut().gpr[reg::RSP] = jmp_frame_rsp;
+        machine.context_mut().rip = CODE_VA + 0x1000;
+        let iret_jmp2 = machine
+            .running()
+            .run_chain(1, &|| false, |_, _| {})
+            .unwrap();
+        assert_eq!(iret_jmp2.blocks, 1);
+        let rf_jmp_step2 = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+            .unwrap();
+        assert_eq!(
+            rf_jmp_step2.blocks, 1,
+            "second RF=1 launch on jmp B must not follow any link"
+        );
+        assert_eq!(machine.context().rip, CODE_VA + 8);
+        assert_eq!(machine.cpu().stepping_launch_count(), step_before + 3);
+        assert_eq!(machine.cpu().chain_unlink_count(), unlinks_before);
+        assert_eq!(machine.cpu().links_written_count(), written_before);
         rf_arch.push((
             machine.context().gpr[reg::RCX],
             machine.context().gpr[reg::RDX],
@@ -5596,13 +5657,13 @@ fn stepping_launches_drop_link_and_follow_nothing_across_all_five_inputs() {
                 assert_eq!(machine.cpu().chain_link_count(), warmed_links);
             }
 
-            // Disarm and resume: hits resume without relinking.
+            // Disarm and continue naturally from B (CODE_VA + 8): hits resume
+            // without relinking and without linking the stepping `jmp B` into B.
             if arm_ts {
                 machine.context_mut().cr0 &= !(1 << 3);
             } else {
                 machine.context_mut().dr[7] = 0;
             }
-            machine.context_mut().rip = CODE_VA;
             let chained_before = machine.cpu().chained_block_count();
             let resume = machine
                 .running()
@@ -6063,7 +6124,19 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             }
         }
         let c_va = CODE_VA + code.len() as u64;
-        code.extend_from_slice(&[0x48, 0x8b, 0x16, 0xe6, 0x80]); // mov rdx, [rsi]; out 0x80, al
+        // C: test r10, r10; jz skip (+3); read_va: mov rdx, [rsi]; skip: out 0x80, al
+        // On pass 0 for POPFQ cases, r10=0 and r11 keeps the SAME AC so B -> C
+        // runs cleanly under the unchanged mode (would link B -> C if `!ends_in_popf`
+        // were removed); on pass 1, r10=1 and r11 flips AC!
+        code.extend_from_slice(&[
+            0x4d, 0x85, 0xd2, // test r10, r10
+            0x74, 0x03, // jz +3 (skip mov rdx, [rsi])
+        ]);
+        let read_va = CODE_VA + code.len() as u64;
+        code.extend_from_slice(&[
+            0x48, 0x8b, 0x16, // mov rdx, [rsi]
+            0xe6, 0x80, // out 0x80, al
+        ]);
 
         let (mut machine, data_frame, isr_frame) = setup_apic_machine(0, &code);
         machine.mem_mut().write_gpa(isr_frame.raw(), &pf_isr);
@@ -6076,10 +6149,14 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             .mem_mut()
             .write_gpa(user_data.raw(), &0x0123_4567_89ab_cdefu64.to_le_bytes());
 
-        // Run twice: pass 0 warms A->A and A->B; pass 1 runs A chained with
-        // fuel remaining straight into B (even after a TLB-flushing MOV CR4,
-        // A->A chains inside the same launch before falling into B).
+        // Run twice: pass 0 warms A->A and A->B (and, for POPFQ, runs with
+        // unchanged AC and r10=0 so any illegal POPFQ chain tail would link
+        // B->C under the original mode); pass 1 runs A chained with fuel left
+        // straight into B and flips mode!
+        let is_popfq = matches!(op, ModeOp::PopfqSetAc | ModeOp::PopfqClearAc);
+        let is_mov_cr4 = matches!(op, ModeOp::MovCr4ClearSmap | ModeOp::MovCr4SetSmap);
         for pass in 0..2 {
+            let warm_same_mode = pass == 0 && is_popfq;
             let ctx = machine.context_mut();
             ctx.set_smap_enabled(init_smap);
             ctx.rflags = if init_ac { 0x2 | (1 << 18) } else { 0x2 };
@@ -6087,10 +6164,15 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             ctx.gpr[reg::RCX] = 0;
             ctx.gpr[reg::RSI] = USER_DATA_VA;
             ctx.gpr[reg::RDX] = 0;
-            ctx.gpr[reg::R11] = match op {
-                ModeOp::PopfqSetAc => 0x2 | (1 << 18),
-                ModeOp::PopfqClearAc => 0x2,
-                _ => 0,
+            ctx.gpr[reg::R10] = u64::from(!warm_same_mode);
+            ctx.gpr[reg::R11] = if warm_same_mode {
+                ctx.rflags
+            } else {
+                match op {
+                    ModeOp::PopfqSetAc => 0x2 | (1 << 18),
+                    ModeOp::PopfqClearAc => 0x2,
+                    _ => 0,
+                }
             };
             ctx.gpr[reg::RAX] = match op {
                 ModeOp::MovCr4ClearSmap => ctx.cr4 & !(1 << 21),
@@ -6103,6 +6185,24 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             let dispatches_before = machine.cpu().dispatch_count();
             let chained_before = machine.cpu().chained_block_count();
             let mut final_exit = None;
+            if pass == 1 && !is_mov_cr4 {
+                // Single dispatcher launch with full fuel: A chains A->A (3x)->B
+                // (5 blocks total) and MUST stop at `c_va` before C runs!
+                let first = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                    .unwrap();
+                assert_eq!(
+                    first.blocks, 5,
+                    "pass 1 first launch must stop after A (4x) + mode-changing B, before C"
+                );
+                assert_eq!(first.exit, None);
+                assert_eq!(
+                    machine.context().rip,
+                    c_va,
+                    "RIP must stop at C so C runs in a fresh launch under the new mode"
+                );
+            }
             for _ in 0..8 {
                 let launch = machine
                     .running()
@@ -6128,7 +6228,12 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                     None => {}
                 }
             }
-            if expect_read_ok {
+            if warm_same_mode {
+                assert!(matches!(
+                    final_exit,
+                    Some(SoftMachineExit::IoOut { port: 0x80, .. })
+                ));
+            } else if expect_read_ok {
                 assert!(
                     matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
                     "pass {pass}: expected user read success, got {final_exit:?}"
@@ -6139,7 +6244,7 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                     matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
                     "pass {pass}: expected SMAP #PF, got {final_exit:?}"
                 );
-                assert_eq!(machine.context().gpr[reg::R13], c_va);
+                assert_eq!(machine.context().gpr[reg::R13], read_va);
             }
             if pass == 1 {
                 assert!(
@@ -6222,8 +6327,11 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
             );
         }
 
-        // Pass 0 warms A->A and A->B; Pass 1 enters A chained directly into B with full fuel.
+        // Pass 0 warms A->A and A->B (for PopfqTf, pass 0 runs with TF=0 so an
+        // illegal POPFQ chain tail would link B->C while non-stepping); Pass 1
+        // enters A chained directly into B with full fuel and turns stepping ON!
         for pass in 0..2 {
+            let warm_no_tf = pass == 0 && matches!(op, StepOp::PopfqTf);
             let ctx = machine.context_mut();
             ctx.rflags = 0x2; // IF=0, TF=0
             ctx.interrupt_shadow = false;
@@ -6237,6 +6345,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
             ctx.gpr[reg::RSP] = STACK_VA + 0x800;
             ctx.rip = CODE_VA;
             ctx.gpr[reg::R11] = match op {
+                StepOp::PopfqTf if warm_no_tf => 0x2,
                 StepOp::PopfqTf => 0x2 | (1 << 8),
                 _ => 0,
             };
@@ -6255,6 +6364,18 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
             let step_before = machine.cpu().stepping_launch_count();
             let dispatches_before = machine.cpu().dispatch_count();
             let chained_before = machine.cpu().chained_block_count();
+            if pass == 1 && matches!(op, StepOp::PopfqTf) {
+                let first = machine
+                    .running()
+                    .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                    .unwrap();
+                assert_eq!(
+                    first.blocks, 5,
+                    "POPFQ setting TF must end the launch after A (4x) + B, before C"
+                );
+                assert_eq!(first.exit, None);
+                assert_eq!(machine.context().rip, c_va);
+            }
             let mut final_exit = None;
             for _ in 0..8 {
                 let launch = machine
@@ -6280,6 +6401,13 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     }
                     None => {}
                 }
+            }
+            if warm_no_tf {
+                assert!(matches!(
+                    final_exit,
+                    Some(SoftMachineExit::IoOut { port: 0x80, .. })
+                ));
+                continue;
             }
             assert!(
                 matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x82, .. })),
