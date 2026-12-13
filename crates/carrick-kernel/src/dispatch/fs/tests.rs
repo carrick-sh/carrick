@@ -2581,11 +2581,28 @@ mod serial_host {
         );
         assert!(fd >= 0, "write-intent openat: {fd}");
         let open_file = dispatcher.open_file(fd as i32).unwrap();
+        let lower_tag = open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower()));
+        memory.write_bytes(0x9000, b"UP").unwrap();
         assert_eq!(
-            open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower())),
-            Some(false), "write-intent openat adopted the immutable lower",
+            lane_syscall(
+                &mut dispatcher,
+                &mut memory,
+                64,
+                [fd as u64, 0x9000, 2, 0, 0, 0]
+            ),
+            2,
+            "write-intent child write",
         );
-        assert_eq!(std::fs::read(&file_path).unwrap(), bytes);
+        assert_eq!(
+            std::fs::read(&file_path).unwrap(),
+            bytes,
+            "write-intent openat wrote the lower cache"
+        );
+        assert_eq!(
+            lower_tag,
+            Some(false),
+            "write-intent openat adopted the immutable lower",
+        );
     }
 
     #[cfg(target_os = "macos")]
