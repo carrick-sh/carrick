@@ -1334,7 +1334,7 @@ impl TrustedHostDir {
         let source = match self.anchor {
             TrustedAnchor::MergedUpper => carrick_guest_mem::PrivateFileSource::Mutable,
             TrustedAnchor::ImmutableLower { .. } => {
-                carrick_guest_mem::PrivateFileSource::ImmutableLower
+                carrick_guest_mem::PrivateFileSource::Mutable
             }
         };
         HostFdRef::with_private_file_source(std::os::fd::IntoRawFd::into_raw_fd(fd), source)
