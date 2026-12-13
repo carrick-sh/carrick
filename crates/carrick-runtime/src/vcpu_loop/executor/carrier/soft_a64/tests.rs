@@ -782,27 +782,7 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
 
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
-    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/vcpu_loop/executor/carrier/soft_a64/fixtures/host_signal_entry.c");
-    let binary = tempfile::tempdir().expect("soft A64 signal fixture directory");
-    let output = binary.path().join("host_signal_entry");
-    let compiler = if cfg!(target_arch = "aarch64") {
-        "cc"
-    } else {
-        "aarch64-linux-gnu-gcc"
-    };
-    let compile = std::process::Command::new(compiler)
-        .args(["-nostdlib", "-static", "-no-pie", "-o"])
-        .arg(&output)
-        .arg(&source)
-        .output()
-        .expect("compile trusted soft A64 signal fixture");
-    assert!(
-        compile.status.success(),
-        "soft A64 signal fixture: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
-    let elf = std::fs::read(output).expect("read soft A64 signal fixture");
+    let elf = include_bytes!("fixtures/host_signal_entry.elf");
     let el1 = std::env::var_os("CARRICK_A64_ELF")
         .map(|path| std::fs::read(path).expect("read production EL1 image"));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -830,7 +810,7 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
     );
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut config = SoftSingleProcessConfig::new(&elf, "/host_signal_entry");
+        let mut config = SoftSingleProcessConfig::new(elf, "/host_signal_entry");
         config.el1_elf_override = el1.as_deref();
         let result = super::execute_root(
             &config,
