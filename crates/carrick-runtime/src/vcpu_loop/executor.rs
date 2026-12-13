@@ -9,6 +9,7 @@ use carrick_fatal::carrick_fatal;
 use carrick_kernel::kernel::objects::{
     BlockedReason, ExecutionFailure, ExecutionGeneration, ExecutorId, ThreadKey,
 };
+use carrick_kernel::kernel::scheduler::BlockedHandoffError;
 use carrick_kernel::kernel::{ExecutorKick, Scheduler, SettlementDisposition};
 
 pub mod binding;
@@ -1559,26 +1560,45 @@ where
                     vfork_activation,
                 } => {
                     let registration = control.wait_service.prepare_registration(&continuation);
-                    if let Some(activation) = vfork_activation {
-                        if let Err(error) = activation.activate() {
-                            let death_error = death.publish(error.to_string());
-                            let settlement = fail_running_and_retire::<F::TaskBinding, _>(
-                                resolver.as_ref(),
-                                scheduler,
-                                running,
-                                ExecutionFailure::SnapshotRestoreFailed,
-                                receipts,
+                    drop(submission_authority);
+                    // A vfork child is the parent's wake source. Its prepared
+                    // activation runs only after the parent's seat handoff and
+                    // enrolment succeed; when either refuses, the scheduler
+                    // drops it unrun and that drop releases the child's job
+                    // reservation before the child is ever published.
+                    let activate = move || match vfork_activation {
+                        Some(activation) => activation
+                            .activate()
+                            .map_err(|error| death.publish(error.to_string())),
+                        None => Ok(()),
+                    };
+                    match scheduler.settle_blocked_continuation_then(
+                        running,
+                        *continuation,
+                        registration,
+                        activate,
+                    ) {
+                        Ok(disposition) => {
+                            reaped_settlement = disposition == SettlementDisposition::TargetReaped;
+                            Ok(ExecutorPoolEvent::SettledBlocked { thread, generation })
+                        }
+                        Err(BlockedHandoffError::Scheduler(error)) => Err(error),
+                        Err(BlockedHandoffError::AfterEnrol(death_error)) => {
+                            // The scheduler failed the parked parent exactly
+                            // once (cancelling its registration); its job
+                            // result publishes behind the death verdict.
+                            resolver.retire(thread, generation);
+                            binding.after_executor_failure_settlement(format!(
+                                "{:?}: {death_error}",
+                                ExecutionFailure::SnapshotRestoreFailed
+                            ));
+                            receipts.record(
+                                executor_id,
+                                ExecutorPoolEvent::Failed { thread, generation },
                             );
-                            return Err(with_settlement_error(death_error, settlement));
+                            return Err(death_error);
                         }
                     }
-                    drop(submission_authority);
-                    scheduler
-                        .settle_blocked_continuation(running, *continuation, registration)
-                        .map(|disposition| {
-                            reaped_settlement = disposition == SettlementDisposition::TargetReaped;
-                            ExecutorPoolEvent::SettledBlocked { thread, generation }
-                        })
                 }
                 ExecutorExit::Preempted
                     if kick.is_shutdown_interrupted()
