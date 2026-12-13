@@ -159,4 +159,5 @@ product_feature_rule carrick-kernel
 product_feature_rule carrick-kernel deferred-capture-test-control
 product_feature_rule carrick-hal
 product_feature_rule carrick-vfs
+product_feature_rule carrick-softmmu
 exit $fail
