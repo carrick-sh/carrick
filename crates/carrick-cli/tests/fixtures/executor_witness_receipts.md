@@ -48,18 +48,16 @@ host pipe. The test only supplies the wake byte after the child's
 marker. Linux exits 42 after the root reads the byte and `wait4` reports
 the child killed by SIGKILL.
 
-The production run report must count an actual KVM idle kick against the
-switched record sampled from that CPU's real slot. The next load can
-only follow authenticated settlement of that same record, and delivery
-of the owed kick is a separate event. The provisional fields are
-`idle_kicks_with_switched_record`, `idle_kicks_settled_before_load`, and
-`idle_owed_kicks_delivered`. If scheduling permits the workload to finish
-without that kick, use a test-control one-shot on the armed **idle**
-entry, gated on a live switched record in that slot. Use the existing
-kick handle against the actual idle vCPU and let the next `KVM_RUN`
-produce the stop. The loaded-pre-entry and off-root probes observe a
-different lane. A synthetic `CarrierRunExit::Kick` supplies none of the
-required evidence.
+The CLI row captures one live zonedump at the child marker, before
+releasing stdin. It checks that the parent has a retained host-read record
+and the physical peer holds the switched child record. It then verifies the
+native and guest wake/reap protocol. This is a workload control; it does
+not claim the peer has reached a physical idle stop at the snapshot.
+
+#925 owns the authenticated occupied-idle proof, including the actual KVM
+kick, same-slot settlement, owed-kick delivery, and deletion mutants. The
+production KVM pool test is
+`crates/carrick-vmm-kvm/tests/cpl0_initial_mm.rs::idle_kick_with_switched_native_record_settles_before_next_load`.
 
 ## #1059 (L3c)
 
