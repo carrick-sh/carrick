@@ -1038,6 +1038,7 @@ impl SettledIdleSlot {
                 tracing::trace!(
                     target: "carrick::idle_proof",
                     slot = ?Some(slot),
+                    slot_id = u64::from(slot.raw()),
                     zone_present = true,
                     accepted = admitted.is_ok(),
                     current_present = current.is_some(),
