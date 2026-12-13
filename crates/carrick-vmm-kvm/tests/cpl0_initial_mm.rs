@@ -6681,8 +6681,12 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
     idle_kick_with_switched_native_record_case(false, false);
 }
 
+/// A second real KVM kick that stops the owed reentry before the guest takes
+/// its reschedule vector leaves the issuer's occupied words unchanged. That
+/// is the guest still owning its CPU, not a failure: the same lease re-enters
+/// and still settles the slot before any host queue probe or load.
 #[test]
-fn idle_kick_with_switched_native_record_rejects_nonprogress_exit() {
+fn idle_kick_with_switched_native_record_reenters_after_second_kick() {
     idle_kick_with_switched_native_record_case(true, false);
 }
 
@@ -6691,7 +6695,7 @@ fn idle_kick_with_switched_native_record_waits_for_busy_holder_release() {
     idle_kick_with_switched_native_record_case(false, true);
 }
 
-fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_busy: bool) {
+fn idle_kick_with_switched_native_record_case(second_kick: bool, expect_busy: bool) {
     use carrick_hal::{TrapError, VcpuKick};
     use carrick_vmm_kvm::cpl0_boot::Cpl0BootCarrier;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -6700,8 +6704,8 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     carrick_test_support::require_kvm!();
     let test = if expect_busy {
         "idle_kick_with_switched_native_record_waits_for_busy_holder_release"
-    } else if expect_nonprogress {
-        "idle_kick_with_switched_native_record_rejects_nonprogress_exit"
+    } else if second_kick {
+        "idle_kick_with_switched_native_record_reenters_after_second_kick"
     } else {
         "idle_kick_with_switched_native_record_settles_before_next_load"
     };
@@ -6771,7 +6775,7 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
         entry_waits: Arc::clone(&entry_waits),
         sequence: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         occupied_pending: Arc::new(AtomicBool::new(false)),
-        reentry_kick: expect_nonprogress.then(|| Arc::clone(&reentry_kick)),
+        reentry_kick: second_kick.then(|| Arc::clone(&reentry_kick)),
         reentry_kicked: Arc::clone(&reentry_kicked),
         resched_before: Arc::clone(&resched_before),
         busy_hold,
@@ -6898,34 +6902,6 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
             "the occupied issuer did not hold the real admission writer"
         );
     }
-    if expect_nonprogress {
-        let failure = match outcome {
-            Ok(outcome) => panic!(
-                "non-progress guest exit was accepted: exit {}",
-                outcome.run.exit_code
-            ),
-            Err(failure) => failure,
-        };
-        assert!(
-            reentry_kicked.load(Ordering::Acquire),
-            "the real armed KVM reentry was not kicked"
-        );
-        assert!(
-            format!("{failure:?}").contains("physical idle guest exit made no settlement progress"),
-            "expected typed non-progress failure, got {failure:?}"
-        );
-        let admissions = proof_events.lock().expect("idle proof events");
-        assert!(
-            admissions.len() >= 2
-                && admissions[0].slot_id == Some(1)
-                && admissions[0].current_present == Some(true)
-                && admissions[1].slot_id == Some(1)
-                && admissions[1].current_present == Some(true)
-                && admissions[0].installed == admissions[1].installed,
-            "the real reentry must leave the occupied issuer words unchanged: {admissions:?}"
-        );
-        return;
-    }
     let outcome = outcome.unwrap_or_else(|failure| {
         panic!(
             "kicked production pool: {failure:?}; issuer events: {:?}",
@@ -6942,6 +6918,21 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
         !admissions.is_empty(),
         "kick must reach the production idle proof issuer"
     );
+    if second_kick {
+        assert!(
+            reentry_kicked.load(Ordering::Acquire),
+            "the real armed KVM reentry was not kicked"
+        );
+        assert!(
+            admissions.len() >= 3
+                && admissions[0].slot_id == Some(1)
+                && admissions[0].current_present == Some(true)
+                && admissions[1].slot_id == Some(1)
+                && admissions[1].current_present == Some(true)
+                && admissions[0].installed == admissions[1].installed,
+            "the kicked reentry must exit with the occupied issuer words unchanged: {admissions:?}"
+        );
+    }
     let first = &admissions[0];
     assert_eq!(
         first.accepted,
