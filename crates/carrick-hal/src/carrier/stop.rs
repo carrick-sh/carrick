@@ -257,6 +257,15 @@ pub struct CrossingReceipt<I: IsaLeaf> {
     crossing: I::Crossing,
 }
 
+/// A receipt shows its stop, never its crossing.
+impl<I: IsaLeaf> core::fmt::Debug for CrossingReceipt<I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CrossingReceipt")
+            .field("epoch", &self.epoch)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<I: IsaLeaf> CrossingReceipt<I> {
     /// The stop this receipt was issued for.
     pub const fn epoch(&self) -> StopEpoch {
@@ -287,15 +296,15 @@ mod tests {
     fn a_stop_issues_exactly_one_receipt_and_a_refusal_changes_nothing() {
         let mut stops = StopIssuer::<TestLeaf>::new();
         assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
-        let (refusal, returned) = stops.issue(&SEAL, FIRST).err().expect("no stop yet");
+        let (refusal, returned) = stops.issue(&SEAL, FIRST).expect_err("no stop yet");
         assert_eq!((refusal, returned), (IssueRefusal::NotStopped, FIRST));
 
         let epoch = stops.publish_stop(&SEAL).unwrap();
         assert_eq!(stops.issuable(), Ok(epoch));
-        let receipt = stops.issue(&SEAL, FIRST).ok().expect("first issue");
+        let receipt = stops.issue(&SEAL, FIRST).expect("first issue");
         assert_eq!((receipt.epoch(), *receipt.crossing()), (epoch, FIRST));
 
-        let (refusal, returned) = stops.issue(&SEAL, SECOND).err().expect("second issue");
+        let (refusal, returned) = stops.issue(&SEAL, SECOND).expect_err("second issue");
         assert_eq!(
             (refusal, returned),
             (IssueRefusal::AlreadyIssued(epoch), SECOND)
@@ -311,7 +320,7 @@ mod tests {
     fn a_receipt_held_across_an_entry_is_stale_until_a_load() {
         let mut stops = StopIssuer::<TestLeaf>::new();
         let first = stops.publish_stop(&SEAL).unwrap();
-        let held = stops.issue(&SEAL, FIRST).ok().expect("issue");
+        let held = stops.issue(&SEAL, FIRST).expect("issue");
         // A seat that never loaded or stopped admits no receipt at all.
         assert_eq!(
             StopIssuer::<TestLeaf>::new().admits(&held),
@@ -327,10 +336,10 @@ mod tests {
             current: Some(second),
         };
         assert_eq!(stops.admits(&held), Err(stale));
-        let (refusal, held) = stops.discharge(&SEAL, held).err().expect("stale");
+        let (refusal, held) = stops.discharge(&SEAL, held).expect_err("stale");
         assert_eq!(refusal, stale);
         // The refusal spent nothing: this stop still issues its own receipt.
-        let fresh = stops.issue(&SEAL, SECOND).ok().expect("fresh issue");
+        let fresh = stops.issue(&SEAL, SECOND).expect("fresh issue");
         assert_eq!(stops.discharge(&SEAL, fresh).ok(), Some(SECOND));
         assert_eq!(stops.admits(&held), Err(stale));
 
