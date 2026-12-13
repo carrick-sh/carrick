@@ -110,3 +110,6 @@ pub fn gzip_tar_with_links<const N: usize, const M: usize>(
     encoder.write_all(&tar_bytes).unwrap();
     encoder.finish().unwrap()
 }
+
+#[cfg(target_os = "linux")]
+pub mod report_watch;

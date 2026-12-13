@@ -3690,6 +3690,44 @@ mod terminal_owner_tests {
 
     #[test]
     fn soft_a64_terminal_owner_idle_receipt_carries_sigkill() {
+        if std::env::var_os("CARRICK_4014_RELEASE_CHILD").is_none() {
+            let dir = tempfile::tempdir().expect("create report directory");
+            let report = dir.path().join("root-wait-report");
+            let watch = carrick_test_support::report_watch::ReportWatch::new(&report)
+                .expect("watch report before starting the root driver");
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args(["--exact", "vcpu_loop::executor::carrier::soft_a64::terminal_owner_tests::soft_a64_terminal_owner_idle_receipt_carries_sigkill", "--nocapture"])
+                .env("CARRICK_4014_RELEASE_CHILD", "1")
+                .env("CARRICK_4014_REPORT", &report)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("start witnessed root driver");
+            if let Err(error) = watch.wait_for(
+                std::time::Duration::from_secs(30),
+                carrick_test_support::report_watch::soft_root_has_host_wait,
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGKILL fixture never established the root host wait: {error}");
+            }
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .expect("release pipe")
+                .write_all(b"K")
+                .expect("release worker after root host wait");
+            let output = child.wait_with_output().expect("witness process");
+            assert!(
+                output.status.success(),
+                "witness failed: {} {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let rootfs = tempfile::tempdir().expect("create the SIGKILL fixture rootfs");
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../carrick-cli/tests/fixtures/a64_terminal_owner_sigkill.c");
@@ -3711,13 +3749,15 @@ mod terminal_owner_tests {
 
         let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let observations = std::sync::Arc::new(parking_lot::Mutex::new((None, None)));
-        let (_, metrics, terminal) = execute_root(
+        let report = std::env::var_os("CARRICK_4014_REPORT").expect("root wait report path");
+        let (run, metrics, terminal) = execute_root(
             &config,
             RootDriverStop::default(),
-            None,
+            Some(std::path::Path::new(&report)),
             Some(std::sync::Arc::clone(&observations)),
         )
         .expect("the SIGKILL fixture must finish through the production root driver");
+        assert_eq!(run.stdout, b"K", "the worker must take the observed release");
         {
             let observations = observations.lock();
             let crossing = observations

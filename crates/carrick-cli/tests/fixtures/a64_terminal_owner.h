@@ -3,9 +3,10 @@
  * defines TERMINAL_OWNER_MODE and includes this file; no timing sleeps.
  *
  * MODE 1 (sigkill): root blocks in `read(pipe)` into an untouched anonymous
- *   mmap page (the #3902 owner-wait origin). The worker forces a host
- *   crossing (`mmap`+`munmap`), so root is settled into its host wait, then
- *   calls `kill(getpid(), SIGKILL)`. Linux: the process dies by signal 9.
+ *   mmap page (the #3902 owner-wait origin). The worker waits for one byte
+ *   from the real stdin pipe. The host witness writes it only after the
+ *   run's report observes root Blocked(HostWait), then the worker calls
+ *   `kill(getpid(), SIGKILL)`. Linux: the process dies by signal 9.
  * MODE 2 (exit_group): the same setup; the worker calls `exit_group(42)`.
  *   Linux: exit status 42.
  * MODE 3 (last member): root publishes its tid word (`set_tid_address`),
@@ -14,7 +15,8 @@
  *   `exit_group(77)`. Linux: exit status 77 (never root's 5, never 0).
  *
  * Failure codes (never an expected status): 91 pipe2, 92 clone, 94 mmap,
- * 95 the blocked read returned, 96 join failed, 98 the terminal call returned.
+ * 95 the blocked read returned, 96 join failed, 97 no release byte,
+ * 98 the terminal call returned.
  */
 
 typedef unsigned long u64;
@@ -139,8 +141,12 @@ static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
 #if TERMINAL_OWNER_MODE == 1
-    if (force_host_crossing() != 0) {
-        exit_group(94);
+    char release = 0;
+    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
+        exit_group(97);
+    }
+    if (sys3(64, 1, (u64)&release, 1) != 1) {
+        exit_group(97);
     }
     /* kill(getpid(), SIGKILL) */
     sys2(129, (u64)sys0(172), 9);
