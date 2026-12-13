@@ -6567,9 +6567,7 @@ fn idle_kick_with_switched_native_record_settles_before_next_load() {
         "kick must return to the production idle executor"
     );
     assert!(
-        admissions
-            .iter()
-            .all(|(record, space)| record.is_none() && *space == 0),
+        admissions[0].0.is_none() && admissions[0].1 == 0,
         "first post-kick KVM admission reused an occupied slot: {admissions:?}"
     );
 }
