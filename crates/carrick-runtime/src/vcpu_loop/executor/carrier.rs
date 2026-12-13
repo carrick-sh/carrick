@@ -457,6 +457,11 @@ pub enum InjectedExecutorDeath {
     /// lane unarmed: the lane must refuse that entry, and the refusal is the
     /// worker's death (#3669).
     IdlePeerUnarmedEntry,
+    /// Not an executor death: the run root's settled exec fails at its image
+    /// verification, past the ring's and the Kernel's points of no return,
+    /// so the guest dies by SIGSEGV through the exec venue's own verdict
+    /// (#3989). The executor survives and publishes that terminal.
+    RootExecPastNoReturn,
 }
 
 pub(crate) struct CarrierExecutorConfig<S: CarrierSeat, B: IsaTaskBinding<S>> {
