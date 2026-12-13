@@ -1514,6 +1514,31 @@ impl Thread {
         Ok(action)
     }
 
+    /// Authenticate a cancellation control wake without treating an
+    /// unreleased wait source as Ready.
+    pub(crate) fn owns_cancelled_continuation(
+        &self,
+        id: crate::kernel::continuation::ContinuationId,
+        source_generation: ExecutionGeneration,
+    ) -> bool {
+        let execution = self.execution.lock();
+        let live_generation = match execution.state {
+            ThreadExecutionState::Blocked { generation, .. }
+            | ThreadExecutionState::Runnable { generation }
+            | ThreadExecutionState::Running { generation, .. }
+            | ThreadExecutionState::SwitchingOut { generation, .. } => generation,
+            ThreadExecutionState::Uninitialized
+            | ThreadExecutionState::Exited { .. }
+            | ThreadExecutionState::Failed { .. } => return false,
+        };
+        live_generation.raw() >= source_generation.raw()
+            && (execution
+                .blocked_continuation
+                .as_ref()
+                .is_some_and(|owned| owned.id() == id)
+                || execution.leased_continuation == Some(id))
+    }
+
     /// The native fault service retains execution even before its host zone
     /// continuation is enrolled. Generic/control wakes cannot replace it.
     fn native_exception_record(&self) -> Option<carrick_el1_abi::RecordRef> {

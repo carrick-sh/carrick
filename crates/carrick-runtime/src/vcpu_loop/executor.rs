@@ -1558,18 +1558,7 @@ where
                     continuation,
                     vfork_activation,
                 } => {
-                    let mut registration = control.wait_service.prepare_registration(&continuation);
-                    if let Err(error) = control.wait_service.enroll(&mut registration) {
-                        let death_error = death.publish(error.to_string());
-                        let settlement = fail_running_and_retire::<F::TaskBinding, _>(
-                            resolver.as_ref(),
-                            scheduler,
-                            running,
-                            ExecutionFailure::SnapshotRestoreFailed,
-                            receipts,
-                        );
-                        return Err(with_settlement_error(death_error, settlement));
-                    }
+                    let registration = control.wait_service.prepare_registration(&continuation);
                     if let Some(activation) = vfork_activation {
                         if let Err(error) = activation.activate() {
                             let death_error = death.publish(error.to_string());
