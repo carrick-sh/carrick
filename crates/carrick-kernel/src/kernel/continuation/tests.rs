@@ -1418,7 +1418,9 @@ fn ready_futex_registration_accepts_exact_terminal_cancellation() {
     let service = CarrierWaitService::new(scheduler);
     let mut registration = service.prepare_registration(&continuation);
     let token = registration.wake_token();
-    service.enroll(&mut registration).expect("enroll futex wait");
+    service
+        .enroll(&mut registration)
+        .expect("enroll futex wait");
 
     assert_eq!(futex.wake(address, 1), 1);
     assert_eq!(
@@ -1653,31 +1655,225 @@ fn prepared_futex_registration_enrols_after_handoff_and_cancel_wakes_without_rel
         .expect("switch out");
     fixture
         .scheduler
-        .settle_blocked_continuation(
-            fixture.running,
-            fixture.continuation,
-            fixture.registration,
-        )
+        .settle_blocked_continuation(fixture.running, fixture.continuation, fixture.registration)
         .expect("prepared registration must hand off before it enrols");
 
     assert_eq!(
         fixture.service.inner.state.lock().entries[&token.continuation()].state,
         RegistrationState::Enrolled,
     );
-    assert!(fixture.scheduler.binding_for_thread(fixture.context.thread().key()).is_none());
+    assert!(
+        fixture
+            .scheduler
+            .binding_for_thread(fixture.context.thread().key())
+            .is_none()
+    );
     assert_eq!(fixture.scheduler.queued_len(), 0);
+    let cancel_wake = fixture.service.observe_next_cancel_wake();
     assert!(
         fixture
             .service
             .inner
             .cancel_exact(token, CancellationCause::ProcessExit),
     );
-    assert_eq!(fixture.scheduler.queued_len(), 1, "cancel must schedule settlement");
+    cancel_wake.wait();
+    assert_eq!(
+        fixture.scheduler.queued_len(),
+        1,
+        "cancel must schedule settlement"
+    );
     assert_eq!(
         await_event(&fixture.service, token),
         Err(WaitServiceError::Cancelled(CancellationCause::ProcessExit)),
     );
-    assert_eq!(futex.wake(0xcafe, 1), 0, "cancel detached the held futex waiter");
+    assert_eq!(
+        futex.wake(0xcafe, 1),
+        0,
+        "cancel detached the held futex waiter"
+    );
+}
+
+fn start_live_wait_peer(fixture: &RaceFixture, tid: i32) -> KernelContext {
+    let kernel = Arc::clone(fixture.scheduler.kernel());
+    let plan = crate::kernel::ClonePlan::from_flags(
+        LinuxCloneFlags::THREAD | LinuxCloneFlags::SIGHAND | LinuxCloneFlags::VM,
+    )
+    .expect("thread clone plan");
+    let peer = kernel
+        .reserve_thread_clone(&fixture.context, plan, None)
+        .expect("reserve peer")
+        .prepare(ThreadId::synthetic_for_tests(tid))
+        .expect("prepare peer")
+        .commit()
+        .expect("publish peer")
+        .start_thread()
+        .expect("start peer")
+        .into_context();
+    publish(&peer, 0x3145);
+    fixture
+        .scheduler
+        .make_runnable(peer.thread().key())
+        .expect("queue peer");
+    peer
+}
+
+#[test]
+fn futex_release_before_enrol_waits_for_probe_while_peer_runs() {
+    let (fixture, futex) = control_quantum_fixture(15_145, ContinuationFamily::FutexWait);
+    let futex = futex.expect("futex source");
+    let peer = start_live_wait_peer(&fixture, 25_145);
+
+    let token = fixture.registration.wake_token();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    let at_clear = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    fixture
+        .scheduler
+        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+    let scheduler = Arc::clone(&fixture.scheduler);
+    let settle = thread::spawn(move || {
+        scheduler.settle_blocked_continuation(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+        )
+    });
+    at_clear.wait();
+    {
+        let state = fixture.service.inner.state.lock();
+        let entry = &state.entries[&token.continuation()];
+        assert_eq!(entry.state, RegistrationState::Prepared);
+        assert!(
+            !entry.enrolment_complete,
+            "registration is still in Handoff"
+        );
+    }
+    assert_eq!(
+        fixture.scheduler.queued_len(),
+        1,
+        "only the peer is runnable"
+    );
+    let running_peer = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("peer uses released executor");
+    assert_eq!(running_peer.thread_key(), peer.thread().key());
+    let _ = futex.wake(0xcafe, 1);
+    assert_eq!(
+        fixture.service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Prepared,
+        "producer release before enrol cannot publish a runnable row",
+    );
+    release.wait();
+    settle.join().expect("settler").expect("enrolled handoff");
+    {
+        let state = fixture.service.inner.state.lock();
+        let entry = &state.entries[&token.continuation()];
+        assert!(entry.enrolment_complete);
+        assert_eq!(entry.state, RegistrationState::Ready);
+    }
+    assert_eq!(
+        fixture.scheduler.queued_len(),
+        1,
+        "root published after enrol"
+    );
+    fixture
+        .scheduler
+        .settle_exited(running_peer)
+        .expect("release peer");
+}
+
+#[test]
+fn failed_post_handoff_enrol_retires_exact_registration_without_late_work() {
+    let (fixture, futex) = control_quantum_fixture(15_146, ContinuationFamily::FutexWait);
+    let futex = futex.expect("futex source");
+    let peer = start_live_wait_peer(&fixture, 25_146);
+    let token = fixture.registration.wake_token();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture.service.fail_next_enroll_for_test();
+    assert!(
+        fixture
+            .scheduler
+            .settle_blocked_continuation(
+                fixture.running,
+                fixture.continuation,
+                fixture.registration
+            )
+            .is_err()
+    );
+    {
+        let state = fixture.service.inner.state.lock();
+        let entry = &state.entries[&token.continuation()];
+        assert_eq!(
+            entry.state,
+            RegistrationState::Cancelled(CancellationCause::ServiceShutdown)
+        );
+        assert!(entry.subscriptions.is_empty());
+        assert!(!entry.enrolment_complete);
+    }
+    assert!(matches!(
+        fixture.context.thread().execution_state(),
+        ThreadExecutionState::Failed { .. }
+    ));
+    assert!(fixture.context.thread().continuation_diagnostic().is_none());
+    assert_eq!(fixture.scheduler.queued_len(), 1, "peer remains runnable");
+    let running_peer = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("peer remains claimable");
+    assert_eq!(running_peer.thread_key(), peer.thread().key());
+    assert_eq!(
+        await_event(&fixture.service, token),
+        Err(WaitServiceError::Cancelled(
+            CancellationCause::ServiceShutdown
+        )),
+    );
+    assert!(!fixture.service.publish_ready(token).accepted());
+    assert_eq!(futex.wake(0xcafe, 1), 0);
+    fixture
+        .scheduler
+        .settle_exited(running_peer)
+        .expect("release peer");
+}
+
+#[test]
+fn cancelled_control_wake_refuses_foreign_and_stale_continuations_unchanged() {
+    let (fixture, _) = control_quantum_fixture(15_147, ContinuationFamily::FutexWait);
+    let token = fixture.registration.wake_token();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture
+        .scheduler
+        .settle_blocked_continuation(fixture.running, fixture.continuation, fixture.registration)
+        .expect("park exact continuation");
+    let before = fixture.context.thread().execution_state();
+    let (_, foreign_context) = bootstrap(15_148);
+    let foreign = ExactWakeTarget::new(
+        token.task(),
+        foreign_context.thread().key(),
+        token.execution(),
+    )
+    .for_continuation(token.continuation());
+    let stale = ExactWakeTarget::new(token.task(), token.thread(), token.execution())
+        .for_continuation(ContinuationId(token.continuation().raw() + 1));
+    for bad in [foreign, stale] {
+        assert!(matches!(
+            fixture.scheduler.wake_cancelled_continuation(
+                wait_service::CancelledContinuationWake::from_target_for_test(bad)
+            ),
+            Ok(crate::kernel::WakeDisposition::Pending)
+        ));
+        assert_eq!(fixture.context.thread().execution_state(), before);
+        assert_eq!(fixture.scheduler.queued_len(), 0);
+    }
 }
 
 #[test]
@@ -3376,10 +3572,15 @@ fn readiness_cancellation_race_retires_ready_before_resume_admission() {
             !(ready.accepted() && timed_out.accepted()),
             "readiness and timeout still have one publication winner"
         );
-        assert!(cancelled.is_ok(), "cancellation wins before resume admission");
+        assert!(
+            cancelled.is_ok(),
+            "cancellation wins before resume admission"
+        );
         assert_eq!(
             await_event(&fixture.service, token),
-            Err(WaitServiceError::Cancelled(CancellationCause::ServiceShutdown)),
+            Err(WaitServiceError::Cancelled(
+                CancellationCause::ServiceShutdown
+            )),
         );
         if ready.accepted() || timed_out.accepted() {
             assert!(matches!(
@@ -3418,7 +3619,9 @@ fn duplicate_ready_is_rejected_and_cancel_after_ready_retires_without_extra_wake
         .expect("Ready is cancellable before resume admission");
     assert_eq!(
         await_event(&fixture.service, token),
-        Err(WaitServiceError::Cancelled(CancellationCause::ServiceShutdown)),
+        Err(WaitServiceError::Cancelled(
+            CancellationCause::ServiceShutdown
+        )),
     );
     assert!(matches!(
         fixture.context.thread().execution_state(),

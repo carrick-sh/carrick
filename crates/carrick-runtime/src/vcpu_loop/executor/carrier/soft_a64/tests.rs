@@ -773,6 +773,106 @@ fn exit_42_elf() -> Vec<u8> {
     )
 }
 
+/// W3: a second host thread publishes SIGTERM after the loaded soft A64
+/// entry is armed. The root has installed its handler and written R at the
+/// preceding host crossing, then spins in EL0 without another syscall. The
+/// shared pre-entry recheck must republish the signal before that spin.
+#[test]
+#[cfg(feature = "carrier-pool-test-control")]
+fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/vcpu_loop/executor/carrier/soft_a64/fixtures/host_signal_entry.c");
+    let binary = tempfile::tempdir().expect("soft A64 signal fixture directory");
+    let output = binary.path().join("host_signal_entry");
+    let compiler = if cfg!(target_arch = "aarch64") {
+        "cc"
+    } else {
+        "aarch64-linux-gnu-gcc"
+    };
+    let compile = std::process::Command::new(compiler)
+        .args(["-nostdlib", "-static", "-no-pie", "-o"])
+        .arg(&output)
+        .arg(&source)
+        .output()
+        .expect("compile trusted soft A64 signal fixture");
+    assert!(
+        compile.status.success(),
+        "soft A64 signal fixture: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let elf = std::fs::read(output).expect("read soft A64 signal fixture");
+    let el1 = std::env::var_os("CARRICK_A64_ELF")
+        .map(|path| std::fs::read(path).expect("read production EL1 image"));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&calls);
+    let (signal_request, requested) = std::sync::mpsc::channel();
+    let (signal_published, published) = std::sync::mpsc::channel();
+    let published = std::sync::Mutex::new(published);
+    let hook: super::super::LoadedPreEntryHook<carrick_softcpu_aarch64_host::SoftA64Kick> =
+        Arc::new(move |_, _| {
+            // The first loaded entry reaches rt_sigaction and the readiness
+            // write. Their host crossing brings the second entry here.
+            if hook_calls.fetch_add(1, Ordering::AcqRel) == 1 {
+                signal_request
+                    .send(())
+                    .expect("ask the live host publisher");
+                published
+                    .lock()
+                    .expect("signal acknowledgement")
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("host publisher must complete before entry probe");
+            }
+        });
+    let signal_guard = crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
+        "serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler",
+    );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut config = SoftSingleProcessConfig::new(&elf, "/host_signal_entry");
+        config.el1_elf_override = el1.as_deref();
+        let result = super::execute_root(
+            &config,
+            super::RootDriverStop {
+                armed: None,
+                loaded_pre_entry_hook: Some(hook),
+            },
+            None,
+        )
+        .map(|(run, metrics, terminal)| (run.exit_code, run.stdout, metrics, terminal));
+        let _ = sender.send(result);
+    });
+    requested
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the loaded pool never reached its armed re-entry");
+    signal_guard.publish_process_signal(libc::SIGTERM);
+    signal_published
+        .send(())
+        .expect("let the loaded entry recheck the published signal");
+    let (status, stdout, metrics, terminal) = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("armed-entry signal must stop the crossing-free guest spin")
+        .expect("production soft A64 root pool signal run");
+    assert!(
+        calls.load(Ordering::Acquire) >= 2,
+        "no armed re-entry after readiness"
+    );
+    assert!(
+        metrics.executor_entries >= 2,
+        "the production pool did not re-enter"
+    );
+    assert_eq!((status, stdout.as_slice()), (0, &b"R\nT\n"[..]));
+    assert_eq!(
+        terminal,
+        super::super::forward::GuestTerminal::Exited(
+            super::super::forward::GuestExitStatus::from_linux_code(0)
+        ),
+    );
+}
+
 /// What one production root run came to.
 #[cfg(feature = "carrier-pool-test-control")]
 #[derive(Debug, PartialEq, Eq)]
@@ -809,7 +909,10 @@ fn run_root_stopped_at(
             .map(|path| std::fs::read(path).expect("read the production EL1 image"));
         config.el1_elf_override = el1.as_deref();
         config.max_syscalls = 128;
-        let stop = super::RootDriverStop { armed: fault };
+        let stop = super::RootDriverStop {
+            armed: fault,
+            ..Default::default()
+        };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The run (and the engine it hands back) is dropped in here.
             super::execute_root(&config, stop, None, None).map(|(run, _, _)| run.exit_code)

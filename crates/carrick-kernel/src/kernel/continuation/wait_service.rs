@@ -24,9 +24,34 @@ use super::{
 use crate::dispatch::{BlockingWrite, DispatchOutcome, WaitFdAuthority};
 use crate::kernel::Scheduler;
 use crate::kernel::objects::ThreadKey;
+use crate::kernel::scheduler::ExactWakeTarget;
 use crate::run_result::RuntimeError;
 
 static NEXT_REGISTRATION_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Issued only by this registration owner after exact cancellation has been
+/// observed. The scheduler cannot be called with a plain wake target.
+#[derive(Debug)]
+pub(crate) struct CancelledContinuationWake {
+    target: ExactWakeTarget,
+}
+
+impl CancelledContinuationWake {
+    fn issued(token: ContinuationWakeToken) -> Self {
+        Self {
+            target: token.exact_target(),
+        }
+    }
+
+    pub(crate) const fn target(self) -> ExactWakeTarget {
+        self.target
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_target_for_test(target: ExactWakeTarget) -> Self {
+        Self { target }
+    }
+}
 
 fn make_control_pipe() -> Result<(OwnedFd, OwnedFd), RuntimeError> {
     let mut fds = [-1; 2];
@@ -942,7 +967,7 @@ impl CarrierWaitServiceInner {
                 if exact_cancel {
                     let _ = inner
                         .scheduler
-                        .wake_cancelled_continuation(token.exact_target());
+                        .wake_cancelled_continuation(CancelledContinuationWake::issued(token));
                     #[cfg(test)]
                     if let Some(observer) = inner.cancel_wake_observer.lock().take() {
                         observer.wait();
