@@ -368,18 +368,18 @@ fn wait_service_keeps_a_wake_published_before_enrollment() {
                         assert_eq!(event, ContinuationEvent::Ready);
                         // Ready has already won publication. Exact cancellation
                         // closes this registration before its event is consumed.
-                        assert!(matches!(
-                            service.cancel_registration(registration),
-                            Ok(())
-                        ));
+                        assert!(matches!(service.cancel_registration(registration), Ok(())));
                         assert!(matches!(
                             carrick_kernel_example::block_on_timeout(
                                 service.event(current),
                                 Duration::from_secs(1),
-                            ).unwrap(),
-                            Err(carrick_kernel::kernel::continuation::WaitServiceError::Cancelled(
-                                CancellationCause::ServiceShutdown
-                            ))
+                            )
+                            .unwrap(),
+                            Err(
+                                carrick_kernel::kernel::continuation::WaitServiceError::Cancelled(
+                                    CancellationCause::ServiceShutdown
+                                )
+                            )
                         ));
                         let _ = continuation.cancel(CancellationCause::ServiceShutdown);
                         // A transport edge is not permission to complete nanosleep.
