@@ -144,6 +144,7 @@ vm_free = [
 ]
 
 embed = [
+  "KVM production (#3989): carrick-vmm-kvm::cpl0_forward_signal_death::host_forwarded_policy_signal_death_publishes_no_core (a real getcwd host forward killed by the dispatcher policy observer publishes SIGSYS with no core bit through the production CPL0 pool, and does not return to the guest)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_host_object_write_crossing_restarts_after_eintr (real host SIGTERM interrupts a real blocked host-socket HostObjectWriteCrossing through production KVM pool and CarrierWaitService; SA_RESTART restarts the write and delivers payload while non-SA_RESTART surfaces -EINTR, matching native Linux)",
   "carrick-vmm-kvm::cpl0_initial_mm::production_retained_signal_owner_authenticates_live_then_retired_root (production KVM lease samples the retained native owner while live, then refuses the retired scheduler record after a real exit_group boundary)",
   "carrick-vmm-kvm::cpl0_initial_mm::serial_host_loaded_lane_host_signal_pending_before_ring_owner_admission_reaches_the_ring (#3380: production KVM pool marks pending_host_work when host SIGTERM is pending while ingress.target is None so the guest returns at ring admission instead of losing the signal)",
