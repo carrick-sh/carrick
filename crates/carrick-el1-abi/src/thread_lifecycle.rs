@@ -1179,6 +1179,10 @@ impl carrick_core::lifecycle::MemberControl for ThreadControlSlot {
         ThreadControlSlot::host_retirement(self)
     }
 
+    fn host_birth_identity(&self) -> Option<carrick_core::terminal::ThreadBirthIdentity> {
+        ThreadControlSlot::host_birth_identity(self)
+    }
+
     fn release_waiter(&self) -> Option<&carrick_core::lifecycle::MemberReleaseWaiter> {
         Some(&self.release_waiter)
     }

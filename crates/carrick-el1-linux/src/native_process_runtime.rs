@@ -2470,11 +2470,39 @@ enum OutstandingExitReceipt<'a> {
     RingEntryless {
         birth: carrick_core::terminal::ThreadBirthIdentity,
         control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
+        retirement: Arc<RingMemberRetirement>,
     },
     HostBorn {
         identity: carrick_core::terminal::ThreadBirthIdentity,
         index: usize,
     },
+}
+
+/// Shared by the registry row and a Closing snapshot of that exact row.
+/// Only removal of that row publishes this private typed retirement receipt.
+struct RingMemberRetirement {
+    receipt: SpinLock<Option<RingMemberRetirementReceipt>>,
+}
+
+#[derive(Clone, Copy)]
+struct RingMemberRetirementReceipt(carrick_core::terminal::ThreadBirthIdentity);
+
+impl RingMemberRetirementReceipt {
+    fn acknowledges(self, birth: carrick_core::terminal::ThreadBirthIdentity) -> bool {
+        self.0 == birth
+    }
+}
+
+impl RingMemberRetirement {
+    fn new() -> Self {
+        Self {
+            receipt: SpinLock::new(None),
+        }
+    }
+
+    fn receipt(&self) -> Option<RingMemberRetirementReceipt> {
+        *self.receipt.lock()
+    }
 }
 
 struct PendingExit<'a> {
@@ -2555,14 +2583,20 @@ impl<'a> PendingExit<'a> {
                         member: control.control(),
                     });
                 }
-                OutstandingExitReceipt::RingEntryless { birth, control } => {
-                    host.push(
-                        carrick_core::terminal::HostMemberObservation::RingEntryless {
-                            birth: *birth,
-                            observed_birth: control.host_birth_identity(),
-                            member: control.control(),
-                        },
+                OutstandingExitReceipt::RingEntryless {
+                    birth,
+                    control,
+                    retirement,
+                } => {
+                    debug_assert!(
+                        retirement
+                            .receipt()
+                            .is_some_and(|receipt| receipt.acknowledges(*birth))
                     );
+                    host.push(carrick_core::terminal::HostMemberObservation::Adopted {
+                        birth: *birth,
+                        member: control.control(),
+                    });
                 }
                 OutstandingExitReceipt::HostBorn { identity, index } => {
                     host.push(carrick_core::terminal::HostMemberObservation::HostBorn {
@@ -2605,6 +2639,30 @@ impl<'a> PendingExit<'a> {
             carrick_core::terminal::ReadinessFailure,
         >,
     > {
+        for (position, receipt) in self.outstanding.iter().enumerate() {
+            if let OutstandingExitReceipt::RingEntryless {
+                birth,
+                control,
+                retirement,
+            } = receipt
+            {
+                let observed = retirement.receipt();
+                if !observed.is_some_and(|receipt| receipt.acknowledges(*birth))
+                    || control.control().host_birth_identity() != Some(*birth)
+                    || control.entry().is_some()
+                {
+                    return Some(Err(carrick_core::terminal::ReadinessFailure::Adopted {
+                        position,
+                        kind: carrick_core::lifecycle::recorded_member_exit_kind(
+                            control.control(),
+                            None,
+                        ),
+                        observed: control.control().host_retirement(),
+                        expected: *birth,
+                    }));
+                }
+            }
+        }
         let mut pool = Vec::new();
         let mut host = Vec::new();
         self.observations(&mut pool, &mut host);
@@ -3378,6 +3436,7 @@ struct NativeOwnerMember<'a, M: Clone, C: ProcessContext> {
     address: AddressContext<RootGpa>,
     record: RecordRef,
     control: Arc<carrick_core::lifecycle::MemberControlCustody<'a, ThreadControlSlot>>,
+    retirement: Arc<RingMemberRetirement>,
 }
 
 impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
@@ -3388,6 +3447,7 @@ impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
             address: self.address,
             record: self.record,
             control: self.control.clone(),
+            retirement: self.retirement.clone(),
         }
     }
 }
@@ -3550,6 +3610,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             carrick_core::terminal::ThreadBirthIdentity,
             &'a ThreadControlSlot,
             RecordRef,
+            Arc<RingMemberRetirement>,
         )>,
         NativeFailure,
     > {
@@ -3579,7 +3640,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 continue;
             }
             let birth = control.host_birth_identity().ok_or(NativeFailure::Stale)?;
-            adopted.push((birth, control, member.record));
+            adopted.push((birth, control, member.record, member.retirement.clone()));
         }
         Ok(adopted)
     }
@@ -3686,6 +3747,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address,
                 record: owned.record,
                 control: retained,
+                retirement: Arc::new(RingMemberRetirement::new()),
             },
         );
         state.groups.insert(group_key, (runtime.clone(), process));
@@ -3813,7 +3875,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             if pending.outstanding.iter().any(|receipt| {
                 matches!(receipt,
                     OutstandingExitReceipt::Adopted { birth, control: expected }
-                    | OutstandingExitReceipt::RingEntryless { birth, control: expected }
+                    | OutstandingExitReceipt::RingEntryless { birth, control: expected, .. }
                     if core::ptr::eq(expected.control(), control) && *birth != host_identity)
             }) {
                 return Err(NativeProcessError::Stale);
@@ -4624,6 +4686,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address: child.address,
                 record: child.record,
                 control: retain_member_control(control)?,
+                retirement: Arc::new(RingMemberRetirement::new()),
             },
         );
         state
@@ -4948,6 +5011,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 address,
                 record: source.zone.record_ref(record),
                 control: registry_control.clone(),
+                retirement: Arc::new(RingMemberRetirement::new()),
             },
         );
         state.records.insert(record_key, key);
@@ -5058,12 +5122,35 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .then_some(*key)
         });
         if let Some(key) = key {
-            state.members.remove(&key);
-            state
+            let member = state.members.remove(&key);
+            let record_removed = state
                 .records
-                .remove(&Self::record_key(runtime.zone, record));
-            if let Some((_, keys)) = state.by_process.get_mut(&(carrier, process)) {
-                keys.retain(|candidate| *candidate != key);
+                .remove(&Self::record_key(runtime.zone, record))
+                == Some(key);
+            let process_removed =
+                state
+                    .by_process
+                    .get_mut(&(carrier, process))
+                    .is_some_and(|(_, keys)| {
+                        if let Some(index) = keys.iter().position(|candidate| *candidate == key) {
+                            keys.remove(index);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+            if let Some(member) = member.filter(|_| record_removed && process_removed) {
+                // Exact member, record, and process indexes are gone before
+                // this private proof becomes visible to a Closing snapshot.
+                if let Some(birth) = member.control.control().host_birth_identity()
+                    && member.control.entry().is_none()
+                    && carrick_core::lifecycle::recorded_member_exit_kind(
+                        member.control.control(),
+                        None,
+                    ) == carrick_core::lifecycle::MemberExitKind::InZone
+                {
+                    *member.retirement.receipt.lock() = Some(RingMemberRetirementReceipt(birth));
+                }
             }
         }
     }
@@ -10595,23 +10682,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         });
                     }
                 }
-                for (birth, control, _) in &adopted {
-                    let retained = retain_member_control(control)?;
-                    outstanding.push(
-                        if self.service.entryless_retirement() == EntrylessRetirement::Ring
-                            && control.entry().is_none()
-                        {
-                            OutstandingExitReceipt::RingEntryless {
-                                birth: *birth,
-                                control: retained,
-                            }
-                        } else {
-                            OutstandingExitReceipt::Adopted {
-                                birth: *birth,
-                                control: retained,
-                            }
-                        },
-                    );
+                for (birth, control, _, retirement) in &adopted {
+                    let control = retain_member_control(control)?;
+                    if self.service.entryless_retirement() == EntrylessRetirement::Ring
+                        && control.entry().is_none()
+                    {
+                        outstanding.push(OutstandingExitReceipt::RingEntryless {
+                            birth: *birth,
+                            control,
+                            retirement: retirement.clone(),
+                        });
+                    } else {
+                        outstanding.push(OutstandingExitReceipt::Adopted {
+                            birth: *birth,
+                            control,
+                        });
+                    }
                 }
                 for index in 0..carrick_el1_abi::THREAD_POOL_ENTRIES {
                     let Some(identity) = page.host_birth_identity(index) else {
