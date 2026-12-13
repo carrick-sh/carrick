@@ -318,7 +318,13 @@ impl Drop for GuestIdleWait<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
 pub(super) enum EntryWaitVenue {
     Loaded,
     Idle,
@@ -490,12 +496,19 @@ impl WorkerKick {
         let (send, receive) = mpsc::sync_channel(1);
         *self.entry_wait.lock() = Some((venue, send.clone()));
         #[cfg(feature = "carrier-pool-test-control")]
-        tracing::trace!(
-            target: "carrick::entry_wait",
-            venue = ?venue,
-            vcpu = self.hardware.lock().as_ref().map_or(u64::MAX, |kick| kick.raw_vcpu_id),
-            "entry wait published"
-        );
+        {
+            let vcpu = self
+                .hardware
+                .lock()
+                .as_ref()
+                .map_or(u64::MAX, |kick| kick.raw_vcpu_id);
+            tracing::trace!(
+                target: "carrick::entry_wait",
+                venue = ?venue,
+                vcpu,
+                "entry wait published"
+            );
+        }
         EntryWake {
             worker: self,
             notify: Arc::new(send),
