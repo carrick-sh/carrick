@@ -750,6 +750,14 @@ jobs:
         env:
           CI_BASE: ${{ github.event.pull_request.base.sha }}
         run: just check-contract-change "$CI_BASE" "$GITHUB_SHA"
+      # The Linux profiles compile the KVM and soft CPL0 build scripts.
+      - name: Enforce live Linux authority ceilings
+        if: ${{ !cancelled() }}
+        run: |
+          status=0
+          just xtask authority-debt > "$RUNNER_TEMP/linux-authority.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/linux-authority.log"
+          exit "$status"
       - name: Compiler cache statistics
         if: ${{ always() }}
         run: just ci-cache-finish
