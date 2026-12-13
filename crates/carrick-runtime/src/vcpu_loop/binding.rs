@@ -1195,7 +1195,7 @@ where
                                 0,
                             );
                             tracing::debug!(
-                                path = %publ.path,
+                                path = %publ.path(),
                                 bytes = publ.bytes,
                                 "published guest core file"
                             );
