@@ -10,13 +10,14 @@ fi
 
 runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 engine=crates/carrick-aarch64/src/engine.rs
+cli_summary=crates/carrick-cli/src/debug_soft_run.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/3988-terminal-owner.XXXXXX)}
 repeat=${REPEAT:-10}
 export CARRICK_RUN_ID=${CARRICK_RUN_ID:-3988-idle-owner}
 mkdir -p "$log_dir"
 hogs=()
 
-restore() { git restore --source=HEAD -- "$runtime" "$engine"; }
+restore() { git restore --source=HEAD -- "$runtime" "$engine" "$cli_summary"; }
 cleanup() {
     if (( ${#hogs[@]} )); then
         kill "${hogs[@]}" 2>/dev/null || true
@@ -61,13 +62,14 @@ if (( $# == 0 && repeat > 0 )); then
 fi
 
 mutate() {
-    python3 -I - "$runtime" "$engine" "$1" <<'PY'
+    python3 -I - "$runtime" "$engine" "$cli_summary" "$1" <<'PY'
 from pathlib import Path
 import re
 import sys
 
-runtime, engine, mutation = sys.argv[1:]
-path = Path(engine if mutation == "M-foreign-serial" else runtime)
+runtime, engine, cli_summary, mutation = sys.argv[1:]
+path = Path(engine if mutation == "M-foreign-serial" else
+            cli_summary if mutation == "M-no-cli-projection" else runtime)
 source = path.read_text()
 
 def replace_one(pattern, replacement):
@@ -106,6 +108,21 @@ elif mutation == "M-foreign-serial":
         ");\n"
         "return Err(TrapError::NativeRootExit { status, binding });",
     )
+elif mutation == "M-no-owner-report":
+    result = replace_one(
+        r"Some\(carrick_softcpu_aarch64_host::SoftTerminalOwner::IdleRootExit\)",
+        "None",
+    )
+elif mutation == "M-no-run-projection":
+    result = replace_one(
+        r"(terminating_fault: summary\.terminating_fault,\s*)terminal_owner,",
+        r"\1terminal_owner: None,",
+    )
+elif mutation == "M-no-cli-projection":
+    result = replace_one(
+        r"summary\.terminal_owner = run\.terminal_owner\.map\(\|owner\| owner\.name\(\)\);",
+        "summary.terminal_owner = None;",
+    )
 else:
     raise SystemExit(f"unknown mutant {mutation}")
 
@@ -114,12 +131,30 @@ PY
 }
 
 if (( $# == 0 )); then
-    set -- M-bypass-idle-settle M-no-owner-take M-no-maintenance-root M-foreign-serial
+    set -- M-bypass-idle-settle M-no-owner-take M-no-maintenance-root M-foreign-serial \
+        M-no-owner-report M-no-run-projection M-no-cli-projection
 fi
 status=0
 for mutant in "$@"; do
     restore
     mutate "$mutant"
+    case "$mutant" in
+        M-no-owner-report|M-no-run-projection|M-no-cli-projection)
+            cli=soft_run_l2a_idle_root_exit_publishes_settlement
+            cli_rc=0
+            run_witness a64_soft_run "$mutant" "$cli" || cli_rc=$?
+            cli_log="$log_dir/$mutant/lane-1.log"
+            if [[ "$cli_rc" == 1 ]] &&
+                grep -Eq "^test ${cli} \.\.\. FAILED$" "$cli_log" &&
+                grep -Fq 'idle root exit did not publish its settlement receipt' "$cli_log"; then
+                echo "$mutant: KILLED (CLI exit $cli_rc; receipt assertion)"
+            else
+                echo "$mutant: missing the CLI receipt assertion (exit $cli_rc, log $cli_log)"
+                status=1
+            fi
+            continue
+            ;;
+    esac
     case "$mutant" in
         M-bypass-idle-settle) detail='the SIGKILL fixture must settle an idle root exit' ;;
         M-no-owner-take) detail='the SIGKILL fixture must finish through the production root driver.*record.*(gone|retired)' ;;
