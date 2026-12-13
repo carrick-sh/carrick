@@ -6,12 +6,13 @@
 //! reverse-applies each production hunk alone.
 //!
 //! ## Fail-closed classification rules
-//! 1. Every file under `crates/<crate>/` outside `{tests, benches, examples,
-//!    fixtures}` (and non-`.md` docs) is treated as production — including
-//!    non-Rust production files (`.c`, `.h`, `.s`, `.S`, `.ld`, `Cargo.toml`,
-//!    etc.). Non-hunk structural changes (binary files, renames without hunks,
-//!    mode-only changes, empty file additions/deletions) are surfaced and fail
-//!    non-zero.
+//! 1. Every file under `crates/<crate>/` outside Cargo's top-level
+//!    `{tests, benches, examples}/` target directories (and non-`.md` docs) is
+//!    treated as production — including `src/fixtures/`, `src/tests/` (unless
+//!    proven `#[cfg(test)]` by AST/module-tree), and non-Rust production files
+//!    (`.c`, `.h`, `.s`, `.S`, `.ld`, `Cargo.toml`, etc.). Non-hunk structural
+//!    changes (binary files, renames without hunks, mode-only changes, empty
+//!    file additions/deletions) are surfaced and fail non-zero.
 //! 2. Rust test-only skipping requires strict token-level AST proof on BOTH
 //!    sides of the diff (base and head): no line with production tokens can
 //!    share a test-only exemption, and adding `#[cfg(test)]` to a production
@@ -813,8 +814,10 @@ pub fn parse_diff_hunks(diff: &str) -> Result<Vec<DiffHunk>, WitnessHunksError> 
 
 /// True if `path` is a candidate production path under `crates/<crate>/`:
 /// includes Rust and non-Rust production files (`.rs`, `.c`, `.h`, `.s`, `.S`,
-/// `.ld`, `Cargo.toml`, etc.), excluding test/bench/example/fixture trees and
-/// `.md` documentation.
+/// `.ld`, `Cargo.toml`, etc.), excluding only Cargo's top-level
+/// `crates/<crate>/{tests,benches,examples}/` target directories and `.md`
+/// documentation. Under `src/`, test-only status is never decided by directory
+/// name; it requires both-sides AST / `#[cfg(test)]` module-tree proof.
 pub fn is_candidate_production_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("crates/") else {
         return false;
@@ -826,19 +829,19 @@ pub fn is_candidate_production_path(path: &str) -> bool {
     if crate_dir.is_empty() {
         return false;
     }
-    let tail: Vec<&str> = parts.collect();
-    if tail.is_empty() {
+    let Some(first) = parts.next() else {
         return false;
-    }
-    if tail
-        .iter()
-        .any(|s| matches!(*s, "tests" | "benches" | "examples" | "fixtures"))
-    {
+    };
+    if first.is_empty() || is_test_only_path(path) {
         return false;
     }
     !path.ends_with(".md")
 }
 
+/// True ONLY for paths inside Cargo's top-level non-production target
+/// directories: `crates/<crate>/{tests,benches,examples}/...`. Never skips
+/// `src/fixtures/`, `src/tests/`, `src/benches/`, `src/examples/`, or
+/// `fixtures/` directories by name.
 fn is_test_only_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("crates/") else {
         return false;
@@ -847,8 +850,12 @@ fn is_test_only_path(path: &str) -> bool {
     let Some(crate_dir) = parts.next() else {
         return false;
     };
+    let Some(top_dir) = parts.next() else {
+        return false;
+    };
     !crate_dir.is_empty()
-        && parts.any(|s| matches!(s, "tests" | "benches" | "examples" | "fixtures"))
+        && matches!(top_dir, "tests" | "benches" | "examples")
+        && parts.next().is_some()
 }
 
 fn is_rust_path(path: &str) -> bool {
@@ -3674,5 +3681,309 @@ mod tests {
             Some("crates/mini/src/lib.rs:999")
         );
         assert_eq!(j2["stale_waivers"][0]["bound_sha"].as_str(), Some(SHA_B));
+    }
+
+    #[test]
+    fn src_fixtures_and_non_cfg_test_src_dirs_are_production_while_cfg_test_modules_skip() {
+        // Only Cargo's top-level test/bench/example target dirs are test-only
+        // by path; src/fixtures, src/tests, src/benches, src/examples, and
+        // non-Cargo fixtures/ directories must NOT be skipped by path.
+        assert!(is_candidate_production_path(
+            "crates/carrick-xtask/src/fixtures/candidate_probes.rs"
+        ));
+        assert!(is_candidate_production_path(
+            "crates/mini/src/tests/helper.rs"
+        ));
+        assert!(is_candidate_production_path(
+            "crates/mini/src/benches/util.rs"
+        ));
+        assert!(is_candidate_production_path(
+            "crates/mini/src/examples/util.rs"
+        ));
+        assert!(is_candidate_production_path(
+            "crates/mini/fixtures/helper.c"
+        ));
+        assert!(!is_candidate_production_path("crates/mini/tests/it.rs"));
+        assert!(!is_candidate_production_path(
+            "crates/mini/tests/fixtures/helper.rs"
+        ));
+        assert!(!is_candidate_production_path("crates/mini/benches/b.rs"));
+        assert!(!is_candidate_production_path("crates/mini/examples/ex.rs"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        init_git(root);
+        fs::create_dir_all(root.join("crates/mini/src/fixtures")).unwrap();
+        fs::create_dir_all(root.join("crates/mini/src/tests")).unwrap();
+        fs::create_dir_all(root.join("crates/mini/src/cfg_tests")).unwrap();
+        fs::create_dir_all(root.join("crates/mini/tests")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/mini\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/Cargo.toml"),
+            "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/lib.rs"),
+            concat!(
+                "pub mod fixtures;\n",
+                "pub mod tests;\n",
+                "#[cfg(test)]\nmod unit_tests;\n",
+                "#[cfg(test)]\nmod cfg_tests;\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/fixtures.rs"),
+            "pub mod policy;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/fixtures/policy.rs"),
+            "pub fn allow_probe() -> bool {\n    true\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/fixtures/orphan.rs"),
+            "pub fn unlinked() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/tests/mod.rs"),
+            "pub mod helper;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/tests/helper.rs"),
+            "pub fn mode() -> u32 {\n    1\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/unit_tests.rs"),
+            "#[test]\nfn check_policy() {\n    assert!(crate::fixtures::policy::allow_probe());\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/cfg_tests/mod.rs"),
+            "#[test]\nfn cfg_dir_test() {\n    assert_eq!(1, 1);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/tests/integration.rs"),
+            "#[test]\nfn integration_smoke() {\n    assert_eq!(1, 1);\n}\n",
+        )
+        .unwrap();
+
+        let mut lock_cmd = Command::new("cargo");
+        sanitize_git_env(&mut lock_cmd);
+        command::sanitize_cargo_package_env(&mut lock_cmd);
+        assert!(
+            lock_cmd
+                .arg("generate-lockfile")
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let base = git_commit(root, "base");
+
+        // Modify production src/fixtures/policy.rs, production src/tests/helper.rs,
+        // unreachable src/fixtures/orphan.rs (uncertain -> must include), plus
+        // proven #[cfg(test)] src/unit_tests.rs, src/cfg_tests/mod.rs, and Cargo
+        // integration test tests/integration.rs.
+        fs::write(
+            root.join("crates/mini/src/fixtures/policy.rs"),
+            "pub fn allow_probe() -> bool {\n    false\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/fixtures/orphan.rs"),
+            "pub fn unlinked() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/tests/helper.rs"),
+            "pub fn mode() -> u32 {\n    2\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/unit_tests.rs"),
+            "#[test]\nfn check_policy() {\n    assert!(!crate::fixtures::policy::allow_probe());\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/src/cfg_tests/mod.rs"),
+            "#[test]\nfn cfg_dir_test() {\n    assert_eq!(2, 2);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/mini/tests/integration.rs"),
+            "#[test]\nfn integration_smoke() {\n    assert_eq!(2, 2);\n}\n",
+        )
+        .unwrap();
+        let head = git_commit(root, "head");
+
+        // 1. Nonexistent filter MUST fail (never silently exit 0 with test skips).
+        let json_path = dir.path().join("fixtures_report.json");
+        let mut args = WitnessHunksArgs {
+            base: Some(base),
+            head: head.clone(),
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["nonexistent_filter_zzz".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: Some(json_path.clone()),
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let err_none = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err_none.to_string().contains("no tests matched"),
+            "expected no-matching-tests refusal for src/fixtures production hunks, got: {err_none}"
+        );
+
+        // 2. Real witness kills src/fixtures/policy.rs while unwitnessed
+        // src/tests/helper.rs and uncertain src/fixtures/orphan.rs report
+        // SURVIVED, and the 3 proven test files skip.
+        args.tests = vec!["check_policy".into()];
+        let mut buf = Vec::new();
+        let err = run(root, &args, &mut buf).unwrap_err();
+        assert!(
+            matches!(err, WitnessHunksError::Survived(2)),
+            "expected 1 KILLED + 2 SURVIVED across src/fixtures & src/tests, got: {err}"
+        );
+        let md = String::from_utf8(buf).unwrap();
+        assert!(
+            md.contains(
+                "| `crates/mini/src/fixtures/policy.rs:2` | KILLED | `mini::unit_tests::check_policy` |"
+            ),
+            "expected src/fixtures/policy.rs KILLED:\n{md}"
+        );
+        assert!(
+            md.contains("| `crates/mini/src/fixtures/orphan.rs:2` | SURVIVED | — |"),
+            "expected uncertain src/fixtures/orphan.rs SURVIVED:\n{md}"
+        );
+        assert!(
+            md.contains("| `crates/mini/src/tests/helper.rs:2` | SURVIVED | — |"),
+            "expected production src/tests/helper.rs SURVIVED:\n{md}"
+        );
+        let j: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+        assert_eq!(
+            (
+                j["killed"].as_u64(),
+                j["survived"].as_u64(),
+                j["skipped_test_hunks"].as_u64(),
+            ),
+            (Some(1), Some(2), Some(3))
+        );
+
+        // 3. Structural (binary) change inside src/fixtures/ must surface as
+        // Unsupported rather than being silently hidden.
+        fs::write(
+            root.join("crates/mini/src/fixtures/blob.bin"),
+            [0u8, 1, 2, 255],
+        )
+        .unwrap();
+        let head_bin = git_commit(root, "add binary under src/fixtures");
+        let args_bin = WitnessHunksArgs {
+            base: Some(head),
+            head: head_bin,
+            patch: None,
+            packages: vec!["mini".into()],
+            tests: vec!["check_policy".into()],
+            waivers: None,
+            pr: None,
+            format: OutputFormat::Markdown,
+            json: None,
+            target_dir: Some(dir.path().join("target")),
+            cargo_args: vec![],
+        };
+        let mut buf_bin = Vec::new();
+        let err_bin = run(root, &args_bin, &mut buf_bin).unwrap_err();
+        assert!(
+            matches!(err_bin, WitnessHunksError::Unsupported(1)),
+            "expected binary change under src/fixtures to fail Unsupported(1), got: {err_bin}"
+        );
+        let md_bin = String::from_utf8(buf_bin).unwrap();
+        assert!(
+            md_bin.contains("crates/mini/src/fixtures/blob.bin") && md_bin.contains("BinaryFile"),
+            "expected src/fixtures binary unsupported change in report:\n{md_bin}"
+        );
+    }
+
+    #[test]
+    fn known_answer_5afed518d_reports_src_fixtures_production_hunks() {
+        const COMMIT_5AFED518D: &str = "5afed518dda4ac631ee526106a217db10b441de9";
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let head = git_checked(
+            &repo_root,
+            [
+                "rev-parse",
+                "--verify",
+                &format!("{COMMIT_5AFED518D}^{{commit}}"),
+            ],
+        )
+        .expect("5afed518d commit must be present in full repo checkout")
+        .stdout
+        .trim()
+        .to_string();
+        let base = git_checked(
+            &repo_root,
+            [
+                "rev-parse",
+                "--verify",
+                &format!("{COMMIT_5AFED518D}~1^{{commit}}"),
+            ],
+        )
+        .expect("5afed518d~1 commit must be present")
+        .stdout
+        .trim()
+        .to_string();
+        let diff = git_checked(
+            &repo_root,
+            [
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                &base,
+                &head,
+            ],
+        )
+        .unwrap()
+        .stdout;
+        let parsed = parse_diff(&diff).unwrap();
+        let scratch = ScratchWorktree::create(&repo_root, &head).unwrap();
+        let (kept, skipped_test, skipped_comment) = filter_production_hunks(
+            scratch.path(),
+            BaseSource::GitRev {
+                repo_root: &repo_root,
+                rev: &base,
+            },
+            parsed.hunks,
+        );
+        let ids: Vec<String> = kept.iter().map(DiffHunk::id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "crates/carrick-xtask/src/fixtures/candidate_probes.rs:367-384",
+                "crates/carrick-xtask/src/fixtures/candidate_probes.rs:392-450",
+            ],
+            "5afed518d must report both production hunks under src/fixtures/"
+        );
+        assert_eq!(
+            (skipped_test, skipped_comment),
+            (3, 1),
+            "expected 3 tests/fixtures.rs hunks skipped as test-only and 1 doc-comment hunk skipped"
+        );
     }
 }
