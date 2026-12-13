@@ -44,12 +44,6 @@ use super::super::binding::PendingExecReplacement;
 use super::Cpl0TaskBinding;
 use crate::runtime::exec::X86RootExecLoad;
 
-/// Set in a test-control process, the run root's settled exec fails at its
-/// image verification, after the Kernel commit (`carrier-pool-test-control`
-/// only; a product build never reads it).
-#[cfg(feature = "carrier-pool-test-control")]
-const INJECT_FAILURE_PAST_NO_RETURN_ENV: &str = "CARRICK_TEST_ROOT_EXEC_FAIL_PAST_NO_RETURN";
-
 /// Why the Kernel's half of a settled root exec killed the process, and the
 /// receipt of the core published for that death.
 pub(super) struct RootExecKilled {
@@ -66,6 +60,7 @@ pub(super) fn serve_root_exec(
     predecessor: &Arc<Cpl0TaskBinding>,
     mut settled: RootExecSettled,
     submission: &mut ExecutorSubmissionContext<'_>,
+    #[cfg(feature = "carrier-pool-test-control")] inject_failure_past_no_return: bool,
 ) -> Result<Option<RootExecKilled>, TrapError> {
     let identity = settled
         .take_load()
@@ -92,6 +87,8 @@ pub(super) fn serve_root_exec(
             .map_err(|error| TrapError::Hypervisor(format!("empty exec image: {error}")))?,
         worker_executor,
         submission,
+        #[cfg(feature = "carrier-pool-test-control")]
+        inject_failure_past_no_return,
     };
     // The driver awaits nothing: it completes on its first poll.
     let polled = {
@@ -130,6 +127,8 @@ struct Cpl0RootExecVenue<'a, 's> {
     image: AddressSpace,
     worker_executor: ExecutorId,
     submission: &'a mut ExecutorSubmissionContext<'s>,
+    #[cfg(feature = "carrier-pool-test-control")]
+    inject_failure_past_no_return: bool,
 }
 
 impl Cpl0RootExecVenue<'_, '_> {
@@ -355,7 +354,7 @@ impl<'a, 's> RootExecVenue for Cpl0RootExecVenue<'a, 's> {
         // and the Kernel's points of no return, through the venue's own
         // past-no-return verdict.
         #[cfg(feature = "carrier-pool-test-control")]
-        if std::env::var_os(INJECT_FAILURE_PAST_NO_RETURN_ENV).is_some() {
+        if self.inject_failure_past_no_return {
             return Err(self.fail_past_no_return(
                 ExecPastNoReturn,
                 "injected root exec failure past the point of no return",
