@@ -60,3 +60,36 @@ PY
 
 run_row close_worker 42
 run_row last_raw_exit 79
+
+# Perturb each guest fixture's terminal status, then drive the same production
+# CLI entry. The expected-status assertion must go red for each row.
+run_status_mutant() {
+    local name=$1 source=$2 old=$3 new=$4 expected=$5 mutated=$6
+    sed "s/$old/$new/" "$source" > "$root/$name.mutant.S"
+    cc -nostdlib -static -no-pie -o "$root/$name" "$root/$name.mutant.S"
+    CARRICK_RUN_ID="4005-$name-mutant-$$" "$binary" debug soft-run \
+        --rootfs "$root" --el1-elf "$PWD/$elf" \
+        --summary-out "$root/$name.mutant.json" -- "/$name" \
+        > "$root/$name.mutant.log" 2>&1 || cli_status=$?
+    cat "$root/$name.mutant.log"
+    [ "${cli_status:-0}" -eq 0 ] || [ "$cli_status" -eq "$mutated" ] || {
+        echo "reachability: $name mutant CLI failed before status assertion: $cli_status" >&2
+        exit 1
+    }
+    if python3 - "$root/$name.mutant.json" "$expected" "$mutated" <<'PY'
+import json, sys
+summary = json.load(open(sys.argv[1]))
+expected, mutated = int(sys.argv[2]), int(sys.argv[3])
+assert summary['exit_code'] == mutated, summary
+assert summary['exit_code'] == expected, f"expected {expected}, got {summary['exit_code']}"
+PY
+    then
+        echo "reachability: $name status mutant survived" >&2
+        exit 1
+    fi
+    echo "reachability: $name status mutant red (exit 1, expected $expected got $mutated)"
+}
+run_status_mutant close_worker crates/carrick-cli/tests/fixtures/a64_exit_group_running_worker.S \
+    'mov x20, #42' 'mov x20, #43' 42 43
+run_status_mutant last_raw_exit crates/carrick-cli/tests/fixtures/a64_last_raw_exit.S \
+    'mov x0, #79' 'mov x0, #80' 79 80
