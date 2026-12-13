@@ -1221,14 +1221,17 @@ where
             PersistentTerminal::Outcome { prepared_core, .. } => prepared_core.as_deref(),
             _ => None,
         };
-        let core_dumped = core_publication.is_some();
+        let core_receipt = core_publication.as_ref().map_or(
+            carrick_kernel::dispatch::core_publication::CoreReceipt::UNPUBLISHED,
+            carrick_kernel::dispatch::core_publication::CorePublication::receipt,
+        );
         let (exit_code, wait_encoding, terminal_publication) = match &terminal {
             PersistentTerminal::Outcome {
                 outcome: VcpuLoopOutcome::ProcessExit(run) | VcpuLoopOutcome::TrapLimit(run),
                 ..
             } => (
                 run.exit_code,
-                run.wait_status_encoding(core_dumped),
+                run.wait_status_encoding(core_receipt),
                 Ok((**run).clone()),
             ),
             PersistentTerminal::Error(error) => {
@@ -1513,7 +1516,7 @@ where
         // consuming wait reaps them.
         carrick_kernel::run_state::clear_guest_process(process.pid());
         if let Some(prepared) = prepared_core {
-            if core_dumped {
+            if core_receipt.core_dumped() {
                 crate::probes::hvpatch_core_lifecycle(
                     5,
                     process.pid(),
@@ -11432,6 +11435,249 @@ mod tests {
         running.restore_lease(lease).unwrap();
         scheduler.settle_exited(running).unwrap();
         scheduler.close();
+    }
+
+    /// #4031: the HVPatch terminal derives the wait status's `WCOREDUMP`
+    /// (`0x80`) bit strictly from `CorePublication::receipt()` via
+    /// `RunResult::wait_status_encoding(CoreReceipt)`. Drive the production
+    /// terminal entry for a SIGSEGV child twice:
+    /// - once with a writable cwd (`/`) where `publish_core_atomic` mints a
+    ///   `CorePublication`, asserting `WCOREDUMP` is set (`11 | 0x80`);
+    /// - once with a missing cwd (`/missing-core-dir`) where core capture
+    ///   still produces `prepared_core = Some(..)` but `publish_core_atomic`
+    ///   fails (`CoreReceipt::UNPUBLISHED`), asserting `WCOREDUMP` is clear
+    ///   (`11`).
+    #[test]
+    fn terminal_wait_status_takes_core_bit_from_core_publication_receipt() {
+        use executor::binding::TaskBindingResolver as _;
+
+        let run_child_sigsegv = |root_pid: i32, child_pid: i32, cwd: &str| -> i32 {
+            let (root_runtime, scheduler, _root_kernel, root, root_process, root_gen) =
+                test_carrier_graph_with_dispatcher!(root_pid, SyscallDispatcher::new());
+            let child_mm = root_process.mm_resources().prepare_child().unwrap();
+            let child_context = root_process
+                .kernel_graph()
+                .reserve_fork(
+                    &root,
+                    carrick_kernel::kernel::ClonePlan::from_flags(
+                        carrick_abi::LinuxCloneFlags::empty(),
+                    )
+                    .unwrap(),
+                    "core-receipt-child".to_owned(),
+                    None,
+                )
+                .unwrap()
+                .prepare_with_mm_backend(
+                    child_mm.backend(),
+                    ThreadId::synthetic_for_tests(child_pid),
+                )
+                .unwrap()
+                .commit()
+                .unwrap()
+                .into_parts()
+                .unwrap()
+                .0;
+            let child_backend = root_process
+                .mm_resources()
+                .publish_child(child_context.task().key(), child_mm)
+                .unwrap();
+            let child_process = root_process.published_child_context(&child_context, child_backend);
+
+            let child_dispatcher = SyscallDispatcher::new();
+            let mut auxv_bytes = Vec::new();
+            auxv_bytes.extend_from_slice(&6_u64.to_le_bytes()); // AT_PAGESZ
+            auxv_bytes.extend_from_slice(&4096_u64.to_le_bytes());
+            auxv_bytes.extend_from_slice(&0_u64.to_le_bytes()); // AT_NULL
+            auxv_bytes.extend_from_slice(&0_u64.to_le_bytes());
+            child_dispatcher.set_auxv_image(auxv_bytes);
+            child_dispatcher.set_cwd(cwd);
+            child_dispatcher.bind_hvpatch_process(Arc::new(child_process.clone()));
+
+            let child_kernel = Arc::new(KernelState::new(
+                child_dispatcher,
+                Arc::new(EndpointTestSignalPump),
+                Arc::new(EndpointTestSignalArrival),
+                Some(child_process.clone()),
+                Some(Arc::clone(&root_runtime)),
+            ));
+            let directory = root_runtime.persistent_bindings();
+            let authority = directory
+                .take_submission_authority(root.thread().key(), root_gen)
+                .unwrap();
+
+            let mut child_state = executor::tests::task_state(&child_context, 500);
+            child_state.asid_generation = child_process.asid_generation();
+            let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut child_state.cpu else {
+                unreachable!()
+            };
+            Arc::make_mut(cpu).asid_generation = child_process.asid_generation();
+            let child_generation = child_context
+                .thread()
+                .publish_initial_task_state(child_state.clone())
+                .unwrap();
+            let child_binding =
+                executor::tests::hvpatch_test_binding(&child_context, &child_state, 600);
+            let dormant = directory
+                .prepare_submission(
+                    &scheduler,
+                    executor::TaskSubmissionShape::Descendant {
+                        grant: (root.thread().key(), root_gen),
+                    },
+                    Some(&authority),
+                    Arc::clone(child_context.thread()),
+                    child_generation,
+                    Arc::clone(&child_binding),
+                )
+                .unwrap();
+            executor::tests::activate_hvpatch_test_submission(
+                dormant,
+                &scheduler,
+                &child_context,
+                &child_state,
+                child_generation,
+                child_binding.as_ref(),
+            );
+
+            child_context
+                .thread()
+                .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
+            let page = 4096_usize;
+            let addr = 0x0000_1000_0000_0000_u64;
+            let deferred = child_kernel
+                .dispatcher
+                .deferred_anonymous_state(child_context.shared().mm().id())
+                .expect("deferred anonymous state");
+            deferred
+                .reserve_fresh(carrick_guest_mem::GuestVa::new(addr), page)
+                .unwrap();
+            deferred
+                .begin_materialization(carrick_guest_mem::GuestVa::new(addr), page)
+                .unwrap()
+                .commit();
+            child_kernel.dispatcher.record_dynamic_mapping(
+                addr,
+                page as u64,
+                carrick_abi::LinuxProtFlags::READ | carrick_abi::LinuxProtFlags::WRITE,
+                carrick_vfs::ProcMapSharing::Private,
+                String::new(),
+            );
+            assert!(child_kernel.fatal_signal.record(FatalSignalRecord {
+                image_generation: child_kernel.fatal_signal.current_generation(),
+                tid: child_context.thread().key().tid,
+                signo: 11,
+                code: 1,
+                addr,
+            }));
+
+            let tid = ThreadId::synthetic_for_tests(child_pid);
+            let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                Arc::new(ThreadRegistry::new(tid)),
+                Arc::new(FutexTable::new()),
+                Arc::new(NoopPlatformFutex),
+                Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                child_kernel.process_fork_barrier.clone(),
+                child_kernel.crash_capture.clone(),
+                Some(Arc::clone(child_context.thread())),
+                Some(child_process.pid()),
+                child_context.thread().key().tid,
+                child_kernel.fatal_signal.current_generation(),
+                tid,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(carrick_hal::GenericVcpuRegistry::new()),
+                carrick_hal::InGuestFlag::for_guest_thread(),
+                1_000,
+            );
+            state.service_kernel_context = Some(child_context.retain_exact());
+            let mut engine = CrashCaptureTestEngine {
+                guest_memory: [(addr, vec![0xa5; page])].into(),
+                core_owner: Some(child_context.shared().mm().id().raw()),
+                ..Default::default()
+            };
+            let mut job = suffix_failure_test_job(
+                &child_kernel,
+                state,
+                HvpatchProductionPhase::Resident,
+                None,
+            );
+            let registration = scheduler
+                .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                .unwrap();
+            let leader = scheduler.take(&registration).unwrap();
+            assert_eq!(leader.thread().key(), root.thread().key());
+            scheduler
+                .settle_blocked(
+                    leader,
+                    carrick_kernel::kernel::objects::BlockedReason::ChildState,
+                )
+                .unwrap();
+            let mut running = scheduler.take(&registration).unwrap();
+            assert_eq!(running.thread().key(), child_context.thread().key());
+            let reject_descendant = |_, _| unreachable!();
+            let mut submission = executor::ExecutorSubmissionContext {
+                registration: Some(&registration),
+                scheduler: &scheduler,
+                publish_test_descendant: &reject_descendant,
+                current: None,
+                authority: executor::ExecutionLeaseAuthoritySlot::new(Some(running.take_lease())),
+                exec_replacement: None,
+            };
+            let need_resched = std::sync::atomic::AtomicBool::new(false);
+
+            let outcome = VcpuLoopOutcome::ProcessExit(Box::new(assemble_run_result(
+                &child_kernel,
+                128 + 11,
+                Some(11),
+                0,
+                false,
+            )));
+            let mut exit = job.begin_persistent_process_terminal(
+                &mut engine,
+                PersistentTerminal::from_outcome(outcome),
+                child_context.retain_exact(),
+            );
+            for _ in 0..8 {
+                if !matches!(exit, executor::ExecutorExit::Yielded) {
+                    break;
+                }
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                exit = job
+                    .poll_with_engine_typed(&mut engine, &mut control)
+                    .unwrap();
+            }
+            assert!(
+                matches!(exit, executor::ExecutorExit::Exited),
+                "the child terminal completes: {exit:?}"
+            );
+            let lease = submission.take_execution_lease().unwrap();
+            running.restore_lease(lease).unwrap();
+            scheduler.settle_exited(running).unwrap();
+            scheduler.close();
+
+            match root
+                .kernel()
+                .wait_child(
+                    root.task().key().id,
+                    Some(child_context.task().key().id),
+                    carrick_kernel::kernel::WaitMode::Consume,
+                )
+                .expect("reap exited child")
+            {
+                carrick_kernel::kernel::WaitOutcome::Exited(zombie) => zombie.status.raw(),
+                other => panic!("expected exited child zombie, got {other:?}"),
+            }
+        };
+
+        assert_eq!(
+            run_child_sigsegv(72_745, 72_746, "/"),
+            11 | 0x80,
+            "published core publication receipt sets WCOREDUMP in wait status"
+        );
+        assert_eq!(
+            run_child_sigsegv(72_747, 72_748, "/missing-core-dir"),
+            11,
+            "failed core publication keeps CoreReceipt::UNPUBLISHED and leaves WCOREDUMP clear"
+        );
     }
 
     /// #1733: after fork, EL1 resolves an owner MM's copy-on-write writes
