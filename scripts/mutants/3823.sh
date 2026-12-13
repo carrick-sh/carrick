@@ -27,6 +27,42 @@ PY
         cargo test --locked -p carrick-cpl0-build-inputs --test cpl0_watch_list \
             shared_build_dependency_publishes_the_derived_watch_list -- --exact
         ;;
+    CPL0-DEVICE|CPL0-SPLIT|CPL0-RETIRE)
+        base=${2:?expected the pre-consolidation commit}
+        file=crates/carrick-vmm-soft/src/memory.rs
+        if [ "$1" = CPL0-DEVICE ]; then
+            file=crates/carrick-kernel/src/page_profile.rs
+        fi
+        git diff --quiet HEAD -- "$file"
+        trap 'git restore --source=HEAD --worktree -- "$file"' EXIT
+        python3 - "$1" "$base" "$file" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+mutant, base, filename = sys.argv[1:]
+old = subprocess.check_output(["git", "show", f"{base}:{filename}"], text=True)
+path = Path(filename)
+head = path.read_text()
+anchors = {
+    "CPL0-DEVICE": ("fn host_kvm_device_present()", "fn resolve_execution_plan_for_request_for_host("),
+    "CPL0-SPLIT": ("    fn acquire_split_lock(", "    fn release_split_lock("),
+    "CPL0-RETIRE": ("            if let Some(retirement) = retirement {",
+                    "                let mut extents = self.extents.write()"),
+}
+begin, end = anchors[mutant]
+
+def bounds(source):
+    start = source.index(begin)
+    return start, source.index(end, start)
+
+old_start, old_end = bounds(old)
+head_start, head_end = bounds(head)
+assert old[old_start:old_end] != head[head_start:head_end]
+path.write_text(head[:head_start] + old[old_start:old_end] + head[head_end:])
+PYTHON
+        just xtask authority-debt
+        ;;
     *)
         echo "unknown mutant: $1" >&2
         exit 2
