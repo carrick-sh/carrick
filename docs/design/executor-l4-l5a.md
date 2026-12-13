@@ -327,11 +327,16 @@ record/request authority (§4.3).
 The forward owner is the only discharge authority. After issuance, it
 holds the receipt locally or transfers it to the existing
 `RetainedForwardSlot`. Change `take` at `R/executor/carrier/forward.rs:606–609`
-to an exact operation claim: one winner obtains the value, a matched
-already-settled loser gets no work, and a missing live operation or
-foreign claimant remains an invariant refusal. Prove the runtime
-arbitration on that slot (W5). Completion consumes the receipt **once** at
-frame commit. Admission and loading borrow proof or transfer custody.
+to an exact operation claim. Under its existing mutex, move
+`Retained(id, value)` to `Claimed(id)` and return the value to one
+winner. Keep the claim key through `Discharged(id)` until the exact
+registration has drained. A matched racing loser gets no work and
+can leave a cancellation cause on the same operation gate. A missing
+live operation or foreign claimant remains an invariant refusal.
+Re-park moves `Claimed(id)` back to retained custody under the
+continuation transfer, and terminal drain retires any old key before
+admitting a new crossing. Prove the runtime arbitration on that slot
+(W5). Completion consumes the receipt **once** at frame commit. Admission and loading borrow proof or transfer custody.
 They do not discharge it. Completion checks are effect-free until commit.
 A stale or wrong-context refusal carries custody back to the settlement
 owner. It retires a proven stale/terminal crossing or quarantines a
