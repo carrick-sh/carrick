@@ -2015,7 +2015,7 @@ impl<'a> FsView<'a> {
                 }
                 Ok(DispatchOutcome::returned_len_or_errno(bytes.len()))
             }
-            StdioRoute::Inherit => {
+            StdioRoute::Inherit(writers) => {
                 let Some(pinned) = carrick_host::internal_fd::duplicate_internal_fd(fd) else {
                     return Ok(DispatchOutcome::errno(crate::host_to_linux_errno(
                         get_last_error(),
@@ -2026,7 +2026,10 @@ impl<'a> FsView<'a> {
                     cx.kernel,
                     super::net::WriteRearm::new(target),
                 )?;
-                self.with_host_wait(cx, move || Self::write_all_stdio(pinned.raw(), &bytes))
+                self.with_host_wait(cx, move || {
+                    let _stream = writers.lock_stream(fd);
+                    Self::write_all_stdio(pinned.raw(), &bytes)
+                })
             }
             StdioRoute::Piped { stdout, stderr } => {
                 let writer = if fd == 1 { stdout } else { stderr };
@@ -3747,15 +3750,11 @@ mod tests;
 #[path = "fs/rw_close_budget_tests.rs"]
 mod rw_close_budget_tests;
 
-/// One writer lock per inherited host stdio stream (fd 1, fd 2).
-static INHERITED_STDIO_WRITERS: [parking_lot::Mutex<()>; 2] =
-    [parking_lot::Mutex::new(()), parking_lot::Mutex::new(())];
-
 /// The host end of one bare fd 1/2 write: the carrier's inherited host fd or
 /// the embedder's writer. A captured route has none; it appends in place.
 pub(in crate::dispatch) enum HostStdioSink {
-    /// The carrier's own host fd 1 or 2.
-    Inherit(i32),
+    /// The carrier's own host fd 1 or 2, with the run's stream locks.
+    Inherit(i32, InheritedWriters),
     /// The embedder's writer for the stream.
     Piped(SharedWriter),
 }
@@ -3764,7 +3763,7 @@ impl HostStdioSink {
     /// The host sink `route` names for guest `fd`, if the write leaves memory.
     pub(in crate::dispatch) fn of(route: &StdioRoute, fd: i32) -> Option<Self> {
         match (route, fd) {
-            (StdioRoute::Inherit, 1 | 2) => Some(Self::Inherit(fd)),
+            (StdioRoute::Inherit(writers), 1 | 2) => Some(Self::Inherit(fd, Arc::clone(writers))),
             (StdioRoute::Piped { stdout, .. }, 1) => Some(Self::Piped(Arc::clone(stdout))),
             (StdioRoute::Piped { stderr, .. }, 2) => Some(Self::Piped(Arc::clone(stderr))),
             _ => None,
@@ -3778,8 +3777,8 @@ impl HostStdioSink {
             // tty/pipe); blocking here is the correct backpressure.
             // The stream's own lock keeps one guest write contiguous on the
             // inherited fd, as a Linux tty write is; no carrier guard is held.
-            Self::Inherit(fd) => {
-                let _stream = INHERITED_STDIO_WRITERS[usize::from(*fd == 2)].lock();
+            Self::Inherit(fd, writers) => {
+                let _stream = writers.lock_stream(*fd);
                 FsView::write_all_stdio(*fd, bytes)
             }
             // BLOCKING-IO-OK: the embedder's writer runs on this vCPU thread;
@@ -3828,7 +3827,7 @@ impl StdioSinkWork {
 impl core::fmt::Debug for StdioSinkWork {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let sink = match self.sink {
-            HostStdioSink::Inherit(fd) => fd,
+            HostStdioSink::Inherit(fd, _) => fd,
             HostStdioSink::Piped(_) => -1,
         };
         f.debug_struct("StdioSinkWork")
@@ -3848,7 +3847,7 @@ pub(in crate::dispatch) fn stdio_retval(outcome: DispatchOutcome) -> i64 {
 }
 
 /// A bare fd 1/2 write prepared under the dispatcher.
-#[derive(Debug)]
+#[derive(::core::fmt::Debug)]
 #[must_use = "a prepared stdio write must reach its sink"]
 pub enum PreparedStdio {
     /// The write completed under the dispatcher (a captured route, an empty

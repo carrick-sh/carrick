@@ -3212,7 +3212,7 @@ impl SyscallDispatcher {
 
 /// A dispatch whose bare fd 1/2 host sink write, if it made one, is handed
 /// back to the carrier (#4034).
-#[derive(Debug)]
+#[derive(::core::fmt::Debug)]
 #[must_use = "a prepared stdio write must reach its sink"]
 pub enum StdioDispatched {
     /// The dispatch settled under the dispatcher.
