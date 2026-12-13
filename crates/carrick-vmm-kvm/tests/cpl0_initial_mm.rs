@@ -6710,6 +6710,10 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     let (busy_request_tx, busy_request_rx) = mpsc::channel::<()>();
     let (busy_acquired_tx, busy_acquired_rx) = mpsc::channel::<()>();
     let (busy_release_tx, busy_release_rx) = mpsc::channel::<()>();
+    let (cpu0_stopped_tx, cpu0_stopped_rx) = mpsc::channel::<()>();
+    let (allow_cpu0_tx, allow_cpu0_rx) = mpsc::channel::<()>();
+    let cpu0_kick = Arc::new(Mutex::new(None));
+    let cpu0_stop_requested = Arc::new(AtomicBool::new(false));
     let busy_acquired_rx = Mutex::new(busy_acquired_rx);
     let busy_hold = expect_busy.then(|| {
         Arc::new(move || {
@@ -6742,7 +6746,25 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
     let kick_tx = Mutex::new(Some(kick_tx));
     let reentry_kick_for_admission = Arc::clone(&reentry_kick);
     let busy_refusals_observed = Arc::clone(&busy_refusals);
+    let cpu0_kick_for_admission = Arc::clone(&cpu0_kick);
+    let cpu0_stop_for_admission = Arc::clone(&cpu0_stop_requested);
+    let allow_cpu0_rx = Mutex::new(allow_cpu0_rx);
     carrier.fixture_observe_worker_admission(move |cpu, error| {
+        if cpu == 0 && error.is_none() {
+            *cpu0_kick_for_admission.lock().expect("CPU 0 kick handle") =
+                Some(carrick_vmm_kvm::KvmKickHandle::for_current_thread());
+            if cpu0_stop_for_admission.load(Ordering::Acquire) {
+                cpu0_stopped_tx
+                    .send(())
+                    .expect("CPU 0 stopped before writer");
+                allow_cpu0_rx
+                    .lock()
+                    .expect("CPU 0 release receiver")
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("CPU 0 released after writer");
+            }
+            return;
+        }
         if cpu == 1 && matches!(error, Some(TrapError::ExecutionAdmissionBusy)) {
             busy_refusals_observed.fetch_add(1, Ordering::Release);
             if expect_busy {
@@ -6769,6 +6791,16 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
                 busy_request_rx
                     .recv_timeout(Duration::from_secs(8))
                     .expect("first occupied issuer requested admission writer");
+                cpu0_stop_requested.store(true, Ordering::Release);
+                cpu0_kick
+                    .lock()
+                    .expect("CPU 0 kick handle")
+                    .clone()
+                    .expect("admitted CPU 0 hardware kick")
+                    .kick();
+                cpu0_stopped_rx
+                    .recv_timeout(Duration::from_secs(8))
+                    .expect("real CPU 0 stop before writer");
                 let guard = execution
                     .fixture_try_write()
                     .expect("both CPUs stopped at proof");
@@ -6781,6 +6813,8 @@ fn idle_kick_with_switched_native_record_case(expect_nonprogress: bool, expect_b
                     .recv_timeout(Duration::from_secs(8))
                     .expect("owed Busy must enroll on holder release");
                 drop(guard);
+                cpu0_stop_requested.store(false, Ordering::Release);
+                allow_cpu0_tx.send(()).expect("release CPU 0 admission");
             })
         });
         let worker = scope.spawn(|| {
