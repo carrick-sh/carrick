@@ -2062,20 +2062,37 @@ fn concurrent_raw_exit_floor_race_becomes_process_exit<C, B>(
     let control = Box::leak(Box::new(ThreadControlSlot::new()));
     let (task, _member) = spawn_registered_born_member(&fixture, &make, control, 0);
     assert_eq!(fixture.page.live(), 2);
-    assert_eq!(
-        zone.release_current(
-            fixture.slot,
-            fixture.record.id,
-            &ShortLockSpin,
-            &carrick_sched_core::OwedPasses::new()
-        ),
-        carrick_sched_core::CurrentRelease::Released
-    );
+    if isa == carrick_personality_linux::crossing::HostCrossingSet::X86 {
+        assert!(fixture.control.entry().is_none());
+        assert!(
+            zone.requeue_preempted(
+                fixture.slot,
+                fixture.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+        );
+        assert_eq!(
+            zone.switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new()),
+            Some(fixture.record.id)
+        );
+    } else {
+        assert_eq!(
+            zone.release_current(
+                fixture.slot,
+                fixture.record.id,
+                &ShortLockSpin,
+                &carrick_sched_core::OwedPasses::new()
+            ),
+            carrick_sched_core::CurrentRelease::Released
+        );
+    }
 
     struct FloorRaceVenue<'a> {
         page: &'a ThreadLifecyclePage,
         caller: &'a ThreadControlSlot,
         retired_sibling: &'a ThreadControlSlot,
+        retire_root: core::cell::RefCell<Option<Box<dyn FnOnce() + 'a>>>,
         calls: core::cell::Cell<usize>,
     }
     impl crate::thread_setup::LifecycleVenue for FloorRaceVenue<'_> {
@@ -2086,12 +2103,17 @@ fn concurrent_raw_exit_floor_race_becomes_process_exit<C, B>(
             let seen = self.calls.get();
             self.calls.set(seen + 1);
             if seen == 1 {
-                // Simulate the sibling completing its nonfinal raw exit right
-                // after `invoke` checked `raw_exit_is_process(thread.page)`.
-                self.page.reserve_nonfinal_exit().unwrap().publish();
-                let birth = self.retired_sibling.host_birth_identity().unwrap();
-                self.page
-                    .publish_exact_host_retirement(self.retired_sibling, birth.retirement());
+                // The sibling exits after the caller checked the live count.
+                // On x86 the ring owns that leader and must unregister it
+                // before the caller can settle the last-thread floor.
+                if let Some(retire_root) = self.retire_root.borrow_mut().take() {
+                    retire_root();
+                } else {
+                    self.page.reserve_nonfinal_exit().unwrap().publish();
+                    let birth = self.retired_sibling.host_birth_identity().unwrap();
+                    self.page
+                        .publish_exact_host_retirement(self.retired_sibling, birth.retirement());
+                }
             }
             Some(carrick_personality_linux::thread::LifecycleThread {
                 page: self.page,
@@ -2120,10 +2142,76 @@ fn concurrent_raw_exit_floor_race_becomes_process_exit<C, B>(
         waker_slot: member_slot,
         on_signal_clock: None,
     };
+    let retire_root: Option<Box<dyn FnOnce() + '_>> =
+        (isa == carrick_personality_linux::crossing::HostCrossingSet::X86).then(|| {
+            Box::new(|| {
+                let mut root_service = Physical {
+                    zone,
+                    page: fixture.page,
+                    controls: core::slice::from_ref(fixture.control),
+                    copies: Vec::new(),
+                    tid_words: BTreeMap::new(),
+                    tid_wakes: 0,
+                    tid_writes: Vec::new(),
+                    child_copy_error: None,
+                    prepare_copy_error: None,
+                    child_copy_error_at: None,
+                    on_copy_complete: None,
+                    native_ipc: None,
+                    refuse_copy: false,
+                    waker_slot: fixture.slot,
+                    on_signal_clock: None,
+                };
+                let mut root = fixture
+                    .runtime
+                    .enter_registered(
+                        fixture.registry,
+                        BornInZoneSource {
+                            zone,
+                            slot: fixture.slot,
+                        },
+                        fixture.task,
+                        fixture.address,
+                        &make(fixture.address),
+                        &mut root_service,
+                    )
+                    .expect("enter the real ring leader");
+                assert_eq!(
+                    super::terminal_park_tests::dispatch_raw_exit(
+                        BornInZoneSource {
+                            zone,
+                            slot: fixture.slot,
+                        },
+                        fixture.task,
+                        fixture.page,
+                        fixture.control,
+                        root.as_mut(),
+                        isa,
+                        5,
+                    ),
+                    CompletionRoute::Suspended,
+                    "the entryless root must retire through the production ring exit"
+                );
+                assert!(root.take_run_failure().is_none());
+                assert!(root.take_root_exit().is_none());
+                drop(root);
+                assert!(
+                    !fixture
+                        .registry
+                        .state
+                        .lock()
+                        .members
+                        .values()
+                        .any(|member| member.record == fixture.record),
+                    "the ring leader's exact registry row must be gone"
+                );
+            }) as Box<dyn FnOnce() + '_>
+        });
     let venue = FloorRaceVenue {
         page: fixture.page,
         caller: control,
         retired_sibling: fixture.control,
+        retire_root: core::cell::RefCell::new(retire_root),
         calls: core::cell::Cell::new(0),
     };
     let counters = carrick_el1_abi::Counters::new();
