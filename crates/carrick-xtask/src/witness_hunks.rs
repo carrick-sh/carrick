@@ -1573,6 +1573,7 @@ fn visible_waiver_lines(text: &str) -> Vec<(usize, String)> {
     let mut visible = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut in_html_comment = false;
+    let mut in_blockquote = false;
 
     for (idx, raw) in text.lines().enumerate() {
         if let Some((open_ch, open_len)) = fence {
@@ -1595,6 +1596,7 @@ fn visible_waiver_lines(text: &str) -> Vec<(usize, String)> {
             if let Some((ch, count, info)) = parse_fence_run(raw)
                 && (ch == '~' || !info.contains('`'))
             {
+                in_blockquote = false;
                 fence = Some((ch, count));
                 continue;
             }
@@ -1622,6 +1624,13 @@ fn visible_waiver_lines(text: &str) -> Vec<(usize, String)> {
         }
 
         if cleaned.trim_start().starts_with('>') {
+            in_blockquote = true;
+            continue;
+        }
+        if in_blockquote {
+            if cleaned.trim().is_empty() {
+                in_blockquote = false;
+            }
             continue;
         }
         visible.push((idx + 1, cleaned));
@@ -3002,6 +3011,9 @@ mod tests {
                 "<!-- inline --> > witness-waiver: crates/foo/src/quote2.rs:4 @{sha_a} quoted\n",
                 "> witness-waiver: crates/foo/src/quote.rs:5 @{sha_a} blockquoted\n",
                 "> > witness-waiver: crates/foo/src/nested_quote.rs:5 @{sha_a} nested quote\n",
+                "> quoted paragraph start:\n",
+                "witness-waiver: crates/foo/src/lazy_quote.rs:5 @{sha_a} lazy blockquote continuation\n",
+                "\n",
                 "    witness-waiver: crates/foo/src/indent.rs:6 @{sha_a} indented code\n",
                 "See witness-waiver: crates/foo/src/prose.rs:7 @{sha_a} inline prose\n",
                 "witness-waiver: crates/foo/src/stale.rs:8 @{sha_b} bound to different commit\n",
@@ -3614,7 +3626,7 @@ mod tests {
         fs::write(
             &wf,
             format!(
-                "```txt\nwitness-waiver: crates/mini/src/lib.rs:6 @{head} fenced\n```\n<!-- witness-waiver: crates/mini/src/lib.rs:6 @{head} html -->\n> witness-waiver: crates/mini/src/lib.rs:6 @{head} quote\nwitness-waiver: crates/mini/src/lib.rs:6 @{SHA_B} wrong sha\n"
+                "```txt\nwitness-waiver: crates/mini/src/lib.rs:6 @{head} fenced\n```\n<!-- witness-waiver: crates/mini/src/lib.rs:6 @{head} html -->\n> witness-waiver: crates/mini/src/lib.rs:6 @{head} quote\nwitness-waiver: crates/mini/src/lib.rs:6 @{head} lazy quote continuation\n\nwitness-waiver: crates/mini/src/lib.rs:6 @{SHA_B} wrong sha\n"
             ),
         )
         .unwrap();
