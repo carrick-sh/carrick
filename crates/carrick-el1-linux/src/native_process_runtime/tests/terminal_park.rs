@@ -1989,8 +1989,8 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64() {
 
 /// #3984: if a sibling calls `exit_group(7)` after the entryless ring leader
 /// committed its raw `exit(5)` in `serve_exit` but before `retire_thread_identity`
-/// unregistered it from `NativeProcessRegistry`, `exit_group(7)` must settle
-/// immediately without parking for a host retirement that will never come.
+/// unregistered it from `NativeProcessRegistry`, `exit_group(7)` must stay
+/// parked. Only exact registry removal may publish the ring retirement.
 #[cfg(test)]
 fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C, B>(
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
@@ -2009,6 +2009,17 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
         spawn_born_sibling(fixture, make_words);
     assert!(fixture.control.entry().is_none());
     assert_eq!(fixture.page.live(), 2);
+
+    let retirement = fixture
+        .registry
+        .state
+        .lock()
+        .members
+        .values()
+        .find(|member| member.record == fixture.record)
+        .unwrap()
+        .retirement
+        .clone();
 
     let closed_at_boundary = std::sync::Arc::new(AtomicBool::new(false));
     let closed_at_boundary_hook = closed_at_boundary.clone();
@@ -2035,10 +2046,13 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
         assert!(sibling_entry.take_run_failure().is_none());
         assert_eq!(
             sibling_entry.take_root_exit(),
-            Some(LinuxWaitStatus::exited(7)),
-            "exit_group must settle before the committed entryless leader unregisters"
+            None,
+            "exit_group must not settle before exact leader unregister"
         );
-        assert!(fixture.zone.live(sibling_record).is_none());
+        assert!(matches!(
+            fixture.zone.record(sibling_record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
         closed_at_boundary_hook.store(true, Ordering::Release);
     }));
 
@@ -2074,6 +2088,70 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
     );
     assert!(closed_at_boundary.load(Ordering::Acquire));
     assert!(leader_entry.take_run_failure().is_none());
+    assert_eq!(leader_entry.take_root_exit(), None);
+    drop(leader_entry);
+    assert!(
+        retirement.receipt().is_some(),
+        "exact leader unregister must publish ring retirement"
+    );
+    {
+        let graph = fixture.runtime.graph.lock();
+        let pending = graph
+            .pending
+            .exit(&graph.root_key)
+            .expect("close still pending");
+        let verdict = pending.readiness(fixture.page).expect("close has custody");
+        assert!(
+            verdict.is_ok(),
+            "post-unregister readiness: {:?}",
+            verdict.err()
+        );
+    }
+    assert!(
+        !fixture
+            .registry
+            .state
+            .lock()
+            .members
+            .values()
+            .any(|member| member.record == fixture.record),
+        "leader registry row must be removed before the close wakes"
+    );
+    assert_eq!(fixture.zone.slot(sibling_slot).queued(), 1);
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(sibling_slot, &carrick_sched_core::OwedPasses::new()),
+        Some(sibling_record.id)
+    );
+    // SAFETY: the scheduler selected this exact record on the sibling slot.
+    let saved = unsafe { fixture.runtime.record_binding(sibling_record) }
+        .unwrap()
+        .words;
+    let mut sibling_service = fixture.service();
+    let mut sibling_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling_slot,
+            },
+            sibling_task,
+            fixture.address,
+            &saved,
+            &mut sibling_service,
+        )
+        .unwrap();
+    assert!(matches!(
+        sibling_entry.resume_checkpoint(|_| Ok(None)),
+        Ok(NativeResume::Left(None))
+    ));
+    assert!(sibling_entry.take_run_failure().is_none());
+    assert_eq!(
+        sibling_entry.take_root_exit(),
+        Some(LinuxWaitStatus::exited(7))
+    );
 }
 
 #[cfg(test)]
