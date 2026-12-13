@@ -537,6 +537,9 @@ pub trait MemberControl {
     fn member_entry(&self) -> Option<EntryRef>;
     fn exit_custody(&self) -> &MemberExitCustody;
     fn host_retirement(&self) -> Option<crate::terminal::HostThreadRetirementReceipt>;
+    fn host_birth_identity(&self) -> Option<crate::terminal::ThreadBirthIdentity> {
+        None
+    }
     fn release_waiter(&self) -> Option<&MemberReleaseWaiter> {
         None
     }
