@@ -147,6 +147,21 @@ pub enum SchedulerRetargetError {
     Publication(#[from] TrapError),
 }
 
+/// Failure of [`Scheduler::settle_blocked_continuation_then`]: either the
+/// settlement itself refused, or its deferred post-enrol step did (after the
+/// scheduler failed the parked thread exactly once).
+#[derive(Debug)]
+pub enum BlockedHandoffError<E> {
+    Scheduler(SchedulerError),
+    AfterEnrol(E),
+}
+
+impl<E> From<SchedulerError> for BlockedHandoffError<E> {
+    fn from(error: SchedulerError) -> Self {
+        Self::Scheduler(error)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
     #[error("exact thread generation is not live")]
@@ -5144,30 +5159,55 @@ impl Scheduler {
 
     pub fn settle_blocked_continuation(
         &self,
+        running: RunnableThread,
+        continuation: crate::kernel::continuation::BlockedContinuation,
+        registration: crate::kernel::continuation::ContinuationRegistration,
+    ) -> Result<SettlementDisposition, SchedulerError> {
+        self.settle_blocked_continuation_then(running, continuation, registration, || {
+            Ok::<(), core::convert::Infallible>(())
+        })
+        .map_err(|error| match error {
+            BlockedHandoffError::Scheduler(error) => error,
+            BlockedHandoffError::AfterEnrol(never) => match never {},
+        })
+    }
+
+    /// Park `running` on `continuation`, enrol its registration after the
+    /// seat is released, and only then run `after_enrol`.
+    ///
+    /// `after_enrol` is the deferred publication step of a parked operation
+    /// whose wake source does not exist until it runs (a vfork child's
+    /// activation). It never runs when enrolment fails, so dropping its
+    /// captured state is the rollback. When it fails after a successful
+    /// enrolment the parked thread is failed exactly once at its successor
+    /// generation, which also cancels its wait registration.
+    pub fn settle_blocked_continuation_then<E>(
+        &self,
         mut running: RunnableThread,
         mut continuation: crate::kernel::continuation::BlockedContinuation,
         registration: crate::kernel::continuation::ContinuationRegistration,
-    ) -> Result<SettlementDisposition, SchedulerError> {
+        after_enrol: impl FnOnce() -> Result<(), E>,
+    ) -> Result<SettlementDisposition, BlockedHandoffError<E>> {
         let _transition = self.generation_transition.lock();
         let predecessor = running.generation();
         if continuation.authority().thread() != running.thread_key()
             || continuation.authority().execution_generation() != running.generation()
         {
-            return Err(RunQueueError::AuthorityMismatch.into());
+            return Err(SchedulerError::from(RunQueueError::AuthorityMismatch).into());
         }
         let enrol_handoff = continuation
             .attach_registration_for_handoff(registration)
-            .map_err(|_| RunQueueError::AuthorityMismatch)?;
+            .map_err(|_| SchedulerError::from(RunQueueError::AuthorityMismatch))?;
         let lease = running.take_lease();
         let action = running
             .thread
             .scheduler_park_continuation_from_executor(lease, BlockedReason::HostWait, continuation)
-            .map_err(|(error, _lease)| error)?;
+            .map_err(|(error, _lease)| SchedulerError::from(error))?;
         let successor = running
             .thread
             .execution_state()
             .generation()
-            .ok_or(RunQueueError::AuthorityMismatch)?;
+            .ok_or(SchedulerError::from(RunQueueError::AuthorityMismatch))?;
         let kind = if matches!(
             running.thread.execution_state(),
             super::objects::ThreadExecutionState::Blocked { .. }
@@ -5219,16 +5259,28 @@ impl Scheduler {
             release.wait();
         }
         running.finish_claim();
+        let reason = super::objects::ExecutionFailure::SnapshotRestoreFailed;
         if observed == GenerationTransitionOutcome::Recorded {
             if let Some(handoff) = enrol_handoff {
                 if handoff.enrol().is_err() {
-                    let reason = super::objects::ExecutionFailure::SnapshotRestoreFailed;
+                    // `after_enrol` is dropped unrun: its captured state is
+                    // the only rollback the deferred step needs.
                     if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
                         self.fail_runnable_exact(running.thread_key(), successor, reason)?;
                     }
-                    return Err(RunQueueError::AuthorityMismatch.into());
+                    return Err(SchedulerError::from(RunQueueError::AuthorityMismatch).into());
                 }
             }
+        }
+        // The registration is live (or the target is already terminal), so
+        // the deferred step may now publish the source that wakes it.
+        if let Err(error) = after_enrol() {
+            if observed == GenerationTransitionOutcome::Recorded
+                && !self.fail_blocked_exact(running.thread_key(), successor, reason)?
+            {
+                self.fail_runnable_exact(running.thread_key(), successor, reason)?;
+            }
+            return Err(BlockedHandoffError::AfterEnrol(error));
         }
         if observed == GenerationTransitionOutcome::Recorded {
             self.apply_settlement_action(
