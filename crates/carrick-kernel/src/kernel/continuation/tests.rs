@@ -1643,6 +1643,44 @@ fn control_quantum_preserves_sleep_poll_and_futex_until_real_readiness() {
 }
 
 #[test]
+fn prepared_futex_registration_enrols_after_handoff_and_cancel_wakes_without_release() {
+    let (fixture, futex) = control_quantum_fixture(15_144, ContinuationFamily::FutexWait);
+    let futex = futex.expect("futex source");
+    let token = fixture.registration.wake_token();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture
+        .scheduler
+        .settle_blocked_continuation(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+        )
+        .expect("prepared registration must hand off before it enrols");
+
+    assert_eq!(
+        fixture.service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Enrolled,
+    );
+    assert!(fixture.scheduler.binding_for_thread(fixture.context.thread().key()).is_none());
+    assert_eq!(fixture.scheduler.queued_len(), 0);
+    assert!(
+        fixture
+            .service
+            .inner
+            .cancel_exact(token, CancellationCause::ProcessExit),
+    );
+    assert_eq!(fixture.scheduler.queued_len(), 1, "cancel must schedule settlement");
+    assert_eq!(
+        await_event(&fixture.service, token),
+        Err(WaitServiceError::Cancelled(CancellationCause::ProcessExit)),
+    );
+    assert_eq!(futex.wake(0xcafe, 1), 0, "cancel detached the held futex waiter");
+}
+
+#[test]
 fn futex_readiness_during_control_quantum_wakes_live_continuation() {
     let (mut fixture, futex) = control_quantum_fixture(15_144, ContinuationFamily::FutexWait);
     let futex = futex.expect("futex table");
