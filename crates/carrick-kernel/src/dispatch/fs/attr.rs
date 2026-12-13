@@ -535,7 +535,7 @@ impl<'a> FsView<'a> {
     /// reopen uses). A name that now resolves to another file (renamed
     /// over, unlinked, unlinked and replaced) refuses with `EROFS` and
     /// changes nothing; the refusal is counted under its
-    /// [`HeldLowerRefusal`](super::state::HeldLowerRefusal) reason and
+    /// [`HeldLowerRefusal`] reason and
     /// reported to the `carrick::copy_up` diagnostics target. `apply` writes through the verified descriptor, so a rename
     /// after the check cannot redirect it. Copy-up and setter errors return
     /// before anything is published. `Ok(None)`: the upper holds no host
