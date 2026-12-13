@@ -814,14 +814,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 );
             }
             Cpl0ForwardDecision::Immediate(disposition) => {
-                match self
-                    .stats
-                    .refuse_host_thread_retirement(lower_forwarded_outcome(disposition))?
-                {
+                match lower_forwarded_outcome(disposition) {
                     ForwardAction::Complete(value) => {
                         lane.seat_mut().complete_forward(task, token, value)?
                     }
-                    ForwardAction::RetireThread(_) => {
+                    // CPL0 has no host thread to retire: the retirement is
+                    // refused, typed and counted, before any run-exit
+                    // publication (#3958).
+                    retire @ ForwardAction::RetireThread(_) => {
+                        self.stats.refuse_host_thread_retirement(retire)?;
                         return Err(TrapError::Hypervisor(
                             "a settled forward kept a thread retirement".into(),
                         ));
