@@ -1172,7 +1172,11 @@ mod tests {
             target_dir: Some(dir.path().join("target")),
             cargo_args: vec![],
         };
-        assert!(run(root, &args, &mut Vec::new()).is_err());
+        let err = run(root, &args, &mut Vec::new()).unwrap_err();
+        assert!(
+            err.to_string().contains("no tests matched"),
+            "expected no-matching-tests refusal, got: {err}"
+        );
 
         args.tests = vec!["check_w".into()];
         let mut buf = Vec::new();
