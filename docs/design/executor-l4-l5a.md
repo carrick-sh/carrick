@@ -947,8 +947,9 @@ which native resumes have a host reservation and which use plain
 uses the existing ring selection and has no new ingress acknowledgement.
 If any row needs host-to-ring transfer, L5a.0 returns the trace and
 proposed ABI/layout to the director under Q4 before L5a changes the
-wire; L5a’s ingress producer and ring consumer jointly own the
-per-ID acknowledgement below. Until that approval, no slice may claim
+wire; L5a’s ring consumer alone owns the per-ID Installed/Refused
+decision below. The ingress producer owns host escrow and acts only on
+that durable decision. Until that approval, no slice may claim
 that a host reservation was installed by mere publication. R6 is
 required for every approved crossing; if no crossing is observed,
 record R6 as unreachable with the trace and remove the crossing claim
