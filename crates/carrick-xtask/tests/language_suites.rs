@@ -341,39 +341,51 @@ fn plan_matrix_nightly_covers_all_9_populations_and_refuses_invalid_args() {
     assert_eq!(single_plan.shards.len(), 1);
 
     // Negative witnesses: nightly rejects --rows and --shards; single requires --backend/--suite.
-    for bad_args in [
-        vec![
-            "language-suites",
-            "plan-matrix",
-            "--mode",
-            "nightly",
-            "--rows",
-            "go-bufio",
-        ],
-        vec![
-            "language-suites",
-            "plan-matrix",
-            "--mode",
-            "nightly",
-            "--shards",
-            "4",
-        ],
-        vec![
-            "language-suites",
-            "plan-matrix",
-            "--mode",
-            "single",
-            "--backend",
-            "kvm-x86",
-        ],
-        vec![
-            "language-suites",
-            "plan-matrix",
-            "--mode",
-            "single",
-            "--suite",
-            "go",
-        ],
+    for (bad_args, expected_err) in [
+        (
+            vec![
+                "language-suites",
+                "plan-matrix",
+                "--mode",
+                "nightly",
+                "--rows",
+                "go-bufio",
+            ],
+            "--rows is not allowed in --mode nightly",
+        ),
+        (
+            vec![
+                "language-suites",
+                "plan-matrix",
+                "--mode",
+                "nightly",
+                "--shards",
+                "4",
+            ],
+            "--shards is not allowed in --mode nightly",
+        ),
+        (
+            vec![
+                "language-suites",
+                "plan-matrix",
+                "--mode",
+                "single",
+                "--backend",
+                "kvm-x86",
+            ],
+            "--suite is required",
+        ),
+        (
+            vec![
+                "language-suites",
+                "plan-matrix",
+                "--mode",
+                "single",
+                "--suite",
+                "go",
+            ],
+            "--backend is required",
+        ),
     ] {
         let out = Command::new(xtask_bin())
             .arg("--root")
@@ -384,6 +396,11 @@ fn plan_matrix_nightly_covers_all_9_populations_and_refuses_invalid_args() {
         assert!(
             !out.status.success(),
             "expected failure for {bad_args:?}, got success"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "expected {expected_err:?} in stderr for {bad_args:?}, got: {stderr}"
         );
     }
 }

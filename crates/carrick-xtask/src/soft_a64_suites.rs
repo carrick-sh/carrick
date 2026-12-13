@@ -3105,7 +3105,7 @@ mod tests {
         assert_eq!(format_median_cell(3, odd.median), "6.3x");
         assert_eq!(format_worst_cell(3, odd.worst), "16x");
 
-        let even = compute_ratio_stats(&[10.0, 50.08, 50.14, 438.31]);
+        let even = compute_ratio_stats(&[10.0, 40.0, 60.22, 438.31]);
         assert_eq!(even.at_or_under_2x, 0);
         assert_eq!(format_median_cell(4, even.median), "50.1x");
         assert_eq!(format_worst_cell(4, even.worst), "438x");
