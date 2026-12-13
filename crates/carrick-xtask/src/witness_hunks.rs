@@ -4219,6 +4219,18 @@ mod tests {
                 "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\nindex 1111111..2222222 100644\n",
             ),
             (
+                "new-file truncated after --- /dev/null",
+                "diff --git a/crates/a/src/new.rs b/crates/a/src/new.rs\nnew file mode 100644\n--- /dev/null\n",
+            ),
+            (
+                "deleted-file truncated after +++ /dev/null",
+                "diff --git a/crates/a/src/del.rs b/crates/a/src/del.rs\ndeleted file mode 100644\n+++ /dev/null\n",
+            ),
+            (
+                "truncated first file before second diff --git",
+                "diff --git a/crates/a/src/first.rs b/crates/a/src/first.rs\n--- a/crates/a/src/first.rs\n+++ b/crates/a/src/first.rs\ndiff --git a/crates/a/src/second.rs b/crates/a/src/second.rs\n--- a/crates/a/src/second.rs\n+++ b/crates/a/src/second.rs\n@@ -1 +1 @@\n-a\n+b\n",
+            ),
+            (
                 "truncated header line after valid hunk",
                 "diff --git a/crates/a/src/lib.rs b/crates/a/src/lib.rs\n--- a/crates/a/src/lib.rs\n+++ b/crates/a/src/lib.rs\n@@ -1 +1 @@\n-a\n+b\ndiff --gi\n",
             ),
