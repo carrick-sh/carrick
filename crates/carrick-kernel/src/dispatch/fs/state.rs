@@ -737,6 +737,19 @@ pub(in crate::dispatch) struct RuntimeIo {
     /// Where bare fd 1/2 writes go. `Captured` (the default) appends to
     /// `stdout`/`stderr` above.
     route: Mutex<StdioRoute>,
+    /// Whether the dispatch in progress hands its host sink write back to
+    /// the carrier (#4034). Armed and taken within one `&mut` dispatch.
+    deferral: Mutex<StdioDeferral>,
+}
+
+/// One dispatch's stdio sink deferral (#4034).
+pub(in crate::dispatch) enum StdioDeferral {
+    /// Sink writes run in place.
+    Off,
+    /// The carrier will run this dispatch's sink write after its guards drop.
+    Armed,
+    /// The dispatch prepared its one sink write.
+    Prepared(super::StdioSinkWork),
 }
 
 impl RuntimeIo {
@@ -745,6 +758,47 @@ impl RuntimeIo {
             stdout: Arc::new(Mutex::new(Vec::new())),
             stderr: Arc::new(Mutex::new(Vec::new())),
             route: Mutex::new(StdioRoute::Captured),
+            deferral: Mutex::new(StdioDeferral::Off),
+        }
+    }
+
+    /// Arm the dispatch about to run to hand its host sink write back.
+    pub(in crate::dispatch) fn arm_sink_deferral(&self) {
+        *self.deferral.lock() = StdioDeferral::Armed;
+    }
+
+    /// Disarm deferral; the sink write the dispatch prepared, if any.
+    pub(in crate::dispatch) fn take_sink_deferral(&self) -> Option<super::StdioSinkWork> {
+        match ::core::mem::replace(&mut *self.deferral.lock(), StdioDeferral::Off) {
+            StdioDeferral::Prepared(work) => Some(work),
+            StdioDeferral::Off | StdioDeferral::Armed => None,
+        }
+    }
+
+    /// Hand `work` to an armed carrier, or run it in place. A handed write
+    /// answers its full length; the carrier replaces that with the sink's
+    /// own result before the guest sees it.
+    pub(in crate::dispatch) fn defer_or_write(
+        &self,
+        work: super::StdioSinkWork,
+    ) -> DispatchOutcome {
+        let mut deferral = self.deferral.lock();
+        match &*deferral {
+            StdioDeferral::Armed => {
+                let len = work.bytes.len();
+                *deferral = StdioDeferral::Prepared(work);
+                DispatchOutcome::returned_len_or_errno(len)
+            }
+            StdioDeferral::Off => {
+                drop(deferral);
+                work.sink.write(&work.bytes)
+            }
+            // One scalar write prepares one sink write; a second would
+            // reorder the stream, so it is refused rather than run first.
+            StdioDeferral::Prepared(_) => {
+                tracing::error!("a dispatch prepared a second deferred stdio write");
+                DispatchOutcome::errno(carrick_abi::LINUX_EIO)
+            }
         }
     }
 
@@ -787,6 +841,7 @@ impl RuntimeIo {
             stderr: Arc::clone(&self.stderr),
             // Same route object: a piped tree shares ONE caller writer.
             route: Mutex::new(self.route()),
+            deferral: Mutex::new(StdioDeferral::Off),
         }
     }
 }

@@ -1997,6 +1997,13 @@ impl<'a> FsView<'a> {
             return Ok(DispatchOutcome::errno(LINUX_EBADF));
         }
         if cx.host_wait.is_none() || bytes.is_empty() {
+            // A carrier that armed deferral runs the host sink itself, after
+            // it has released the dispatcher and stopped-CPU custody (#4034).
+            if !bytes.is_empty()
+                && let Some(sink) = HostStdioSink::of(&self.io.route(), fd)
+            {
+                return Ok(self.io.defer_or_write(StdioSinkWork { sink, bytes }));
+            }
             return Ok(self.write_stdio_sink(fd, &bytes));
         }
         match self.io.route() {
@@ -2049,36 +2056,28 @@ impl<'a> FsView<'a> {
                 &bytes[..bytes.len().min(64)]
             );
         }
-        match self.io.route() {
-            StdioRoute::Captured => {
-                match fd {
-                    1 => self.io.stdout.lock().extend_from_slice(bytes),
-                    2 => self.io.stderr.lock().extend_from_slice(bytes),
-                    _ => return DispatchOutcome::errno(LINUX_EBADF),
-                }
-                DispatchOutcome::returned_len_or_errno(bytes.len())
-            }
-            // BLOCKING-IO-OK: the inherited stdout/stderr (the user's
-            // tty/pipe); blocking here is the correct backpressure.
-            StdioRoute::Inherit => match fd {
-                1 | 2 => Self::write_all_stdio(fd, bytes),
-                _ => DispatchOutcome::errno(LINUX_EBADF),
-            },
-            // BLOCKING-IO-OK: the embedder's writer runs on this vCPU thread;
-            // a blocking writer blocks this guest write, like a full pipe.
-            StdioRoute::Piped { stdout, stderr } => {
-                let writer = match fd {
-                    1 => stdout,
-                    2 => stderr,
-                    _ => return DispatchOutcome::errno(LINUX_EBADF),
-                };
-                match writer.write_all(bytes) {
-                    Ok(()) => DispatchOutcome::returned_len_or_errno(bytes.len()),
-                    Err(error) => DispatchOutcome::errno(crate::host_to_linux_errno(
-                        error.raw_os_error().unwrap_or(libc::EIO),
-                    )),
-                }
-            }
+        let route = self.io.route();
+        if let Some(sink) = HostStdioSink::of(&route, fd) {
+            return sink.write(bytes);
+        }
+        match (route, fd) {
+            (StdioRoute::Captured, 1) => self.io.stdout.lock().extend_from_slice(bytes),
+            (StdioRoute::Captured, 2) => self.io.stderr.lock().extend_from_slice(bytes),
+            _ => return DispatchOutcome::errno(LINUX_EBADF),
+        }
+        DispatchOutcome::returned_len_or_errno(bytes.len())
+    }
+
+    /// Prepare a bare fd 1/2 write under the dispatcher. A captured route
+    /// completes here (an in-memory append); a host or embedder sink comes
+    /// back as owned work for the carrier to run outside its guards (#4034).
+    pub(super) fn prepare_stdio_sink(&self, fd: i32, bytes: &[u8]) -> PreparedStdio {
+        match HostStdioSink::of(&self.io.route(), fd) {
+            Some(sink) if !bytes.is_empty() => PreparedStdio::Sink(StdioSinkWork {
+                sink,
+                bytes: bytes.to_vec(),
+            }),
+            _ => PreparedStdio::Done(self.write_stdio_sink(fd, bytes)),
         }
     }
 
@@ -3747,3 +3746,105 @@ mod tests;
 #[cfg(test)]
 #[path = "fs/rw_close_budget_tests.rs"]
 mod rw_close_budget_tests;
+
+/// The host end of one bare fd 1/2 write: the carrier's inherited host fd or
+/// the embedder's writer. A captured route has none; it appends in place.
+pub(in crate::dispatch) enum HostStdioSink {
+    /// The carrier's own host fd 1 or 2.
+    Inherit(i32),
+    /// The embedder's writer for the stream.
+    Piped(SharedWriter),
+}
+
+impl HostStdioSink {
+    /// The host sink `route` names for guest `fd`, if the write leaves memory.
+    pub(in crate::dispatch) fn of(route: &StdioRoute, fd: i32) -> Option<Self> {
+        match (route, fd) {
+            (StdioRoute::Inherit, 1 | 2) => Some(Self::Inherit(fd)),
+            (StdioRoute::Piped { stdout, .. }, 1) => Some(Self::Piped(Arc::clone(stdout))),
+            (StdioRoute::Piped { stderr, .. }, 2) => Some(Self::Piped(Arc::clone(stderr))),
+            _ => None,
+        }
+    }
+
+    /// Run the host write. The writer's own lock is the only one it takes.
+    fn write(&self, bytes: &[u8]) -> DispatchOutcome {
+        match self {
+            // BLOCKING-IO-OK: the inherited stdout/stderr (the user's
+            // tty/pipe); blocking here is the correct backpressure.
+            Self::Inherit(fd) => FsView::write_all_stdio(*fd, bytes),
+            // BLOCKING-IO-OK: the embedder's writer runs on this vCPU thread;
+            // a blocking writer blocks this guest write, like a full pipe.
+            Self::Piped(writer) => match writer.write_all(bytes) {
+                Ok(()) => DispatchOutcome::returned_len_or_errno(bytes.len()),
+                Err(error) => DispatchOutcome::errno(crate::host_to_linux_errno(
+                    error.raw_os_error().unwrap_or(libc::EIO),
+                )),
+            },
+        }
+    }
+}
+
+/// One bare fd 1/2 write bound to its exact host sink and owning its bytes.
+///
+/// The dispatcher prepares it while the carrier holds its dispatcher and
+/// stopped-CPU custody guards; the carrier runs it only after releasing both,
+/// then reacquires custody for the authenticated completion (#4034). Nothing
+/// but the sink's own writer lock is held while it runs, so another CPU's
+/// forward makes progress while this one blocks in a slow writer.
+#[must_use = "a prepared stdio write must reach its sink"]
+pub struct StdioSinkWork {
+    sink: HostStdioSink,
+    bytes: Vec<u8>,
+}
+
+impl StdioSinkWork {
+    /// The number of bytes this write owes its sink.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Prepared work always carries at least one byte.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Write every byte to the sink; the guest return value of the write.
+    /// Call with no dispatcher or custody guard held.
+    pub fn run(self) -> i64 {
+        stdio_retval(self.sink.write(&self.bytes))
+    }
+}
+
+impl core::fmt::Debug for StdioSinkWork {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let sink = match self.sink {
+            HostStdioSink::Inherit(fd) => fd,
+            HostStdioSink::Piped(_) => -1,
+        };
+        f.debug_struct("StdioSinkWork")
+            .field("inherit_fd", &sink)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The guest return value of a settled stdio write.
+pub(in crate::dispatch) fn stdio_retval(outcome: DispatchOutcome) -> i64 {
+    match outcome {
+        DispatchOutcome::Returned { value } => value,
+        DispatchOutcome::Errno { errno } => errno.guest_retval(),
+        _ => carrick_abi::LINUX_EIO.guest_retval(),
+    }
+}
+
+/// A bare fd 1/2 write prepared under the dispatcher.
+#[derive(Debug)]
+#[must_use = "a prepared stdio write must reach its sink"]
+pub enum PreparedStdio {
+    /// The write completed under the dispatcher (a captured route, an empty
+    /// write, or a refusal): its outcome.
+    Done(DispatchOutcome),
+    /// The write owes a host sink; run it outside every carrier guard.
+    Sink(StdioSinkWork),
+}
