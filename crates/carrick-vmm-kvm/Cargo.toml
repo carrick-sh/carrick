@@ -25,10 +25,10 @@ workspace = true
 test-fixtures = []
 
 [build-dependencies]
-# build.rs derives the CPL0 image inputs directly from local manifests.
-toml.workspace = true
+carrick-cpl0-build-inputs = { path = "../carrick-cpl0-build-inputs" }
 
 [dev-dependencies]
+carrick-cpl0-build-inputs = { path = "../carrick-cpl0-build-inputs" }
 carrick-vmm-kvm = { path = ".", features = ["test-fixtures"] }
 carrick-vfs = { path = "../carrick-vfs" }
 carrick-test-support = { path = "../carrick-test-support" }
@@ -37,13 +37,12 @@ carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-xtask = { path = "../carrick-xtask" }
 static_assertions = "1"
 tempfile.workspace = true
-toml.workspace = true
 serde_json.workspace = true
 goblin.workspace = true
 
 # Live KVM integration tests need the Linux runtime. The host-lane
-# cpl0_image_inputs test only reads source files; pulling platform-linux into
-# macOS test feature unification would compile a KVM runtime on a non-KVM host.
+# cpl0_image_inputs target is VM-free. Keep platform-linux out of macOS
+# test feature unification to avoid compiling a KVM runtime there.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-linux", "syscall-shim", "test-support", "carrier-pool-test-control"] }
 # cpl0_executor_death reads the exit service's `carrick::exec` events (#3989).
@@ -101,7 +100,7 @@ zerocopy.workspace = true
 
 # Test gate lanes (`just xtask test-lanes check`; carrick-xtask src/test_lanes.rs).
 # Every live target needs a real /dev/kvm on Linux x86_64: `just test-kvm`.
-# `cpl0_image_inputs` reads only sources and manifests, so it is VM-free.
+# `cpl0_image_inputs` checks the image budget without booting a VM.
 [package.metadata.carrick.test-lanes]
 "*" = "kvm"
 cpl0_image_inputs = "host"

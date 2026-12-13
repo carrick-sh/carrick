@@ -1,0 +1,4 @@
+test = "cpl0_image_inputs::every_literal_include_of_the_image_is_a_watched_input"
+reason = "Move CPL0 input discovery coverage to the shared build-input crate (#3823)."
+replaced_by = "cpl0_watch_list::every_literal_include_of_the_image_is_a_watched_input"
+pr = 4011

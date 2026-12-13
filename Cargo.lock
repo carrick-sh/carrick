@@ -511,6 +511,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-cpl0-build-inputs"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
 name = "carrick-el1"
 version = "0.1.0"
 dependencies = [
@@ -1318,6 +1327,7 @@ dependencies = [
  "carrick-abi",
  "carrick-core",
  "carrick-core-abi",
+ "carrick-cpl0-build-inputs",
  "carrick-el1",
  "carrick-el1-abi",
  "carrick-el1-linux",
@@ -1349,7 +1359,6 @@ dependencies = [
  "serde_json",
  "static_assertions",
  "tempfile",
- "toml",
  "tracing",
  "vmm-sys-util",
  "zerocopy",
@@ -1377,6 +1386,7 @@ name = "carrick-vmm-soft"
 version = "0.1.0"
 dependencies = [
  "carrick-abi",
+ "carrick-cpl0-build-inputs",
  "carrick-el1-abi",
  "carrick-guest-arch",
  "carrick-guest-mem",
@@ -1392,7 +1402,6 @@ dependencies = [
  "goblin",
  "iced-x86",
  "rustc-demangle",
- "toml",
 ]
 
 [[package]]
