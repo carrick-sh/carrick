@@ -76,7 +76,8 @@ enum Issue {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
-    /// No task image and no stop: nothing may be issued or discharged.
+    /// A seat that has neither loaded nor stopped yet: nothing may be
+    /// issued or discharged.
     Vacant,
     /// A task image was loaded and the guest has not run since.
     Reloaded,
@@ -176,11 +177,6 @@ impl<I: IsaLeaf> StopIssuer<I> {
     /// A task image was loaded: no stop of this seat is current.
     pub fn publish_load(&mut self, _seal: &I::Seal) {
         self.phase = Phase::Reloaded;
-    }
-
-    /// The seat gave up its task image.
-    pub fn publish_vacant(&mut self, _seal: &I::Seal) {
-        self.phase = Phase::Vacant;
     }
 
     /// The epoch a receipt would be issued for now. Effect-free.
@@ -316,6 +312,14 @@ mod tests {
         let mut stops = StopIssuer::<TestLeaf>::new();
         let first = stops.publish_stop(&SEAL).unwrap();
         let held = stops.issue(&SEAL, FIRST).ok().expect("issue");
+        // A seat that never loaded or stopped admits no receipt at all.
+        assert_eq!(
+            StopIssuer::<TestLeaf>::new().admits(&held),
+            Err(DischargeRefusal::Stale {
+                receipt: first,
+                current: None,
+            })
+        );
         let second = stops.publish_stop(&SEAL).unwrap();
         assert!(second > first);
         let stale = DischargeRefusal::Stale {
@@ -330,14 +334,6 @@ mod tests {
         assert_eq!(stops.discharge(&SEAL, fresh).ok(), Some(SECOND));
         assert_eq!(stops.admits(&held), Err(stale));
 
-        stops.publish_vacant(&SEAL);
-        assert_eq!(
-            stops.admits(&held),
-            Err(DischargeRefusal::Stale {
-                receipt: first,
-                current: None,
-            })
-        );
         // A retained operation resumes on a loaded, not yet entered, image.
         stops.publish_load(&SEAL);
         assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
