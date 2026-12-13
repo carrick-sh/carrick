@@ -5535,13 +5535,6 @@ mod real {
     /// the JSON (looks like `[v0,v1,v2,v3,v4,v5]`).
     #[::usdt::provider(provider = "carrick")]
     mod carrick_usdt {
-        /// Soft A64 thread retirement: phase 0 enter, 1 retired, 2 last-member
-        /// fallback, 3 busy, 4 other error. Closing is the lifecycle caller
-        /// reservation, not an inferred terminal bit.
-        // One word keeps native Linux arm64's SystemTap note readable by
-        // bpftrace (which cannot parse usdt-impl's fourth A64 register form).
-        // bits 0..3 phase, 4 closing, 8..15 status, 16..47 Linux tid.
-        fn soft__a64__thread__retire(_: u64) {}
         /// Process incarnation from Darwin `PROC_PIDTBSDINFO`.
         fn fork__admission__identity(_: u64, _: u64, _: u32, _: u64) {}
         fn fork__admission__refusal(_: u64, _: u32, _: u64, _: u64, _: u64) {}
@@ -7233,15 +7226,6 @@ mod real {
     #[inline(never)]
     pub fn hvpatch_terminal_error(pid: i32, tid: i32, error: &dyn std::fmt::Display) {
         carrick_usdt::hvpatch__terminal__error!(|| (pid, tid, format!("{error}")));
-    }
-
-    pub fn soft_a64_thread_retire(phase: i32, tid: i32, closing: i32, status: i32) {
-        carrick_usdt::soft__a64__thread__retire!(|| {
-            ((tid as u32 as u64) << 16)
-                | (((status as u8 as u64) & 0xff) << 8)
-                | (((closing as u64) & 1) << 4)
-                | ((phase as u64) & 0xf)
-        });
     }
 
     #[inline(never)]
@@ -9942,7 +9926,6 @@ mod stub {
     ));
     stub!(hvpatch_thread_terminal(pid: i32, linux_tid: i32, registry_tid: i32, reason: super::HvpatchThreadTerminalReason, detail: i32));
     stub!(hvpatch_terminal_error(pid: i32, tid: i32, error: &dyn std::fmt::Display));
-    stub!(soft_a64_thread_retire(phase: i32, tid: i32, closing: i32, status: i32));
     stub!(mn_clone_tid_output(
         tid: i32,
         output: super::HvpatchCloneTidOutput,
