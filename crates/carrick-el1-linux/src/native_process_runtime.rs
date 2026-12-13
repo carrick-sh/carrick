@@ -2481,7 +2481,8 @@ enum OutstandingExitReceipt<'a> {
 /// Shared by the registry row and a Closing snapshot of that exact row.
 /// Only removal of that row publishes this private typed retirement receipt.
 struct RingMemberRetirement {
-    registration: SpinLock<Option<carrick_core::terminal::RingMemberRegistration>>,
+    registration:
+        SpinLock<Option<carrick_core::terminal::RingMemberRegistration<NativeRegistryRingBrand>>>,
     receipt: SpinLock<
         Option<
             carrick_core::terminal::RingLeaderIdentityRetirementReceipt<NativeRegistryRingBrand>,
@@ -2497,11 +2498,13 @@ impl carrick_core::terminal::RingRegistryBrand for NativeRegistryRingBrand {
 
 impl RingMemberRetirement {
     fn registered(control: &ThreadControlSlot) -> Self {
-        // SAFETY: this constructor is used only while inserting the exact
-        // NativeOwnerMember under the registry write guard. Its token remains
-        // in that row until exact member/index removal consumes it.
-        let registration = control.host_birth_identity().and_then(|birth| unsafe {
-            carrick_core::terminal::RingMemberRegistration::register(control, birth)
+        // The real owner's private seal binds this unique token to its row.
+        let registration = control.host_birth_identity().and_then(|birth| {
+            carrick_core::terminal::RingMemberRegistration::<NativeRegistryRingBrand>::register(
+                &NativeRegistryRingSeal(()),
+                control,
+                birth,
+            )
         });
         Self {
             registration: SpinLock::new(registration),
@@ -3460,14 +3463,16 @@ impl<'a, M: Clone, C: ProcessContext> Clone for NativeOwnerMember<'a, M, C> {
     }
 }
 
-impl<M: Clone, C: ProcessContext> carrick_core::terminal::RingRegistryRow
+impl<M: Clone, C: ProcessContext> carrick_core::terminal::RingRegistryRow<NativeRegistryRingBrand>
     for NativeOwnerMember<'_, M, C>
 {
     fn ring_member(&self) -> &dyn carrick_core::lifecycle::MemberControl {
         self.control.control()
     }
 
-    fn take_ring_registration(&self) -> Option<carrick_core::terminal::RingMemberRegistration> {
+    fn take_ring_registration(
+        &self,
+    ) -> Option<carrick_core::terminal::RingMemberRegistration<NativeRegistryRingBrand>> {
         self.retirement.registration.lock().take()
     }
 }
