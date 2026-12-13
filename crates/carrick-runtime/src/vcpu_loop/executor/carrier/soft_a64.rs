@@ -1579,9 +1579,23 @@ impl SoftA64ExitService {
     ) -> Result<ExecutorExit, TrapError> {
         use carrick_kernel::kernel::KernelOperationError;
 
+        let closing = i32::from(
+            context
+                .lifecycle_page()
+                .process_exit_custody()
+                .caller_reserved(),
+        );
+        let tid = context.thread().key().tid.raw();
+        carrick_observability::probes::soft_a64_thread_retire(0, tid, closing, status.code());
         let observed_epoch = context.kernel().reservation_epoch();
         match context.kernel().exit_thread(context, None) {
             Ok(_) => {
+                carrick_observability::probes::soft_a64_thread_retire(
+                    1,
+                    tid,
+                    closing,
+                    status.code(),
+                );
                 Self::clear_and_wake_child_tid(lane, binding, context)?;
                 lane.seat_mut()
                     .engine_mut()?
@@ -1590,6 +1604,12 @@ impl SoftA64ExitService {
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
+                carrick_observability::probes::soft_a64_thread_retire(
+                    2,
+                    tid,
+                    closing,
+                    status.code(),
+                );
                 lane.seat_mut()
                     .engine_mut()?
                     .discard_terminal_syscall_continuation()?;
@@ -1598,6 +1618,12 @@ impl SoftA64ExitService {
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::TaskBusy(_)) => {
+                carrick_observability::probes::soft_a64_thread_retire(
+                    3,
+                    tid,
+                    closing,
+                    status.code(),
+                );
                 let subscription = crate::vcpu_loop::threads::subscribe_thread_exit_retry(
                     context,
                     Arc::clone(lane.scheduler()),
