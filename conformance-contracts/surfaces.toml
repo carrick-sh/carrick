@@ -213,6 +213,10 @@ surfaces = [
   { path = "crates/carrick-core-abi/src/successor_image.rs", contract = "x86.mm.initial-image" },
   { path = "crates/carrick-core-abi/src/successor_image/tests.rs", contract = "process.exec.custody" },
   { path = "crates/carrick-core-abi/src/wait.rs", contract = "kernel.memory.owner-wait" },
+  # Host build inputs shared by the KVM and soft-x86 CPL0 image builders (#3823).
+  { path = "crates/carrick-cpl0-build-inputs/build.rs", contracts = [] },
+  { path = "crates/carrick-cpl0-build-inputs/cpl0_inputs.rs", contracts = [] },
+  { path = "crates/carrick-cpl0-build-inputs/src/lib.rs", contracts = [] },
   { path = "crates/carrick-core/src/affinity.rs", contract = "kernel.scheduler.runnable-progress" },
   { path = "crates/carrick-core/src/cancellation.rs", contract = "kernel.memory.owner-wait" },
   { path = "crates/carrick-core/src/cancellation/loom_tests.rs", contract = "kernel.memory.owner-wait" },
