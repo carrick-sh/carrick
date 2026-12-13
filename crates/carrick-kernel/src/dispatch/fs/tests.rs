@@ -2460,6 +2460,132 @@ mod serial_host {
         assert_eq!(memory.read_bytes(0x9000, 4).unwrap(), b"deep");
     }
 
+    /// A regular child of a trusted lower directory must inherit the lower
+    /// provenance. Every fd metadata setter must copy up and leave the
+    /// shared host cache entry byte-for-byte and metadata-for-metadata as it
+    /// was before the openat walk.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trusted_lower_openat_child_fd_metadata_keeps_lower_unchanged() {
+        use carrick_vfs::fs_backend::FsBackend as _;
+        use std::os::unix::fs::MetadataExt as _;
+        for operation in ["fchmod", "fchown", "futimens"] {
+            let (lower, _upper, mut dispatcher) = trusted_lower_lane_fixture();
+            let file_path = lower.path().join("walk/file.txt");
+            let before = std::fs::metadata(&file_path).unwrap();
+            let lower_backend = carrick_vfs::fs_backend::HostFsBackend::attach(
+                lower.path(),
+                std::sync::Arc::default(),
+            )
+            .unwrap();
+            let before_guest = (
+                lower_backend.metadata("/walk/file.txt").unwrap().mode,
+                lower_backend.get_owner("/walk/file.txt").unwrap(),
+            );
+            let bytes = std::fs::read(&file_path).unwrap();
+            let mut memory = LinearMemory::new(0x4000, vec![0; 0x10000]);
+            let root = lane_openat(
+                &mut dispatcher,
+                &mut memory,
+                LINUX_AT_FDCWD,
+                "/walk",
+                LINUX_O_DIRECTORY,
+            );
+            assert!(root >= 0 && lane_dir_is_trusted(&dispatcher, root));
+            let fd = lane_openat(&mut dispatcher, &mut memory, root as u64, "file.txt", 0);
+            assert!(fd >= 0, "trusted lower child openat: {fd}");
+            let open_file = dispatcher.open_file(fd as i32).unwrap();
+            assert_eq!(
+                open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower())),
+                Some(true), "{operation}: openat child lost lower provenance",
+            );
+            // utimensat(fd, NULL, times, 0) is Linux's futimens form.
+            memory
+                .write_bytes(0x5000, &1_100_000_000_i64.to_le_bytes())
+                .unwrap();
+            memory
+                .write_bytes(0x5008, &200_000_001_i64.to_le_bytes())
+                .unwrap();
+            memory
+                .write_bytes(0x5010, &1_200_000_000_i64.to_le_bytes())
+                .unwrap();
+            memory
+                .write_bytes(0x5018, &300_000_001_i64.to_le_bytes())
+                .unwrap();
+            let (number, args) = match operation {
+                "fchmod" => (52, [fd as u64, 0o600, 0, 0, 0, 0]),
+                "fchown" => (55, [fd as u64, 42, 84, 0, 0, 0]),
+                _ => (88, [fd as u64, 0, 0x5000, 0, 0, 0]),
+            };
+            assert_eq!(
+                lane_syscall(&mut dispatcher, &mut memory, number, args),
+                0,
+                "{operation}"
+            );
+            let guest = dispatcher.fd_stat_record(fd as i32).unwrap();
+            match operation {
+                "fchmod" => assert_eq!(guest.mode & 0o7777, 0o600),
+                "fchown" => assert_eq!((guest.uid.raw(), guest.gid.raw()), (42, 84)),
+                _ => assert_eq!(guest.mtime, (1_200_000_000, 300_000_001)),
+            }
+            let after = std::fs::metadata(&file_path).unwrap();
+            let after_guest = (
+                lower_backend.metadata("/walk/file.txt").unwrap().mode,
+                lower_backend.get_owner("/walk/file.txt").unwrap(),
+            );
+            assert_eq!(std::fs::read(&file_path).unwrap(), bytes, "{operation}");
+            assert_eq!(
+                after_guest, before_guest,
+                "{operation}: changed the lower's guest metadata xattrs",
+            );
+            assert_eq!(
+                (
+                    after.mode(),
+                    after.uid(),
+                    after.gid(),
+                    after.mtime(),
+                    after.mtime_nsec()
+                ),
+                (
+                    before.mode(),
+                    before.uid(),
+                    before.gid(),
+                    before.mtime(),
+                    before.mtime_nsec()
+                ),
+                "{operation}: trusted openat metadata changed the immutable lower",
+            );
+        }
+        // A write-intent child must leave the trusted lower lane and open
+        // through the layered copy-up path before it can be written.
+        let (lower, _upper, mut dispatcher) = trusted_lower_lane_fixture();
+        let file_path = lower.path().join("walk/file.txt");
+        let bytes = std::fs::read(&file_path).unwrap();
+        let mut memory = LinearMemory::new(0x4000, vec![0; 0x10000]);
+        let root = lane_openat(
+            &mut dispatcher,
+            &mut memory,
+            LINUX_AT_FDCWD,
+            "/walk",
+            LINUX_O_DIRECTORY,
+        );
+        assert!(root >= 0 && lane_dir_is_trusted(&dispatcher, root));
+        let fd = lane_openat(
+            &mut dispatcher,
+            &mut memory,
+            root as u64,
+            "file.txt",
+            LINUX_O_RDWR,
+        );
+        assert!(fd >= 0, "write-intent openat: {fd}");
+        let open_file = dispatcher.open_file(fd as i32).unwrap();
+        assert_eq!(
+            open_file.description.inspect_kind(|open| matches!(open, OpenDescription::HostFile { host_fd, .. } if host_fd.is_immutable_lower())),
+            Some(false), "write-intent openat adopted the immutable lower",
+        );
+        assert_eq!(std::fs::read(&file_path).unwrap(), bytes);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn trusted_immutable_lower_falls_back_after_an_upper_shadow() {
