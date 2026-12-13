@@ -1300,31 +1300,7 @@ pub trait Lifecycle {
         }
         let admission = ExitAdmission {
             page: self,
-            target: AdmittedExit::Pool(r),
-            committed: false,
-            irrevocable: false,
-        };
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
-        Ok(admission)
-    }
-
-    /// Claim exit admission for an entryless ring-owned member before reading
-    /// the gate (the Dekker peer of close and drain, counted in
-    /// [`Self::claimed_count`] through `external_work`). A close either refuses
-    /// this claim or waits until its retirement receipt and claim release land.
-    fn begin_entryless_exit(&self) -> Result<ExitAdmission<'_>, TransitionError>
-    where
-        Self: Sized,
-    {
-        self.process_exit_custody()
-            .acquire_external_work()
-            .ok_or(TransitionError::PoolEmpty)?;
-        let admission = ExitAdmission {
-            page: self,
-            target: AdmittedExit::Entryless,
+            entry: r,
             committed: false,
             irrevocable: false,
         };
@@ -1488,31 +1464,16 @@ impl Drop for NonfinalExitMembership<'_> {
         self.rollback();
     }
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum AdmittedExit {
-    Pool(EntryRef),
-    Entryless,
-}
-
 /// Non-cloneable ownership of the bounded EL1 exit window. Dropping an
 /// unfinished exit restores membership, including a concurrent publication.
 pub struct ExitAdmission<'a> {
     page: &'a dyn Lifecycle,
-    target: AdmittedExit,
+    entry: EntryRef,
     committed: bool,
     irrevocable: bool,
 }
 
 impl ExitAdmission<'_> {
-    pub(crate) fn is_pool(&self) -> bool {
-        matches!(self.target, AdmittedExit::Pool(_))
-    }
-    fn entry(&self) -> Option<EntryRef> {
-        match self.target {
-            AdmittedExit::Pool(entry) => Some(entry),
-            AdmittedExit::Entryless => None,
-        }
-    }
     pub(crate) fn rollback(&mut self) {
         self.restore_admission();
         // The old token cannot later publish a newly admitted exit window.
@@ -1528,7 +1489,7 @@ impl ExitAdmission<'_> {
     ) -> bool {
         !self.committed
             && !self.irrevocable
-            && entry == self.entry()
+            && entry == Some(self.entry)
             && core::ptr::addr_eq(self.page, membership.page)
     }
     /// Publish the member-owned exit kind before making the shared entry
@@ -1538,11 +1499,8 @@ impl ExitAdmission<'_> {
         if self.committed {
             return Err(TransitionError::StaleGeneration);
         }
-        let AdmittedExit::Pool(entry) = self.target else {
-            return Err(TransitionError::StaleGeneration);
-        };
         let _pin = MemberControlCustody::retain(member)?;
-        if member.member_entry() != Some(entry) {
+        if member.member_entry() != Some(self.entry) {
             return Err(TransitionError::StaleGeneration);
         }
         let _waiter = finish_member_word(
@@ -1551,6 +1509,7 @@ impl ExitAdmission<'_> {
             0,
             Ordering::SeqCst,
         );
+        let entry = self.entry;
         let result = self.commit();
         if result.is_err() && member.member_entry() == Some(entry) {
             member
@@ -1561,48 +1520,16 @@ impl ExitAdmission<'_> {
         result
     }
 
-    /// Publish an entryless ring member's exact retirement receipt before
-    /// releasing its `claimed_count` admission (#3984). A concurrent close
-    /// that snapshotted this member as `Adopted` observes the receipt before
-    /// `can_settle` sees `claimed_count` drain.
-    pub fn commit_entryless(
-        mut self,
-        member: &dyn MemberControl,
-        expected: crate::terminal::ThreadBirthIdentity,
-        publish_receipt: impl FnOnce(crate::terminal::HostThreadRetirementReceipt),
-    ) -> Result<(), TransitionError> {
-        if self.committed || !matches!(self.target, AdmittedExit::Entryless) {
-            return Err(TransitionError::StaleGeneration);
-        }
-        let _pin = MemberControlCustody::retain(member)?;
-        if member.member_entry().is_some() {
-            return Err(TransitionError::StaleGeneration);
-        }
-        publish_receipt(expected.retirement());
-        if !member
-            .host_retirement()
-            .is_some_and(|receipt| receipt.acknowledges(expected))
-        {
-            return Err(TransitionError::StaleGeneration);
-        }
-        self.page.process_exit_custody().release_external_work();
-        self.committed = true;
-        Ok(())
-    }
-
     pub fn commit(mut self) -> Result<(), TransitionError> {
         if self.committed {
             return Err(TransitionError::StaleGeneration);
         }
-        let AdmittedExit::Pool(entry) = self.target else {
-            return Err(TransitionError::StaleGeneration);
-        };
         let activity = self.page.activity();
         if let Some(activity) = activity {
             activity.announce();
         }
         let result = self.page.transition(
-            entry,
+            self.entry,
             &[EntryState::ExitingBorn, EntryState::ExitingPublished],
             EntryState::ExitedInZone,
             Ordering::SeqCst,
@@ -1622,35 +1549,26 @@ impl ExitAdmission<'_> {
         if self.committed || self.irrevocable {
             return;
         }
-        match self.target {
-            AdmittedExit::Pool(entry) => {
-                // Publication can race this rollback, so retry only that exact CAS
-                // conflict; no guest wait or authority acquisition occurs here.
-                loop {
-                    let Some((generation, state)) = self.page.state(entry.index()) else {
-                        return;
-                    };
-                    if generation != entry.generation() {
-                        return;
-                    }
-                    let restored = match state {
-                        EntryState::ExitingBorn => EntryState::Born,
-                        EntryState::ExitingPublished => EntryState::Published,
-                        _ => return,
-                    };
-                    if self
-                        .page
-                        .transition(entry, &[state], restored, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        self.committed = true;
-                        return;
-                    }
-                }
+        // Publication can race this rollback, so retry only that exact CAS
+        // conflict; no guest wait or authority acquisition occurs here.
+        loop {
+            let Some((generation, state)) = self.page.state(self.entry.index()) else {
+                return;
+            };
+            if generation != self.entry.generation() {
+                return;
             }
-            AdmittedExit::Entryless => {
-                self.page.process_exit_custody().release_external_work();
-                self.committed = true;
+            let restored = match state {
+                EntryState::ExitingBorn => EntryState::Born,
+                EntryState::ExitingPublished => EntryState::Published,
+                _ => return,
+            };
+            if self
+                .page
+                .transition(self.entry, &[state], restored, Ordering::SeqCst)
+                .is_ok()
+            {
+                return;
             }
         }
     }

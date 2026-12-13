@@ -274,21 +274,6 @@ impl ProcessExitCustody {
         self.external_work
             .load(core::sync::atomic::Ordering::SeqCst) as usize
     }
-
-    pub(crate) fn acquire_external_work(&self) -> Option<()> {
-        use core::sync::atomic::Ordering;
-        self.external_work
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                count.checked_add(1)
-            })
-            .ok()
-            .map(|_| ())
-    }
-
-    pub(crate) fn release_external_work(&self) {
-        self.external_work
-            .fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// An admitted host fork publication, retained until publication or rollback
@@ -302,9 +287,13 @@ where
 {
     pub fn acquire(page: P) -> Result<Self, carrick_core_abi::lifecycle::GateState> {
         use carrick_core_abi::lifecycle::GateState;
+        use core::sync::atomic::Ordering;
         page.process_exit_custody()
-            .acquire_external_work()
-            .ok_or(GateState::ForkClosing)?;
+            .external_work
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_add(1)
+            })
+            .map_err(|_| GateState::ForkClosing)?;
         Ok(Self(page))
     }
     pub fn admitted(&self) -> bool {
@@ -318,7 +307,10 @@ where
     P::Target: Lifecycle,
 {
     fn drop(&mut self) {
-        self.0.process_exit_custody().release_external_work();
+        self.0
+            .process_exit_custody()
+            .external_work
+            .fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -1478,13 +1470,8 @@ impl ZoneRetirement<'_, '_> {
 impl carrick_sched_core::RecordRelease for ZoneRetirement<'_, '_> {
     fn commit(&mut self) -> bool {
         let completion = if let Some(admission) = self.admission.as_deref_mut() {
-            let pool = admission.is_pool();
             admission.commit_irrevocable();
-            if pool {
-                crate::lifecycle::NativeExitCompletion::AbiExit
-            } else {
-                crate::lifecycle::NativeExitCompletion::Member
-            }
+            crate::lifecycle::NativeExitCompletion::AbiExit
         } else {
             crate::lifecycle::NativeExitCompletion::Member
         };
@@ -2256,118 +2243,5 @@ mod tests {
                 .observe_members(&page, &members, &wrong_generation, &[])
                 .is_none()
         );
-    }
-
-    #[test]
-    fn entryless_exit_admission_gates_close_until_exact_receipt_is_published() {
-        use crate::lifecycle::{MemberExitCustody, TransitionError};
-        use carrick_core_abi::lifecycle::GateState;
-        use core::cell::Cell;
-
-        struct EntrylessLeader {
-            exit: MemberExitCustody,
-            retired: Cell<Option<HostThreadRetirementReceipt>>,
-        }
-        impl MemberControl for EntrylessLeader {
-            fn member_entry(&self) -> Option<EntryRef> {
-                None
-            }
-            fn exit_custody(&self) -> &MemberExitCustody {
-                &self.exit
-            }
-            fn host_retirement(&self) -> Option<HostThreadRetirementReceipt> {
-                self.retired.get()
-            }
-        }
-
-        let page = Page {
-            terminal: ProcessExitCustody::new(),
-            gate: AtomicU32::new(0),
-            live: AtomicU64::new(2),
-        };
-        let leader = EntrylessLeader {
-            exit: MemberExitCustody::new(),
-            retired: Cell::new(None),
-        };
-        let expected = birth_receipt(41, 11, 1);
-
-        // Uncommitted drop restores claimed_count.
-        let abandoned = page.begin_entryless_exit().unwrap();
-        assert_eq!(page.claimed_count(), 1);
-        drop(abandoned);
-        assert_eq!(page.claimed_count(), 0);
-
-        let identity = ThreadTerminalIdentity::from_exit(
-            ExecutionBinding {
-                task: EntryTaskKey::from_raw(41),
-                generation: SnapshotGeneration::from_raw(11),
-                mm: EntryMmKey::from_raw(5),
-                thread_generation: EntryThreadGeneration::from_raw(1),
-            },
-            None,
-            TerminationStatus::exited(5),
-        )
-        .unwrap();
-        let (_thread, mut membership) = TerminalCustody::<Thread, Live>::admitted(identity)
-            .begin()
-            .reserve_member(&page, &leader)
-            .unwrap_or_else(|_| panic!("entryless leader reservation"));
-        let mut admission = page.begin_entryless_exit().unwrap();
-        assert_eq!(page.claimed_count(), 1);
-
-        // Sibling closes the process while the leader's raw exit is in flight.
-        let task = TaskKey {
-            id: TaskId::from_registry_allocation(NonZeroI32::new(41).unwrap()),
-            serial: TaskSerial::from_raw_u64(11).unwrap(),
-        };
-        let address = AddressContext {
-            root: RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(0x10000)).unwrap(),
-            mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(1).unwrap()),
-            generation: carrick_guest_arch::ContextGeneration::new(NonZeroU64::new(1).unwrap()),
-        };
-        let closing = TerminalCustody::<Process, Live>::begin_exit(
-            TerminalCustody::<Process, Live>::close_admission(&page),
-            task,
-            address,
-            TerminationStatus::exited(7),
-        )
-        .unwrap();
-        // Once closed, a new entryless exit admission is refused without debt.
-        assert_eq!(
-            page.begin_entryless_exit().err(),
-            Some(TransitionError::GateClosed(GateState::Closed))
-        );
-        assert_eq!(page.claimed_count(), 1);
-
-        let members = MemberSet::new(closing.identity, Vec::new(), alloc::vec![expected]);
-        let observations = [HostMemberObservation::Adopted {
-            birth: expected,
-            member: &leader,
-        }];
-        assert!(
-            closing
-                .observe_members(&page, &members, &[], &observations)
-                .is_none()
-        );
-
-        admission.commit_irrevocable();
-        membership.commit_irrevocable();
-        // A callback that fails to publish the exact receipt keeps claimed_count held.
-        let unverified = page.begin_entryless_exit();
-        assert!(unverified.is_err());
-        assert_eq!(
-            admission.commit_entryless(&leader, expected, |receipt| {
-                leader.retired.set(Some(receipt));
-            }),
-            Ok(())
-        );
-        membership.publish();
-        assert_eq!(page.claimed_count(), 0);
-        assert_eq!(page.live(), 0);
-        let receipts = closing
-            .observe_members(&page, &members, &[], &observations)
-            .expect("exact entryless receipt satisfies Adopted observation");
-        assert!(closing.can_settle(&page, &receipts));
-        assert!(closing.settle(&page, receipts).is_ok());
     }
 }

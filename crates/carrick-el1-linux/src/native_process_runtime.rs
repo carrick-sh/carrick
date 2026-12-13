@@ -13479,10 +13479,6 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Reuse follows clear-child-tid publication and its wake. Replenishing
         // stock may drop the final namespace claim, so it belongs after both.
         self.retire_thread_identity(tid);
-        // Settle any pending close (such as a sibling `execve` drain, which
-        // keeps its caller live so `into_verdict` returns `notification: None`)
-        // that waited for this in-flight raw exit to finish retiring (#3984).
-        let _ = ProcessNative::lifecycle_admission_settled(self);
     }
 
     fn retire_thread_identity(&mut self, tid: u32) {
