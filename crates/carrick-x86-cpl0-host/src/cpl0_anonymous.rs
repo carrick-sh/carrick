@@ -482,8 +482,8 @@ fn signal_resched<M: CarrierMemoryIo>(
     Ok(())
 }
 
-/// Read-only observation of the last successfully delivered carrier APIC
-/// reschedule MSI: sequence, physical slot, APIC destination, and vector.
+/// Read-only observation of the last carrier APIC reschedule MSI successfully
+/// submitted to KVM: sequence, physical slot, APIC destination, and vector.
 #[cfg(feature = "test-support")]
 static RESCHED_MSI_OBSERVATION: std::sync::Mutex<(u64, u32, u8, u32)> =
     std::sync::Mutex::new((0, 0, 0, 0));
