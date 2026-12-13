@@ -1795,3 +1795,659 @@ fn a_closing_group_interrupts_vfork_park_before_enqueue_aarch64() {
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
     >(arm_syscall_words);
 }
+
+#[cfg(test)]
+struct RingEntrylessModeGuard(super::EntrylessRetirement);
+
+#[cfg(test)]
+impl RingEntrylessModeGuard {
+    fn enter() -> Self {
+        Self(
+            super::ENTRYLESS_RETIREMENT
+                .with(|owner| owner.replace(super::EntrylessRetirement::Ring)),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for RingEntrylessModeGuard {
+    fn drop(&mut self) {
+        super::ENTRYLESS_RETIREMENT.with(|owner| owner.set(self.0));
+    }
+}
+
+/// #3984: when an entryless ring-owned leader's nonfinal raw `exit(5)` is in
+/// flight (between reserving its membership/admission and committing, e.g. right
+/// around its clear-child-tid copy and wake), a sibling calling `exit_group(7)`
+/// snapshots the leader in `adopted_members` and parks on the process exit wait
+/// (`WaitChannel::address`). The close must not settle while the leader is still
+/// in flight, and once the leader commits its in-ring retirement it must satisfy
+/// the `Adopted` receipt and wake the closer to publish status 7.
+#[cfg(test)]
+fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _mode = RingEntrylessModeGuard::enter();
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, _sibling_control, sibling_slot, sibling_record) =
+        spawn_born_sibling(fixture, make_words);
+    assert!(fixture.control.entry().is_none());
+    fixture.control.set_clear_child_tid(0x4000);
+    assert_eq!(fixture.page.live(), 2);
+
+    let closer_parked = std::sync::Arc::new(AtomicBool::new(false));
+    let closer_parked_hook = closer_parked.clone();
+    super::set_before_signal_copy_hook(Box::new(move |address| {
+        assert_eq!(address, super::UserVa::new(0x4000));
+        assert_eq!(fixture.page.live(), 1);
+        let mut sibling_service = fixture.service();
+        let mut sibling_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: sibling_slot,
+                },
+                sibling_task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            sibling_entry.exit_group(7),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(sibling_entry.take_run_failure().is_none());
+        assert_eq!(
+            sibling_entry.take_root_exit(),
+            None,
+            "exit_group must wait while the entryless leader's raw exit is still in flight"
+        );
+        assert!(matches!(
+            fixture.zone.record(sibling_record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        closer_parked_hook.store(true, Ordering::Release);
+    }));
+
+    let mut leader_service = fixture.service();
+    leader_service.waker_slot = fixture.slot;
+    leader_service.tid_words.insert((1, 0x4000), 41);
+    let mut leader_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut leader_service,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_raw_exit(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.page,
+            fixture.control,
+            leader_entry.as_mut(),
+            isa,
+            5,
+        ),
+        CompletionRoute::Suspended
+    );
+    assert!(closer_parked.load(Ordering::Acquire));
+    assert!(leader_entry.take_run_failure().is_none());
+    assert_eq!(leader_entry.take_root_exit(), None);
+    drop(leader_entry);
+    assert!(
+        fixture.zone.live(fixture.record).is_none(),
+        "the entryless ring leader retired its record"
+    );
+    assert_eq!(
+        fixture.zone.slot(sibling_slot).queued(),
+        1,
+        "committing the entryless leader's raw exit must wake the parked exit_group owner"
+    );
+
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(sibling_slot, &carrick_sched_core::OwedPasses::new()),
+        Some(sibling_record.id)
+    );
+    // SAFETY: `sibling_record` was just selected on `sibling_slot`.
+    let saved_sibling = unsafe { fixture.runtime.record_binding(sibling_record) }
+        .unwrap()
+        .words;
+    let mut sibling_service = fixture.service();
+    let mut sibling_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: sibling_slot,
+            },
+            sibling_task,
+            fixture.address,
+            &saved_sibling,
+            &mut sibling_service,
+        )
+        .unwrap();
+    assert!(matches!(
+        sibling_entry.resume_checkpoint(|_| Ok(None)),
+        Ok(NativeResume::Left(None))
+    ));
+    assert!(sibling_entry.take_run_failure().is_none());
+    assert_eq!(
+        sibling_entry.take_root_exit(),
+        Some(LinuxWaitStatus::exited(7)),
+        "resumed exit_group owner must observe the retired leader's receipt and settle status 7"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group_x86() {
+    ring_leader_in_flight_raw_exit_settles_sibling_exit_group::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64() {
+    ring_leader_in_flight_raw_exit_settles_sibling_exit_group::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+    );
+}
+
+/// #3984: if a sibling calls `exit_group(7)` after the entryless ring leader
+/// committed its raw `exit(5)` in `serve_exit` but before `retire_thread_identity`
+/// unregistered it from `NativeProcessRegistry`, `exit_group(7)` must settle
+/// immediately without parking for a host retirement that will never come.
+#[cfg(test)]
+fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _mode = RingEntrylessModeGuard::enter();
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, _sibling_control, sibling_slot, sibling_record) =
+        spawn_born_sibling(fixture, make_words);
+    assert!(fixture.control.entry().is_none());
+    assert_eq!(fixture.page.live(), 2);
+
+    let closed_at_boundary = std::sync::Arc::new(AtomicBool::new(false));
+    let closed_at_boundary_hook = closed_at_boundary.clone();
+    *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(move || {
+        let mut sibling_service = fixture.service();
+        let mut sibling_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: sibling_slot,
+                },
+                sibling_task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            sibling_entry.exit_group(7),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(sibling_entry.take_run_failure().is_none());
+        assert_eq!(
+            sibling_entry.take_root_exit(),
+            Some(LinuxWaitStatus::exited(7)),
+            "exit_group must settle before the committed entryless leader unregisters"
+        );
+        assert!(fixture.zone.live(sibling_record).is_none());
+        closed_at_boundary_hook.store(true, Ordering::Release);
+    }));
+
+    let mut leader_service = fixture.service();
+    let mut leader_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut leader_service,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_raw_exit(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.page,
+            fixture.control,
+            leader_entry.as_mut(),
+            isa,
+            5,
+        ),
+        CompletionRoute::Suspended
+    );
+    assert!(closed_at_boundary.load(Ordering::Acquire));
+    assert!(leader_entry.take_run_failure().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x86() {
+    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_aarch64() {
+    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+    );
+}
+
+/// #3984: an entryless ring leader's raw `exit` racing a sibling's native
+/// `execve` drain both (a) backs out of nonfinal raw exit into the closing
+/// checkpoint when the gate is already closed (leaving `clear_child_tid`
+/// untouched and waking the draining exec owner), and (b) wakes a draining
+/// exec owner that began while the leader's raw exit was already in flight.
+#[cfg(test)]
+fn ring_leader_raw_exit_settles_sibling_exec_drain<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+    in_flight: bool,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use core::sync::atomic::Ordering;
+
+    let _mode = RingEntrylessModeGuard::enter();
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let sibling = super::add_ring_born_exec_sibling(fixture);
+    assert!(fixture.control.entry().is_none());
+    fixture.control.set_clear_child_tid(0x4000);
+    assert_eq!(fixture.page.live(), 2);
+
+    let start_exec_drain = move || {
+        let sibling_source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut sibling_service = fixture.service();
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    sibling_source,
+                    sibling.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut sibling_service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.begin_exec_service(
+                    super::test_exec_payload(b"/bin/static"),
+                    None,
+                    super::NativeServiceCall::new(
+                        carrick_guest_arch::NativeOrdinal::new(221),
+                        &carrick_el1_abi::Counters::new(),
+                    ),
+                ),
+                Ok(NativeResume::Left(None))
+            ));
+            assert!(entry.take_handoff_receipt().is_some());
+        }
+        let successor_mm = super::publish_test_exec_reply_for(
+            fixture,
+            sibling.task,
+            sibling.control,
+            sibling.slot,
+            71,
+            0xa0_0000,
+            false,
+        );
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new()),
+            Some(sibling.record.id)
+        );
+        // SAFETY: `sibling.record` was selected on `sibling.slot`.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    sibling_source,
+                    sibling.task,
+                    fixture.address,
+                    &saved,
+                    &mut sibling_service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.resume_checkpoint(|_| Ok(None)),
+                Ok(NativeResume::Left(None))
+            ));
+            assert!(entry.take_run_failure().is_none());
+        }
+        assert!(matches!(
+            fixture.zone.record(sibling.record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        successor_mm
+    };
+
+    let successor_mm = if in_flight {
+        let holder = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let holder_hook = holder.clone();
+        super::set_before_signal_copy_hook(Box::new(move |address| {
+            assert_eq!(address, super::UserVa::new(0x4000));
+            *holder_hook.lock().unwrap() = Some(start_exec_drain());
+        }));
+        let mut leader_service = fixture.service();
+        leader_service.waker_slot = fixture.slot;
+        leader_service.tid_words.insert((1, 0x4000), 41);
+        let mut leader_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut leader_service,
+            )
+            .unwrap();
+        assert_eq!(
+            dispatch_raw_exit(
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.page,
+                fixture.control,
+                leader_entry.as_mut(),
+                isa,
+                5,
+            ),
+            CompletionRoute::Suspended
+        );
+        assert!(leader_entry.take_run_failure().is_none());
+        let mm = holder.lock().unwrap().expect("exec drain started in hook");
+        let resume_slot = [fixture.slot, sibling.slot]
+            .into_iter()
+            .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+            .expect("retiring the in-flight entryless leader must wake the parked exec owner");
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(resume_slot, &carrick_sched_core::OwedPasses::new()),
+            Some(sibling.record.id)
+        );
+        if fixture.zone.installed_space(resume_slot) != 1 {
+            fixture.zone.install_space(resume_slot, 1).unwrap();
+        }
+        // SAFETY: `sibling.record` was selected on `resume_slot`.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        let mut sibling_service = fixture.service();
+        let mut sibling_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: resume_slot,
+                },
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            sibling_entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::NoPending)
+        ));
+        assert!(sibling_entry.take_run_failure().is_none());
+        mm
+    } else {
+        // Run the leader's raw `exit` at `closing_race_hook` right after
+        // `begin_closing(Exec)` closed the gate and published `PendingExit`,
+        // BEFORE `interrupt_member_record` marks the leader record cancelled:
+        // `begin_entryless_exit` alone must observe the closed gate, skip
+        // `clear_child_tid`, and retire through the closing checkpoint.
+        let ran_before_cancel = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let ran_before_cancel_hook = ran_before_cancel.clone();
+        *fixture.runtime.pool_control_hook.lock() = Some(Box::new(move || {
+            *fixture.runtime.closing_race_hook.lock() = Some(Box::new(move || {
+                assert!(
+                    !fixture.zone.record(fixture.record.id).is_cancelled(),
+                    "leader raw exit runs before interrupt_member_record cancels the record"
+                );
+                let mut leader_service = fixture.service();
+                leader_service.waker_slot = fixture.slot;
+                leader_service.tid_words.insert((1, 0x4000), 41);
+                let mut leader_entry = fixture
+                    .runtime
+                    .enter_registered(
+                        fixture.registry,
+                        BornInZoneSource {
+                            zone: fixture.zone,
+                            slot: fixture.slot,
+                        },
+                        fixture.task,
+                        fixture.address,
+                        &make_words(fixture.address),
+                        &mut leader_service,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    dispatch_raw_exit(
+                        BornInZoneSource {
+                            zone: fixture.zone,
+                            slot: fixture.slot,
+                        },
+                        fixture.task,
+                        fixture.page,
+                        fixture.control,
+                        leader_entry.as_mut(),
+                        isa,
+                        5,
+                    ),
+                    CompletionRoute::Suspended
+                );
+                assert!(leader_entry.take_run_failure().is_none());
+                assert_eq!(
+                    leader_service.tid_words.get(&(1, 0x4000)).copied(),
+                    Some(41),
+                    "a closed gate must refuse nonfinal raw exit before clear_child_tid writes"
+                );
+                ran_before_cancel_hook.store(true, Ordering::Release);
+            }));
+        }));
+        let sibling_source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: sibling.slot,
+        };
+        let mut sibling_service = fixture.service();
+        {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    sibling_source,
+                    sibling.task,
+                    fixture.address,
+                    &make_words(fixture.address),
+                    &mut sibling_service,
+                )
+                .unwrap();
+            assert!(matches!(
+                entry.begin_exec_service(
+                    super::test_exec_payload(b"/bin/static"),
+                    None,
+                    super::NativeServiceCall::new(
+                        carrick_guest_arch::NativeOrdinal::new(221),
+                        &carrick_el1_abi::Counters::new(),
+                    ),
+                ),
+                Ok(NativeResume::Left(None))
+            ));
+            assert!(entry.take_handoff_receipt().is_some());
+        }
+        let mm = super::publish_test_exec_reply_for(
+            fixture,
+            sibling.task,
+            sibling.control,
+            sibling.slot,
+            71,
+            0xa0_0000,
+            false,
+        );
+        assert_eq!(
+            fixture
+                .zone
+                .switch_in(sibling.slot, &carrick_sched_core::OwedPasses::new()),
+            Some(sibling.record.id)
+        );
+        // SAFETY: `sibling.record` was selected on `sibling.slot`.
+        let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+            .unwrap()
+            .words;
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                sibling_source,
+                sibling.task,
+                fixture.address,
+                &saved,
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            entry.resume_checkpoint(|_| Ok(None)),
+            Ok(NativeResume::NoPending)
+        ));
+        assert!(entry.take_run_failure().is_none());
+        assert!(ran_before_cancel.load(Ordering::Acquire));
+        mm
+    };
+
+    assert_eq!(
+        sibling.task.mm.key.load(Ordering::Acquire),
+        successor_mm.raw(),
+        "exec owner must fold the retired leader and adopt the successor MM"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_settles_sibling_exec_drain_x86() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        false,
+    );
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(
+        words,
+        carrick_personality_linux::crossing::HostCrossingSet::X86,
+        true,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_raw_exit_settles_sibling_exec_drain_aarch64() {
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        false,
+    );
+    ring_leader_raw_exit_settles_sibling_exec_drain::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(
+        arm_syscall_words,
+        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        true,
+    );
+}
