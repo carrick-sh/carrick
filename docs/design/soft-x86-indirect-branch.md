@@ -528,7 +528,8 @@ first instruction (delivery keeps RF in the handler's flags,
 `carrick-sched-core/src/x86_context.rs:94`); an idle pass steps the `nop`
 of `sti; nop; cli` and the `hlt` of `sti; hlt; cli`
 (`carrick-x86-cpl0/src/native_execution.rs:396`, `:478`): measured on main,
-6 `STI`s from IF=0 and 2 `HLT`s per pipe round trip ("No flush per exit"). A new
+6 `STI`s and 2 `HLT`s per pipe round trip, and 2 RF steps per handled fault
+("No flush per exit"). A new
 `stepping_launches` counter reports it per row. Whether RF with no
 breakpoint armed needs to step at all is a separate, deferred question
 ("Reversible choices").
@@ -851,34 +852,58 @@ guest-visible gap of its own, tracked by #1514, and no row here depends on
 it.
 
 **Run on main, not only read.** Each fixture was written without libc and
-run on main `961ab565c` through the production
+run on main `2ecb2ccad` through the production
 `carrick run --platform linux/amd64 --vcpu soft`, as
-`crates/carrick-cli/tests/x86_soft_run.rs` runs its fixtures. The
-`fault-loop` fixture at E = 100 000 exits 7: every fault reached the user
-handler and resumed, and the saved flags had RF set in all of them. The
+`crates/carrick-cli/tests/x86_soft_run.rs` runs its fixtures. Every row
+exits 7 at its full E. On `fault-loop` (also run at E = 100 000) that means
+every fault reached the user handler with `SEGV_ACCERR`, the right
+`si_addr` and saved RIP, and RF set in the saved flags, and resumed. The
 same fixture with `ud2` and a `SIGILL` handler exits 132 on its first
-iteration. The counts below are hits of the production sites under `gdb`
-at E = 1 000 and E = 2 000, given as the slope per exit; sources, commands
-and raw counts are in the PR's changelog comment.
+iteration. The counts below come from `gdb` breakpoints on the production
+sites that read the CPU's own fields and never stop the guest, at E = 1 000
+and E = 2 000, given as the slope per exit. At the drop
+(`src/cpu.rs:616`) `chain_generation` still holds the generation the links
+were made under, so each drop is attributed to what moved. The fixture
+source, the breakpoint script, the commands and the raw counts are in the
+PR's changelog comment.
 
-| Row on main | link drops (`src/cpu.rs:616`) | TLB flush-generation moves | `IRETQ` | `STI` from IF=0 | `HLT` |
-|---|---:|---:|---:|---:|---:|
-| `syscall-loop` | 2.0 | 0 | 1 | 0 | 0 |
-| `fault-loop` | 14.0 | 0 | 2 | 0 | 0 |
-| `timer-loop` (measured with the body blocked in `pause`) | 12.4 | 0 | 2.9 | 0 | 0 |
-| `idle-loop` | 29.0 | 6.0 | 8 | 6 | 2 |
+| Row on main, per exit | link drops | flush generation moved | mode moved, no flush | step bit only | stepping launches | `IRETQ` | `STI` | `HLT` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `syscall-loop` | 2.0 | 0 | 2.0 | 0 | 0 | 1.0 | 0 | 0 |
+| `fault-loop` | 14.0 | 0 | 14.0 | 0 | 2.0 (RF) | 2.0 | 0 | 0 |
+| `timer-loop` | 13.0 | 0 | 13.0 | 0 | 0 | 3.0 | 0 | 0 |
+| `idle-loop` | 30.0 | 6.0 | 18.0 | 6.0 (shadow) | 6.0 (shadow) | 8.0 | 6.0 | 2.0 |
 
 So each row is red on main for the stated reason: the first three drop
-links on every exit although nothing flushes, and `idle-loop` drops 23
-times per round trip beyond its 6 flushes. Main cannot yet say which of
-those drops are the mode key and which the step bit; slice 1's cause split
-records that. Two things the measurement corrected: a single task sleeping
-in `nanosleep` does not reach the guest `HLT` at all (1 `HLT` in the whole
-run, and 2 CR3 flushes per sleep), so it cannot be the idle row; and every
-fixture that does reach `HLT` also writes CR3, which is why `idle-loop`
-bounds the drops that have no flush instead of all drops. The CR3 drops
-that remain (6 per round trip) are a cost this design does not remove;
-they are follow-up #4038.
+links on every exit although nothing flushes, and `idle-loop` drops 24
+times per round trip beyond its 6 flushes. The split shows the two step
+inputs behave differently on main:
+
+- **The interrupt shadow drops on its own today.** Each idle pass costs
+  drops with no flush and no mode change: 6 per round trip, one per `STI`,
+  2 of them the `sti; hlt; cli` halts and 4 the `sti; nop; cli` window.
+- **RF is hidden behind the mode key today.** Both stepping launches of a
+  fault are the first launch after an `IRETQ` to CPL3, which also changes
+  the mode, so on main they fall on a drop the mode already causes (2 of
+  the 14 per fault; none is "step bit only"). Once slice 3 moves the mode
+  into the key, those two launches would be the only drops left on the row:
+  2 E. That is why the step bit leaves the drop condition in the same
+  slice, and why the RF-only mutant below is run on its own.
+- A timer interrupt and a syscall step nothing: only faults push RF
+  (`fault_rf`, `src/machine.rs:727-742`).
+- Most mode moves are AC flips at CPL0, not CPL changes: per fault, 10
+  drops move only the AC bit (five `STAC`/`CLAC` pairs around the kernel's
+  copies of the signal frame) and 4 move only the CPL bit. The whole run
+  uses three mode keys (user, kernel, kernel with AC), which is the
+  steady-state figure the four-set choice assumes.
+
+Two more things the measurement corrected: a single task sleeping in
+`nanosleep` does not reach the guest `HLT` at all (1 `HLT` in the whole
+run; it takes the `sti; nop; cli` window once and writes CR3 twice per
+sleep), so it cannot be the idle row; and every fixture that does reach
+`HLT` also writes CR3, which is why `idle-loop` bounds the drops that have
+no flush instead of all drops. The CR3 drops that remain (6 per round
+trip) are a cost this design does not remove; they are follow-up #4038.
 
 **Mutants, each turning rows red.** Drop links in `context_mut` (all
 four); put the tag bits back in the generation (all four); drop links on
