@@ -3516,6 +3516,20 @@ pub enum NativeThreadGroupOwner {
     ForkChild,
 }
 
+/// What exact registry removal found for one retiring member.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum MemberUnregister {
+    /// This call removed the member's exact row from all three indexes.
+    Removed,
+    /// The group's close already removed every row of the process,
+    /// this member's included, after the member left `resources.members`.
+    GroupClosed,
+    /// The process is still registered, but the member's row is missing or
+    /// its indexes disagree.
+    Inconsistent,
+}
+
 /// Shared owner registry. Each admitted root owns an independent process
 /// graph; children retain their parent's graph through exact member indices.
 pub struct NativeProcessRegistry<'a, M: Clone, C: ProcessContext> {
@@ -5140,7 +5154,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
         runtime: &NativeProcessRuntime<'a, M, C>,
         process: TaskKey,
         record: RecordRef,
-    ) -> bool {
+    ) -> MemberUnregister {
         let mut state = self.state.lock();
         runtime.graph.lock().retire_member_retained(&record);
         let carrier = core::ptr::from_ref(runtime.zone).addr();
@@ -5149,7 +5163,17 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
                 .then_some(*key)
         });
         let Some(key) = key else {
-            return false;
+            // A retiring member leaves `resources.members` before it reaches
+            // this registry lock. A sibling's group close in that window
+            // finds no live member and removes every row of the process
+            // (`unregister_process`), this one included: the close settled
+            // it. A process that is still registered without this row is an
+            // index fault.
+            return if state.by_process.contains_key(&(carrier, process)) {
+                MemberUnregister::Inconsistent
+            } else {
+                MemberUnregister::GroupClosed
+            };
         };
         let state = &mut *state;
         let Some((member, receipt)) = carrick_core::terminal::remove_exact_ring_member::<
@@ -5168,10 +5192,10 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRegistry<'a, M, C> {
             Self::record_key(runtime.zone, record),
             (carrier, process),
         ) else {
-            return false;
+            return MemberUnregister::Inconsistent;
         };
         *member.retirement.receipt.lock() = receipt;
-        true
+        MemberUnregister::Removed
     }
 
     #[cfg(test)]
@@ -13673,7 +13697,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         if let Some(registry) = self.runtime.registry.get() {
             for record in retired {
-                if !registry.unregister_member(self.runtime, self.key, record) {
+                if registry.unregister_member(self.runtime, self.key, record)
+                    == MemberUnregister::Inconsistent
+                {
                     self.run_failure =
                         Some(NativeFailure::Quarantined.run_failure_reason().at_caller());
                 }
