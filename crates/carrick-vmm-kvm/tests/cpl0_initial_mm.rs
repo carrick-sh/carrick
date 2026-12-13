@@ -13680,3 +13680,334 @@ fn loaded_pool_preserves_the_poisoned_admission_error() {
         "expected the poisoned admission verdict, got {error}",
     );
 }
+
+fn run_physical_idle_peer_arm_probe_witness(test: &str, publish_during_probe: bool) {
+    use carrick_kernel::dispatch::{PipedOutput, StdioSink, SyscallDispatcher};
+    use carrick_runtime::prepare::{
+        KvmGuestIdleEnterHook, KvmGuestIdleTestHooks, KvmGuestIdleWokenHook, KvmPoolTestControl,
+        try_run_prepared_kvm_pool_with_test_control,
+    };
+    use std::io::Write;
+    use std::os::fd::FromRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+    use std::time::Instant;
+
+    struct MarkerStdoutWriter {
+        captured: Arc<Mutex<Vec<u8>>>,
+        first_r_paused: AtomicBool,
+        r_entered_tx: mpsc::Sender<()>,
+        release_writer_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl Write for MarkerStdoutWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let reached_r = {
+                let mut captured = self.captured.lock().expect("stdout capture lock");
+                captured.extend_from_slice(buf);
+                captured.windows(2).any(|window| window == b"R\n")
+            };
+            if reached_r && !self.first_r_paused.swap(true, Ordering::AcqRel) {
+                // Worker 0 is inside `service_syscall_trap` for `write(1, "R\n", 2)`
+                // right before `lane.scheduler().poke_executor_control()` (`cpl0.rs:825`).
+                let _ = self.r_entered_tx.send(());
+                self.release_writer_rx
+                    .lock()
+                    .expect("release_writer rx lock")
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release Worker 0 to run poke_executor_control");
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct VecWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for VecWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("stderr capture lock")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn wait_for_woken_after(pair: &(Mutex<usize>, Condvar), baseline: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut count = pair.0.lock().expect("woken counter lock");
+        while *count <= baseline {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for poke_executor_control to kick physical idle peer");
+            let (guard, _) = pair
+                .1
+                .wait_timeout(count, remaining)
+                .expect("woken condvar wait");
+            count = guard;
+        }
+    }
+
+    carrick_test_support::require_kvm!();
+    if !is_bounded_child(test) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            test,
+            Duration::from_secs(12),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "2");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+
+    let mut pipe_fds = [0i32; 2];
+    // SAFETY: `pipe_fds` points to two writable descriptors in local stack storage.
+    assert_eq!(
+        unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        0,
+        "create host pipe for guest stdin readiness"
+    );
+    // SAFETY: this isolated bounded-child subprocess owns its fd 0; installing
+    // the empty pipe read end before carrier boot binds CPL0's STDIN readiness
+    // handle to our pipe.
+    assert_eq!(
+        unsafe { libc::dup2(pipe_fds[0], libc::STDIN_FILENO) },
+        libc::STDIN_FILENO,
+        "install pipe read end on child fd 0"
+    );
+    // SAFETY: `pipe_fds[0]` was duplicated onto fd 0 and is not wrapped elsewhere.
+    unsafe {
+        libc::close(pipe_fds[0]);
+    }
+    // SAFETY: `pipe_fds[1]` is a fresh descriptor owned exclusively by `stdin_writer`.
+    let mut stdin_writer =
+        std::fs::File::from(unsafe { std::os::fd::OwnedFd::from_raw_fd(pipe_fds[1]) });
+
+    let elf = kvm_pool_fixture::assemble_fixture("native_idle_peer_stdin_poll.c", &[]);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+
+    let (r_entered_tx, r_entered_rx) = mpsc::channel();
+    let r_entered_rx = Arc::new(Mutex::new(r_entered_rx));
+    let (release_writer_tx, release_writer_rx) = mpsc::channel();
+    let release_writer_rx = Arc::new(Mutex::new(release_writer_rx));
+
+    let captured_stdout = Arc::new(Mutex::new(Vec::new()));
+    let captured_stderr = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = SyscallDispatcher::default();
+    dispatcher.set_stdio_sink(StdioSink::Piped {
+        stdout: PipedOutput::memory(Box::new(MarkerStdoutWriter {
+            captured: Arc::clone(&captured_stdout),
+            first_r_paused: AtomicBool::new(false),
+            r_entered_tx,
+            release_writer_rx,
+        })),
+        stderr: PipedOutput::memory(Box::new(VecWriter(Arc::clone(&captured_stderr)))),
+    });
+
+    let (carrier, root) = kvm_pool_fixture::boot_program_carrier(
+        &program,
+        ROOT_AFFINITY_LOADED,
+        |_| {},
+        &dispatcher,
+        None,
+    );
+
+    let woken_pair = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let woken_for_hook = Arc::clone(&woken_pair);
+    let on_woken: KvmGuestIdleWokenHook = Arc::new(move || {
+        let (lock, cvar) = &*woken_for_hook;
+        let mut count = lock.lock().expect("woken lock");
+        *count += 1;
+        cvar.notify_all();
+    });
+
+    let enter_pair = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let hook_enters = Arc::clone(&enter_pair);
+    let gate_installed = Arc::new(AtomicBool::new(false));
+
+    let (on_enter, waker): (KvmGuestIdleEnterHook, std::thread::JoinHandle<()>) =
+        if publish_during_probe {
+            let arrived = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let (gate_tx, gate_rx) = mpsc::channel();
+            let hook_arrived = Arc::clone(&arrived);
+            let hook_resume = Arc::clone(&resume);
+            let hook_r_entered = Arc::clone(&r_entered_rx);
+            let hook_installed = Arc::clone(&gate_installed);
+            let on_enter: KvmGuestIdleEnterHook = Arc::new(move |sched, zone_slot| {
+                assert_eq!(
+                    zone_slot, None,
+                    "physical idle peer must publish GuestIdleTarget::Physical"
+                );
+                {
+                    let (lock, cvar) = &*hook_enters;
+                    let mut enters = lock.lock().expect("enter counter lock");
+                    *enters += 1;
+                    cvar.notify_all();
+                }
+                if !hook_installed.swap(true, Ordering::AcqRel) {
+                    hook_r_entered
+                        .lock()
+                        .expect("r_entered rx lock")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("Worker 0 entered write(R) before poke_executor_control");
+                    sched
+                        .install_pre_park_gate(Arc::clone(&hook_arrived), Arc::clone(&hook_resume));
+                    let _ = gate_tx.send(());
+                }
+            });
+            let waker_woken = Arc::clone(&woken_pair);
+            let waker_enters = Arc::clone(&enter_pair);
+            let waker = std::thread::spawn(move || {
+                if gate_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                    return;
+                }
+                arrived.wait();
+                let enter_baseline = *waker_enters.0.lock().expect("enter counter lock");
+                let woken_baseline = *waker_woken.0.lock().expect("woken counter lock");
+                release_writer_tx
+                    .send(())
+                    .expect("release Worker 0 to publish poke_executor_control");
+                wait_for_woken_after(&waker_woken, woken_baseline);
+                resume.wait();
+                wait_for_woken_after(&waker_enters, enter_baseline);
+                stdin_writer
+                    .write_all(b"W")
+                    .expect("write readiness byte to guest stdin pipe");
+                stdin_writer.flush().expect("flush guest stdin pipe");
+            });
+            (on_enter, waker)
+        } else {
+            let (pass1_ready_tx, pass1_ready_rx) = mpsc::channel();
+            let (poke_done_tx, poke_done_rx) = mpsc::channel();
+            let poke_done_rx = Mutex::new(poke_done_rx);
+            let hook_r_entered = Arc::clone(&r_entered_rx);
+            let hook_installed = Arc::clone(&gate_installed);
+            let on_enter: KvmGuestIdleEnterHook = Arc::new(move |_sched, zone_slot| {
+                assert_eq!(
+                    zone_slot, None,
+                    "physical idle peer must publish GuestIdleTarget::Physical"
+                );
+                {
+                    let (lock, cvar) = &*hook_enters;
+                    let mut enters = lock.lock().expect("enter counter lock");
+                    *enters += 1;
+                    cvar.notify_all();
+                }
+                if !hook_installed.swap(true, Ordering::AcqRel) {
+                    hook_r_entered
+                        .lock()
+                        .expect("r_entered rx lock")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("Worker 0 entered write(R) before poke_executor_control");
+                    pass1_ready_tx
+                        .send(())
+                        .expect("signal physical idle arm->probe edge");
+                    poke_done_rx
+                        .lock()
+                        .expect("poke_done rx lock")
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("Worker 0 poke_executor_control completed before arm_guest_idle");
+                }
+            });
+            let waker_woken = Arc::clone(&woken_pair);
+            let waker_enters = Arc::clone(&enter_pair);
+            let waker = std::thread::spawn(move || {
+                if pass1_ready_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .is_err()
+                {
+                    return;
+                }
+                let enter_baseline = *waker_enters.0.lock().expect("enter counter lock");
+                let woken_baseline = *waker_woken.0.lock().expect("woken counter lock");
+                release_writer_tx
+                    .send(())
+                    .expect("release Worker 0 to publish poke_executor_control");
+                wait_for_woken_after(&waker_woken, woken_baseline);
+                poke_done_tx
+                    .send(())
+                    .expect("release physical idle peer to arm and post-arm probe");
+                wait_for_woken_after(&waker_enters, enter_baseline);
+                stdin_writer
+                    .write_all(b"W")
+                    .expect("write readiness byte to guest stdin pipe");
+                stdin_writer.flush().expect("flush guest stdin pipe");
+            });
+            (on_enter, waker)
+        };
+
+    let outcome = try_run_prepared_kvm_pool_with_test_control(
+        carrier,
+        root,
+        dispatcher,
+        128,
+        KvmPoolTestControl {
+            guest_idle_hooks: Some(KvmGuestIdleTestHooks {
+                on_enter: Some(on_enter),
+                on_woken: Some(on_woken),
+            }),
+            ..KvmPoolTestControl::default()
+        },
+    )
+    .expect("physical idle peer arm/probe witness run");
+
+    waker.join().expect("join host pipe waker");
+    assert_eq!(outcome.teardown_death, None);
+    assert!(
+        *enter_pair.0.lock().expect("enter counter lock") >= 2,
+        "physical idle peer never re-entered next_runnable after cross-CPU control poke"
+    );
+    let stdout = captured_stdout.lock().expect("captured stdout").clone();
+    let stderr = captured_stderr.lock().expect("captured stderr").clone();
+    assert!(
+        stderr.is_empty(),
+        "unexpected guest stderr: {}",
+        String::from_utf8_lossy(&stderr)
+    );
+    assert_eq!(
+        (outcome.run.exit_code, stdout.as_slice()),
+        (0, &b"R\nD\n"[..]),
+        "guest poll must wake after physical idle peer observes cross-CPU poke"
+    );
+}
+
+/// Real KVM `ExecutorPool` physical-idle-peer witness for arm-before-probe (P1):
+/// CPU 0 runs the guest root while CPU 1 (`has_physical_idle_lane() == true`)
+/// enters `next_runnable`. When CPU 0's guest `write(1, "R\n", 2)` publishes a
+/// real `Scheduler::poke_executor_control()` (`control_epoch` +
+/// `wake_from_guest_idle` -> `KvmKickHandle::kick()`) during CPU 1's post-arm
+/// `scheduler.try_take` probe after its scan and before `wait_in_guest`,
+/// `arm_guest_idle` has already armed KVM's `immediate_exit` window so
+/// `wait_in_guest` returns immediately (`VcpuExit::Kicked`) instead of hanging
+/// in guest `hlt`.
+#[test]
+fn physical_idle_peer_wakes_when_host_work_is_published_between_arm_and_wait() {
+    run_physical_idle_peer_arm_probe_witness(
+        "physical_idle_peer_wakes_when_host_work_is_published_between_arm_and_wait",
+        true,
+    );
+}
+
+/// Real KVM `ExecutorPool` physical-idle-peer witness for the post-arm probe (P2):
+/// when CPU 0's guest `write(1, "R\n", 2)` publishes
+/// `Scheduler::poke_executor_control()` after CPU 1's `enter_guest_idle(Physical)`
+/// and before `arm_guest_idle` (which resets `immediate_exit` to 0), CPU 1's
+/// post-arm `scheduler.try_take` probe observes `RunQueueError::ControlPoked`,
+/// disarms, and re-enters `next_runnable` without entering `wait_in_guest`.
+#[test]
+fn physical_idle_peer_post_arm_probe_claims_host_work_without_guest_wait() {
+    run_physical_idle_peer_arm_probe_witness(
+        "physical_idle_peer_post_arm_probe_claims_host_work_without_guest_wait",
+        false,
+    );
+}

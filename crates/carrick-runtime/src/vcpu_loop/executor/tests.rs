@@ -529,6 +529,153 @@ pub(super) fn exit_binding(context: &KernelContext) -> carrick_core_abi::Executi
     }
 }
 
+#[derive(Default)]
+struct FakeIdleKickState {
+    armed: bool,
+    kicked: bool,
+    arm_count: usize,
+    disarm_count: usize,
+    wait_count: usize,
+}
+
+#[derive(Clone, Default)]
+struct FakeIdleKick(Arc<(parking_lot::Mutex<FakeIdleKickState>, parking_lot::Condvar)>);
+
+impl FakeIdleKick {
+    fn snapshot(&self) -> (bool, usize, usize, usize) {
+        let state = self.0.0.lock();
+        (
+            state.armed,
+            state.arm_count,
+            state.disarm_count,
+            state.wait_count,
+        )
+    }
+
+    fn wait_count(&self) -> usize {
+        self.0.0.lock().wait_count
+    }
+}
+
+impl carrick_hal::VcpuKick for FakeIdleKick {
+    fn kick(&self) {
+        let mut state = self.0.0.lock();
+        if state.armed {
+            state.kicked = true;
+            self.0.1.notify_all();
+        }
+    }
+}
+
+struct FakeIdleWatchdog;
+
+impl carrick_hal::CarrierWatchdog for FakeIdleWatchdog {
+    fn start() -> Self {
+        Self
+    }
+
+    fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T {
+        run()
+    }
+
+    fn expired(&self) -> bool {
+        false
+    }
+}
+
+struct FakeIdleCpu {
+    arm_cell: carrick_hal::ArmCell,
+}
+
+impl FakeIdleCpu {
+    fn new() -> Self {
+        Self {
+            arm_cell: carrick_hal::ArmCell::new(),
+        }
+    }
+}
+
+impl carrick_hal::CarrierCpu for FakeIdleCpu {
+    type Image = ();
+    type Reg = ();
+    type SysReg = ();
+    type Kick = FakeIdleKick;
+    type Watchdog = FakeIdleWatchdog;
+    type Exit = ();
+
+    fn for_current_thread_kick() -> FakeIdleKick {
+        FakeIdleKick::default()
+    }
+
+    fn read_image(&self) -> Result<(), TrapError> {
+        Ok(())
+    }
+
+    fn write_image(&mut self, (): &()) -> Result<(), TrapError> {
+        Ok(())
+    }
+
+    fn arm_cell(&self) -> &carrick_hal::ArmCell {
+        &self.arm_cell
+    }
+
+    fn run(&mut self, entry: carrick_hal::ArmedEntry<'_, FakeIdleKick>) -> Result<(), TrapError> {
+        let (lock, cvar) = &*entry.kick().0;
+        let mut state = lock.lock();
+        state.wait_count += 1;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !state.kicked && !carrick_hal::vcpu_run::current_shutdown_requested() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TrapError::Hypervisor(
+                    "lost wakeup in guest idle wait".into(),
+                ));
+            }
+            let _ = cvar.wait_for(&mut state, remaining);
+        }
+        Ok(())
+    }
+
+    fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+        Ok(())
+    }
+
+    fn arm_run_kick(
+        &mut self,
+        kick: &FakeIdleKick,
+        _: carrick_hal::KickCustody,
+    ) -> Result<(), TrapError> {
+        let mut state = kick.0.0.lock();
+        state.armed = true;
+        state.kicked = false;
+        state.arm_count += 1;
+        Ok(())
+    }
+
+    fn disarm_run_kick(kick: &FakeIdleKick, _: carrick_hal::KickCustody) {
+        let mut state = kick.0.0.lock();
+        state.armed = false;
+        state.kicked = false;
+        state.disarm_count += 1;
+    }
+
+    fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+        None
+    }
+
+    fn get_reg(&self, (): ()) -> Result<u64, TrapError> {
+        Ok(0)
+    }
+
+    fn read_sys_reg(&self, (): ()) -> Result<u64, TrapError> {
+        Ok(0)
+    }
+
+    fn write_sys_reg(&mut self, (): (), _: u64) -> Result<(), TrapError> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Default)]
 struct FakeFactory {
     /// One authenticated root exit the idle vCPU receives with no host task
@@ -538,6 +685,8 @@ struct FakeFactory {
     native_terminal_entry: Option<Arc<parking_lot::Mutex<Option<NativeTerminalIdleEntry>>>>,
     native_services: Option<Arc<parking_lot::Mutex<carrick_el1_linux::native_process_runtime::host_test_support::NativeServiceCapacityFixture>>>,
     native_progress: Option<std::sync::mpsc::Sender<usize>>,
+    armed_idle: Option<(Option<carrick_el1_abi::SlotId>, FakeIdleKick)>,
+    idle_waits_at_load: Arc<parking_lot::Mutex<Vec<usize>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     topology: Option<Arc<carrick_vmm_hvf::trap::VcpuTopologyTestFixture>>,
     bindings: Arc<parking_lot::Mutex<BTreeMap<ThreadKey, Arc<FakeBinding>>>>,
@@ -771,6 +920,8 @@ struct FakeExecutor {
     exit_seen: bool,
     idle_slot: Option<carrick_el1_abi::SlotId>,
     idle_entry: Option<Box<dyn FnOnce()>>,
+    idle_cpu: FakeIdleCpu,
+    idle_armed: Option<carrick_hal::ArmedKick<FakeIdleCpu>>,
 }
 
 struct BoundaryAuditProbe;
@@ -1028,8 +1179,10 @@ impl PersistentExecutorFactory for FakeFactory {
             residency_generation: super::residency::ResidencyGeneration::INITIAL,
             resident_task: None,
             exit_seen: false,
-            idle_slot: None,
+            idle_slot: self.armed_idle.as_ref().and_then(|(slot, _)| *slot),
             idle_entry: None,
+            idle_cpu: FakeIdleCpu::new(),
+            idle_armed: None,
         })
     }
 }
@@ -1042,12 +1195,34 @@ impl PersistentExecutor for FakeExecutor {
     type TaskBinding = FakeBinding;
 
     fn has_physical_idle_lane(&self) -> bool {
-        self.factory.native_services.is_some()
+        matches!(self.factory.armed_idle, Some((None, _)))
+            || self.factory.native_services.is_some()
             || self.factory.native_terminal_entry.is_some()
             || self.factory.idle_root_exit.is_some()
     }
 
+    fn arm_guest_idle(&mut self) -> Result<(), TrapError> {
+        if let Some((_, ref idle_kick)) = self.factory.armed_idle {
+            self.idle_armed = None;
+            self.idle_armed = Some(carrick_hal::ArmedKick::arm(&mut self.idle_cpu, idle_kick)?);
+        }
+        Ok(())
+    }
+
+    fn disarm_guest_idle(&mut self) {
+        self.idle_armed = None;
+    }
+
     fn wait_in_guest(&mut self) -> Result<super::GuestIdleExit, TrapError> {
+        if self.factory.armed_idle.is_some() {
+            let armed = self.idle_armed.as_ref().ok_or(TrapError::ArmedKickRefused(
+                carrick_hal::ArmRefusal::Unarmed,
+            ))?;
+            armed.run(&mut self.idle_cpu)?;
+            return Ok(super::GuestIdleExit::Idle(super::SettledIdleSlot::admit(
+                self.idle_slot,
+            )?));
+        }
         if let Some((status, binding)) = self
             .factory
             .idle_root_exit
@@ -1122,6 +1297,12 @@ impl PersistentExecutor for FakeExecutor {
 
     fn load(&mut self, task: &RunnableTask<'_, Self::TaskBinding>) -> Result<(), TrapError> {
         assert_eq!(thread::current().id(), self.owner);
+        if let Some((_, ref idle_kick)) = self.factory.armed_idle {
+            self.factory
+                .idle_waits_at_load
+                .lock()
+                .push(idle_kick.wait_count());
+        }
         self.exit_seen = false;
         task.validate_for_load()?;
         let key = (task.thread_key(), task.generation());
@@ -1437,6 +1618,13 @@ impl PersistentExecutor for FakeExecutor {
         }
         let raw_vcpu_id = u64::from(self.id.raw_for_probe())
             + self.factory.hardware_vcpu_offset.load(Ordering::SeqCst);
+        if let Some((_, ref idle_kick)) = self.factory.armed_idle {
+            return super::ExactHardwareKick::new(
+                Box::new(idle_kick.clone()),
+                raw_vcpu_id.max(1),
+                super::current_owner_thread_port(),
+            );
+        }
         if self.factory.notify_hardware_kicks.load(Ordering::Acquire) {
             // Hardware identity audits ask for another handle to the same
             // vCPU. They must observe the same channel as the create handle.
@@ -9168,10 +9356,7 @@ fn serial_host_mixed_queue_progress(compute_in_zone: bool) {
 #[test]
 fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle_slot() {
     use carrick_el1_abi::{CurrentTask, SlotId};
-    use carrick_guest_mem::{HostVa, SharedFutexLocation};
-    use carrick_kernel::kernel::continuation::{
-        BlockedContinuation, CarrierWaitService, ContinuationCapture, RestartClass,
-    };
+    use carrick_kernel::kernel::continuation::CarrierWaitService;
 
     #[derive(Clone)]
     struct CreationMailboxKick(usize);
@@ -9266,32 +9451,12 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
     // Enroll and settle the actual shared-futex continuation; its producer
     // will wake it while the destination is entering its guest idle lane.
     let word = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let address = word.as_ptr() as usize;
-    let location = SharedFutexLocation::Direct {
-        word: HostVa::new(address),
-        waiter_key: address,
-    };
-    let futex_key = carrick_thread::platform_futex::carrier_shared_futex_key(location);
-    let continuation = BlockedContinuation::from_dispatch_outcome(
-        DispatchOutcome::SharedFutexWait {
-            target: carrick_kernel::dispatch::SharedFutexTarget::new(location, address),
-            generation: context
-                .kernel()
-                .shared_futex()
-                .table()
-                .prepare_wait(futex_key),
-            value: 0,
-            timeout: None,
-        },
-        ContinuationCapture::from_lease(
-            &current,
-            running.lease(),
-            SyscallRequest::new(98, SyscallArgs([0; 6])),
-            RestartClass::RestartSyscall,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let (futex_key, continuation) = shared_futex_wait_continuation(
+        &current,
+        Some(running.lease()),
+        running.generation(),
+        &word,
+    );
     let waits = CarrierWaitService::new(Arc::clone(&scheduler));
     let mut registration = waits.prepare_registration(&continuation);
     waits.enroll(&mut registration).unwrap();
@@ -11389,4 +11554,286 @@ fn serial_host_created_executor_first_run_after_teardown_retires_cleanly() {
         .find(|event| event.kind == BackendEventKind::Destroy)
         .unwrap();
     assert_eq!(created.host_thread, destroyed.host_thread);
+}
+
+fn shared_futex_wait_continuation(
+    context: &KernelContext,
+    lease: Option<&ThreadExecutionLease>,
+    generation: ExecutionGeneration,
+    word: &std::sync::atomic::AtomicU32,
+) -> (
+    carrick_thread::thread::FutexKey,
+    carrick_kernel::kernel::continuation::BlockedContinuation,
+) {
+    use carrick_guest_mem::{HostVa, SharedFutexLocation};
+    use carrick_kernel::kernel::continuation::{
+        BlockedContinuation, ContinuationCapture, RestartClass,
+    };
+    let address = word.as_ptr() as usize;
+    let location = SharedFutexLocation::Direct {
+        word: HostVa::new(address),
+        waiter_key: address,
+    };
+    let futex_key = carrick_thread::platform_futex::carrier_shared_futex_key(location);
+    let request = SyscallRequest::new(98, SyscallArgs([0; 6]));
+    let restart = RestartClass::RestartSyscall;
+    let capture = match lease {
+        Some(lease) => ContinuationCapture::from_lease(context, lease, request, restart)
+            .expect("capture leased shared-futex continuation"),
+        None => ContinuationCapture::new(context, generation, request, restart)
+            .expect("capture shared-futex continuation"),
+    };
+    let continuation = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::SharedFutexWait {
+            target: carrick_kernel::dispatch::SharedFutexTarget::new(location, address),
+            generation: context
+                .kernel()
+                .shared_futex()
+                .table()
+                .prepare_wait(futex_key),
+            value: 0,
+            timeout: None,
+        },
+        capture,
+    )
+    .expect("owned shared-futex continuation");
+    (futex_key, continuation)
+}
+
+fn run_pool_futex_idle_witness(use_zone_lane: bool, publish_during_probe: bool, base_pid: i32) {
+    struct DeathForwarder(std::sync::mpsc::Sender<Result<(), String>>);
+    impl carrick_kernel::kernel::ExecutorDeathObserver for DeathForwarder {
+        fn executor_died(&self, death: &carrick_kernel::kernel::ExecutorDeath) {
+            let _ = self.0.send(Err(death.to_string()));
+        }
+    }
+
+    let idle_kick = FakeIdleKick::default();
+    let region = use_zone_lane.then(carrick_test_support::TestEl1Region::zeroed);
+    let host_globals = use_zone_lane.then(carrick_test_support::HostGlobalsLease::acquire);
+    let _zone_guards = if let (Some(region), Some(host_globals)) = (&region, &host_globals) {
+        let published = host_globals.publish_el1_region(region.as_ptr());
+        let guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+        let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+        let slot = carrick_el1_abi::SlotId::new(0);
+        zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, 0, Some(0), 0, &carrick_sched_core::OwedPasses::new());
+        let slot_kick_handle = idle_kick.clone();
+        let slot_kicker = carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked| {
+            if kicked == slot {
+                carrick_hal::VcpuKick::kick(&slot_kick_handle);
+            }
+        }));
+        Some((slot_kicker, guest_sched, published))
+    } else {
+        None
+    };
+    let expected_slot = use_zone_lane.then_some(carrick_el1_abi::SlotId::new(0));
+
+    let (kernel, blocked) = bootstrap(base_pid);
+    blocked.thread().set_affinity(CpuAffinity::all(1));
+    let scheduler = Arc::new(single_cpu_scheduler(Arc::clone(&kernel)));
+    let (outcome_tx, outcome_rx) = std::sync::mpsc::channel();
+    scheduler.observe_executor_death(Arc::new(DeathForwarder(outcome_tx.clone())));
+
+    let word = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let blocked_generation = publish(&blocked, 91);
+    let (futex_key, continuation) =
+        shared_futex_wait_continuation(&blocked, None, blocked_generation, &word);
+
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let terminal_forward = outcome_tx;
+    let forwarder = thread::spawn(move || {
+        if terminal_rx.recv().is_ok() {
+            let _ = terminal_forward.send(Ok(()));
+        }
+    });
+
+    let blocked_binding = FakeBinding::new(91, [Step::Block, Step::Exit]);
+    blocked_binding.block_with_continuation(continuation);
+    blocked_binding.notify_on_terminal_settlement(terminal_tx);
+    let factory = Arc::new(FakeFactory {
+        armed_idle: Some((expected_slot, idle_kick.clone())),
+        ..FakeFactory::default()
+    });
+    factory.install(&blocked, Arc::clone(&blocked_binding));
+
+    // Enqueue before starting the pool so pass 1 claims and runs `Step::Block`
+    // immediately; the first `enter_guest_idle` call happens only after
+    // `blocked` has genuinely enrolled and parked on `SharedFutexWait`.
+    let authority = enqueue_root(&scheduler, &blocked, blocked_generation);
+
+    let (woken_tx, woken_rx) = std::sync::mpsc::channel();
+    let enter_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls = Arc::clone(&enter_calls);
+    let hook_injected = Arc::new(AtomicBool::new(false));
+    let hook_blocked_thread = Arc::clone(blocked.thread());
+
+    let (on_enter, waker): (super::GuestIdleEnterHook, thread::JoinHandle<()>) =
+        if publish_during_probe {
+            let arrived = Arc::new(Barrier::new(2));
+            let resume = Arc::new(Barrier::new(2));
+            let (armed_gate_tx, armed_gate_rx) = std::sync::mpsc::channel();
+            let hook_arrived = Arc::clone(&arrived);
+            let hook_resume = Arc::clone(&resume);
+            let on_enter: super::GuestIdleEnterHook = Arc::new(move |sched, zone_slot| {
+                assert_eq!(zone_slot, expected_slot);
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                if matches!(
+                    hook_blocked_thread.execution_state(),
+                    ThreadExecutionState::Blocked { .. }
+                ) && !hook_injected.swap(true, Ordering::AcqRel)
+                {
+                    sched
+                        .install_pre_park_gate(Arc::clone(&hook_arrived), Arc::clone(&hook_resume));
+                    let _ = armed_gate_tx.send(());
+                }
+            });
+            let waker_kernel = Arc::clone(&kernel);
+            let waker_word = Arc::clone(&word);
+            let waker = thread::spawn(move || {
+                let _keep_word = waker_word;
+                if armed_gate_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return;
+                }
+                arrived.wait();
+                assert_eq!(waker_kernel.shared_futex().table().wake(futex_key, 1), 1);
+                woken_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("futex wake must kick the guest-idle worker");
+                resume.wait();
+            });
+            (on_enter, waker)
+        } else {
+            let (enter_tx, enter_rx) = std::sync::mpsc::channel();
+            let (wake_done_tx, wake_done_rx) = std::sync::mpsc::channel();
+            let wake_done_rx = parking_lot::Mutex::new(wake_done_rx);
+            let on_enter: super::GuestIdleEnterHook = Arc::new(move |_sched, zone_slot| {
+                assert_eq!(zone_slot, expected_slot);
+                hook_calls.fetch_add(1, Ordering::AcqRel);
+                if matches!(
+                    hook_blocked_thread.execution_state(),
+                    ThreadExecutionState::Blocked { .. }
+                ) && !hook_injected.swap(true, Ordering::AcqRel)
+                {
+                    enter_tx.send(()).expect("signal arm->probe edge");
+                    wake_done_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("futex wake completed before arm_guest_idle");
+                }
+            });
+            let waker_kernel = Arc::clone(&kernel);
+            let waker_word = Arc::clone(&word);
+            let waker = thread::spawn(move || {
+                let _keep_word = waker_word;
+                if enter_rx.recv_timeout(Duration::from_secs(5)).is_err() {
+                    return;
+                }
+                assert_eq!(waker_kernel.shared_futex().table().wake(futex_key, 1), 1);
+                woken_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("futex wake must kick the guest-idle worker");
+                wake_done_tx
+                    .send(())
+                    .expect("release worker to arm and post-arm probe");
+            });
+            (on_enter, waker)
+        };
+
+    let on_woken: super::GuestIdleWokenHook = Arc::new(move || {
+        let _ = woken_tx.send(());
+    });
+
+    let pool = ExecutorPool::start_with_guest_idle_hooks(
+        config(1),
+        Arc::clone(&scheduler),
+        Arc::clone(&factory),
+        Arc::clone(&factory),
+        ExecutorBoundaryAudit::production(),
+        Some(super::GuestIdleTestHooks {
+            on_enter: Some(on_enter),
+            on_woken: Some(on_woken),
+        }),
+    )
+    .expect("start guest-idle executor pool");
+
+    let verdict = outcome_rx.recv_timeout(Duration::from_secs(8));
+    drop(authority);
+    let shutdown = pool.shutdown();
+    match verdict {
+        Ok(Ok(())) => {}
+        Ok(Err(death)) => panic!("pool worker died on lost idle wakeup: {death}"),
+        Err(timeout) => {
+            panic!("pool futex wakeup timed out ({timeout}); shutdown={shutdown:?}")
+        }
+    }
+    waker.join().expect("waker thread finished");
+    let _ = forwarder.join();
+    let report = shutdown.expect("clean guest-idle pool shutdown");
+    assert_eq!(report.created(), 1);
+    assert_eq!(report.destroyed(), 1);
+    assert_eq!(report.joined(), 1);
+    assert!(
+        enter_calls.load(Ordering::Acquire) >= 1,
+        "guest idle lane was never entered"
+    );
+    assert!(matches!(
+        blocked.thread().execution_state(),
+        ThreadExecutionState::Exited { .. }
+    ));
+    let (armed, arm_count, disarm_count, _) = idle_kick.snapshot();
+    assert!(!armed, "idle arm must not outlive pool shutdown");
+    assert_eq!(arm_count, disarm_count, "every idle arm must disarm once");
+    let waits_at_load = factory.idle_waits_at_load.lock().clone();
+    if publish_during_probe {
+        assert_eq!(
+            waits_at_load,
+            vec![0, 1],
+            "wake during probe must latch on armed kick and exit wait_in_guest once"
+        );
+    } else {
+        assert_eq!(
+            waits_at_load,
+            vec![0, 0],
+            "post-arm probe must claim pre-arm wake without entering wait_in_guest"
+        );
+    }
+}
+
+/// Real `ExecutorPool` physical-idle-lane witness for arm-before-probe (P1): a
+/// real `SharedFutexWait` continuation wakes during the post-arm
+/// `scheduler.try_take` probe after its scan and before `wait_in_guest`.
+#[test]
+fn physical_pool_wakes_when_futex_work_is_published_between_arm_and_wait() {
+    run_pool_futex_idle_witness(false, true, 19_958);
+}
+
+/// Real `ExecutorPool` physical-idle-lane witness for the post-arm probe (P2):
+/// a real `SharedFutexWait` continuation wakes right after
+/// `enter_guest_idle(Physical)` and before `arm_guest_idle`; the post-arm
+/// `scheduler.try_take` claims the runnable thread without entering `wait_in_guest`.
+#[test]
+fn physical_pool_post_arm_probe_claims_futex_work_without_guest_wait() {
+    run_pool_futex_idle_witness(false, false, 19_959);
+}
+
+/// Real `ExecutorPool` zone-lane witness for arm-before-probe (Z1): a real
+/// `SharedFutexWait` continuation wakes during the post-arm `probe_zone_runnable`
+/// after its scan and before `wait_in_guest`. Because `arm_guest_idle` ran
+/// before the probe, the slot kick latches on HAL's `ArmedKick` and
+/// `wait_in_guest` returns immediately so the pool claims and finishes the thread.
+#[test]
+fn serial_host_zone_pool_wakes_when_futex_work_is_published_between_arm_and_wait() {
+    run_pool_futex_idle_witness(true, true, 19_960);
+}
+
+/// Real `ExecutorPool` zone-lane witness for the post-arm probe (Z2): a real
+/// `SharedFutexWait` continuation wakes after the pre-arm zone scan and before
+/// `arm_guest_idle` (so its slot kick fires unarmed). The post-arm
+/// `probe_zone_runnable` claims the runnable thread directly, disarms the kick,
+/// and never enters `wait_in_guest`.
+#[test]
+fn serial_host_zone_pool_post_arm_probe_claims_futex_work_without_guest_wait() {
+    run_pool_futex_idle_witness(true, false, 19_961);
 }
