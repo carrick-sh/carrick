@@ -54,7 +54,7 @@ mach2.workspace = true
 # ("expected `[u8; 64]`, found `[i8; 64]`") and the whole acceptance-path build
 # dies. 0.6.0 is the newest published release, so there is no version to move to.
 # The stub arm was ALREADY selected on every target this scoping drops (aarch64
-# freebsd/linux, netbsd), so no probe capability is lost — dropping the edge is
+# freebsd, netbsd), so no probe capability is lost — dropping the edge is
 # what lets those targets build at all.
-[target.'cfg(any(target_os = "macos", all(any(target_os = "linux", target_os = "freebsd"), target_arch = "x86_64")))'.dependencies]
+[target.'cfg(any(target_os = "macos", all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "freebsd", target_arch = "x86_64")))'.dependencies]
 usdt.workspace = true
