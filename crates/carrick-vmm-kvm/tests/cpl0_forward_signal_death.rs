@@ -41,6 +41,11 @@ fn host_forwarded_policy_signal_death_publishes_no_core() {
     );
     assert_eq!(observations.load(Ordering::SeqCst), 1);
     assert_eq!(
+        outcome.published_owned_exit_status,
+        Some(31),
+        "the completion channel must carry SIGSYS without the core bit"
+    );
+    assert_eq!(
         (outcome.run.terminating_signal, outcome.run.exit_code),
         (Some(31), 128 + 31),
         "the forwarded policy kill is SIGSYS: {:?}",
