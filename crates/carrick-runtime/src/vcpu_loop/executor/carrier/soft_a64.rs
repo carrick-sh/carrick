@@ -944,21 +944,6 @@ pub(crate) type IdleRootObservations = (
     Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
 );
 
-#[cfg(test)]
-type SoftA64Shared = (
-    SharedForwardHost,
-    CarrierCapabilities,
-    Arc<super::CarrierRunReport<SoftRunTally>>,
-    Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
-);
-
-#[cfg(not(test))]
-type SoftA64Shared = (
-    SharedForwardHost,
-    CarrierCapabilities,
-    Arc<super::CarrierRunReport<SoftRunTally>>,
-);
-
 impl SoftA64ExitService {
     fn unserved(what: &str) -> TrapError {
         TrapError::Hypervisor(format!(
@@ -2549,7 +2534,19 @@ impl SoftA64ExitService {
 impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
     /// The run's forward host, the carrier capability profile the soft
     /// root lane refuses calls against, and the run's tally.
-    type Shared = SoftA64Shared;
+    #[cfg(test)]
+    type Shared = (
+        SharedForwardHost,
+        CarrierCapabilities,
+        Arc<super::CarrierRunReport<SoftRunTally>>,
+        Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
+    );
+    #[cfg(not(test))]
+    type Shared = (
+        SharedForwardHost,
+        CarrierCapabilities,
+        Arc<super::CarrierRunReport<SoftRunTally>>,
+    );
     type RunExit = GuestTerminal;
     type Ingress = LoadedHostIngress;
 
