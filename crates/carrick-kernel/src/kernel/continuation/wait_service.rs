@@ -1580,6 +1580,12 @@ impl CarrierWaitService {
         Ok(())
     }
 
+    // `token` names the schedule point, which compiles out without
+    // `schedule-hooks` in a debug build.
+    #[cfg_attr(
+        not(all(debug_assertions, feature = "schedule-hooks")),
+        allow(unused_variables)
+    )]
     fn record_enrolled(&self, token: ContinuationWakeToken) {
         self.inner.add_metric(
             carrick_observability::work_meter::WorkMetric::ContinuationEnrollments,
