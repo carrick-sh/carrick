@@ -681,7 +681,7 @@ jobs:
           retention-days: 14
 
   publish:
-    name: update #3948 nightly summary comment
+    name: "update #3948 nightly summary comment"
     needs: [summary]
     if: ${{ always() && needs.summary.result == 'success' && github.event_name == 'schedule' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
