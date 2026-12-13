@@ -347,6 +347,14 @@ fn soft_run_bounded_with_release(
         .arg(&summary)
         .arg("--stall-report")
         .arg(&stall_report)
+        .env(
+            "CARRICK_RUN_ID",
+            format!(
+                "4014-cli-{}-{}",
+                std::process::id(),
+                dir.path().file_name().unwrap().to_string_lossy()
+            ),
+        )
         .args(["--", command])
         .stdin(if release_after_host_wait {
             std::process::Stdio::piped()

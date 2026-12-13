@@ -3701,6 +3701,7 @@ mod terminal_owner_tests {
                 .args(["--exact", "vcpu_loop::executor::carrier::soft_a64::terminal_owner_tests::soft_a64_terminal_owner_idle_receipt_carries_sigkill", "--nocapture"])
                 .env("CARRICK_4014_RELEASE_CHILD", "1")
                 .env("CARRICK_4014_REPORT", &report)
+                .env("CARRICK_RUN_ID", format!("4014-runtime-{}", std::process::id()))
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
