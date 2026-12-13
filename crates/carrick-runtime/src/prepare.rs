@@ -115,6 +115,9 @@ pub struct PreparedCpl0PoolOutcome<
     Mem: carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo = M,
 > {
     pub run: RunResult,
+    /// Raw status received from the executor's published owned exit.
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub published_owned_exit_status: Option<i32>,
     pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
     pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
     /// An executor that died after the guest's exit was already the run's
@@ -1436,6 +1439,13 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
             })
             .collect(),
     });
+    #[cfg(feature = "carrier-pool-test-control")]
+    let published_owned_exit_status = match &outcome {
+        crate::vcpu_loop::executor::cpl0::InitialProcessExit::OwnedExit { status, .. } => {
+            Some(status.raw())
+        }
+        _ => None,
+    };
     let (exit_code, terminating_signal, traps, fault_record, run_failure) = match outcome {
         crate::vcpu_loop::executor::cpl0::InitialProcessExit::OwnedExit { status, exits } => {
             let signal = status.term_signal().map(i32::from);
@@ -1476,6 +1486,8 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         stderr.extend_from_slice(format!("carrick: run failed: {cause}\n").as_bytes());
     }
     Ok(PreparedCpl0PoolOutcome {
+        #[cfg(feature = "carrier-pool-test-control")]
+        published_owned_exit_status,
         run: RunResult {
             exit_code,
             terminating_signal,
