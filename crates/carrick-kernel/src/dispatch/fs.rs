@@ -3747,6 +3747,10 @@ mod tests;
 #[path = "fs/rw_close_budget_tests.rs"]
 mod rw_close_budget_tests;
 
+/// One writer lock per inherited host stdio stream (fd 1, fd 2).
+static INHERITED_STDIO_WRITERS: [parking_lot::Mutex<()>; 2] =
+    [parking_lot::Mutex::new(()), parking_lot::Mutex::new(())];
+
 /// The host end of one bare fd 1/2 write: the carrier's inherited host fd or
 /// the embedder's writer. A captured route has none; it appends in place.
 pub(in crate::dispatch) enum HostStdioSink {
@@ -3772,7 +3776,12 @@ impl HostStdioSink {
         match self {
             // BLOCKING-IO-OK: the inherited stdout/stderr (the user's
             // tty/pipe); blocking here is the correct backpressure.
-            Self::Inherit(fd) => FsView::write_all_stdio(*fd, bytes),
+            // The stream's own lock keeps one guest write contiguous on the
+            // inherited fd, as a Linux tty write is; no carrier guard is held.
+            Self::Inherit(fd) => {
+                let _stream = INHERITED_STDIO_WRITERS[usize::from(*fd == 2)].lock();
+                FsView::write_all_stdio(*fd, bytes)
+            }
             // BLOCKING-IO-OK: the embedder's writer runs on this vCPU thread;
             // a blocking writer blocks this guest write, like a full pipe.
             Self::Piped(writer) => match writer.write_all(bytes) {
