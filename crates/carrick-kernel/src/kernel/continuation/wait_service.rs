@@ -703,7 +703,6 @@ impl CarrierWaitServiceInner {
             let retired_subscriptions = std::mem::take(&mut entry.subscriptions);
             let retired_probe =
                 std::mem::replace(&mut entry.probe, ReadinessProbe::Passive { deadline: None });
-            entry.deadline = None;
             let task_waker = entry.task_waker.take();
             let enqueue_wake = entry.enrolment_complete;
             drop(entry);
