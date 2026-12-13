@@ -1501,16 +1501,23 @@ impl SoftA64ExitService {
         lane: &mut Lane<SoftA64Seat, SoftA64TaskBinding>,
         binding: &SoftA64TaskBinding,
     ) -> Result<Option<ExecutorExit>, TrapError> {
-        let context = binding.fresh_context()?;
-        let owner = context.thread().key();
-        let Some(status) = context.task().take_native_root_exit_for(owner) else {
+        let Some(task) = lane
+            .seat()
+            .loaded_thread
+            .as_ref()
+            .and_then(|thread| thread.task())
+        else {
+            return Ok(None);
+        };
+        let owner = binding.thread;
+        let Some(status) = task.take_native_root_exit_for(owner) else {
             return Ok(None);
         };
         let _ = binding.retained().take();
         let exit = self.publish_native_root_exit(lane, status)?;
         #[cfg(test)]
         self.report(|report| {
-            report.idle_root_claimant = Some((owner, context.shared().mm().id().entry_key()));
+            report.idle_root_claimant = Some((owner, task.shared().mm().id().entry_key()));
         })?;
         Ok(Some(exit))
     }
