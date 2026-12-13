@@ -1227,6 +1227,10 @@ pub enum DispatchError {
         len: u64,
         error: carrick_guest_mem::MemoryError,
     },
+    /// A dispatch that handed its stdio sink write to the carrier settled
+    /// as something other than that write's full length (#4034).
+    #[error("deferred stdio write of {len} bytes settled as {settled}")]
+    DeferredStdioSettled { len: usize, settled: String },
     #[error("host wait requires the exact outer resource scope")]
     HostWaitResourceScope,
     #[error("host wait completed after its exact thread retired")]

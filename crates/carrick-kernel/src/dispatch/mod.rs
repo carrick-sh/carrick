@@ -684,6 +684,7 @@ pub(crate) use fs::directory::DirectoryReadOutput;
 pub use fs::pipe::{OwnedPipeRead, SuspendedPipeRead};
 pub use fs::rw::OwnedWriteCopyIn;
 pub use fs::state::{PipedOutput, StdioReadiness};
+pub use fs::{PreparedStdio, StdioSinkWork};
 pub use time::OwnedSleepCopyIn;
 mod keys;
 pub use fs::MountRetirement;
@@ -3156,12 +3157,67 @@ impl SyscallDispatcher {
     /// Complete a shared-kernel host-crossing fd 1/2 write through this run's
     /// existing stdio route after its guest MM owner has copied the bytes.
     pub fn forward_stdio_bytes(&self, fd: i32, bytes: &[u8]) -> i64 {
-        match self.fs_view().write_stdio_sink(fd, bytes) {
-            DispatchOutcome::Returned { value } => value,
-            DispatchOutcome::Errno { errno } => errno.guest_retval(),
-            _ => carrick_abi::LINUX_EIO.guest_retval(),
+        match self.prepare_stdio_bytes(fd, bytes) {
+            PreparedStdio::Done(outcome) => fs::stdio_retval(outcome),
+            PreparedStdio::Sink(work) => work.run(),
         }
     }
+
+    /// Prepare a shared-kernel host-crossing fd 1/2 write after its guest MM
+    /// owner has copied the bytes. A host or embedder sink comes back as
+    /// owned work for the carrier to run outside its guards (#4034).
+    pub fn prepare_stdio_bytes(&self, fd: i32, bytes: &[u8]) -> PreparedStdio {
+        self.fs_view().prepare_stdio_sink(fd, bytes)
+    }
+
+    /// [`Self::dispatch`] for a carrier that runs a bare fd 1/2 host sink
+    /// write itself, after releasing its dispatcher and stopped-CPU custody
+    /// guards (#4034). Every other outcome, and a captured route's write,
+    /// settles here as before.
+    pub fn dispatch_deferring_stdio(
+        &mut self,
+        kernel: &crate::kernel::KernelContext,
+        request: SyscallRequest,
+        memory: &mut impl carrick_guest_mem::CurrentMmMemory,
+        reporter: &CompatReporter,
+    ) -> Result<StdioDispatched, DispatchError> {
+        self.io.arm_sink_deferral();
+        let outcome = self.dispatch(kernel, request, memory, reporter);
+        let work = self.io.take_sink_deferral();
+        Self::settle_deferred_stdio(outcome?, work)
+    }
+
+    /// Pair a dispatch outcome with the sink write it handed back.
+    fn settle_deferred_stdio(
+        outcome: DispatchOutcome,
+        work: Option<StdioSinkWork>,
+    ) -> Result<StdioDispatched, DispatchError> {
+        let Some(work) = work else {
+            return Ok(StdioDispatched::Outcome(outcome));
+        };
+        match outcome {
+            DispatchOutcome::Returned { value }
+                if u64::try_from(value) == Ok(work.len() as u64) =>
+            {
+                Ok(StdioDispatched::Sink(work))
+            }
+            settled => Err(DispatchError::DeferredStdioSettled {
+                len: work.len(),
+                settled: format!("{settled:?}"),
+            }),
+        }
+    }
+}
+
+/// A dispatch whose bare fd 1/2 host sink write, if it made one, is handed
+/// back to the carrier (#4034).
+#[derive(Debug)]
+#[must_use = "a prepared stdio write must reach its sink"]
+pub enum StdioDispatched {
+    /// The dispatch settled under the dispatcher.
+    Outcome(DispatchOutcome),
+    /// The dispatch is one stdio write; its result is the sink's.
+    Sink(StdioSinkWork),
 }
 
 fn read_eventfd(

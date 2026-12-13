@@ -53,10 +53,10 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::forward::{
-    ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding, ForwardClass,
-    ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
-    GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot, RootBinding,
-    SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
+    DeferredSink, ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding,
+    ForwardClass, ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat,
+    ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
+    RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
     lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
     settle_dispatched,
 };
@@ -79,7 +79,8 @@ use carrick_hal::x8664_arch::{SyscallNorm, X8664GuestArch};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::core_publication::CoreReceipt;
 use carrick_kernel::dispatch::{
-    DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
+    DispatchOutcome, FdWaitCompletion, PreparedStdio, StdioReadiness, SyscallDispatcher,
+    SyscallRequest, WaitFds,
 };
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTaskExit};
@@ -522,6 +523,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             .dispatcher
             .lock()
             .map_err(|_| TrapError::Hypervisor("KVM dispatcher poisoned".into()))?;
+        // A stdio write's host sink, prepared under both guards and run only
+        // after capture released custody (K1) and the dispatcher (K3) drops.
+        let mut sink = DeferredSink::default();
         let (decision, token) = lane.seat_mut().capture_forward(task, |venue, frame| {
             // The stopped CPU names who asks: the bound task, a member of its
             // thread group, or an in-zone child.
@@ -579,8 +583,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                         .map_err(|error| {
                             TrapError::Hypervisor(format!("host object write copy: {error}"))
                         })?;
+                    let value = match dispatcher.prepare_stdio_bytes(stdio_fd, &bytes) {
+                        PreparedStdio::Done(outcome) => match outcome {
+                            DispatchOutcome::Returned { value } => value,
+                            DispatchOutcome::Errno { errno } => errno.guest_retval(),
+                            _ => carrick_abi::LINUX_EIO.guest_retval(),
+                        },
+                        PreparedStdio::Sink(work) => sink.stash(work)?,
+                    };
                     return Ok(Cpl0ForwardDecision::Immediate(ForwardDisposition::Return(
-                        dispatcher.forward_stdio_bytes(stdio_fd, &bytes),
+                        value,
                     )));
                 }
                 if let Some(host_fd) = object.host_fd() {
@@ -611,12 +623,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     let request =
                         SyscallRequest::from_raw(raw).with_current_guest_sp(Some(frame.rsp));
                     let outcome = dispatcher
-                        .dispatch(&kernel, request, venue, &self.reporter)
+                        .dispatch_deferring_stdio(&kernel, request, venue, &self.reporter)
                         .map_err(|error| {
                             TrapError::Hypervisor(format!(
                                 "dispatch x86 host object write: {error}"
                             ))
                         })?;
+                    let outcome = sink.outcome(outcome)?;
                     return settle_dispatched(
                         outcome,
                         host_context,
@@ -714,8 +727,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             let kernel = binding.fresh_context()?;
             let request = SyscallRequest::from_raw(raw).with_current_guest_sp(Some(frame.rsp));
             let outcome = dispatcher
-                .dispatch(&kernel, request, venue, &self.reporter)
+                .dispatch_deferring_stdio(&kernel, request, venue, &self.reporter)
                 .map_err(|error| TrapError::Hypervisor(format!("dispatch x86 syscall: {error}")))?;
+            let outcome = sink.outcome(outcome)?;
             settle_dispatched(
                 outcome,
                 host_context,
@@ -769,6 +783,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             decision => decision,
         };
         drop(dispatcher);
+        // No dispatcher or custody guard is held here: another CPU's forward
+        // proceeds while this one blocks in a slow sink. Completion below
+        // reacquires custody and authenticates the exact stopped frame.
+        let decision = match decision {
+            Cpl0ForwardDecision::Immediate(disposition) => {
+                Cpl0ForwardDecision::Immediate(sink.run(disposition)?)
+            }
+            decision => {
+                sink.unsettled()?;
+                decision
+            }
+        };
         match decision {
             Cpl0ForwardDecision::HostFile { .. } => {
                 return Err(TrapError::Hypervisor("unsettled host file record".into()));

@@ -34,7 +34,8 @@ use carrick_guest_mem::CurrentMmMemory;
 use carrick_hal::TrapError;
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
-    DispatchOutcome, HostAliasBacking, HostAliasTransaction, SyscallDispatcher, SyscallRequest,
+    DispatchOutcome, HostAliasBacking, HostAliasTransaction, StdioDispatched, StdioSinkWork,
+    SyscallDispatcher, SyscallRequest,
 };
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::{
@@ -513,6 +514,72 @@ impl<H> From<ForwardRequest<H>> for BlockedContinuationRequest {
     }
 }
 
+/// The one stdio sink write a forward prepared while its carrier held the
+/// dispatcher and stopped-CPU custody guards (#4034, K1-K3).
+///
+/// The guarded dispatch settles the write as its full length; the carrier
+/// releases both guards, runs the sink, and completes the stopped frame with
+/// the sink's own result. Only the sink's per-writer lock is held while it
+/// runs, so another CPU's forward progresses beside a slow writer.
+#[derive(Debug, Default)]
+#[must_use = "a deferred stdio write must reach its sink"]
+pub(crate) struct DeferredSink(Option<StdioSinkWork>);
+
+impl DeferredSink {
+    /// Keep `work` for after the guards; the length the guarded settle sees.
+    pub(crate) fn stash(&mut self, work: StdioSinkWork) -> Result<i64, TrapError> {
+        if self.0.is_some() {
+            return Err(TrapError::Hypervisor(
+                "a forward prepared a second stdio sink write".into(),
+            ));
+        }
+        let len = i64::try_from(work.len())
+            .map_err(|_| TrapError::Hypervisor("stdio sink write length".into()))?;
+        self.0 = Some(work);
+        Ok(len)
+    }
+
+    /// The outcome a guarded settle sees for a deferring dispatch.
+    pub(crate) fn outcome(
+        &mut self,
+        dispatched: StdioDispatched,
+    ) -> Result<DispatchOutcome, TrapError> {
+        Ok(match dispatched {
+            StdioDispatched::Outcome(outcome) => outcome,
+            StdioDispatched::Sink(work) => DispatchOutcome::Returned {
+                value: self.stash(work)?,
+            },
+        })
+    }
+
+    /// A forward that settled as anything but a value prepared no sink write.
+    pub(crate) fn unsettled(self) -> Result<(), TrapError> {
+        match self.0 {
+            None => Ok(()),
+            Some(work) => Err(TrapError::Hypervisor(format!(
+                "a deferred stdio write ({work:?}) settled as no value"
+            ))),
+        }
+    }
+
+    /// Run the stashed sink with no carrier guard held. `settled` is what the
+    /// guarded dispatch settled as; with a stash it must be the write's full
+    /// length, and the sink's own result replaces it.
+    pub(crate) fn run(self, settled: ForwardDisposition) -> Result<ForwardDisposition, TrapError> {
+        let Some(work) = self.0 else {
+            return Ok(settled);
+        };
+        match settled {
+            ForwardDisposition::Return(value) if u64::try_from(value) == Ok(work.len() as u64) => {
+                Ok(ForwardDisposition::Return(work.run()))
+            }
+            other => Err(TrapError::Hypervisor(format!(
+                "a deferred stdio write settled as {other:?}"
+            ))),
+        }
+    }
+}
+
 /// What the host decided for one forward.
 pub(crate) enum ForwardDecision<H> {
     /// A host-file crossing: the record captured from the guest at `address`,
@@ -819,6 +886,9 @@ where
         .task_state_authority()
         .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
     let request = retained.request;
+    // A resumed stdio write's host sink, run after the retained venue's
+    // custody (K2) and the dispatcher (K3) are released (#4034).
+    let mut sink = DeferredSink::default();
     let outcome = lane
         .seat_mut()
         .with_retained_forward(task, &retained.frame, |venue| {
@@ -833,9 +903,11 @@ where
             match (folded, request) {
                 (Some(outcome), _) => Ok(outcome),
                 (None, ForwardRequest::HostReadiness(request)) => readiness(venue, request),
-                (None, ForwardRequest::Syscall(request)) => dispatcher
-                    .dispatch(&context, request, venue, host.reporter)
-                    .map_err(|error| TrapError::Hypervisor(error.to_string())),
+                (None, ForwardRequest::Syscall(request)) => sink.outcome(
+                    dispatcher
+                        .dispatch_deferring_stdio(&context, request, venue, host.reporter)
+                        .map_err(|error| TrapError::Hypervisor(error.to_string()))?,
+                ),
             }
         })?;
     let disposition = match serve_retained_neutral(outcome, host.stats)? {
@@ -853,11 +925,15 @@ where
         )?,
         NeutralOutcome::Other(other) => {
             drop(dispatcher);
+            sink.unsettled()?;
             binding.retained().retain(retained)?;
             return block_bound_forward::<S, B>(binding, submission, request, other, None);
         }
     };
     drop(dispatcher);
+    // No dispatcher or custody guard is held here; completion below
+    // reacquires custody for the exact retained frame.
+    let disposition = sink.run(disposition)?;
     let value = match lower_forwarded_outcome(disposition) {
         ForwardAction::Complete(value) => value,
         terminal @ (ForwardAction::RetireThread(_) | ForwardAction::EndProcess(_)) => {
