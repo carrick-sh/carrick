@@ -721,16 +721,11 @@ impl CarrierWaitServiceInner {
         gate.drain();
         // The registration's probe is not necessarily the last holder: a
         // recheck may have cloned it before trying to claim this gate. Retire
-        // the queue slot under its own lock so no later FUTEX_WAKE counts a
-        // cancelled waiter while that clone is still alive.
+        // the private futex queue slot under its own lock so no later
+        // FUTEX_WAKE counts a cancelled waiter while that clone is still alive.
         match &retired_probe {
             ReadinessProbe::Futex { table, wait, .. } => {
                 table.0.take_woken(wait);
-            }
-            ReadinessProbe::SharedWord {
-                table, generation, ..
-            } => {
-                table.table().take_woken(generation);
             }
             _ => {}
         }
