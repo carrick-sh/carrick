@@ -473,35 +473,39 @@ pub(crate) fn retire_current_with<C: EntryContext>(
     record: carrick_sched_core::RecordId,
     finish: impl carrick_sched_core::RecordRelease,
     passes: &carrick_sched_core::OwedPasses,
-    leader: Option<carrick_sched_core::seat::RingLeaderHome>,
+    release: Option<carrick_sched_core::seat::SlotExitRelease>,
 ) -> Option<carrick_core_abi::EntryHandoffReceipt<C>> {
     let start = prepare_handoff(binding, source, record)?;
     let identity = source.zone.record(record).identity();
-    let current = source.zone.slot(source.slot).current();
-    // A ring-owned leader's named transition selects its release (#3958):
-    // `Vacate` only the loaded home with nothing switched in, `Switched`
-    // only the leader switched in on this slot. Any other record keeps the
-    // slot-derived choice.
-    let vacate = match leader {
-        Some(carrick_sched_core::seat::RingLeaderHome::Vacate) if current.is_none() => true,
-        Some(carrick_sched_core::seat::RingLeaderHome::Switched) if current == Some(record) => {
-            false
+    let released = match release {
+        // A ring raw exit (#3948 L4d) releases by its slot owner's proof,
+        // for this slot and this record only. The scheduler revalidates the
+        // proof's route before any terminal mutation; a refused route never
+        // takes the other one.
+        Some(proof) => {
+            if proof.slot() != source.slot || proof.record().id != record {
+                return None;
+            }
+            source.zone.release_exit_with(
+                proof,
+                &carrick_sched_core::ShortLockSpin,
+                finish,
+                passes,
+            )? == carrick_sched_core::CurrentRelease::Released
         }
-        Some(_) => return None,
-        None => current.is_none(),
-    };
-    let released = if vacate {
-        source
+        // A host-boundary retirement holds its lane, not a ring proof.
+        None if source.zone.slot(source.slot).current().is_none() => source
             .zone
-            .release_host_home_with(source.slot, record, finish)
-    } else {
-        source.zone.release_current_with(
-            source.slot,
-            record,
-            &carrick_sched_core::ShortLockSpin,
-            finish,
-            passes,
-        )? == carrick_sched_core::CurrentRelease::Released
+            .release_host_home_with(source.slot, record, finish),
+        None => {
+            source.zone.release_current_with(
+                source.slot,
+                record,
+                &carrick_sched_core::ShortLockSpin,
+                finish,
+                passes,
+            )? == carrick_sched_core::CurrentRelease::Released
+        }
     };
     if !released {
         return None;

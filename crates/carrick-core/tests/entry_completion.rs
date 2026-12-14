@@ -3669,30 +3669,105 @@ fn cancellation_ends_a_borrowed_link_on_another_queue() {
     });
 }
 
-/// #3958: a ring-owned, entryless leader's named home transition selects its
-/// scheduler release. `Vacate` releases the loaded home (nothing switched
-/// in) and empties the slot's host record; `Switched` releases the leader
-/// switched in on its slot. A transition that disagrees with the slot is
-/// refused and leaves the record, its incarnation and the slot unchanged.
-#[test]
-fn ring_leader_vacate_releases_only_the_loaded_home() {
-    use carrick_sched_core::seat::RingLeaderHome;
-    ring_leader_release(true, RingLeaderHome::Vacate, true);
-    ring_leader_release(true, RingLeaderHome::Switched, false);
+/// How a ring exit's slot changes between the owner's mint and the release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AfterMint {
+    /// Nothing changes: the proof's route releases the record.
+    Unchanged,
+    /// The retirement names another record with the same identity.
+    OtherRecord,
+    /// The record was released and its index reused: a stale incarnation.
+    Reincarnated,
+    /// The slot's current record changed under the proof (a record
+    /// switched in over a home proof; the switched record parked).
+    CurrentChanged,
+    /// The switched record lost its on-CPU claim (requeued).
+    ClaimLost,
 }
 
+/// #3948 L4d: a ring raw exit releases by the proof its slot owner minted.
+/// The home proof vacates the loaded home (nothing switched in) and empties
+/// the slot's host record.
 #[test]
-fn ring_leader_switched_releases_only_the_switched_in_leader() {
-    use carrick_sched_core::seat::RingLeaderHome;
-    ring_leader_release(false, RingLeaderHome::Switched, true);
-    ring_leader_release(false, RingLeaderHome::Vacate, false);
+fn ring_exit_home_proof_vacates_the_loaded_home() {
+    ring_exit_release(true, AfterMint::Unchanged);
 }
 
-fn ring_leader_release(
-    loaded_home: bool,
-    home: carrick_sched_core::seat::RingLeaderHome,
-    accepted: bool,
-) {
+/// The switched proof releases the record switched in on its slot.
+#[test]
+fn ring_exit_switched_proof_releases_the_switched_in_record() {
+    ring_exit_release(false, AfterMint::Unchanged);
+}
+
+/// A proof for one record never releases another, on either route.
+#[test]
+fn ring_exit_proof_refuses_another_record() {
+    ring_exit_release(true, AfterMint::OtherRecord);
+    ring_exit_release(false, AfterMint::OtherRecord);
+}
+
+/// A proof minted for an earlier incarnation of the slot's home record is
+/// stale once that record is released and its index reused.
+#[test]
+fn ring_exit_proof_refuses_a_stale_incarnation() {
+    ring_exit_release(true, AfterMint::Reincarnated);
+}
+
+/// A home proof is refused once a record is switched in; a switched proof
+/// is refused once its record is no longer current. Neither takes the
+/// other's release.
+#[test]
+fn ring_exit_proof_never_falls_back_to_the_other_route() {
+    ring_exit_release(true, AfterMint::CurrentChanged);
+    ring_exit_release(false, AfterMint::CurrentChanged);
+}
+
+/// A switched proof is refused once its record holds no on-CPU claim.
+#[test]
+fn ring_exit_switched_proof_refuses_a_lost_claim() {
+    ring_exit_release(false, AfterMint::ClaimLost);
+}
+
+/// Only a slot that runs a record mints a proof: an empty slot has no
+/// record, and a current record without its on-CPU claim has no release.
+#[test]
+fn ring_exit_proof_is_minted_only_from_the_running_slot() {
+    use carrick_sched_core::seat::ExitReleaseRefusal;
+    let zone = compact_zone();
+    assert_eq!(
+        zone.exit_release(SlotId::new(2)).err(),
+        Some(ExitReleaseRefusal::NoRecord)
+    );
+    let (slot, record, _) = running_compact(&zone, 23);
+    let passes = carrick_sched_core::OwedPasses::new();
+    // A published home record that is queued, not loaded, has no release.
+    let id = zone.record(record).identity();
+    assert_eq!(
+        zone.release_current(
+            slot,
+            record,
+            &carrick_sched_core::BoundedSpin(1024),
+            &passes
+        ),
+        carrick_sched_core::CurrentRelease::Released
+    );
+    let home = zone.current_or_new(slot, id).unwrap();
+    assert!(zone.exit_release(slot).unwrap().vacates_home());
+    assert!(zone.requeue_preempted(slot, home, &passes).is_queued());
+    assert_eq!(zone.slot(slot).host_record(), Some(home));
+    assert_eq!(
+        zone.exit_release(slot).err(),
+        Some(ExitReleaseRefusal::Claim)
+    );
+    assert_eq!(zone.switch_in(slot, &passes), Some(home));
+    let record = home;
+    let proof = zone.exit_release(slot).unwrap();
+    assert_eq!(proof.slot(), slot);
+    assert_eq!(proof.record(), zone.record_ref(record));
+    assert!(!proof.vacates_home());
+}
+
+fn ring_exit_release(loaded_home: bool, after: AfterMint) {
     use carrick_core::lifecycle::{EntryRef, MemberControl, MemberExitCustody};
     use carrick_core::terminal::{
         Live, TerminalCustody, Thread, ThreadTerminalIdentity, ZoneRetirementRefusal,
@@ -3712,21 +3787,19 @@ fn ring_leader_release(
             None
         }
     }
+    let case = format!("loaded_home={loaded_home} {after:?}");
     let zone = compact_zone();
     let (slot, record, binding) = running_compact(&zone, 19);
+    let passes = carrick_sched_core::OwedPasses::new();
+    let source = carrick_core_abi::BornInZoneSource { zone: &*zone, slot };
     let page = ThreadLifecyclePage::new();
     // A live sibling keeps the leader's exit nonfinal.
     assert_eq!(page.thread_born(), Some(2));
     let leader = Leader(MemberExitCustody::new());
+    let id = zone.record(record).identity();
     let record = if loaded_home {
-        let id = zone.record(record).identity();
         assert_eq!(
-            zone.release_current(
-                slot,
-                record,
-                &BoundedSpin(1024),
-                &carrick_sched_core::OwedPasses::new()
-            ),
+            zone.release_current(slot, record, &BoundedSpin(1024), &passes),
             carrick_sched_core::CurrentRelease::Released
         );
         let home = zone.current_or_new(slot, id).unwrap();
@@ -3738,12 +3811,51 @@ fn ring_leader_release(
         assert_eq!(zone.slot(slot).current(), Some(record));
         record
     };
-    let before = (
-        zone.slot(slot).current(),
-        zone.slot(slot).host_record(),
-        zone.record(record).claim(),
-        zone.record(record).incarnation(),
-    );
+    // The slot's owner mints the proof: its route is the slot's, not the
+    // caller's choice.
+    let proof = zone.exit_release(slot).unwrap();
+    assert_eq!(proof.vacates_home(), loaded_home, "{case}");
+    assert_eq!(proof.record(), zone.record_ref(record), "{case}");
+    let retired = match after {
+        AfterMint::Unchanged => record,
+        AfterMint::OtherRecord => zone.alloc_record(id).unwrap(),
+        AfterMint::Reincarnated => {
+            assert!(loaded_home);
+            assert!(zone.release_host_home(slot, record));
+            let again = zone.current_or_new(slot, id).unwrap();
+            assert_eq!(again, record, "the index is reused");
+            assert_ne!(zone.record_ref(again), proof.record());
+            again
+        }
+        AfterMint::CurrentChanged if loaded_home => {
+            let other = zone.alloc_record(id).unwrap();
+            assert!(zone.requeue_preempted(slot, other, &passes).is_queued());
+            assert_eq!(zone.switch_in(slot, &passes), Some(other));
+            record
+        }
+        AfterMint::CurrentChanged => {
+            zone.clear_current(slot);
+            assert_eq!(zone.slot(slot).current(), None);
+            record
+        }
+        AfterMint::ClaimLost => {
+            assert!(!loaded_home);
+            // Requeued: no longer current, and its claim is the queue's.
+            assert!(zone.requeue_preempted(slot, record, &passes).is_queued());
+            record
+        }
+    };
+    let state = || {
+        (
+            zone.slot(slot).current(),
+            zone.slot(slot).host_record(),
+            zone.record(record).claim(),
+            zone.record(record).incarnation(),
+            zone.record(retired).claim(),
+            zone.record(retired).incarnation(),
+        )
+    };
+    let before = state();
     let identity = ThreadTerminalIdentity::from_exit(
         binding,
         None,
@@ -3757,33 +3869,32 @@ fn ring_leader_release(
     let released = custody
         .zone_retirement(&leader, &mut membership, None)
         .unwrap()
-        .for_ring_leader(home)
-        .retire_current(
-            binding,
-            carrick_core_abi::BornInZoneSource { zone: &zone, slot },
-            record,
-            &carrick_sched_core::OwedPasses::new(),
-        );
-    if accepted {
-        assert!(released.is_ok(), "{home:?} on loaded_home={loaded_home}");
-        assert_eq!(zone.slot(slot).current(), None);
+        .released_by(proof)
+        .retire_current(binding, source, retired, &passes);
+    let terminal = carrick_core::entry::terminal_matches(
+        binding,
+        source,
+        carrick_sched_core::TerminalPhase::PendingRetirement,
+    );
+    if after == AfterMint::Unchanged {
+        assert!(released.is_ok(), "{case}");
+        assert_eq!(zone.slot(slot).current(), None, "{case}");
         assert_eq!(zone.slot(slot).host_record(), None, "the home is vacated");
-        assert_ne!(zone.record(record).incarnation(), before.3);
+        assert_ne!(zone.record(record).incarnation(), before.3, "{case}");
+        // ZoneTerminal: the member's terminal commit and the slot's
+        // terminal publication both happened with the release.
+        assert!(leader.0.exit_claimed_or_terminal(), "{case}");
+        assert!(terminal, "{case}");
     } else {
         assert_eq!(
             released.err(),
             Some(ZoneRetirementRefusal::NotReleased),
-            "{home:?} on loaded_home={loaded_home}"
+            "{case}"
         );
-        assert_eq!(
-            (
-                zone.slot(slot).current(),
-                zone.slot(slot).host_record(),
-                zone.record(record).claim(),
-                zone.record(record).incarnation(),
-            ),
-            before,
-            "a disagreeing transition changes nothing"
-        );
+        assert_eq!(state(), before, "a refused proof changes nothing: {case}");
+        assert!(!terminal, "no terminal publication: {case}");
+        // The reserved unit is still the caller's to restore.
+        drop(membership.rollback_with_wake());
+        assert_eq!(page.thread_born(), Some(3), "membership restored: {case}");
     }
 }

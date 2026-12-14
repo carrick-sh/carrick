@@ -345,16 +345,18 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
             .requeue_preempted(SLOT, record.id, &carrick_sched_core::OwedPasses::new())
             .into()
     }
-    fn exit_record(&self) -> Option<ExitRecord> {
-        let reference = self.current?;
-        let rec = self.process.zone.live(reference)?;
-        Some(ExitRecord {
-            reference,
+    fn exit_record(&self) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
+        let reference = self
+            .current
+            .ok_or(carrick_sched_core::seat::ExitReleaseRefusal::NoRecord)?;
+        let release = self.process.zone.exit_release(SLOT)?;
+        assert_eq!(release.record(), reference);
+        let rec = self.process.zone.live(reference).unwrap();
+        Ok(ExitRecord {
+            release,
             identity: rec.identity(),
             home: false,
-            loaded_home: false,
             unadopted: !self.adopted,
-            on_cpu: true,
             needs_host: false,
             cancelled: false,
             object_operation: false,

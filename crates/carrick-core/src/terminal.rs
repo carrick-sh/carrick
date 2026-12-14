@@ -1743,9 +1743,9 @@ pub struct ZoneRetirement<'member, 'page> {
     member: crate::lifecycle::MemberControlCustody<'member, dyn MemberControl + 'member>,
     membership: &'member mut NonfinalExitMembership<'page>,
     admission: Option<&'member mut crate::lifecycle::ExitAdmission<'page>>,
-    /// A ring-owned leader's named home transition (#3958): it selects the
-    /// scheduler release instead of the slot's current state.
-    leader: Option<carrick_sched_core::seat::RingLeaderHome>,
+    /// A ring raw exit's slot-owner proof (#3948 L4d): it, not the slot's
+    /// current state, selects the scheduler release.
+    release: Option<carrick_sched_core::seat::SlotExitRelease>,
 }
 
 /// A neutral retirement refusal never licenses freeing the retained record.
@@ -1760,13 +1760,12 @@ pub enum ZoneRetirementRefusal {
 }
 
 impl ZoneRetirement<'_, '_> {
-    /// Bind a ring-owned, entryless leader's named home transition (#3958):
-    /// it, not the slot's current state, selects the scheduler release. A
-    /// pool member has no such transition and keeps none.
-    pub fn for_ring_leader(mut self, home: carrick_sched_core::seat::RingLeaderHome) -> Self {
-        if self.identity.entry().is_none() {
-            self.leader = Some(home);
-        }
+    /// Bind a ring raw exit to its slot owner's release proof (#3948 L4d):
+    /// the proof, not the slot's current state, selects the scheduler
+    /// release, and the retirement is refused unless it names this slot and
+    /// record.
+    pub fn released_by(mut self, proof: carrick_sched_core::seat::SlotExitRelease) -> Self {
+        self.release = Some(proof);
         self
     }
 
@@ -1786,8 +1785,9 @@ impl ZoneRetirement<'_, '_> {
         {
             return Err(ZoneRetirementRefusal::HostCustody);
         }
-        let leader = self.leader;
-        crate::entry::retire_current_with(binding, source, record, self, passes, leader)
+        let mut this = self;
+        let release = this.release.take();
+        crate::entry::retire_current_with(binding, source, record, this, passes, release)
             .ok_or(ZoneRetirementRefusal::NotReleased)
     }
 }
@@ -1836,7 +1836,7 @@ impl TerminalCustody<Thread, Terminal> {
             member: crate::lifecycle::MemberControlCustody::retain(member).ok()?,
             membership,
             admission,
-            leader: None,
+            release: None,
         })
     }
 

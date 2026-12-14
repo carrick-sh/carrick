@@ -196,46 +196,164 @@ pub const fn step(
 #[cfg(test)]
 mod tests;
 
-/// #3958 interim, **deleted at L4** (#3948's seat machine gives the loaded
-/// lease a `MaintenanceRoot` subject instead): which scheduler release a
-/// ring-owned thread-group leader's raw `exit` performs on its record.
+/// The ring's authority for one raw `exit` on a slot (#3948 L4d): which
+/// scheduler release the exiting record takes, read from the slot's owner.
 ///
 /// ```text
-/// LoadedHome(L) -retire, L is the slot's host record and nothing is
-///     switched in-> Vacate: release_host_home empties the slot's host
-///     record; the lease stays loaded as the process's carrier lease
-/// Switched(L) -retire, L is the slot's switched-in record-> Switched:
-///     release_current frees the running record
+/// Home(S, R):     slot S has nothing switched in, R is S's host record,
+///                 R's claim is Free and R is homed on S
+///                 -release-> release_host_home_with: S's host record is
+///                 emptied; the lease stays loaded as the carrier lease
+/// Switched(S, R): R is the record switched in on S and holds S's on-CPU
+///                 claim
+///                 -release-> release_current_with: the running record is
+///                 freed (or requeued with its operation custody)
 /// ```
 ///
-/// The transition, not the slot it happens to find, selects the release:
-/// a `Vacate` refuses a slot with a switched-in record, a `Switched`
-/// refuses one whose current record is not the leader. Owner: the ring
-/// scheduler's slot binding, the owner that sets `host_record`. Only the
-/// process's close undoes a vacated home.
+/// Only [`ZoneTables::exit_release`] mints one, from the slot the caller
+/// runs on. It names the exact record incarnation, so no caller can build
+/// one from a record number or a host stop subject:
+///
+/// ```compile_fail,E0451
+/// use carrick_sched_core::{RecordRef, SlotId, seat::SlotExitRelease};
+/// let _ = SlotExitRelease {
+///     slot: SlotId::new(0),
+///     record: RecordRef::PLACEHOLDER,
+///     route: unreachable!(),
+/// };
+/// ```
+///
+/// It is neither `Clone` nor `Copy`: one mint authorises one release.
+///
+/// ```compile_fail,E0599
+/// fn twice(proof: carrick_sched_core::seat::SlotExitRelease) {
+///     let _ = proof.clone();
+/// }
+/// ```
+///
+/// [`ZoneTables::release_exit_with`] revalidates the same facts before any
+/// terminal mutation. A proof whose route no longer holds is refused; a
+/// `Switched` proof never falls back to a home release, nor the reverse.
+/// Owner: the ring scheduler's slot binding, the owner that sets
+/// `host_record` and `current`.
+#[derive(Debug, Eq, PartialEq)]
+pub struct SlotExitRelease {
+    slot: crate::SlotId,
+    record: crate::RecordRef,
+    route: ExitRoute,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RingLeaderHome {
-    /// The leader is its slot's loaded home record: its release vacates
-    /// the home and leaves the lease loaded.
-    Vacate,
-    /// The leader is switched in: an ordinary current-record release.
+enum ExitRoute {
+    Home,
     Switched,
 }
 
-impl RingLeaderHome {
-    /// The one transition: which release a ring-owned leader's raw exit
-    /// performs, decided from whether its record is the slot's loaded home
-    /// (host record, nothing switched in).
-    pub const fn retire(loaded_home: bool) -> Self {
-        if loaded_home {
-            Self::Vacate
-        } else {
-            Self::Switched
+/// Why a slot has no exit release to mint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitReleaseRefusal {
+    /// Nothing is switched in and the slot has no host record.
+    NoRecord,
+    /// The slot's record does not hold the claim its route requires.
+    Claim,
+}
+
+impl SlotExitRelease {
+    /// The slot whose owner minted this proof.
+    pub const fn slot(&self) -> crate::SlotId {
+        self.slot
+    }
+
+    /// The exact record incarnation the release retires.
+    pub const fn record(&self) -> crate::RecordRef {
+        self.record
+    }
+
+    /// Whether the release vacates the slot's loaded home record.
+    pub const fn vacates_home(&self) -> bool {
+        matches!(self.route, ExitRoute::Home)
+    }
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> crate::ZoneTables<C> {
+    /// Mint the exit release for the record `slot` runs now. The switched-in
+    /// record must hold the slot's `OnCpu` claim; with nothing switched in,
+    /// the slot's host record must be unclaimed and homed here.
+    pub fn exit_release(&self, slot: crate::SlotId) -> Result<SlotExitRelease, ExitReleaseRefusal> {
+        let lane = self.slot(slot);
+        let (id, route) = match lane.current() {
+            Some(id) => (id, ExitRoute::Switched),
+            None => (
+                lane.host_record().ok_or(ExitReleaseRefusal::NoRecord)?,
+                ExitRoute::Home,
+            ),
+        };
+        let record = self.record(id);
+        let held = match route {
+            ExitRoute::Home => record.claim() == crate::Claim::Free && record.home() == Some(slot),
+            ExitRoute::Switched => {
+                matches!(record.claim(), crate::Claim::OnCpu { slot: owner, .. } if owner == slot)
+            }
+        };
+        if !held {
+            return Err(ExitReleaseRefusal::Claim);
+        }
+        Ok(SlotExitRelease {
+            slot,
+            record: self.record_ref(id),
+            route,
+        })
+    }
+
+    /// Whether the facts `proof` was minted from still hold. A preemption
+    /// request raised since the mint keeps a switched record on its CPU.
+    fn exit_release_holds(&self, proof: &SlotExitRelease) -> bool {
+        let lane = self.slot(proof.slot);
+        // A loaded home record is unclaimed, so compare the incarnation
+        // itself: `live` would refuse every home.
+        let record = self.record(proof.record.id);
+        if record.incarnation() != proof.record.incarnation {
+            return false;
+        }
+        match proof.route {
+            ExitRoute::Home => {
+                lane.current().is_none()
+                    && lane.host_record() == Some(proof.record.id)
+                    && record.claim() == crate::Claim::Free
+                    && record.home() == Some(proof.slot)
+            }
+            ExitRoute::Switched => {
+                lane.current() == Some(proof.record.id)
+                    && matches!(
+                        record.claim(),
+                        crate::Claim::OnCpu { slot, .. }
+                        | crate::Claim::OnCpuRequested { slot, .. } if slot == proof.slot
+                    )
+            }
         }
     }
 
-    /// Whether the release must leave the slot with no host record.
-    pub const fn vacates_home(self) -> bool {
-        matches!(self, Self::Vacate)
+    /// Release the exiting record by its proof's route, after revalidating
+    /// it and before any terminal mutation. `None` changes nothing. The
+    /// commits are the existing ones: [`Self::release_host_home_with`] and
+    /// [`Self::release_current_with`].
+    pub fn release_exit_with(
+        &self,
+        proof: SlotExitRelease,
+        wait: &impl crate::LockWait<C>,
+        finish: impl crate::RecordRelease,
+        passes: &crate::OwedPasses,
+    ) -> Option<crate::CurrentRelease> {
+        if !self.exit_release_holds(&proof) {
+            return None;
+        }
+        match proof.route {
+            ExitRoute::Home => self
+                .release_host_home_with(proof.slot, proof.record.id, finish)
+                .then_some(crate::CurrentRelease::Released),
+            ExitRoute::Switched => {
+                self.release_current_with(proof.slot, proof.record.id, wait, finish, passes)
+            }
+        }
     }
 }

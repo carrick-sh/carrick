@@ -2660,8 +2660,11 @@ mod ring_first_tests {
         ) -> crate::lifecycle::BornEnqueue {
             crate::lifecycle::BornEnqueue::Refused
         }
-        fn exit_record(&self) -> Option<crate::lifecycle::ExitRecord> {
-            None
+        fn exit_record(
+            &self,
+        ) -> Result<crate::lifecycle::ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal>
+        {
+            Err(carrick_sched_core::seat::ExitReleaseRefusal::NoRecord)
         }
         fn wake_child_tid(
             &mut self,
