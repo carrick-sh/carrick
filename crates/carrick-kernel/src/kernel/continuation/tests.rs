@@ -2153,80 +2153,85 @@ fn close_with_a_latched_wake_keeps_the_queue_open_until_the_successor_is_publish
 /// handoff window is already terminal: the step is dropped unrun.
 #[test]
 fn deferred_step_is_dropped_unrun_when_the_registration_is_cancelled_during_handoff() {
-    let (fixture, _futex) = control_quantum_fixture(15_157, ContinuationFamily::FutexWait);
-    let token = fixture.registration.wake_token();
-    let root = fixture.context.thread().key();
-    fixture
-        .scheduler
-        .begin_switch_out(&fixture.running)
-        .expect("switch out");
-    let at_clear = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    fixture
-        .scheduler
-        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
-    let scheduler = Arc::clone(&fixture.scheduler);
-    let ran = Arc::new(AtomicUsize::new(0));
-    let dropped = Arc::new(AtomicUsize::new(0));
-    struct CountDrop(Arc<AtomicUsize>);
-    impl Drop for CountDrop {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::SeqCst);
+    for pre_enrolled in [false, true] {
+        let (mut fixture, _futex) = control_quantum_fixture(15_157, ContinuationFamily::FutexWait);
+        if pre_enrolled {
+            fixture.service.enroll(&mut fixture.registration).unwrap();
         }
-    }
-    let step_ran = Arc::clone(&ran);
-    let captured = CountDrop(Arc::clone(&dropped));
-    let settle = thread::spawn(move || {
-        scheduler.settle_blocked_continuation_then(
-            fixture.running,
-            fixture.continuation,
-            fixture.registration,
-            move |_enrolled| {
-                let _captured = &captured;
-                step_ran.fetch_add(1, Ordering::SeqCst);
-                Ok::<(), core::convert::Infallible>(())
-            },
-        )
-    });
-    at_clear.wait();
-    let generation = match fixture.context.thread().execution_state() {
-        ThreadExecutionState::Blocked { generation, .. } => generation,
-        other => panic!("expected blocked handoff, found {other:?}"),
-    };
-    assert!(
+        let token = fixture.registration.wake_token();
+        let root = fixture.context.thread().key();
         fixture
             .scheduler
-            .fail_blocked_exact(
-                root,
-                generation,
-                crate::kernel::objects::ExecutionFailure::SnapshotRestoreFailed,
+            .begin_switch_out(&fixture.running)
+            .expect("switch out");
+        let at_clear = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        fixture
+            .scheduler
+            .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+        let scheduler = Arc::clone(&fixture.scheduler);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        struct CountDrop(Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let step_ran = Arc::clone(&ran);
+        let captured = CountDrop(Arc::clone(&dropped));
+        let settle = thread::spawn(move || {
+            scheduler.settle_blocked_continuation_then(
+                fixture.running,
+                fixture.continuation,
+                fixture.registration,
+                move |_enrolled| {
+                    let _captured = &captured;
+                    step_ran.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), core::convert::Infallible>(())
+                },
             )
-            .expect("terminal owner")
-    );
-    assert!(matches!(
-        fixture.service.inner.state.lock().entries[&token.continuation()].state,
-        RegistrationState::Cancelled(_)
-    ));
-    release.wait();
-    assert!(
-        settle.join().expect("settler").is_ok(),
-        "an already-terminal settlement is not a scheduler failure"
-    );
-    assert_eq!(
-        ran.load(Ordering::SeqCst),
-        0,
-        "no deferred step behind a cancelled enrolment"
-    );
-    assert_eq!(
-        dropped.load(Ordering::SeqCst),
-        1,
-        "the step's captured state is dropped exactly once: that is its rollback"
-    );
-    assert!(matches!(
-        fixture.context.thread().execution_state(),
-        ThreadExecutionState::Failed { .. }
-    ));
-    assert_eq!(fixture.scheduler.queued_len(), 0);
+        });
+        at_clear.wait();
+        let generation = match fixture.context.thread().execution_state() {
+            ThreadExecutionState::Blocked { generation, .. } => generation,
+            other => panic!("expected blocked handoff, found {other:?}"),
+        };
+        assert!(
+            fixture
+                .scheduler
+                .fail_blocked_exact(
+                    root,
+                    generation,
+                    crate::kernel::objects::ExecutionFailure::SnapshotRestoreFailed,
+                )
+                .expect("terminal owner")
+        );
+        assert!(matches!(
+            fixture.service.inner.state.lock().entries[&token.continuation()].state,
+            RegistrationState::Cancelled(_)
+        ));
+        release.wait();
+        assert!(
+            settle.join().expect("settler").is_ok(),
+            "an already-terminal settlement is not a scheduler failure"
+        );
+        assert_eq!(
+            ran.load(Ordering::SeqCst),
+            0,
+            "no deferred step behind a cancelled enrolment"
+        );
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            1,
+            "the step's captured state is dropped exactly once: that is its rollback"
+        );
+        assert!(matches!(
+            fixture.context.thread().execution_state(),
+            ThreadExecutionState::Failed { .. }
+        ));
+        assert_eq!(fixture.scheduler.queued_len(), 0);
+    }
 }
 
 /// #4026 review P0-3: a target reaped under the settlement has no enrolment
