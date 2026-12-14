@@ -6151,9 +6151,6 @@ mod real {
         /// A WAKE that returns 0 on a `shared=1` address but the waiter exists in
         /// another process — that's the cross-process rendezvous failing.
         fn futex__route(_: u32, _: u64, _: i32, _: i32, _: u64) {}
-        /// Fires at each `ulock::wait` entry and exit. `pid`, `host_addr`,
-        /// `value`, `timeout_us`, `phase` (0=entry, 1=exit), `rc` (exit only).
-        fn ulock__wait(_: u32, _: u64, _: u32, _: u32, _: i32, _: i64) {}
         /// Fires for each iteration of the dispatcher's FUTEX_WAKE loop:
         /// `pid`, `host_addr`, `iter`, `rc` (0 on wake-one success, <0 on ENOENT).
         fn ulock__wake(_: u32, _: u64, _: i32, _: i64) {}
@@ -6931,17 +6928,6 @@ mod real {
 
     pub fn futex_route(addr: u64, op: i32, shared: i32, host_addr: u64) {
         carrick_usdt::futex__route!(|| (std::process::id(), addr, op, shared, host_addr));
-    }
-
-    pub fn ulock_wait(host_addr: u64, value: u32, timeout_us: u32, phase: i32, rc: i64) {
-        carrick_usdt::ulock__wait!(|| (
-            std::process::id(),
-            host_addr,
-            value,
-            timeout_us,
-            phase,
-            rc
-        ));
     }
 
     pub fn ulock_wake(host_addr: u64, iter: i32, rc: i64) {
@@ -9866,7 +9852,6 @@ mod stub {
     stub!(path_open(path: &str, result_size: u64, errno: i32));
     stub!(itimer_fire(signum: i32, generation: u64));
     stub!(futex_route(addr: u64, op: i32, shared: i32, host_addr: u64));
-    stub!(ulock_wait(host_addr: u64, value: u32, timeout_us: u32, phase: i32, rc: i64));
     stub!(ulock_wake(host_addr: u64, iter: i32, rc: i64));
     stub!(ulock_requeue(sample: super::UlockRequeueProbe));
     stub!(futex_unexpected_errno(host_addr: u64, errno: i32));
