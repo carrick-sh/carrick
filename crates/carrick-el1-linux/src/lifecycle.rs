@@ -902,40 +902,17 @@ impl<
             .enqueue_born(record.id)
             .into()
     }
-    fn exit_record(&self) -> Option<ExitRecord> {
+    fn exit_record(&self) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
         if !self.frame.arm_scheduler()
             && let Some(source) = self.source
         {
-            let (id, loaded_home) = exit_record_id(source.zone, source.slot)?;
-            let record = source.zone.record(id);
-            return Some(ExitRecord {
-                reference: source.zone.record_ref(id),
-                identity: record.identity(),
-                home: source.zone.slot(source.slot).host_record() == Some(id),
-                loaded_home,
-                unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
-                on_cpu: runs_on_slot(record, source.slot, loaded_home),
-                needs_host: record.needs_host(),
-                cancelled: record.is_cancelled(),
-                object_operation: record.has_object_operation(),
-            });
+            return exit_record_on(source.zone, source.slot);
         }
-        let zone = self.zone.as_ref()?.tables;
-        let slot = self.frame.slot()?;
-        let (id, loaded_home) = exit_record_id(zone, slot)?;
-        let record = zone.record(id);
-        Some(ExitRecord {
-            reference: zone.record_ref(id),
-            identity: record.identity(),
-            home: zone.slot(slot).host_record() == Some(id),
-            loaded_home,
-            // No host thread adopts a native-owned execution either (#1100).
-            unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
-            on_cpu: runs_on_slot(record, slot, loaded_home),
-            needs_host: record.needs_host(),
-            cancelled: record.is_cancelled(),
-            object_operation: record.has_object_operation(),
-        })
+        let no_slot = carrick_sched_core::seat::ExitReleaseRefusal::NoRecord;
+        exit_record_on(
+            self.zone.as_ref().ok_or(no_slot)?.tables,
+            self.frame.slot().ok_or(no_slot)?,
+        )
     }
     fn wake_child_tid(&mut self, mm: EntryMmKey, address: UserVa) -> bool {
         if !self.frame.arm_scheduler() {
@@ -1373,30 +1350,23 @@ impl<T: crate::file::UserCopy> carrick_personality_linux::lifecycle::UserCopy fo
 #[path = "lifecycle/tests.rs"]
 pub(crate) mod tests;
 
-/// The record a raw `exit` on `slot` retires: the switched-in record, or,
-/// with none switched in, the slot's host-loaded home record (the CPL0 run
-/// root on its lease). `true` names the loaded home.
-fn exit_record_id<C: carrick_core_abi::EntryContext>(
+/// The record a raw `exit` on `slot` retires, named by the slot's owner
+/// together with the release it takes (#3948 L4d).
+fn exit_record_on<C: carrick_core_abi::EntryContext>(
     zone: &carrick_sched_core::ZoneTables<C>,
     slot: carrick_sched_core::SlotId,
-) -> Option<(carrick_sched_core::RecordId, bool)> {
-    match zone.slot(slot).current() {
-        Some(id) => Some((id, false)),
-        None => zone.slot(slot).host_record().map(|id| (id, true)),
-    }
-}
-
-/// Whether the exiting record is the one this slot runs now: a switched-in
-/// record holds its `OnCpu` claim; the loaded home record holds none and is
-/// homed on this slot, as `release_host_home_with` requires.
-fn runs_on_slot<C: carrick_core_abi::EntryContext>(
-    record: &carrick_sched_core::ZoneRecord<C>,
-    slot: carrick_sched_core::SlotId,
-    loaded_home: bool,
-) -> bool {
-    if loaded_home {
-        record.claim() == Claim::Free && record.home() == Some(slot)
-    } else {
-        matches!(record.claim(), Claim::OnCpu { slot: owner, .. } if owner == slot)
-    }
+) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
+    let release = zone.exit_release(slot)?;
+    let id = release.record().id;
+    let record = zone.record(id);
+    Ok(ExitRecord {
+        release,
+        identity: record.identity(),
+        home: zone.slot(slot).host_record() == Some(id),
+        // No host thread adopts a native-owned execution either (#1100).
+        unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
+        needs_host: record.needs_host(),
+        cancelled: record.is_cancelled(),
+        object_operation: record.has_object_operation(),
+    })
 }
