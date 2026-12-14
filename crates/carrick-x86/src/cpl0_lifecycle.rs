@@ -1279,9 +1279,6 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
         record: RecordRef,
         retirement: carrick_core::terminal::ZoneRetirement<'_, '_>,
     ) -> bool {
-        if self.zone.record(record.id).incarnation() != record.incarnation {
-            return false;
-        }
         self.handoff = {
             let passes = carrick_sched_core::OwedPasses::new();
             let owed = retirement.retire_current(

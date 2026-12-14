@@ -15,7 +15,7 @@
     },
     {
       "crate_name": "carrick-el1-linux",
-      "ceiling": 18
+      "ceiling": 17
     },
     {
       "crate_name": "carrick-kernel",
@@ -43,7 +43,7 @@
     },
     {
       "crate_name": "carrick-x86",
-      "ceiling": 3
+      "ceiling": 2
     },
     {
       "crate_name": "carrick-x86-carrier",
