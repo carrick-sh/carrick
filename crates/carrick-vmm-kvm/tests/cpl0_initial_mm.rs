@@ -4551,6 +4551,7 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
     let (root, factory) = workers.into_factory(carrick_kernel::dispatch::serve_native_entropy);
     let factory = std::sync::Arc::new(factory);
     let root_factory = std::sync::Arc::clone(&factory);
+    let peer_root = root.clone();
     std::thread::spawn(move || {
         let mut lease = root_factory.claim(0).expect("root CPU claim");
         assert_eq!(lease.physical_slot().map(|slot| slot.raw()), Some(0));
@@ -4574,6 +4575,19 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
             })
             .expect_err("wrong task cannot enter physical service");
         assert!(wrong_error.to_string().contains("task generation"));
+        // The idle peer's seat names a physical peer: the boot CPU holding a
+        // loaded task is refused before any crossing is served (#4059).
+        let boot_idle = lease
+            .service_doorbell(StoppedSeat::IdlePeer, &unknown, |_, _| {
+                panic!("unexpected completed host work on the boot CPU's idle seat")
+            })
+            .expect_err("the boot CPU has no idle peer seat");
+        assert!(
+            boot_idle
+                .to_string()
+                .contains("idle peer service requires a physical peer slot"),
+            "refusal: {boot_idle}"
+        );
         let port_error = lease
             .service_doorbell(
                 StoppedSeat::Loaded(root.binding().task()),
@@ -4596,6 +4610,51 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
         assert_eq!(lease.physical_slot().map(|slot| slot.raw()), Some(1));
         assert!(factory.claim(1).is_err());
         lease.cpu_mut().audit_idle().expect("stopped peer CPU");
+        // Cross-seat crossings on the peer are refused by the seat's own
+        // custody check before any crossing is served, and leave the peer's
+        // custody as it was (#4059). The doorbell's port is unknown, so a
+        // service that ran would fail with a different error.
+        let unknown = carrick_vmm_kvm::carrier_cpu::CarrierRunExit::PhysicalDoorbell {
+            port: 0xffff,
+            data: vec![],
+        };
+        let task = peer_root.binding().task();
+        let unloaded = lease
+            .service_doorbell(StoppedSeat::Loaded(task), &unknown, |_, _| {
+                panic!("unexpected completed host work for a task the peer does not hold")
+            })
+            .expect_err("an unloaded peer holds no loaded seat");
+        assert!(
+            unloaded
+                .to_string()
+                .contains("physical service requires its loaded task generation"),
+            "refusal: {unloaded}"
+        );
+        lease
+            .cpu_mut()
+            .audit_idle()
+            .expect("the refusal leaves the peer idle");
+        lease
+            .cpu_mut()
+            .load(peer_root.clone())
+            .expect("load the root on the peer");
+        let loaded_idle = lease
+            .service_doorbell(StoppedSeat::IdlePeer, &unknown, |_, _| {
+                panic!("unexpected completed host work on a loaded peer's idle seat")
+            })
+            .expect_err("a loaded peer is not an idle seat");
+        assert!(
+            loaded_idle
+                .to_string()
+                .contains("physical peer owns a host task"),
+            "refusal: {loaded_idle}"
+        );
+        let saved = lease
+            .cpu_mut()
+            .save_and_detach(task)
+            .expect("the refusal leaves the root loaded on the peer");
+        assert_eq!(saved.state(), peer_root.state());
+        lease.cpu_mut().audit_idle().expect("detached peer CPU");
     })
     .join()
     .expect("peer worker ownership transfer");
