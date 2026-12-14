@@ -143,6 +143,127 @@ pub fn root_execution(
     )
 }
 
+/// Terminal-only observation of an ARM EL1 entry-binding fatal: captures the
+/// stopped CPU's vector `TrapFrame`, loaded `ExecutionBinding`, and zone
+/// slot/record state without requiring the binding whose failure brought us
+/// here. Shared by every AArch64 carrier (HVF and soft A64).
+pub fn entry_binding_fatal(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    registers: carrick_el1_abi::ArmEntryFatalRegisters,
+) -> Option<carrick_el1_abi::ArmEntryBindingFatal> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let pointer = abi_stack_ptr::<carrick_el1_abi::TrapFrame>(
+        region,
+        cpu,
+        carrick_guest_arch::KernelVa::new(carrick_el1_abi::el1_slot_frame_va(cpu.raw() as usize)),
+    )?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    // SAFETY: `abi_stack_ptr` checked the complete aligned vector frame on
+    // this synchronously stopped CPU's retained stack. Other CPUs use
+    // disjoint stacks; scheduler record observations below use only atomics.
+    let frame = unsafe { &*pointer };
+    Some(carrick_el1_abi::ArmEntryBindingFatal::capture(
+        registers,
+        frame,
+        carrick_core::entry::binding(&task.execution, &task.mm),
+        zone,
+        slot,
+    ))
+}
+
+/// Queue head summary captured alongside an [`ArmEntryBindingFatal`] so
+/// post-mortem reports show what was queued behind the stopped CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct StoppedQueueHead {
+    pub id: carrick_sched_core::RecordId,
+    pub claim: carrick_sched_core::Claim,
+    pub identity: carrick_sched_core::ThreadIdentity,
+    pub needs_host: bool,
+    pub needs_host_first_entry: bool,
+}
+
+/// Complete terminal-only observation of a stopped AArch64 CPU's EL1
+/// entry-binding fatal, extending [`ArmEntryBindingFatal`] with the vector
+/// frame's syscall ordinal (`x8`) and the slot's installed space and queue head.
+#[derive(Clone, Copy, Debug)]
+pub struct StoppedEntryBindingFatal {
+    pub fatal: carrick_el1_abi::ArmEntryBindingFatal,
+    pub saved_x8: u64,
+    pub installed_space: u64,
+    pub slot_queued: usize,
+    pub head_needs_host: bool,
+    pub head: Option<StoppedQueueHead>,
+}
+
+impl core::fmt::Display for StoppedEntryBindingFatal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{} saved_x8={} installed_space={:#x} slot_queued={} head_needs_host={}",
+            self.fatal, self.saved_x8, self.installed_space, self.slot_queued, self.head_needs_host
+        )?;
+        match self.head {
+            None => f.write_str(" head=none"),
+            Some(head) => write!(
+                f,
+                " head={} head_claim={:?} head_tid={:#x} head_gen={:#x} head_serial={:#x} head_mm={:#x} head_needs_host_flag={} head_first_entry={}",
+                head.id.raw(),
+                head.claim,
+                head.identity.tid,
+                head.identity.generation,
+                head.identity.serial,
+                head.identity.mm,
+                u8::from(head.needs_host),
+                u8::from(head.needs_host_first_entry),
+            ),
+        }
+    }
+}
+
+/// Capture [`StoppedEntryBindingFatal`] for a synchronously stopped AArch64 CPU.
+pub fn entry_binding_fatal_context(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    registers: carrick_el1_abi::ArmEntryFatalRegisters,
+) -> Option<StoppedEntryBindingFatal> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let pointer = abi_stack_ptr::<carrick_el1_abi::TrapFrame>(
+        region,
+        cpu,
+        carrick_guest_arch::KernelVa::new(carrick_el1_abi::el1_slot_frame_va(cpu.raw() as usize)),
+    )?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    // SAFETY: `abi_stack_ptr` checked the complete aligned vector frame on
+    // this synchronously stopped CPU's retained stack.
+    let frame = unsafe { &*pointer };
+    let fatal = carrick_el1_abi::ArmEntryBindingFatal::capture(
+        registers,
+        frame,
+        carrick_core::entry::binding(&task.execution, &task.mm),
+        zone,
+        slot,
+    );
+    let head = zone.runnable_head(slot).map(|id| {
+        let rec = zone.record(id);
+        StoppedQueueHead {
+            id,
+            claim: rec.claim(),
+            identity: rec.identity(),
+            needs_host: rec.needs_host(),
+            needs_host_first_entry: rec.needs_host_first_entry(),
+        }
+    });
+    Some(StoppedEntryBindingFatal {
+        fatal,
+        saved_x8: frame.x[8],
+        installed_space: zone.installed_space(slot),
+        slot_queued: zone.slot(slot).queued(),
+        head_needs_host: zone.head_needs_host(slot),
+        head,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -237,5 +358,105 @@ mod tests {
             Ordering::Release,
         );
         assert!(stopped_execution(region, cpu, ttbr).is_none());
+    }
+
+    /// `entry_binding_fatal_context` observes the stopped CPU's vector frame
+    /// (`x8` syscall ordinal), loaded binding, installed space, and queued head
+    /// even when the binding itself is the failure under investigation.
+    #[test]
+    fn entry_binding_fatal_context_captures_frame_x8_and_queue_head() {
+        let mut storage = carrick_test_support::TestEl1Region::zeroed();
+        let ptr = storage.as_mut_ptr();
+        // SAFETY: aligned retained zeroed ABI storage; all zone fields accept zero.
+        let zone = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let cpu = carrick_guest_arch::CpuId::new(0);
+        let slot = carrick_guest_arch::SlotId::new(0);
+        let ttbr = (1 << 48) | 0x40000;
+        let space = zone.spaces.publish_closed(7, ttbr, ttbr).unwrap();
+        zone.spaces.open(space);
+        zone.drive(slot, 7, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, 7, Some(0), 1, &carrick_sched_core::OwedPasses::new());
+        zone.enter_guest(slot);
+        zone.install_space(slot, 7).unwrap();
+
+        let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize;
+        // SAFETY: slot 0 CurrentTask in the zeroed region.
+        let task = unsafe { &*ptr.add(task_offset).cast::<carrick_el1_abi::CurrentTask>() };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(2572),
+            carrick_el1_abi::SnapshotGeneration::from_raw(628),
+            1,
+        );
+        task.mm.key.store(7, Ordering::Release);
+        task.mm.thread_generation.store(8, Ordering::Release);
+
+        // Stamp a TrapFrame on slot 0's vector stack with x8 = 124 (sched_yield).
+        let frame_va = carrick_el1_abi::el1_slot_frame_va(0);
+        let frame_offset = (frame_va - carrick_el1_abi::EL1_REGION_BASE) as usize;
+        let mut frame = carrick_el1_abi::TrapFrame::default();
+        frame.slot = 0;
+        frame.x[8] = 124;
+        frame.elr = 0x8800_1234;
+        frame.esr = 0x5600_0000;
+        // SAFETY: aligned TrapFrame slot on CPU 0's EL1 stack.
+        unsafe {
+            ptr.add(frame_offset)
+                .cast::<carrick_el1_abi::TrapFrame>()
+                .write(frame);
+        }
+
+        // Queue a sibling record that needs host service on slot 0.
+        let queued = zone
+            .alloc_host_runnable(carrick_sched_core::ThreadIdentity {
+                tid: 2573,
+                generation: 99,
+                mm: 7,
+                serial: 9,
+                affinity: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let passes = carrick_sched_core::OwedPasses::new();
+        assert!(zone.place_from_host(queued, &passes).is_some());
+
+        // SAFETY: test owns the entire region.
+        let region = unsafe {
+            RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap()
+        };
+        let registers = carrick_el1_abi::ArmEntryFatalRegisters {
+            reason: Some(carrick_el1_abi::EntryBindingFatalReason::EntryBinding as u64),
+            source_location: Some((804u64 << 32) | 13),
+            pc: Some(0x1000),
+            lr: Some(0x2000),
+            fp: Some(0x3000),
+            sp_el0: Some(0x4000),
+            sp_el1: Some(0x5000),
+            esr_el1: Some(0x5600_0000),
+            far_el1: Some(0),
+            elr_el1: Some(0x8800_1234),
+            spsr_el1: Some(0),
+        };
+        let diag = entry_binding_fatal(region, cpu, registers).unwrap();
+        assert_eq!(diag.loaded.task.raw(), 2572);
+        assert_eq!(diag.loaded.generation.raw(), 628);
+        assert_eq!(diag.loaded.mm.raw(), 7);
+        assert_eq!(diag.loaded.thread_generation.raw(), 8);
+
+        let ctx = entry_binding_fatal_context(region, cpu, registers).unwrap();
+        assert_eq!(ctx.saved_x8, 124);
+        assert_eq!(ctx.installed_space, 7);
+        assert_eq!(ctx.slot_queued, 1);
+        assert!(ctx.head_needs_host);
+        let head = ctx.head.expect("queued head");
+        assert_eq!(head.id, queued);
+        assert!(head.needs_host);
+        let rendered = std::format!("{ctx}");
+        assert!(rendered.contains("saved_x8=124"), "{rendered}");
+        assert!(rendered.contains("head_needs_host=true"), "{rendered}");
+        assert!(rendered.contains("loaded_task=0xa0c"), "{rendered}");
     }
 }
