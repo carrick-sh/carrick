@@ -546,12 +546,6 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         1024,
     );
     assert_eq!(provider_exit(&report), (CODE + 31 * 4, 2), "{report}");
-    // 6 cold reads + 6 cold writes + 1 L3 PTE write + 1 post-TLBI read = 14 exits
-    // (out of 242 guest memory ops; the old 2-slot TLB took 242 exits).
-    assert_eq!(
-        report.work.memory_exits, 14,
-        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills: {report}"
-    );
     let mut expected_sum = 0u64;
     for i in 0..6u64 {
         let base = 0x8000_0000_0000_0000u64 | (0x100 * (i + 1));
@@ -564,6 +558,12 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         x(&cpu, 5),
         ALT_SENTINEL,
         "TLBI VMALLE1 must flush direct-mapped inline SoftTlbPlane"
+    );
+    // 6 cold reads + 6 cold writes + 1 L3 PTE write + 1 post-TLBI read = 14 exits
+    // (out of 242 guest memory ops; the old 2-slot TLB took 242 exits).
+    assert_eq!(
+        report.work.memory_exits, 14,
+        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills: {report}"
     );
 }
 
