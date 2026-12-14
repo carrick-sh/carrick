@@ -288,30 +288,30 @@ pub(crate) trait IsaTaskBinding<S: CarrierSeat>:
     fn commit_saved(&self, side: Self::SavedSide) -> Result<(), TrapError>;
 }
 
-/// The seat one stopped entry is served on, with the custody its service
-/// needs. A loaded seat holds the task's execution lease; the idle peer holds
-/// none, so its service may serve only what needs none.
+/// The seat one stopped entry is served on, with its stop. A loaded seat
+/// holds the task's execution lease; the idle peer holds none, so its service
+/// may serve only what needs none.
 pub(crate) enum StopSeat<'a, 'c, S: CarrierSeat, B, I> {
-    Loaded(LoadedSeat<'a, 'c, S, B, I>),
+    Loaded(LoadedSeat<'a, 'c, S, B, I>, S::Stopped),
     Idle(S::IdleStopped),
 }
 
-/// One loaded entry's stop: the bound task and the generation it was loaded
-/// at, the boundary's host ingress, the stop itself, the exit count charged at
-/// entry, and the submission the lease's continuation settles through.
+/// A loaded seat's custody of its stopped entry: the bound task and the
+/// generation it was loaded at, the boundary's host ingress, the exit count
+/// charged at entry, and the submission the lease's continuation settles
+/// through.
 pub(crate) struct LoadedSeat<'a, 'c, S: CarrierSeat, B, I> {
     pub(crate) binding: &'a Arc<B>,
     pub(crate) task: S::TaskId,
     pub(crate) generation: ExecutionGeneration,
     pub(crate) ingress: I,
-    pub(crate) stopped: S::Stopped,
     pub(crate) exited: usize,
     pub(crate) submission: &'a mut ExecutorSubmissionContext<'c>,
 }
 
 /// A served stop, on either seat. Each verdict is named once; the carrier
-/// projects it onto the seat it was served on and refuses a verdict that seat
-/// cannot yield.
+/// projects it onto the seat it was served on and refuses (a fatal
+/// `TrapError`) a verdict only the other seat yields.
 pub(crate) enum ServicedStop {
     /// The entry returned owing the host nothing (its kick, or an idle peer
     /// that settled back to idle): the seat's own rule continues it. A loaded
@@ -331,27 +331,6 @@ pub(crate) enum ServicedStop {
     /// constructor); the pool hands the terminal to the exiting thread. The
     /// idle peer only.
     RootExit(IdleRootExit),
-}
-
-impl ServicedStop {
-    fn verdict(&self) -> &'static str {
-        match self {
-            Self::Returned => "Returned",
-            Self::Settled(_) => "Settled",
-            Self::Unsupported => "Unsupported",
-            Self::Service(_) => "Service",
-            Self::RootExit(_) => "RootExit",
-        }
-    }
-
-    /// The verdict on the seat it was served on refused: the service named a
-    /// verdict only the other seat yields.
-    fn off_seat(&self, seat: &str) -> TrapError {
-        TrapError::Hypervisor(format!(
-            "a stop served on the {seat} seat yielded the other seat's {} verdict",
-            self.verdict()
-        ))
-    }
 }
 
 /// One loaded boundary's host signal ingress, from its publication to the
@@ -1070,16 +1049,15 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             return Ok(ExecutorExit::DeferEntry(source.retain_wait(observed)));
         }
         let stopped = stopped?;
-        let seat = StopSeat::Loaded(LoadedSeat {
+        let seat = LoadedSeat {
             binding: &binding,
             task,
             generation: loaded_generation,
             ingress,
-            stopped,
             exited,
             submission,
-        });
-        match service.service_stop(lane, seat)? {
+        };
+        match service.service_stop(lane, StopSeat::Loaded(seat, stopped))? {
             ServicedStop::Settled(exit) => Ok(exit),
             // A kick preempts here or leaves its reschedule owed; re-entry
             // is not a syscall boundary, so the generic loop cannot preempt
@@ -1088,7 +1066,11 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
                 Reschedule::Preempt => Ok(ExecutorExit::Preempted),
                 Reschedule::Continue => Ok(ExecutorExit::ResumeEl1),
             },
-            idle_only => Err(idle_only.off_seat("loaded")),
+            ServicedStop::Unsupported | ServicedStop::Service(_) | ServicedStop::RootExit(_) => {
+                Err(TrapError::Hypervisor(
+                    "a loaded stop yielded an idle peer's verdict".into(),
+                ))
+            }
         }
     }
 
@@ -1120,7 +1102,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             ServicedStop::Unsupported => Ok(GuestIdleExit::Unsupported),
             ServicedStop::Service(service) => Ok(GuestIdleExit::Service(service)),
             ServicedStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
-            loaded_only @ ServicedStop::Settled(_) => Err(loaded_only.off_seat("idle")),
+            ServicedStop::Settled(_) => Err(TrapError::Hypervisor(
+                "the idle peer's stop yielded a loaded exit".into(),
+            )),
         }
     }
 }
