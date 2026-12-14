@@ -559,22 +559,7 @@ fn soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel() {
     let mb_for_setup = Arc::clone(&mailbox_slot);
     let run = common::run_pool(&config, executor, move |engine| {
         // Install minimal `hvc #2; eret` at EL0 synchronous SVC vector `VBAR_EL1 + 0x400`.
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("single-process witness should exit cleanly through production kernel");
 
@@ -681,21 +666,7 @@ fn soft_cpu_runs_root_lifecycle_and_portal_through_production_dispatch() {
     let observed = Arc::new(Mutex::new(None));
     let observed_in_setup = Arc::clone(&observed);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mailbox_slot.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
+        install_hvc2_bridge(engine, &mailbox_slot)?;
         *observed_in_setup.lock().unwrap() = Some(sample_root_publication(engine)?);
         Ok(())
     })
@@ -752,15 +723,16 @@ fn soft_owner_file_grant_fails_loudly_and_never_declines() {
     let _test_guard = lock_soft_carrier_test();
     let elf = build_witness_elf(&[A64_SVC_0], &[]);
     let mailbox_slot = Arc::new(AtomicPtr::new(null_mut()));
-    let executor = ScriptedHvc2Executor {
+    let executor = SequenceHvc2Executor {
         mailbox: Arc::clone(&mailbox_slot),
-        obs: Arc::new(Mutex::new(WitnessObservations::default())),
+        calls: vec![(NR_EXIT_GROUP, [0; 6])],
+        returns: Arc::new(Mutex::new(Vec::new())),
         next_seq: 1,
     };
     let config = SoftSingleProcessConfig::new(&elf, "/grant");
     let outcome = Arc::new(Mutex::new(None));
     let outcome_in_setup = Arc::clone(&outcome);
-    let _ = common::run_pool(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mm = carrick_el1_abi::ReservationMm::new(41).expect("a nonzero mm");
         // SAFETY: the handle is only offered to the backend under test, which
         // must refuse it before using any owner authority.
@@ -786,9 +758,10 @@ fn soft_owner_file_grant_fails_loudly_and_never_declines() {
                 )
             });
         *outcome_in_setup.lock().unwrap() = Some(answer.map_err(|error| error.to_string()));
-        // End the run here: the grant answer is all this witness reads.
-        Err("grant answered".to_owned())
-    });
+        install_hvc2_bridge(engine, &mailbox_slot)
+    })
+    .expect("the root must still enter the pool after grant refusal");
+    assert_eq!(run.exit_code, 0);
     let answer = outcome.lock().unwrap().take().expect("setup ran");
     let error = answer.expect_err("a lazy owner file grant on the soft carrier must fail loudly");
     assert!(
@@ -1060,22 +1033,7 @@ fn soft_single_process_pending_kernel_sigpipe_takes_default_death() {
     let config = SoftSingleProcessConfig::new(&elf, "/sigpipe-default");
     let mb_for_setup = Arc::clone(&mailbox_slot);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("SIGPIPE run should end in signal death through the production kernel");
 
@@ -1135,22 +1093,7 @@ fn soft_single_process_refuses_timer_and_signal_syscalls_with_counted_enosys() {
     let config = SoftSingleProcessConfig::new(&elf, "/refuse-timers-signals");
     let mb_for_setup = Arc::clone(&mailbox_slot);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("single-process run should complete cleanly after counted ENOSYS refusals");
 
@@ -1189,28 +1132,6 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
         };
         (mailbox, exec)
     };
-    let install_stub_and_bind =
-        |engine: &mut carrick_softcpu_aarch64_host::SoftAarch64Engine<SequenceHvc2Executor>,
-         mailbox: &AtomicPtr<Aarch64SyscallMailbox>|
-         -> Result<(), String> {
-            let mut vec_stub = [0u8; 8];
-            vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-            vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-            engine
-                .backend()
-                .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-                .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-            let ptr = engine
-                .backend()
-                .host_ptr(
-                    LINUX_SYSCALL_MAILBOX_BASE,
-                    AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-                )
-                .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-            mailbox.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-            Ok(())
-        };
-
     let entered_barrier = Arc::new(std::sync::Barrier::new(2));
     let release_barrier = Arc::new(std::sync::Barrier::new(2));
     let carrier1_ptr = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1241,7 +1162,7 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
             let (mb2, exec2) = make_exit_executor();
             let cfg2 = SoftSingleProcessConfig::new(elf_for_t2, "/concurrent-second");
             let second_res =
-                common::run_pool(&cfg2, exec2, |engine| install_stub_and_bind(engine, &mb2));
+                common::run_pool(&cfg2, exec2, |engine| install_hvc2_bridge(engine, &mb2));
             let err = match second_res {
                 Err(err) => err,
                 Ok(run) => panic!(
@@ -1269,7 +1190,7 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
         let (mb1, exec1) = make_exit_executor();
         let cfg1 = SoftSingleProcessConfig::new(&elf, "/carrier-one");
         let run1 = common::run_pool(&cfg1, exec1, |engine| {
-            install_stub_and_bind(engine, &mb1)?;
+            install_hvc2_bridge(engine, &mb1)?;
             let ptr = carrick_el1_abi::get_el1_region_host_ptr();
             carrier1_ptr.store(ptr, Ordering::Release);
             entered_barrier.wait();
@@ -1296,7 +1217,7 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
     // Sequential carrier after carrier 1 dropped must acquire the lease and succeed.
     let (mb3, exec3) = make_exit_executor();
     let cfg3 = SoftSingleProcessConfig::new(&elf, "/sequential-third");
-    let run3 = common::run_pool(&cfg3, exec3, |engine| install_stub_and_bind(engine, &mb3))
+    let run3 = common::run_pool(&cfg3, exec3, |engine| install_hvc2_bridge(engine, &mb3))
         .expect("sequential soft carrier after drop must succeed");
     assert_eq!(run3.exit_code, 0);
     assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
@@ -1328,21 +1249,7 @@ fn soft_root_engine_names_its_own_mm_on_every_run_in_one_process() {
         let observed_in_setup = Arc::clone(&observed);
         let config = SoftSingleProcessConfig::new(&elf, path);
         let run = common::run_pool(&config, executor, move |engine| {
-            let mut vec_stub = [0u8; 8];
-            vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-            vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-            engine
-                .backend()
-                .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-                .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-            let ptr = engine
-                .backend()
-                .host_ptr(
-                    LINUX_SYSCALL_MAILBOX_BASE,
-                    AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-                )
-                .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-            mailbox.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
+            install_hvc2_bridge(engine, &mailbox)?;
             let root = sample_root_publication(engine)?.mm_key;
             let snapshot = engine
                 .snapshot_guest_state_for_publication()
@@ -1396,21 +1303,7 @@ fn soft_root_reservation_root_is_admitted_at_its_first_load() {
         let observed_in_setup = Arc::clone(&observed);
         let config = SoftSingleProcessConfig::new(&elf, path);
         let run = common::run_pool(&config, executor, move |engine| {
-            let mut vec_stub = [0u8; 8];
-            vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-            vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-            engine
-                .backend()
-                .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-                .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-            let ptr = engine
-                .backend()
-                .host_ptr(
-                    LINUX_SYSCALL_MAILBOX_BASE,
-                    AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-                )
-                .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-            mailbox.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
+            install_hvc2_bridge(engine, &mailbox)?;
             *observed_in_setup.lock().unwrap() = Some(sample_root_publication(engine)?);
             Ok(())
         })
@@ -1750,22 +1643,7 @@ fn soft_single_process_store_after_mprotect_prot_read_faults_with_segv_accerr() 
     let config = SoftSingleProcessConfig::new(&elf, "/mprotect-readonly-store");
     let mb_for_setup = Arc::clone(&mailbox);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("store to PROT_READ mapping must terminate with lowered SIGSEGV");
 
@@ -1852,22 +1730,7 @@ fn soft_single_process_access_after_munmap_faults_with_segv_maperr() {
     let config = SoftSingleProcessConfig::new(&elf, "/munmap-load-fault");
     let mb_for_setup = Arc::clone(&mailbox);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("load from munmapped mapping must terminate with lowered SIGSEGV");
 
@@ -1911,22 +1774,7 @@ fn soft_sysv_shm_alias_publishes_kernel_frame_inventory() {
     let config = SoftSingleProcessConfig::new(&elf, "/sysv-shm-alias");
     let mb_for_setup = Arc::clone(&mailbox);
     let run = common::run_pool(&config, executor, move |engine| {
-        let mut vec_stub = [0u8; 8];
-        vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
-        vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
-        engine
-            .backend()
-            .write_gpa(LINUX_EL1_VECTORS_BASE + 0x400, &vec_stub)
-            .map_err(|e| format!("install witness EL1 vector stub: {e}"))?;
-        let ptr = engine
-            .backend()
-            .host_ptr(
-                LINUX_SYSCALL_MAILBOX_BASE,
-                AARCH64_SYSCALL_MAILBOX_SIZE as usize,
-            )
-            .ok_or_else(|| "missing stage-2 syscall mailbox host_ptr".to_owned())?;
-        mb_for_setup.store(ptr.cast::<Aarch64SyscallMailbox>(), Ordering::Release);
-        Ok(())
+        install_hvc2_bridge(engine, &mb_for_setup)
     })
     .expect("shmat witness should exit cleanly through production kernel");
 
