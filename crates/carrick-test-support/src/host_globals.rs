@@ -108,12 +108,12 @@ impl HostGlobalsLease {
     pub fn publish_el1_region(&self, region: *const u8) -> PublishedEl1Region<'_> {
         let address = region as usize;
         assert_ne!(address, 0, "a published EL1 region must be mapped");
-        let Some(mapping) = ZeroedPages::retain_at(region) else {
-            panic!(
-                "EL1 region {address:#x} is not the base of a ZeroedPages mapping: \
-                 publish a TestEl1Region, whose mapping the lease can share with readers"
-            );
-        };
+        let mapping = ZeroedPages::retain_at(region);
+        assert!(
+            mapping.is_some(),
+            "EL1 region {address:#x} is not the base of a ZeroedPages mapping: \
+             publish a TestEl1Region, whose mapping the lease can share with readers"
+        );
         let mut published = PUBLISHED_MAPPING
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -122,7 +122,7 @@ impl HostGlobalsLease {
             previous, 0,
             "EL1 region {previous:#x} is still published; drop its publication first"
         );
-        *published = Some((address, Arc::new(mapping)));
+        *published = mapping.map(|pin| (address, Arc::new(pin)));
         carrick_el1_abi::record_el1_region_host_ptr(address);
         drop(published);
         PublishedEl1Region {
