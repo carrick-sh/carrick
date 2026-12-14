@@ -113,7 +113,23 @@ struct HostResidencySnapshot {
     /// The publisher's share of the mapping `table` and the bootstrap
     /// segments of `resolved` point into, when it shares one. Declared last:
     /// it drops after every pointer into the region (carrick#4063).
-    _region_mapping: Option<carrick_el1_abi::El1RegionMappingPin>,
+    region_mapping: Option<carrick_el1_abi::El1RegionMappingPin>,
+}
+
+impl HostResidencySnapshot {
+    /// Whether this snapshot may serve a reader whose sample shared
+    /// `sampled`. A reader handed a share must get a snapshot that holds that
+    /// same share: reusing one resolved from an unshared reading of the same
+    /// address would drop the reader's ownership and leave it reading a
+    /// region nothing keeps mapped (carrick#4064). A reader handed no share
+    /// relies on its publisher's retirement order, so any snapshot serves it.
+    fn holds(&self, sampled: Option<&carrick_el1_abi::El1RegionMappingPin>) -> bool {
+        match (sampled, self.region_mapping.as_ref()) {
+            (None, _) => true,
+            (Some(sampled), Some(held)) => Arc::ptr_eq(sampled, held),
+            (Some(_), None) => false,
+        }
+    }
 }
 
 static HOST_RESIDENCY_CACHE: Mutex<Option<Arc<HostResidencySnapshot>>> = Mutex::new(None);
@@ -270,6 +286,7 @@ pub fn current_host_residency() -> Option<HostResidencyView> {
         let cache = HOST_RESIDENCY_CACHE.lock();
         if let Some(snapshot) = cache.as_ref()
             && snapshot.region_ptr == region_ptr
+            && snapshot.holds(region_mapping.as_ref())
             && snapshot.resolved.extension_count() == extensions
             && core::ptr::eq(snapshot.resolved.table_ptr(), table)
         {
@@ -306,11 +323,12 @@ pub fn current_host_residency() -> Option<HostResidencyView> {
         region_ptr,
         table,
         resolved,
-        _region_mapping: region_mapping,
+        region_mapping,
     });
     let mut cache = HOST_RESIDENCY_CACHE.lock();
     if let Some(existing) = cache.as_ref()
         && existing.region_ptr == region_ptr
+        && existing.holds(snapshot.region_mapping.as_ref())
         && existing.resolved.extension_count() >= snapshot.resolved.extension_count()
         && core::ptr::eq(existing.resolved.table_ptr(), table)
     {
@@ -356,6 +374,60 @@ mod tests {
     use std::cell::RefCell;
 
     static TEST_REGION_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A reader whose sample shares the publication's mapping never reuses a
+    /// snapshot resolved from an unshared reading of the same address: the
+    /// view it gets keeps the region mapped after the fixture is gone
+    /// (#4064 review P0-1, the cache half).
+    #[test]
+    fn a_shared_sample_never_reuses_an_unshared_snapshot_of_its_address() {
+        let _guard = TEST_REGION_LOCK.lock();
+        const MM_KEY: u64 = 0xa5c3_9e17_4064_0001;
+        const VA: u64 = 0x7ffe_4064_0000;
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
+        let mut region = TestEl1Region::zeroed();
+        let region_base = region.as_mut_ptr() as usize;
+        // SAFETY: aligned residency table inside the fixture EL1 region.
+        let table = unsafe {
+            let ptr =
+                (region_base + EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize).cast_mut_residency_ptr();
+            FrameGrantResidencyTable::init_in_place(ptr);
+            &*ptr
+        };
+        let row = FrameGrantResidencyIdentity {
+            mm_key: MM_KEY,
+            semantic_base: VA,
+            physical_ipa: 0x4064_0000,
+            len: GRANT_PAGE_SIZE,
+            mapping_id: 3,
+            frame_id: 5,
+            owner_generation: 7,
+            inventory_revision: 9,
+        };
+        // SAFETY: this test is the table's only guest-side publisher.
+        unsafe { table.guest_view() }
+            .try_publish(row)
+            .expect("publish the row the reader looks up");
+        // A publisher that shares no mapping stores the same address first:
+        // the cache now holds a snapshot that owns nothing.
+        carrick_el1_abi::record_el1_region_host_ptr(region_base);
+        let unshared = current_host_residency().expect("the raw publication resolves");
+        assert!(unshared.snapshot.region_mapping.is_none());
+        drop(unshared);
+        assert!(carrick_el1_abi::clear_el1_region_host_ptr_if(region_base));
+        // The lease publishes that same region with its shared mapping.
+        let publication = lease.publish_el1_region(region_base as *const u8);
+        let view = current_host_residency().expect("the leased publication resolves");
+        drop(publication);
+        drop(region);
+        assert!(
+            carrick_test_support::ZeroedPages::retain_at(region_base as *const u8).is_some(),
+            "the shared sample's view must hold the publication's mapping"
+        );
+        assert!(view.table().lookup(MM_KEY, VA).is_some());
+        drop(view);
+        clear_host_residency_resolver(region_base);
+    }
 
     /// A reader inside the residency table while its fixture withdraws and
     /// drops the region keeps reading mapped memory (#4063).
