@@ -689,7 +689,7 @@ fn host_loaded_sched_yield_behind_needs_host_head_requeues_and_suspends() {
         w.zone.record(own).claim()
     );
     // SAFETY: `own` is queued with no running owner while this test inspects it.
-    let saved_x0 = unsafe { (*w.zone.record(own).ctx_mut()).native.x[0] };
+    let saved_x0 = unsafe { w.zone.record(own).ctx_mut().native.x[0] };
     assert_eq!(
         saved_x0, 0,
         "requeued caller must resume with yield result 0"
@@ -767,7 +767,7 @@ fn switched_in_sched_yield_behind_needs_host_head_requeues_and_suspends() {
         w.zone.record(switched).claim()
     );
     // SAFETY: `switched` is queued with no running owner while this test inspects it.
-    let saved_x0 = unsafe { (*w.zone.record(switched).ctx_mut()).native.x[0] };
+    let saved_x0 = unsafe { w.zone.record(switched).ctx_mut().native.x[0] };
     assert_eq!(
         saved_x0, 0,
         "requeued switched-in caller must resume with 0"

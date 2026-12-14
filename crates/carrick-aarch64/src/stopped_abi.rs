@@ -172,7 +172,7 @@ pub fn entry_binding_fatal(
     ))
 }
 
-/// Queue head summary captured alongside an [`ArmEntryBindingFatal`] so
+/// Queue head summary captured alongside a [`carrick_el1_abi::ArmEntryBindingFatal`] so
 /// post-mortem reports show what was queued behind the stopped CPU.
 #[derive(Clone, Copy, Debug)]
 pub struct StoppedQueueHead {
@@ -184,7 +184,7 @@ pub struct StoppedQueueHead {
 }
 
 /// Complete terminal-only observation of a stopped AArch64 CPU's EL1
-/// entry-binding fatal, extending [`ArmEntryBindingFatal`] with the vector
+/// entry-binding fatal, extending [`carrick_el1_abi::ArmEntryBindingFatal`] with the vector
 /// frame's syscall ordinal (`x8`) and the slot's installed space and queue head.
 #[derive(Clone, Copy, Debug)]
 pub struct StoppedEntryBindingFatal {
@@ -397,11 +397,13 @@ mod tests {
         // Stamp a TrapFrame on slot 0's vector stack with x8 = 124 (sched_yield).
         let frame_va = carrick_el1_abi::el1_slot_frame_va(0);
         let frame_offset = (frame_va - carrick_el1_abi::EL1_REGION_BASE) as usize;
-        let mut frame = carrick_el1_abi::TrapFrame::default();
-        frame.slot = 0;
+        let mut frame = carrick_el1_abi::TrapFrame {
+            slot: 0,
+            elr: 0x8800_1234,
+            esr: 0x5600_0000,
+            ..carrick_el1_abi::TrapFrame::default()
+        };
         frame.x[8] = 124;
-        frame.elr = 0x8800_1234;
-        frame.esr = 0x5600_0000;
         // SAFETY: aligned TrapFrame slot on CPU 0's EL1 stack.
         unsafe {
             ptr.add(frame_offset)
