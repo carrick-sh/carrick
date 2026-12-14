@@ -148,6 +148,11 @@ fn x5_clone_on_an_unstamped_carrier_is_eagain() {
 }
 
 #[test]
+fn x5_exit_refuses_a_release_proof_from_an_earlier_incarnation() {
+    lifecycle::x5_exit_refuses_a_release_proof_from_an_earlier_incarnation();
+}
+
+#[test]
 fn x5_exit_requeued_after_wake_wakes_once() {
     lifecycle::x5_exit_requeued_after_wake_wakes_once();
 }
