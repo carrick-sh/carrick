@@ -1626,11 +1626,11 @@ impl CarrierWaitService {
     /// Cancel the next enrolment's own registration with `cause`, through
     /// the production cancellation, immediately before it enrols: the
     /// deterministic form of a cancellation inside the seat handoff window.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn cancel_next_enroll_for_test(&self, cause: CancellationCause) {
         *self.inner.cancel_next_enroll.lock() = Some(cause);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fail_next_enroll_for_test(&self) {
         self.inner.fail_next_enroll.store(true, Ordering::Release);
     }
