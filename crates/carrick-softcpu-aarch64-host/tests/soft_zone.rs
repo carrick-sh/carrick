@@ -1382,14 +1382,16 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     };
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
+    let mut census = None;
     let run_res = common::run_pool(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
-        move |engine| {
+        |engine| {
             let retained = engine
                 .vm()
                 .retained_metadata()
                 .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+            census = Some(retained.clone());
             *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
                 let deadline = Instant::now() + PARK_DEADLINE;
                 while retained.el1_counters().served[usize::from(NR_GETPID)].load(Ordering::Acquire)
@@ -1414,7 +1416,23 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     );
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
-    let run = run_res.expect("spinning root must exit after host SIGTERM handler");
+    let run = run_res.unwrap_or_else(|error| {
+        let observed = census.map(|metadata| {
+            let counts = metadata.el1_counters();
+            let getpid = usize::from(NR_GETPID);
+            let queue = metadata.signal_ingress();
+            (
+                counts.served[getpid].load(Ordering::Acquire),
+                counts.forwarded[getpid].load(Ordering::Acquire),
+                queue.drain_generation(),
+                queue.is_empty(),
+                counts.irq_taken.each_ref().map(|irq| irq.load(Ordering::Acquire)),
+            )
+        });
+        panic!(
+            "spinning root must exit after host SIGTERM handler: {error};              (getpid served, forwarded, signal drains, empty, IRQs) = {observed:?}"
+        );
+    });
     carrick_signal_linux::clear_proc_pending();
     carrick_signal_linux::clear_thread_pending();
     assert_eq!(run.terminating_fault, None);

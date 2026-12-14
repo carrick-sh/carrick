@@ -36,6 +36,12 @@ fi
 witness=(cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone -- --ignored
     --nocapture --exact soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root)
 
+# L9a-2 also drives the original EL0 spin beside the ring-bound loop.
+if [[ ${CHECK_EL0_SPIN:-0} == 1 ]]; then
+    witness=(cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone -- --ignored
+        --nocapture soft_zone_host_sigterm_)
+fi
+
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
 cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone --no-run \
     > "$logs/build.log" 2>&1 || { echo "build failed (see $logs/build.log)"; tail -40 "$logs/build.log"; exit 1; }
@@ -65,7 +71,7 @@ for i in $(seq 1 "$runs"); do
     fi
     events=$(grep -h 'window events' "$log" || echo 'no window-events line')
     echo "run $i: $verdict $events"
-    [ "$verdict" = pass ] || grep -h -E 'panicked at|assertion|left:|right:' "$log" | head -6 || true
+    [ "$verdict" = pass ] || grep -h -E 'panicked at|spinning root must exit|assertion|left:|right:' "$log" | head -6 || true
 done
 echo "population under load: runs=$runs ok=$ok failed=$failed"
 echo "carrying publish (site, pre-window predicate input) tally:"
