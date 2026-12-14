@@ -149,6 +149,14 @@ enum ReceiptProbe {
     /// Give the task up after the first forward's receipt is issued, load
     /// it again, and complete the retained receipt before any entry.
     RetainedAcrossReload,
+    /// Like `HeldAcrossEntry`, but first ask the seat to serve the held
+    /// receipt as a retained forward at the following stop.
+    RetainedServiceHeldAcrossEntry,
+    /// Fail the first forward's service, then capture the same stop again.
+    FailedCapture,
+    /// Hold the first forward's receipt across an entry, capture the second
+    /// forward's, give the task up and load it again, then complete both.
+    ReloadDischargesOne,
 }
 
 /// What the probed seat answered.
@@ -160,6 +168,13 @@ struct ReceiptProbeResult {
     stale: Option<Option<String>>,
     /// The reloaded seat's capture refusal, and whether its service ran.
     reloaded: Option<(Option<String>, bool)>,
+    /// The held receipt's retained-service refusal, and whether it served.
+    retained_stale: Option<(Option<String>, bool)>,
+    /// The failed capture's error, the recapture's refusal, and how many
+    /// services ran on the stop.
+    failed: Option<(Option<String>, Option<String>, u32)>,
+    /// The second completion's refusal on one load.
+    spent_load: Option<Option<String>>,
 }
 
 thread_local! {
@@ -323,11 +338,27 @@ fn drive(
     .map_err(|error| format!("setup: stdio readiness {error}"))?;
     let mut receipt_probe = RECEIPT_PROBE.with(|cell| cell.get());
     let mut held_receipt = None;
+    let mut double_held = None;
     for _ in 0..MAX_EXITS {
         let stopped = lease
             .fixture_run_loaded(task)
             .map_err(|error| format!("run: {error}"))?;
-        if let Some((held, value)) = held_receipt.take() {
+        if let Some((held, value, serve_first)) = held_receipt.take() {
+            if serve_first {
+                // The seat must refuse to serve a receipt its stop no
+                // longer admits, before the service runs.
+                let mut served = false;
+                let refusal = lease
+                    .with_retained_forward(task, &held, |_| {
+                        served = true;
+                        Ok(())
+                    })
+                    .err()
+                    .map(|error| error.to_string());
+                RECEIPT_PROBE_RESULT.with(|result| {
+                    result.borrow_mut().retained_stale = Some((refusal, served));
+                });
+            }
             // The guest ran since this receipt's stop: the seat must refuse
             // it without a frame write, and still serve the stop it holds.
             let stale = lease
@@ -359,6 +390,33 @@ fn drive(
                 result.borrow_mut().reloaded = Some((refusal, served));
             });
             // The unserved stop's crossing is gone with its authority.
+            return Ok(());
+        }
+        if matches!(stopped.exit, CarrierRunExit::SyscallTrap)
+            && matches!(receipt_probe, Some(ReceiptProbe::FailedCapture))
+        {
+            let mut services = 0u32;
+            let failure = lease
+                .capture_forward(task, |_, _| -> Result<(), carrick_hal::TrapError> {
+                    services += 1;
+                    Err(carrick_x86_cpl0_host::cpl0_boot::fail(
+                        "injected service failure",
+                    ))
+                })
+                .err()
+                .map(|error| error.to_string());
+            let refusal = lease
+                .capture_forward(task, |_, _| {
+                    services += 1;
+                    Ok(())
+                })
+                .map(|((), _receipt)| ())
+                .err()
+                .map(|error| error.to_string());
+            RECEIPT_PROBE_RESULT.with(|result| {
+                result.borrow_mut().failed = Some((failure, refusal, services));
+            });
+            // The failed service spent the stop; its frame stays unanswered.
             return Ok(());
         }
         match stopped.exit {
@@ -468,6 +526,29 @@ fn drive(
                     })
                     .map_err(|error| format!("forward capture: {error}"))?;
                 let (number, value) = value?;
+                if let Some(stale) = double_held.take() {
+                    let saved = lease
+                        .cpu_mut()
+                        .save_and_detach(task)
+                        .map_err(|error| format!("probe detach: {error}"))?;
+                    lease
+                        .cpu_mut()
+                        .load(saved)
+                        .map_err(|error| format!("probe reload: {error}"))?;
+                    lease
+                        .complete_forward(task, token, value)
+                        .map_err(|error| format!("forward completion: {error}"))?;
+                    let refusal = lease
+                        .complete_forward(task, stale, STALE_COMPLETION_VALUE)
+                        .err()
+                        .map(|error| error.to_string());
+                    RECEIPT_PROBE_RESULT.with(|result| {
+                        result.borrow_mut().spent_load = Some(refusal);
+                    });
+                    run.exits
+                        .push(format!("forward {number:#x}={value} reloaded"));
+                    continue;
+                }
                 match receipt_probe.take() {
                     Some(ReceiptProbe::RepeatCapture) => {
                         let mut served_again = false;
@@ -483,9 +564,22 @@ fn drive(
                         });
                     }
                     Some(ReceiptProbe::HeldAcrossEntry) => {
-                        held_receipt = Some((token, STALE_COMPLETION_VALUE));
+                        held_receipt = Some((token, STALE_COMPLETION_VALUE, false));
                         run.exits.push(format!("forward {number:#x} held"));
                         continue;
+                    }
+                    Some(ReceiptProbe::RetainedServiceHeldAcrossEntry) => {
+                        held_receipt = Some((token, STALE_COMPLETION_VALUE, true));
+                        run.exits.push(format!("forward {number:#x} held"));
+                        continue;
+                    }
+                    Some(ReceiptProbe::ReloadDischargesOne) => {
+                        double_held = Some(token);
+                        run.exits.push(format!("forward {number:#x} held"));
+                        continue;
+                    }
+                    Some(ReceiptProbe::FailedCapture) => {
+                        return Err("the failed-capture probe runs before capture".to_owned());
                     }
                     Some(ReceiptProbe::RetainedAcrossReload) => {
                         let saved = lease
@@ -684,6 +778,84 @@ fn production_retained_receipt_completes_on_its_reloaded_seat_on_soft_cpu() {
         "{}",
         run.summary()
     );
+    assert_eq!(run.stdout, b"ab", "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
+
+/// A retained forward is served only on a receipt its seat still admits
+/// (#4049 review P0-1): a receipt held across a guest entry of its own seat
+/// is refused by `with_retained_forward` before its service runs. The
+/// refusal spends nothing: `complete_forward` still refuses it as stale, the
+/// current stop completes, and the run ends as the control does.
+#[test]
+fn production_retained_forward_refuses_a_receipt_held_across_entry_on_soft_cpu() {
+    let (run, probe) = run_with_receipt_probe(
+        &static_elf(TWO_WRITES),
+        ReceiptProbe::RetainedServiceHeldAcrossEntry,
+    );
+    println!(
+        "[production, retained service of a held receipt] {}",
+        run.summary()
+    );
+    let (refusal, served) = probe
+        .retained_stale
+        .expect("the held receipt was offered for retained service");
+    let refusal = refusal.expect("a receipt held across an entry serves nothing");
+    assert!(
+        refusal.contains("is stale"),
+        "refused as stale, not for another reason: {refusal}"
+    );
+    assert!(!served, "a refused retained forward runs no service");
+    let stale = probe
+        .stale
+        .expect("the held receipt was completed at the next stop")
+        .expect("the held receipt stays stale");
+    assert!(stale.contains("is stale"), "{stale}");
+    assert!(run.failure.is_none(), "{}", run.summary());
+    assert_eq!(run.stdout, b"ab", "{}", run.summary());
+    assert_eq!(run.exit, Some(0), "{}", run.summary());
+}
+
+/// A stop's crossing authority moves into its receipt before any service
+/// (#4049 review P0-2): a capture whose service fails has spent its stop,
+/// so a second capture of the same stop is refused without running its
+/// service. Nothing was served twice, or at all.
+#[test]
+fn production_failed_capture_spends_its_stop_on_soft_cpu() {
+    let (run, probe) = run_with_receipt_probe(&static_elf(TWO_WRITES), ReceiptProbe::FailedCapture);
+    println!("[production, failed capture] {}", run.summary());
+    assert!(run.failure.is_none(), "{}", run.summary());
+    let (failure, refusal, services) = probe.failed.expect("the first forward was probed");
+    let failure = failure.expect("the service failure surfaces");
+    assert!(failure.contains("injected service failure"), "{failure}");
+    let refusal = refusal.expect("a stop whose service ran issues no second receipt");
+    assert!(
+        refusal.contains("already issued its receipt"),
+        "refused for the spent stop, not another reason: {refusal}"
+    );
+    assert_eq!(services, 1, "the stop was served exactly once");
+    assert_eq!(run.stdout, b"", "nothing was served: {}", run.summary());
+}
+
+/// One load completes at most one parked crossing (#4049 review P0-3): the
+/// seat holds the first forward's receipt across an entry, issues the
+/// second's, gives the task up and loads it again. The current receipt
+/// completes, the stale one is refused before its frame write, and the run
+/// ends with its exact output.
+#[test]
+fn production_reloaded_seat_discharges_one_receipt_on_soft_cpu() {
+    let (run, probe) =
+        run_with_receipt_probe(&static_elf(TWO_WRITES), ReceiptProbe::ReloadDischargesOne);
+    println!("[production, two receipts on one load] {}", run.summary());
+    let refusal = probe
+        .spent_load
+        .expect("both receipts were completed on one load")
+        .expect("one load completes one parked crossing");
+    assert!(
+        refusal.contains("already completed its crossing"),
+        "refused for the spent load, not another reason: {refusal}"
+    );
+    assert!(run.failure.is_none(), "{}", run.summary());
     assert_eq!(run.stdout, b"ab", "{}", run.summary());
     assert_eq!(run.exit, Some(0), "{}", run.summary());
 }
