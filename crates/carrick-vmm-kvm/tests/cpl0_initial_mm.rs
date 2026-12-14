@@ -6682,6 +6682,16 @@ fn loaded_lane_child_syscall_trap_hands_task_back_to_host_and_delivers_stdout() 
         0,
         "affinity 1 must route the child's SyscallTrap through the loaded lane on CPU 0"
     );
+    // #4057: the one doorbell arm counts a host file served on an idle peer
+    // seat only; this child's write was served on the loaded seat.
+    assert_eq!(
+        outcome
+            .physical
+            .idle_peer_host_file_witness()
+            .expect("idle peer host-file witness"),
+        0,
+        "a loaded seat's host file must not count as an idle peer's"
+    );
 }
 
 /// #2635: when root affinity is 1 (CPU 0 only), a forked child that execs a
