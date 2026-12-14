@@ -1872,7 +1872,7 @@ impl SoftA64ExitService {
                         carrick_observability::compat::SyscallArgs([0; 6]),
                     );
                     let decision = match settle_dispatched(
-                        outcome,
+                        outcome.into(),
                         HostContextCrossing::Owner { may_park: false },
                         frame.number,
                         ForwardRequest::<SoftA64NoReadiness>::Syscall(request),

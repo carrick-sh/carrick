@@ -738,7 +738,7 @@ mod tests {
                 .unwrap();
             let outcome = crate::vcpu_loop::zone::owner_wait_interruption(&result.completion)
                 .expect("a signal wake must complete the original call before handler delivery");
-            let carrick_kernel::dispatch::DispatchOutcome::Errno { errno } = outcome else {
+            let crate::vcpu_loop::zone::IpcCompletion::Errno(errno) = outcome else {
                 panic!("interrupted owner wait must return EINTR");
             };
             assert_eq!(errno, carrick_abi::LINUX_EINTR);

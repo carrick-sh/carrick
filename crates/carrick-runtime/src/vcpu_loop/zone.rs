@@ -308,7 +308,7 @@ fn apply_zone_exit(
 
 pub(super) fn owner_wait_interruption(
     completion: &carrick_kernel::kernel::continuation::ContinuationCompletion,
-) -> Option<DispatchOutcome> {
+) -> Option<IpcCompletion> {
     // A producer notification is not a guest result. A signal interruption
     // must, however, complete the original syscall before entering a handler.
     // service_outcome preserves any committed read prefix and derives restart
@@ -317,7 +317,7 @@ pub(super) fn owner_wait_interruption(
         carrick_kernel::kernel::continuation::ContinuationCompletion::Errno(errno)
             if *errno == carrick_abi::LINUX_EINTR =>
         {
-            Some(DispatchOutcome::Errno { errno: *errno })
+            Some(IpcCompletion::Errno(*errno))
         }
         _ => None,
     }
@@ -1583,7 +1583,7 @@ where
             }
         };
         let reserved_signum = result.reserved_signal().map(|signal| signal.signum());
-        let interruption = owner_wait_interruption(&result.completion);
+        let interruption = owner_wait_interruption(&result.completion).map(DispatchOutcome::from);
         let reserved = result.take_reserved_signal();
         // The restored CPU still owns the pending syscall's EL1 trap frame.
         // Carry the reservation to common completion, which publishes the
@@ -1863,8 +1863,8 @@ use host_ipc::ObjectWaitSnapshot;
 /// What the host does with an EL1 handback frame, decided at the syscall
 /// boundary (the frame's `x0`/`x8` already restored to the original call).
 pub(super) enum IpcHandbackRoute {
-    /// The call is complete with this outcome (SIGPIPE already marked).
-    Complete(DispatchOutcome),
+    /// The call is complete with this result (SIGPIPE already marked).
+    Complete(IpcCompletion),
     /// The call took no effect: dispatch the original call on the host path.
     /// A timed epoll wait's timeout argument (`x3`) was already rewritten
     /// to what is left of its deadline ([`restart_with_remaining`]).
@@ -1899,6 +1899,44 @@ fn ipc_error(what: &str, error: impl std::fmt::Debug) -> RuntimeError {
     RuntimeError::Configuration(format!("IPC {what}: {error:?}"))
 }
 
+/// How a finished IPC call (or an interrupted owner wait) completes the
+/// original syscall: a value or an errno, and nothing else. The host's IPC
+/// step writes exactly this to the guest's result register, so a blocking,
+/// owner-memory or terminal outcome can never be reported as a result
+/// (#4000: `complete_ipc_el0` used to map every other outcome to `0`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IpcCompletion {
+    Returned(i64),
+    Errno(LinuxErrno),
+}
+
+impl IpcCompletion {
+    /// Decode a guest return word: a Linux errno range value is an errno.
+    pub(crate) fn from_guest_retval(result: i64) -> Self {
+        match LinuxErrno::from_guest_retval(result) {
+            Some(errno) => Self::Errno(errno),
+            None => Self::Returned(result),
+        }
+    }
+
+    /// The word the guest's result register receives.
+    pub(crate) fn guest_retval(self) -> i64 {
+        match self {
+            Self::Returned(value) => value,
+            Self::Errno(errno) => errno.guest_retval(),
+        }
+    }
+}
+
+impl From<IpcCompletion> for DispatchOutcome {
+    fn from(completion: IpcCompletion) -> Self {
+        match completion {
+            IpcCompletion::Returned(value) => DispatchOutcome::Returned { value },
+            IpcCompletion::Errno(errno) => DispatchOutcome::Errno { errno },
+        }
+    }
+}
+
 /// Map a completed host IPC outcome onto the syscall result, marking
 /// SIGPIPE for the calling thread when owed (unless ignored).
 fn ipc_complete(
@@ -1907,18 +1945,11 @@ fn ipc_complete(
     tid: ThreadId,
     result: i64,
     sigpipe: bool,
-) -> DispatchOutcome {
+) -> IpcCompletion {
     if sigpipe && !dispatcher.signal_is_ignored(context, carrick_abi::LINUX_SIGPIPE) {
         dispatcher.mark_signal_pending(context, tid, carrick_abi::LINUX_SIGPIPE);
     }
-    ipc_result(result)
-}
-
-fn ipc_result(result: i64) -> DispatchOutcome {
-    match LinuxErrno::from_guest_retval(result) {
-        Some(errno) => DispatchOutcome::Errno { errno },
-        None => DispatchOutcome::Returned { value: result },
-    }
+    IpcCompletion::from_guest_retval(result)
 }
 
 fn ipc_complete_for_owner(
@@ -1928,7 +1959,7 @@ fn ipc_complete_for_owner(
     result: i64,
     sigpipe: bool,
     producer: &mut super::signal_ingress_producer::HostSignalIngressProducer,
-) -> Result<DispatchOutcome, RuntimeError> {
+) -> Result<IpcCompletion, RuntimeError> {
     if sigpipe && super::signal_ingress_producer::HostIngressTarget::from_context(context).is_some()
     {
         producer
@@ -1939,7 +1970,7 @@ fn ipc_complete_for_owner(
             .map_err(|error| {
                 RuntimeError::Configuration(format!("native SIGPIPE ingress: {error:?}"))
             })?;
-        return Ok(ipc_result(result));
+        return Ok(IpcCompletion::from_guest_retval(result));
     }
     Ok(ipc_complete(dispatcher, context, tid, result, sigpipe))
 }
@@ -2124,7 +2155,7 @@ impl<E: ThreadedEngine + 'static> ThreadRuntimeState<E> {
             pending,
             &mut self.external_signals,
         )? {
-            IpcHandbackRoute::Complete(outcome) => Ok(outcome),
+            IpcHandbackRoute::Complete(outcome) => Ok(outcome.into()),
             IpcHandbackRoute::Park(park) => {
                 self.pending_ipc_park = Some(park);
                 Ok(DispatchOutcome::Returned { value: 0 })
@@ -2162,7 +2193,7 @@ pub(super) enum IpcParkDriveOutcome {
         deadline: Option<u64>,
         request: SyscallRequest,
     },
-    Complete(DispatchOutcome),
+    Complete(IpcCompletion),
     OwnerMemory {
         pending: host_ipc::RetainedIpcOperation,
         outcome: DispatchOutcome,
@@ -2174,7 +2205,7 @@ pub(super) enum IpcParkDriveOutcome {
 /// completion origin (`NativeOwnerWaitOrigin::HostTrap` vs `HostEl0`).
 pub(super) enum IpcDriveOutcome {
     Complete {
-        outcome: DispatchOutcome,
+        outcome: IpcCompletion,
         origin: carrick_hal::threaded::NativeOwnerWaitOrigin,
     },
     Restart,
@@ -2210,13 +2241,9 @@ pub(super) enum IpcDriveOutcome {
 /// write `x0` and advance `PC += 4`.
 pub(super) fn complete_ipc_el0<E: ThreadedEngine>(
     engine: &mut E,
-    outcome: DispatchOutcome,
+    outcome: IpcCompletion,
 ) -> Result<i64, RuntimeError> {
-    let value = match outcome {
-        DispatchOutcome::Errno { errno } => errno.guest_retval(),
-        DispatchOutcome::Returned { value } => value,
-        _ => 0,
-    };
+    let value = outcome.guest_retval();
     let pc = engine.current_pc()?;
     engine
         .set_reg(carrick_hal::Reg::X(0), value as u64)
@@ -3064,7 +3091,7 @@ where
                 if matches!(exit, ZoneExit::El0) {
                     self.state.ipc_user_return = Some(request);
                 }
-                self.route_outcome(engine, control, frame, outcome)
+                self.route_outcome(engine, control, frame, outcome.into())
             }
             IpcParkDriveOutcome::OwnerMemory { pending, outcome } => {
                 if matches!(exit, ZoneExit::El0) {
@@ -3150,7 +3177,7 @@ where
                         if origin == carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 {
                             self.state.ipc_user_return = Some(request);
                         }
-                        self.route_outcome(engine, control, frame, outcome)
+                        self.route_outcome(engine, control, frame, outcome.into())
                             .map(Some)
                     }
                     IpcDriveOutcome::Restart => Ok(None),
@@ -3491,7 +3518,7 @@ mod ipc_tests {
         let (dispatcher, context, tid) = dispatcher_and_context();
         assert_eq!(
             ipc_complete(&dispatcher, &context, tid, 65536, true),
-            DispatchOutcome::Returned { value: 65536 }
+            IpcCompletion::Returned(65536)
         );
         assert!(sigpipe_pending(&context), "SIGPIPE after a partial write");
         context
@@ -3500,9 +3527,7 @@ mod ipc_tests {
         let epipe = carrick_abi::LINUX_EPIPE.guest_retval();
         assert_eq!(
             ipc_complete(&dispatcher, &context, tid, epipe, false),
-            DispatchOutcome::Errno {
-                errno: carrick_abi::LINUX_EPIPE
-            }
+            IpcCompletion::Errno(carrick_abi::LINUX_EPIPE)
         );
         assert!(!sigpipe_pending(&context), "no SIGPIPE unless requested");
         let mut ign = carrick_abi::LinuxSigaction::empty();
@@ -3542,9 +3567,7 @@ mod ipc_tests {
                 &mut producer,
             )
             .unwrap(),
-            DispatchOutcome::Errno {
-                errno: carrick_abi::LINUX_EPIPE
-            }
+            IpcCompletion::Errno(carrick_abi::LINUX_EPIPE)
         );
         let pending = control.take_in_zone_standard_signals();
         let sigpipe = carrick_personality_linux::signal::policy::Signal::PIPE;
@@ -3915,7 +3938,7 @@ mod ipc_tests {
             match driven {
                 IpcDriveOutcome::Complete { outcome, origin } => {
                     assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
-                    assert_eq!(outcome, DispatchOutcome::Returned { value: 6 });
+                    assert_eq!(outcome, IpcCompletion::Returned(6));
                 }
                 other => panic!(
                     "expected HostTrap Complete after supply, got {:?}",
@@ -4202,7 +4225,7 @@ mod ipc_tests {
             assert!(matches!(
                 completed,
                 IpcDriveOutcome::Complete {
-                    outcome: DispatchOutcome::Returned { value: 6 },
+                    outcome: IpcCompletion::Returned(6),
                     origin: NativeOwnerWaitOrigin::HostTrap,
                 }
             ));
@@ -4249,7 +4272,7 @@ mod ipc_tests {
             assert!(matches!(
                 raced,
                 IpcDriveOutcome::Complete {
-                    outcome: DispatchOutcome::Returned { value: 6 },
+                    outcome: IpcCompletion::Returned(6),
                     origin: NativeOwnerWaitOrigin::HostTrap,
                 }
             ));
@@ -4345,7 +4368,7 @@ mod ipc_tests {
             assert!(matches!(
                 done_c,
                 IpcDriveOutcome::Complete {
-                    outcome: DispatchOutcome::Returned { value: 6 },
+                    outcome: IpcCompletion::Returned(6),
                     origin: NativeOwnerWaitOrigin::HostTrap,
                 }
             ));
