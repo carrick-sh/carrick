@@ -13,11 +13,42 @@
 //! it. A test that holds no lease cannot publish, and two tests that publish
 //! cannot overlap. Each test binary links its own copy of this lock.
 
+//!
+//! The lease orders publishers; it does not stop a test that holds no lease
+//! from driving production code that reads the word. Such a reader can still
+//! be inside another test's region when that test withdraws and drops it
+//! (#4063). So a publication also shares ownership of its mapping: the lease
+//! installs this module's sampler (`carrick_el1_abi::sample_el1_region_host`),
+//! which reads the word and the publication's [`ZeroedPagesPin`] under one
+//! lock, and a withdrawal clears both under that lock. A reader that keeps
+//! the sample keeps the region mapped after the fixture is gone, and a reader
+//! that samples after the withdrawal finds no region.
+
+use carrick_el1_abi::{El1RegionHostSample, El1RegionMappingPin};
+use carrick_zeroed_pages::{ZeroedPages, ZeroedPagesPin};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 static HOST_GLOBALS: Mutex<()> = Mutex::new(());
+
+/// The mapping ownership of the publication made through a lease, keyed by
+/// its address. Every store and clear of the word a lease makes happens
+/// under this lock, and so does every sample.
+static PUBLISHED_MAPPING: Mutex<Option<(usize, Arc<ZeroedPagesPin>)>> = Mutex::new(None);
+
+/// Read the word and the publication's mapping ownership in one step.
+fn sample_published_region() -> El1RegionHostSample {
+    let published = PUBLISHED_MAPPING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let ptr = carrick_el1_abi::get_el1_region_host_ptr();
+    let mapping = published
+        .as_ref()
+        .filter(|(address, _)| *address == ptr)
+        .map(|(_, pin)| Arc::clone(pin) as El1RegionMappingPin);
+    El1RegionHostSample { ptr, mapping }
+}
 
 std::thread_local! {
     /// This thread's hold on [`HOST_GLOBALS`] and how many leases share it.
@@ -43,6 +74,7 @@ impl HostGlobalsLease {
     /// Wait for every other thread's leases to drop.
     pub fn acquire() -> Self {
         if LEASES.get() == 0 {
+            carrick_el1_abi::install_el1_region_host_sampler(sample_published_region);
             let guard = HOST_GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
             let leaked = carrick_el1_abi::get_el1_region_host_ptr();
             assert_eq!(
@@ -60,15 +92,26 @@ impl HostGlobalsLease {
     /// Publish `region` as this process's EL1 region while the returned
     /// publication lives. `region` must address `EL1_REGION_SIZE` bytes that
     /// outlive the publication; readers dereference it.
+    ///
+    /// When `region` is the base of a [`ZeroedPages`] mapping (a
+    /// [`crate::TestEl1Region`], say), the publication shares that mapping's
+    /// ownership with every reader that samples it, so a reader still inside
+    /// the region when the fixture drops it reads mapped memory.
     pub fn publish_el1_region(&self, region: *const u8) -> PublishedEl1Region<'_> {
         let address = region as usize;
         assert_ne!(address, 0, "a published EL1 region must be mapped");
+        let mapping = ZeroedPages::retain_at(region).map(Arc::new);
+        let mut published = PUBLISHED_MAPPING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let previous = carrick_el1_abi::get_el1_region_host_ptr();
         assert_eq!(
             previous, 0,
             "EL1 region {previous:#x} is still published; drop its publication first"
         );
+        *published = mapping.map(|pin| (address, pin));
         carrick_el1_abi::record_el1_region_host_ptr(address);
+        drop(published);
         PublishedEl1Region {
             address,
             _lease: PhantomData,
@@ -128,12 +171,97 @@ impl PublishedEl1Region<'_> {
 
 impl Drop for PublishedEl1Region<'_> {
     fn drop(&mut self) {
+        // Clear the word and the shared ownership in one step against every
+        // sample; the publication's own share drops after the lock.
+        let mut published = PUBLISHED_MAPPING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let withdrawn = carrick_el1_abi::clear_el1_region_host_ptr_if(self.address);
+        let share = if published
+            .as_ref()
+            .is_some_and(|(address, _)| *address == self.address)
+        {
+            published.take()
+        } else {
+            None
+        };
+        drop(published);
+        drop(share);
         assert!(
             withdrawn || std::thread::panicking(),
             "EL1 region {:#x} was replaced while leased: {:#x} is published",
             self.address,
             carrick_el1_abi::get_el1_region_host_ptr()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TestEl1Region;
+
+    /// A sample of a fixture publication carries the fixture's mapping, and
+    /// the withdrawal ends both the address and the ownership for new samples
+    /// while an earlier sample keeps the bytes mapped (#4063).
+    #[test]
+    fn a_sample_shares_the_published_mapping_until_it_drops() {
+        let lease = HostGlobalsLease::acquire();
+        let mut region = TestEl1Region::zeroed();
+        let base = region.as_mut_ptr();
+        const MARK: usize = 0x07ff_f123;
+        // SAFETY: inside the exclusively owned region.
+        unsafe { base.add(MARK).write(0xC3) };
+        let publication = lease.publish_el1_region(base);
+        let held = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(held.ptr, base as usize);
+        let held_mapping = held
+            .mapping
+            .expect("a fixture publication shares its mapping");
+        drop(publication);
+        let after = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(after.ptr, 0);
+        assert!(after.mapping.is_none());
+        drop(region);
+        // SAFETY: `held_mapping` keeps the withdrawn region mapped.
+        assert_eq!(unsafe { base.add(MARK).read() }, 0xC3);
+        assert!(ZeroedPages::retain_at(base).is_some());
+        drop(held_mapping);
+        assert!(
+            ZeroedPages::retain_at(base).is_none(),
+            "the last sample dropped, so the fixture's range is gone"
+        );
+    }
+
+    /// A region the lease cannot own (not a `ZeroedPages` base) is published
+    /// as before, with no ownership to share, and a later fixture publication
+    /// never inherits an earlier one's ownership.
+    #[test]
+    fn a_foreign_region_is_published_without_ownership() {
+        let lease = HostGlobalsLease::acquire();
+        let owned = TestEl1Region::zeroed();
+        drop(lease.publish_el1_region(owned.as_ptr()));
+        let foreign = vec![0u8; 4096].into_boxed_slice();
+        let publication = lease.publish_el1_region(foreign.as_ptr());
+        let sample = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(sample.ptr, foreign.as_ptr() as usize);
+        assert!(sample.mapping.is_none());
+        drop(publication);
+        assert_eq!(carrick_el1_abi::sample_el1_region_host().ptr, 0);
+    }
+
+    /// A second publisher kind cannot replace the lease's sampler: its
+    /// withdrawals would not be ordered against the lease's samples.
+    #[test]
+    #[should_panic(expected = "a different EL1 region host sampler is already installed")]
+    fn a_different_sampler_is_refused() {
+        fn other() -> El1RegionHostSample {
+            El1RegionHostSample {
+                ptr: 0,
+                mapping: None,
+            }
+        }
+        drop(HostGlobalsLease::acquire());
+        carrick_el1_abi::install_el1_region_host_sampler(other);
     }
 }
