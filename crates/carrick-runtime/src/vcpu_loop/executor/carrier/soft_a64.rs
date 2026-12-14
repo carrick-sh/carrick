@@ -66,6 +66,32 @@ use carrick_kernel::kernel::{Scheduler, SubmissionAuthority};
 /// The soft carrier's one seat (s3b-plan 2.4).
 pub(crate) const SOFT_A64_SEAT_SLOT: usize = 0;
 
+mod stop_seal {
+    /// Constructible only in the soft A64 carrier module: its stop authority.
+    pub struct SoftA64StopSeal(pub(super) ());
+}
+use stop_seal::SoftA64StopSeal;
+const SOFT_A64_STOP_SEAL: SoftA64StopSeal = SoftA64StopSeal(());
+
+/// The soft A64 leaf of the stop envelope (#4053 L4c). Its crossing is the
+/// syscall a stopped engine surfaced and still owes a return; only this
+/// module holds the seal that issues or discharges its receipts.
+pub(crate) struct SoftA64Leaf;
+
+impl carrick_hal::carrier::stop::IsaLeaf for SoftA64Leaf {
+    type Seal = SoftA64StopSeal;
+    type Crossing = SoftA64Crossing;
+}
+
+type SoftA64StopIssuer = carrick_hal::carrier::stop::StopIssuer<SoftA64Leaf>;
+
+/// The crossing of one stopped forward on the soft seat: the native number
+/// of the syscall the engine surfaced and still owes a return.
+#[derive(Debug)]
+pub(crate) struct SoftA64Crossing {
+    number: u64,
+}
+
 /// The soft A64 vCPU a seat enters.
 pub(crate) type SoftA64Cpu = carrick_softcpu_aarch64_host::SoftAarch64Vcpu<HostBlockRunner>;
 
@@ -250,6 +276,7 @@ impl CarrierSeatFactory for SoftA64SeatFactory {
             loaded: None,
             loaded_thread: None,
             idle_parked: false,
+            stops: SoftA64StopIssuer::new(),
         })
     }
 }
@@ -270,6 +297,8 @@ pub(crate) struct SoftA64Seat {
     /// into a zone wait and releases the seat
     /// ([`SoftA64ExitService::service_parked`]).
     idle_parked: bool,
+    /// This seat's stop epochs and the one crossing receipt each may issue.
+    stops: SoftA64StopIssuer,
 }
 
 impl Drop for SoftA64Seat {
@@ -338,6 +367,59 @@ impl SoftA64Seat {
         }
     }
 
+    /// A real guest entry returned: publish its stop, crossing unissued.
+    fn publish_stop(&mut self) -> Result<(), TrapError> {
+        self.stops
+            .publish_stop(&SOFT_A64_STOP_SEAL)
+            .map(|_| ())
+            .map_err(|_| TrapError::Hypervisor("soft A64 seat stop epochs exhausted".into()))
+    }
+
+    /// A task image was loaded: no stop of this seat is current until the
+    /// guest runs again.
+    fn publish_load(&mut self) {
+        self.stops.publish_load(&SOFT_A64_STOP_SEAL);
+    }
+
+    /// Refuse a crossing that is not the engine's pending syscall: the engine
+    /// owes a return (its resume PC is set until `complete_syscall`) and
+    /// the call it owes is this crossing's.
+    fn check_pending(&self, crossing: &SoftA64Crossing) -> Result<(), TrapError> {
+        let engine = self.engine()?;
+        let owed = engine.pending_resume_pc().is_some();
+        let pending = engine.last_syscall_nr();
+        if owed && pending == Some(crossing.number) {
+            Ok(())
+        } else {
+            Err(TrapError::Hypervisor(format!(
+                "soft A64 forward frame for syscall {} is not the engine's pending {pending:?} (return owed: {owed})",
+                crossing.number
+            )))
+        }
+    }
+
+    /// Issue the one crossing receipt of the stop `task` holds, for
+    /// `syscall`, the engine's pending one. A stop whose crossing authority
+    /// already moved, or a seat that has not stopped since its load, refuses
+    /// before the syscall is authenticated or served.
+    pub(crate) fn capture_forward(
+        &mut self,
+        task: SoftA64Task,
+        syscall: &RawSyscall,
+    ) -> Result<SoftA64ForwardFrame, TrapError> {
+        self.stops
+            .issuable()
+            .map_err(|refusal| TrapError::Hypervisor(format!("soft A64 {refusal}")))?;
+        self.holding(task, "a forward capture")?;
+        let crossing = SoftA64Crossing {
+            number: syscall.native_number.0,
+        };
+        self.check_pending(&crossing)?;
+        self.stops
+            .issue(&SOFT_A64_STOP_SEAL, crossing)
+            .map_err(|(refusal, _)| TrapError::Hypervisor(format!("soft A64 {refusal}")))
+    }
+
     /// Refuse an operation on a task the seat does not hold.
     fn holding(&self, task: SoftA64Task, operation: &str) -> Result<(), TrapError> {
         if self.loaded == Some(task) {
@@ -389,7 +471,7 @@ impl CarrierSeat for SoftA64Seat {
     ) -> Result<SoftA64Stop, TrapError> {
         self.holding(task, "a loaded entry")?;
         let loaded = self.loaded_thread.clone();
-        let (next, exit) = {
+        let (next, exit, entered) = {
             let SoftSeatView {
                 engine, zone, root, ..
             } = self.view()?;
@@ -399,18 +481,27 @@ impl CarrierSeat for SoftA64Seat {
             match (zone, loaded.as_ref().or(root)) {
                 (Some(zone), Some(thread)) => {
                     let next = zone.run_guest(thread, || engine.next_syscall_armed(armed));
+                    let entered = !matches!(next, Err(TrapError::ExecutionAdmissionBusy));
                     let allow_vacated = matches!(next, Err(TrapError::NativeRootExit { .. }))
                         || thread
                             .control_slot()
                             .terminal_requested(&thread.control_lease().lifecycle());
-                    let exit = zone
-                        .settle_exit_for_stop(allow_vacated)
-                        .map_err(TrapError::Hypervisor)?;
-                    (next, exit)
+                    let exit = zone.settle_exit_for_stop(allow_vacated);
+                    (next, exit, entered)
                 }
-                _ => (engine.next_syscall_armed(armed), SoftZoneExit::Root),
+                _ => {
+                    let next = engine.next_syscall_armed(armed);
+                    let entered = !matches!(next, Err(TrapError::ExecutionAdmissionBusy));
+                    (next, Ok(SoftZoneExit::Root), entered)
+                }
             }
         };
+        // The engine returned from a guest entry: whatever the loaded stop
+        // settles as, any receipt of an earlier stop is stale from here.
+        if entered {
+            self.publish_stop()?;
+        }
+        let exit = exit.map_err(TrapError::Hypervisor)?;
         let service = self.carrier()?.take_native_service()?;
         Ok(SoftA64Stop {
             next,
@@ -470,21 +561,37 @@ impl CarrierSeat for SoftA64Seat {
         armed: &ArmedKick<SoftA64Cpu>,
     ) -> Result<SoftA64IdleStop, TrapError> {
         self.idle_peer("an idle entry")?;
-        let (next, switched_current) = {
+        let (settled, entered) = {
             let SoftSeatView { engine, zone, .. } = self.view()?;
             let zone = zone.ok_or_else(|| {
                 TrapError::Hypervisor("the soft A64 idle peer has no zone".into())
             })?;
-            let next = zone
-                .run_idle(engine, |engine| engine.next_syscall_armed(armed))
-                .map_err(TrapError::Hypervisor)?;
-            let switched_current = if !matches!(next, Err(TrapError::NativeRootExit { .. })) {
-                zone.settle_idle_exit().map_err(TrapError::Hypervisor)?
-            } else {
-                None
-            };
-            (next, switched_current)
+            // Stays false when the zone refuses the idle entry before the
+            // engine runs.
+            let mut entered = false;
+            let settled = zone
+                .run_idle(engine, |engine| {
+                    let next = engine.next_syscall_armed(armed);
+                    entered = !matches!(next, Err(TrapError::ExecutionAdmissionBusy));
+                    next
+                })
+                .and_then(|next| {
+                    let switched_current = if !matches!(next, Err(TrapError::NativeRootExit { .. }))
+                    {
+                        zone.settle_idle_exit()?
+                    } else {
+                        None
+                    };
+                    Ok((next, switched_current))
+                });
+            (settled, entered)
         };
+        // The engine returned from a guest entry: whatever the idle stop
+        // settles as, any receipt of an earlier stop is stale from here.
+        if entered {
+            self.publish_stop()?;
+        }
+        let (next, switched_current) = settled.map_err(TrapError::Hypervisor)?;
         let service = self.carrier()?.take_native_service()?;
         Ok(SoftA64IdleStop {
             next,
@@ -494,38 +601,10 @@ impl CarrierSeat for SoftA64Seat {
     }
 }
 
-/// The token of one stopped forward on the soft seat: the syscall the
-/// engine surfaced and still owes a return.
-#[derive(Debug)]
-pub(crate) struct SoftA64ForwardFrame {
-    number: u64,
-}
-
-impl SoftA64ForwardFrame {
-    /// The frame of `syscall`, the engine's pending one.
-    pub(crate) fn of(syscall: &RawSyscall) -> Self {
-        Self {
-            number: syscall.native_number.0,
-        }
-    }
-
-    /// Refuse a frame that is not the engine's pending syscall: the engine
-    /// owes a return (its resume PC is set until `complete_syscall`) and
-    /// the call it owes is this frame's.
-    fn check_pending(&self, seat: &SoftA64Seat) -> Result<(), TrapError> {
-        let engine = seat.engine()?;
-        let owed = engine.pending_resume_pc().is_some();
-        let pending = engine.last_syscall_nr();
-        if owed && pending == Some(self.number) {
-            Ok(())
-        } else {
-            Err(TrapError::Hypervisor(format!(
-                "soft A64 forward frame for syscall {} is not the engine's pending {pending:?} (return owed: {owed})",
-                self.number
-            )))
-        }
-    }
-}
+/// The receipt of one stopped forward on the soft seat: issued once per
+/// stop by [`SoftA64Seat::capture_forward`], consumed once by
+/// [`ForwardSeat::complete_forward`].
+pub(crate) type SoftA64ForwardFrame = carrick_hal::carrier::stop::CrossingReceipt<SoftA64Leaf>;
 
 /// Soft A64 has no host readiness request: every wait it parks on is the
 /// Kernel's own.
@@ -543,8 +622,14 @@ impl ForwardSeat for SoftA64Seat {
         value: i64,
     ) -> Result<(), TrapError> {
         self.holding(task, "a forward completion")?;
-        frame.check_pending(self)?;
+        self.check_pending(frame.crossing())?;
         let loaded = self.loaded_thread.clone();
+        // The last check, and the commit: a receipt held across a guest
+        // entry of this seat is stale (its return belongs to a later stop)
+        // and is refused before any register or mailbox write below.
+        self.stops
+            .discharge(&SOFT_A64_STOP_SEAL, frame)
+            .map_err(|(refusal, _)| TrapError::Hypervisor(format!("soft A64 {refusal}")))?;
         let SoftSeatView { engine, root, .. } = self.view()?;
         // A thread with native signal ownership takes its return through
         // EL1's signal return, as the single-process loop completes it.
@@ -565,7 +650,7 @@ impl ForwardSeat for SoftA64Seat {
         service: impl FnOnce(&mut SoftAarch64Engine<HostBlockRunner>) -> Result<R, TrapError>,
     ) -> Result<R, TrapError> {
         self.holding(task, "a retained forward")?;
-        frame.check_pending(self)?;
+        self.check_pending(frame.crossing())?;
         service(self.engine_mut()?)
     }
     /// `prctl(PR_SET_MEM_MODEL)` on the soft vCPU, as `SoftRootLane` serves
@@ -831,6 +916,7 @@ impl IsaTaskBinding<SoftA64Seat> for SoftA64TaskBinding {
         *self.image_slot()? = Some(state.cpu.clone());
         seat.loaded = Some(self.task());
         seat.loaded_thread = Some(thread);
+        seat.publish_load();
         Ok(())
     }
 
@@ -1838,14 +1924,15 @@ impl SoftA64ExitService {
                             "soft A64 HostTrap IPC completion lost its forward frame".into(),
                         )
                     })?;
+                    let number = frame.crossing().number;
                     let request = SyscallRequest::new(
-                        frame.number,
+                        number,
                         carrick_observability::compat::SyscallArgs([0; 6]),
                     );
                     let decision = match settle_dispatched(
                         outcome,
                         HostContextCrossing::Owner { may_park: false },
-                        frame.number,
+                        number,
                         ForwardRequest::<SoftA64NoReadiness>::Syscall(request),
                     )? {
                         Ok(decision) => decision,
@@ -2010,7 +2097,9 @@ impl SoftA64ExitService {
 
         seat.holding(task, "a native owner cancel")?;
         match (origin, frame) {
-            (NativeOwnerWaitOrigin::HostTrap, Some(frame)) => frame.check_pending(seat)?,
+            (NativeOwnerWaitOrigin::HostTrap, Some(frame)) => {
+                seat.check_pending(frame.crossing())?;
+            }
             (NativeOwnerWaitOrigin::HostTrap, None) => {
                 return Err(TrapError::Hypervisor(
                     "soft A64 HostTrap native owner cancel lost its forward frame".into(),
@@ -2019,7 +2108,7 @@ impl SoftA64ExitService {
             (NativeOwnerWaitOrigin::HostEl0, Some(frame)) => {
                 return Err(TrapError::Hypervisor(format!(
                     "soft A64 HostEl0 native owner cancel names forward {}",
-                    frame.number
+                    frame.crossing().number
                 )));
             }
             (NativeOwnerWaitOrigin::HostEl0, None) => {
@@ -2274,6 +2363,9 @@ impl SoftA64ExitService {
         mut raw: RawSyscall,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
+        // One receipt per stop, issued before any service: the ring-served
+        // completion and the host's own both spend this one.
+        let frame = lane.seat_mut().capture_forward(task, &raw)?;
         let mut dispatcher = self
             .host
             .dispatcher
@@ -2288,7 +2380,6 @@ impl SoftA64ExitService {
             Some(carrick_el1_abi::ServedBoundary::Completed) => {
                 drop(dispatcher);
                 self.report(|report| report.reply_census.ring_completed += 1)?;
-                let frame = SoftA64ForwardFrame::of(&raw);
                 let value = raw.args[0] as i64;
                 lane.seat_mut().complete_forward(task, frame, value)?;
                 return lane.loaded_syscall_boundary();
@@ -2302,7 +2393,6 @@ impl SoftA64ExitService {
             }
             None => {}
         }
-        let frame = SoftA64ForwardFrame::of(&raw);
         let context = binding.fresh_context()?;
         let mut request = SyscallRequest::from_raw(raw);
         if request.number.raw() == carrick_el1_abi::ipc::IPC_HANDBACK_NR {
@@ -2395,7 +2485,7 @@ impl SoftA64ExitService {
         // The root's executor dispatches under its own participation.
         let seat = lane.seat_mut();
         seat.holding(task, "a dispatch")?;
-        frame.check_pending(seat)?;
+        seat.check_pending(frame.crossing())?;
         let SoftSeatView { engine, zone, .. } = seat.view()?;
         let outcome = match zone.and_then(SoftZone::participation_mut) {
             Some(executor) => {

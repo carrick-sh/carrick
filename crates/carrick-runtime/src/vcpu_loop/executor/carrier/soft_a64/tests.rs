@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use carrick_aarch64::Aarch64Vcpu;
 use carrick_hal::threaded::{GuestCpuState, ThreadedEngine};
-use carrick_hal::{ArmRefusal, ArmedKick, CarrierCpu, Reg, ThreadId, TrapError};
+use carrick_hal::{ArmRefusal, ArmedKick, CarrierCpu, RawSyscall, Reg, ThreadId, TrapError};
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::test_support::bootstrap;
 use carrick_kernel::kernel::objects::{ExecutorId, MigratableTaskState, ThreadExecutionLease};
@@ -162,6 +162,23 @@ fn bound_on(pid: i32, mut engine: SoftAarch64Engine) -> Bound {
         state,
         binding,
     }
+}
+
+/// A receipt for syscall `number` that no stop of the seat under test
+/// issued: the first stop of an issuer of its own. The seat's stops issue
+/// theirs only through `SoftA64Seat::capture_forward`.
+fn foreign_receipt(number: u64) -> SoftA64ForwardFrame {
+    let mut stops = super::SoftA64StopIssuer::new();
+    stops
+        .publish_stop(&super::SOFT_A64_STOP_SEAL)
+        .expect("the foreign issuer's first stop");
+    stops
+        .issue(
+            &super::SOFT_A64_STOP_SEAL,
+            super::SoftA64Crossing { number },
+        )
+        .map_err(|(refusal, _)| refusal)
+        .expect("the foreign issuer's receipt")
 }
 
 fn x19(seat: &mut SoftA64Seat) -> u64 {
@@ -439,7 +456,7 @@ fn soft_a64_seat_refuses_a_forward_frame_that_is_not_pending() {
         Reg::X(0),
     )
     .expect("x0");
-    let frame = SoftA64ForwardFrame { number: 0xdd };
+    let frame = foreign_receipt(0xdd);
     let refused = seat
         .complete_forward(task, frame, -38)
         .expect_err("a frame with no pending syscall completed");
@@ -480,7 +497,7 @@ fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
             .last_syscall_nr(),
         None
     );
-    let frame = SoftA64ForwardFrame { number: 0xdd };
+    let frame = foreign_receipt(0xdd);
     let mut served = false;
     let refused = seat
         .with_retained_forward(task, &frame, |_| {
@@ -492,6 +509,208 @@ fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
     assert!(
         refused.to_string().contains("not the engine's pending"),
         "the seat did not refuse a retained frame with no pending syscall: {refused}"
+    );
+}
+
+/// Four `clock_nanosleep` traps in a row, then a spin. Nothing between two
+/// traps writes x0, so each trap's first argument is the value the trap
+/// before it was completed with: the guest itself reports what it was handed.
+const FOUR_TRAPS: [u32; 9] = [
+    0xd280_0e68, // movz x8, #115 (clock_nanosleep)
+    0xd400_0001, // svc #0
+    0xd280_0e68, // movz x8, #115
+    0xd400_0001, // svc #0
+    0xd280_0e68, // movz x8, #115
+    0xd400_0001, // svc #0
+    0xd280_0e68, // movz x8, #115
+    0xd400_0001, // svc #0
+    0x1400_0000, // b .
+];
+
+/// Distinct, asymmetric high-bit completion values: a truncated,
+/// sign-extended or swapped return would not compare equal.
+const FIRST_RETURN: i64 = 0x8000_0000_1234_5678u64 as i64;
+const SECOND_RETURN: i64 = 0x9a00_00c3_0000_4053u64 as i64;
+const RETAINED_RETURN: i64 = 0xb100_5e00_00d2_0007u64 as i64;
+/// A value no completed forward of the rows returns: a stale completion
+/// that wrote it would hand it to the guest.
+const STALE_RETURN: i64 = -0x5a5a_0000_0000_0123;
+
+/// [`FOUR_TRAPS`] bound and loaded on a claimed soft seat over a real soft
+/// carrier engine.
+fn traps_loaded(pid: i32) -> (Bound, super::SoftA64Task) {
+    let image = finalize_soft_root_image(loaded_program(&program_elf(&FOUR_TRAPS, &[])))
+        .expect("seed the root image's EL1 surfaces");
+    let engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
+    let mut bound = bound_on(pid, engine);
+    bound
+        .binding
+        .load_image(&mut bound.seat, &bound.lease, &bound.state)
+        .expect("load the task");
+    let task = bound.binding.task();
+    (bound, task)
+}
+
+/// One production entry of the loaded task (`SoftA64Seat::run_loaded` under
+/// its armed kick), which must stop on the guest's next syscall.
+fn run_to_trap(seat: &mut SoftA64Seat, task: super::SoftA64Task) -> RawSyscall {
+    let kick = SoftA64Cpu::for_current_thread_kick();
+    let armed = seat.arm_loaded_kick(task, &kick).expect("arm the entry");
+    let stop = seat.run_loaded(task, &armed).expect("the loaded entry");
+    match stop.next {
+        Ok(Some(raw)) => raw,
+        other => panic!("the entry did not stop on a syscall: {other:?}"),
+    }
+}
+
+/// The seat CPU's (X0, PC).
+fn x0_pc(seat: &mut SoftA64Seat) -> (u64, u64) {
+    let vcpu = seat.engine_mut().expect("the seat engine").vcpu_mut();
+    (
+        Aarch64Vcpu::get_reg(vcpu, Reg::X(0)).expect("x0"),
+        Aarch64Vcpu::get_reg(vcpu, Reg::Pc).expect("pc"),
+    )
+}
+
+/// Give the task up at its current stop and load it again, as a worker
+/// does around a retained wait: the binding's own save and load.
+fn save_and_reload(bound: &mut Bound, task: super::SoftA64Task) {
+    let (cpu, ()) = bound
+        .binding
+        .save_image(&mut bound.seat, task)
+        .expect("save the stopped task");
+    let saved = MigratableTaskState {
+        cpu,
+        ..bound.state.clone()
+    };
+    bound
+        .binding
+        .load_image(&mut bound.seat, &bound.lease, &saved)
+        .expect("load the saved task again");
+}
+
+/// One stop issues one crossing receipt (#4053 L4c, design §2.2): a second
+/// `capture_forward` of the same stop is refused and moves nothing, the
+/// first receipt still completes, the discharged stop issues nothing more
+/// (refused as the spent stop, before the syscall is authenticated), and the
+/// guest takes exactly the first receipt's value.
+#[test]
+fn soft_a64_stop_refuses_a_second_forward_receipt() {
+    let (mut bound, task) = traps_loaded(4053);
+    let seat = &mut bound.seat;
+    let raw = run_to_trap(seat, task);
+    let first = seat
+        .capture_forward(task, &raw)
+        .expect("the stop's one receipt");
+
+    let before = x0_pc(seat);
+    let refused = seat
+        .capture_forward(task, &raw)
+        .expect_err("a stop issued a second receipt");
+    assert!(
+        refused.to_string().contains("already issued its receipt"),
+        "refused for the issued stop, not another reason: {refused}"
+    );
+    assert_eq!(x0_pc(seat), before, "a refused capture moved the CPU");
+
+    seat.complete_forward(task, first, FIRST_RETURN)
+        .expect("the refusal left the first receipt completable");
+    // The engine owes no return now, so a capture that authenticated first
+    // would refuse for the pending syscall instead.
+    let spent = seat
+        .capture_forward(task, &raw)
+        .expect_err("a discharged stop issued another receipt");
+    assert!(
+        spent.to_string().contains("already issued its receipt"),
+        "refused as the spent stop before authenticating: {spent}"
+    );
+
+    let next = run_to_trap(seat, task);
+    assert_eq!(
+        next.args[0], FIRST_RETURN as u64,
+        "the guest did not take the first receipt's return"
+    );
+}
+
+/// A receipt held across a guest entry of its own seat is stale: its return
+/// belongs to a later stop. `complete_forward` refuses it without writing,
+/// the stop the seat holds then issues and completes its own receipt, and
+/// the guest takes that receipt's value, never the stale one.
+#[test]
+fn soft_a64_stop_refuses_a_receipt_held_across_entry() {
+    let (mut bound, task) = traps_loaded(4054);
+    let seat = &mut bound.seat;
+    let raw = run_to_trap(seat, task);
+    let held = seat
+        .capture_forward(task, &raw)
+        .expect("the first stop's receipt");
+    // The seat enters the guest again with the forward unanswered.
+    let second = run_to_trap(seat, task);
+
+    let before = x0_pc(seat);
+    let refused = seat
+        .complete_forward(task, held, STALE_RETURN)
+        .expect_err("a receipt held across an entry completed");
+    assert!(
+        refused.to_string().contains("is stale"),
+        "refused as stale, not for another reason: {refused}"
+    );
+    assert_eq!(x0_pc(seat), before, "a stale completion wrote the CPU");
+
+    let fresh = seat
+        .capture_forward(task, &second)
+        .expect("the refusal spent nothing: the held stop issues its own receipt");
+    seat.complete_forward(task, fresh, SECOND_RETURN)
+        .expect("the current stop's receipt completes");
+    let third = run_to_trap(seat, task);
+    assert_eq!(
+        third.args[0], SECOND_RETURN as u64,
+        "the guest did not take the current stop's return"
+    );
+}
+
+/// A load publishes no stop (#4048): a seat that gave its task up at an
+/// unserved stop and loaded it again holds no crossing authority, so
+/// `capture_forward` refuses, and moves nothing, until the guest runs again.
+#[test]
+fn soft_a64_reloaded_seat_issues_no_receipt_before_it_runs() {
+    let (mut bound, task) = traps_loaded(4055);
+    let raw = run_to_trap(&mut bound.seat, task);
+    save_and_reload(&mut bound, task);
+    let seat = &mut bound.seat;
+
+    let before = x0_pc(seat);
+    let refused = seat
+        .capture_forward(task, &raw)
+        .expect_err("a loaded seat that has not run issued a receipt");
+    assert!(
+        refused.to_string().contains("the seat holds no stop"),
+        "refused for the missing stop, not another reason: {refused}"
+    );
+    assert_eq!(x0_pc(seat), before, "a refused capture moved the CPU");
+}
+
+/// A retained receipt completes on its task's reloaded seat (#4048): the
+/// seat gives the task up after issuing the stop's receipt, loads it again,
+/// and `complete_forward` commits the return before any entry. The guest
+/// takes exactly that value.
+#[test]
+fn soft_a64_retained_receipt_completes_on_its_reloaded_seat() {
+    let (mut bound, task) = traps_loaded(4056);
+    let raw = run_to_trap(&mut bound.seat, task);
+    let retained = bound
+        .seat
+        .capture_forward(task, &raw)
+        .expect("the stop's receipt");
+    save_and_reload(&mut bound, task);
+    let seat = &mut bound.seat;
+
+    seat.complete_forward(task, retained, RETAINED_RETURN)
+        .expect("a retained receipt completes on its reloaded seat");
+    let next = run_to_trap(seat, task);
+    assert_eq!(
+        next.args[0], RETAINED_RETURN as u64,
+        "the guest did not take the retained receipt's return"
     );
 }
 
@@ -1840,7 +2059,7 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_frame_that_is_not_pend
     let observed = native_owner_cancel(
         3921,
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap,
-        Some(SoftA64ForwardFrame { number: 0xdd }),
+        Some(foreign_receipt(0xdd)),
         None,
         None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_host_trap_frame_that_is_not_pending",
@@ -1856,7 +2075,7 @@ fn soft_a64_native_fatal_owner_cancel_refuses_a_host_el0_cancel_naming_a_forward
     let observed = native_owner_cancel(
         3922,
         carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0,
-        Some(SoftA64ForwardFrame { number: 0xdd }),
+        Some(foreign_receipt(0xdd)),
         None,
         None,
         "soft_a64_native_fatal_owner_cancel_refuses_a_host_el0_cancel_naming_a_forward",
