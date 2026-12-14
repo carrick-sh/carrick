@@ -6786,46 +6786,33 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.cpu.arm_loaded_kick(task, kick)
     }
 
+    /// Capture the fault record whose first word stopped the CPU `seat`
+    /// names: the one arm for a loaded task's fault and an idle peer's.
     pub fn capture_fault_record(
         &mut self,
-        task: carrick_guest_arch::TaskIdentity,
+        seat: StoppedSeat,
         first: u32,
     ) -> Result<carrick_x86::FaultDoorbellRecord, TrapError> {
-        let slot = self
-            .physical_slot()
-            .ok_or_else(|| fail("fault exit has no physical slot"))?;
+        let slot = self.stopped_seat_cpu(seat)?;
+        if seat == StoppedSeat::IdlePeer {
+            self.cpu.audit_unloaded_peer()?;
+        }
         let mut words = vec![first];
         while words.len() < carrick_x86::X86_FAULT_RECORD_U32_WORDS {
             // The record's next word is the same boundary, not a new
             // schedule decision: no caller kick belongs to this re-entry.
             let armed = self.cpu.arm_unshared_kick()?;
-            let stopped = self.cpu.run_loaded(task, &armed)?;
-            drop(armed);
-            let crate::carrier_cpu::CarrierRunExit::FaultDoorbellWord(word) = stopped.exit else {
-                return Err(fail("fault record interrupted"));
+            let exit = match seat {
+                StoppedSeat::Loaded(task) => self.cpu.run_loaded(task, &armed)?.exit,
+                StoppedSeat::IdlePeer => self.cpu.run_idle_peer(&armed)?,
             };
-            words.push(word);
-        }
-        self.finish_captured_fault_record(slot, &words)
-    }
-
-    pub fn capture_idle_peer_fault_record(
-        &mut self,
-        first: u32,
-    ) -> Result<carrick_x86::FaultDoorbellRecord, TrapError> {
-        let peer_cpu = self.idle_peer_cpu()?;
-        self.cpu.audit_unloaded_peer()?;
-        let mut words = vec![first];
-        while words.len() < carrick_x86::X86_FAULT_RECORD_U32_WORDS {
-            let armed = self.cpu.arm_unshared_kick()?;
-            let exit = self.cpu.run_idle_peer(&armed)?;
             drop(armed);
             let crate::carrier_cpu::CarrierRunExit::FaultDoorbellWord(word) = exit else {
                 return Err(fail("fault record interrupted"));
             };
             words.push(word);
         }
-        self.finish_captured_fault_record(peer_cpu, &words)
+        self.finish_captured_fault_record(slot, &words)
     }
 
     fn finish_captured_fault_record(
