@@ -1945,19 +1945,21 @@ fn soft_a64_native_fatal_owner_cancel_keeps_the_idle_park_when_the_engine_refuse
     assert_eq!(observed.bridge, None);
 }
 
-/// #4073 review P0-2 (S4, S6): the idle seat's ticket branches, through the
-/// production root driver, on the #3988 terminal-owner harness. The root
-/// clones a reader and a worker, then parks in a host wait (a pipe read into
-/// an untouched page). The reader is released over stdin only after the
-/// run's report shows that wait, and exits. The worker parks in the ring in
-/// short timed futex waits until the reader's tid word clears, so its next
-/// wake runs on the idle seat, which holds no task lease. There its
-/// getrandom ticket goes back to the pool as `ServicedStop::Service` (S4),
-/// and it clones and joins 24 threads one after another, so the
-/// host-stocked birth pool runs dry and EL1's thread-stock ticket is served
-/// by the idle seat's `finish_service` branch (S6). The worker then ends the
-/// root's wait, and the root exits 0. A refused arm ends the run with a
-/// carrier error instead.
+/// #4073 review P0-2: the soft A64 idle seat's `Ok(None)` return (S2),
+/// through the production root driver, on the #3988 terminal-owner harness.
+/// The root parks in a host wait (a pipe read into an untouched page), so
+/// the vCPU idles while the worker asks getrandom, clones and joins 24
+/// threads one after another, and is released over stdin only after the
+/// run's report shows the root's wait. The worker then ends that wait, and
+/// the root exits 0. A refused idle arm ends the run with a carrier error.
+///
+/// This harness does not reach the idle ticket branches (S4, S6): four
+/// hosted runs left them alive with the worker's calls placed before, after
+/// and away from its first host crossing. The mutants fit this harness's
+/// threads being host-owned: EL1 hands a thread it switched onto the idle
+/// slot back to a host executor at its first host exit, so its tickets are
+/// served on a loaded seat (inferred, not traced). S4's witness is the CLI
+/// lane (`scripts/mutants/4073-soft-a64-idle-tickets-cli.sh`).
 #[test]
 fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};
