@@ -964,9 +964,6 @@ impl<
         let Some(slot) = self.frame.slot() else {
             return false;
         };
-        if zone.tables.record(record.id).incarnation() != record.incarnation {
-            return false;
-        }
         let passes = carrick_sched_core::OwedPasses::new();
         self.handoff = retirement
             .retire_current(
