@@ -142,8 +142,9 @@ pub trait GuestDispatchFrame: SyscallFrame {
         false
     }
     /// Rewind the unchanged call for a rerun after this venue's work
-    /// boundary settles owed host work. `false` on ARM, whose
-    /// `ForwardOriginal` boundary re-enters the call itself.
+    /// boundary settles owed host work. Overridden by live ISA frames
+    /// (`TrapFrame` on ARM, `X86Adapter` on x86 CPL0); `false` only for
+    /// venues without a rewindable syscall frame.
     fn rerun_after_owed_work(&mut self) -> bool {
         false
     }
@@ -297,6 +298,9 @@ impl GuestDispatchFrame for TrapFrame {
     }
     fn crossing_set(&self) -> carrick_personality_linux::crossing::HostCrossingSet {
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64
+    }
+    fn rerun_after_owed_work(&mut self) -> bool {
+        carrick_guest_arch::SyscallReturnFrame::rewind_to_syscall(self).is_some()
     }
     fn may_serve_poll(&self) -> bool {
         self.x[8] == carrick_syscall_abi::nr::PPOLL.raw()
