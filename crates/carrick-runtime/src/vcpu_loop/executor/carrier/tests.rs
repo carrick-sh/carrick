@@ -27,8 +27,8 @@ use super::super::{
     PersistentExecutor, ReceiptLog, WorkerKick, next_runnable,
 };
 use super::{
-    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
-    Lane, LoadedOwner, LoadedStop,
+    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane,
+    LoadedOwner, LoadedSeat, ServicedStop, StopSeat,
 };
 use crate::hvpatch::AsidGeneration;
 use crate::vcpu_loop::executor::PersistentTaskBinding;
@@ -467,28 +467,18 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     fn signal_pending_at_entry(&self, _: &Lane<ProbeSeat, ProbeBinding>, (): &()) -> bool {
         false
     }
-    fn service_loaded_stop(
-        &mut self,
-        _: &mut Lane<ProbeSeat, ProbeBinding>,
-        _: &Arc<ProbeBinding>,
-        _: ProbeTask,
-        _: ExecutionGeneration,
-        (): (),
-        (): (),
-        _: usize,
-        _: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
-        no_guest()
-    }
-    fn service_idle_stop(
+    fn service_stop(
         &mut self,
         lane: &mut Lane<ProbeSeat, ProbeBinding>,
-        stopped: ProbeIdle,
-    ) -> Result<IdleStop, TrapError> {
+        seat: StopSeat<'_, '_, ProbeSeat, ProbeBinding, ()>,
+    ) -> Result<ServicedStop, TrapError> {
+        let StopSeat::Idle(stopped) = seat else {
+            return no_guest();
+        };
         match stopped {
-            ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(IdleStop::Idle),
+            ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(ServicedStop::Returned),
             ProbeIdle::Error => no_guest(),
-            ProbeIdle::Service => Ok(IdleStop::Service(Box::new(ProbeNative(Arc::clone(
+            ProbeIdle::Service => Ok(ServicedStop::Service(Box::new(ProbeNative(Arc::clone(
                 &lane.seat().log,
             ))))),
             ProbeIdle::RootExit(status, binding) => {
@@ -497,7 +487,7 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
                 })?;
                 // The production constructor: the crossing's slot gives up
                 // the exiting space EL1 left installed on it.
-                Ok(IdleStop::RootExit(IdleRootExit::settle(
+                Ok(ServicedStop::RootExit(IdleRootExit::settle(
                     slot,
                     status,
                     binding,
@@ -2106,25 +2096,17 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
         fn signal_pending_at_entry(&self, _: &Lane<RetrySeat, RetryBinding>, (): &()) -> bool {
             false
         }
-        fn service_loaded_stop(
+        fn service_stop(
             &mut self,
             lane: &mut Lane<RetrySeat, RetryBinding>,
-            binding: &Arc<RetryBinding>,
-            _: ProbeTask,
-            _: ExecutionGeneration,
-            (): (),
-            (): (),
-            _: usize,
-            _: &mut ExecutorSubmissionContext<'_>,
-        ) -> Result<LoadedStop, TrapError> {
-            self.try_retire(lane, binding).map(LoadedStop::Settled)
-        }
-        fn service_idle_stop(
-            &mut self,
-            _: &mut Lane<RetrySeat, RetryBinding>,
-            (): (),
-        ) -> Result<IdleStop, TrapError> {
-            Ok(IdleStop::Unsupported)
+            seat: StopSeat<'_, '_, RetrySeat, RetryBinding, ()>,
+        ) -> Result<ServicedStop, TrapError> {
+            match seat {
+                StopSeat::Loaded(LoadedSeat { binding, .. }, ()) => {
+                    self.try_retire(lane, binding).map(ServicedStop::Settled)
+                }
+                StopSeat::Idle(()) => Ok(ServicedStop::Unsupported),
+            }
         }
         fn retarget_loaded_exec(
             &mut self,
@@ -2579,30 +2561,20 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
                 lane.publish_exit(())?;
                 Ok(Some(ExecutorExit::Exited))
             }
-            fn service_loaded_stop(
+            fn service_stop(
                 &mut self,
                 _: &mut Lane<ClosingSeat, ClosingBinding>,
-                _: &Arc<ClosingBinding>,
-                _: ProbeTask,
-                _: ExecutionGeneration,
-                _: KernelContext,
-                (): (),
-                _: usize,
-                _: &mut ExecutorSubmissionContext<'_>,
-            ) -> Result<LoadedStop, TrapError> {
+                seat: StopSeat<'_, '_, ClosingSeat, ClosingBinding, KernelContext>,
+            ) -> Result<ServicedStop, TrapError> {
+                let StopSeat::Loaded(_, ()) = seat else {
+                    return Ok(ServicedStop::Unsupported);
+                };
                 if self.preempt_once {
                     self.preempt_once = false;
-                    Ok(LoadedStop::Settled(ExecutorExit::Preempted))
+                    Ok(ServicedStop::Settled(ExecutorExit::Preempted))
                 } else {
-                    Ok(LoadedStop::Kick)
+                    Ok(ServicedStop::Returned)
                 }
-            }
-            fn service_idle_stop(
-                &mut self,
-                _: &mut Lane<ClosingSeat, ClosingBinding>,
-                (): (),
-            ) -> Result<IdleStop, TrapError> {
-                Ok(IdleStop::Unsupported)
             }
             fn retarget_loaded_exec(
                 &mut self,
@@ -3051,17 +3023,22 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
             ) -> bool {
                 false
             }
-            fn service_loaded_stop(
+            fn service_stop(
                 &mut self,
                 _: &mut Lane<BlockedSeat, BlockedBinding>,
-                _: &Arc<BlockedBinding>,
-                _: ProbeTask,
-                _: ExecutionGeneration,
-                ingress: KernelContext,
-                (): (),
-                _: usize,
-                submission: &mut ExecutorSubmissionContext<'_>,
-            ) -> Result<LoadedStop, TrapError> {
+                seat: StopSeat<'_, '_, BlockedSeat, BlockedBinding, KernelContext>,
+            ) -> Result<ServicedStop, TrapError> {
+                let StopSeat::Loaded(
+                    LoadedSeat {
+                        ingress,
+                        submission,
+                        ..
+                    },
+                    (),
+                ) = seat
+                else {
+                    return Ok(ServicedStop::Unsupported);
+                };
                 let wait = self.futex.prepare_wait(0x7000_1000);
                 let exit = super::block_on_continuation(
                     &ingress,
@@ -3083,14 +3060,7 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                 if let Some(tx) = self.parked.lock().unwrap().take() {
                     let _ = tx.send(());
                 }
-                Ok(LoadedStop::Settled(exit))
-            }
-            fn service_idle_stop(
-                &mut self,
-                _: &mut Lane<BlockedSeat, BlockedBinding>,
-                (): (),
-            ) -> Result<IdleStop, TrapError> {
-                Ok(IdleStop::Unsupported)
+                Ok(ServicedStop::Settled(exit))
             }
             fn retarget_loaded_exec(
                 &mut self,

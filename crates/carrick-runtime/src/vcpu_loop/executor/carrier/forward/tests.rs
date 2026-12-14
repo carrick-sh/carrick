@@ -1784,7 +1784,8 @@ mod non_blocking_outcome_routing_witnesses {
         syscall_request,
     };
     use crate::vcpu_loop::executor::carrier::{
-        CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
+        CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane, ServicedStop,
+        StopSeat,
     };
     use crate::vcpu_loop::executor::{
         ExecutionLeaseAuthoritySlot, ExecutorExit, ExecutorSubmissionContext,
@@ -2194,25 +2195,15 @@ mod non_blocking_outcome_routing_witnesses {
         ) -> bool {
             false
         }
-        fn service_loaded_stop(
+        fn service_stop(
             &mut self,
             _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _binding: &Arc<RetainedProbeBinding>,
-            _task: u64,
-            _generation: ExecutionGeneration,
-            _ingress: (),
-            _stopped: (),
-            _exited: usize,
-            _submission: &mut ExecutorSubmissionContext<'_>,
-        ) -> Result<LoadedStop, TrapError> {
-            Ok(LoadedStop::Settled(ExecutorExit::Syscall))
-        }
-        fn service_idle_stop(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _stopped: (),
-        ) -> Result<IdleStop, TrapError> {
-            Ok(IdleStop::Idle)
+            seat: StopSeat<'_, '_, RetainedProbeSeat, RetainedProbeBinding, ()>,
+        ) -> Result<ServicedStop, TrapError> {
+            match seat {
+                StopSeat::Loaded(..) => Ok(ServicedStop::Settled(ExecutorExit::Syscall)),
+                StopSeat::Idle(()) => Ok(ServicedStop::Returned),
+            }
         }
         fn retarget_loaded_exec(
             &mut self,

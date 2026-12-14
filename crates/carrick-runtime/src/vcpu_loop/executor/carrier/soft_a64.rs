@@ -51,8 +51,8 @@ use super::forward::{
     resume_retained_forward, serve_seat_forward, serve_shared_futex, settle_dispatched,
 };
 use super::{
-    CarrierSeat, CarrierSeatFactory, IdleRootExit, IdleStop, IsaExitService, IsaTaskBinding, Lane,
-    LoadedHostIngress, LoadedStop,
+    CarrierSeat, CarrierSeatFactory, IdleRootExit, IsaExitService, IsaTaskBinding, Lane,
+    LoadedHostIngress, LoadedSeat, ServicedStop, StopSeat,
 };
 use crate::vcpu_loop::executor::{
     ExecutorExit, ExecutorSubmissionContext, PersistentTaskBinding, TaskLoadIdentity,
@@ -1144,7 +1144,7 @@ impl SoftA64ExitService {
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
         next: Result<Option<RawSyscall>, TrapError>,
-    ) -> Result<LoadedStop, TrapError> {
+    ) -> Result<ServicedStop, TrapError> {
         if !matches!(next, Ok(None)) {
             return Err(TrapError::Hypervisor(format!(
                 "EL1's idle exit with the root parked surfaced as {next:?}"
@@ -1163,43 +1163,41 @@ impl SoftA64ExitService {
         .serve_idle_exit(engine, &dispatcher)
         .map_err(TrapError::Hypervisor)?;
         seat.idle_parked = true;
-        Ok(LoadedStop::Kick)
+        Ok(ServicedStop::Returned)
     }
 
     /// Finish one native-service ticket EL1 posted on slot 0 (`Fault`,
-    /// `CarrierWork`, `Entropy`, or a refused `Crossing`/`Exception`).
+    /// `HostFile`, `CarrierWork`, `Entropy`, or a refused
+    /// `Crossing`/`Exception`), on the seat that stopped on it.
     /// `ServiceOperation::Fault` resolves against the root MM through the same
     /// host first-touch service (`resolve_host_first_touch_with_owner_wait`)
-    /// that [`serve_soft_el0_fault`] uses; every other operation goes through
-    /// the shared `finish_native_service` path. When the request stocked thread
-    /// births (`CarrierDemand::ThreadStock`), publish the newly stocked birth
-    /// controls on slot 0 so EL1's rerun sees their guest control addresses
-    /// immediately.
+    /// that [`serve_soft_el0_fault`] uses, and `HostFile` through
+    /// [`Self::finish_host_file_service`], on either seat. A loaded seat
+    /// (`loaded`: its binding and submission) finishes every other operation
+    /// through the shared `finish_native_service` path. The idle peer holds no
+    /// task lease, so it finishes only the thread-stock carrier work, from the
+    /// root context, and returns every other ticket for the pool (`Some`).
+    /// When the request stocked thread births (`CarrierDemand::ThreadStock`),
+    /// publish the newly stocked birth controls on slot 0 so EL1's rerun sees
+    /// their guest control addresses immediately.
     fn finish_service<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
-        binding: &Arc<SoftA64TaskBinding>,
+        loaded: Option<(&Arc<SoftA64TaskBinding>, &ExecutorSubmissionContext<'_>)>,
         service: SoftNativeService,
-        submission: &ExecutorSubmissionContext<'_>,
-    ) -> Result<(), TrapError> {
+    ) -> Result<Option<SoftNativeService>, TrapError> {
         use carrick_aarch64::persistent::Aarch64NativeService as _;
-        if matches!(
-            service.request().operation,
-            carrick_core_abi::service::ServiceOperation::Fault(_)
-        ) {
-            return self.finish_fault_service(lane, service);
-        }
-        if matches!(
-            service.request().operation,
-            carrick_core_abi::service::ServiceOperation::HostFile { .. }
-        ) {
-            return self.finish_host_file_service(lane, service);
-        }
-        if matches!(
-            service.request().operation,
-            carrick_core_abi::service::ServiceOperation::Exec { .. }
-        ) {
-            return self.finish_exec_service(lane, service);
+        match service.request().operation {
+            carrick_core_abi::service::ServiceOperation::Fault(_) => {
+                return self.finish_fault_service(lane, service).map(|()| None);
+            }
+            carrick_core_abi::service::ServiceOperation::HostFile { .. } => {
+                return self.finish_host_file_service(lane, service).map(|()| None);
+            }
+            carrick_core_abi::service::ServiceOperation::Exec { .. } => {
+                return self.finish_exec_service(lane, service).map(|()| None);
+            }
+            _ => {}
         }
         let thread_stock = matches!(
             service.request().operation,
@@ -1208,15 +1206,32 @@ impl SoftA64ExitService {
                 ..
             }
         );
-        crate::vcpu_loop::executor::backend::finish_native_service(
-            service,
-            submission.scheduler.kernel(),
-        )?;
-        if thread_stock {
-            let context = binding.fresh_context()?;
-            lane.seat().publish_thread_lifecycle(context.thread())?;
+        match loaded {
+            Some((binding, submission)) => {
+                crate::vcpu_loop::executor::backend::finish_native_service(
+                    service,
+                    submission.scheduler.kernel(),
+                )?;
+                if thread_stock {
+                    let context = binding.fresh_context()?;
+                    lane.seat().publish_thread_lifecycle(context.thread())?;
+                }
+            }
+            None if thread_stock => {
+                let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "soft A64 idle thread-stock service has no root context".into(),
+                    )
+                })?;
+                crate::vcpu_loop::executor::backend::finish_native_service(
+                    service,
+                    context.kernel(),
+                )?;
+                lane.seat().publish_thread_lifecycle(context.thread())?;
+            }
+            None => return Ok(Some(service)),
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Serve a native-owned thread's `ServiceOperation::Fault` ticket on soft
@@ -1449,7 +1464,7 @@ impl SoftA64ExitService {
         context: &KernelContext,
         own: carrick_el1_abi::RecordId,
         submission: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
+    ) -> Result<ServicedStop, TrapError> {
         use carrick_kernel::kernel::continuation::{
             BlockedContinuation, ContinuationCapture, RestartClass, ZoneWait,
         };
@@ -1483,7 +1498,7 @@ impl SoftA64ExitService {
         let continuation =
             BlockedContinuation::from_zone_park(capture, ZoneWait::new(record, seq), timeout);
         binding.zone_parked.store(true, Ordering::Release);
-        Ok(LoadedStop::Settled(ExecutorExit::BlockedContinuation {
+        Ok(ServicedStop::Settled(ExecutorExit::BlockedContinuation {
             continuation: Box::new(continuation),
             vfork_activation: None,
         }))
@@ -1509,7 +1524,7 @@ impl SoftA64ExitService {
         next: Result<Option<RawSyscall>, TrapError>,
         service: Option<SoftNativeService>,
         submission: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
+    ) -> Result<ServicedStop, TrapError> {
         use carrick_el1_abi::Lifecycle as _;
 
         let context = binding.fresh_context()?;
@@ -1558,7 +1573,7 @@ impl SoftA64ExitService {
             // seat into a zone wait so a sibling at the run-queue head can be
             // adopted or `own`'s host handback can resume without stranding
             // in WFI.
-            self.finish_service(lane, binding, service, submission)?;
+            self.finish_service(lane, Some((binding, &*submission)), service)?;
             if !siblings && !is_host_owned() {
                 settle_host_work(lane)?;
                 if !is_host_owned() {
@@ -1695,11 +1710,11 @@ impl SoftA64ExitService {
         next: Result<Option<RawSyscall>, TrapError>,
         service: Option<SoftNativeService>,
         submission: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
+    ) -> Result<ServicedStop, TrapError> {
         if let Err(TrapError::NativeRootExit { status, .. }) = next {
             return self
                 .publish_native_root_exit(lane, status)
-                .map(LoadedStop::Settled);
+                .map(ServicedStop::Settled);
         }
         let exit = match &next {
             Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
@@ -1754,7 +1769,7 @@ impl SoftA64ExitService {
         let context = binding.fresh_context()?;
         let parked = self.park_in_zone_wait(lane, binding, &context, own, submission)?;
         if let Some(service) = service {
-            self.finish_service(lane, binding, service, submission)?;
+            self.finish_service(lane, Some((binding, &*submission)), service)?;
         }
         Ok(parked)
     }
@@ -3866,280 +3881,258 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             .map_err(TrapError::Hypervisor)
     }
 
-    fn service_loaded_stop(
+    fn service_stop(
         &mut self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
-        binding: &Arc<SoftA64TaskBinding>,
-        task: SoftA64Task,
-        _generation: ExecutionGeneration,
-        _ingress: LoadedHostIngress,
-        stopped: SoftA64Stop,
-        _exited: usize,
-        submission: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
-        // Mirror HVF (`binding.rs`): whenever EL1's `exit_group` has published
-        // `page.exit_wait()`, wake every host-blocked sibling with
-        // `terminal_requested` so it can run and publish its retirement receipt
-        // regardless of whether this stop is Parked, Requeued, Switched, or Root.
-        let closing_context = binding.fresh_context()?;
-        crate::vcpu_loop::threads::wake_native_terminal_members(
-            &closing_context,
-            submission.scheduler,
-        )
-        .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-        match stopped.exit {
-            SoftZoneExit::Parked { own } => {
-                return self.service_parked(
-                    lane,
+        seat: StopSeat<'_, '_, SoftA64Seat<X>, SoftA64TaskBinding, LoadedHostIngress>,
+    ) -> Result<ServicedStop, TrapError> {
+        let (next, loaded) = match seat {
+            StopSeat::Loaded(
+                LoadedSeat {
                     binding,
-                    own,
-                    false,
-                    stopped.next,
-                    stopped.service,
+                    task,
                     submission,
-                );
-            }
-            SoftZoneExit::Requeued { own } => {
-                return self.service_parked(
-                    lane,
-                    binding,
-                    own,
-                    true,
-                    stopped.next,
-                    stopped.service,
-                    submission,
-                );
-            }
-            SoftZoneExit::Switched { current, own } => {
-                return self.service_switched(
-                    lane,
-                    binding,
-                    current,
-                    own,
-                    stopped.next,
-                    stopped.service,
-                    submission,
-                );
-            }
-            SoftZoneExit::Root => {
-                if let Some(service) = stopped.service {
-                    self.finish_service(lane, binding, service, submission)?;
-                }
-            }
-        }
-        lane.seat_mut().idle_parked = false;
-        let raw = match stopped.next {
-            Ok(Some(raw)) => raw,
-            // The entry returned on its kick, or at a boundary that owes
-            // the guest nothing: a pending default action ends the run
-            // here, or the lane's reschedule rule decides.
-            Ok(None) => {
-                self.settle_non_syscall_el1_boundary(lane)?;
-                return match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {
-                    ExecutorExit::ResumeEl1 => Ok(LoadedStop::Kick),
-                    exit => Ok(LoadedStop::Settled(exit)),
-                };
-            }
-            Err(fault @ TrapError::EL0Fault { .. }) => {
-                self.settle_non_syscall_el1_boundary(lane)?;
-                let exit = self.service_fault(lane, binding, fault)?;
-                return self
-                    .before_next_entry(lane, binding, exit)
-                    .map(LoadedStop::Settled);
-            }
-            // The in-ring root owner retired the process: its terminal
-            // status is the run's result.
-            Err(TrapError::NativeRootExit { status, .. }) => {
-                return self
-                    .publish_native_root_exit(lane, status)
-                    .map(LoadedStop::Settled);
-            }
-            Err(error) => return Err(Self::unserved(&format!("the stop {error}"))),
-        };
-        let exit = self.service_syscall(lane, binding, task, raw, submission)?;
-        self.before_next_entry(lane, binding, exit)
-            .map(LoadedStop::Settled)
-    }
-
-    fn service_idle_stop(
-        &mut self,
-        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
-        stopped: SoftA64IdleStop,
-    ) -> Result<IdleStop, TrapError> {
-        use carrick_aarch64::persistent::Aarch64NativeService as _;
-        if let Err(TrapError::NativeRootExit { status, binding }) = stopped.next {
-            let slot = lane.seat().zone_slot().ok_or_else(|| {
-                TrapError::Hypervisor("soft A64 idle root exit without zone slot".into())
-            })?;
-            let engine = lane.seat_mut().engine_mut()?;
-            let maintenance_root = engine.vm().carrier_maintenance_root()?;
-            let exit = IdleRootExit::settle(slot, status, binding, || {
-                engine
-                    .vcpu_mut()
-                    .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
-            })?;
-            self.report(|report| {
-                report.terminal_owner =
-                    Some(carrick_softcpu_aarch64_host::SoftTerminalOwner::IdleRootExit);
-            })?;
-            #[cfg(test)]
-            {
-                let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
-                    TrapError::Hypervisor("soft A64 idle root exit without zone tables".into())
-                })?;
-                let ttbr0 = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
-                if let Some(observations) = &self.idle_observations {
-                    observations.lock().0 = Some(IdleRootCrossing {
-                        binding: exit.binding(),
-                        ttbr0,
-                        maintenance_root,
-                        installed_space: zone.installed_space(slot),
-                    });
-                }
-            }
-            return Ok(IdleStop::RootExit(exit));
-        }
-        let switched = if let Some(current) = stopped.switched_current {
-            let exit = match &stopped.next {
-                Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
-                Ok(None) => crate::vcpu_loop::zone::ZoneExit::El0,
-                Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0Fault,
-                Err(error) => {
-                    return Err(Self::unserved(&format!(
-                        "the idle switched-in stop {error}"
-                    )));
-                }
-            };
-            let zone_tables = carrick_kernel::el1_zone::zone().ok_or_else(|| {
-                TrapError::Hypervisor("soft A64 idle switched exit without zone tables".into())
-            })?;
-            let slot = lane.seat().zone_slot().ok_or_else(|| {
-                TrapError::Hypervisor("soft A64 idle switched exit without zone slot".into())
-            })?;
-            let expected =
-                crate::vcpu_loop::zone::SwitchedRecordIdentity::capture(zone_tables, current);
-            let disposition = {
-                let dispatcher =
-                    self.host.dispatcher.lock().map_err(|_| {
-                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
-                    })?;
-                let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
-                crate::vcpu_loop::zone::settle_switched_current(
-                    engine,
-                    &dispatcher,
-                    zone_tables,
-                    slot,
-                    expected,
-                    exit,
+                    ..
+                },
+                stopped,
+            ) => {
+                // Mirror HVF (`binding.rs`): whenever EL1's `exit_group` has
+                // published `page.exit_wait()`, wake every host-blocked
+                // sibling with `terminal_requested` so it can run and publish
+                // its retirement receipt regardless of whether this stop is
+                // Parked, Requeued, Switched, or Root.
+                let closing_context = binding.fresh_context()?;
+                crate::vcpu_loop::threads::wake_native_terminal_members(
+                    &closing_context,
+                    submission.scheduler,
                 )
-                .map_err(|error| TrapError::Hypervisor(error.to_string()))?
-            };
-            if matches!(
-                disposition,
-                crate::vcpu_loop::zone::SwitchedCurrentDisposition::NativeSyscallForward
-            ) {
-                let Ok(Some(raw)) = &stopped.next else {
-                    return Err(TrapError::Hypervisor(
-                        "soft A64 idle switched native syscall forward without raw syscall".into(),
-                    ));
-                };
-                // A ring-owned member has no host thread to adopt it: its
-                // forward is served here and it stays the ring's (#4125).
-                self.serve_switched_member(lane, None, current, *raw)?;
+                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                match stopped.exit {
+                    SoftZoneExit::Parked { own } => {
+                        return self.service_parked(
+                            lane,
+                            binding,
+                            own,
+                            false,
+                            stopped.next,
+                            stopped.service,
+                            submission,
+                        );
+                    }
+                    SoftZoneExit::Requeued { own } => {
+                        return self.service_parked(
+                            lane,
+                            binding,
+                            own,
+                            true,
+                            stopped.next,
+                            stopped.service,
+                            submission,
+                        );
+                    }
+                    SoftZoneExit::Switched { current, own } => {
+                        return self.service_switched(
+                            lane,
+                            binding,
+                            current,
+                            own,
+                            stopped.next,
+                            stopped.service,
+                            submission,
+                        );
+                    }
+                    SoftZoneExit::Root => {
+                        if let Some(service) = stopped.service {
+                            self.finish_service(lane, Some((binding, &*submission)), service)?;
+                        }
+                    }
+                }
+                lane.seat_mut().idle_parked = false;
+                (stopped.next, Some((binding, task, submission)))
             }
-            let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
-            // EL1 installed the switched thread's space onto slot 0 during
-            // `run_idle` with no host occupancy port, and the host crossing
-            // bypassed EL1's `release_space`. Switch TTBR0 back to the
-            // maintenance root and retire the EL1-installed occupancy word
-            // before returning to `SettledIdleSlot::admit` (#1100).
-            if let Some(space) = core::num::NonZeroU64::new(zone_tables.installed_space(slot))
-                .map(carrick_sched_core::AddressSpaceKey::new)
-            {
-                let maintenance_root = engine.vm().carrier_maintenance_root()?;
-                let _settled = crate::vcpu_loop::executor::backend::SettledIdleSlot::retire_space(
-                    slot,
-                    space,
-                    "soft A64 idle switched exit",
-                    || {
+            StopSeat::Idle(stopped) => {
+                if let Err(TrapError::NativeRootExit { status, binding }) = stopped.next {
+                    let slot = lane.seat().zone_slot().ok_or_else(|| {
+                        TrapError::Hypervisor("soft A64 idle root exit without zone slot".into())
+                    })?;
+                    let engine = lane.seat_mut().engine_mut()?;
+                    let maintenance_root = engine.vm().carrier_maintenance_root()?;
+                    let exit = IdleRootExit::settle(slot, status, binding, || {
                         engine
                             .vcpu_mut()
                             .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())
-                    },
-                )?;
-            }
-            if let Some(zone) = zone {
-                zone.vacate_task_slot();
-            }
-            true
-        } else {
-            false
-        };
-        if !switched && stopped.next.is_ok() {
-            self.settle_non_syscall_el1_boundary(lane)?;
-        }
-        if let Some(service) = stopped.service {
-            if !switched {
-                let _ = stopped.next?;
-            }
-            if matches!(
-                service.request().operation,
-                carrick_core_abi::service::ServiceOperation::Fault(_)
-            ) {
-                self.finish_fault_service(lane, service)?;
-                return Ok(IdleStop::Idle);
-            }
-            if matches!(
-                service.request().operation,
-                carrick_core_abi::service::ServiceOperation::HostFile { .. }
-            ) {
-                self.finish_host_file_service(lane, service)?;
-                return Ok(IdleStop::Idle);
-            }
-            if matches!(
-                service.request().operation,
-                carrick_core_abi::service::ServiceOperation::Exec { .. }
-            ) {
-                self.finish_exec_service(lane, service)?;
-                return Ok(IdleStop::Idle);
-            }
-            if matches!(
-                service.request().operation,
-                carrick_core_abi::service::ServiceOperation::CarrierWork {
-                    demand: carrick_core_abi::service::CarrierDemand::ThreadStock,
-                    ..
+                    })?;
+                    self.report(|report| {
+                        report.terminal_owner =
+                            Some(carrick_softcpu_aarch64_host::SoftTerminalOwner::IdleRootExit);
+                    })?;
+                    #[cfg(test)]
+                    {
+                        let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+                            TrapError::Hypervisor(
+                                "soft A64 idle root exit without zone tables".into(),
+                            )
+                        })?;
+                        let ttbr0 = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                        if let Some(observations) = &self.idle_observations {
+                            observations.lock().0 = Some(IdleRootCrossing {
+                                binding: exit.binding(),
+                                ttbr0,
+                                maintenance_root,
+                                installed_space: zone.installed_space(slot),
+                            });
+                        }
+                    }
+                    return Ok(ServicedStop::RootExit(exit));
                 }
-            ) {
-                let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
-                    TrapError::Hypervisor(
-                        "soft A64 idle thread-stock service has no root context".into(),
-                    )
-                })?;
-                crate::vcpu_loop::executor::backend::finish_native_service(
-                    service,
-                    context.kernel(),
-                )?;
-                lane.seat().publish_thread_lifecycle(context.thread())?;
-                return Ok(IdleStop::Idle);
+                let switched = if let Some(current) = stopped.switched_current {
+                    let exit = match &stopped.next {
+                        Ok(Some(_)) => {
+                            crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false }
+                        }
+                        Ok(None) => crate::vcpu_loop::zone::ZoneExit::El0,
+                        Err(TrapError::EL0Fault { .. }) => {
+                            crate::vcpu_loop::zone::ZoneExit::El0Fault
+                        }
+                        Err(error) => {
+                            return Err(Self::unserved(&format!(
+                                "the idle switched-in stop {error}"
+                            )));
+                        }
+                    };
+                    let zone_tables = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+                        TrapError::Hypervisor(
+                            "soft A64 idle switched exit without zone tables".into(),
+                        )
+                    })?;
+                    let slot = lane.seat().zone_slot().ok_or_else(|| {
+                        TrapError::Hypervisor(
+                            "soft A64 idle switched exit without zone slot".into(),
+                        )
+                    })?;
+                    let expected = crate::vcpu_loop::zone::SwitchedRecordIdentity::capture(
+                        zone_tables,
+                        current,
+                    );
+                    let disposition = {
+                        let dispatcher = self.host.dispatcher.lock().map_err(|_| {
+                            TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                        })?;
+                        let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+                        crate::vcpu_loop::zone::settle_switched_current(
+                            engine,
+                            &dispatcher,
+                            zone_tables,
+                            slot,
+                            expected,
+                            exit,
+                        )
+                        .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+                    };
+                    if matches!(
+                        disposition,
+                        crate::vcpu_loop::zone::SwitchedCurrentDisposition::NativeSyscallForward
+                    ) {
+                        let Ok(Some(raw)) = &stopped.next else {
+                            return Err(TrapError::Hypervisor(
+                                "soft A64 idle switched native syscall forward without raw syscall"
+                                    .into(),
+                            ));
+                        };
+                        // A ring-owned member has no host thread to adopt it: its
+                        // forward is served here and it stays the ring's (#4125).
+                        self.serve_switched_member(lane, None, current, *raw)?;
+                    }
+                    let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
+                    // EL1 installed the switched thread's space onto slot 0 during
+                    // `run_idle` with no host occupancy port, and the host crossing
+                    // bypassed EL1's `release_space`. Switch TTBR0 back to the
+                    // maintenance root and retire the EL1-installed occupancy word
+                    // before returning to `SettledIdleSlot::admit` (#1100).
+                    if let Some(space) =
+                        core::num::NonZeroU64::new(zone_tables.installed_space(slot))
+                            .map(carrick_sched_core::AddressSpaceKey::new)
+                    {
+                        let maintenance_root = engine.vm().carrier_maintenance_root()?;
+                        let _settled =
+                            crate::vcpu_loop::executor::backend::SettledIdleSlot::retire_space(
+                                slot,
+                                space,
+                                "soft A64 idle switched exit",
+                                || {
+                                    engine.vcpu_mut().set_sys_reg(
+                                        carrick_hal::SysReg::Ttbr0,
+                                        maintenance_root.raw(),
+                                    )
+                                },
+                            )?;
+                    }
+                    if let Some(zone) = zone {
+                        zone.vacate_task_slot();
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !switched && stopped.next.is_ok() {
+                    self.settle_non_syscall_el1_boundary(lane)?;
+                }
+                if let Some(service) = stopped.service {
+                    if !switched {
+                        let _ = stopped.next?;
+                    }
+                    // The idle peer holds no task lease: what needs one goes
+                    // back to the pool.
+                    return Ok(match self.finish_service(lane, None, service)? {
+                        Some(service) => ServicedStop::Service(Box::new(service)),
+                        None => ServicedStop::Returned,
+                    });
+                }
+                if switched {
+                    return Ok(ServicedStop::Returned);
+                }
+                (stopped.next, None)
             }
-            return Ok(IdleStop::Service(Box::new(service)));
-        }
-        if switched {
-            return Ok(IdleStop::Idle);
-        }
-        match stopped.next {
-            // EL1 left its idle loop for the host (a service record, or
-            // host work), or a kick: its EL1 boundary was already settled
-            // above; let the pool probe the zone again.
-            Ok(None) => Ok(IdleStop::Idle),
-            // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier
-            // runs one root, which a host executor always loads; a native
-            // owner's idle service is not served here.
-            Ok(Some(raw)) => Err(Self::unserved(&format!(
+        };
+        match (next, loaded) {
+            // The entry returned on its kick, or at a boundary that owes the
+            // guest nothing: on a loaded seat a pending default action ends
+            // the run here, or the lane's reschedule rule decides. On the idle
+            // peer EL1 left its idle loop for the host (a service record, or
+            // host work), or a kick: the pool probes the zone again.
+            (Ok(None), None) => Ok(ServicedStop::Returned),
+            (Ok(None), Some((binding, ..))) => {
+                self.settle_non_syscall_el1_boundary(lane)?;
+                match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {
+                    ExecutorExit::ResumeEl1 => Ok(ServicedStop::Returned),
+                    exit => Ok(ServicedStop::Settled(exit)),
+                }
+            }
+            (Ok(Some(raw)), Some((binding, task, submission))) => {
+                let exit = self.service_syscall(lane, binding, task, raw, submission)?;
+                self.before_next_entry(lane, binding, exit)
+                    .map(ServicedStop::Settled)
+            }
+            // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier runs
+            // one root, which a host executor always loads; a native owner's
+            // idle service is not served here.
+            (Ok(Some(raw)), None) => Err(Self::unserved(&format!(
                 "a native syscall {} on the idle peer",
                 raw.native_number.0
             ))),
-            Err(error) => Err(error),
+            (Err(fault @ TrapError::EL0Fault { .. }), Some((binding, ..))) => {
+                self.settle_non_syscall_el1_boundary(lane)?;
+                let exit = self.service_fault(lane, binding, fault)?;
+                self.before_next_entry(lane, binding, exit)
+                    .map(ServicedStop::Settled)
+            }
+            // The in-ring root owner retired the process: its terminal status
+            // is the run's result.
+            (Err(TrapError::NativeRootExit { status, .. }), Some(_)) => self
+                .publish_native_root_exit(lane, status)
+                .map(ServicedStop::Settled),
+            (Err(error), Some(_)) => Err(Self::unserved(&format!("the stop {error}"))),
+            (Err(error), None) => Err(error),
         }
     }
 
@@ -5303,7 +5296,8 @@ mod served_boundary_tests {
 
     use super::super::forward::SharedForwardHost;
     use super::super::{
-        CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
+        CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane, LoadedSeat,
+        ServicedStop, StopSeat,
     };
     use super::{
         GuestExitStatus, SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop,
@@ -5495,9 +5489,9 @@ mod served_boundary_tests {
     }
 
     /// #4164: when a soft A64 loaded stop exits via `Ok(None)` (kick / pending
-    /// host work after an EL1 ring-served syscall), `service_loaded_stop` must
+    /// host work after an EL1 ring-served syscall), `service_stop (loaded)` must
     /// consume slot 0's `ServedBoundary::Completed` before returning
-    /// `LoadedStop::Kick`. Otherwise the very next forwarded `getrandom(buf, 32, 0)`
+    /// `ServicedStop::Returned`. Otherwise the very next forwarded `getrandom(buf, 32, 0)`
     /// misreads the stale `Completed` flag and returns `buf` (`raw.args[0]`, a
     /// guest heap/stack pointer like `0x140_0016_2100`) instead of `32` bytes.
     #[test]
@@ -5566,24 +5560,28 @@ mod served_boundary_tests {
 
                 let kick_outcome = h
                     .service
-                    .service_loaded_stop(
+                    .service_stop(
                         &mut h.lane,
-                        &h.binding,
-                        task,
-                        h.generation,
-                        ingress,
-                        SoftA64Stop {
-                            next: Ok(None),
-                            exit: SoftZoneExit::Root,
-                            service: None,
-                        },
-                        0,
-                        &mut submission,
+                        StopSeat::Loaded(
+                            LoadedSeat {
+                                binding: &h.binding,
+                                task,
+                                generation: h.generation,
+                                ingress,
+                                exited: 0,
+                                submission: &mut submission,
+                            },
+                            SoftA64Stop {
+                                next: Ok(None),
+                                exit: SoftZoneExit::Root,
+                                service: None,
+                            },
+                        ),
                     )
                     .expect("service Ok(None) kick stop");
                 assert!(
-                    matches!(kick_outcome, LoadedStop::Kick),
-                    "expected LoadedStop::Kick"
+                    matches!(kick_outcome, ServicedStop::Returned),
+                    "expected ServicedStop::Returned"
                 );
 
                 // 2. The very next forwarded `getrandom(buf_va, 32, 0)` runs
@@ -5595,19 +5593,23 @@ mod served_boundary_tests {
                     .expect("publish ingress 2");
                 let _ = h
                     .service
-                    .service_loaded_stop(
+                    .service_stop(
                         &mut h.lane,
-                        &h.binding,
-                        task,
-                        h.generation,
-                        ingress,
-                        SoftA64Stop {
-                            next: Ok(Some(raw)),
-                            exit: SoftZoneExit::Root,
-                            service: None,
-                        },
-                        0,
-                        &mut submission,
+                        StopSeat::Loaded(
+                            LoadedSeat {
+                                binding: &h.binding,
+                                task,
+                                generation: h.generation,
+                                ingress,
+                                exited: 0,
+                                submission: &mut submission,
+                            },
+                            SoftA64Stop {
+                                next: Ok(Some(raw)),
+                                exit: SoftZoneExit::Root,
+                                service: None,
+                            },
+                        ),
                     )
                     .expect("service getrandom stop");
 
@@ -5653,7 +5655,7 @@ mod served_boundary_tests {
         );
     }
 
-    /// #4164: `service_idle_stop` (`Ok(None)`), `service_loaded_stop`
+    /// #4164: `service_stop (idle)` (`Ok(None)`), `service_stop (loaded)`
     /// (`Err(TrapError::EL0Fault)`), and `settle_thread_exit` must each consume
     /// any stale `ServedBoundary` on slot 0.
     #[test]
@@ -5676,27 +5678,27 @@ mod served_boundary_tests {
                     exec_replacement: None,
                 };
 
-                // 1. `service_idle_stop` on `Ok(None)`.
+                // 1. `service_stop (idle)` on `Ok(None)`.
                 slot_current_task(region).linux.record_completed_with_work();
                 let idle = h
                     .service
-                    .service_idle_stop(
+                    .service_stop(
                         &mut h.lane,
-                        SoftA64IdleStop {
+                        StopSeat::Idle(SoftA64IdleStop {
                             next: Ok(None),
                             service: None,
                             switched_current: None,
-                        },
+                        }),
                     )
                     .expect("service idle Ok(None)");
-                assert!(matches!(idle, IdleStop::Idle));
+                assert!(matches!(idle, ServicedStop::Returned));
                 assert_eq!(
                     carrick_el1_abi::take_served_boundary(SOFT_A64_SEAT_SLOT),
                     None,
-                    "service_idle_stop Ok(None) must clear stale ServedBoundary"
+                    "service_stop (idle) Ok(None) must clear stale ServedBoundary"
                 );
 
-                // 2. `service_loaded_stop` on `Err(TrapError::EL0Fault)`.
+                // 2. `service_stop (loaded)` on `Err(TrapError::EL0Fault)`.
                 let ingress = h
                     .service
                     .publish_ingress(&mut h.lane, &h.binding, task, h.generation)
@@ -5706,25 +5708,29 @@ mod served_boundary_tests {
                 let fault = TrapError::el0_fault(0x9200_0007, CODE_VA, 0, 0, 0, 0, 0, 0, false);
                 let _ = h
                     .service
-                    .service_loaded_stop(
+                    .service_stop(
                         &mut h.lane,
-                        &h.binding,
-                        task,
-                        h.generation,
-                        ingress,
-                        SoftA64Stop {
-                            next: Err(fault),
-                            exit: SoftZoneExit::Root,
-                            service: None,
-                        },
-                        0,
-                        &mut submission,
+                        StopSeat::Loaded(
+                            LoadedSeat {
+                                binding: &h.binding,
+                                task,
+                                generation: h.generation,
+                                ingress,
+                                exited: 0,
+                                submission: &mut submission,
+                            },
+                            SoftA64Stop {
+                                next: Err(fault),
+                                exit: SoftZoneExit::Root,
+                                service: None,
+                            },
+                        ),
                     )
                     .expect("service EL0Fault stop");
                 assert_eq!(
                     carrick_el1_abi::take_served_boundary(SOFT_A64_SEAT_SLOT),
                     None,
-                    "service_loaded_stop EL0Fault must clear stale ServedBoundary"
+                    "service_stop (loaded) EL0Fault must clear stale ServedBoundary"
                 );
 
                 // 3. `settle_thread_exit` on thread retirement.
@@ -5764,7 +5770,8 @@ mod switched_native_el0_tests {
 
     use super::super::forward::SharedForwardHost;
     use super::super::{
-        CarrierSeatFactory as _, IdleStop, IsaExitService, IsaTaskBinding as _, Lane, LoadedStop,
+        CarrierSeatFactory as _, IsaExitService, IsaTaskBinding as _, Lane, LoadedSeat,
+        ServicedStop, StopSeat,
     };
     use super::{
         SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop, SoftA64Seat,
@@ -6054,16 +6061,16 @@ mod switched_native_el0_tests {
         let mut live_loaded_stop = None;
         let result: Result<(), TrapError> = if idle_path {
             service
-                .service_idle_stop(
+                .service_stop(
                     &mut lane,
-                    SoftA64IdleStop {
+                    StopSeat::Idle(SoftA64IdleStop {
                         next,
                         service: None,
                         switched_current: Some(target_record),
-                    },
+                    }),
                 )
                 .map(|idle| {
-                    outcome_ok = matches!(idle, IdleStop::Idle);
+                    outcome_ok = matches!(idle, ServicedStop::Returned);
                 })
         } else {
             let task = binding.task();
@@ -6082,27 +6089,19 @@ mod switched_native_el0_tests {
                 exec_replacement: None,
             };
             service
-                .service_loaded_stop(
-                    &mut lane,
-                    &binding,
-                    task,
-                    generation,
-                    ingress,
-                    SoftA64Stop {
+                .service_stop(&mut lane, StopSeat::Loaded(LoadedSeat {binding: &binding,task,generation,ingress,exited:0,submission:&mut submission},SoftA64Stop {
                         next,
                         exit: SoftZoneExit::Switched {
                             current: target_record,
                             own,
                         },
                         service: None,
-                    },
-                    0,
-                    &mut submission,
+                    }),
                 )
                 .map(|stopped| {
                     outcome_ok = matches!(
                         stopped,
-                        LoadedStop::Settled(
+                        ServicedStop::Settled(
                             crate::vcpu_loop::executor::ExecutorExit::BlockedContinuation {
                                 ref continuation,
                                 ..
@@ -6247,7 +6246,7 @@ mod idle_boundary_tests {
     use carrick_kernel::kernel::Scheduler;
 
     use super::super::forward::SharedForwardHost;
-    use super::super::{IdleStop, IsaExitService, Lane};
+    use super::super::{IsaExitService, Lane, ServicedStop, StopSeat};
     use super::{
         SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop, SoftA64Seat,
         SoftA64TaskBinding,
@@ -6319,22 +6318,22 @@ mod idle_boundary_tests {
             "slot 0 starts with pending host work"
         );
         let outcome = service
-            .service_idle_stop(
+            .service_stop(
                 &mut lane,
-                SoftA64IdleStop {
+                StopSeat::Idle(SoftA64IdleStop {
                     next: Ok(None),
                     service: None,
                     switched_current: None,
-                },
+                }),
             )
-            .expect("service_idle_stop(Ok(None)) must succeed");
+            .expect("service_stop (idle)(Ok(None)) must succeed");
         assert!(
-            matches!(outcome, IdleStop::Idle),
-            "Ok(None) settles as IdleStop::Idle"
+            matches!(outcome, ServicedStop::Returned),
+            "Ok(None) settles as ServicedStop::Returned"
         );
         assert!(
             !carrick_el1_abi::peek_pending_host_work(slot),
-            "service_idle_stop(Ok(None)) must clear slot 0's pending_host_work doorbell"
+            "service_stop (idle)(Ok(None)) must clear slot 0's pending_host_work doorbell"
         );
     }
 }

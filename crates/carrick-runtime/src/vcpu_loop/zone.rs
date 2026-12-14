@@ -878,7 +878,7 @@ impl SwitchedRecordIdentity {
 
 /// Shared disposition for a thread EL1 switched onto `slot` that exited to the
 /// host (#4118 / #4142). Both HVF (`reconcile_zone_exit`) and Soft A64
-/// (`service_switched`, `service_idle_stop`) call [`settle_switched_current`]
+/// (`service_switched`, `service_stop`) call [`settle_switched_current`]
 /// so the two backends cannot diverge on ring-owned EL0 preemptions,
 /// ring-owned EL0 faults, or host-owned handbacks.
 pub(crate) enum SwitchedCurrentDisposition {
