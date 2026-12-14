@@ -2067,6 +2067,14 @@ fn control_wake_during_handoff_latches_its_quantum_without_queueing_the_unenroll
             0,
             "the successor is published by its settlement, after enrolment"
         );
+        if latched {
+            fixture.scheduler.wake(root).expect("paired generic wake");
+            assert_eq!(
+                fixture.scheduler.queued_len(),
+                0,
+                "a control quantum does not authorize an early generic wake"
+            );
+        }
         release.wait();
         settle.join().expect("settler").expect("enrolled handoff");
         assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");

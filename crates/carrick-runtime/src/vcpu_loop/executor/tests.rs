@@ -7451,7 +7451,7 @@ fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun(
     terminal_rx
         .recv_timeout(Duration::from_secs(1))
         .expect("parent terminal settlement");
-    pool.shutdown().expect("clean shutdown");
+    let report = pool.shutdown().expect("clean shutdown");
 
     assert_eq!(
         activated.load(Ordering::SeqCst),
@@ -7469,8 +7469,12 @@ fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun(
         fixture.child_threads.is_empty(),
         "the child was never published"
     );
-    assert!(
-        terminal_rx.try_iter().count() == 0,
+    assert_eq!(
+        report.events().iter().filter(|receipt| matches!(
+            receipt.event,
+            ExecutorPoolEvent::SettledExited { thread, .. } if thread == fixture.parent.thread().key()
+        )).count(),
+        1,
         "the parent settles terminally exactly once"
     );
 }
