@@ -363,7 +363,7 @@ pub fn try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
     hook: KvmLoadedPreEntryHook,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
     let debug_server = install_unprepared_cpl0_debug_server(&dispatcher)?;
-    run_prepared_kvm_pool_with_debug(
+    run_prepared_cpl0_pool_with_debug(
         machine,
         root_context,
         dispatcher,
@@ -897,7 +897,7 @@ pub fn try_run_prepared_kvm_pool_with_test_control(
     test_control: KvmPoolTestControl,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
     let debug_server = install_unprepared_cpl0_debug_server(&dispatcher)?;
-    run_prepared_kvm_pool_with_debug(
+    run_prepared_cpl0_pool_with_debug(
         machine,
         root_context,
         dispatcher,
@@ -1222,28 +1222,6 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
     )
     .map_err(|failure| failure.error)
     .map(|outcome| outcome.run)
-}
-
-#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-fn run_prepared_kvm_pool_with_debug(
-    machine: carrick_vmm_kvm::cpl0_boot::Cpl0Carrier,
-    root_context: carrick_kernel::kernel::KernelContext,
-    dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
-    max_traps: usize,
-    debug_server: Option<PreparedKvmDebugServer>,
-    #[cfg(feature = "carrier-pool-test-control")] test_control: KvmPoolTestControl,
-    lane_exit_budgets: Option<(usize, usize)>,
-) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
-    run_prepared_cpl0_pool_with_debug(
-        machine,
-        root_context,
-        dispatcher,
-        max_traps,
-        debug_server,
-        #[cfg(feature = "carrier-pool-test-control")]
-        test_control,
-        lane_exit_budgets,
-    )
 }
 
 /// What [`try_run_prepared_cpl0_pool`] returns for carrier `C`.
