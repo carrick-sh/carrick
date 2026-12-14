@@ -5,11 +5,12 @@
 # alone, and is restored before the next:
 #   S4  idle ticket handed back to the pool -> ServicedStop::Service
 #   S6  idle thread-stock ticket in `finish_service` (`None if thread_stock`)
-# The witness is soft_a64_idle_seat_serves_a_pinned_workers_tickets (a worker
-# pinned to the idle vCPU). A mutant is KILLED when the run fails and a test
+#   S2  idle `Ok(None)` -> Returned (the idle peer's kick or host-work return)
+# The witness is soft_a64_idle_seat_serves_a_released_workers_tickets (a worker
+# released only once the root waits on the host). A mutant is KILLED when the run fails and a test
 # fails carrying that mutant's message; the head's green control is the
 # dispatch's own test step (same filter).
-# Usage: [LOG_DIR=..] 4073-soft-a64-idle-tickets.sh [S4 S6]
+# Usage: [LOG_DIR=..] 4073-soft-a64-idle-tickets.sh [S4 S6 S2]
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -20,7 +21,7 @@ fi
 
 runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4073-soft-a64-idle-tickets.XXXXXX)}
-filter=${FILTER:-soft_a64_idle_seat_serves_a_pinned_workers_tickets}
+filter=${FILTER:-soft_a64_idle_seat_serves_a_released_workers_tickets}
 export CARRICK_RUN_ID=${CARRICK_RUN_ID:-4073-soft-a64-idle-tickets}
 mkdir -p "$log_dir"
 
@@ -61,6 +62,16 @@ if mutation == "S4":
         "                            ));\n"
         "                        }",
     )
+elif mutation == "S2":
+    anchor = "            (Ok(None), None) => Ok(ServicedStop::Returned),"
+    if source.count(anchor) != 1:
+        raise SystemExit(f"S2: anchor matched {source.count(anchor)} times")
+    result = source.replace(
+        anchor,
+        "            (Ok(None), None) => Err(TrapError::Hypervisor(\n"
+        '                "mutant S2: soft idle Ok(None) Returned".into(),\n'
+        "            )),",
+    )
 elif mutation == "S6":
     result = fail_first(
         "            None if thread_stock => {",
@@ -74,7 +85,7 @@ PY
 }
 
 if (( $# == 0 )); then
-    set -- S4 S6
+    set -- S4 S6 S2
 fi
 status=0
 for mutant in "$@"; do
