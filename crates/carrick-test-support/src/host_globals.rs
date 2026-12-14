@@ -80,7 +80,18 @@ impl HostGlobalsLease {
             // Once per process, from this one site: the installer compares
             // function addresses, and one site names one address.
             INSTALL_SAMPLER.call_once(|| {
-                carrick_el1_abi::install_el1_region_host_sampler(sample_published_region);
+                // SAFETY: `sample_published_region` reads the word and the
+                // publication's pin under `PUBLISHED_MAPPING`, the lock every
+                // lease publication and withdrawal takes. It pairs a pin only
+                // with the address it was published for, and
+                // `publish_el1_region` publishes only the base of a
+                // `ZeroedPages` mapping of at least `EL1_REGION_SIZE` bytes,
+                // whose pin keeps it mapped. Any other address it returns was
+                // stored by a raw publisher, which keeps its region mapped
+                // until it withdraws the word.
+                unsafe {
+                    carrick_el1_abi::install_el1_region_host_sampler(sample_published_region);
+                }
             });
             let guard = HOST_GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
             let leaked = carrick_el1_abi::get_el1_region_host_ptr();
@@ -119,6 +130,15 @@ impl HostGlobalsLease {
             mapping.is_some(),
             "EL1 region {address:#x} is not the base of a ZeroedPages mapping: \
              publish a TestEl1Region, whose mapping the lease can share with readers"
+        );
+        // Readers address the whole region through the pin: a shorter
+        // mapping would leave the residency table outside what it keeps.
+        let mapped = mapping.as_ref().map_or(0, ZeroedPagesPin::len);
+        assert!(
+            mapped >= carrick_el1_abi::EL1_REGION_SIZE as usize,
+            "EL1 region {address:#x} maps {mapped:#x} bytes, short of the \
+             {:#x}-byte EL1 region readers address",
+            carrick_el1_abi::EL1_REGION_SIZE
         );
         let mut published = PUBLISHED_MAPPING
             .lock()
@@ -281,6 +301,31 @@ mod tests {
         drop(publication);
     }
 
+    /// A mapping shorter than the EL1 region is refused, and the refusal
+    /// publishes nothing: its pin could not keep the residency table mapped
+    /// (#4064 review P1-1).
+    #[test]
+    fn a_mapping_shorter_than_the_region_is_refused() {
+        let lease = HostGlobalsLease::acquire();
+        let short = ZeroedPages::new(carrick_el1_abi::EL1_REGION_SIZE as usize - 4096);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _publication = lease.publish_el1_region(short.as_ptr());
+        }));
+        let message = *refused
+            .expect_err("a short mapping must be refused")
+            .downcast::<String>()
+            .expect("a formatted refusal");
+        assert!(message.contains("short of the"), "{message}");
+        let sample = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(sample.ptr, 0, "the refusal published nothing");
+        assert!(sample.mapping.is_none());
+        // A full-length region still publishes.
+        let full = crate::TestEl1Region::zeroed();
+        let publication = lease.publish_el1_region(full.as_ptr());
+        assert!(carrick_el1_abi::sample_el1_region_host().mapping.is_some());
+        drop(publication);
+    }
+
     /// A sample never pairs one address with another region's mapping: when
     /// a raw publisher replaces the word under a live publication, the
     /// sample reports the raw address with no ownership.
@@ -314,6 +359,7 @@ mod tests {
             }
         }
         drop(HostGlobalsLease::acquire());
-        carrick_el1_abi::install_el1_region_host_sampler(other);
+        // SAFETY: `other` only ever reports that no region is published.
+        unsafe { carrick_el1_abi::install_el1_region_host_sampler(other) };
     }
 }

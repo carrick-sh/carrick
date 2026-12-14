@@ -4281,11 +4281,37 @@ static EL1_REGION_HOST_SAMPLER: core::sync::atomic::AtomicPtr<()> =
 /// it publishes. One publisher kind per process installs one; installing the
 /// same sampler again is a no-op.
 ///
+/// # Safety
+///
+/// Host readers dereference what the sampler returns, so every sample it
+/// returns must satisfy, for as long as the sample lives:
+///
+/// - `ptr` is zero, or the host address of a mapped EL1 region of at least
+///   [`EL1_REGION_SIZE`] bytes that was published in this process's EL1
+///   region word ([`record_el1_region_host_ptr`]) when it was sampled;
+/// - a `Some(mapping)` keeps exactly that region mapped while it is held,
+///   even after its publisher withdraws and drops the region;
+/// - a `None` mapping is only returned for a region whose publisher keeps it
+///   mapped until it withdraws the word, as [`record_el1_region_host_ptr`]
+///   requires of every publisher;
+/// - the sampler reads the word and the mapping atomically with respect to
+///   its publisher's withdrawal, so a sample never pairs one region's address
+///   with another region's mapping.
+///
+/// A safe caller cannot install a sampler (carrick#4064):
+///
+/// ```compile_fail,E0133
+/// fn forged() -> carrick_el1_abi::El1RegionHostSample {
+///     carrick_el1_abi::El1RegionHostSample { ptr: 0x1000, mapping: None }
+/// }
+/// carrick_el1_abi::install_el1_region_host_sampler(forged);
+/// ```
+///
 /// # Panics
 ///
 /// When a different sampler is already installed: two publishers would each
 /// believe they order every withdrawal against every sample.
-pub fn install_el1_region_host_sampler(sampler: El1RegionHostSampler) {
+pub unsafe fn install_el1_region_host_sampler(sampler: El1RegionHostSampler) {
     let new = sampler as *mut ();
     match EL1_REGION_HOST_SAMPLER.compare_exchange(
         core::ptr::null_mut(),
@@ -4309,12 +4335,27 @@ pub fn install_el1_region_host_sampler(sampler: El1RegionHostSampler) {
 /// Read the published EL1 region for a host reader that keeps addressing it:
 /// the address, and the mapping ownership its publisher shares, if any.
 pub fn sample_el1_region_host() -> El1RegionHostSample {
+    sample_el1_region_host_around(|| {})
+}
+
+/// [`sample_el1_region_host`], running `between` after the publication word
+/// is read and before the installed sampler is: the one point where a first
+/// installation and publication can interleave with a reader (carrick#4064).
+/// Only a witness of that interleaving passes anything but a no-op.
+///
+/// The order is the guarantee. A publisher installs its sampler before it
+/// stores a word, so a reader whose acquire load of the word sees a sharing
+/// publisher's address also sees that publisher's sampler, and takes its
+/// locked sample instead of the word. Only a word stored by a publisher that
+/// installed no sampler (a carrier, which keeps its region mapped until it
+/// withdraws the word) is returned without ownership.
+#[doc(hidden)]
+pub fn sample_el1_region_host_around(between: impl FnOnce()) -> El1RegionHostSample {
+    let ptr = get_el1_region_host_ptr();
+    between();
     let installed = EL1_REGION_HOST_SAMPLER.load(Ordering::Acquire);
     if installed.is_null() {
-        return El1RegionHostSample {
-            ptr: get_el1_region_host_ptr(),
-            mapping: None,
-        };
+        return El1RegionHostSample { ptr, mapping: None };
     }
     // SAFETY: the only non-null values stored are `El1RegionHostSampler`
     // pointers (see `install_el1_region_host_sampler`).
