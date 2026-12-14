@@ -2611,6 +2611,8 @@ impl PreparedRun {
                         workdir: None,
                         el1_elf_override: None,
                         max_syscalls: max_traps,
+                        // Unused: boot_soft_root_with_dispatcher keeps the prepared dispatcher's stdio sink.
+                        stdio: StdioMode::Captured,
                     };
                     crate::vcpu_loop::executor::carrier::soft_a64::run_prepared_soft_a64_root(
                         dispatcher, &config,

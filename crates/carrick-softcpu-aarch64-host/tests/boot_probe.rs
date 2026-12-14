@@ -2582,6 +2582,7 @@ fn soft_cpu_runs_dynamic_glibc_hello_through_production_dispatch() {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let receipt = run_hello_via_hvc2_dispatch(&config)
         .expect("dynamic glibc hello must complete through production kernel dispatch");
@@ -2628,6 +2629,7 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let mut entry = None;
     let run = common::run_pool(
@@ -2742,6 +2744,7 @@ fn soft_cpu_runs_static_musl_hello_through_production_dispatch() {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let receipt = run_hello_via_hvc2_dispatch(&config)
         .expect("static musl hello must complete through production kernel dispatch");
@@ -2831,6 +2834,7 @@ fn run_alias_fixture(shape: &str, expected: &str) {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let run = run_production_soft_root(&config)
         .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
@@ -2946,6 +2950,7 @@ fn run_default_sigsegv_alias_fixture(shape: &str, expected_si_code: i32) {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let run = run_production_soft_root(&config)
         .unwrap_or_else(|error| panic!("read-only alias {shape}: the carrier failed: {error}"));
@@ -3129,6 +3134,7 @@ fn soft_cpu_runs_dynamic_cpython_through_production_dispatch() {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let started = std::time::Instant::now();
     let run = run_production_soft_root(&config)
@@ -3229,6 +3235,7 @@ fn soft_run_resolves_the_pip_row_and_runs_its_python_through_production_dispatch
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let run = run_production_soft_root(&config)
         .expect("python --version must complete through production kernel dispatch");
@@ -3589,6 +3596,7 @@ fn soft_cpu_cpython_sched_getaffinity_succeeds_through_production_dispatch() {
         workdir: None,
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 4096,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let run = run_production_soft_root(&config)
         .expect("CPython os.sched_getaffinity(0) must complete through production dispatch");

@@ -2171,3 +2171,112 @@ fn dispatch_l2a_ignored_witnesses() {
     load.store(false, std::sync::atomic::Ordering::Relaxed);
     worker.join().expect("join deliberate load worker");
 }
+
+/// #4078 C3: `carrick debug soft-run` must stream guest stdout and stderr live
+/// before the guest exits (using `StdioMode::Inherit`, matching `carrick run`),
+/// rather than buffering all output until exit.
+#[test]
+fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
+    use std::io::Read as _;
+    use wait_timeout::ChildExt as _;
+
+    let rootfs = fixture_rootfs("a64_stream_stdout_before_exit.S", "stream_stdout");
+    let upper = tempfile::tempdir().unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("carrick");
+    let mut child = std::process::Command::new(bin)
+        .args(["debug", "soft-run", "--rootfs"])
+        .arg(rootfs.path())
+        .arg("--upper")
+        .arg(upper.path())
+        .arg("--el1-elf")
+        .arg(el1_elf())
+        .args(["--", "/stream_stdout"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn carrick debug soft-run");
+
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let out_reader = std::thread::spawn(move || {
+        let mut live = [0u8; 5];
+        let res = stdout.read_exact(&mut live);
+        let _ = out_tx.send(res.map(|()| live));
+        let mut rest = Vec::new();
+        let _ = stdout.read_to_end(&mut rest);
+        rest
+    });
+
+    let (err_tx, err_rx) = std::sync::mpsc::channel();
+    let err_reader = std::thread::spawn(move || {
+        let mut live = [0u8; 5];
+        let res = stderr.read_exact(&mut live);
+        let _ = err_tx.send(res.map(|()| live));
+        let mut rest = Vec::new();
+        let _ = stderr.read_to_end(&mut rest);
+        rest
+    });
+
+    let live_out = match out_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(bytes)) => bytes,
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "stdout did not stream LIVE\\n before guest exit (buffered until exit?): {other:?}"
+            );
+        }
+    };
+    assert_eq!(&live_out, b"LIVE\n");
+
+    let live_err = match err_rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(Ok(bytes)) => bytes,
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "stderr did not stream ERR!\\n before guest exit (buffered until exit?): {other:?}"
+            );
+        }
+    };
+    assert_eq!(&live_err, b"ERR!\n");
+
+    // Prove the guest is still running when both LIVE\n and ERR!\n arrived.
+    assert!(
+        child.try_wait().expect("try_wait").is_none(),
+        "guest must still be alive when streamed stdout/stderr markers arrive"
+    );
+
+    // Release the guest and assert clean exit 42 with DONE\n and zero duplicate output.
+    std::fs::write(upper.path().join("release"), b"go\n").expect("create /release");
+    let status = child
+        .wait_timeout(Duration::from_secs(30))
+        .expect("wait_timeout")
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("carrick debug soft-run did not exit after /release was created");
+        });
+    let rest_out = out_reader.join().expect("join stdout reader");
+    let rest_err = err_reader.join().expect("join stderr reader");
+    assert_eq!(
+        status.code(),
+        Some(42),
+        "expected guest exit 42; rest_out={:?} rest_err={:?}",
+        String::from_utf8_lossy(&rest_out),
+        String::from_utf8_lossy(&rest_err)
+    );
+    assert_eq!(
+        rest_out.as_slice(),
+        b"DONE\n",
+        "remaining stdout must be DONE\\n only (no duplicate buffered replay at exit)"
+    );
+    assert!(
+        !String::from_utf8_lossy(&rest_err).contains("ERR!\n"),
+        "stderr must not replay ERR!\\n at exit; rest_err={:?}",
+        String::from_utf8_lossy(&rest_err)
+    );
+}

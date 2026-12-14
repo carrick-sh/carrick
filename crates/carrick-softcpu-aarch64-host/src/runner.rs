@@ -140,6 +140,12 @@ pub struct SoftSingleProcessConfig<'a> {
     pub workdir: Option<&'a str>,
     pub el1_elf_override: Option<&'a [u8]>,
     pub max_syscalls: usize,
+    /// Stdio routing for [`boot_soft_root`] (`carrick debug soft-run` uses
+    /// [`carrick_kernel::dispatch::StdioMode::Inherit`] to stream stdout/stderr
+    /// live; tests default to `Captured`). Ignored by
+    /// [`boot_soft_root_with_dispatcher`], which keeps the prepared
+    /// dispatcher's stdio sink.
+    pub stdio: carrick_kernel::dispatch::StdioMode,
 }
 
 impl<'a> SoftSingleProcessConfig<'a> {
@@ -155,6 +161,7 @@ impl<'a> SoftSingleProcessConfig<'a> {
             workdir: None,
             el1_elf_override: None,
             max_syscalls: 4096,
+            stdio: carrick_kernel::dispatch::StdioMode::Captured,
         }
     }
 
@@ -1853,6 +1860,20 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
+    let stdio_sink = match config.stdio {
+        carrick_kernel::dispatch::StdioMode::Captured => {
+            carrick_kernel::dispatch::StdioSink::Captured
+        }
+        carrick_kernel::dispatch::StdioMode::Inherit => {
+            carrick_kernel::dispatch::StdioSink::Inherit
+        }
+        carrick_kernel::dispatch::StdioMode::Piped => {
+            return Err(
+                "StdioMode::Piped requires a caller-owned StdioSink via boot_soft_root_with_dispatcher"
+                    .to_owned(),
+            );
+        }
+    };
     // Acquire the process-global soft carrier lease BEFORE creating any
     // container or PID namespace, so a concurrent soft carrier is refused
     // immediately with `SoftCarrierActiveError`.
@@ -1869,6 +1890,7 @@ where
         .map_err(|e| format!("soft root PID namespace: {e}"))?;
     let mut dispatcher = SyscallDispatcher::with_bridges_in_container(soft_bridges(), container)
         .map_err(|e| format!("soft root bootstrap: {e}"))?;
+    dispatcher.set_stdio_sink(stdio_sink);
     if let Some(root_dir) = config.rootfs_dir {
         let rootfs = RootFs::from_immutable_host_dir(root_dir).map_err(|e| {
             format!(
@@ -3251,5 +3273,143 @@ mod tests {
         SoftSignalGlue::poke();
         assert_eq!(SoftSignalGlue::host_to_linux(15), 15);
         assert_eq!(SoftSignalGlue::linux_to_host(15), 15);
+    }
+
+    /// #4078 C3: `boot_soft_root` applies `SoftSingleProcessConfig::stdio`
+    /// using the same `StdioMode` type as `carrick run`:
+    /// - `Captured` (default) buffers fd 1/2 in `dispatcher.stdout()` / `stderr()`.
+    /// - `Inherit` writes directly to inherited host fds, leaving the capture
+    ///   buffers empty so `carrick debug soft-run` streams output live.
+    /// - `Piped` is refused cleanly without poisoning `SoftCarrierLease`.
+    #[test]
+    fn boot_soft_root_applies_stdio_mode_and_refuses_piped() {
+        use carrick_kernel::compat::SyscallArgs;
+        use carrick_kernel::dispatch::{LinearMemory, StdioMode};
+
+        let _guard = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elf = minimal_soft_aarch64_elf();
+
+        // 1. Negative witness: `Piped` is refused before acquiring the lease.
+        let mut piped = SoftSingleProcessConfig::new(&elf, "/soft-stdio-piped");
+        piped.stdio = StdioMode::Piped;
+        let err = boot_soft_root(&piped, BootOnlySoftExecutor)
+            .err()
+            .expect("boot_soft_root must refuse StdioMode::Piped without a caller sink");
+        assert!(
+            err.contains("StdioMode::Piped"),
+            "refusal must name StdioMode::Piped, got: {err}"
+        );
+
+        // 2. Default `Captured`: fd 1/2 writes land in dispatcher capture buffers.
+        {
+            let captured = SoftSingleProcessConfig::new(&elf, "/soft-stdio-captured");
+            assert_eq!(captured.stdio, StdioMode::Captured);
+            let mut carrier = boot_soft_root(&captured, BootOnlySoftExecutor)
+                .expect("boot soft root in Captured mode")
+                .into_carrier();
+            {
+                let SoftRootView {
+                    context,
+                    dispatcher,
+                    ..
+                } = carrier.root_view().expect("root view");
+                let mut dispatcher = dispatcher.lock().expect("lock dispatcher");
+                let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
+                memory.write_bytes(0x4000, b"CAP\n").expect("write stdout");
+                memory.write_bytes(0x4040, b"CER\n").expect("write stderr");
+                let reporter = CompatReporter::default();
+                assert_eq!(
+                    dispatcher
+                        .dispatch(
+                            context,
+                            SyscallRequest::new(
+                                carrick_abi::syscall::nr::WRITE.raw(),
+                                SyscallArgs::from([1, 0x4000, 4, 0, 0, 0]),
+                            ),
+                            &mut memory,
+                            &reporter,
+                        )
+                        .expect("dispatch write(1)"),
+                    DispatchOutcome::Returned { value: 4 }
+                );
+                assert_eq!(
+                    dispatcher
+                        .dispatch(
+                            context,
+                            SyscallRequest::new(
+                                carrick_abi::syscall::nr::WRITE.raw(),
+                                SyscallArgs::from([2, 0x4040, 4, 0, 0, 0]),
+                            ),
+                            &mut memory,
+                            &reporter,
+                        )
+                        .expect("dispatch write(2)"),
+                    DispatchOutcome::Returned { value: 4 }
+                );
+                assert_eq!(dispatcher.stdout(), b"CAP\n");
+                assert_eq!(dispatcher.stderr(), b"CER\n");
+            }
+            carrier.retire().expect("retire carrier");
+        }
+
+        // 3. `Inherit`: fd 1/2 writes stream directly and leave capture buffers empty.
+        {
+            let mut inherited = SoftSingleProcessConfig::new(&elf, "/soft-stdio-inherit");
+            inherited.stdio = StdioMode::Inherit;
+            let mut carrier = boot_soft_root(&inherited, BootOnlySoftExecutor)
+                .expect("boot soft root in Inherit mode")
+                .into_carrier();
+            {
+                let SoftRootView {
+                    context,
+                    dispatcher,
+                    ..
+                } = carrier.root_view().expect("root view");
+                let mut dispatcher = dispatcher.lock().expect("lock dispatcher");
+                let mut memory = LinearMemory::new(0x4000, vec![0; 0x100]);
+                memory.write_bytes(0x4000, b"INH\n").expect("write stdout");
+                memory.write_bytes(0x4040, b"IER\n").expect("write stderr");
+                let reporter = CompatReporter::default();
+                assert_eq!(
+                    dispatcher
+                        .dispatch(
+                            context,
+                            SyscallRequest::new(
+                                carrick_abi::syscall::nr::WRITE.raw(),
+                                SyscallArgs::from([1, 0x4000, 4, 0, 0, 0]),
+                            ),
+                            &mut memory,
+                            &reporter,
+                        )
+                        .expect("dispatch write(1)"),
+                    DispatchOutcome::Returned { value: 4 }
+                );
+                assert_eq!(
+                    dispatcher
+                        .dispatch(
+                            context,
+                            SyscallRequest::new(
+                                carrick_abi::syscall::nr::WRITE.raw(),
+                                SyscallArgs::from([2, 0x4040, 4, 0, 0, 0]),
+                            ),
+                            &mut memory,
+                            &reporter,
+                        )
+                        .expect("dispatch write(2)"),
+                    DispatchOutcome::Returned { value: 4 }
+                );
+                assert!(
+                    dispatcher.stdout().is_empty(),
+                    "StdioMode::Inherit must stream stdout directly, not buffer into dispatcher.stdout()"
+                );
+                assert!(
+                    dispatcher.stderr().is_empty(),
+                    "StdioMode::Inherit must stream stderr directly, not buffer into dispatcher.stderr()"
+                );
+            }
+            carrier.retire().expect("retire carrier");
+        }
     }
 }

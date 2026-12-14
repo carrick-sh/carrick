@@ -102,6 +102,7 @@ fn run_rootfs(argv: &[&str]) -> SoftProcessRun {
         workdir: Some("/tmp"),
         el1_elf_override: Some(&el1_elf),
         max_syscalls: 2_000_000,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
     };
     let (run, metrics) =
         carrick_runtime::vcpu_loop::executor::carrier::soft_a64::run_soft_a64_root(&config, None)
