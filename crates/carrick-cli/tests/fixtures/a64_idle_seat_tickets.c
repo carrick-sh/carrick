@@ -1,19 +1,24 @@
 /*
  * #4073 (L4c layer 2) review P0-2: the soft A64 idle seat's ticket
  * branches (S4: a ticket handed back to the pool as `Service`; S6: a
- * thread-stock ticket). The root spawns one worker and parks joining it.
- * The worker pins itself to CPU 1, the idle vCPU, so every stop it makes
- * from then on is an idle-seat stop. There it:
- *   - writes one byte to stdout, a real host crossing the idle seat holds
- *     no task lease for (S4), and asks getrandom for entropy;
- *   - clones LEAVES threads one after another, each joined before the
- *     next, so the host-stocked birth pool runs dry and EL1 asks the
- *     carrier for thread stock from the idle seat (S6).
- * Linux: exit status 0. No timing sleeps.
+ * thread-stock ticket), on the #3988 terminal-owner harness.
  *
- * Failure codes (never an expected status): 81 sched_setaffinity,
- * 82 write, 83 getrandom, 84 a leaf's clone, 85 a leaf's join,
- * 86 the worker's clone, 87 the worker's join.
+ * The root blocks in `read(pipe)` into an untouched anonymous page (the
+ * #3902 owner-wait origin), so it waits on the host. The worker waits for
+ * one byte from the real stdin pipe; the host witness writes it only after
+ * the run's report shows the root's host wait. From then on the worker runs
+ * on the idle seat, which holds no task lease. There it:
+ *   - asks getrandom for entropy;
+ *   - clones LEAVES threads one after another, each joined before the next,
+ *     so the host-stocked birth pool runs dry and EL1 asks the carrier for
+ *     thread stock from the idle seat;
+ *   - writes one byte into the root's pipe, which ends the root's wait.
+ * The root then joins the worker and exits 0. No timing sleeps.
+ *
+ * Failure codes (never an expected status): 81 release read, 83 getrandom,
+ * 84 a leaf's clone, 85 a leaf's join, 86 the worker's clone, 87 the
+ * worker's join, 88 the root's release write, 91 pipe2, 94 mmap, 95 the
+ * root's read returned something else.
  */
 
 typedef unsigned long u64;
@@ -93,6 +98,15 @@ static __attribute__((noreturn)) void exit_thread(int code) {
     __builtin_unreachable();
 }
 
+static char *mmap_untouched_page(void) {
+    /* mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) */
+    i64 addr = sys6(222, 0, 4096, 3, 0x22, (u64)-1L, 0);
+    if (addr < 0 && addr >= -4095) {
+        return (char *)0;
+    }
+    return (char *)addr;
+}
+
 static int join_tid(volatile u32 *tidword) {
     struct timespec join_timeout = { 20, 0 };
     for (;;) {
@@ -107,8 +121,14 @@ static int join_tid(volatile u32 *tidword) {
     }
 }
 
+static __attribute__((noinline)) i64 read_into_page(int fd, char *buf, u64 len) {
+    return sys3(63, (u64)fd, (u64)buf, len);
+}
+
+
 #define LEAVES 24
 
+static int pipe_a[2];
 static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
 static volatile u32 worker_tidword = 1;
@@ -140,14 +160,9 @@ static i64 spawn_leaf(int index) {
 }
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
-    u64 mask = 2; /* CPU 1 only: the idle vCPU */
-    if (sys3(122, 0, sizeof(mask), (u64)&mask) != 0) {
+    char release = 0;
+    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
         exit_group(81);
-    }
-    sys0(124); /* sched_yield: leave CPU 0 under the new mask */
-    static const char byte = 'i';
-    if (sys3(64, 1, (u64)&byte, 1) != 1) {
-        exit_group(82);
     }
     unsigned char entropy[16];
     if (sys3(278, (u64)entropy, sizeof(entropy), 0) != (i64)sizeof(entropy)) {
@@ -160,6 +175,10 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         if (join_tid(&leaf_tidwords[i]) != 0) {
             exit_group(85);
         }
+    }
+    static const char done = 'd';
+    if (sys3(64, (u64)pipe_a[1], (u64)&done, 1) != 1) {
+        exit_group(88);
     }
     exit_thread(0);
 }
@@ -185,8 +204,18 @@ static i64 spawn_worker(void) {
 }
 
 void _start(void) {
+    if (sys2(59, (u64)pipe_a, 0) != 0) {
+        exit_group(91);
+    }
+    char *buf = mmap_untouched_page();
+    if (!buf) {
+        exit_group(94);
+    }
     if (spawn_worker() < 0) {
         exit_group(86);
+    }
+    if (read_into_page(pipe_a[0], buf, 2) != 1 || buf[0] != 'd') {
+        exit_group(95);
     }
     if (join_tid(&worker_tidword) != 0) {
         exit_group(87);
