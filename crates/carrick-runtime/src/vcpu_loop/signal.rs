@@ -13,43 +13,8 @@
 
 use super::*;
 
-pub(crate) fn signal_wait_slice(
-    deadline: &mut Option<Instant>,
-    timeout: Option<Duration>,
-) -> Option<Duration> {
-    if let Some(timeout) = timeout {
-        let target = deadline.get_or_insert_with(|| Instant::now() + timeout);
-        let now = Instant::now();
-        if now >= *target {
-            return None;
-        }
-        Some((*target - now).min(SIGNAL_WAIT_SLICE))
-    } else {
-        *deadline = None;
-        Some(SIGNAL_WAIT_SLICE)
-    }
-}
-
-pub(crate) fn signal_wait_expired(deadline: Option<Instant>) -> bool {
-    deadline.is_some_and(|target| Instant::now() >= target)
-}
-
-#[cfg(any(feature = "platform-macos", all(test, target_os = "macos")))]
-pub(crate) use carrick_kernel::kernel::continuation::raise_sigpipe_for_blocking_write;
-
-pub(crate) fn partial_write_interrupt_outcome(
-    write: &carrick_kernel::dispatch::BlockingWrite,
-) -> DispatchOutcome {
-    if write.offset() > 0 {
-        DispatchOutcome::Returned {
-            value: write.offset() as i64,
-        }
-    } else {
-        DispatchOutcome::Errno {
-            errno: crate::linux_abi::LINUX_EINTR,
-        }
-    }
-}
+#[cfg(all(test, target_os = "macos"))]
+use carrick_kernel::kernel::continuation::raise_sigpipe_for_blocking_write;
 
 // ===================================================================
 // EL0 synchronous-fault translation (`carrick_aarch64::esr` owns the pure
@@ -1450,6 +1415,7 @@ pub(crate) struct SignalRestartContext {
     pub continuation_restart: Option<bool>,
 }
 
+#[cfg(test)]
 pub(crate) fn deliver_pending_signal<T>(
     trap: &mut T,
     dispatcher: &SyscallDispatcher,

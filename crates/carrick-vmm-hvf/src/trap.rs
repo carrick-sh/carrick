@@ -60,8 +60,7 @@
 //! `complete_syscall` (write the retval), process projection / `execve_into`
 //! (address-space
 //! lifecycle), and the signal pair `inject_signal` / `restore_from_sigframe`.
-//! [`HvfTrapEngine`] is the real implementation; the runtime also has a
-//! non-HVF `SplitView` adapter, which is why every method has a portable
+//! [`HvfTrapEngine`] is the real implementation; every method has a portable
 //! default and a `#[cfg(not(macos+aarch64))]` stub returning
 //! [`TrapError::UnsupportedPlatform`]. Errors are typed: most variants carry the
 //! syndrome/ELR/FAR so the runtime can translate a guest fault into the right

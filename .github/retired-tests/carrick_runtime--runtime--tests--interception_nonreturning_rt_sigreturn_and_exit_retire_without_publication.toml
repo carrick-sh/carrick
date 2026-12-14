@@ -1,0 +1,3 @@
+test = "carrick_runtime::runtime::tests::interception_nonreturning_rt_sigreturn_and_exit_retire_without_publication"
+reason = "#4081: deleted with the code it covered. The HVF single-threaded fixture loop (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop/SplitView and the run_syscall_loop entries) was a second HVF run loop that no product run reached; every run takes run_threaded_hvf_loop -> vcpu_loop. It checked the fixture loop's own completion-token retirement (retire_single_threaded_syscall) on rt_sigreturn and exit; that token handling is deleted with the loop."
+pr = 4082
