@@ -38,6 +38,8 @@ static HOST_GLOBALS: Mutex<()> = Mutex::new(());
 /// under this lock, and so does every sample.
 static PUBLISHED_MAPPING: Mutex<Option<(usize, Arc<ZeroedPagesPin>)>> = Mutex::new(None);
 
+static INSTALL_SAMPLER: std::sync::Once = std::sync::Once::new();
+
 /// Read the word and the publication's mapping ownership in one step.
 fn sample_published_region() -> El1RegionHostSample {
     let published = PUBLISHED_MAPPING
@@ -75,7 +77,11 @@ impl HostGlobalsLease {
     /// Wait for every other thread's leases to drop.
     pub fn acquire() -> Self {
         if LEASES.get() == 0 {
-            carrick_el1_abi::install_el1_region_host_sampler(sample_published_region);
+            // Once per process, from this one site: the installer compares
+            // function addresses, and one site names one address.
+            INSTALL_SAMPLER.call_once(|| {
+                carrick_el1_abi::install_el1_region_host_sampler(sample_published_region);
+            });
             let guard = HOST_GLOBALS.lock().unwrap_or_else(PoisonError::into_inner);
             let leaked = carrick_el1_abi::get_el1_region_host_ptr();
             assert_eq!(
