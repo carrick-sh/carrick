@@ -2186,4 +2186,16 @@ mod tests {
             "IC + TLBI + end-of-run unlink"
         );
     }
+
+    /// #4078: soft-a64's resident code cache must hold at least 64K blocks
+    /// (matching X86_RESIDENCY from #3863) so CPython's ~78k block working set
+    /// does not thrash re-decoding millions of blocks.
+    #[test]
+    fn aarch64_residency_holds_64k_blocks_matching_x86() {
+        assert!(
+            AARCH64_RESIDENCY.blocks.get() >= 64 * 1024,
+            "AARCH64_RESIDENCY must hold at least 64K blocks (got {})",
+            AARCH64_RESIDENCY.blocks.get()
+        );
+    }
 }

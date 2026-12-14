@@ -6162,4 +6162,160 @@ mod tests {
             );
         }
     }
+
+    /// #4078: production `SoftAarch64Vcpu` must not fatally abort pure compute
+    /// runs after 400 quanta (100,000,000 blocks) — matching soft-x86's
+    /// unbounded production execution — while an explicit `set_block_bound`
+    /// still enforces its exact finite budget.
+    #[test]
+    fn soft_vcpu_default_budget_runs_past_400_quanta_while_explicit_bound_still_stops() {
+        use carrick_softcpu_aarch64::dispatch::{
+            BlockMemory, ChainBudget, ChainExit, ExecuteBlock, ResidentBlock,
+        };
+        use carrick_softcpu_aarch64::translate::TranslatedBlock;
+        use std::sync::Arc;
+
+        struct ComputeQuantaExecutor {
+            target_blocks: u64,
+            ran: u64,
+        }
+
+        impl ExecuteBlock for ComputeQuantaExecutor {
+            type Error = &'static str;
+            type Code = ();
+
+            fn chain_blocks(&self) -> bool {
+                true
+            }
+
+            fn link_block(&mut self, _: &Arc<ResidentBlock<()>>) -> bool {
+                false
+            }
+
+            fn unlink(&mut self, _: Option<FrameGpa>) -> bool {
+                false
+            }
+
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn execute(
+                &mut self,
+                _: &TranslatedBlock,
+                _: &(),
+                _: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                self.ran += 1;
+                Ok(0)
+            }
+
+            fn execute_chain(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                cpu: &mut CpuState,
+                _: BlockMemory<'_>,
+                budget: ChainBudget<'_>,
+            ) -> Result<ChainExit<()>, Self::Error> {
+                let remaining_target = self.target_blocks.saturating_sub(self.ran);
+                if remaining_target == 0 {
+                    // Advance PC past the `b .` loop onto `hvc #4` kick/exit boundary or HVC #0.
+                    return Ok(ChainExit::single(0, ProgramCounter(cpu.pc.0 + 4)));
+                }
+                let step = remaining_target.min(budget.steps).max(1);
+                self.ran += step;
+                let mut out = ChainExit::single(0, cpu.pc);
+                out.preceding_blocks = step - 1;
+                out.preceding_instructions = step - 1;
+                if self.ran >= self.target_blocks {
+                    // Land on the terminating HVC #2 / #0 right after the loop.
+                    let _ = block;
+                    out.indirect_target = ProgramCounter(cpu.pc.0 + 4);
+                }
+                Ok(out)
+            }
+        }
+
+        let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        let code_ipa = 0x4000_0000u64;
+        {
+            let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+            stage2
+                .map_owned_anonymous(
+                    code_ipa,
+                    GUEST_PAGE_BYTES,
+                    MemPerms {
+                        read: true,
+                        write: true,
+                        exec: true,
+                    },
+                    false,
+                )
+                .expect("map code page");
+            // 0x4000_0000: `br x0` (Indirect exit to `indirect_target` in ComputeQuantaExecutor)
+            // 0x4000_0004: `hvc #5` (HvcImmediateKind::Idle -> returns Aarch64Exit::Halt)
+            let words: [u32; 2] = [0xd61f_0000, 0xd400_00a2];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            stage2
+                .write_gpa_bytes(code_ipa, &bytes)
+                .expect("write loop");
+        }
+
+        // 1. Default (production) budget: must survive past 400 quanta (100M blocks)
+        //    and finish cleanly at 405 quanta (101,250,000 blocks).
+        let target_blocks = DEFAULT_BLOCK_QUANTUM * 405;
+        let mut cpu = boot_cpu(0, vmm.boot_count);
+        cpu.pc = ProgramCounter(code_ipa);
+        let mut vcpu = SoftAarch64Vcpu::new_seated(
+            cpu,
+            ComputeQuantaExecutor {
+                target_blocks,
+                ran: 0,
+            },
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            None,
+            vmm.boot_count,
+        );
+        let exit = vcpu.run().expect(
+            "production SoftAarch64Vcpu must not fatally exhaust an artificial 100M-block budget",
+        );
+        assert!(
+            matches!(exit, Aarch64Exit::Halt),
+            "expected clean Halt exit after >400 quanta, got {exit:?}"
+        );
+        assert!(
+            vcpu.run_work().executed_blocks >= target_blocks,
+            "expected at least {target_blocks} executed blocks, got {}",
+            vcpu.run_work().executed_blocks
+        );
+
+        // 2. Negative witness: explicit `set_block_bound(4, 2)` must still stop
+        //    with "soft CPU block budget (8) exhausted".
+        let mut bounded_cpu = boot_cpu(0, vmm.boot_count);
+        bounded_cpu.pc = ProgramCounter(code_ipa);
+        let mut bounded = SoftAarch64Vcpu::new_seated(
+            bounded_cpu,
+            ComputeQuantaExecutor {
+                target_blocks: 1_000,
+                ran: 0,
+            },
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            None,
+            vmm.boot_count,
+        );
+        bounded.set_block_bound(4, 2);
+        let err = bounded
+            .run()
+            .expect_err("explicit set_block_bound(4, 2) must still enforce its 8-block limit");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("soft CPU block budget (8) exhausted"),
+            "unexpected bounded-run error: {msg}"
+        );
+    }
 }

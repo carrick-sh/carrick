@@ -1802,4 +1802,27 @@ mod inline_pair_tests {
         assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR)));
         assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR_1)));
     }
+
+    /// #4078: soft-a64's chain target table must hold at least 4,096 slots so
+    /// Go and CPython working sets do not thrash with >60% table misses.
+    #[test]
+    fn chain_table_holds_at_least_4096_slots_for_language_runtimes() {
+        assert!(
+            frame::CHAIN_INDEX_BITS >= 12 && frame::CHAIN_SLOTS >= 4096,
+            "chain target table must have at least 4096 slots (got {} bits / {} slots)",
+            frame::CHAIN_INDEX_BITS,
+            frame::CHAIN_SLOTS
+        );
+        // 256 sequential 16-byte-spaced PCs across pages must occupy distinct slots.
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..256u64 {
+            let pc = 0x6000_174000 + i * 16;
+            seen.insert(frame::chain_slot(pc));
+        }
+        assert_eq!(
+            seen.len(),
+            256,
+            "256 sequential hot PCs collided in chain_slot"
+        );
+    }
 }
