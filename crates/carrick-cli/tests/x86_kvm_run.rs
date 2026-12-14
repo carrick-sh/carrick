@@ -614,6 +614,116 @@ fn mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel() {
     }
 }
 
+/// The static musl `hello` fixture runs to its oracle through the production
+/// carrier: `carrick run` → `Cpl0Carrier` → `CarrierExecutor` →
+/// `Cpl0ExitService::service_stop`. `carrick-vmm-kvm`'s M2 run-elf loop
+/// (`X86EngineCore<KvmVmm>` behind `run_elf_kvm_x86`) ran this fixture as
+/// `live_vcpu_x86::test_m2_musl_static_hello`; #4077 retires that second loop,
+/// and this is the same fixture and oracle on the one carrier, checked against
+/// the native run and against the guest-entry receipt that only the shared
+/// kernel issues.
+#[test]
+fn mounted_static_musl_hello_matches_its_oracle_through_shared_kernel() {
+    if !using_soft_vcpu() {
+        carrick_test_support::require_kvm!();
+    }
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../carrick-vmm-bhyve/fixtures/hello-x86_64");
+    let fixture = fixture_dir.join("target/x86_64-unknown-linux-musl/release/carrick-hello-x86_64");
+    assert!(
+        fixture.exists() || !carrick_test_support::kvm_host::kvm_required(),
+        "CARRICK_REQUIRE_KVM=1 but the musl hello fixture is not built (run `just test-kvm`): {}",
+        fixture.display()
+    );
+    if !fixture.exists() {
+        eprintln!(
+            "SKIP: musl hello fixture not built; `just test-kvm` builds it: {}",
+            fixture.display()
+        );
+        return;
+    }
+    // Read at run time, like the fixture itself: the oracle belongs to the
+    // fixture's crate, not to this test's compile.
+    let oracle = std::fs::read(fixture_dir.join("oracle.expected")).expect("musl hello oracle");
+
+    let native = clean_command(&fixture)
+        .timeout(Duration::from_secs(5))
+        .output()
+        .expect("run the native musl hello");
+    assert_eq!(native.stdout, oracle, "native run differs from the oracle");
+    assert_eq!(native.status.code(), Some(0));
+
+    let dir = tempfile::tempdir().unwrap();
+    let archive = dir.path().join("image.tar");
+    std::fs::write(&archive, empty_image_archive()).unwrap();
+    let cli = assert_cmd::cargo::cargo_bin("carrick");
+    let home = dir.path().join("home");
+    let load = clean_command(&cli)
+        .timeout(Duration::from_secs(5))
+        .env("CARRICK_HOME", &home)
+        .args(["load", "--input", archive.to_str().unwrap()])
+        .output()
+        .expect("load local image");
+    assert!(
+        load.status.success(),
+        "load stderr: {}",
+        String::from_utf8_lossy(&load.stderr)
+    );
+
+    let run = clean_command(&cli)
+        .current_dir(dir.path())
+        .env_remove("CARRICK_EL1_CENSUS")
+        .env("CARRICK_EXPOSED_CPUS", "1")
+        .timeout(Duration::from_secs(10))
+        .env("CARRICK_HOME", &home)
+        .env("CARRICK_RUN_ID", "x86-kvm-musl-hello-test")
+        .args([
+            "run",
+            "--json",
+            "--platform",
+            "linux/amd64",
+            "--pull",
+            "never",
+            "--volume",
+            &format!("{}:/hello:ro", fixture.display()),
+            "x86-kvm-hello:latest",
+        ])
+        .output()
+        .expect("run the musl hello through carrick");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr),
+    );
+    assert!(
+        run.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let envelope = run
+        .stdout
+        .strip_prefix(oracle.as_slice())
+        .unwrap_or_else(|| {
+            panic!(
+                "guest stdout must be the oracle before the JSON receipt; got {:?}",
+                String::from_utf8_lossy(&run.stdout)
+            )
+        });
+    let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
+    let witness = &json["report"]["execution_witness"];
+    assert_eq!(witness["backend"], expected_backend_label(), "{witness}");
+    assert!(
+        witness["guest_entries"].as_u64().is_some_and(|n| n >= 2),
+        "the shared kernel enters the guest more than once: {witness}"
+    );
+    assert!(
+        witness["host_forwards"].as_u64().is_some_and(|n| n >= 1),
+        "the write crosses host dispatch through the stop service: {witness}"
+    );
+}
+
 #[test]
 fn production_kvm_guest_affinity_matches_carrier_topology() {
     carrick_test_support::require_kvm!();
