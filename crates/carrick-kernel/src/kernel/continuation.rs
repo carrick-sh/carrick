@@ -1254,22 +1254,10 @@ pub struct EnrolledHandoff {
     _issued: (),
 }
 
-/// The registration owner's grant to a scheduler-owned publication: the
-/// continuation's bound registration is enrolled (or none is bound), so its
-/// thread may be made claimable. Issued only by
-/// [`BlockedContinuation::enrolled_publication`].
-#[derive(Debug)]
-pub(crate) struct EnrolledPublication {
-    _issued: (),
-}
-
-/// How a registration attached for the seat handoff stands.
-pub(crate) enum HandoffRegistration {
-    /// It was enrolled before the handoff.
-    Enrolled(EnrolledHandoff),
-    /// It is enrolled after the seat is released.
-    Pending(RegistrationEnrolHandoff),
-}
+/// A scheduler wake can publish a guest continuation only with the
+/// exact event granted by its enrolled registration. Control quanta
+/// have separate authority and never create guest readiness.
+pub(crate) struct EnrolledReady(ContinuationEvent);
 
 /// How a handed-off registration settled.
 pub(crate) enum HandoffEnrolment {
@@ -1295,6 +1283,21 @@ impl RegistrationEnrolHandoff {
             .service
             .upgrade()
             .ok_or(WaitServiceError::StaleRegistration)?;
+        if registration.enrolled {
+            let state = inner.state.lock();
+            let entry = state
+                .entries
+                .get(&registration.token.continuation)
+                .filter(|entry| entry.token == registration.token && entry.enrolment_complete)
+                .ok_or(WaitServiceError::StaleRegistration)?;
+            return match entry.state {
+                RegistrationState::Cancelled(_) => Ok(HandoffEnrolment::AlreadyTerminal),
+                RegistrationState::Enrolled | RegistrationState::Ready => {
+                    Ok(HandoffEnrolment::Enrolled(EnrolledHandoff { _issued: () }))
+                }
+                _ => Err(WaitServiceError::StaleRegistration),
+            };
+        }
         let service = CarrierWaitService::from_inner_for_handoff(inner);
         match service.enroll(&mut registration) {
             Ok(()) => Ok(HandoffEnrolment::Enrolled(EnrolledHandoff { _issued: () })),
@@ -2433,18 +2436,11 @@ impl BlockedContinuation {
     pub(crate) fn attach_registration_for_handoff(
         &mut self,
         mut registration: ContinuationRegistration,
-    ) -> Result<HandoffRegistration, WaitServiceError> {
-        let needs_enrol = !registration.enrolled;
+    ) -> Result<RegistrationEnrolHandoff, WaitServiceError> {
         self.bind_registration(&mut registration)?;
-        if needs_enrol {
-            Ok(HandoffRegistration::Pending(RegistrationEnrolHandoff {
-                registration: Some(registration),
-            }))
-        } else {
-            Ok(HandoffRegistration::Enrolled(EnrolledHandoff {
-                _issued: (),
-            }))
-        }
+        Ok(RegistrationEnrolHandoff {
+            registration: Some(registration),
+        })
     }
 
     fn bind_registration(
@@ -2530,21 +2526,20 @@ impl BlockedContinuation {
         authority.set_blocked(effective);
     }
 
-    /// Ask the registration owner for the right to make this continuation's
-    /// thread claimable on a scheduler-owned wake. A registration still in
-    /// its seat handoff (bound, enrolment not complete) grants none: an
-    /// event the scheduler published stays latched in the registration, and
-    /// the enrolment owner wakes the exact thread once it completes. A
-    /// continuation with no registration, or one whose registration is
-    /// already retired, has nothing left to enrol.
-    pub(crate) fn enrolled_publication(&self) -> Option<EnrolledPublication> {
-        let pending = self
-            .state()
+    /// Control work may displace a parked wait without consuming an event.
+    pub(crate) fn enrolment_pending(&self) -> bool {
+        self.state()
             .registration
             .as_ref()
             .and_then(|binding| Some((binding.service.upgrade()?, binding.token)))
-            .is_some_and(|(service, token)| service.enrolment_pending(token));
-        (!pending).then_some(EnrolledPublication { _issued: () })
+            .is_some_and(|(service, token)| service.enrolment_pending(token))
+    }
+
+    /// The event may already belong to an exact producer. A duplicate
+    /// publication must preserve that event and check the same grant.
+    pub(crate) fn scheduler_ready(&self) -> Option<EnrolledReady> {
+        self.publish_ready_event(ContinuationEvent::Ready);
+        self.enrolled_ready().ok()
     }
 
     pub(crate) fn publish_ready_event(&self, event: ContinuationEvent) -> bool {
@@ -2560,6 +2555,10 @@ impl BlockedContinuation {
     }
 
     pub fn ready_event(&self) -> Result<ContinuationEvent, ContinuationResumeError> {
+        self.enrolled_ready().map(|ready| ready.0)
+    }
+
+    pub(crate) fn enrolled_ready(&self) -> Result<EnrolledReady, ContinuationResumeError> {
         let binding = self
             .state()
             .registration
@@ -2582,6 +2581,7 @@ impl BlockedContinuation {
         entry
             .event
             .clone()
+            .map(EnrolledReady)
             .ok_or(ContinuationResumeError::MissingContinuation)
     }
 

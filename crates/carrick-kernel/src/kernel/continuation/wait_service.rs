@@ -494,7 +494,7 @@ pub struct CarrierWaitServiceInner {
     reactor_cycle_visits: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     fail_next_enroll: AtomicBool,
-    /// Test schedule: the next enrolment first meets a production
+    /// Test schedule: the next enrolment meets a production
     /// cancellation of its own registration, as one landing inside the seat
     /// handoff window does.
     #[cfg(any(test, feature = "test-support"))]
@@ -627,6 +627,10 @@ impl CarrierWaitServiceInner {
         &self,
         token: ContinuationWakeToken,
     ) -> Result<(), WaitServiceError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cause) = self.cancel_next_enroll.lock().take() {
+            self.cancel_exact(token, cause);
+        }
         let (ready, cancelled, task_waker) = {
             let mut state = self.state.lock();
             let mut entry = state
@@ -638,10 +642,13 @@ impl CarrierWaitServiceInner {
             }
             entry.enrolment_complete = true;
             let ready = entry.state == RegistrationState::Ready;
-            let cancelled = matches!(entry.state, RegistrationState::Cancelled(_));
+            let cancelled = match entry.state {
+                RegistrationState::Cancelled(cause) => Some(cause),
+                _ => None,
+            };
             let task_waker = if ready { entry.task_waker.take() } else { None };
             drop(entry);
-            if cancelled {
+            if cancelled.is_some() {
                 state.cancel_wakes.insert(token.continuation, token);
             }
             (ready, cancelled, task_waker)
@@ -652,8 +659,9 @@ impl CarrierWaitServiceInner {
                 waker.wake();
             }
         }
-        if cancelled {
+        if let Some(cause) = cancelled {
             self.nudge_reactor();
+            return Err(WaitServiceError::Cancelled(cause));
         }
         Ok(())
     }
@@ -1524,10 +1532,6 @@ impl CarrierWaitService {
         if self.inner.fail_next_enroll.swap(false, Ordering::AcqRel) {
             return Err(WaitServiceError::StaleRegistration);
         }
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(cause) = self.inner.cancel_next_enroll.lock().take() {
-            self.inner.cancel_exact(registration.token, cause);
-        }
         if registration.enrolled
             || !Weak::ptr_eq(&registration.service, &Arc::downgrade(&self.inner))
         {
@@ -1624,7 +1628,7 @@ impl CarrierWaitService {
 
     #[cfg(any(test, feature = "test-support"))]
     /// Cancel the next enrolment's own registration with `cause`, through
-    /// the production cancellation, immediately before it enrols: the
+    /// the production cancellation, immediately before it commits: the
     /// deterministic form of a cancellation inside the seat handoff window.
     pub fn cancel_next_enroll_for_test(&self, cause: CancellationCause) {
         *self.inner.cancel_next_enroll.lock() = Some(cause);
