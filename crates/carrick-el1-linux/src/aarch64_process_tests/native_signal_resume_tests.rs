@@ -3841,6 +3841,12 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
         Some(carrick_el1_abi::ServedBoundary::Completed)
     );
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.served[134].load(Ordering::Relaxed), 0);
+    assert_eq!(
+        u64::from_le_bytes(old_action.as_bytes()[..8].try_into().unwrap()),
+        0,
+        "declined rt_sigaction must not copy out old_action before rerun"
+    );
     env.fixture
         .task
         .linux
@@ -3876,11 +3882,24 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
         |_| core::ptr::null_mut(),
     )
     .unwrap();
+    // Native ARM process syscalls with a scalar return (`rt_sigaction` -> 0)
+    // publish `ServedBoundary::Completed` via `WithWork` so the host observes
+    // the completed return without rewinding `elr` or forwarding to the host.
     assert_eq!(
         sigact_rerun,
-        carrick_personality_linux::dispatch::CompletionRoute::Served
+        carrick_personality_linux::dispatch::CompletionRoute::WithWork
+    );
+    assert_eq!(sigact_frame.elr, 0x40_8008);
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed)
     );
     assert_eq!(sigact_frame.x[0], 0);
+    assert_eq!(
+        u64::from_le_bytes(old_action.as_bytes()[..8].try_into().unwrap()),
+        0x70_0000,
+        "rerun rt_sigaction must copy out the installed SIGUSR1 handler in ring"
+    );
     assert_eq!(counters.served[134].load(Ordering::Relaxed), 1);
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
 }

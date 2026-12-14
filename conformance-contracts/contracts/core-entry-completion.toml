@@ -1,3 +1,8 @@
+# #4078 (C1): ARM `Family::Signal` calls declined for owed host work now
+# settle through the shared `rerun_declined_for_work` rewind path (matching
+# x86 CPL0) instead of publishing `ForwardOriginal` to the host. Existing
+# semantic and work-budget bindings remain authoritative; the new witnesses
+# below bind both ISA dispatch and real ARM `TrapFrame` rewind/restore.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #2655: an x86 fork whose rows outgrow the residency table is refused
 # "not now" (`ForkStockRefusal::Residency`); the guest grows the table and
@@ -95,6 +100,8 @@ vm_free = [
   "carrick-el1-abi::tests::an_image_built_against_another_layout_is_refused",
   "carrick-el1-abi::tests::layout_hash_changes_when_any_fact_changes",
   "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
+  "carrick-personality-linux::dispatch::ring_first_tests::signal_calls_under_owed_work_never_publish_forward_original_on_either_isa (#4078 C1: every Family::Signal ordinal on AArch64 and x86 settles owed work via rerun_declined_for_work with zero host forward or refusal; allowed crossing lseek and refused-rewind negative witnesses)",
+  "carrick-el1-linux::aarch64_process_tests::native_signal_resume_tests::arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring (#4078 C1: real ARM TrapFrame rewinds rt_sigreturn and rt_sigaction onto svc #0 under pending_host_work, keeps AtSyscall idempotent, refuses corrupt position, and restores the signal frame in ring on rerun)",
 ]
 
 [bindings.unresolved]

@@ -1731,10 +1731,14 @@ enum CompletionAuthority<'a, C: EntryContext> {
 
 /// Whether a call has an in-ring family. ARM admits unported crossings;
 /// x86 admits every forwarding completion through its eight-crossing set.
+/// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
+/// ring-owned signal call under owed host work so ARM settles that work and
+/// rewinds to rerun in ring rather than forwarding the call to the host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
     FamilyFallback,
+    RingOwedWorkRerun,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1870,6 +1874,15 @@ fn finish<'a, C: EntryContext + 'a>(
             }
             return CompletionRoute::Served;
         }
+    }
+    // A ring-owned signal call declined solely for owed host work never
+    // crosses to the host: settle the work through the shared rerun path so
+    // ARM rewinds onto `svc #0` and re-enters the ring owner once clear (#4078).
+    if result == FamilyCompletion::Forward
+        && run.forward_reason == ForwardReason::RingOwedWorkRerun
+        && rerun_declined_for_work(true, pending)
+    {
+        return CompletionRoute::WithWork;
     }
     // Only an effect-free strict ARM decline can use the host replay boundary.
     // Handback retains its operation; AccountedForward has already run its
@@ -2113,6 +2126,8 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 returned: None,
                 forward_reason: if family == Family::Unported {
                     ForwardReason::Unported
+                } else if matches!(family, Family::Signal(_)) {
+                    ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
                 },
@@ -3365,6 +3380,10 @@ mod ring_first_tests {
 
         for &(canonical, x86_native) in signal_ordinals {
             for set in [HostCrossingSet::Aarch64, HostCrossingSet::X86] {
+                assert!(
+                    !set.is_allowed(carrick_syscall_abi::CanonicalNr::new(canonical)),
+                    "canonical={canonical} set={set:?}: signal family must not be an allowed host crossing"
+                );
                 let mut venue = SignalOwedWorkVenue {
                     set,
                     state: crate::abi::entry::LinuxTaskState::new(),
