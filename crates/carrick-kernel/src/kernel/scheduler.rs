@@ -5290,49 +5290,51 @@ impl Scheduler {
         // handoff window is already terminal: in both, `after_enrol` is
         // dropped unrun, and its captured state is the only rollback the
         // deferred step needs.
-        let enrolled = if observed == GenerationTransitionOutcome::Recorded {
-            match enrol_handoff {
-                crate::kernel::continuation::HandoffRegistration::Enrolled(enrolled) => {
-                    Some(enrolled)
-                }
-                crate::kernel::continuation::HandoffRegistration::Pending(handoff) => match handoff
-                    .enrol()
-                {
-                    Ok(crate::kernel::continuation::HandoffEnrolment::Enrolled(enrolled)) => {
-                        Some(enrolled)
-                    }
-                    Ok(crate::kernel::continuation::HandoffEnrolment::AlreadyTerminal) => None,
-                    Err(_) => {
-                        if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
-                            self.fail_runnable_exact(running.thread_key(), successor, reason)?;
-                        }
-                        return Err(SchedulerError::from(RunQueueError::AuthorityMismatch).into());
-                    }
-                },
-            }
-        } else {
-            None
-        };
-        match enrolled {
-            // The registration is live, so the deferred step may now publish
-            // the source that wakes it.
-            Some(enrolled) => {
-                if let Err(error) = after_enrol(enrolled) {
-                    if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
-                        self.fail_runnable_exact(running.thread_key(), successor, reason)?;
-                    }
-                    return Err(BlockedHandoffError::AfterEnrol(error));
-                }
-            }
-            None => drop(after_enrol),
-        }
         if observed == GenerationTransitionOutcome::Recorded {
-            self.apply_settlement_action(
-                Some(running.binding.executor),
-                &running.thread,
-                action,
-                None,
-            )?;
+            use crate::kernel::continuation::HandoffEnrolment;
+            let failure = match enrol_handoff.enrol() {
+                Ok(HandoffEnrolment::Enrolled(enrolled)) => after_enrol(enrolled)
+                    .err()
+                    .map(BlockedHandoffError::AfterEnrol),
+                Ok(HandoffEnrolment::AlreadyTerminal) => {
+                    drop(after_enrol);
+                    None
+                }
+                Err(_) => Some(SchedulerError::from(RunQueueError::AuthorityMismatch).into()),
+            };
+            if let Some(error) = failure {
+                if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
+                    self.fail_runnable_exact(running.thread_key(), successor, reason)?;
+                }
+                return Err(error);
+            }
+            if matches!(action, ThreadSchedulerAction::None) {
+                // A control-only wake that raced enrolment did not publish
+                // an event. Replay its latched quantum under the transition
+                // lock only if this exact successor is still blocked.
+                let _transition = self.generation_transition.lock();
+                if matches!(running.thread.execution_state(),
+                    super::objects::ThreadExecutionState::Blocked { generation, .. } if generation == successor)
+                    && running
+                        .thread
+                        .scheduler_control_quantum(running.thread_key())
+                        .map_err(SchedulerError::from)?
+                        .is_some()
+                {
+                    let wake = running
+                        .thread
+                        .scheduler_control_wake(running.thread_key())
+                        .map_err(SchedulerError::from)?;
+                    self.deliver_wake(self.translate_scheduler_action(&running.thread, wake))?;
+                }
+            } else {
+                self.apply_settlement_action(
+                    Some(running.binding.executor),
+                    &running.thread,
+                    action,
+                    None,
+                )?;
+            }
         }
         drop(settlement_drain);
         Ok(SettlementDisposition::from_outcome(observed))
