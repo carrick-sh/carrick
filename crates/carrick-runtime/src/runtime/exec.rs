@@ -1025,22 +1025,14 @@ pub(crate) fn load_x86_exec_image<'a>(
 }
 
 // Shebang resolution and the signal-death / stop helpers live in the
-// cross-platform `exec_helpers` module. Re-export them here so the call sites
-// in `runtime.rs` (`use exec::{…}`) and the vcpu_loop macOS import
-// (`use crate::runtime::exec::{…}`) resolve without change.
+// cross-platform `exec_helpers` module. Re-export them here so the vcpu_loop
+// macOS import (`use crate::runtime::exec::{…}`) resolves without change.
 #[cfg(feature = "platform-macos")]
-pub(crate) use carrick_kernel::exec_helpers::{
-    forked_child_die_by_signal, stop_after_traced_exec, stop_by_signal,
-};
+pub(crate) use carrick_kernel::exec_helpers::{forked_child_die_by_signal, stop_by_signal};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(any(
-        feature = "platform-linux",
-        feature = "platform-freebsd",
-        feature = "platform-netbsd"
-    ))]
     use carrick_guest_mem::GuestMemory as _;
 
     #[cfg(feature = "platform-linux")]

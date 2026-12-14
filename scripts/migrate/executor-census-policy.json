@@ -1682,30 +1682,6 @@
     },
     {
       "path": "crates/carrick-runtime/src/runtime.rs",
-      "symbol": "run_syscall_loop",
-      "kind": "public_api",
-      "backend": "hvf"
-    },
-    {
-      "path": "crates/carrick-runtime/src/runtime.rs",
-      "symbol": "run_syscall_loop_with_dispatcher",
-      "kind": "public_api",
-      "backend": "hvf"
-    },
-    {
-      "path": "crates/carrick-runtime/src/runtime.rs",
-      "symbol": "run_combined_syscall_loop",
-      "kind": "public_api",
-      "backend": "hvf"
-    },
-    {
-      "path": "crates/carrick-runtime/src/runtime.rs",
-      "symbol": "run_combined_syscall_loop_with_dispatcher",
-      "kind": "public_api",
-      "backend": "hvf"
-    },
-    {
-      "path": "crates/carrick-runtime/src/runtime.rs",
       "symbol": "run_static_elf_with_hvf",
       "kind": "public_api",
       "backend": "hvf"

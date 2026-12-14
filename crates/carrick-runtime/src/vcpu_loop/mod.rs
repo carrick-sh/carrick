@@ -81,8 +81,6 @@ type HvfPersistentCarrier = carrick_vmm_hvf::hvf_aarch64_engine::HvfAarch64Vmm;
 mod thread_adoption;
 mod thread_lifecycle;
 
-const SIGNAL_WAIT_SLICE: Duration = Duration::from_millis(50);
-
 pub(crate) mod memory;
 #[cfg(test)]
 pub(crate) mod native_probe;
@@ -403,11 +401,6 @@ pub(crate) use signal::signal_progress_count;
 use signal::{
     SignalRestartContext, deliver_fault_signal, deliver_pending_signal_with_restart,
     deliver_reserved_signal_with_restart, lower_el0_fault,
-};
-#[cfg(feature = "platform-macos")]
-pub(crate) use signal::{
-    deliver_pending_signal, partial_write_interrupt_outcome, raise_sigpipe_for_blocking_write,
-    signal_wait_expired, signal_wait_slice,
 };
 pub(crate) use signal::{
     reset_signal_progress_for_executor_boundary, signal_progress_is_zero_for_executor_boundary,
