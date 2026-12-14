@@ -307,9 +307,8 @@ fn soft_bare_image_bring_up_does_not_require_el1_carrier_zone() {
         .expect("bare image trampoline");
     let engine = SoftAarch64Vmm::bring_up_with_executor(&image, None, None, TerminatorExecutor)
         .expect("bare soft carrier bring-up");
-    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
     let result =
-        carrick_softcpu_aarch64_host::drive_single_process_engine(engine, &mut dispatcher, 0);
+        carrick_softcpu_aarch64_host::SoftSeatCarrier::bare(engine).dispatch_capabilities(0);
     let Err(error) = result else {
         panic!("zero syscall budget must end the production standalone driver");
     };
@@ -2089,9 +2088,8 @@ fn standalone_soft_driver_reads_its_own_stamped_zone() {
     let _carrier_lock = lock_soft_carrier_test();
     assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
     let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
-    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
     let result =
-        carrick_softcpu_aarch64_host::drive_single_process_engine(engine, &mut dispatcher, 0);
+        carrick_softcpu_aarch64_host::SoftSeatCarrier::bare(engine).dispatch_capabilities(0);
     let Err(error) = result else {
         panic!("a zero syscall budget must end the standalone drive");
     };
@@ -2115,9 +2113,8 @@ fn standalone_soft_driver_refuses_a_mapped_zone_without_stamp() {
             &[0u8; 24],
         )
         .expect("clear the mapped zone's carrier record");
-    let mut dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
     let result =
-        carrick_softcpu_aarch64_host::drive_single_process_engine(engine, &mut dispatcher, 0);
+        carrick_softcpu_aarch64_host::SoftSeatCarrier::bare(engine).dispatch_capabilities(0);
     let Err(error) = result else {
         panic!("a mapped zone without a stamp must be refused before dispatch");
     };

@@ -4,6 +4,8 @@
 //! stage-1 translation fault -> `resolve_host_first_touch_with_owner_wait` ->
 //! retry path, and `SoftStage2` backing.
 
+mod common;
+
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,9 +19,7 @@ use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
 use carrick_softcpu_aarch64::state::{CpuState, ExceptionLevel, RegisterValue};
 use carrick_softcpu_aarch64::translate::{Terminator, TranslatedBlock};
 use carrick_softcpu_aarch64::{Gpr, Hint, Instruction, OperandRegister};
-use carrick_softcpu_aarch64_host::{
-    SoftProcessRun, SoftSingleProcessConfig, run_single_process_with_executor_and_setup,
-};
+use carrick_softcpu_aarch64_host::{SoftProcessRun, SoftSingleProcessConfig};
 
 static SOFT_CARRIER_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -504,7 +504,7 @@ fn run_ops(name: &str, ops: Vec<GuestOp>) -> Result<SoftProcessRun<StepExecutor>
     let config = SoftSingleProcessConfig::new(&elf, name);
     let mb = Arc::clone(&mailbox_slot);
     let dp = Arc::clone(&data_page_slot);
-    run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());

@@ -24,26 +24,24 @@ use carrick_el1_abi::{
 };
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
-use carrick_hal::{InGuestFlag, SyscallTrap, ThreadedEngine, TrapError, VcpuRegistry};
+use carrick_hal::{InGuestFlag, ThreadedEngine, TrapError, VcpuRegistry};
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::carrier_lifecycle::CarrierLifecycleMappings;
 use carrick_kernel::dispatch::carrier_loop::{
     PendingNativeFault, SingleCarrierHandbackWait, StoppedSlotBackend, StoppedSlotLoad,
     StoppedSlotRefusal, SynchronousFaultDelivery, ZoneExitSettlement, ZoneSlotDriver,
     classify_synchronous_fault, deliver_synchronous_fault_to_owner,
-    enter_mm_executor_then_register, install_host_alias_with_inventory,
-    publish_leased_first_address_space, publish_stopped_zone_slot,
+    enter_mm_executor_then_register, publish_leased_first_address_space, publish_stopped_zone_slot,
     resolve_host_first_touch_with_owner_wait, run_guest, settle_pending_native_synchronous_fault,
     settle_zone_exit, take_settled_native_fault_verdict,
 };
 use carrick_kernel::dispatch::mem::el1_reservations::CarrierReservations;
 use carrick_kernel::dispatch::{
-    CarrierBridges, DispatchOutcome, MmExecutorParticipation, SyscallDispatcher, SyscallRequest,
-    boot_private_file_backings,
+    CarrierBridges, MmExecutorParticipation, SyscallDispatcher, boot_private_file_backings,
 };
 use carrick_kernel::el1_delegation::{
-    clear_el1_region_host_ptr, get_orig_arg0, publish_current_task, recall_all_delegated,
-    revalidate_current_task, settle_el1_boundary_for, settle_pending_host_work_for,
+    clear_el1_region_host_ptr, publish_current_task, recall_all_delegated, revalidate_current_task,
+    settle_pending_host_work_for,
 };
 use carrick_kernel::el1_zone::{
     GuestSchedulerScope, SlotKickerRegistration, register_handback_publisher, register_slot_kicker,
@@ -209,7 +207,7 @@ pub struct SoftRootNamespaces {
     pub pid: Option<carrick_kernel::namespace::NsId>,
 }
 
-/// Outcome and post-exit inspection handle for [`run_single_process`].
+/// Outcome and post-exit inspection handle for the soft A64 executor pool.
 pub struct SoftProcessRun<X = HostBlockRunner>
 where
     X: SpawnExecutor + Send + 'static,
@@ -269,15 +267,11 @@ struct El1ApertureScope {
     /// The root's retained lifecycle mappings. They retire after slot 0's
     /// publication clears and before the aperture is unpublished.
     lifecycle: Option<CarrierLifecycleMappings<SoftRetainedMetadata>>,
-    /// The carrier's in-guest zone. It closes first: the root's address
-    /// space and slot leave the zone while the aperture is still published.
-    zone: Option<SoftZone>,
     _lease: SoftCarrierLease,
 }
 
 impl Drop for El1ApertureScope {
     fn drop(&mut self) {
-        drop(self.zone.take());
         if self.el1_host_ptr != 0 {
             if get_el1_region_host_ptr() == self.el1_host_ptr {
                 recall_all_delegated();
@@ -1250,80 +1244,6 @@ where
     })
 }
 
-/// Run a single-process AArch64 Linux ELF to exit on the native arm64 [`HostBlockRunner`].
-pub fn run_single_process(
-    config: &SoftSingleProcessConfig<'_>,
-) -> Result<SoftProcessRun<HostBlockRunner>, String> {
-    let executor =
-        HostBlockRunner::new().map_err(|e| format!("HostBlockRunner::new failed: {e:?}"))?;
-    run_single_process_with_executor(config, executor)
-}
-
-/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`SpawnExecutor`].
-pub fn run_single_process_with_executor<X>(
-    config: &SoftSingleProcessConfig<'_>,
-    executor: X,
-) -> Result<SoftProcessRun<X>, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    run_single_process_with_executor_and_setup(config, executor, |_| Ok(()))
-}
-
-/// Run a single-process AArch64 Linux ELF to exit over an arbitrary [`SpawnExecutor`],
-/// running `setup` after stage-2 and EL1 aperture publication and before the first step.
-pub fn run_single_process_with_executor_and_setup<X, F>(
-    config: &SoftSingleProcessConfig<'_>,
-    executor: X,
-    setup: F,
-) -> Result<SoftProcessRun<X>, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
-{
-    run_single_process_inner(config, executor, setup, |_, _, publish| publish())
-}
-
-/// The runner boundary at which `publish_soft_host_signals` runs. Every call
-/// to it goes through the signal-publish hook with its site, so a witness
-/// can see which boundary carried a host signal and force the odd
-/// `zone_record` window on whichever one does (#3380, #3728).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SoftSignalPublishSite {
-    /// Before the root (re-)enters the guest at the top of a syscall turn.
-    PreEntry,
-    /// After EL1's idle exit with the root parked, before serving it.
-    IdleExit,
-    /// Completing a host-dispatched syscall for a native signal owner.
-    SyscallCompletion,
-}
-
-/// Witness entry wrapping every `publish_soft_host_signals` boundary (pre-entry,
-/// idle exit and syscall completion, named by [`SoftSignalPublishSite`]) so a
-/// test can deterministically force the mid-`bind_zone_record` odd-seqlock
-/// window without bypassing any production code path (#3380, #3728).
-#[cfg(any(test, feature = "test-support"))]
-pub fn run_single_process_with_executor_setup_and_signal_publish_hook<X, F, H>(
-    config: &SoftSingleProcessConfig<'_>,
-    executor: X,
-    setup: F,
-    signal_publish_hook: H,
-) -> Result<SoftProcessRun<X>, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
-{
-    run_single_process_inner(config, executor, setup, signal_publish_hook)
-}
-
 /// Finish a loaded root image with the soft carrier's EL1 surfaces: the EL0
 /// entry trampoline, the EL1 vectors, syscall mailbox and clock, the identity
 /// page, the mailbox arena and the HVPatch stage-1 tables.
@@ -1538,6 +1458,42 @@ where
     /// The carrier's engine (`None` only while it retires).
     pub fn engine(&self) -> Option<&SoftAarch64Engine<X>> {
         self.engine.as_ref()
+    }
+
+    /// Validate the stamp on this engine's own mapping before dispatch.
+    /// Bare images use the policy that bring-up stamps on zoned images.
+    pub fn dispatch_capabilities(
+        &self,
+        max_syscalls: usize,
+    ) -> Result<carrick_guest_arch::carrier_capabilities::CarrierCapabilities, String> {
+        let engine = self.engine().ok_or("soft carrier already retired")?;
+        let zone_ptr = carrick_hal::GuestVmBackend::host_ptr(
+            engine.backend(),
+            carrick_el1_abi::EL1_ZONE_BASE,
+            std::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        );
+        let capabilities = match zone_ptr {
+            Some(ptr) => {
+                // SAFETY: this engine retains its mapped zone for the entire
+                // drive; the address and length are checked by host_ptr.
+                let zone = unsafe { ptr.cast::<carrick_el1_abi::ZoneTables>().as_ref() }
+                    .ok_or_else(|| "soft carrier capability zone pointer is null".to_owned())?;
+                zone.carrier_capabilities().ok_or_else(|| {
+                    "soft carrier capabilities missing before syscall dispatch".to_owned()
+                })?
+            }
+            // Bare images have no EL1 zone to stamp. Use the same backend-owned
+            // policy source that bring_up_with_executor uses for zoned images.
+            None => crate::facade::soft_carrier_capabilities()
+                .map_err(|error| format!("soft bare carrier capabilities: {error}"))?,
+        };
+
+        if max_syscalls == 0 {
+            return Err(
+                "single-process syscall budget (0) exhausted after 0 dispatches".to_owned(),
+            );
+        }
+        Ok(capabilities)
     }
 
     /// Whether the root runs in a zone.
@@ -1838,16 +1794,6 @@ impl SoftTerminalOwner {
     }
 }
 
-/// Who publishes the booted root's first image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SoftRootTaskState {
-    /// The boot does: the single-process loop runs the root directly.
-    PublishAtBoot,
-    /// The root's pool scheduler does (`publish_initial_task_state_gated`),
-    /// after the boot.
-    PublishedByPool,
-}
-
 /// The booted carrier's custody: the aperture, the root's lifecycle
 /// mappings and the carrier lease. Only [`SoftSeatCarrier`] holds one, and
 /// retires it after the zone closed and the kernel graph left.
@@ -1872,10 +1818,6 @@ where
 
     /// Hand the root to its pool driver as the one owner of its teardown.
     pub fn into_carrier(self) -> SoftSeatCarrier<X> {
-        debug_assert!(
-            self.scope.zone.is_none(),
-            "pool boot unexpectedly started its zone"
-        );
         let Self {
             dispatcher,
             root,
@@ -1906,7 +1848,6 @@ where
 pub fn boot_soft_root<X>(
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
-    task_state: SoftRootTaskState,
 ) -> Result<SoftRootBoot<X>, String>
 where
     X: SpawnExecutor + Send + 'static,
@@ -1954,17 +1895,12 @@ where
         .collect();
     dispatcher.set_executable_identity(config.executable_path, proc_argv, config.envp.clone());
 
-    boot_soft_root_with_dispatcher_and_lease(
-        dispatcher,
-        carrier_lease,
-        config,
-        executor,
-        task_state,
+    boot_soft_root_with_dispatcher_and_lease(dispatcher, carrier_lease, config, executor).map_err(
+        |error| match error {
+            carrick_kernel::run_result::RuntimeError::CarrierFailed(message) => message,
+            other => other.to_string(),
+        },
     )
-    .map_err(|error| match error {
-        carrick_kernel::run_result::RuntimeError::CarrierFailed(message) => message,
-        other => other.to_string(),
-    })
 }
 
 /// Boot one soft A64 root onto an already-prepared `SyscallDispatcher`
@@ -1979,7 +1915,6 @@ pub fn boot_soft_root_with_dispatcher<X>(
     dispatcher: SyscallDispatcher,
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
-    task_state: SoftRootTaskState,
 ) -> Result<SoftRootBoot<X>, carrick_kernel::run_result::RuntimeError>
 where
     X: SpawnExecutor + Send + 'static,
@@ -1987,13 +1922,7 @@ where
 {
     let carrier_lease = SoftCarrierLease::try_acquire()
         .map_err(|e| carrick_kernel::run_result::RuntimeError::CarrierFailed(e.to_string()))?;
-    boot_soft_root_with_dispatcher_and_lease(
-        dispatcher,
-        carrier_lease,
-        config,
-        executor,
-        task_state,
-    )
+    boot_soft_root_with_dispatcher_and_lease(dispatcher, carrier_lease, config, executor)
 }
 
 fn boot_soft_root_with_dispatcher_and_lease<X>(
@@ -2001,7 +1930,6 @@ fn boot_soft_root_with_dispatcher_and_lease<X>(
     carrier_lease: SoftCarrierLease,
     config: &SoftSingleProcessConfig<'_>,
     executor: X,
-    task_state: SoftRootTaskState,
 ) -> Result<SoftRootBoot<X>, carrick_kernel::run_result::RuntimeError>
 where
     X: SpawnExecutor + Send + 'static,
@@ -2096,7 +2024,6 @@ where
     let mut aperture_scope = El1ApertureScope {
         el1_host_ptr: 0,
         lifecycle: None,
-        zone: None,
         _lease: carrier_lease,
     };
     if let Some(el1_host_ptr) = carrick_hal::GuestVmBackend::host_ptr(
@@ -2132,32 +2059,17 @@ where
         }
         let tid = root_ctx.thread().key().tid.raw();
         let file_table_id = root_ctx.resources().files().id().raw();
-        let root_generation = if let Some(existing) =
-            root_ctx.thread().execution_state().generation()
-        {
-            SnapshotGeneration::from_raw(existing.raw())
-        } else if task_state == SoftRootTaskState::PublishedByPool {
-            // The pool's scheduler publishes the root's first image, gated,
-            // as every carrier pool does; a first image is always the
-            // initial generation.
-            SnapshotGeneration::from_raw(
-                carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
-            )
-        } else {
-            let generation = root_ctx
-                .thread()
-                .publish_initial_task_state(carrick_kernel::kernel::objects::MigratableTaskState {
-                    cpu: engine.snapshot_initial_task_state().map_err(|e| {
-                        carrier_failed(format!("snapshot soft root CPU state: {e}"))
-                    })?,
-                    mm: root_ctx.shared().mm().id(),
-                    asid_generation: root_mm,
-                })
-                .map_err(|e| {
-                    carrier_failed(format!("publish soft root initial execution state: {e}"))
-                })?;
-            SnapshotGeneration::from_raw(generation.raw())
-        };
+        let root_generation =
+            if let Some(existing) = root_ctx.thread().execution_state().generation() {
+                SnapshotGeneration::from_raw(existing.raw())
+            } else {
+                // The pool's scheduler publishes the root's first image, gated,
+                // as every carrier pool does; a first image is always the
+                // initial generation.
+                SnapshotGeneration::from_raw(
+                    carrick_kernel::kernel::objects::ExecutionGeneration::INITIAL.raw(),
+                )
+            };
         if let Some(one) = NonZeroU64::new(1) {
             publish_current_task(
                 0,
@@ -2251,83 +2163,6 @@ where
     })
 }
 
-fn run_single_process_inner<X, F, H>(
-    config: &SoftSingleProcessConfig<'_>,
-    executor: X,
-    setup: F,
-    signal_publish_hook: H,
-) -> Result<SoftProcessRun<X>, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-    F: FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String>,
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
-{
-    let SoftRootBoot {
-        mut engine,
-        dispatcher,
-        root: root_ctx,
-        wake_slot,
-        scope: mut aperture_scope,
-    } = boot_soft_root(config, executor, SoftRootTaskState::PublishAtBoot)?;
-    // The dispatcher (and the kernel graph it holds) leaves before the
-    // aperture: its file table withdraws its IPC binding from the mapped
-    // region, on every path.
-    let outcome = {
-        let mut dispatcher = dispatcher;
-        let zone = if aperture_scope.el1_host_ptr != 0 {
-            SoftZone::start(&mut engine, &dispatcher, &root_ctx)
-                .map(|zone| aperture_scope.zone = Some(zone))
-        } else {
-            Ok(())
-        };
-        let root_namespaces = SoftRootNamespaces {
-            net: root_ctx.task().net_ns().id(),
-            uts: root_ctx.task().uts_ns().id(),
-            pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
-        };
-        drop(root_ctx);
-        let _host_signals = SoftHostSignalScope::bind(&engine);
-        let run = zone.and_then(|()| setup(&mut engine)).and_then(|()| {
-            drive_single_process_syscalls(
-                &mut engine,
-                &mut dispatcher,
-                &wake_slot,
-                aperture_scope.zone.as_mut(),
-                config.max_syscalls,
-                signal_publish_hook,
-            )
-        });
-        // The root's executor leaves its slot, and its space retires, before
-        // the kernel graph does.
-        let closed = aperture_scope
-            .zone
-            .take()
-            .map_or(Ok(()), |mut zone| zone.close());
-        run.and_then(|summary| closed.map(|()| (summary, root_namespaces)))
-    };
-    drop(aperture_scope);
-    let (summary, root_namespaces) = outcome?;
-    Ok(SoftProcessRun {
-        exit_code: summary.exit_code,
-        stdout: summary.stdout,
-        stderr: summary.stderr,
-        syscalls_dispatched: summary.syscalls_dispatched,
-        reply_census: summary.reply_census,
-        terminating_fault: summary.terminating_fault,
-        terminal_owner: None,
-        counted_enosys: summary.counted_enosys,
-        vmas: summary.vmas,
-        frame_inventory: summary.frame_inventory,
-        root_namespaces,
-        engine,
-    })
-}
-
 /// The host-signal scope of one soft run: the process's pending host
 /// signal sets start and end empty, and the signal pump wakes the run by
 /// kicking the root's vCPU. Every soft run driver holds one for the run.
@@ -2410,55 +2245,6 @@ where
     Ok(mappings)
 }
 
-/// Drive an already-brought-up [`SoftAarch64Engine`] against `dispatcher` until
-/// guest exit (`exit` / `exit_group`) or error.
-pub fn drive_single_process_engine<X>(
-    mut engine: SoftAarch64Engine<X>,
-    dispatcher: &mut SyscallDispatcher,
-    max_syscalls: usize,
-) -> Result<SoftProcessRun<X>, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    let _carrier_lease = SoftCarrierLease::try_acquire().map_err(|e| e.to_string())?;
-    let wake_slot = Arc::new(SingleCarrierHandbackWait::for_current_thread());
-    if get_el1_region_host_ptr() != 0 {
-        register_handback_publisher(wake_slot.publisher());
-    }
-    let root_ctx = dispatcher
-        .capture_one_task_context()
-        .map_err(|e| format!("capture root task context: {e}"))?;
-    let root_namespaces = SoftRootNamespaces {
-        net: root_ctx.task().net_ns().id(),
-        uts: root_ctx.task().uts_ns().id(),
-        pid: root_ctx.task().pid_ns_region().map(|r| r.ns_id()),
-    };
-    drop(root_ctx);
-    let summary = drive_single_process_syscalls(
-        &mut engine,
-        dispatcher,
-        &wake_slot,
-        None,
-        max_syscalls,
-        |_, _, publish| publish(),
-    )?;
-    Ok(SoftProcessRun {
-        exit_code: summary.exit_code,
-        stdout: summary.stdout,
-        stderr: summary.stderr,
-        syscalls_dispatched: summary.syscalls_dispatched,
-        reply_census: summary.reply_census,
-        terminating_fault: summary.terminating_fault,
-        terminal_owner: None,
-        counted_enosys: summary.counted_enosys,
-        vmas: summary.vmas,
-        frame_inventory: summary.frame_inventory,
-        root_namespaces,
-        engine,
-    })
-}
-
 /// A finished soft run's summary, sampled the one way every soft A64
 /// driver samples it ([`finish_single_process_summary`]).
 pub struct SingleProcessSummary {
@@ -2471,505 +2257,6 @@ pub struct SingleProcessSummary {
     pub counted_enosys: Vec<(u64, &'static str, u64)>,
     pub vmas: Vec<VmaSummary>,
     pub frame_inventory: FrameInventorySnapshot,
-}
-
-fn drive_single_process_syscalls<X, H>(
-    engine: &mut SoftAarch64Engine<X>,
-    dispatcher: &mut SyscallDispatcher,
-    wake_slot: &SingleCarrierHandbackWait,
-    mut zone: Option<&mut SoftZone>,
-    max_syscalls: usize,
-    signal_publish_hook: H,
-) -> Result<SingleProcessSummary, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
-{
-    let mut lane = SoftRootLane::new(engine, dispatcher, signal_publish_hook)?;
-    let mut syscall_turns = 0usize;
-    while syscall_turns < max_syscalls {
-        let pre_ctx = match lane.prepare_entry(engine, dispatcher)? {
-            SoftEntry::Ready(context) => context,
-            SoftEntry::Finished(summary) => return Ok(*summary),
-        };
-        let stopped = enter_soft_root(engine, zone.as_deref(), &pre_ctx)?;
-        // A turn is one settled entry: a fault the lane resolves and
-        // re-enters is not one.
-        if stopped.next.is_ok() {
-            syscall_turns += 1;
-        }
-        match lane.service_stop(
-            engine,
-            dispatcher,
-            wake_slot,
-            zone.as_deref_mut(),
-            &pre_ctx,
-            stopped,
-        )? {
-            SoftLaneTurn::Continue => {}
-            SoftLaneTurn::Finished(summary) => return Ok(*summary),
-        }
-    }
-
-    Err(format!(
-        "single-process syscall budget ({max_syscalls}) exhausted after {} dispatches",
-        lane.syscalls_dispatched
-    ))
-}
-
-/// The soft root's loaded lane, in the three steps the shared carrier
-/// executor's lane takes for every backend (#3631, s3b commit 6): publish the
-/// boundary's ingress ([`Self::prepare_entry`]), enter the guest
-/// ([`enter_soft_root`]), and serve what the entry stopped on
-/// ([`Self::service_stop`]). The state one run carries across its
-/// boundaries lives here, not in a loop's locals, so the steps can be driven
-/// one at a time.
-struct SoftRootLane<H> {
-    reporter: CompatReporter,
-    refused_by_runner: std::collections::BTreeMap<u64, u64>,
-    syscalls_dispatched: u64,
-    reply_census: Hvc2ReplyCensus,
-    external_signals: carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
-    /// The frame inventory outlives the exiting task: the summary samples it
-    /// after `exit_group` retires the task leader.
-    kernel: Arc<Kernel>,
-    capabilities: carrick_guest_arch::carrier_capabilities::CarrierCapabilities,
-    signal_publish_hook: H,
-}
-
-/// What [`SoftRootLane::prepare_entry`] leaves the boundary as.
-enum SoftEntry {
-    /// The root is ready to enter under this context.
-    Ready(carrick_kernel::kernel::KernelContext),
-    /// A pending default action ended the run before the entry.
-    Finished(Box<SingleProcessSummary>),
-}
-
-/// One stopped entry of the soft root's vCPU: what the engine surfaced, and
-/// whose exit the zone settled it as.
-struct SoftStopped {
-    next: Result<Option<carrick_hal::RawSyscall>, TrapError>,
-    exit: SoftZoneExit,
-}
-
-/// A served stop's verdict.
-enum SoftLaneTurn {
-    /// Enter the root again.
-    Continue,
-    /// The run ended with this summary.
-    Finished(Box<SingleProcessSummary>),
-}
-
-/// Enter the root's vCPU once. With a zone the slot is in the guest for
-/// exactly the run and is settled at the exit; a bare image's exit is always
-/// the root's own.
-fn enter_soft_root<X>(
-    engine: &mut SoftAarch64Engine<X>,
-    zone: Option<&SoftZone>,
-    context: &carrick_kernel::kernel::KernelContext,
-) -> Result<SoftStopped, String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    match zone {
-        Some(zone) => {
-            let next = zone.run_guest(context.thread(), || engine.next_syscall());
-            let exit = zone.settle_exit()?;
-            Ok(SoftStopped { next, exit })
-        }
-        None => Ok(SoftStopped {
-            next: engine.next_syscall(),
-            exit: SoftZoneExit::Root,
-        }),
-    }
-}
-
-impl<H> SoftRootLane<H>
-where
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
-{
-    fn new<X>(
-        engine: &mut SoftAarch64Engine<X>,
-        dispatcher: &SyscallDispatcher,
-        signal_publish_hook: H,
-    ) -> Result<Self, String>
-    where
-        X: SpawnExecutor + Send + 'static,
-        X::Error: core::fmt::Debug,
-    {
-        // The frame inventory outlives the exiting task: hold the kernel so the
-        // summary samples it after `exit_group` retires the task leader.
-        let init_ctx = dispatcher
-            .capture_one_task_context()
-            .map_err(|e| format!("capture KernelContext for frame inventory: {e}"))?;
-        let kernel = Arc::clone(init_ctx.kernel());
-        engine
-            .vm_mut()
-            .bind_kernel_frame_inventory(&kernel, init_ctx.shared().mm().id());
-        drop(init_ctx);
-        let zone_ptr = carrick_hal::GuestVmBackend::host_ptr(
-            engine.backend(),
-            carrick_el1_abi::EL1_ZONE_BASE,
-            std::mem::size_of::<carrick_el1_abi::ZoneTables>(),
-        );
-        let capabilities = match zone_ptr {
-            Some(ptr) => {
-                // SAFETY: this engine retains its mapped zone for the entire
-                // drive; the address and length are checked by host_ptr.
-                let zone = unsafe { ptr.cast::<carrick_el1_abi::ZoneTables>().as_ref() }
-                    .ok_or_else(|| "soft carrier capability zone pointer is null".to_owned())?;
-                zone.carrier_capabilities().ok_or_else(|| {
-                    "soft carrier capabilities missing before syscall dispatch".to_owned()
-                })?
-            }
-            // Bare images have no EL1 zone to stamp. Use the same backend-owned
-            // policy source that bring_up_with_executor uses for zoned images.
-            None => crate::facade::soft_carrier_capabilities()
-                .map_err(|error| format!("soft bare carrier capabilities: {error}"))?,
-        };
-
-        Ok(Self {
-            reporter: CompatReporter::default(),
-            refused_by_runner: std::collections::BTreeMap::new(),
-            syscalls_dispatched: 0,
-            reply_census: Hvc2ReplyCensus::default(),
-            external_signals:
-                carrick_kernel::signal_ingress_producer::HostSignalIngressProducer::new(),
-            kernel,
-            capabilities,
-            signal_publish_hook,
-        })
-    }
-
-    /// End the run: sample its summary with `exit_code` as its status.
-    fn finished<X>(
-        &mut self,
-        engine: &SoftAarch64Engine<X>,
-        dispatcher: &mut SyscallDispatcher,
-        exit_code: i32,
-        terminating_fault: Option<SoftFaultTermination>,
-    ) -> Box<SingleProcessSummary>
-    where
-        X: SpawnExecutor + Send + 'static,
-        X::Error: core::fmt::Debug,
-    {
-        Box::new(finish_single_process_summary(
-            engine,
-            dispatcher,
-            &self.kernel,
-            std::mem::take(&mut self.reporter),
-            &self.refused_by_runner,
-            exit_code,
-            self.syscalls_dispatched,
-            self.reply_census,
-            terminating_fault,
-        ))
-    }
-
-    /// The boundary before an entry: settle owed host work, take a pending
-    /// default action, and publish host signals to the root.
-    fn prepare_entry<X>(
-        &mut self,
-        engine: &mut SoftAarch64Engine<X>,
-        dispatcher: &mut SyscallDispatcher,
-    ) -> Result<SoftEntry, String>
-    where
-        X: SpawnExecutor + Send + 'static,
-        X::Error: core::fmt::Debug,
-    {
-        // Settle the host-work doorbell EL1 or an owed kick rang before this
-        // boundary, as the runtime's binding does before its host work: left
-        // set, EL1's signal checkpoint hook finds it and leaves through
-        // `hvc #4` again instead of delivering (#3368). EL1 stopped
-        // mid-operation re-enters first.
-        if !engine.el1_operation_suspended()
-            && let Some(slot) = engine.mailbox_slot()
-        {
-            settle_pending_host_work_for(slot, dispatcher);
-        }
-        let pre_ctx = dispatcher
-            .capture_one_task_context()
-            .map_err(|e| format!("capture KernelContext before run: {e}"))?;
-        if let Some(end) = soft_root_entry_verdict(
-            engine,
-            dispatcher,
-            &pre_ctx,
-            self.capabilities.job_control(),
-        )? {
-            return Ok(SoftEntry::Finished(self.finished(
-                engine,
-                dispatcher,
-                128 + end.signum,
-                end.fault,
-            )));
-        }
-        (self.signal_publish_hook)(SoftSignalPublishSite::PreEntry, &pre_ctx, &mut || {
-            publish_soft_host_signals(engine, dispatcher, &pre_ctx, &mut self.external_signals)
-        })?;
-        soft_native_signal_checkpoint(engine, &pre_ctx)?;
-
-        Ok(SoftEntry::Ready(pre_ctx))
-    }
-
-    /// Serve what one entry stopped on: EL1's idle exit, a fault, the
-    /// root's exit, or one forwarded syscall through the kernel dispatcher.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one stopped entry's whole custody"
-    )]
-    fn service_stop<X>(
-        &mut self,
-        engine: &mut SoftAarch64Engine<X>,
-        dispatcher: &mut SyscallDispatcher,
-        wake_slot: &SingleCarrierHandbackWait,
-        mut zone: Option<&mut SoftZone>,
-        pre_ctx: &carrick_kernel::kernel::KernelContext,
-        stopped: SoftStopped,
-    ) -> Result<SoftLaneTurn, String>
-    where
-        X: SpawnExecutor + Send + 'static,
-        X::Error: core::fmt::Debug,
-    {
-        let SoftStopped { next, exit } = stopped;
-        if matches!(exit, SoftZoneExit::Parked { .. }) {
-            if !matches!(next, Ok(None)) {
-                return Err(format!(
-                    "EL1's idle exit with the root parked surfaced as {next:?}"
-                ));
-            }
-            (self.signal_publish_hook)(SoftSignalPublishSite::IdleExit, pre_ctx, &mut || {
-                publish_soft_host_signals(engine, dispatcher, pre_ctx, &mut self.external_signals)
-            })?;
-            zone.as_deref()
-                .ok_or("an idle exit with the root parked needs the soft zone")?
-                .serve_idle_exit(engine, dispatcher)?;
-            return Ok(SoftLaneTurn::Continue);
-        }
-        let mut raw = match next {
-            Ok(Some(raw)) => raw,
-            Ok(None) => {
-                return Ok(SoftLaneTurn::Continue);
-            }
-            Err(err @ TrapError::EL0Fault { .. }) => {
-                return match serve_soft_el0_fault(
-                    engine,
-                    dispatcher,
-                    zone.as_deref_mut()
-                        .and_then(|zone| zone.participation.as_mut()),
-                    pre_ctx,
-                    wake_slot,
-                    err,
-                )? {
-                    SoftEl0FaultVerdict::Resumed => Ok(SoftLaneTurn::Continue),
-                    SoftEl0FaultVerdict::Terminated(fault) => Ok(SoftLaneTurn::Finished(
-                        self.finished(engine, dispatcher, 128 + fault.signum, Some(fault)),
-                    )),
-                };
-            }
-            // The in-ring root owner retired the process: its terminal
-            // status is the run's result, as on the HVF executor.
-            Err(TrapError::NativeRootExit { status, .. }) => {
-                let (exit_code, _) = carrick_kernel::run_result::native_terminal_exit(status)
-                    .ok_or_else(|| {
-                        format!("native root exit status {status:?} exceeds the result domain")
-                    })?;
-                return Ok(SoftLaneTurn::Finished(
-                    self.finished(engine, dispatcher, exit_code, None),
-                ));
-            }
-            Err(e) => return Err(format!("engine next_syscall failed: {e}")),
-        };
-
-        let served_boundary = settle_el1_boundary_for(0, dispatcher);
-        match served_boundary {
-            Some(carrick_el1_abi::ServedBoundary::Completed) => {
-                self.syscalls_dispatched += 1;
-                self.reply_census.ring_completed += 1;
-                let completed_val = raw.args[0] as i64;
-                engine
-                    .complete_syscall(completed_val)
-                    .map_err(|e| format!("complete EL1-served syscall: {e}"))?;
-                return Ok(SoftLaneTurn::Continue);
-            }
-            Some(
-                carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
-                | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
-            ) => {
-                let orig = get_orig_arg0(0);
-                raw.args[0] = if orig != 0 { orig } else { x0 };
-            }
-            None => {}
-        }
-
-        let nr = raw.number.raw();
-        if let Some(errno) = soft_capability_refusal(&self.capabilities, &raw, engine) {
-            self.syscalls_dispatched += 1;
-            self.reply_census.runner_refused += 1;
-            *self.refused_by_runner.entry(nr).or_default() += 1;
-            engine
-                .complete_syscall(errno.guest_retval())
-                .map_err(|e| format!("complete_syscall({nr} refused {errno:?}): {e}"))?;
-            return Ok(SoftLaneTurn::Continue);
-        }
-
-        let kernel_context = dispatcher
-            .capture_one_task_context()
-            .map_err(|e| format!("capture KernelContext for syscall {nr}: {e}"))?;
-        let request = SyscallRequest::from_raw(raw);
-        self.syscalls_dispatched += 1;
-
-        // The root's executor dispatches under its own participation.
-        let outcome = match zone
-            .as_deref_mut()
-            .and_then(|zone| zone.participation.as_mut())
-        {
-            Some(executor) => dispatcher.dispatch_with_mm_executor(
-                executor,
-                &kernel_context,
-                request,
-                &mut *engine,
-                &self.reporter,
-            ),
-            None => dispatcher.dispatch(&kernel_context, request, &mut *engine, &self.reporter),
-        }
-        .map_err(|e| format!("dispatch syscall {nr} failed: {e}"))?;
-
-        match outcome {
-            DispatchOutcome::Returned { value } => {
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    value,
-                )
-                .map_err(|e| format!("complete_syscall({}): {e}", raw.number.raw()))?;
-            }
-            DispatchOutcome::Errno { errno } => {
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    errno.guest_retval(),
-                )
-                .map_err(|e| format!("complete_syscall({} errno): {e}", raw.number.raw()))?;
-            }
-            DispatchOutcome::SchedulerYield => {
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    0,
-                )
-                .map_err(|e| format!("complete_syscall(sched_yield): {e}"))?;
-            }
-            DispatchOutcome::ZoneFutexWoken { value, woken } => {
-                carrick_kernel::el1_zone::hand_back(&woken);
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    value,
-                )
-                .map_err(|e| format!("complete_syscall(futex wake): {e}"))?;
-            }
-            DispatchOutcome::SetMemoryModel { tso } => {
-                engine
-                    .set_memory_model(tso)
-                    .map_err(|e| format!("set_memory_model: {e}"))?;
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    0,
-                )
-                .map_err(|e| format!("complete_syscall(set_memory_model): {e}"))?;
-            }
-            DispatchOutcome::MapHostAlias {
-                success_retval,
-                transaction,
-                va,
-                ipa,
-                len,
-                payload,
-                backing,
-                prot,
-                prot_none,
-            } => {
-                let alias_result = install_host_alias_with_inventory(
-                    engine,
-                    dispatcher,
-                    zone.and_then(|zone| zone.participation.as_mut()),
-                    &kernel_context,
-                    transaction,
-                    va,
-                    ipa,
-                    len,
-                    &payload,
-                    backing,
-                    prot,
-                    prot_none,
-                    success_retval,
-                )?;
-                self.reply_census.kernel_dispatched += 1;
-                complete_soft_syscall(
-                    engine,
-                    dispatcher,
-                    &kernel_context,
-                    &mut self.external_signals,
-                    &mut self.signal_publish_hook,
-                    alias_result,
-                )
-                .map_err(|e| format!("complete_syscall(MapHostAlias): {e}"))?;
-            }
-            DispatchOutcome::Exit { code } | DispatchOutcome::ThreadExit { code } => {
-                self.reply_census.kernel_dispatched += 1;
-                return Ok(SoftLaneTurn::Finished(
-                    self.finished(engine, dispatcher, code, None),
-                ));
-            }
-            DispatchOutcome::SignalDeath { signum } => {
-                self.reply_census.kernel_dispatched += 1;
-                return Ok(SoftLaneTurn::Finished(self.finished(
-                    engine,
-                    dispatcher,
-                    128 + signum,
-                    None,
-                )));
-            }
-            other => {
-                return Err(format!(
-                    "unsupported single-process DispatchOutcome {other:?} on syscall {}",
-                    raw.number.raw()
-                ));
-            }
-        }
-        Ok(SoftLaneTurn::Continue)
-    }
 }
 
 /// A pending default action that ends the soft root's run before an entry.
@@ -3222,72 +2509,6 @@ where
 /// default-ignore signals and `SIGCONT` (the process is never stopped) are
 /// discarded, terminating ones end the process, and a stop signal, which has
 /// no job control here, fails the run closed.
-fn complete_soft_syscall<X, H>(
-    engine: &mut SoftAarch64Engine<X>,
-    dispatcher: &SyscallDispatcher,
-    context: &carrick_kernel::kernel::KernelContext,
-    external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
-    signal_publish_hook: &mut H,
-    value: i64,
-) -> Result<(), String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-    H: FnMut(
-        SoftSignalPublishSite,
-        &carrick_kernel::kernel::KernelContext,
-        &mut dyn FnMut() -> Result<(), String>,
-    ) -> Result<(), String>,
-{
-    if context.thread().control_slot().native_signal_owner() {
-        signal_publish_hook(
-            SoftSignalPublishSite::SyscallCompletion,
-            context,
-            &mut || publish_soft_host_signals(engine, dispatcher, context, external_signals),
-        )?;
-        return engine
-            .complete_native_signal_return(value, true)
-            .map_err(|e| e.to_string());
-    }
-    engine.complete_syscall(value).map_err(|e| e.to_string())
-}
-
-fn publish_soft_host_signals<X>(
-    _engine: &SoftAarch64Engine<X>,
-    dispatcher: &SyscallDispatcher,
-    context: &carrick_kernel::kernel::KernelContext,
-    external_signals: &mut carrick_kernel::signal_ingress_producer::HostSignalIngressProducer,
-) -> Result<(), String>
-where
-    X: SpawnExecutor + Send + 'static,
-    X::Error: core::fmt::Debug,
-{
-    use carrick_kernel::signal_ingress_producer::HostIngressTarget;
-
-    let Some(queue) = carrick_el1_abi::signal_ingress_host() else {
-        return Ok(());
-    };
-    let target = HostIngressTarget::from_context(context);
-    let host_signal = Arc::clone(&dispatcher.host_signal);
-    for _ in 0..carrick_el1_abi::SIGNAL_INGRESS_CAPACITY {
-        let step = external_signals
-            .publish(queue, target, |tid| host_signal.take_pending_event_for(tid))
-            .map_err(|error| format!("soft host signal ingress: {error:?}"))?;
-        if step != carrick_kernel::signal_ingress_producer::HostIngressStep::Published {
-            break;
-        }
-    }
-    if external_signals.entry_action(
-        target,
-        context.thread().registry_id(),
-        host_signal.as_ref(),
-    ) == carrick_kernel::signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
-    {
-        carrick_el1_abi::mark_pending_host_work(SOFT_ZONE_SLOT.index());
-    }
-    Ok(())
-}
-
 fn default_signal_death(
     dispatcher: &SyscallDispatcher,
     context: &carrick_kernel::kernel::KernelContext,
@@ -3372,6 +2593,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use carrick_kernel::dispatch::{DispatchOutcome, SyscallRequest};
     use carrick_signal_linux::HostSignalGlue as _;
 
     static SOFT_SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3582,13 +2804,9 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let elf = minimal_soft_aarch64_elf();
         let config = SoftSingleProcessConfig::new(&elf, "/soft-timer-witness");
-        let mut carrier = boot_soft_root(
-            &config,
-            BootOnlySoftExecutor,
-            SoftRootTaskState::PublishedByPool,
-        )
-        .expect("boot soft root")
-        .into_carrier();
+        let mut carrier = boot_soft_root(&config, BootOnlySoftExecutor)
+            .expect("boot soft root")
+            .into_carrier();
 
         let kernel_probe = {
             let SoftRootView {

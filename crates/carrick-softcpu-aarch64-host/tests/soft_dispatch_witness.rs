@@ -3,6 +3,8 @@
 //!
 //! Runs un-ignored on both x86_64 and aarch64 hosts.
 
+mod common;
+
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,7 +24,7 @@ use carrick_softcpu_aarch64::{Gpr, Hint, Instruction, OperandRegister};
 use carrick_softcpu_aarch64_host::{
     GUEST_PAGE_BYTES, Hvc2ReplyCensus, MappingGeometry, SoftFaultTermination,
     SoftSingleProcessConfig, SoftStage2, Stage2Abort, Stage2AbortAccess, Stage2AbortReason,
-    run_single_process_with_executor_and_setup, sample_root_publication,
+    sample_root_publication,
 };
 use carrick_softmmu::block_cache::{CodeBytes, CodeFootprint};
 
@@ -555,7 +557,7 @@ fn soft_facade_serves_single_process_hvc2_syscalls_via_production_kernel() {
     config.rootfs_dir = Some(temp.path());
 
     let mb_for_setup = Arc::clone(&mailbox_slot);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         // Install minimal `hvc #2; eret` at EL0 synchronous SVC vector `VBAR_EL1 + 0x400`.
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
@@ -678,7 +680,7 @@ fn soft_cpu_runs_root_lifecycle_and_portal_through_production_dispatch() {
 
     let observed = Arc::new(Mutex::new(None));
     let observed_in_setup = Arc::clone(&observed);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -758,7 +760,7 @@ fn soft_owner_file_grant_fails_loudly_and_never_declines() {
     let config = SoftSingleProcessConfig::new(&elf, "/grant");
     let outcome = Arc::new(Mutex::new(None));
     let outcome_in_setup = Arc::clone(&outcome);
-    let _ = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let _ = common::run_pool(&config, executor, move |engine| {
         let mm = carrick_el1_abi::ReservationMm::new(41).expect("a nonzero mm");
         // SAFETY: the handle is only offered to the backend under test, which
         // must refuse it before using any owner authority.
@@ -1057,7 +1059,7 @@ fn soft_single_process_pending_kernel_sigpipe_takes_default_death() {
     };
     let config = SoftSingleProcessConfig::new(&elf, "/sigpipe-default");
     let mb_for_setup = Arc::clone(&mailbox_slot);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1132,7 +1134,7 @@ fn soft_single_process_refuses_timer_and_signal_syscalls_with_counted_enosys() {
     };
     let config = SoftSingleProcessConfig::new(&elf, "/refuse-timers-signals");
     let mb_for_setup = Arc::clone(&mailbox_slot);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1238,9 +1240,8 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
             // overwriting or clearing carrier 1's live EL1 aperture.
             let (mb2, exec2) = make_exit_executor();
             let cfg2 = SoftSingleProcessConfig::new(elf_for_t2, "/concurrent-second");
-            let second_res = run_single_process_with_executor_and_setup(&cfg2, exec2, |engine| {
-                install_stub_and_bind(engine, &mb2)
-            });
+            let second_res =
+                common::run_pool(&cfg2, exec2, |engine| install_stub_and_bind(engine, &mb2));
             let err = match second_res {
                 Err(err) => err,
                 Ok(run) => panic!(
@@ -1267,7 +1268,7 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
 
         let (mb1, exec1) = make_exit_executor();
         let cfg1 = SoftSingleProcessConfig::new(&elf, "/carrier-one");
-        let run1 = run_single_process_with_executor_and_setup(&cfg1, exec1, |engine| {
+        let run1 = common::run_pool(&cfg1, exec1, |engine| {
             install_stub_and_bind(engine, &mb1)?;
             let ptr = carrick_el1_abi::get_el1_region_host_ptr();
             carrier1_ptr.store(ptr, Ordering::Release);
@@ -1295,10 +1296,8 @@ fn soft_carrier_enforces_single_live_aperture_and_compare_clears() {
     // Sequential carrier after carrier 1 dropped must acquire the lease and succeed.
     let (mb3, exec3) = make_exit_executor();
     let cfg3 = SoftSingleProcessConfig::new(&elf, "/sequential-third");
-    let run3 = run_single_process_with_executor_and_setup(&cfg3, exec3, |engine| {
-        install_stub_and_bind(engine, &mb3)
-    })
-    .expect("sequential soft carrier after drop must succeed");
+    let run3 = common::run_pool(&cfg3, exec3, |engine| install_stub_and_bind(engine, &mb3))
+        .expect("sequential soft carrier after drop must succeed");
     assert_eq!(run3.exit_code, 0);
     assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
 }
@@ -1328,7 +1327,7 @@ fn soft_root_engine_names_its_own_mm_on_every_run_in_one_process() {
         let observed = Arc::new(Mutex::new(None));
         let observed_in_setup = Arc::clone(&observed);
         let config = SoftSingleProcessConfig::new(&elf, path);
-        let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+        let run = common::run_pool(&config, executor, move |engine| {
             let mut vec_stub = [0u8; 8];
             vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
             vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1396,7 +1395,7 @@ fn soft_root_reservation_root_is_admitted_at_its_first_load() {
         let observed = Arc::new(Mutex::new(None));
         let observed_in_setup = Arc::clone(&observed);
         let config = SoftSingleProcessConfig::new(&elf, path);
-        let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+        let run = common::run_pool(&config, executor, move |engine| {
             let mut vec_stub = [0u8; 8];
             vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
             vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1750,7 +1749,7 @@ fn soft_single_process_store_after_mprotect_prot_read_faults_with_segv_accerr() 
     };
     let config = SoftSingleProcessConfig::new(&elf, "/mprotect-readonly-store");
     let mb_for_setup = Arc::clone(&mailbox);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1852,7 +1851,7 @@ fn soft_single_process_access_after_munmap_faults_with_segv_maperr() {
     };
     let config = SoftSingleProcessConfig::new(&elf, "/munmap-load-fault");
     let mb_for_setup = Arc::clone(&mailbox);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -1911,7 +1910,7 @@ fn soft_sysv_shm_alias_publishes_kernel_frame_inventory() {
     };
     let config = SoftSingleProcessConfig::new(&elf, "/sysv-shm-alias");
     let mb_for_setup = Arc::clone(&mailbox);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         let mut vec_stub = [0u8; 8];
         vec_stub[0..4].copy_from_slice(&A64_HVC_2.to_le_bytes());
         vec_stub[4..8].copy_from_slice(&A64_ERET.to_le_bytes());
@@ -2410,7 +2409,7 @@ fn run_residency(
     };
     let mut config = SoftSingleProcessConfig::new(&elf, "/residency");
     config.rootfs_dir = rootfs;
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })?;
     let served = served
@@ -2855,7 +2854,7 @@ fn run_working_set(plan: WorkingSetPlan, code_bytes: CodeBytes) -> Result<Workin
         code_bytes,
     };
     let config = SoftSingleProcessConfig::new(&elf, "/working-set");
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })?;
     let emitted = emitted
@@ -3018,7 +3017,7 @@ fn soft_reservation_backing_retains_the_carrier_region_past_its_engine() {
         next_seq: 1,
     };
     let config = SoftSingleProcessConfig::new(&elf, "/retained-region");
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("the root must run to exit on the production soft entry");
@@ -3480,7 +3479,7 @@ fn soft_host_alias_partial_unmap_reclaims_stage2_arena() {
     let baseline_free = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let occ_for_setup = Arc::clone(&baseline_occupied);
     let free_for_setup = Arc::clone(&baseline_free);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         occ_for_setup.store(
             engine.backend().alias_arena_occupied_bytes(),
             Ordering::Release,
@@ -3569,7 +3568,7 @@ fn soft_host_alias_partial_unmap_frees_retired_slice_while_survivor_lives() {
     let config = SoftSingleProcessConfig::new(&elf, "/alias-partial-unmap-survivor");
     let baseline_occupied = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let occ_for_setup = Arc::clone(&baseline_occupied);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         occ_for_setup.store(
             engine.backend().alias_arena_occupied_bytes(),
             Ordering::Release,
@@ -3649,7 +3648,7 @@ fn soft_host_alias_partial_unmap_middle_hole_faults_on_load() {
     let first_alias_gpa = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let occ_for_setup = Arc::clone(&baseline_occupied);
     let gpa_for_setup = Arc::clone(&first_alias_gpa);
-    let run = run_single_process_with_executor_and_setup(&config, executor, move |engine| {
+    let run = common::run_pool(&config, executor, move |engine| {
         occ_for_setup.store(
             engine.backend().alias_arena_occupied_bytes(),
             Ordering::Release,
@@ -3804,7 +3803,7 @@ fn soft_single_process_startup_probes_host_network_once_with_no_discarded_namesp
     let probe_scope = carrick_kernel::network::model::HostWireProbeScope::enter();
     let ns_scope = carrick_kernel::namespace::process::NsIdAllocScope::enter();
 
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("the root must run to exit on the production soft entry");
@@ -4234,7 +4233,7 @@ fn soft_single_process_munmap_elf_text_unmaps_and_faults_on_fetch() {
         target_va,
     };
     let config = SoftSingleProcessConfig::new(&elf, "/munmap-elf-text");
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("munmap of ELF text must succeed and subsequent fetch must fault SIGSEGV/SEGV_MAPERR");
@@ -4268,7 +4267,7 @@ fn soft_single_process_munmap_carrier_windows_and_holes_keep_carrier_alive() {
         target_va: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let config = SoftSingleProcessConfig::new(&elf, "/munmap-carrier-windows");
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("munmap of carrier windows and holes must keep carrier alive and return 0");
@@ -4301,7 +4300,7 @@ fn soft_carrier_refuses_process_fork_with_counted_enosys_from_capability_record(
     };
     let config = SoftSingleProcessConfig::new(&elf, "/fork-refusal");
 
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("ProcessFork::Refused must return counted ENOSYS, not fail the run");
@@ -4363,7 +4362,7 @@ fn soft_single_process_exec_prot_none_faults_with_segv_accerr() {
             target_va: Arc::clone(&target_va),
         };
         let config = SoftSingleProcessConfig::new(&elf, "/exec-prot-none");
-        let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+        let run = common::run_pool(&config, executor, |engine| {
             install_hvc2_bridge(engine, &mailbox)
         })
         .unwrap_or_else(|e| panic!("{label}: carrier failed: {e}"));
@@ -4404,7 +4403,7 @@ fn soft_single_process_el0_udf_lowers_to_sigill() {
         target_va: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     };
     let config = SoftSingleProcessConfig::new(&elf, "/el0-udf");
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("EL0 UDF must lower to SIGILL");
@@ -4447,7 +4446,7 @@ fn soft_carrier_refuses_execve_with_counted_enosys_from_capability_record() {
     let mut config = SoftSingleProcessConfig::new(&elf, "/exec-refusal");
     config.rootfs_dir = Some(rootfs.path());
 
-    let run = run_single_process_with_executor_and_setup(&config, executor, |engine| {
+    let run = common::run_pool(&config, executor, |engine| {
         install_hvc2_bridge(engine, &mailbox)
     })
     .expect("ExecVenue::Refused must return counted ENOSYS, not fail the run");

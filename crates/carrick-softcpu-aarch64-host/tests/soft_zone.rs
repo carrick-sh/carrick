@@ -12,8 +12,10 @@
 //!
 //! The guests are raw A64 words in a static ELF, run on the native arm64
 //! [`HostBlockRunner`] through the production soft entry
-//! (`run_single_process_with_executor_and_setup`).
+//! (`common::run_pool`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -21,9 +23,7 @@ use std::time::{Duration, Instant};
 
 use carrick_hal::GuestVmBackend as _;
 use carrick_softcpu_aarch64_host::{
-    HostBlockRunner, SoftProcessRun, SoftSingleProcessConfig,
-    run_single_process_with_executor_and_setup,
-    run_single_process_with_executor_setup_and_signal_publish_hook, sample_el1_served,
+    HostBlockRunner, SoftProcessRun, SoftSingleProcessConfig, sample_el1_served,
 };
 
 const CODE_VA: u64 = 0x0040_0000;
@@ -255,7 +255,7 @@ fn run_in(
     let started_in_setup = Arc::clone(&started);
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
-    let run = run_single_process_with_executor_and_setup(
+    let run = common::run_pool(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
         move |_engine| {
@@ -1382,7 +1382,7 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     };
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
-    let run_res = run_single_process_with_executor_and_setup(
+    let run_res = common::run_pool(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
         move |engine| {
@@ -1476,7 +1476,7 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
     let host_thread_in_setup = Arc::clone(&host_thread);
     let woken = Arc::new(Mutex::new(None));
     let woken_in_setup = Arc::clone(&woken);
-    let run_res = run_single_process_with_executor_and_setup(
+    let run_res = common::run_pool(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
         move |engine| {
@@ -1596,7 +1596,9 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root() {
-    use carrick_softcpu_aarch64_host::SoftSignalPublishSite;
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
     use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     let _carrier_lock = lock_soft_carrier_test();
@@ -1705,41 +1707,44 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     let odd_window_events = Arc::new(Mutex::new(Vec::<OddWindowEvent>::new()));
     let events_in_hook = Arc::clone(&odd_window_events);
 
-    let run_res = run_single_process_with_executor_setup_and_signal_publish_hook(
+    let run_res = run_soft_a64_root(
         &config,
-        HostBlockRunner::new().expect("native arm64 block runner"),
-        move |engine| {
-            // Generous headroom for the passing path (boot + rt_sigaction +
-            // futex loop + handler + exit), while turning an unrecovered
-            // ring-only spin into a prompt deterministic failure on mutants.
-            engine.vcpu_mut().set_block_bound(100_000, 50);
-            let retained = engine
-                .vm()
-                .retained_metadata()
-                .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
-            *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
-                let deadline = Instant::now() + PARK_DEADLINE;
-                while retained.el1_counters().served[usize::from(NR_FUTEX)].load(Ordering::Acquire)
-                    == 0
-                {
-                    if abort_in_setup.load(Ordering::Acquire) {
-                        return;
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                // Generous headroom for the passing path (boot + rt_sigaction +
+                // futex loop + handler + exit), while turning an unrecovered
+                // ring-only spin into a prompt deterministic failure on mutants.
+                engine.vcpu_mut().set_block_bound(100_000, 50);
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let deadline = Instant::now() + PARK_DEADLINE;
+                    while retained.el1_counters().served[usize::from(NR_FUTEX)]
+                        .load(Ordering::Acquire)
+                        == 0
+                    {
+                        if abort_in_setup.load(Ordering::Acquire) {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "guest never entered the ring-served FUTEX_WAKE_PRIVATE loop"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "guest never entered the ring-served FUTEX_WAKE_PRIVATE loop"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                arm_in_setup.store(true, Ordering::Release);
-                // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
-                unsafe {
-                    assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
-                }
-            }));
-            Ok(())
-        },
-        move |site, ctx, publish| {
+                    arm_in_setup.store(true, Ordering::Release);
+                    // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
+                    unsafe {
+                        assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
+                    }
+                }));
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, ctx, publish| {
             // Every publish boundary (pre-entry, idle exit, syscall
             // completion) passes through here. While armed, each one a native
             // signal owner reaches runs inside a forced odd window: there
@@ -1799,8 +1804,12 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                 "zone_record must be visible again after the odd seqlock finishes"
             );
             result
-        },
-    );
+        }),
+    )
+    .map(|(run, metrics)| {
+        assert!(metrics.executor_entries > 0);
+        run
+    });
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
     carrick_signal_linux::clear_proc_pending();

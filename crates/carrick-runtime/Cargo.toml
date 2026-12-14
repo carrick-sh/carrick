@@ -44,6 +44,9 @@ conformance-metrics = ["carrick-kernel/conformance-metrics", "carrick-observabil
 # Loaded KVM lane pre-entry hook for test control, compiled only into test targets.
 carrier-pool-test-control = ["carrick-softcpu-aarch64-host?/test-support"]
 
+# Portable soft A64 pool witnesses (including non-ARM hosts).
+soft-a64-test-support = ["dep:carrick-softcpu-aarch64-host"]
+
 # Platform backend selection (exactly one active at a time). carrick-cli's
 # `default` enables `platform-macos`; a `platform-linux` build links NO HVF.
 # The `dep:` syntax keeps the optional crates from auto-becoming implicit
@@ -68,6 +71,7 @@ platform-linux = ["dep:carrick-vmm-kvm", "dep:carrick-vmm-soft", "dep:carrick-x8
 platform-freebsd = ["dep:carrick-vmm-bhyve", "dep:carrick-host-bsd"]
 platform-netbsd = ["dep:carrick-vmm-nvmm", "dep:carrick-host-bsd"]
 [dependencies]
+carrick-softcpu-aarch64-host = { path = "../carrick-softcpu-aarch64-host", optional = true }
 carrick-fatal.workspace = true
 carrick-abi = { path = "../carrick-abi" }
 carrick-syscall-abi = { path = "../carrick-syscall-abi" }
@@ -148,11 +152,6 @@ carrick-vfs = { path = "../carrick-vfs" }
 # nothing), this comment is the only signal — keep it.
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 carrick-vmm-soft = { path = "../carrick-vmm-soft", optional = true }
-
-# The soft A64 CPU runs only on an arm64 host (its block runner executes
-# translated guest code natively), so its carrier seat is Linux-arm64 only.
-[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
-carrick-softcpu-aarch64-host = { path = "../carrick-softcpu-aarch64-host", optional = true }
 
 [target.'cfg(all(target_os = "freebsd", target_arch = "x86_64"))'.dependencies]
 carrick-vmm-bhyve = { path = "../carrick-vmm-bhyve", optional = true }
