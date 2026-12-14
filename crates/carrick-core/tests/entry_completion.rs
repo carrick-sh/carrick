@@ -3676,6 +3676,8 @@ enum AfterMint {
     Unchanged,
     /// The retirement names another record with the same identity.
     OtherRecord,
+    /// A second live zone has the same numeric slot and record incarnation.
+    ForeignZone,
     /// The record was released and its index reused: a stale incarnation.
     Reincarnated,
     /// The slot's current record changed under the proof (a record
@@ -3683,6 +3685,11 @@ enum AfterMint {
     CurrentChanged,
     /// The switched record lost its on-CPU claim (requeued).
     ClaimLost,
+}
+
+#[test]
+fn ring_exit_proof_refuses_the_same_record_in_another_zone() {
+    ring_exit_release(false, AfterMint::ForeignZone);
 }
 
 /// #3948 L4d: a ring raw exit releases by the proof its slot owner minted.
@@ -3896,11 +3903,22 @@ fn ring_exit_release(loaded_home: bool, after: AfterMint) {
     };
     // The slot's owner mints the proof: its route is the slot's, not the
     // caller's choice.
-    let proof = zone.exit_release(slot).unwrap();
+    let foreign;
+    let proof = if after == AfterMint::ForeignZone {
+        foreign = compact_zone();
+        let (other_slot, other_record, other_binding) = running_compact(&foreign, 19);
+        assert_eq!(
+            (other_slot, other_record, other_binding),
+            (slot, record, binding)
+        );
+        foreign.exit_release(slot).unwrap()
+    } else {
+        zone.exit_release(slot).unwrap()
+    };
     assert_eq!(proof.vacates_home(), loaded_home, "{case}");
     assert_eq!(proof.record(), zone.record_ref(record), "{case}");
     let retired = match after {
-        AfterMint::Unchanged => record,
+        AfterMint::Unchanged | AfterMint::ForeignZone => record,
         AfterMint::OtherRecord => zone.alloc_record(id).unwrap(),
         AfterMint::Reincarnated => {
             assert!(loaded_home);
