@@ -5,7 +5,9 @@
 #   S4  idle ticket handed back to the pool -> ServicedStop::Service, on its
 #       witness soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
 #   S6  idle thread-stock ticket in `finish_service`, across the whole lane
-#   C   the same filters with no mutant (the head's green control)
+#   C4  S4's filter with no mutant (the head's green control). S6 has no
+#       control row: a kill is attributed by its own message, and a whole-
+#       lane control would double the run.
 # A mutant is KILLED when the run fails and a test fails carrying that
 # mutant's message. The mutation text is the one in
 # 4073-soft-a64-idle-tickets.sh.
@@ -70,7 +72,7 @@ PY
 s4_filter=soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
 status=0
 # name mutant filter ("" runs the whole lane)
-for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "C6 - -" "S6 S6 -"; do
+for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "S6 S6 -"; do
     read -r name mutant filter <<<"$row"
     restore
     [[ "$mutant" != - ]] && mutate "$mutant"
