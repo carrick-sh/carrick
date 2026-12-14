@@ -5562,7 +5562,7 @@ fn production_host_object_write_crossing_restarts_after_eintr() {
 
             std::thread::scope(|scope| {
                 let kvm_handle = scope.spawn(move || {
-                    carrick_runtime::prepare::try_run_prepared_kvm_pool(
+                    carrick_runtime::prepare::try_run_prepared_cpl0_pool(
                         carrier, root, dispatcher, 2048,
                     )
                     .expect("production KVM host-object write run")
@@ -7459,7 +7459,7 @@ fn idle_kick_with_switched_native_record_case(second_kick: bool, expect_busy: bo
             })
         });
         let worker = scope.spawn(|| {
-            carrick_runtime::prepare::try_run_prepared_kvm_pool(carrier, root, dispatcher, 64)
+            carrick_runtime::prepare::try_run_prepared_cpl0_pool(carrier, root, dispatcher, 64)
         });
         let handle = kick_rx
             .recv_timeout(Duration::from_secs(20))
@@ -14051,7 +14051,7 @@ fn loaded_pool_preserves_run_on_file_admission_busy() {
 #[test]
 fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
     use carrick_hal::TrapError;
-    use carrick_runtime::prepare::try_run_prepared_kvm_pool;
+    use carrick_runtime::prepare::try_run_prepared_cpl0_pool;
     use carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, Once, mpsc};
@@ -14127,7 +14127,7 @@ fn idle_pool_reruns_when_file_admission_releases_before_enrollment() {
             }
             other => panic!("unexpected admission fixture event: {other:?}"),
         });
-        try_run_prepared_kvm_pool(carrier, root, dispatcher, 64)
+        try_run_prepared_cpl0_pool(carrier, root, dispatcher, 64)
     });
     let outcome = result.expect("idle pre-entry contention must not end the run");
     assert_eq!(outcome.teardown_death, None);
