@@ -906,10 +906,10 @@ impl<
         if !self.frame.arm_scheduler()
             && let Some(source) = self.source
         {
-            return exit_record_on(source.zone, source.slot);
+            return ExitRecord::on(source.zone, source.slot);
         }
         let no_slot = carrick_sched_core::seat::ExitReleaseRefusal::NoRecord;
-        exit_record_on(
+        ExitRecord::on(
             self.zone.as_ref().ok_or(no_slot)?.tables,
             self.frame.slot().ok_or(no_slot)?,
         )
@@ -1349,24 +1349,3 @@ impl<T: crate::file::UserCopy> carrick_personality_linux::lifecycle::UserCopy fo
 #[cfg(test)]
 #[path = "lifecycle/tests.rs"]
 pub(crate) mod tests;
-
-/// The record a raw `exit` on `slot` retires, named by the slot's owner
-/// together with the release it takes (#3948 L4d).
-fn exit_record_on<C: carrick_core_abi::EntryContext>(
-    zone: &carrick_sched_core::ZoneTables<C>,
-    slot: carrick_sched_core::SlotId,
-) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
-    let release = zone.exit_release(slot)?;
-    let id = release.record().id;
-    let record = zone.record(id);
-    Ok(ExitRecord {
-        release,
-        identity: record.identity(),
-        home: zone.slot(slot).host_record() == Some(id),
-        // No host thread adopts a native-owned execution either (#1100).
-        unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
-        needs_host: record.needs_host(),
-        cancelled: record.is_cancelled(),
-        object_operation: record.has_object_operation(),
-    })
-}

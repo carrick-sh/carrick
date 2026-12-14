@@ -683,13 +683,36 @@ pub struct ExitRecord {
     /// The slot owner's proof for this exit (#3948 L4d): it names the exact
     /// record and selects its scheduler release. Only a caller running on
     /// the slot can mint one.
-    pub release: carrick_sched_core::seat::SlotExitRelease,
-    pub identity: ThreadIdentity,
-    pub home: bool,
+    release: carrick_sched_core::seat::SlotExitRelease,
+    identity: ThreadIdentity,
+    home: bool,
     pub unadopted: bool,
-    pub needs_host: bool,
-    pub cancelled: bool,
-    pub object_operation: bool,
+    needs_host: bool,
+    cancelled: bool,
+    object_operation: bool,
+}
+
+impl ExitRecord {
+    /// The record a raw `exit` on `slot` retires, named by the slot's owner
+    /// together with the release it takes (#3948 L4d).
+    pub fn on<C: carrick_core_abi::EntryContext>(
+        zone: &carrick_sched_core::ZoneTables<C>,
+        slot: carrick_sched_core::SlotId,
+    ) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
+        let release = zone.exit_release(slot)?;
+        let id = release.record().id;
+        let record = zone.record(id);
+        Ok(Self {
+            release,
+            identity: record.identity(),
+            home: zone.slot(slot).host_record() == Some(id),
+            // No host thread adopts a native-owned execution either (#1100).
+            unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
+            needs_host: record.needs_host(),
+            cancelled: record.is_cancelled(),
+            object_operation: record.has_object_operation(),
+        })
+    }
 }
 
 /// Whether a committed birth was made runnable.

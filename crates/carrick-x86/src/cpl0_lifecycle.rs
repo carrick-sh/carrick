@@ -1257,18 +1257,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
         queued
     }
     fn exit_record(&self) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
-        let release = self.zone.exit_release(self.lane.slot)?;
-        let id = release.record().id;
-        let rec = self.zone.record(id);
-        Ok(ExitRecord {
-            release,
-            identity: rec.identity(),
-            home: self.zone.slot(self.lane.slot).host_record() == Some(id),
-            unadopted: rec.is_unadopted_birth(),
-            needs_host: rec.needs_host(),
-            cancelled: rec.is_cancelled(),
-            object_operation: rec.has_object_operation(),
-        })
+        ExitRecord::on(self.zone, self.lane.slot)
     }
     fn wake_child_tid(&mut self, mm: EntryMmKey, address: UserVa) -> bool {
         let Some(key) = carrick_personality_linux::sched::MmFutexKey::shared_private(address)
