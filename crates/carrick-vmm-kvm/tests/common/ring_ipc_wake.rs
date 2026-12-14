@@ -119,8 +119,12 @@ pub struct RingIpcCensus {
     /// The reader's record was enrolled on an object wait (an adapter
     /// operation retained in ring) when the host opened the gate.
     pub enrolled_before_write: bool,
-    /// Zone parks and wakes counted when the gate opened and at the end.
+    /// Zone parks counted when the gate opened (any thread's, reported
+    /// only): a park enrols under its wait guard and is counted after the
+    /// guard drops (`carrick-core` `wait.rs`), so this zone-wide counter is
+    /// not ordered with the enrolment the gate observes.
     pub parks_at_gate: u64,
+    /// Zone parks and wakes counted at the end of the run.
     pub el1_parks: u64,
     pub el1_wakes: u64,
     /// Zone threads handed to a host continuation.
@@ -235,8 +239,11 @@ where
         "fixture stage (see native_thread_pipe_epoll_wake.S); {census:?}; run {:?}",
         outcome.run
     );
+    // The park proof is the reader's own record (by tid) linked on a zone
+    // object wait with its adapter operation retained, seen before the
+    // gate opens the write; `el1_parks` only confirms a park was counted.
     assert!(
-        census.enrolled_before_write && census.parks_at_gate >= 1,
+        census.enrolled_before_write && census.el1_parks >= 1,
         "the reader's epoll_pwait never parked on a zone wait before the write: {census:?}"
     );
     assert!(
