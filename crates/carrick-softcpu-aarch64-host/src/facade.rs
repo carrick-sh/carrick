@@ -2709,20 +2709,31 @@ where
                                 elr_el1: Some(self.cpu.el1.elr.0),
                                 spsr_el1: Some(self.cpu.el1.spsr.0),
                             };
-                            let report = if carrick_el1_abi::is_entry_binding_fatal(x0, source_line)
-                            {
-                                carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(&registers)
-                            } else {
-                                carrick_el1_abi::ArmEl1FatalReport::Panic {
-                                    sentinel: x0,
-                                    elr_el1: self.cpu.el1.elr.0,
-                                    source_line,
-                                    source_column: self.read_gpr(2).unwrap_or(0),
-                                    publication_detail: self.read_gpr(3).unwrap_or(0),
-                                }
-                            };
+                            let message =
+                                if carrick_el1_abi::is_entry_binding_fatal(x0, source_line) {
+                                    match soft_entry_binding_fatal(&stage2, registers) {
+                                        Some(context) => format!("{context}"),
+                                        None => format!(
+                                            "{}",
+                                            carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(
+                                                &registers
+                                            )
+                                        ),
+                                    }
+                                } else {
+                                    format!(
+                                        "{}",
+                                        carrick_el1_abi::ArmEl1FatalReport::Panic {
+                                            sentinel: x0,
+                                            elr_el1: self.cpu.el1.elr.0,
+                                            source_line,
+                                            source_column: self.read_gpr(2).unwrap_or(0),
+                                            publication_detail: self.read_gpr(3).unwrap_or(0),
+                                        }
+                                    )
+                                };
                             return Err(TrapError::Hypervisor(format!(
-                                "soft A64 EL1 fatal: {report}"
+                                "soft A64 EL1 fatal: {message}"
                             )));
                         }
                         return Err(TrapError::UnexpectedException {
@@ -4126,6 +4137,22 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
 
 /// The soft carrier's one vCPU, on mailbox slot 0.
 const SOFT_CPU: carrick_guest_arch::CpuId = carrick_guest_arch::CpuId::new(0);
+
+/// Capture the stopped soft vCPU's EL1 entry-binding diagnostic (vector
+/// `TrapFrame`, loaded binding, zone slot/record, and queue head) through the
+/// shared [`carrick_aarch64::stopped_abi::entry_binding_fatal_context`] helper.
+fn soft_entry_binding_fatal(
+    stage2: &SoftStage2,
+    registers: carrick_el1_abi::ArmEntryFatalRegisters,
+) -> Option<carrick_aarch64::stopped_abi::StoppedEntryBindingFatal> {
+    use carrick_aarch64::stopped_abi::{RetainedAbiRegion, entry_binding_fatal_context};
+
+    let base = stage2.host_ptr(EL1_REGION_BASE, EL1_REGION_SIZE as usize)?;
+    // SAFETY: the borrowed stage 2 retains the initialized EL1 region, and
+    // its only vCPU is stopped at this fatal crossing.
+    let region = unsafe { RetainedAbiRegion::new(base, EL1_REGION_SIZE as usize) }?;
+    entry_binding_fatal_context(region, SOFT_CPU, registers)
+}
 
 /// Authenticate a stopped soft vCPU's native root-exit crossing
 /// (`GRANT_OP_ROOT_EXIT`) as HVF does: the record lies on this CPU's EL1

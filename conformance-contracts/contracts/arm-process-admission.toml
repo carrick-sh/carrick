@@ -133,6 +133,7 @@ rationale = "Admission creates one native process owner for the retained root an
 vm_free = [
   "carrick-el1-linux::aarch64_process_tests::arm_root_setup_enters_production_process_venue",
   "carrick-aarch64::stopped_abi::tests::root_exit_authenticates_only_the_stopped_lane_that_wrote_it",
+  "carrick-aarch64::stopped_abi::tests::entry_binding_fatal_context_captures_frame_x8_and_queue_head",
   "carrick-el1-linux::aarch64_process_tests::born_thread_entry_tests::arm_host_loaded_root_signal_checkpoint_after_another_process_on_the_vcpu",
   "carrick-el1-linux::aarch64_process_tests::born_thread_entry_tests::arm_host_loaded_root_delivers_pending_signal_once_after_another_process_on_the_vcpu",
   "carrick-el1-linux::aarch64_process_tests::born_thread_entry_tests::arm_signal_checkpoint_returns_a_stale_admission_refusal",
