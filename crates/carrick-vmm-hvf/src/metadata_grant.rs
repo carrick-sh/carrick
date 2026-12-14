@@ -3071,9 +3071,9 @@ pub(crate) fn entry_binding_fatal_diagnostic(
     custody: &crate::trap::CarrierVmCustody,
     cpu: carrick_guest_arch::CpuId,
     registers: carrick_el1_abi::ArmEntryFatalRegisters,
-) -> Option<carrick_el1_abi::ArmEntryBindingFatal> {
+) -> Option<carrick_aarch64::stopped_abi::StoppedEntryBindingFatal> {
     let region = retained_abi_region(custody)?;
-    carrick_aarch64::stopped_abi::entry_binding_fatal(region, cpu, registers)
+    carrick_aarch64::stopped_abi::entry_binding_fatal_context(region, cpu, registers)
 }
 
 /// Observation-only identity of a stopped lane. Unlike terminal custody,

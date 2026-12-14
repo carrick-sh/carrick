@@ -143,35 +143,6 @@ pub fn root_execution(
     )
 }
 
-/// Terminal-only observation of an ARM EL1 entry-binding fatal: captures the
-/// stopped CPU's vector `TrapFrame`, loaded `ExecutionBinding`, and zone
-/// slot/record state without requiring the binding whose failure brought us
-/// here. Shared by every AArch64 carrier (HVF and soft A64).
-pub fn entry_binding_fatal(
-    region: RetainedAbiRegion<'_>,
-    cpu: carrick_guest_arch::CpuId,
-    registers: carrick_el1_abi::ArmEntryFatalRegisters,
-) -> Option<carrick_el1_abi::ArmEntryBindingFatal> {
-    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
-    let pointer = abi_stack_ptr::<carrick_el1_abi::TrapFrame>(
-        region,
-        cpu,
-        carrick_guest_arch::KernelVa::new(carrick_el1_abi::el1_slot_frame_va(cpu.raw() as usize)),
-    )?;
-    let (task, zone) = stopped_records(region, cpu)?;
-    // SAFETY: `abi_stack_ptr` checked the complete aligned vector frame on
-    // this synchronously stopped CPU's retained stack. Other CPUs use
-    // disjoint stacks; scheduler record observations below use only atomics.
-    let frame = unsafe { &*pointer };
-    Some(carrick_el1_abi::ArmEntryBindingFatal::capture(
-        registers,
-        frame,
-        carrick_core::entry::binding(&task.execution, &task.mm),
-        zone,
-        slot,
-    ))
-}
-
 /// Queue head summary captured alongside a [`carrick_el1_abi::ArmEntryBindingFatal`] so
 /// post-mortem reports show what was queued behind the stopped CPU.
 #[derive(Clone, Copy, Debug)]
@@ -221,7 +192,12 @@ impl core::fmt::Display for StoppedEntryBindingFatal {
     }
 }
 
-/// Capture [`StoppedEntryBindingFatal`] for a synchronously stopped AArch64 CPU.
+/// Single shared terminal-only capture for an ARM EL1 entry-binding fatal:
+/// observes the stopped CPU's vector `TrapFrame`, loaded `ExecutionBinding`,
+/// zone slot/record state, `saved_x8`, installed space, and queue head without
+/// requiring the binding whose failure brought us here.
+///
+/// Used by both HVF (`carrick-vmm-hvf`) and soft A64 (`carrick-softcpu-aarch64-host`).
 pub fn entry_binding_fatal_context(
     region: RetainedAbiRegion<'_>,
     cpu: carrick_guest_arch::CpuId,
@@ -235,7 +211,8 @@ pub fn entry_binding_fatal_context(
     )?;
     let (task, zone) = stopped_records(region, cpu)?;
     // SAFETY: `abi_stack_ptr` checked the complete aligned vector frame on
-    // this synchronously stopped CPU's retained stack.
+    // this synchronously stopped CPU's retained stack. Other CPUs use
+    // disjoint stacks; scheduler record observations below use only atomics.
     let frame = unsafe { &*pointer };
     let fatal = carrick_el1_abi::ArmEntryBindingFatal::capture(
         registers,
@@ -442,13 +419,11 @@ mod tests {
             elr_el1: Some(0x8800_1234),
             spsr_el1: Some(0),
         };
-        let diag = entry_binding_fatal(region, cpu, registers).unwrap();
-        assert_eq!(diag.loaded.task.raw(), 2572);
-        assert_eq!(diag.loaded.generation.raw(), 628);
-        assert_eq!(diag.loaded.mm.raw(), 7);
-        assert_eq!(diag.loaded.thread_generation.raw(), 8);
-
         let ctx = entry_binding_fatal_context(region, cpu, registers).unwrap();
+        assert_eq!(ctx.fatal.loaded.task.raw(), 2572);
+        assert_eq!(ctx.fatal.loaded.generation.raw(), 628);
+        assert_eq!(ctx.fatal.loaded.mm.raw(), 7);
+        assert_eq!(ctx.fatal.loaded.thread_generation.raw(), 8);
         assert_eq!(ctx.saved_x8, 124);
         assert_eq!(ctx.installed_space, 7);
         assert_eq!(ctx.slot_queued, 1);
@@ -460,5 +435,14 @@ mod tests {
         assert!(rendered.contains("saved_x8=124"), "{rendered}");
         assert!(rendered.contains("head_needs_host=true"), "{rendered}");
         assert!(rendered.contains("loaded_task=0xa0c"), "{rendered}");
+        // Negative witness: an out-of-range CPU index is refused cleanly.
+        assert!(
+            entry_binding_fatal_context(
+                region,
+                carrick_guest_arch::CpuId::new(carrick_el1_abi::ZONE_SLOTS as u32),
+                registers,
+            )
+            .is_none()
+        );
     }
 }

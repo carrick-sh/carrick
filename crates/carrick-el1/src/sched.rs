@@ -1212,21 +1212,13 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
     /// executor). False if it could not be parked; it keeps running.
     fn park_preempted(&mut self, frame: &TrapFrame) -> bool {
         let (zone, slot) = (self.zone, self.slot);
-        let fresh = zone.slot(slot).current().is_none();
         let Ok(prev) = self.current_record() else {
             return false;
         };
         // SAFETY: `prev` holds the running thread (a fresh home record, or
         // the switched-in OnCpu one): this vCPU is its only owner.
         self.cpu.save(frame, unsafe { zone.record(prev).ctx_mut() });
-        if self.owing(|passes| requeue_owned(zone, slot, prev, passes)) {
-            true
-        } else {
-            if fresh {
-                zone.discard_unpublished(slot, prev);
-            }
-            false
-        }
+        self.owing(|passes| requeue_owned(zone, slot, prev, passes))
     }
 
     /// Preempt the running thread: it goes to the tail of this vCPU's run

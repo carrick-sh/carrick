@@ -17293,7 +17293,30 @@ fn native_yield_requeues_behind_needs_host_service_sibling() {
         Some(service_head),
         "needs_host sibling remains at queue head for executor adoption"
     );
-    // SAFETY: caller is queued behind service_head while this test reads it.
+    assert_eq!(zone.slot(slot).queued(), 2);
+    let adopted = zone
+        .take_service_head(slot, &passes)
+        .expect("executor adopts service_head from slot");
+    assert_eq!(adopted.id, service_head);
+    assert_eq!(
+        zone.runnable_head(slot),
+        Some(caller),
+        "yielding caller must be queued directly behind service_head"
+    );
+    assert!(
+        matches!(
+            zone.record(caller).claim(),
+            carrick_sched_core::Claim::Queued { slot: owner, .. } if owner == slot
+        ),
+        "caller must remain Queued on slot behind service_head, got {:?}",
+        zone.record(caller).claim()
+    );
+    assert_eq!(
+        zone.switch_in(slot, &passes),
+        Some(caller),
+        "caller runs next once service_head is adopted"
+    );
+    // SAFETY: caller is switched in on this test's quiescent slot while inspected.
     let saved = unsafe { *zone.record(caller).ctx_mut() };
     assert_eq!(saved.syscall_return(), 0);
 }
