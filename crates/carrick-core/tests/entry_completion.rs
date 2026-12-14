@@ -3706,6 +3706,89 @@ fn ring_exit_proof_refuses_another_record() {
     ring_exit_release(false, AfterMint::OtherRecord);
 }
 
+/// A proof from one slot never authorises a retirement on another, even
+/// when each slot runs a record of the same thread identity: the foreign
+/// slot's record stays switched in and no terminal is published.
+#[test]
+fn ring_exit_proof_refuses_another_slot() {
+    use carrick_core::lifecycle::{EntryRef, MemberControl, MemberExitCustody};
+    use carrick_core::terminal::{
+        Live, TerminalCustody, Thread, ThreadTerminalIdentity, ZoneRetirementRefusal,
+    };
+    use carrick_el1_abi::{Lifecycle, ThreadLifecyclePage};
+    struct Leader(MemberExitCustody);
+    impl MemberControl for Leader {
+        fn member_entry(&self) -> Option<EntryRef> {
+            None
+        }
+        fn exit_custody(&self) -> &MemberExitCustody {
+            &self.0
+        }
+        fn host_retirement(&self) -> Option<carrick_core::terminal::HostThreadRetirementReceipt> {
+            None
+        }
+    }
+    let zone = compact_zone();
+    let (slot, record, binding) = running_compact(&zone, 19);
+    let passes = carrick_sched_core::OwedPasses::new();
+    // A second slot runs another record with the same identity.
+    let foreign = SlotId::new(2);
+    let id = zone.record(record).identity();
+    zone.drive(foreign, 4, &passes);
+    zone.publish_slot(foreign, id.mm, None, 0, &passes);
+    let there = ExecutionSlot::zone(foreign);
+    zone.occupancy.vacate_any(there);
+    assert!(zone.occupancy.replace(there, 0, id.mm));
+    zone.enter_guest(foreign);
+    assert!(zone.install_space(foreign, id.mm).is_some());
+    let other = zone
+        .alloc_record(ThreadIdentity {
+            affinity: 1 << 2,
+            ..id
+        })
+        .unwrap();
+    assert!(zone.requeue_preempted(foreign, other, &passes).is_queued());
+    assert_eq!(zone.switch_in(foreign, &passes), Some(other));
+    let proof = zone.exit_release(foreign).unwrap();
+    assert_eq!(proof.slot(), foreign);
+    let state = || {
+        (
+            zone.slot(slot).current(),
+            zone.record(record).incarnation(),
+            zone.slot(foreign).current(),
+            zone.record(other).claim(),
+            zone.record(other).incarnation(),
+        )
+    };
+    let before = state();
+    let page = ThreadLifecyclePage::new();
+    assert_eq!(page.thread_born(), Some(2));
+    let leader = Leader(MemberExitCustody::new());
+    let identity = ThreadTerminalIdentity::from_exit(
+        binding,
+        None,
+        carrick_sched_core::process::TerminationStatus::exited(3),
+    )
+    .unwrap();
+    let (custody, mut membership) = TerminalCustody::<Thread, Live>::admitted(identity)
+        .begin()
+        .reserve_member(&page, &leader)
+        .unwrap_or_else(|_| panic!("leader reservation"));
+    let source = carrick_core_abi::BornInZoneSource { zone: &*zone, slot };
+    let released = custody
+        .zone_retirement(&leader, &mut membership, None)
+        .unwrap()
+        .released_by(proof)
+        .retire_current(binding, source, record, &passes);
+    assert_eq!(released.err(), Some(ZoneRetirementRefusal::NotReleased));
+    assert_eq!(state(), before, "a foreign slot's proof changes nothing");
+    assert!(!carrick_core::entry::terminal_matches(
+        binding,
+        source,
+        carrick_sched_core::TerminalPhase::PendingRetirement,
+    ));
+}
+
 /// A proof minted for an earlier incarnation of the slot's home record is
 /// stale once that record is released and its index reused.
 #[test]

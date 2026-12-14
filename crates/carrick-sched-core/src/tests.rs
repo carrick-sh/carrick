@@ -8318,3 +8318,92 @@ fn a_process_alarm_rides_the_hardware_deadline_and_is_claimed_once() {
     zone.publish_process_alarm(0);
     assert_eq!(zone.hardware_deadline(other), Some(1));
 }
+
+/// #3948 L4d: a switched exit release needs its record's on-CPU claim, at
+/// the mint and again at the release. The scheduler never leaves a record
+/// current without that claim, so this forges the slot word to show both
+/// checks refuse it and change nothing.
+#[test]
+fn exit_release_refuses_a_current_record_without_its_on_cpu_claim() {
+    use crate::seat::ExitReleaseRefusal;
+    let zone = zone();
+    let passes = OwedPasses::new();
+    let a = park(&zone, 1, 0x1000);
+    assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [a]);
+    assert_eq!(zone.switch_in(SLOT, &passes), Some(a));
+    let proof = zone.exit_release(SLOT).unwrap();
+    assert!(!proof.vacates_home());
+    assert_eq!(proof.record(), zone.record_ref(a));
+    assert!(zone.requeue_preempted(SLOT, a, &passes).is_queued());
+    assert_eq!(zone.slot(SLOT).current(), None);
+    zone.slot(SLOT).current.store(a.raw(), Ordering::Release);
+    let state = || {
+        (
+            zone.slot(SLOT).current(),
+            zone.record(a).claim(),
+            zone.record(a).incarnation(),
+            zone.slot(SLOT).queued(),
+        )
+    };
+    let before = state();
+    assert!(matches!(before.1, Claim::Queued { slot, .. } if slot == SLOT));
+    assert_eq!(
+        zone.exit_release(SLOT).err(),
+        Some(ExitReleaseRefusal::Claim)
+    );
+    let mut committed = false;
+    assert_eq!(
+        zone.release_exit_with(
+            proof,
+            &HostWait,
+            || {
+                committed = true;
+                true
+            },
+            &passes
+        ),
+        None
+    );
+    assert!(!committed, "no terminal commit on a refused proof");
+    assert_eq!(state(), before);
+}
+
+/// #3948 L4d: a switched exit release is refused once its record is no
+/// longer the slot's current one (it parked), and it never takes the home
+/// release instead. Nothing changes and no terminal commit runs.
+#[test]
+fn exit_release_refuses_a_switched_record_that_is_no_longer_current() {
+    let zone = zone();
+    let passes = OwedPasses::new();
+    let a = park(&zone, 1, 0x1000);
+    assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [a]);
+    assert_eq!(zone.switch_in(SLOT, &passes), Some(a));
+    let proof = zone.exit_release(SLOT).unwrap();
+    zone.clear_current(SLOT);
+    let state = || {
+        (
+            zone.slot(SLOT).current(),
+            zone.slot(SLOT).host_record(),
+            zone.record(a).claim(),
+            zone.record(a).incarnation(),
+        )
+    };
+    let before = state();
+    assert_eq!(before.0, None);
+    assert_eq!(before.2, Claim::OnCpu { slot: SLOT, seq: 1 });
+    let mut committed = false;
+    assert_eq!(
+        zone.release_exit_with(
+            proof,
+            &HostWait,
+            || {
+                committed = true;
+                true
+            },
+            &passes
+        ),
+        None
+    );
+    assert!(!committed, "no terminal commit on a refused proof");
+    assert_eq!(state(), before);
+}
