@@ -6002,4 +6002,164 @@ mod tests {
             "code-tracked frame must never receive a writable inline RAM loan"
         );
     }
+
+    #[test]
+    fn soft_current_el_fault_captures_entry_binding_context_and_falls_back_when_unmapped() {
+        use carrick_el1_abi::{
+            CurrentTask, EL1_CURRENT_TASKS_OFFSET, EL1_ZONE_OFFSET, ENTRY_BINDING_FATAL_TAG,
+            EntryBindingFatalReason, OwedPasses, PANIC_SENTINEL, SlotId, SnapshotGeneration,
+            ThreadIdentity, TrapFrame, ZoneTables, el1_slot_frame_va,
+        };
+
+        const CODE_GPA: u64 = 0x4000_0000;
+        const HVC_3_CURRENT_EL_FAULT: u32 = 0xd400_0062;
+
+        // 1. Negative path: when EL1_REGION_BASE is unmapped, HVC #3 falls back
+        // to EntryUnavailable rather than panicking.
+        {
+            let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+            {
+                let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+                let code_ptr = stage2
+                    .map_owned_anonymous(
+                        CODE_GPA,
+                        GUEST_PAGE_BYTES,
+                        MemPerms {
+                            read: true,
+                            write: true,
+                            exec: true,
+                        },
+                        false,
+                    )
+                    .unwrap()
+                    .as_ptr();
+                // SAFETY: freshly mapped 4 KiB page owned by stage2.
+                unsafe {
+                    code_ptr
+                        .cast::<u32>()
+                        .write_unaligned(HVC_3_CURRENT_EL_FAULT);
+                }
+            }
+            let mut vcpu = SoftAarch64Vcpu::new_seated(
+                boot_cpu(0, vmm.boot_count),
+                DummyExecutor,
+                Arc::clone(&vmm.stage2),
+                Arc::clone(&vmm.seat),
+                None,
+                None,
+                vmm.boot_count,
+            );
+            vcpu.set_reg(Reg::Pc, CODE_GPA).unwrap();
+            vcpu.set_reg(Reg::Pstate, 0x5).unwrap();
+            vcpu.set_reg(Reg::X(0), PANIC_SENTINEL).unwrap();
+            vcpu.set_reg(Reg::X(1), ENTRY_BINDING_FATAL_TAG).unwrap();
+            vcpu.set_reg(Reg::X(2), EntryBindingFatalReason::EntryBinding as u64)
+                .unwrap();
+            let err = vcpu.run().expect_err("HVC #3 panic must return TrapError");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("retained_entry=unavailable"),
+                "unmapped EL1 region must fall back to EntryUnavailable, got: {msg}"
+            );
+        }
+
+        // 2. Production path: mapped EL1 region decodes saved_x8 and queue head
+        // through shared `carrick_aarch64::stopped_abi::entry_binding_fatal_context`.
+        {
+            let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+            {
+                let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+                let code_ptr = stage2
+                    .map_owned_anonymous(
+                        CODE_GPA,
+                        GUEST_PAGE_BYTES,
+                        MemPerms {
+                            read: true,
+                            write: true,
+                            exec: true,
+                        },
+                        false,
+                    )
+                    .unwrap()
+                    .as_ptr();
+                // SAFETY: freshly mapped 4 KiB page owned by stage2.
+                unsafe {
+                    code_ptr
+                        .cast::<u32>()
+                        .write_unaligned(HVC_3_CURRENT_EL_FAULT);
+                }
+                let el1_ptr = stage2
+                    .map_owned_anonymous(
+                        EL1_REGION_BASE,
+                        EL1_REGION_SIZE,
+                        MemPerms {
+                            read: true,
+                            write: true,
+                            exec: true,
+                        },
+                        false,
+                    )
+                    .unwrap()
+                    .as_ptr();
+                // SAFETY: `el1_ptr` owns `EL1_REGION_SIZE` zeroed bytes at the ABI base.
+                unsafe {
+                    let task = &*el1_ptr
+                        .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                        .cast::<CurrentTask>();
+                    task.execution.task.store(1008, Ordering::Relaxed);
+                    task.execution
+                        .generation
+                        .store(SnapshotGeneration::from_raw(77), Ordering::Relaxed);
+                    task.mm.key.store(1, Ordering::Relaxed);
+                    task.mm.thread_generation.store(8, Ordering::Relaxed);
+
+                    let frame_offset = (el1_slot_frame_va(0) - EL1_REGION_BASE) as usize;
+                    let frame = &mut *el1_ptr.add(frame_offset).cast::<TrapFrame>();
+                    frame.x[8] = 124;
+
+                    let zone = &*el1_ptr.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>();
+                    let slot = SlotId::new(0);
+                    let passes = OwedPasses::new();
+                    zone.drive(slot, 1, &passes);
+                    zone.publish_slot(slot, 1, Some(0), 1, &passes);
+                    let head = zone
+                        .alloc_host_runnable(ThreadIdentity {
+                            tid: 1001,
+                            generation: 76,
+                            mm: 1,
+                            serial: 1,
+                            affinity: 1,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert!(zone.place_from_host(head, &passes).is_some());
+                }
+            }
+            let mut vcpu = SoftAarch64Vcpu::new_seated(
+                boot_cpu(0, vmm.boot_count),
+                DummyExecutor,
+                Arc::clone(&vmm.stage2),
+                Arc::clone(&vmm.seat),
+                None,
+                None,
+                vmm.boot_count,
+            );
+            vcpu.set_reg(Reg::Pc, CODE_GPA).unwrap();
+            vcpu.set_reg(Reg::Pstate, 0x5).unwrap();
+            vcpu.set_reg(Reg::X(0), PANIC_SENTINEL).unwrap();
+            vcpu.set_reg(Reg::X(1), ENTRY_BINDING_FATAL_TAG).unwrap();
+            vcpu.set_reg(Reg::X(2), EntryBindingFatalReason::EntryBinding as u64)
+                .unwrap();
+            vcpu.cpu.el1.esr = carrick_softcpu_aarch64::exception::Syndrome(0x5600_0000);
+            let err = vcpu.run().expect_err("HVC #3 panic must return TrapError");
+            let msg = format!("{err}");
+            assert!(
+                msg.contains("reason=EntryBinding")
+                    && msg.contains("saved_x8=124")
+                    && msg.contains("head_needs_host=true")
+                    && msg.contains("loaded_task=0x3f0"),
+                "expected full entry-binding fatal context from soft HVC #3, got: {msg}"
+            );
+        }
+    }
 }

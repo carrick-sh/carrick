@@ -776,22 +776,28 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         {
             return None;
         }
+        let fresh = self.zone.slot(self.slot).current().is_none();
         let record = self.current_record().ok()?;
-        let start = carrick_core::entry::prepare_handoff(
+        let Some(start) = carrick_core::entry::prepare_handoff(
             carrick_core::entry::binding(&self.task.execution, &self.task.mm),
             carrick_el1_abi::BornInZoneSource {
                 zone: self.zone,
                 slot: self.slot,
             },
             record,
-        )?;
+        ) else {
+            if fresh {
+                self.zone.discard_unpublished(self.slot, record);
+            }
+            return None;
+        };
         frame.x[0] = 0;
         let (loaded, requeue) = self.preempt_record(frame, record);
-        if self.zone.slot(self.slot).current() == Some(record) {
-            return Some(Served::Returned { switched: false });
+        if !requeue.is_queued() {
+            return loaded.then_some(Served::Returned { switched: false });
         }
-        let receipt = carrick_core::entry::publish_handoff_yield(start, requeue);
-        self.record_handoff(receipt);
+        let receipt = carrick_core::entry::publish_handoff_yield(start, requeue)?;
+        self.record_handoff(Some(receipt));
         if loaded {
             self.program_timer(true);
             Some(Served::Returned { switched: true })
@@ -1206,13 +1212,21 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
     /// executor). False if it could not be parked; it keeps running.
     fn park_preempted(&mut self, frame: &TrapFrame) -> bool {
         let (zone, slot) = (self.zone, self.slot);
+        let fresh = zone.slot(slot).current().is_none();
         let Ok(prev) = self.current_record() else {
             return false;
         };
         // SAFETY: `prev` holds the running thread (a fresh home record, or
         // the switched-in OnCpu one): this vCPU is its only owner.
         self.cpu.save(frame, unsafe { zone.record(prev).ctx_mut() });
-        self.owing(|passes| requeue_owned(zone, slot, prev, passes))
+        if self.owing(|passes| requeue_owned(zone, slot, prev, passes)) {
+            true
+        } else {
+            if fresh {
+                zone.discard_unpublished(slot, prev);
+            }
+            false
+        }
     }
 
     /// Preempt the running thread: it goes to the tail of this vCPU's run
@@ -1260,8 +1274,17 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
                 (loaded, carrick_sched_core::Requeue::Queued)
             }
             None => {
-                // The head changed under us (it cannot: only this vCPU takes
-                // from its queue). Keep running `prev`.
+                // `switch_in_full` declines when the head needs its host
+                // executor (`Handback::Service` or another MM), or when a
+                // concurrent steal emptied the queue. Requeue `prev` behind a
+                // host-needing head so this vCPU leaves for its executor;
+                // otherwise discard any fresh unpublished home record and keep
+                // running `prev`.
+                if zone.head_needs_host(slot)
+                    && self.owing(|passes| requeue_owned(zone, slot, prev, passes))
+                {
+                    return (false, carrick_sched_core::Requeue::Queued);
+                }
                 if fresh {
                     zone.discard_unpublished(slot, prev);
                 }
