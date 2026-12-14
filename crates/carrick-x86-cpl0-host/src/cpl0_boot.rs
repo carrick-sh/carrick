@@ -7213,17 +7213,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 ForwardVenue::new(&mut custody, StoppedCpuLease { cpu: slot, io }, &children)?;
             let execution = venue.execution;
             execution.authenticate(active_binding, "forward capture MM binding mismatch")?;
-            let result = forward(&mut venue, &frame)?;
-            custody.host_forwards = custody
-                .host_forwards
-                .checked_add(1)
-                .ok_or_else(|| fail("host forward counter exhausted"))?;
-            if slot.raw() != 0 {
-                custody.idle_peer_forwards = custody
-                    .idle_peer_forwards
-                    .checked_add(1)
-                    .ok_or_else(|| fail("idle peer forward counter exhausted"))?;
-            }
+            // Validate, then move the stop's unspent authority into its
+            // receipt before any service runs: a service that fails has
+            // spent the stop, so no stop is served twice (#4049 review).
             let receipt = stops
                 .issue(
                     &crate::carrier_cpu::CPL0_STOP_SEAL,
@@ -7236,6 +7228,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     },
                 )
                 .map_err(|(refusal, _)| fail(refusal.to_string()))?;
+            let result = forward(&mut venue, &frame)?;
+            custody.host_forwards = custody
+                .host_forwards
+                .checked_add(1)
+                .ok_or_else(|| fail("host forward counter exhausted"))?;
+            if slot.raw() != 0 {
+                custody.idle_peer_forwards = custody
+                    .idle_peer_forwards
+                    .checked_add(1)
+                    .ok_or_else(|| fail("idle peer forward counter exhausted"))?;
+            }
             Ok((result, receipt))
         })
     }
@@ -7321,7 +7324,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let children = self.cpu.child_binding_authority();
-        self.cpu.with_forward_io(task, |io, active_binding, _| {
+        self.cpu.with_forward_io(task, |io, active_binding, stops| {
+            // A receipt its seat no longer admits (held across an entry of
+            // this seat, or past its load's one completion) serves nothing:
+            // refused before the venue exists (#4049 review).
+            stops
+                .admits(receipt)
+                .map_err(|refusal| fail(refusal.to_string()))?;
             let lease = StoppedCpuLease {
                 cpu: token.slot,
                 io,
