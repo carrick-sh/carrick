@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# #4078 single-site mutants for shared SoftBlockBudget + soft-a64 direct-mapped
+# SoftTlbPlane inline TLB, 4,096-slot TargetTable, and 64K AARCH64_RESIDENCY.
+# Proves every production site goes RED when mutated alone.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+files=(
+    crates/carrick-softmmu/src/tlb.rs
+    crates/carrick-softcpu-aarch64/src/translate.rs
+    crates/carrick-softcpu-aarch64/src/dispatch.rs
+    crates/carrick-softcpu-aarch64-host/src/facade.rs
+    crates/carrick-vmm-soft/src/carrier.rs
+)
+logs=${LOG_DIR:-/var/tmp/4078-r3/soft-a64-mutants}
+mkdir -p "$logs"
+
+git diff --quiet HEAD -- "${files[@]}" || {
+    echo "4078-soft-a64-budget-inline-tlb: tracked source dirty before mutant run" >&2
+    exit 2
+}
+
+restore() {
+    git restore --worktree -- "${files[@]}"
+}
+trap restore EXIT
+
+expect_killed() {
+    local name=$1 expected_substr=$2
+    shift 2
+    local log="$logs/$name.log"
+    local rc=0
+    echo "=== $name: $* ==="
+    "$@" >"$log" 2>&1 || rc=$?
+    echo "$name rc=$rc"
+    if [[ $rc -ne 101 ]] || ! grep -q '^test result: FAILED' "$log"; then
+        echo "MUTANT SURVIVED: $name (rc=$rc)" >&2
+        tail -n 40 "$log" >&2
+        exit 1
+    fi
+    if ! grep -Fq "$expected_substr" "$log"; then
+        echo "MUTANT FAILED FOR WRONG REASON: $name (missing: $expected_substr)" >&2
+        tail -n 40 "$log" >&2
+        exit 1
+    fi
+    echo "KILLED: $name (matched: $expected_substr)"
+}
+
+replace_once() {
+    python3 - "$1" "$2" "$3" <<'PY'
+import sys
+path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+text = open(path).read()
+assert text.count(old) == 1, f"{path}: expected 1 occurrence of {old!r}, found {text.count(old)}"
+open(path, "w").write(text.replace(old, new, 1))
+PY
+}
+
+# M1: revert SoftAarch64Vcpu default budget back to bounded(400) (100M blocks).
+replace_once crates/carrick-softcpu-aarch64-host/src/facade.rs \
+    "max_quanta_per_exit: carrick_softmmu::SoftBlockBudget::Unbounded," \
+    "max_quanta_per_exit: carrick_softmmu::SoftBlockBudget::bounded(400),"
+expect_killed M1_default_budget_100m \
+    "soft CPU block budget (100000000) exhausted" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact facade::tests::soft_vcpu_default_budget_runs_past_400_quanta_while_explicit_bound_still_stops
+restore
+
+# M2: ignore explicit set_block_bound (negative witness).
+replace_once crates/carrick-softcpu-aarch64-host/src/facade.rs \
+    "self.max_quanta_per_exit = carrick_softmmu::SoftBlockBudget::bounded(max_quanta_per_exit);" \
+    "let _ = max_quanta_per_exit; self.max_quanta_per_exit = carrick_softmmu::SoftBlockBudget::Unbounded;"
+expect_killed M2_ignore_set_block_bound \
+    "explicit set_block_bound(4, 2) must still enforce its 8-block limit" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact facade::tests::soft_vcpu_default_budget_runs_past_400_quanta_while_explicit_bound_still_stops
+restore
+
+# M3: revert CHAIN_INDEX_BITS from 12 (4096 slots) back to 6 (64 slots).
+replace_once crates/carrick-softcpu-aarch64/src/translate.rs \
+    "pub const CHAIN_INDEX_BITS: u32 = 12;" \
+    "pub const CHAIN_INDEX_BITS: u32 = 6;"
+expect_killed M3_chain_index_bits_6_unit \
+    "chain target table must have at least 4096 slots" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::chain_table_holds_at_least_4096_slots_for_language_runtimes
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M3_chain_index_bits_6_arm64 \
+        "128-block loop must only suffer cold table misses" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact chain_table_holds_128_hot_blocks_without_thrashing
+fi
+restore
+
+# M4: revert AARCH64_RESIDENCY blocks from 64K back to 16K.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "ResidentBlocks::new(NonZeroUsize::new(64 * 1024).unwrap())," \
+    "ResidentBlocks::new(NonZeroUsize::new(16 * 1024).unwrap()),"
+expect_killed M4_residency_16k \
+    "AARCH64_RESIDENCY must hold at least 64K blocks" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::aarch64_residency_holds_64k_blocks_matching_x86
+restore
+
+# M5: omit inline_write.flush() on mark_code_page_and_flush_inline_write.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "            self.inline_write.flush();" \
+    "            // mutated: omit inline_write.flush()"
+expect_killed M5_mark_code_page_flush_unit \
+    "assertion failed: mm.inline_write.is_empty()" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M5_mark_code_page_flush_arm64 \
+        "marking_code_revokes_the_inline_store_loan" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test boot_probe -- --exact marking_code_revokes_the_inline_store_loan
+fi
+restore
+
+# M6: omit memory.flush_inline() on Event::Tlbi(_) (tested on hosted arm64 JIT).
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+        "                                memory.flush_inline();" \
+        "                                // mutated: omit TLBI inline flush"
+    expect_killed M6_tlbi_flush_arm64 \
+        "TLBI VMALLE1 must flush direct-mapped inline SoftTlbPlane" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
+    restore
+fi
+
+# M7: omit is_code_page refusal in SoftStage2::inline_ram_page.
+replace_once crates/carrick-softcpu-aarch64-host/src/facade.rs \
+    "            if self.extents.is_code_page(page) {
+                return None;
+            }" \
+    "            let _ = page;"
+expect_killed M7_refuse_code_page_write \
+    "code-tracked frame must never receive a writable inline RAM loan" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact facade::tests::inline_ram_page_resolves_pages_and_refuses_readonly_and_code_page_writes
+restore
+
+# M8: omit unaligned / null validation in SoftTlbPlane::install_page_4k.
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "        if (va_page.raw() & crate::domains::PAGE_OFFSET_MASK_4K) != 0 || host_page.raw() == 0 {
+            return None;
+        }" \
+    "        // mutated: accept unaligned va and null host"
+expect_killed M8_install_page_4k_refusal \
+    "plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs" \
+    cargo test --locked -p carrick-softmmu --lib -- --exact tlb::layout_pin_tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs
+restore
+
+# M9: omit !monitor.is_open() guard on write_tlb in MeasuredMemory::inline_ram.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "            write_tlb: (allow_write && !monitor.is_open()).then_some(&self.inline_write.plane)," \
+    "            write_tlb: allow_write.then_some(&self.inline_write.plane),"
+expect_killed M9_monitor_open_write_tlb \
+    "assertion failed: bm_open.write_tlb.is_none()" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+restore
+
+# M10: replace TBNZ invalid-tag bit-0 check with NOP in inline_memory.
+replace_once crates/carrick-softcpu-aarch64/src/translate.rs \
+    "        w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);" \
+    "        w[invalid_miss] = 0xd503_201f;"
+expect_killed M10_tbnz_invalid_check_unit \
+    "direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane
+restore
+
+# M11: bound x86 SoftCarrier::boot_production_with_topology to 1 block.
+replace_once crates/carrick-vmm-soft/src/carrier.rs \
+    "            carrick_softmmu::SoftBlockBudget::Unbounded," \
+    "            carrick_softmmu::SoftBlockBudget::bounded(1),"
+expect_killed M11_x86_production_budget_bounded \
+    "production SoftCarrier must run unbounded past boot" \
+    cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
+restore
+
+# M12: make x86 SoftCarrier::boot ignore its explicit max_blocks bound.
+replace_once crates/carrick-vmm-soft/src/carrier.rs \
+    "            carrick_softmmu::SoftBlockBudget::bounded(max_blocks)," \
+    "            carrick_softmmu::SoftBlockBudget::Unbounded,"
+expect_killed M12_x86_runner_ignore_budget \
+    "bounded SoftCarrier::boot must stop at StepBudget" \
+    cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
+restore
+
+echo "ALL #4078 SOFT-A64 BUDGET/TLB/CHAIN/RESIDENCY SINGLE-SITE MUTANTS KILLED"

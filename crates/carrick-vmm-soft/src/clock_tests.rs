@@ -70,3 +70,62 @@ fn production_boot_vcpus_read_the_vm_block_clock() {
         );
     }
 }
+
+#[test]
+fn production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit() {
+    use crate::carrier::{SoftStop, SoftX86Carrier};
+    let dispatcher = SyscallDispatcher::default();
+    let root = dispatcher.capture_one_task_context().expect("issued root");
+    let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
+
+    // 1. Production boot uses SoftBlockBudget::Unbounded and reaches its first
+    //    real CPL0 carrier exit (many blocks past boot entry) without StepBudget.
+    let mut prod = SoftCarrier::boot_production_with_topology(
+        root.kernel().physical_frame_inventory(),
+        0x20_000,
+        carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher),
+        &topology,
+    )
+    .expect("production carrier boot");
+    let _exit = prod
+        .run_cpu(0)
+        .expect("production SoftCarrier must run unbounded past boot");
+    assert!(
+        !matches!(prod.trace().stop, Some(SoftStop::StepBudget { .. })),
+        "production SoftCarrier unexpectedly hit StepBudget: {:?}",
+        prod.trace().stop
+    );
+    assert!(
+        prod.trace().blocks > 1,
+        "expected production boot to retire multiple blocks, got {}",
+        prod.trace().blocks
+    );
+
+    // 2. Negative witness: explicit SoftCarrier::boot(..., 1) enforces SoftBlockBudget::Bounded(1)
+    //    before reaching the first CPL0 IoOut (which prod proved takes > 1 block).
+    //    Use finite `UD2` so an unbounded mutant terminates cleanly at the fault doorbell
+    //    instead of spinning forever, failing the `panic!` assertion immediately.
+    const FINITE_UD2: &[u8] = &[0x0f, 0x0b];
+    let mut bounded = SoftCarrier::boot(
+        root.kernel().physical_frame_inventory(),
+        SoftBootImage {
+            elf: include_bytes!(env!("CARRICK_X86_CPL0_IMAGE")),
+            programs: [FINITE_UD2; 2],
+            initial_extent_bytes: Some(0x20_000),
+            fixture_image: false,
+            ipc: carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher),
+        },
+        1,
+    )
+    .expect("bounded carrier boot");
+    let err = match bounded.run_cpu(0) {
+        Ok(_) => panic!("bounded SoftCarrier::boot must stop at StepBudget"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(bounded.trace().stop, Some(SoftStop::StepBudget { .. })),
+        "expected SoftStop::StepBudget, got {:?} (err={err})",
+        bounded.trace().stop
+    );
+    assert_eq!(bounded.trace().blocks, 1);
+}

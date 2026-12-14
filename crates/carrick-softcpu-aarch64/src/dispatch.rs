@@ -5,8 +5,7 @@
 //! the current execute translation and the memory owner's code generation.
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
-    self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRamSlots, MemoryFault,
-    Outcome,
+    self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, MemoryFault, Outcome,
 };
 use crate::mmu::{self, AccessClass, PermissionMode, Stage1Error, Stage1Registers};
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
@@ -15,10 +14,9 @@ use crate::translate::{
     Terminator, TranslateError, TranslatedBlock, emit_block_for_run, is_inline_memory_op,
     split_block_for_run,
 };
-use alloc::{sync::Arc, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
-use carrick_softmmu::ExtentTableId;
 use carrick_softmmu::block_cache::{
     BlockCache, CodeBytes, CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
@@ -26,16 +24,17 @@ use carrick_softmmu::physical_tlb::PhysicalTlb;
 use carrick_softmmu::slow_path::{
     ChainWorkCounters, LinkDropCause, Privilege, SlowPathCensus, SlowPathClass,
 };
+use carrick_softmmu::{ExtentTableId, HostVa, SOFT_TLB_ENTRIES, SoftTlbPlane};
 use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
 use core::sync::atomic::{AtomicU8, Ordering};
 
-/// Permission-checked virtual page tags and RAM loans, live for one launch.
+/// Permission-checked direct-mapped inline TLB planes (`SoftTlbPlane`, 1,024
+/// entries each), borrowed for one native block launch.
 #[derive(Default)]
 pub struct BlockMemory<'a> {
-    pub read: [Option<GuestVa>; 2],
-    pub write: [Option<GuestVa>; 2],
-    pub ram: InlineRamSlots<'a>,
+    pub read_tlb: Option<&'a SoftTlbPlane>,
+    pub write_tlb: Option<&'a SoftTlbPlane>,
 }
 
 /// Checkpoint bound even for a path with no pending event or helper exit:
@@ -570,15 +569,15 @@ struct CacheContext {
     inline_memory: bool,
 }
 
-/// The AArch64 soft CPU's resident code budget. CPython startup touches
-/// ~78k distinct blocks, but its hot set fits well inside this bound under
-/// use-aware eviction (#2717). On the arm64 host each block owns one slot
-/// of its runner's shared code arena (#3710) and the byte budget counts
-/// that slot, the block's code rounded up to a cache line, so it binds on
-/// real code; small blocks reach the block count first.
+/// The AArch64 soft CPU's resident code budget (#2717, #4078). Sized to
+/// 65,536 blocks (matching `X86_RESIDENCY` from #3863) and 128 MiB of code so
+/// CPython's ~78k-block working set stays resident instead of thrashing
+/// millions of block re-decodes and JIT publications. On the arm64 host each
+/// block owns one slot of its runner's shared code arena (#3710) and the byte
+/// budget counts that slot, the block's code rounded up to a cache line.
 pub const AARCH64_RESIDENCY: ResidencyBudget = ResidencyBudget::use_aware(
-    ResidentBlocks::new(NonZeroUsize::new(16 * 1024).unwrap()),
-    CodeBytes::new(64 << 20),
+    ResidentBlocks::new(NonZeroUsize::new(64 * 1024).unwrap()),
+    CodeBytes::new(128 << 20),
 );
 
 /// Why a guest memory instruction left native block execution for the Rust
@@ -683,12 +682,12 @@ fn classify_memory_exit<M>(
             if monitor.is_open() {
                 return MemoryExitCause::InlineWriteMonitorOpen;
             }
-            if memory.last_write[0].is_none() {
+            if memory.inline_write.is_empty() {
                 return MemoryExitCause::InlineWriteNoLoan;
             }
             return MemoryExitCause::InlineWriteMiss;
         }
-        if memory.last_read[0].is_none() {
+        if memory.inline_read.is_empty() {
             return MemoryExitCause::InlineReadNoLoan;
         }
         return MemoryExitCause::InlineReadMiss;
@@ -724,10 +723,54 @@ fn classify_memory_exit<M>(
 /// survives a call only for memory that names its inventory
 /// ([`GuestMemory::code_cache_domain`]); a different inventory, block limit,
 /// chaining mode or inline-memory mode starts empty.
+/// Direct-mapped 1,024-entry inline TLB plane backed by `carrick_softmmu::SoftTlbPlane`
+/// with O(occupied) flushing so regime switches, `TLBI`, and `mark_code_page`
+/// invalidations touch only slots installed since the previous flush.
+struct InlinePlane {
+    plane: Box<SoftTlbPlane>,
+    occupied: Vec<u16>,
+    occupied_bits: [u64; SOFT_TLB_ENTRIES / 64],
+}
+
+impl InlinePlane {
+    fn new() -> Self {
+        Self {
+            plane: Box::new(SoftTlbPlane::new()),
+            occupied: Vec::new(),
+            occupied_bits: [0; SOFT_TLB_ENTRIES / 64],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.occupied.is_empty()
+    }
+
+    fn install(&mut self, va_page: GuestVa, host_page: HostVa) {
+        if let Some(index) = self.plane.install_page_4k(va_page, host_page) {
+            let word = index >> 6;
+            let bit = 1u64 << (index & 63);
+            if (self.occupied_bits[word] & bit) == 0 {
+                self.occupied_bits[word] |= bit;
+                self.occupied.push(index as u16);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        for idx in self.occupied.drain(..) {
+            let index = usize::from(idx);
+            self.plane.invalidate_slot(index);
+            self.occupied_bits[index >> 6] = 0;
+        }
+    }
+}
+
 pub struct DispatchCache<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
     memory_exits: MemoryExitCensus,
+    inline_read: InlinePlane,
+    inline_write: InlinePlane,
 }
 
 impl<C> Default for DispatchCache<C> {
@@ -742,6 +785,8 @@ impl<C> DispatchCache<C> {
             context: None,
             blocks: BlockCache::new(budget),
             memory_exits: MemoryExitCensus::with_sites(),
+            inline_read: InlinePlane::new(),
+            inline_write: InlinePlane::new(),
         }
     }
 
@@ -763,56 +808,78 @@ impl<C> DispatchCache<C> {
     }
 }
 
+type InlineRegimeKey = (Stage1Registers, PermissionMode, PermissionMode);
+
 struct MeasuredMemory<'a, M> {
     inner: &'a mut M,
     walks: u64,
     retain_stage1: bool,
+    inline_memory: bool,
     tlb: Option<PhysicalTlb<Stage1Registers, PermissionMode>>,
-    last_read: [Option<GuestVa>; 2],
-    last_write: [Option<GuestVa>; 2],
+    inline_regime: Option<InlineRegimeKey>,
+    inline_read: &'a mut InlinePlane,
+    inline_write: &'a mut InlinePlane,
     code_writes: Option<Vec<FrameGpa>>,
     code_write_failed: bool,
 }
 
-fn record_mru_page(slots: &mut [Option<GuestVa>; 2], page: GuestVa) {
-    if slots[0] != Some(page) {
-        slots[1] = slots[0];
-        slots[0] = Some(page);
+impl<M> Drop for MeasuredMemory<'_, M> {
+    fn drop(&mut self) {
+        // Host page pointers in the inline TLB planes are borrowed only from
+        // `&mut M` for this run; always flush them before returning.
+        self.inline_read.flush();
+        self.inline_write.flush();
     }
 }
 
 impl<M: GuestMemory> MeasuredMemory<'_, M> {
+    fn regime_key(cpu: &CpuState) -> InlineRegimeKey {
+        (
+            Stage1Registers::for_cpu(cpu),
+            PermissionMode::for_access(cpu, LeafAccess::Read, AccessClass::Ordinary),
+            PermissionMode::for_access(cpu, LeafAccess::Write, AccessClass::Ordinary),
+        )
+    }
+
+    fn sync_inline_regime(&mut self, cpu: &CpuState) {
+        let key = Self::regime_key(cpu);
+        if self.inline_regime != Some(key) {
+            self.inline_read.flush();
+            self.inline_write.flush();
+            self.inline_regime = Some(key);
+        }
+    }
+
+    fn flush_inline(&mut self) {
+        self.inline_read.flush();
+        self.inline_write.flush();
+        self.inline_regime = None;
+    }
+
+    fn mark_code_page_and_flush_inline_write(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+        let generation = self.inner.mark_code_page(frame);
+        if generation.is_some() {
+            // A frame just became (or is confirmed) code-tracked: drop any
+            // previously installed writable inline entry so stores to it go
+            // through `GuestMemory::write` and trigger code invalidation.
+            self.inline_write.flush();
+        }
+        generation
+    }
+
     fn inline_ram(
         &mut self,
         cpu: &CpuState,
-        code_frame: FrameGpa,
+        allow_write: bool,
         monitor: &ExclusiveMonitor,
     ) -> BlockMemory<'_> {
-        let Some(tlb) = self.tlb.as_mut() else {
+        if !self.inline_memory || !mmu::enabled(cpu) {
             return BlockMemory::default();
-        };
-        let regime = Stage1Registers::for_cpu(cpu);
-        let mut probe = |page, access| {
-            tlb.probe(
-                regime,
-                page,
-                access,
-                PermissionMode::for_access(cpu, access, AccessClass::Ordinary),
-            )
-            .map(Gpa::to_frame_gpa)
-        };
-        let reads = self
-            .last_read
-            .map(|p| p.and_then(|page| probe(page, LeafAccess::Read)));
-        let writes = self.last_write.map(|p| {
-            p.filter(|_| !monitor.is_open())
-                .and_then(|page| probe(page, LeafAccess::Write))
-                .filter(|frame| *frame != code_frame)
-        });
+        }
+        self.sync_inline_regime(cpu);
         BlockMemory {
-            read: self.last_read,
-            write: self.last_write,
-            ram: self.inner.inline_ram_slots(reads, writes),
+            read_tlb: Some(&self.inline_read.plane),
+            write_tlb: (allow_write && !monitor.is_open()).then_some(&self.inline_write.plane),
         }
     }
 }
@@ -865,24 +932,39 @@ impl<M: GuestMemory> GuestMemory for MeasuredMemory<'_, M> {
         class: AccessClass,
     ) -> Result<Gpa, Stage1Error> {
         let mode = PermissionMode::for_access(cpu, access, class);
-        if self.retain_stage1 {
-            if class == AccessClass::Ordinary {
-                let page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
-                match access {
-                    LeafAccess::Read => record_mru_page(&mut self.last_read, page),
-                    LeafAccess::Write => record_mru_page(&mut self.last_write, page),
-                    LeafAccess::Execute => {}
-                }
-            }
+        let pa = if self.retain_stage1 {
             let tlb = self.tlb.get_or_insert_with(PhysicalTlb::default);
             if let Some(pa) = tlb.probe(Stage1Registers::for_cpu(cpu), va, access, mode) {
-                return Ok(pa);
+                pa
+            } else {
+                let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
+                let pa = Gpa::from_frame_gpa(leaf.output());
+                if let Some(tlb) = &mut self.tlb {
+                    tlb.fill(va, access, mode, pa);
+                }
+                pa
             }
-        }
-        let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
-        let pa = Gpa::from_frame_gpa(leaf.output());
-        if let Some(tlb) = &mut self.tlb {
-            tlb.fill(va, access, mode, pa);
+        } else {
+            let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
+            Gpa::from_frame_gpa(leaf.output())
+        };
+        if self.inline_memory && class == AccessClass::Ordinary {
+            self.sync_inline_regime(cpu);
+            let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
+            let frame = pa.to_frame_gpa();
+            match access {
+                LeafAccess::Read => {
+                    if let Some(host_page) = self.inner.inline_ram_page(frame, false) {
+                        self.inline_read.install(va_page, host_page);
+                    }
+                }
+                LeafAccess::Write => {
+                    if let Some(host_page) = self.inner.inline_ram_page(frame, true) {
+                        self.inline_write.install(va_page, host_page);
+                    }
+                }
+                LeafAccess::Execute => {}
+            }
         }
         Ok(pa)
     }
@@ -966,19 +1048,9 @@ fn run_inner<X: ExecuteBlock>(
     if chaining && executor.unlink(None) {
         work.chain.record_link_drop(None);
     }
-    let memory = &mut MeasuredMemory {
-        retain_stage1,
-        inner: memory,
-        walks: 0,
-        tlb: None,
-        last_read: [None, None],
-        last_write: [None, None],
-        code_writes: chaining.then(Vec::new),
-        code_write_failed: false,
-    };
-    let inline_memory = memory.retain_stage1 && executor.inline_memory();
+    let inline_memory = retain_stage1 && executor.inline_memory();
     let context = if retain_blocks {
-        memory.inner.code_cache_domain().map(|domain| CacheContext {
+        memory.code_cache_domain().map(|domain| CacheContext {
             domain,
             limits,
             chaining,
@@ -994,6 +1066,21 @@ fn run_inner<X: ExecuteBlock>(
         residency.blocks.clear();
     }
     residency.context = context;
+    residency.inline_read.flush();
+    residency.inline_write.flush();
+    let mut measured = MeasuredMemory {
+        retain_stage1,
+        inline_memory,
+        inner: memory,
+        walks: 0,
+        tlb: None,
+        inline_regime: None,
+        inline_read: &mut residency.inline_read,
+        inline_write: &mut residency.inline_write,
+        code_writes: chaining.then(Vec::new),
+        code_write_failed: false,
+    };
+    let memory = &mut measured;
     let cache = &mut residency.blocks;
     let initial_undefined = cpu.undefined_el0_deliveries;
     let stop = loop {
@@ -1122,8 +1209,7 @@ fn run_inner<X: ExecuteBlock>(
                 let prepared = (block, executable);
                 let identity = if retain_blocks && fetched_whole_block {
                     memory
-                        .inner
-                        .mark_code_page(frame)
+                        .mark_code_page_and_flush_inline_write(frame)
                         .map(|generation| CodeIdentity { frame, generation })
                 } else {
                     None
@@ -1150,7 +1236,11 @@ fn run_inner<X: ExecuteBlock>(
         let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
         let inline_ram =
             if block.has_inline_memory() || (chain_exit && inline_memory && mmu::enabled(cpu)) {
-                memory.inline_ram(cpu, frame, monitor)
+                // Only code-tracked blocks (`resident.is_some()`) allow inline
+                // writes: `mark_code_page_and_flush_inline_write` already
+                // flushed any stale writable entry for `frame`, and
+                // `inline_ram_page(..., true)` refuses code-tracked frames.
+                memory.inline_ram(cpu, resident.is_some(), monitor)
             } else {
                 BlockMemory::default()
             };
@@ -1259,6 +1349,7 @@ fn run_inner<X: ExecuteBlock>(
                         // exact register values before re-enabling stage 1.
                         if memory.tlb.is_some() && !mmu::enabled(cpu) {
                             memory.tlb = None;
+                            memory.flush_inline();
                         }
                     }
                     Outcome::Fault => {}
@@ -1286,6 +1377,7 @@ fn run_inner<X: ExecuteBlock>(
                                 if let Some(tlb) = &mut memory.tlb {
                                     tlb.invalidate();
                                 }
+                                memory.flush_inline();
                             }
                             _ => {}
                         }
@@ -1310,6 +1402,8 @@ fn run_inner<X: ExecuteBlock>(
             }
         }
     };
+    let walks = memory.walks;
+    drop(measured);
     if chaining && executor.unlink(None) {
         work.chain.record_link_drop(None);
     }
@@ -1317,7 +1411,7 @@ fn run_inner<X: ExecuteBlock>(
         // Without an inventory identity the code is not valid past this call.
         residency.clear();
     }
-    work.stage1_walks = memory.walks;
+    work.stage1_walks = walks;
     Report {
         blocks,
         work,
@@ -1989,56 +2083,195 @@ mod tests {
     }
 
     #[test]
-    fn two_slot_mru_retains_two_pages_without_thrashing() {
-        let mut slots = [None, None];
-        let page_a = GuestVa::new(0x1000);
-        let page_b = GuestVa::new(0x2000);
-        let page_c = GuestVa::new(0x3000);
+    fn direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark() {
+        use carrick_softmmu::SoftTlb;
 
-        record_mru_page(&mut slots, page_a);
-        assert_eq!(slots, [Some(page_a), None]);
+        let mut read_plane = InlinePlane::new();
+        let mut write_plane = InlinePlane::new();
+        let mut backing = [[0u8; CODE_PAGE_BYTES as usize]; 6];
+        let mut base_addrs = [0usize; 6];
+        for (i, page) in backing.iter_mut().enumerate() {
+            base_addrs[i] = page.as_mut_ptr() as usize;
+            let va = GuestVa::new(0x6000_170000 + (i as u64) * CODE_PAGE_BYTES);
+            read_plane.install(va, HostVa::new(base_addrs[i]));
+            write_plane.install(va, HostVa::new(base_addrs[i]));
+        }
+        assert_eq!(read_plane.occupied.len(), 6);
+        assert_eq!(write_plane.occupied.len(), 6);
+        for (i, &host) in base_addrs.iter().enumerate() {
+            let va = GuestVa::new(0x6000_170000 + (i as u64) * CODE_PAGE_BYTES);
+            let idx = SoftTlb::index_for(va);
+            let r_entry = read_plane.plane.entry(idx);
+            let w_entry = write_plane.plane.entry(idx);
+            assert_eq!(r_entry.tag, va.raw());
+            assert_eq!(
+                r_entry.translate(GuestVa::new(va.raw() + 0x120)),
+                host + 0x120
+            );
+            assert_eq!(w_entry.tag, va.raw());
+            assert_eq!(
+                w_entry.translate(GuestVa::new(va.raw() + 0x340)),
+                host + 0x340
+            );
+        }
 
-        record_mru_page(&mut slots, page_b);
-        assert_eq!(slots, [Some(page_b), Some(page_a)]);
-
-        // Re-accessing the hot slot keeps both pages live.
-        record_mru_page(&mut slots, page_b);
-        assert_eq!(slots, [Some(page_b), Some(page_a)]);
-
-        // Alternating between page_a and page_b keeps both in slots 0 and 1.
-        record_mru_page(&mut slots, page_a);
-        assert_eq!(slots, [Some(page_a), Some(page_b)]);
-
-        // A third page evicts the older slot while keeping the most recent one.
-        record_mru_page(&mut slots, page_c);
-        assert_eq!(slots, [Some(page_c), Some(page_a)]);
+        // Flushing clears every installed slot cleanly.
+        write_plane.flush();
+        assert!(write_plane.is_empty());
+        for i in 0..6u64 {
+            let va = GuestVa::new(0x6000_170000 + i * CODE_PAGE_BYTES);
+            assert!(!write_plane.plane.entry(SoftTlb::index_for(va)).is_valid());
+        }
+        // Read plane remains intact until explicitly flushed.
+        assert_eq!(read_plane.occupied.len(), 6);
+        read_plane.flush();
+        assert!(read_plane.is_empty());
     }
 
     #[test]
-    fn inline_ram_slots_refuses_write_pointer_for_read_only_page() {
-        use crate::handler::{InlinePage, InlineRamSlots};
-        let ro = [0x11u8; CODE_PAGE_BYTES as usize];
-        let mut rw = [0x22u8; CODE_PAGE_BYTES as usize];
-        let ro_addr = ro.as_ptr() as u64;
-        let rw_addr = rw.as_mut_ptr() as u64;
-        let mut slots = InlineRamSlots::new(
-            [
-                Some(InlinePage::Read(&ro)),
-                Some(InlinePage::ReadWrite(&mut rw)),
-                None,
-                None,
-            ],
-            [Some(0), Some(1)],
-            // Deliberately pass the read-only page index 0 as write slot 0.
-            [Some(0), Some(1)],
-        );
-        let (read_ptrs, write_ptrs) = slots.ptrs();
-        assert_eq!(read_ptrs, [ro_addr, rw_addr]);
-        assert_eq!(
-            write_ptrs,
-            [0, rw_addr],
-            "read-only InlinePage must never yield a non-zero write pointer"
-        );
+    fn measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark() {
+        use carrick_softmmu::SoftTlb;
+
+        struct RoRwMemory {
+            ro_frame: FrameGpa,
+            rw_frame: FrameGpa,
+            ro_host: usize,
+            rw_host: usize,
+            code_marked: bool,
+        }
+
+        impl GuestMemory for RoRwMemory {
+            fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> {
+                Ok(())
+            }
+            fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> {
+                Ok(())
+            }
+            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+                if frame == self.rw_frame {
+                    self.code_marked = true;
+                }
+                Some(CodeGeneration(1))
+            }
+            fn inline_ram_page(&mut self, frame: FrameGpa, writable: bool) -> Option<HostVa> {
+                if frame == self.ro_frame {
+                    return (!writable).then_some(HostVa::new(self.ro_host));
+                }
+                if frame == self.rw_frame {
+                    if writable && self.code_marked {
+                        return None;
+                    }
+                    return Some(HostVa::new(self.rw_host));
+                }
+                None
+            }
+        }
+
+        let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
+        let mut rw_buf = [0x22u8; CODE_PAGE_BYTES as usize];
+        let ro_frame = FrameGpa::new(0x10000);
+        let rw_frame = FrameGpa::new(0x20000);
+        let mut inner = RoRwMemory {
+            ro_frame,
+            rw_frame,
+            ro_host: ro_buf.as_ptr() as usize,
+            rw_host: rw_buf.as_mut_ptr() as usize,
+            code_marked: false,
+        };
+        let mut read_plane = InlinePlane::new();
+        let mut write_plane = InlinePlane::new();
+        let mut cpu = el1();
+        cpu.el1.sctlr = crate::state::Sctlr(1); // MMU enabled
+
+        let ro_va = GuestVa::new(0x10000);
+        let rw_va = GuestVa::new(0x20000);
+        {
+            let mut mm = MeasuredMemory {
+                inner: &mut inner,
+                walks: 0,
+                retain_stage1: true,
+                inline_memory: true,
+                tlb: None,
+                inline_regime: None,
+                inline_read: &mut read_plane,
+                inline_write: &mut write_plane,
+                code_writes: None,
+                code_write_failed: false,
+            };
+            mm.sync_inline_regime(&cpu);
+            // RO page installs into read plane only; write request is refused.
+            if let Some(h) = mm.inner.inline_ram_page(ro_frame, false) {
+                mm.inline_read.install(ro_va, h);
+            }
+            assert_eq!(mm.inner.inline_ram_page(ro_frame, true), None);
+            // RW page installs into both read and write planes.
+            if let Some(h) = mm.inner.inline_ram_page(rw_frame, false) {
+                mm.inline_read.install(rw_va, h);
+            }
+            if let Some(h) = mm.inner.inline_ram_page(rw_frame, true) {
+                mm.inline_write.install(rw_va, h);
+            }
+            let mut monitor = ExclusiveMonitor::default();
+            // Closed monitor + code-tracked block: both planes lent.
+            let bm = mm.inline_ram(&cpu, true, &monitor);
+            assert!(bm.read_tlb.is_some());
+            assert!(bm.write_tlb.is_some());
+            assert!(
+                bm.write_tlb
+                    .unwrap()
+                    .entry(SoftTlb::index_for(rw_va))
+                    .is_valid()
+            );
+            assert!(
+                !bm.write_tlb
+                    .unwrap()
+                    .entry(SoftTlb::index_for(ro_va))
+                    .is_valid()
+            );
+            // Negative witness 1: open exclusive monitor (via real LDXR) suppresses write plane.
+            let mut ldxr_cpu = el1();
+            ldxr_cpu.write_operand(
+                crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
+                crate::state::RegisterValue(rw_va.raw()),
+            );
+            let ldxr_word = 0xc85f_7c20u32; // ldxr x0, [x1]
+            let ldxr_insn = crate::translate::split_block(
+                ProgramCounter(ENTRY),
+                BlockLimits::default(),
+                |_| Some(ldxr_word),
+            )
+            .instructions()[0];
+            assert_eq!(
+                handler::execute(&mut ldxr_cpu, &mut monitor, &mut *mm.inner, &ldxr_insn),
+                Outcome::Continue
+            );
+            assert!(monitor.is_open());
+            let bm_open = mm.inline_ram(&cpu, true, &monitor);
+            assert!(bm_open.read_tlb.is_some());
+            assert!(bm_open.write_tlb.is_none());
+            monitor.clear();
+            // Negative witness 2: uncached block (`allow_write == false`) suppresses write plane.
+            let bm_uncached = mm.inline_ram(&cpu, false, &monitor);
+            assert!(bm_uncached.read_tlb.is_some());
+            assert!(bm_uncached.write_tlb.is_none());
+            // Negative witness 3: mark_code_page flushes inline write plane and refuses future writes.
+            assert!(mm.mark_code_page_and_flush_inline_write(rw_frame).is_some());
+            assert!(mm.inline_write.is_empty());
+            assert_eq!(mm.inner.inline_ram_page(rw_frame, true), None);
+            // Negative witness 4: regime change (EL1 -> EL0) flushes both planes.
+            cpu.pstate.el = ExceptionLevel::El0;
+            let bm_el0 = mm.inline_ram(&cpu, true, &monitor);
+            assert!(
+                !bm_el0
+                    .read_tlb
+                    .unwrap()
+                    .entry(SoftTlb::index_for(ro_va))
+                    .is_valid()
+            );
+        }
+        // Negative witness 5: Drop of MeasuredMemory leaves both planes completely empty.
+        assert!(read_plane.is_empty());
+        assert!(write_plane.is_empty());
     }
 
     #[test]

@@ -414,12 +414,11 @@ impl HostBlockRunner {
         block: &TranslatedBlock,
         code: &HostCode,
         cpu: &mut CpuState,
-        mut memory: BlockMemory<'_>,
+        memory: BlockMemory<'_>,
         budget: Option<ChainBudget<'_>>,
     ) -> ChainExit<HostCode> {
         let top = self.region.len() - 1;
         self.region[top].load_from(cpu);
-        let (read_ptrs, write_ptrs) = memory.ram.ptrs();
         let slots = &mut self.region[top].slots;
         let bank = &self.links[usize::from(code.simd)];
         let mut remaining = 0;
@@ -434,37 +433,34 @@ impl HostBlockRunner {
                 .map_or(0, |pending| core::ptr::from_ref(pending) as u64);
             slots[frame::CHAIN_POLL_MASK as usize / 8] = u64::from(budget.poll_mask);
         }
-        slots[frame::INLINE_READ_VA as usize / 8] = memory.read[0].map_or(0, |va| va.raw());
-        slots[frame::INLINE_READ_VA_1 as usize / 8] = memory.read[1].map_or(0, |va| va.raw());
-        slots[frame::INLINE_WRITE_VA as usize / 8] = memory.write[0].map_or(0, |va| va.raw());
-        slots[frame::INLINE_WRITE_VA_1 as usize / 8] = memory.write[1].map_or(0, |va| va.raw());
-        slots[frame::INLINE_READ_PTR as usize / 8] = read_ptrs[0];
-        slots[frame::INLINE_READ_PTR_1 as usize / 8] = read_ptrs[1];
-        slots[frame::INLINE_WRITE_PTR as usize / 8] = write_ptrs[0];
-        slots[frame::INLINE_WRITE_PTR_1 as usize / 8] = write_ptrs[1];
+        slots[frame::INLINE_READ_TLB as usize / 8] = memory
+            .read_tlb
+            .map_or(0, |plane| plane.entries_ptr() as u64);
+        slots[frame::INLINE_WRITE_TLB as usize / 8] = memory
+            .write_tlb
+            .map_or(0, |plane| plane.entries_ptr() as u64);
         // Derived from the whole region: host signal frames land below `top`.
         let slot = self.region.as_mut_ptr().wrapping_add(top);
         // SAFETY: `code.entry` is the RX start of an emitted AAPCS64
         // function (translate::entry_stub/common_exit) that takes the frame
         // in x0, restores x19..x30 and host SP before returning the exit
-        // index in x0. Inline accesses use only these live RAM loans, after
-        // checking the virtual page tag and natural alignment. A missing
-        // loan (null pointer) exits before transferring bytes. `slot` is the
-        // 16-byte aligned last frame of the live region. Code and all backing
-        // allocations outlive the call. A linked entry inherits this same
-        // frame, RAM loans and ABI prologue. The immutable bank can only
-        // name published entries of the same SIMD mode and pins each mapping
-        // for the entire call. The pending byte is loaded with LDARB while
-        // the AtomicU8 borrow is live.
+        // index in x0. Inline accesses probe the live direct-mapped
+        // `SoftTlbPlane`s lent for this launch after checking natural alignment
+        // and page span; invalid slots (`TLB_TAG_INVALID`, bit 0 set) or a null
+        // plane exit before transferring bytes. `slot` is the 16-byte aligned
+        // last frame of the live region. Code and all backing allocations
+        // outlive the call. A linked entry inherits this same frame, inline TLB
+        // pointers and ABI prologue. The immutable bank can only name published
+        // entries of the same SIMD mode and pins each mapping for the entire
+        // call. The pending byte is loaded with LDARB while the AtomicU8 borrow
+        // is live.
         let index = unsafe {
             let block_fn =
                 core::mem::transmute::<usize, extern "C" fn(*mut BlockFrame) -> u64>(code.entry);
             block_fn(slot)
         };
-        self.region[top].slots[frame::INLINE_READ_PTR as usize / 8] = 0;
-        self.region[top].slots[frame::INLINE_READ_PTR_1 as usize / 8] = 0;
-        self.region[top].slots[frame::INLINE_WRITE_PTR as usize / 8] = 0;
-        self.region[top].slots[frame::INLINE_WRITE_PTR_1 as usize / 8] = 0;
+        self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
+        self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
         self.region[top].store_to(cpu);
         let slots = &mut self.region[top].slots;
         if budget.is_some() {

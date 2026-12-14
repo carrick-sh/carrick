@@ -416,3 +416,247 @@ fn a_pair_straddling_into_a_non_adjacent_mapped_page_moves_both_elements() {
         );
     }
 }
+
+/// #4078: A 6-page read/write working set (modeling CPython's interpreter loop)
+/// must hit the direct-mapped 1,024-entry `SoftTlbPlane` after the 6 cold read
+/// and 6 cold write misses instead of thrashing on every iteration (as the old
+/// 2-slot inline lookup did), and `TLBI VMALLE1` must flush the inline plane so
+/// a subsequent load sees a remapped physical frame.
+#[test]
+fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi() {
+    const DATA_VA_BASE: u64 = 0x2_0000;
+    const DATA_PA_BASE: u64 = 0x7_0000;
+    const ALT_PA: u64 = DATA_PA_BASE + 6 * PAGE;
+    const ALT_SENTINEL: u64 = 0x9e37_79b9_7f4a_7c15;
+    const ITERS: u64 = 20;
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        CODE,
+        VBAR,
+        ALT_PA,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    for i in 0..6u64 {
+        memory
+            .map_zero(FrameGpa::new(DATA_PA_BASE + i * PAGE))
+            .expect("data frame");
+        let initial = 0x8000_0000_0000_0000u64 | (0x100 * (i + 1));
+        put(&mut memory, DATA_PA_BASE + i * PAGE, &initial.to_le_bytes());
+    }
+    put(&mut memory, ALT_PA, &ALT_SENTINEL.to_le_bytes());
+
+    let table = |next: u64| next | 0b11;
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    // Identity-map CODE, VBAR, and the L3 table page (so the guest can rewrite
+    // DATA_VA_BASE's L3 entry before issuing TLBI VMALLE1), plus 6 data pages.
+    let l3_page = TABLES + 3 * PAGE;
+    let mut l3 = vec![(CODE, CODE), (VBAR, VBAR), (l3_page, l3_page)];
+    for i in 0..6u64 {
+        l3.push((DATA_VA_BASE + i * PAGE, DATA_PA_BASE + i * PAGE));
+    }
+    for (va, pa) in l3 {
+        put(
+            &mut memory,
+            l3_page + 8 * (va / PAGE),
+            &leaf(pa).to_le_bytes(),
+        );
+    }
+
+    let code: [u32; 32] = [
+        0xf940_0144, // ldr x4, [x10]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_0144, // str x4, [x10]
+        0xf940_0164, // ldr x4, [x11]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_0164, // str x4, [x11]
+        0xf940_0184, // ldr x4, [x12]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_0184, // str x4, [x12]
+        0xf940_01a4, // ldr x4, [x13]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_01a4, // str x4, [x13]
+        0xf940_01c4, // ldr x4, [x14]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_01c4, // str x4, [x14]
+        0xf940_01e4, // ldr x4, [x15]
+        0x8b04_0000, // add x0, x0, x4
+        0x9100_0484, // add x4, x4, #1
+        0xf900_01e4, // str x4, [x15]
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_fce1, // b.ne loop
+        0xf900_0062, // str x2, [x3] (remap DATA_VA_BASE -> ALT_PA)
+        0xd508_871f, // tlbi vmalle1
+        0xd503_3b9f, // dsb ish
+        0xd503_3fdf, // isb
+        0xf940_0145, // ldr x5, [x10] (must see ALT_SENTINEL after TLBI)
+        HVC_DONE,    // hvc #2
+    ];
+    for (index, word) in code.into_iter().enumerate() {
+        put(&mut memory, CODE + 4 * index as u64, &word.to_le_bytes());
+    }
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 0, 0);
+    set_x(&mut cpu, 1, ITERS);
+    set_x(&mut cpu, 2, leaf(ALT_PA));
+    set_x(&mut cpu, 3, l3_page + 8 * (DATA_VA_BASE / PAGE));
+    for i in 0..6u8 {
+        set_x(&mut cpu, 10 + i, DATA_VA_BASE + u64::from(i) * PAGE);
+    }
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.inline_memory() && runner.retain_stage1());
+    let report = run(
+        &mut cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        1024,
+    );
+    assert_eq!(provider_exit(&report), (CODE + 31 * 4, 2), "{report}");
+    // 6 cold reads + 6 cold writes + 1 L3 PTE write + 1 post-TLBI read = 14 exits
+    // (out of 242 guest memory ops; the old 2-slot TLB took 242 exits).
+    assert_eq!(
+        report.work.memory_exits, 14,
+        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills: {report}"
+    );
+    let mut expected_sum = 0u64;
+    for i in 0..6u64 {
+        let base = 0x8000_0000_0000_0000u64 | (0x100 * (i + 1));
+        for iter in 0..ITERS {
+            expected_sum = expected_sum.wrapping_add(base.wrapping_add(iter));
+        }
+    }
+    assert_eq!(x(&cpu, 0), expected_sum, "loop sum mismatch");
+    assert_eq!(
+        x(&cpu, 5),
+        ALT_SENTINEL,
+        "TLBI VMALLE1 must flush direct-mapped inline SoftTlbPlane"
+    );
+}
+
+/// #4078: A 128-block hot loop must stay linked in soft-a64's 4,096-slot chain
+/// target table without thrashing (the old 64-slot table conflicted modulo 64
+/// and missed on every iteration).
+#[test]
+fn chain_table_holds_128_hot_blocks_without_thrashing() {
+    const CHAIN_BLOCKS: usize = 128;
+    const ITERS: u64 = 20;
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        CODE,
+        VBAR,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    let table = |next: u64| next | 0b11;
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    for (va, pa) in [(CODE, CODE), (VBAR, VBAR)] {
+        put(
+            &mut memory,
+            TABLES + 3 * PAGE + 8 * (va / PAGE),
+            &leaf(pa).to_le_bytes(),
+        );
+    }
+
+    // 127 one-instruction `b .+4` blocks, then `subs x0, x0, #1; b.ne CODE`, then `hvc #2`.
+    let mut words = vec![0x1400_0001u32; CHAIN_BLOCKS - 1];
+    words.push(0xf100_0400); // subs x0, x0, #1
+    let back_words = -(CHAIN_BLOCKS as i32);
+    let b_ne_back = 0x5400_0001u32 | (((back_words as u32) & 0x7_ffff) << 5);
+    words.push(b_ne_back);
+    words.push(HVC_DONE);
+    for (index, word) in words.into_iter().enumerate() {
+        put(&mut memory, CODE + 4 * index as u64, &word.to_le_bytes());
+    }
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 0, ITERS);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.chain_blocks() && runner.retain_blocks() && runner.retain_stage1());
+    let report = run(
+        &mut cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        (CHAIN_BLOCKS as u64 + 2) * ITERS + 16,
+    );
+    assert_eq!(
+        provider_exit(&report),
+        (CODE + 4 * (CHAIN_BLOCKS as u64 + 1), 2),
+        "{report}"
+    );
+    assert!(
+        report.work.chain.table_misses() <= (CHAIN_BLOCKS as u64) + 2,
+        "128-block loop must only suffer cold table misses (got {} misses, {} hits)",
+        report.work.chain.table_misses(),
+        report.work.chain.table_hits()
+    );
+    // `CHAIN_QUANTUM = 256` re-enters the first block of each quantum through
+    // Rust (10 quantum boundaries across 2,560 blocks), so hot iterations log
+    // ~128 * 19 - 10 = 2,422 hits (vs 0 hits on the old 64-slot table).
+    assert!(
+        report.work.chain.table_hits() >= (CHAIN_BLOCKS as u64) * (ITERS - 2),
+        "128-block loop must chain natively across hot iterations (got {} hits)",
+        report.work.chain.table_hits()
+    );
+}
