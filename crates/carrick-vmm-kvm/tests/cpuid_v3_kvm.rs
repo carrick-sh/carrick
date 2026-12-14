@@ -1,7 +1,6 @@
 //! Live KVM guest `CPUID` + `XGETBV` + `x86-64-v3` ISA conformance fixtures (#667 / #578).
 //!
-//! Proves on both x86 KVM execution paths (`Cpl0Carrier` 2-vCPU ring-3 carrier and
-//! `carrick-vmm-kvm run-elf`) that:
+//! Proves on the x86 KVM execution path (`Cpl0Carrier`, 2 vCPUs, ring-3 probes) that:
 //! 1. Every `CPUID` leaf observed by ring-3 guest `CPUID` instructions matches
 //!    `carrick_x86::GuestCpuidView` (`x86-64-v3` + CPL0 `SMEP`/`SMAP`, per-vCPU `APIC ID`,
 //!    host-clamped `MAXPHYADDR`, calibrated `CPUID.15H`).
@@ -11,6 +10,9 @@
 //!    leak through to the guest.
 //! 3. `XGETBV(0)` returns `0x7` (`x87 | SSE | AVX`) and `AVX2` (`vpcmpeqd ymm0` / `vpmovmskb`),
 //!    `BMI1` (`blsi`), `BMI2` (`pdep`), `LZCNT`, `POPCNT`, and `MOVBE` execute natively.
+//!
+//! The standalone `carrick-vmm-kvm run-elf` path this file also probed is retired
+//! (#4077); its one extra witness, `MOVBE`, now runs on both carrier vCPUs.
 
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -19,7 +21,6 @@
 mod physical_inventory;
 
 use std::path::PathBuf;
-use std::process::Command;
 
 use carrick_vmm_kvm::cpl0_boot::Cpl0Carrier;
 use carrick_x86::cpl0_entry::OBSERVE_NATIVE;
@@ -169,6 +170,15 @@ fn cpl0_cpuid_probe_program() -> Vec<u8> {
     emit_v3_isa_witness_into_eax(&mut code);
     emit_observe_rax(&mut code);
 
+    // MOVBE byte-swaps a ring-3 stack word -> EXPECTED_MOVBE_WITNESS in eax.
+    code.extend_from_slice(&[
+        0xb8, 0x78, 0x56, 0x34, 0x12, // mov eax, 0x12345678
+        0x50, // push rax
+        0x0f, 0x38, 0xf0, 0x04, 0x24, // movbe eax, dword ptr [rsp]
+        0x59, // pop rcx
+    ]);
+    emit_observe_rax(&mut code);
+
     // Arm through the production CPL0 interrupt-service witness, then stop at
     // an observation so the host can inspect the programmed LAPIC timer mode.
     code.extend_from_slice(&[0x48, 0xbf]);
@@ -300,6 +310,12 @@ fn kvm_cpl0_guest_sees_pinned_x86_64_v3_profile() {
             u64::from(EXPECTED_V3_ISA_WITNESS),
             "CPU {slot} x86-64-v3 AVX2/BMI1/BMI2/LZCNT/POPCNT witness mismatch"
         );
+        let movbe_witness = carrier.observe(slot).expect("observe MOVBE").result as u64;
+        assert_eq!(
+            movbe_witness,
+            u64::from(EXPECTED_MOVBE_WITNESS),
+            "CPU {slot} MOVBE witness mismatch"
+        );
         assert_eq!(carrier.observe(slot).expect("arm timer").result, 0);
         if base_view.cpuid(1, 0).ecx & (1 << 24) != 0 {
             assert_eq!(
@@ -351,125 +367,4 @@ fn make_two_page_x86_elf(blob: &[u8], load_va: u64) -> Vec<u8> {
     buf.extend_from_slice(&0x1000u64.to_le_bytes());
     buf.extend_from_slice(blob);
     buf
-}
-
-fn run_elf_cpuid_probe_blob(buf_va: u64) -> (Vec<u8>, usize) {
-    let mut code = Vec::new();
-    code.extend_from_slice(&[0x48, 0xbd]); // movabs rbp, buf_va
-    code.extend_from_slice(&buf_va.to_le_bytes());
-
-    for &(leaf, subleaf) in PROBED_LEAVES {
-        code.push(0xb8);
-        code.extend_from_slice(&leaf.to_le_bytes());
-        code.push(0xb9);
-        code.extend_from_slice(&subleaf.to_le_bytes());
-        code.extend_from_slice(&[
-            0x0f, 0xa2, // cpuid
-            0x89, 0x45, 0x00, // mov [rbp+0], eax
-            0x89, 0x5d, 0x04, // mov [rbp+4], ebx
-            0x89, 0x4d, 0x08, // mov [rbp+8], ecx
-            0x89, 0x55, 0x0c, // mov [rbp+12], edx
-            0x48, 0x83, 0xc5, 0x10, // add rbp, 16
-        ]);
-    }
-
-    // XGETBV(0) -> 8 bytes at [rbp+0..8]
-    code.extend_from_slice(&[
-        0x31, 0xc9, // xor ecx, ecx
-        0x0f, 0x01, 0xd0, // xgetbv
-        0x89, 0x45, 0x00, // mov [rbp+0], eax
-        0x89, 0x55, 0x04, // mov [rbp+4], edx
-        0x48, 0x83, 0xc5, 0x08, // add rbp, 8
-    ]);
-
-    // AVX2 / BMI1 / BMI2 / LZCNT / POPCNT + MOVBE -> 8 bytes at [rbp+0..8]
-    emit_v3_isa_witness_into_eax(&mut code);
-    code.extend_from_slice(&[
-        0xc7, 0x45, 0x04, 0x78, 0x56, 0x34, 0x12, // mov dword ptr [rbp+4], 0x12345678
-        0x0f, 0x38, 0xf0, 0x7d, 0x04, // movbe edi, dword ptr [rbp+4]
-        0x89, 0x45, 0x00, // mov [rbp+0], eax
-        0x89, 0x7d, 0x04, // mov [rbp+4], edi
-        0x48, 0x83, 0xc5, 0x08, // add rbp, 8
-    ]);
-
-    let total_bytes = PROBED_LEAVES.len() * 16 + 16;
-
-    // write(1, buf_va, total_bytes)
-    code.extend_from_slice(&[0xbf, 0x01, 0x00, 0x00, 0x00]); // mov edi, 1
-    code.extend_from_slice(&[0x48, 0xbe]); // movabs rsi, buf_va
-    code.extend_from_slice(&buf_va.to_le_bytes());
-    code.push(0xba); // mov edx, total_bytes
-    code.extend_from_slice(&(total_bytes as u32).to_le_bytes());
-    code.extend_from_slice(&[
-        0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax, SYS_write (1)
-        0x0f, 0x05, // syscall
-        0x31, 0xff, // xor edi, edi
-        0xb8, 0xe7, 0x00, 0x00, 0x00, // mov eax, SYS_exit_group (231)
-        0x0f, 0x05, // syscall
-    ]);
-
-    (code, total_bytes)
-}
-
-#[test]
-fn kvm_run_elf_guest_sees_pinned_x86_64_v3_cpuid_and_executes_v3_isa() {
-    let expected_view = host_qualified_v3_view().with_apic_id(0);
-
-    let load_va: u64 = 0x40_0000;
-    let buf_va: u64 = load_va + 0x1000;
-    let (blob, expected_bytes) = run_elf_cpuid_probe_blob(buf_va);
-    let elf = make_two_page_x86_elf(&blob, load_va);
-
-    let tmp = tempfile::Builder::new()
-        .prefix("carrick_cpuid_v3_")
-        .suffix(".elf")
-        .tempfile()
-        .expect("create temp ELF");
-    std::fs::write(tmp.path(), &elf).expect("write temp ELF");
-
-    let bin = env!("CARGO_BIN_EXE_carrick-vmm-kvm");
-    // A guest fault must fail this witness rather than leave the KVM lane
-    // waiting indefinitely for the subprocess to flush its observations.
-    let out = Command::new("timeout")
-        .args(["--signal=KILL", "10s", bin])
-        .arg("run-elf")
-        .arg(tmp.path())
-        .output()
-        .expect("spawn carrick-vmm-kvm run-elf");
-
-    assert!(
-        out.status.success(),
-        "run-elf failed: status={:?} stderr={}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(out.stdout.len(), expected_bytes, "unexpected output size");
-
-    let mut observed = Vec::with_capacity(PROBED_LEAVES.len());
-    for (idx, &(leaf, subleaf)) in PROBED_LEAVES.iter().enumerate() {
-        let base = idx * 16;
-        let regs = CpuidRegs::new(
-            u32::from_le_bytes(out.stdout[base..base + 4].try_into().unwrap()),
-            u32::from_le_bytes(out.stdout[base + 4..base + 8].try_into().unwrap()),
-            u32::from_le_bytes(out.stdout[base + 8..base + 12].try_into().unwrap()),
-            u32::from_le_bytes(out.stdout[base + 12..base + 16].try_into().unwrap()),
-        );
-        observed.push(((leaf, subleaf), regs));
-    }
-    assert_observed_leaves_match_pinned_profile(&observed, expected_view);
-
-    let tail = PROBED_LEAVES.len() * 16;
-    let xcr0 = u64::from_le_bytes(out.stdout[tail..tail + 8].try_into().unwrap());
-    assert_eq!(xcr0, u64::from(XCR0_X86_64_V3_MASK), "run-elf XGETBV(0)");
-
-    let isa_witness = u32::from_le_bytes(out.stdout[tail + 8..tail + 12].try_into().unwrap());
-    let movbe_witness = u32::from_le_bytes(out.stdout[tail + 12..tail + 16].try_into().unwrap());
-    assert_eq!(
-        isa_witness, EXPECTED_V3_ISA_WITNESS,
-        "run-elf v3 ISA witness"
-    );
-    assert_eq!(
-        movbe_witness, EXPECTED_MOVBE_WITNESS,
-        "run-elf MOVBE witness"
-    );
 }
