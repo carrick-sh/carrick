@@ -2728,8 +2728,8 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
 /// parks in a host wait (a pipe read into an untouched page); the worker is
 /// released only after the run's report shows that wait, so from then on it
 /// runs on the idle seat, which holds no task lease. There it asks getrandom
-/// for entropy, then clones 24 threads that all stay alive until the last is
-/// born, so the host-stocked birth pool runs dry and EL1's thread-stock ticket is served
+/// for entropy, then clones and joins 24 threads one after another, so the
+/// host-stocked birth pool runs dry and EL1's thread-stock ticket is served
 /// by the idle seat's `finish_service` branch (S6); a ticket the idle seat
 /// cannot serve goes back to the pool as `ServicedStop::Service` (S4). The
 /// worker then ends the root's wait, and the root exits 0. A refused arm ends
