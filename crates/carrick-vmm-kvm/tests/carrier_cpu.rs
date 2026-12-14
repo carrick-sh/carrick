@@ -5,7 +5,7 @@
 use carrick_hal::guest_arch_binding::{GuestArchBinding, core_arch::*};
 use carrick_hal::threaded::{X86_TASK_RESUME_MAGIC, X86_TASK_RESUME_PAYLOAD_LEN};
 use carrick_vmm_kvm::carrier_cpu::KvmCarrierCpu;
-use carrick_vmm_kvm::kvm_x86_engine::KVM_X86_LAYOUT;
+use carrick_vmm_kvm::cpl0_boot::LAYOUT;
 use carrick_x86::{X86VcpuSnapshot, arch_context::X86ArchContext};
 use std::num::NonZeroU64;
 
@@ -28,7 +28,7 @@ fn context(mut image: X86VcpuSnapshot, tag: u8) -> X86ArchContext {
     image.gprs = [value; 16];
     image.rsp = value << 24;
     image.gprs[7] = image.rsp;
-    image.rip = KVM_X86_LAYOUT.trampoline_base + 2; // pending SYSRET
+    image.rip = LAYOUT.trampoline_base + 2; // pending SYSRET
     image.cr3 = root.address().raw();
     image.fs_base = value << 28;
     image.gs_base = value << 32;
@@ -59,7 +59,7 @@ fn context(mut image: X86VcpuSnapshot, tag: u8) -> X86ArchContext {
 
 #[test]
 fn stopped_kvm_cpu_roundtrips_two_complete_task_images() {
-    let mut cpu = KvmCarrierCpu::create_stopped(KVM_X86_LAYOUT).unwrap();
+    let mut cpu = KvmCarrierCpu::create_stopped(LAYOUT).unwrap();
     cpu.audit_idle().unwrap();
     let a = context(cpu.neutral_image().clone(), 2);
     let b = context(cpu.neutral_image().clone(), 3);
@@ -74,7 +74,7 @@ fn stopped_kvm_cpu_roundtrips_two_complete_task_images() {
 
 #[test]
 fn running_boundary_rejects_wrong_task_before_entering_kvm() {
-    let mut cpu = KvmCarrierCpu::create_stopped(KVM_X86_LAYOUT).unwrap();
+    let mut cpu = KvmCarrierCpu::create_stopped(LAYOUT).unwrap();
     let a = context(cpu.neutral_image().clone(), 2);
     let b = context(cpu.neutral_image().clone(), 3);
     cpu.load(a.clone()).unwrap();

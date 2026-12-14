@@ -1,0 +1,3 @@
+test = "carrick_vmm_kvm::guest_setup_x86::tests::high_region_window_covers_full_mmap_arena"
+reason = "#4077: deleted with the code it covered. high_region_window planned the KVM slots of the retired KVM x86 M2 engine (GuestRamX86Ext::build_for_image_x86); the CPL0 carrier owns its guest RAM in carrick-x86-cpl0-host."
+pr = 4079

@@ -1,0 +1,4 @@
+test = "carrick_vmm_kvm::guest_setup_x86::tests::gdt_selector_encoding"
+reason = "#4077: guest_setup_x86 served only the retired KVM x86 M2 run-elf engine and is deleted. This test re-read the shared X8664GuestArch::bootstrap_sysregs STAR, which carrick-hal already pins field by field."
+replaced_by = "carrick_hal::x8664_arch::tests::star_selector_arithmetic_is_correct"
+pr = 4079
