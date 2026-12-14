@@ -1826,11 +1826,11 @@ mod inline_pair_tests {
     /// Go and CPython working sets do not thrash with >60% table misses.
     #[test]
     fn chain_table_holds_at_least_4096_slots_for_language_runtimes() {
+        let bits = core::hint::black_box(frame::CHAIN_INDEX_BITS);
+        let slots = core::hint::black_box(frame::CHAIN_SLOTS);
         assert!(
-            frame::CHAIN_INDEX_BITS >= 12 && frame::CHAIN_SLOTS >= 4096,
-            "chain target table must have at least 4096 slots (got {} bits / {} slots)",
-            frame::CHAIN_INDEX_BITS,
-            frame::CHAIN_SLOTS
+            bits >= 12 && slots >= 4096,
+            "chain target table must have at least 4096 slots (got {bits} bits / {slots} slots)",
         );
         // 256 sequential 16-byte-spaced PCs across pages must occupy distinct slots.
         let mut seen = std::collections::BTreeSet::new();
