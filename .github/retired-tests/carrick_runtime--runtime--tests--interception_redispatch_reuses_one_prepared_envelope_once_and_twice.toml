@@ -1,0 +1,4 @@
+test = "carrick_runtime::runtime::tests::interception_redispatch_reuses_one_prepared_envelope_once_and_twice"
+reason = "#4081: deleted with the code it covered. The HVF single-threaded fixture loop (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop/SplitView and the run_syscall_loop entries) was a second HVF run loop that no product run reached; every run takes run_threaded_hvf_loop -> vcpu_loop. It drove the fixture loop's own readiness redispatch (dispatch_single_threaded_syscall_with); the production loop's redispatch is witnessed by its own test."
+replaced_by = "carrick_runtime::vcpu_loop::exec::tests::interception_completion_dynamic_readiness_once_and_twice_redispatches_handler_only"
+pr = 4082
