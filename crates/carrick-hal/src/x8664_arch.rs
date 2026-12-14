@@ -2028,6 +2028,20 @@ mod tests {
         assert_eq!(boot.efer, 0x0000_0D01);
     }
 
+    /// SFMASK masks the interrupt flag (IF = RFLAGS bit 9), so the LSTAR stub
+    /// runs without an interrupt window. Moved from `carrick-vmm-kvm`'s retired
+    /// `guest_setup_x86` (#4077), which only re-read this shared value.
+    ///
+    /// Source: AMD APM vol. 2 §3.1.7 "SFMASK" + Intel SDM vol. 1 §3.4.3 (IF=bit9).
+    #[test]
+    fn sfmask_masks_interrupts() {
+        let boot = X8664GuestArch::bootstrap_sysregs();
+        assert!(
+            boot.sfmask & (1 << 9) != 0,
+            "SFMASK must mask IF (bit 9) so no interrupt window in the LSTAR stub"
+        );
+    }
+
     // ── GDT entry encodings ────────────────────────────────────────────────
 
     #[test]

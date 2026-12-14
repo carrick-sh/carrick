@@ -5,13 +5,14 @@
 //! WITHOUT the Apple-Silicon FEAT_PAN3 / PSTATE.PAN=1 workaround.
 //!
 //! The aarch64 bring-up (EL1 vector builders, `bring_up`, `program_sysregs`,
-//! `BroughtUp`, the trap engine's alias/protection/exec-reset helpers) and the
-//! x86_64 fork/vfork VM rebuild are each `cfg`-gated to the architecture that
-//! calls them; the window/slot model in between is shared.
+//! `BroughtUp`, the trap engine's alias/protection/exec-reset helpers) is
+//! `cfg`-gated to aarch64; the window/slot model is shared with the x86_64
+//! CPL0 carrier, which owns its own guest RAM (`carrick-x86-cpl0-host`).
 
-use carrick_hal::{HostAliasBacking, HostAliasSharing, HvVm, MemPerms, OsError};
 #[cfg(target_arch = "aarch64")]
-use carrick_hal::{HvVcpu, Reg, SysReg};
+use carrick_hal::{
+    HostAliasBacking, HostAliasSharing, HvVcpu, HvVm, MemPerms, OsError, Reg, SysReg,
+};
 use carrick_mem::memory::LINUX_EL1_VECTORS_SIZE;
 #[cfg(target_arch = "aarch64")]
 use carrick_mem::memory::{
@@ -19,6 +20,7 @@ use carrick_mem::memory::{
     LINUX_PAGE_TABLES_BASE, stage1_identity_page_tables, va_in_shared_aperture,
 };
 
+#[cfg(target_arch = "aarch64")]
 use crate::kvm::{KvmVcpu, KvmVm};
 
 /// Guest-physical address the EL1 vector stores to on an EL0 `svc`.
@@ -61,6 +63,7 @@ pub(crate) const KVM_ALIAS_GPA_SIZE: u64 = 0x10_0000_0000; // 64 GiB
 /// covers every aarch64 host granule (4K/16K/64K). The high guest regions are
 /// already ≥ 64 KiB-aligned, so this only rounds the (16 KiB) sigreturn window
 /// up — harmless extra lazy backing.
+#[cfg(target_arch = "aarch64")]
 const KVM_SLOT_ALIGN: u64 = 0x10000;
 
 #[cfg(target_arch = "aarch64")]
@@ -68,6 +71,7 @@ fn align_down_slot(addr: u64) -> u64 {
     addr & !(KVM_SLOT_ALIGN - 1)
 }
 
+#[cfg(target_arch = "aarch64")]
 fn align_up_slot(addr: u64) -> Result<u64, OsError> {
     addr.checked_add(KVM_SLOT_ALIGN - 1)
         .map(|a| a & !(KVM_SLOT_ALIGN - 1))
@@ -265,10 +269,9 @@ pub fn el1_maintenance_sentinel_bytes() -> Vec<u8> {
     bytes
 }
 
-#[cfg(target_arch = "x86_64")]
-pub use carrick_x86_cpl0_host::guest_ram::VforkShadows;
 pub use carrick_x86_cpl0_host::guest_ram::{GuestRam, WindowDesc, WindowKind};
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) trait GuestRamKvmExt {
     fn add_alias(
         &mut self,
@@ -280,19 +283,10 @@ pub(crate) trait GuestRamKvmExt {
         backing: HostAliasBacking,
     ) -> Result<(), OsError>;
 
-    #[cfg(target_arch = "x86_64")]
-    fn rebuild_vm_for_child(&self) -> Result<(KvmVm, KvmVcpu), OsError>;
-
-    #[cfg(target_arch = "x86_64")]
-    fn rebuild_vm_for_child_vfork(
-        &self,
-        shadows: &VforkShadows,
-    ) -> Result<(KvmVm, KvmVcpu), OsError>;
-
-    #[cfg(target_arch = "aarch64")]
     fn build_for_image(image: &AddressSpace) -> Result<GuestRam, OsError>;
 }
 
+#[cfg(target_arch = "aarch64")]
 impl GuestRamKvmExt for GuestRam {
     fn add_alias(
         &mut self,
@@ -384,31 +378,6 @@ impl GuestRamKvmExt for GuestRam {
         Ok(())
     }
 
-    #[cfg(target_arch = "x86_64")]
-    fn rebuild_vm_for_child(&self) -> Result<(KvmVm, KvmVcpu), OsError> {
-        let mut vm = KvmVm::create_empty()?;
-        for (gpa, host, len) in self.slot_windows() {
-            vm.map_memory(gpa, host, len, MemPerms::ReadWriteExec)?;
-        }
-        let vcpu = vm.add_vcpu()?;
-        Ok((vm, vcpu))
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    fn rebuild_vm_for_child_vfork(
-        &self,
-        shadows: &VforkShadows,
-    ) -> Result<(KvmVm, KvmVcpu), OsError> {
-        let mut vm = KvmVm::create_empty()?;
-        self.replace_private_windows_with_vfork_shadows(shadows);
-        for (gpa, host, len) in self.slot_windows() {
-            vm.map_memory(gpa, host, len, MemPerms::ReadWriteExec)?;
-        }
-        let vcpu = vm.add_vcpu()?;
-        Ok((vm, vcpu))
-    }
-
-    #[cfg(target_arch = "aarch64")]
     fn build_for_image(image: &AddressSpace) -> Result<GuestRam, OsError> {
         let mut ram = GuestRam::new();
         ram.add_window(0, KERNEL_HOLE_END as usize, WindowKind::Private)?;
@@ -465,6 +434,7 @@ impl GuestRamKvmExt for GuestRam {
 /// be reachable through a writable leaf (the host would SIGBUS); private
 /// files and anonymous backings are always RW on the host and the guest prot
 /// is applied by the backend `protect_range` afterwards.
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn alias_leaf_writable(backing: &HostAliasBacking) -> bool {
     match backing {
         HostAliasBacking::File {
@@ -957,33 +927,5 @@ mod window_kind_tests {
              (expected 0x{BEFORE:02x}, got 0x{:02x})",
             results[1]
         );
-    }
-}
-
-#[cfg(all(test, target_arch = "x86_64"))]
-mod vfork_tests {
-    use super::*;
-
-    #[test]
-    fn vfork_rebuild_host_reads_shadow_bytes() {
-        carrick_test_support::require_kvm!();
-        let mut ram = GuestRam::new();
-        ram.add_window(0x1000, 0x1000, WindowKind::Private).unwrap();
-        ram.add_window(0x3000, 0x1000, WindowKind::Shared).unwrap();
-        ram.write_gpa(0x1000, b"parent").unwrap();
-        ram.write_gpa(0x3000, b"shared").unwrap();
-        let original = ram.read(0x1000, 6).unwrap();
-        let shadows = ram.prepare_vfork_shadows(0).unwrap();
-        let shadow = shadows.shadow_for(0x1000, None).unwrap();
-        // SAFETY: this fixture owns the stopped, six-byte shadow mapping.
-        unsafe { std::ptr::copy_nonoverlapping(b"child!".as_ptr(), shadow as *mut u8, 6) };
-        let rebuilt = ram.rebuild_vm_for_child_vfork(&shadows).unwrap();
-        let private = ram.read(0x1000, 6).unwrap();
-        let shared = ram.read(0x3000, 6).unwrap();
-        drop(rebuilt);
-        ram.finish_vfork_parent(shadows);
-        ram.write_gpa(0x1000, &original).unwrap();
-        assert_eq!(&private, b"child!", "host must read the child's shadow");
-        assert_eq!(&shared, b"shared");
     }
 }

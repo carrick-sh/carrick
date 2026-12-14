@@ -269,10 +269,6 @@
       "file": "crates/carrick-el1-image/image_budget.rs"
     },
     {
-      "crate_name": "carrick-vmm-kvm",
-      "file": "crates/carrick-vmm-bhyve/fixtures/hello-x86_64/oracle.expected"
-    },
-    {
       "crate_name": "carrick-vmm-soft",
       "file": "$OUT_DIR/carrick-x86-cpl0"
     },

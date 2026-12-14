@@ -79,14 +79,9 @@ pub mod cpl0_boot;
 #[cfg(target_arch = "x86_64")]
 pub mod carrier_interrupts;
 
-// x86_64 KVM backend modules.
-// Compiled only on Linux x86_64 — invisible to the aarch64 build.
-#[cfg(target_arch = "x86_64")]
-pub mod guest_setup_x86;
-// The KVM x86 lane on the shared `carrick-x86` scaffold (portability S4-KVM):
-// `KvmVmm`/`impl X86Vcpu for KvmVcpu` + `bring_up` → `X86EngineCore<KvmVmm>`.
-// Replaces the hand-rolled `KvmX86TrapEngine`.
+// The KVM x86 vCPU register mechanics (`impl X86Vcpu for KvmVcpu`) the CPL0
+// carrier's `carrier_cpu` and `cpl0_boot` drive. The M2 `X86EngineCore<KvmVmm>`
+// run-elf loop it once served is retired (#4077): every KVM x86 guest runs
+// through the shared carrier and its one `IsaExitService::service_stop`.
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_x86_engine;
-#[cfg(target_arch = "x86_64")]
-pub mod run_elf_x86;
