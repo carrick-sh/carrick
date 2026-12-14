@@ -34,10 +34,9 @@ use crate::host_mapping::{HostMappingKind, OwnedHostMapping};
 use carrick_core_abi::NativeRootExit;
 use carrick_el1_abi::{
     EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_EXTENT_SIZE, EL1_DYNAMIC_METADATA_SIZE,
-    ForkStockExchange, ForkStockRefusal, ForkStockSettlement, GRANT_OP_FORK_STOCK,
-    GRANT_OP_ROOT_EXIT, METADATA_GRANT_ERR_ALIGNMENT, METADATA_GRANT_ERR_DENIED,
-    METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NOT_FOUND, METADATA_GRANT_OP_ALLOC,
-    METADATA_GRANT_OP_FREE, METADATA_GRANT_SUCCESS,
+    ForkStockRefusal, GRANT_OP_FORK_STOCK, GRANT_OP_ROOT_EXIT, METADATA_GRANT_ERR_ALIGNMENT,
+    METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NOT_FOUND,
+    METADATA_GRANT_OP_ALLOC, METADATA_GRANT_OP_FREE, METADATA_GRANT_SUCCESS,
 };
 use carrick_el1_abi::{
     MetadataExtent, MetadataExtentResolver, MetadataResolutionError, PinnedMetadataExtent,
@@ -50,6 +49,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // The stopped-CPU ABI readers are shared with the soft carrier.
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 use carrick_aarch64::stopped_abi::root_execution; // the root-terminal witness
+// The AArch64 half of the fork-stock crossing is shared with the soft
+// carrier (#4102 L6a-1).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use carrick_aarch64::fork_crossing::{
+    ForkStockReply, StoppedForkCrossing, fork_custody_in_retained_region,
+    report_fork_stock_refusal as report_stock_refusal,
+};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use carrick_aarch64::stopped_abi::{
     RetainedAbiRegion, abi_stack_ptr, abi_stack_record, root_stack_record, stopped_execution,
@@ -1383,24 +1389,6 @@ pub(crate) fn service_metadata_operation(
     }
 }
 
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn report_stock_refusal(
-    request: Option<(
-        carrick_core_abi::ExecutionBinding,
-        carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
-    )>,
-    execution: Option<crate::fork_stock::GrantExecution>,
-    reason: &str,
-) {
-    carrick_observability::probes::el1_native_fork_stock_refusal(
-        reason,
-        &format!("{:?}", request.map(|r| r.0)),
-        &format!("{:?}", execution.map(|e| e.binding)),
-        &format!("{:?}", request.map(|r| r.1)),
-        &format!("{:?}", execution.map(|e| e.context)),
-    );
-}
-
 #[cfg(all(
     feature = "metadata-grant-test-support",
     target_os = "macos",
@@ -1603,16 +1591,6 @@ fn complete_metadata_request(
     }
     result?;
     Ok(())
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn fork_custody_in_retained_region(offset: usize, bytes: usize) -> bool {
-    // The EL1 allocator starts in retained bootstrap metadata, then uses the
-    // adjacent heap. A fork before heap expansion may select either range.
-    offset >= carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize
-        && offset
-            .checked_add(bytes)
-            .is_some_and(|end| end <= carrick_el1_abi::EL1_REGION_SIZE as usize)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1840,149 +1818,64 @@ pub(crate) fn service_native_fork_stock(
     }
     let mut crossing = HvfForkStockCrossing {
         custody,
-        cpu,
-        address,
-        requested_cpu,
-        ttbr0,
-        region,
+        stopped: StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0),
     };
     let reply = carrick_hal::fork_stock::crossing::serve_fork_stock_crossing(&mut crossing)?;
-    Ok([reply.0, 0, 0, 0])
-}
-
-/// The X0 answer of one HVF fork-stock crossing.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-struct HvfForkStockReply(u64);
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl HvfForkStockReply {
-    const SUCCESS: Self = Self(METADATA_GRANT_SUCCESS);
-    const DENIED: Self = Self(METADATA_GRANT_ERR_DENIED);
-    const INVALID: Self = Self(METADATA_GRANT_ERR_INVALID);
-
-    fn answered(accepted: bool) -> Self {
-        if accepted {
-            Self::SUCCESS
-        } else {
-            Self::DENIED
-        }
-    }
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl carrick_hal::fork_stock::crossing::ForkStockServed for HvfForkStockReply {
-    fn settled(&self) -> bool {
-        self.0 == METADATA_GRANT_SUCCESS
-    }
+    Ok([reply.word(), 0, 0, 0])
 }
 
 /// HVF's memory mechanics for the shared fork-stock crossing (#3675 slice
-/// 2a): records live on the stopped CPU's retained ABI stack, and custody
-/// is the carrier VM's stage 2, frame pool and fork stock.
+/// 2a): custody is the carrier VM's stage 2, frame pool and fork stock. The
+/// stopped CPU's records, its authentication and the refusal of an
+/// unauthenticated record are the AArch64 half every ARM carrier shares
+/// ([`StoppedForkCrossing`], #4102 L6a-1).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 struct HvfForkStockCrossing<'a> {
     custody: &'a Arc<crate::trap::CarrierVmCustody>,
-    cpu: carrick_guest_arch::CpuId,
-    address: carrick_guest_arch::KernelVa,
-    requested_cpu: u64,
-    ttbr0: u64,
-    region: RetainedAbiRegion<'a>,
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl<'a> HvfForkStockCrossing<'a> {
-    /// The crossing's complete record of type `T`, exclusively retained on
-    /// the stopped CPU's stack for the synchronous crossing.
-    /// The record borrows the crossing mutably, so one step holds at most
-    /// one live view of it.
-    fn record<T>(&mut self) -> Option<&mut T> {
-        let pointer = abi_stack_ptr::<T>(self.region, self.cpu, self.address)?;
-        // SAFETY: the synchronous crossing exclusively retains this complete
-        // aligned wire record on the stopped CPU's stack, and `&mut self`
-        // keeps this the only view of it.
-        Some(unsafe { &mut *pointer })
-    }
+    stopped: StoppedForkCrossing<'a>,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossing<'_> {
     type Error = TrapError;
-    type Served = HvfForkStockReply;
+    type Served = ForkStockReply;
 
     fn execution(&mut self) -> Result<Option<carrick_hal::fork_stock::GrantExecution>, TrapError> {
-        Ok((self.requested_cpu == u64::from(self.cpu.raw()))
-            .then(|| stopped_execution(self.region, self.cpu, self.ttbr0))
-            .flatten())
+        Ok(self.stopped.execution())
     }
 
     fn tag(&mut self) -> Result<Option<u64>, TrapError> {
-        Ok(abi_stack_record::<u64>(self.region, self.cpu, self.address).copied())
+        Ok(self.stopped.tag())
     }
 
-    fn unrouted(&mut self, _: Option<u64>) -> Result<HvfForkStockReply, TrapError> {
-        Ok(HvfForkStockReply::INVALID)
+    fn unrouted(&mut self, _: Option<u64>) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.unrouted())
     }
 
     fn unauthenticated(
         &mut self,
         route: carrick_hal::fork_stock::crossing::ForkStockRoute,
-    ) -> Result<HvfForkStockReply, TrapError> {
-        use carrick_hal::fork_stock::crossing::ForkStockRoute;
-        match route {
-            ForkStockRoute::Loan => {
-                let Some(exchange) = self.record::<ForkStockExchange>() else {
-                    return Ok(HvfForkStockReply::INVALID);
-                };
-                report_stock_refusal(
-                    exchange.request().map(|r| (r.binding, r.context)),
-                    None,
-                    "NoLiveExecution",
-                );
-                exchange.refuse(ForkStockRefusal::Stale);
-            }
-            ForkStockRoute::Descriptor => {
-                let Some(settlement) = self.record::<carrick_el1_abi::NativeDescriptorSettlement>()
-                else {
-                    return Ok(HvfForkStockReply::INVALID);
-                };
-                settlement.refuse();
-            }
-            ForkStockRoute::Reserve | ForkStockRoute::Settle(_) => {
-                let Some(settlement) = self.record::<ForkStockSettlement>() else {
-                    return Ok(HvfForkStockReply::INVALID);
-                };
-                if route == ForkStockRoute::Reserve {
-                    report_stock_refusal(None, None, "Reserve: NoLiveExecution");
-                }
-                settlement.refuse(ForkStockRefusal::Stale);
-            }
-            ForkStockRoute::Vfork(_) => {
-                let Some(record) = self.record::<carrick_el1_abi::VforkLifecycleExchange>() else {
-                    return Ok(HvfForkStockReply::INVALID);
-                };
-                record.refuse(ForkStockRefusal::Stale);
-            }
-        }
-        Ok(HvfForkStockReply::DENIED)
+    ) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.refuse_unauthenticated(route))
     }
 
     fn loan(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-    ) -> Result<HvfForkStockReply, TrapError> {
+    ) -> Result<ForkStockReply, TrapError> {
         let custody = self.custody;
-        let region = self.region;
-        let cpu = self.cpu;
-        let Some(exchange) = self.record::<ForkStockExchange>() else {
-            return Ok(HvfForkStockReply::INVALID);
+        let region = self.stopped.region();
+        let cpu = self.stopped.cpu();
+        let Some(exchange) = self.stopped.exchange() else {
+            return Ok(ForkStockReply::INVALID);
         };
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
         let Some(active) = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()) else {
-            return Ok(HvfForkStockReply::DENIED);
+            return Ok(ForkStockReply::DENIED);
         };
         let Some((_, zone)) = stopped_records(region, cpu) else {
-            return Ok(HvfForkStockReply::DENIED);
+            return Ok(ForkStockReply::DENIED);
         };
         if reclaim_fork_stock(
             custody,
@@ -1995,7 +1888,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         .is_err()
         {
             exchange.refuse(ForkStockRefusal::Inventory);
-            return Ok(HvfForkStockReply::DENIED);
+            return Ok(ForkStockReply::DENIED);
         }
         if stock.ensure_control_capacity(custody).is_err() {
             // Counted and named like every capacity refusal (#3012).
@@ -2004,7 +1897,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                 carrick_el1_abi::ForkCapacityResource::Control,
                 execution.cpu,
             );
-            return Ok(HvfForkStockReply::DENIED);
+            return Ok(ForkStockReply::DENIED);
         }
         let result = stock.loan(&mut ledger, execution, exchange, |life| {
             lifecycle_window(custody, life)
@@ -2016,30 +1909,30 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                 &format!("{refusal:?}"),
             );
         }
-        Ok(HvfForkStockReply::answered(result.is_ok()))
+        Ok(ForkStockReply::answered(result.is_ok()))
     }
 
     fn descriptor(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-    ) -> Result<HvfForkStockReply, TrapError> {
-        let (custody, region) = (self.custody, self.region);
-        let Some(settlement) = self.record::<carrick_el1_abi::NativeDescriptorSettlement>() else {
-            return Ok(HvfForkStockReply::INVALID);
+    ) -> Result<ForkStockReply, TrapError> {
+        let (custody, region) = (self.custody, self.stopped.region());
+        let Some(settlement) = self.stopped.descriptor_settlement() else {
+            return Ok(ForkStockReply::INVALID);
         };
         native_service::settle_native_descriptor_reply(custody, region, execution, settlement)
-            .map(HvfForkStockReply::answered)
+            .map(ForkStockReply::answered)
     }
 
     fn reserve(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-    ) -> Result<HvfForkStockReply, TrapError> {
+    ) -> Result<ForkStockReply, TrapError> {
         use crate::fork_stock::ForkStockHostCustody;
         let custody = self.custody;
-        let region = self.region;
-        let Some(settlement) = self.record::<ForkStockSettlement>() else {
-            return Ok(HvfForkStockReply::INVALID);
+        let region = self.stopped.region();
+        let Some(settlement) = self.stopped.settlement() else {
+            return Ok(ForkStockReply::INVALID);
         };
         // The parent's authority, read before the fork stock is locked: the
         // one dispatch takes that lock itself (#2976). Only a root parent
@@ -2110,7 +2003,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         if accepted {
             stock.take_root_executable(execution);
         }
-        Ok(HvfForkStockReply::answered(accepted))
+        Ok(ForkStockReply::answered(accepted))
     }
 
     /// The record is served in place, so it must still name the routed
@@ -2119,15 +2012,15 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
         kind: carrick_hal::fork_stock::crossing::SettlementKind,
-    ) -> Result<HvfForkStockReply, TrapError> {
+    ) -> Result<ForkStockReply, TrapError> {
         use crate::fork_stock::ForkStockHostCustody;
         use carrick_hal::fork_stock::crossing::ForkStockRoute;
         let custody = self.custody;
         if self.tag()?.and_then(ForkStockRoute::decode) != Some(ForkStockRoute::Settle(kind)) {
-            return Ok(HvfForkStockReply::INVALID);
+            return Ok(ForkStockReply::INVALID);
         }
-        let Some(settlement) = self.record::<ForkStockSettlement>() else {
-            return Ok(HvfForkStockReply::INVALID);
+        let Some(settlement) = self.stopped.settlement() else {
+            return Ok(ForkStockReply::INVALID);
         };
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
@@ -2159,24 +2052,24 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                 false
             }
         };
-        Ok(HvfForkStockReply::answered(accepted))
+        Ok(ForkStockReply::answered(accepted))
     }
 
     fn vfork_lifecycle(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
         kind: carrick_el1_abi::VforkLifecycleKind,
-    ) -> Result<HvfForkStockReply, TrapError> {
+    ) -> Result<ForkStockReply, TrapError> {
         use carrick_hal::fork_stock::crossing::{VforkLifecycleAnswer, answer_vfork_lifecycle};
         let custody = self.custody;
-        let Some(record) = self.record::<carrick_el1_abi::VforkLifecycleExchange>() else {
-            return Ok(HvfForkStockReply::INVALID);
+        let Some(record) = self.stopped.vfork_exchange() else {
+            return Ok(ForkStockReply::INVALID);
         };
         let mut stock = HvfVforkStock {
             custody,
             stock: custody.fork_stock.lock(),
         };
-        Ok(HvfForkStockReply::answered(
+        Ok(ForkStockReply::answered(
             answer_vfork_lifecycle(&mut stock, execution, kind, record)
                 == VforkLifecycleAnswer::Served,
         ))
@@ -2188,7 +2081,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     fn publish_settled(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
-        _: &HvfForkStockReply,
+        _: &ForkStockReply,
     ) -> Result<(), TrapError> {
         if let (Some(zone), Some(parent)) = (
             carrick_el1_abi::zone_tables(),
@@ -3418,20 +3311,6 @@ mod tests {
         assert!(replacement.generation().generation() > prepared_asid.generation());
         drop(replacement);
         assert_eq!(execution.binding.mm.raw(), 5);
-    }
-
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    #[test]
-    fn fork_custody_accepts_retained_bootstrap_metadata_and_rejects_abi_stacks() {
-        let bootstrap = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize;
-        let heap = carrick_el1_abi::EL1_HEAP_OFFSET as usize;
-        let limit = carrick_el1_abi::EL1_REGION_SIZE as usize;
-        assert!(fork_custody_in_retained_region(bootstrap, 32));
-        assert!(fork_custody_in_retained_region(heap - 32, 32));
-        assert!(fork_custody_in_retained_region(heap, 32));
-        assert!(!fork_custody_in_retained_region(bootstrap - 32, 32));
-        assert!(!fork_custody_in_retained_region(limit - 16, 32));
-        assert!(!fork_custody_in_retained_region(usize::MAX, 32));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

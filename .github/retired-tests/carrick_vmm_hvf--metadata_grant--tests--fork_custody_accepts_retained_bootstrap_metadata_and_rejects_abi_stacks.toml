@@ -1,0 +1,4 @@
+test = "carrick_vmm_hvf::metadata_grant::tests::fork_custody_accepts_retained_bootstrap_metadata_and_rejects_abi_stacks"
+reason = "#4102 L6a-1 (PR #4103): `fork_custody_in_retained_region` moved from the macOS-only HVF adapter into `carrick-aarch64::fork_crossing`, the AArch64 half of the fork-stock crossing every ARM carrier shares. The test moved with it, gained the region's last-row bound, and now runs on Linux CI."
+replaced_by = "carrick_aarch64::fork_crossing::tests::fork_custody_accepts_retained_bootstrap_metadata_and_rejects_abi_stacks"
+pr = 4103
