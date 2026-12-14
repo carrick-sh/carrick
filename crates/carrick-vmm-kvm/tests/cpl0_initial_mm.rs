@@ -3129,8 +3129,26 @@ fn try_capture_marker_crossing(
             &host.resources,
             marker_crossing,
         ),
-        None => cpu.capture_forward(task, marker_crossing).map(Some),
+        // The non-window harness admits only the rendezvous write: it
+        // refuses any other crossing before the receipt is issued, so the
+        // stop stays capturable.
+        None => cpu
+            .capture_admitted_forward(task, rendezvous_admission, marker_crossing)
+            .map(Some),
     }
+}
+
+/// Admit only the rendezvous write, from the frame alone.
+fn rendezvous_admission(
+    frame: &carrick_x86::cpl0_entry::NativeFrame,
+) -> Result<(), carrick_hal::TrapError> {
+    if frame.rax != 1 {
+        return Err(carrick_hal::TrapError::Hypervisor(format!(
+            "only the rendezvous write may cross, got rax={:#x}",
+            frame.rax
+        )));
+    }
+    Ok(())
 }
 
 fn capture_marker_crossing(
