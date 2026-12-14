@@ -363,12 +363,14 @@ fn check_chain_differential(
     }
 }
 
-/// The code-arena contract on the arm64 host (#3710), through the production
-/// dispatcher and `HostBlockRunner`: publishing a translated block edits no
-/// host mapping. The only mapping calls a run makes are one `mmap` per arena
-/// region and one `munmap` per released one, at most 16 in all at 1,024,
-/// 4,096 and 20,000 distinct blocks (the last is past the block budget, so
-/// evicted code goes back too; hosted arm64 measured 4 and 3). No protection
+/// The code-arena contract on the arm64 host (#3710, #4078), through the
+/// production dispatcher and `HostBlockRunner`: publishing a translated block
+/// edits no host mapping. The only mapping calls a run makes are one `mmap`
+/// per arena region and one `munmap` per released one: at most 2 calls at
+/// 1,024 and 4,096 blocks (1 x 2 MiB region) and at most 32 calls at 98,304
+/// distinct blocks (1.5x the 65,536-block `AARCH64_RESIDENCY` budget, where
+/// 65,536 resident blocks occupy 13 x 2 MiB regions and all 32,768 evictions
+/// reuse slots in place: 13 `mmap` + 12 `munmap` on drop = 25). No protection
 /// ever changes, no arena region in the process is mapped any way but `r-x`
 /// shared (no writable alias), and once blocks are gone what stays mapped is
 /// within one region of the live code.
@@ -431,12 +433,20 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
         );
         census.push((blocks, calls, arena));
     }
+    // At 1,024 and 4,096 blocks everything fits in a single 2 MiB region
+    // (`<= 2` mapping calls). At 98,304 blocks (1.5x 64K `AARCH64_RESIDENCY`),
+    // 65,536 resident AArch64 blocks occupy 13 x 2 MiB regions (`26 MiB`) and
+    // reuse evicted slots in-place across all 32,768 evictions (`regions_created
+    // == peak_mapped_bytes / REGION_BYTES`, `13 mmap + 12 munmap = 25 <= 32`
+    // vs `294,912` per-block calls).
     assert!(
-        census.iter().all(|(_, calls, arena)| {
+        census.iter().all(|&(blocks, calls, arena)| {
+            let max_total = if blocks <= 4096 { 2 } else { 32 };
             calls.mprotect == 0
                 && calls.mmap == arena.regions_created
                 && calls.munmap == arena.regions_released
-                && calls.total() <= 16
+                && arena.regions_created <= (arena.peak_mapped_bytes / REGION_BYTES) as u64
+                && calls.total() <= max_total
         }),
         "the arm64 host runner edits host mappings per translated block: {census:?}"
     );
