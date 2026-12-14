@@ -79,8 +79,12 @@ enum Phase {
     /// A seat that has neither loaded nor stopped yet: nothing may be
     /// issued or discharged.
     Vacant,
-    /// A task image was loaded and the guest has not run since.
-    Reloaded,
+    /// A task image was loaded and the guest has not run since. It
+    /// completes at most one parked crossing before the guest runs:
+    /// `discharged` records that one frame commit.
+    Reloaded {
+        discharged: bool,
+    },
     Stopped {
         epoch: StopEpoch,
         issue: Issue,
@@ -118,17 +122,26 @@ pub enum DischargeRefusal {
         receipt: StopEpoch,
         current: Option<StopEpoch>,
     },
+    /// The loaded image already committed one parked crossing's frame; a
+    /// second commit would overwrite that answer before the guest saw it.
+    LoadSpent { receipt: StopEpoch },
 }
 
 impl core::fmt::Display for DischargeRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let Self::Stale { receipt, current } = self;
-        write!(
-            f,
-            "crossing receipt of stop epoch {} is stale (seat stop epoch {:?})",
-            receipt.raw(),
-            current.map(StopEpoch::raw)
-        )
+        match self {
+            Self::Stale { receipt, current } => write!(
+                f,
+                "crossing receipt of stop epoch {} is stale (seat stop epoch {:?})",
+                receipt.raw(),
+                current.map(StopEpoch::raw)
+            ),
+            Self::LoadSpent { receipt } => write!(
+                f,
+                "crossing receipt of stop epoch {} refused: this load already completed its crossing",
+                receipt.raw()
+            ),
+        }
     }
 }
 
@@ -176,7 +189,7 @@ impl<I: IsaLeaf> StopIssuer<I> {
 
     /// A task image was loaded: no stop of this seat is current.
     pub fn publish_load(&mut self, _seal: &I::Seal) {
-        self.phase = Phase::Reloaded;
+        self.phase = Phase::Reloaded { discharged: false };
     }
 
     /// The epoch a receipt would be issued for now. Effect-free.
@@ -187,7 +200,7 @@ impl<I: IsaLeaf> StopIssuer<I> {
                 issue: Issue::Unissued,
             } => Ok(epoch),
             Phase::Stopped { epoch, .. } => Err(IssueRefusal::AlreadyIssued(epoch)),
-            Phase::Vacant | Phase::Reloaded => Err(IssueRefusal::NotStopped),
+            Phase::Vacant | Phase::Reloaded { .. } => Err(IssueRefusal::NotStopped),
         }
     }
 
@@ -213,7 +226,10 @@ impl<I: IsaLeaf> StopIssuer<I> {
     /// Whether `receipt` may be discharged on this seat now. Effect-free.
     pub fn admits(&self, receipt: &CrossingReceipt<I>) -> Result<(), DischargeRefusal> {
         match self.phase {
-            Phase::Reloaded => Ok(()),
+            Phase::Reloaded { discharged: false } => Ok(()),
+            Phase::Reloaded { discharged: true } => Err(DischargeRefusal::LoadSpent {
+                receipt: receipt.epoch,
+            }),
             Phase::Stopped {
                 epoch,
                 issue: Issue::Issued,
@@ -239,12 +255,14 @@ impl<I: IsaLeaf> StopIssuer<I> {
         if let Err(refusal) = self.admits(&receipt) {
             return Err((refusal, receipt));
         }
-        if let Phase::Stopped { epoch, .. } = self.phase {
-            self.phase = Phase::Stopped {
+        self.phase = match self.phase {
+            Phase::Stopped { epoch, .. } => Phase::Stopped {
                 epoch,
                 issue: Issue::Discharged,
-            };
-        }
+            },
+            Phase::Reloaded { .. } => Phase::Reloaded { discharged: true },
+            Phase::Vacant => Phase::Vacant,
+        };
         Ok(receipt.crossing)
     }
 }
@@ -344,6 +362,10 @@ mod tests {
         assert_eq!(stops.admits(&held), Err(stale));
 
         // A retained operation resumes on a loaded, not yet entered, image.
+        // The phase is seat-local: a load admits a receipt retained across
+        // another task's use of the yielded seat. That a receipt was not
+        // held across its own task's re-entry is the per-continuation
+        // grant's to refuse (W4/W5, #4050/#4052), not this seat's.
         stops.publish_load(&SEAL);
         assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
         assert_eq!(stops.discharge(&SEAL, held).ok(), Some(FIRST));
@@ -364,6 +386,7 @@ mod tests {
         assert_eq!(stops.discharge(&SEAL, current).ok(), Some(SECOND));
 
         let spent = stops.admits(&stale).expect_err("one load, one discharge");
+        assert_eq!(spent, DischargeRefusal::LoadSpent { receipt: first });
         assert!(
             spent.to_string().contains("already completed its crossing"),
             "refused for the spent load: {spent}"
