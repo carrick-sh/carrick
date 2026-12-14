@@ -644,8 +644,8 @@
     {
       "family": "personality_reach",
       "crate_name": "carrick-runtime",
-      "ceiling": 34,
-      "reason": "the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (cfg Linux arm64, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "ceiling": 25,
+      "reason": "#3976 widens the target of the existing optional soft host dependency for portable pool tests. The dependency count stays at 25. As before, the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (Linux arm64 and carrier-pool-test-control, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
       "issue": 3816
     },
     {
@@ -693,8 +693,8 @@
     {
       "family": "personality_reach",
       "crate_name": "carrick-softcpu-aarch64-host",
-      "ceiling": 8,
-      "reason": "#3954 (L9a): porting the 4 plain-HostBlockRunner soft A64 integration tests (soft_fork_refusal, soft_pipe_readiness, soft_topology, boot_probe) off run_single_process onto the production executor pool entry run_soft_a64_root adds one Linux-arm64 dev-dependency on carrick-runtime (mirroring carrick-vmm-kvm/Cargo.toml:47-48). No normal dependency or production personality edge is added; this dev-dep retires when #3816 moves the soft A64 carrier seat out of carrick-runtime into a backend crate.",
+      "ceiling": 11,
+      "reason": "#3976 moves the #3954 runtime dev-dependency from Linux arm64 to the four supported host OS targets (8 to 11 personality_reach edges). The same carrier-pool-test-control feature serves all portable tests. Each host must select its own runtime platform feature so a standalone cargo test builds the correct trap and host bridges without feature unification across OSes. No production host dependency changes. #3816 retires this dev-only cohort by moving the soft A64 seat out of carrick-runtime.",
       "issue": 3816
     }
   ]
