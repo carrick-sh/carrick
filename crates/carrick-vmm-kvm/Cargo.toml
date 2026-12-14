@@ -47,6 +47,9 @@ goblin.workspace = true
 carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-linux", "syscall-shim", "test-support", "carrier-pool-test-control"] }
 # cpl0_executor_death reads the exit service's `carrick::exec` events (#3989).
 tracing.workspace = true
+# `cpl0_soft_pool` runs the shared CPL0 pool witnesses on the soft x86 CPU
+# through the same production entry as KVM (#4010).
+carrick-vmm-soft = { path = "../carrick-vmm-soft" }
 
 [dependencies]
 carrick-core-abi = { path = "../carrick-core-abi" }
@@ -105,3 +108,4 @@ zerocopy.workspace = true
 "*" = "kvm"
 cpl0_image_inputs = "host"
 cpl0_shared_entry = "kvm"
+cpl0_soft_pool = "soft-x86"

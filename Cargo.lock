@@ -1348,6 +1348,7 @@ dependencies = [
  "carrick-timer-core",
  "carrick-vfs",
  "carrick-vmm-kvm",
+ "carrick-vmm-soft",
  "carrick-x86",
  "carrick-x86-cpl0-host",
  "carrick-xtask",
