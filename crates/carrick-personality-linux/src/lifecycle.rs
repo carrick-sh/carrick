@@ -679,6 +679,28 @@ impl ThreadBirth<'_, '_> {
     }
 }
 
+/// The record a raw `exit` on a slot retires, read together with its slot
+/// owner's release proof (#3948 L4d). Every field is private so external
+/// crates can neither construct one nor mutate its eligibility flags:
+///
+/// ```compile_fail,E0451
+/// use carrick_personality_linux::lifecycle::ExitRecord;
+/// let _ = ExitRecord {
+///     release: unreachable!(),
+///     identity: unreachable!(),
+///     home: false,
+///     unadopted: true,
+///     needs_host: false,
+///     cancelled: false,
+///     object_operation: false,
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// fn forge_unadopted(mut record: carrick_personality_linux::lifecycle::ExitRecord) {
+///     record.unadopted = true;
+/// }
+/// ```
 pub struct ExitRecord {
     /// The slot owner's proof for this exit (#3948 L4d): it names the exact
     /// record and selects its scheduler release. Only a caller running on
@@ -686,7 +708,7 @@ pub struct ExitRecord {
     release: carrick_sched_core::seat::SlotExitRelease,
     identity: ThreadIdentity,
     home: bool,
-    pub unadopted: bool,
+    unadopted: bool,
     needs_host: bool,
     cancelled: bool,
     object_operation: bool,
@@ -700,13 +722,12 @@ impl ExitRecord {
         slot: carrick_sched_core::SlotId,
     ) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
         let release = zone.exit_release(slot)?;
-        let vacates_home = release.vacates_home();
         let id = release.record().id;
         let record = zone.record(id);
         Ok(Self {
             release,
             identity: record.identity(),
-            home: vacates_home || zone.slot(slot).host_record() == Some(id),
+            home: zone.slot(slot).host_record() == Some(id),
             // No host thread adopts a native-owned execution either (#1100).
             unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
             needs_host: record.needs_host(),

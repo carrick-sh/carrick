@@ -131,7 +131,6 @@ struct Turn<'a> {
     /// Guest-copy waits the policy asked the memory owner for.
     waited: Vec<carrick_core::user_copy::GuestCopyRequest>,
     wakes: u64,
-    adopted: bool,
     fail_release: bool,
     /// The exiting record is released and reborn between the exit's record
     /// read and its release: the proof minted for it is stale.
@@ -163,7 +162,6 @@ impl<'a> Turn<'a> {
             not_yet: None,
             waited: Vec::new(),
             wakes: 0,
-            adopted: false,
             fail_release: false,
             stale_release: false,
             replace_clear_on_wake: false,
@@ -354,9 +352,7 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
             .current
             .ok_or(carrick_sched_core::seat::ExitReleaseRefusal::NoRecord)?;
         assert_eq!(self.process.zone.current_record_ref(SLOT), Some(reference));
-        let mut record = ExitRecord::on(&self.process.zone, SLOT)?;
-        record.unadopted = !self.adopted;
-        Ok(record)
+        ExitRecord::on(&self.process.zone, SLOT)
     }
     fn wake_child_tid(&mut self, mm: EntryMmKey, address: UserVa) -> bool {
         assert_eq!(mm.raw(), self.process.mm);
@@ -675,13 +671,46 @@ pub fn x5_linux_clone_exit() {
                 assert_eq!(a.page.live(), 1);
                 assert_eq!(turn.syscall(220, args), dispatch::CompletionRoute::Served);
                 assert_eq!(turn.words, [7, 7]);
-                turn.enter_child();
-                assert_eq!(turn.context.result(), 0);
-                turn.adopted = true;
+                // A genuinely host-adopted record (generation != 0, not
+                // native-owned) on the slot declines with ExitHostAdopted
+                // before any clear/wake, without mutating ExitRecord.
+                let passes = carrick_sched_core::OwedPasses::new();
+                let child_id = turn.child.as_ref().unwrap().0.id;
+                let adopted_identity = carrick_sched_core::ThreadIdentity {
+                    generation: 1,
+                    ..a.zone.record(child_id).identity()
+                };
+                let adopted_id = a.zone.alloc_record(adopted_identity).unwrap();
+                assert!(
+                    !a.zone.record(adopted_id).is_unadopted_birth()
+                        && !a.zone.record(adopted_id).has_native_execution_owner()
+                );
+                assert!(
+                    a.zone
+                        .requeue_checkpoint_head(SLOT, adopted_id, &passes)
+                        .is_queued()
+                );
+                assert_eq!(a.zone.switch_in(SLOT, &passes), Some(adopted_id));
+                a.zone.install_space(SLOT, a.mm).unwrap();
+                turn.current = Some(a.zone.record_ref(adopted_id));
+                turn.binding.task = EntryTaskKey::from_raw(adopted_identity.tid);
+                turn.binding.thread_generation =
+                    EntryThreadGeneration::from_raw(adopted_identity.serial);
+                turn.binding.generation = SnapshotGeneration::from_raw(1);
                 assert_eq!(turn.syscall(93, [0; 6]), dispatch::CompletionRoute::Forward);
                 assert_eq!(turn.words[1], 7);
                 assert_eq!(turn.wakes, 0);
-                turn.adopted = false;
+                assert_eq!(
+                    a.zone.release_current(
+                        SLOT,
+                        adopted_id,
+                        &carrick_sched_core::BoundedSpin(1024),
+                        &passes
+                    ),
+                    carrick_sched_core::CurrentRelease::Released
+                );
+                turn.enter_child();
+                assert_eq!(turn.context.result(), 0);
                 assert_eq!(turn.syscall(93, [0; 6]), dispatch::CompletionRoute::Served);
                 assert_eq!(turn.words, [7, 0]);
                 assert_eq!(turn.wakes, 1);
