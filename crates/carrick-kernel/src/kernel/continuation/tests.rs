@@ -1851,6 +1851,373 @@ fn host_signal_during_prepared_handoff_stays_hidden_until_enrol() {
         .expect("release peer");
 }
 
+/// #4026 review P0-1: a scheduler-owned wake that lands between the seat
+/// release and the enrolment must not make the root claimable. The reviewer's
+/// schedule: signal publication and its paired generic wake
+/// (`vcpu_loop/signal.rs`) both arrive inside the handoff window, then a free
+/// executor probes the queue. The root becomes claimable only after its
+/// registration is enrolled, and then it holds its ready event.
+#[test]
+fn scheduler_wake_during_prepared_handoff_cannot_expose_the_unenrolled_root() {
+    let fixture = race_fixture(15_155);
+    let peer = start_live_wait_peer(&fixture, 25_155);
+    let token = fixture.registration.wake_token();
+    let root = fixture.context.thread().key();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    let at_clear = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    fixture
+        .scheduler
+        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+    let scheduler = Arc::clone(&fixture.scheduler);
+    let settle = thread::spawn(move || {
+        scheduler.settle_blocked_continuation(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+        )
+    });
+    at_clear.wait();
+    assert!(fixture.scheduler.kernel().post_signal_to_thread_key(
+        fixture.context.task().key(),
+        fixture.context.thread().key(),
+        crate::kernel::LinuxSignal::for_signal_number(10).expect("SIGUSR1"),
+        None,
+    ));
+    assert!(fixture.service.publish_host_signal());
+    let published_event = {
+        let state = fixture.service.inner.state.lock();
+        let entry = &state.entries[&token.continuation()];
+        assert_eq!(entry.state, RegistrationState::Ready);
+        assert!(!entry.enrolment_complete);
+        entry.event.clone().expect("actual signal event")
+    };
+    let running_peer = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("peer takes released executor");
+    assert_eq!(running_peer.thread_key(), peer.thread().key());
+    // The paired generic wake of the signal publication.
+    fixture.scheduler.wake(root).expect("paired generic wake");
+    fixture
+        .scheduler
+        .settle_exited(running_peer)
+        .expect("peer leaves the executor");
+    let early = fixture
+        .scheduler
+        .try_take(&fixture.executor)
+        .expect("probe the queue inside the handoff window")
+        .map(|claim| {
+            (
+                claim.thread_key() == root,
+                fixture.context.thread().blocked_ready_event_for_test(),
+                fixture.service.inner.state.lock().entries[&token.continuation()]
+                    .enrolment_complete,
+            )
+        });
+    assert_eq!(
+        early, None,
+        "an unenrolled continuation must not be claimable (root, ready event, enrolled)"
+    );
+    assert!(
+        matches!(
+            fixture.context.thread().execution_state(),
+            ThreadExecutionState::Blocked { .. }
+        ),
+        "the wake is latched in the registration, never applied to the thread"
+    );
+    release.wait();
+    settle.join().expect("settler").expect("enrolled handoff");
+    assert!(fixture.service.inner.state.lock().entries[&token.continuation()].enrolment_complete);
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(published_event),
+    );
+    let claim = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("the enrolled root is claimable exactly once");
+    assert_eq!(claim.thread_key(), root);
+    assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
+    fixture
+        .scheduler
+        .settle_exited(claim)
+        .expect("release root");
+}
+
+/// #4026 review P0-1, the Runnable arm: a wake latched during switch-out
+/// settles the root Runnable at its successor generation, and a second wake
+/// inside the handoff window must not queue that successor before its
+/// registration is enrolled.
+#[test]
+fn second_wake_during_handoff_cannot_queue_the_unenrolled_runnable_successor() {
+    let fixture = race_fixture(15_156);
+    let token = fixture.registration.wake_token();
+    let root = fixture.context.thread().key();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture.scheduler.wake(root).expect("latched wake");
+    let at_clear = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    fixture
+        .scheduler
+        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+    let scheduler = Arc::clone(&fixture.scheduler);
+    let settle = thread::spawn(move || {
+        scheduler.settle_blocked_continuation(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+        )
+    });
+    at_clear.wait();
+    assert!(matches!(
+        fixture.context.thread().execution_state(),
+        ThreadExecutionState::Runnable { .. }
+    ));
+    assert!(!fixture.service.inner.state.lock().entries[&token.continuation()].enrolment_complete);
+    fixture.scheduler.wake(root).expect("second wake");
+    assert_eq!(
+        fixture.scheduler.queued_len(),
+        0,
+        "the successor is published by its settlement, after enrolment"
+    );
+    assert!(
+        fixture
+            .scheduler
+            .try_take(&fixture.executor)
+            .expect("probe the queue inside the handoff window")
+            .is_none(),
+        "an unenrolled Runnable successor must not be claimable"
+    );
+    release.wait();
+    settle.join().expect("settler").expect("enrolled handoff");
+    let claim = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("the enrolled successor is claimable");
+    assert_eq!(claim.thread_key(), root);
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+    );
+    assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
+    fixture
+        .scheduler
+        .settle_exited(claim)
+        .expect("release root");
+}
+
+/// #4026 review P0-2: the settlement gives its claim up before enrolment, and
+/// the claim was the last drain obligation of a closing queue. The successor a
+/// latched wake already made Runnable must still be published: the handoff
+/// keeps a drain obligation until then, so `close` cannot finish in between.
+#[test]
+fn close_with_a_latched_wake_keeps_the_queue_open_until_the_successor_is_published() {
+    let fixture = race_fixture(15_154);
+    let root = fixture.context.thread().key();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture.scheduler.wake(root).expect("latched wake");
+    fixture.scheduler.close();
+    let result = fixture.scheduler.settle_blocked_continuation(
+        fixture.running,
+        fixture.continuation,
+        fixture.registration,
+    );
+    assert!(
+        result.is_ok(),
+        "the settlement publishes its successor: {result:?}, state {:?}, queued {}",
+        fixture.context.thread().execution_state(),
+        fixture.scheduler.queued_len(),
+    );
+    assert_eq!(
+        fixture.scheduler.queued_len(),
+        1,
+        "the successor has its row"
+    );
+    let claim = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("the successor is claimable while the queue drains");
+    assert_eq!(claim.thread_key(), root);
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+    );
+    fixture
+        .scheduler
+        .settle_exited(claim)
+        .expect("the successor settles and the queue finishes closing");
+    assert_eq!(fixture.scheduler.queued_len(), 0);
+}
+
+/// #4026 review P0-3: the deferred step (a vfork child's activation) runs
+/// only behind a successful enrolment. A registration cancelled inside the
+/// handoff window is already terminal: the step is dropped unrun.
+#[test]
+fn deferred_step_is_dropped_unrun_when_the_registration_is_cancelled_during_handoff() {
+    let (fixture, _futex) = control_quantum_fixture(15_157, ContinuationFamily::FutexWait);
+    let token = fixture.registration.wake_token();
+    let root = fixture.context.thread().key();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    let at_clear = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    fixture
+        .scheduler
+        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+    let scheduler = Arc::clone(&fixture.scheduler);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let dropped = Arc::new(AtomicUsize::new(0));
+    struct CountDrop(Arc<AtomicUsize>);
+    impl Drop for CountDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let step_ran = Arc::clone(&ran);
+    let captured = CountDrop(Arc::clone(&dropped));
+    let settle = thread::spawn(move || {
+        scheduler.settle_blocked_continuation_then(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+            move || {
+                let _captured = &captured;
+                step_ran.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), core::convert::Infallible>(())
+            },
+        )
+    });
+    at_clear.wait();
+    let generation = match fixture.context.thread().execution_state() {
+        ThreadExecutionState::Blocked { generation, .. } => generation,
+        other => panic!("expected blocked handoff, found {other:?}"),
+    };
+    assert!(
+        fixture
+            .scheduler
+            .fail_blocked_exact(
+                root,
+                generation,
+                crate::kernel::objects::ExecutionFailure::SnapshotRestoreFailed,
+            )
+            .expect("terminal owner")
+    );
+    assert!(matches!(
+        fixture.service.inner.state.lock().entries[&token.continuation()].state,
+        RegistrationState::Cancelled(_)
+    ));
+    release.wait();
+    assert!(
+        settle.join().expect("settler").is_ok(),
+        "an already-terminal settlement is not a scheduler failure"
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "no deferred step behind a cancelled enrolment"
+    );
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the step's captured state is dropped exactly once: that is its rollback"
+    );
+    assert!(matches!(
+        fixture.context.thread().execution_state(),
+        ThreadExecutionState::Failed { .. }
+    ));
+    assert_eq!(fixture.scheduler.queued_len(), 0);
+}
+
+/// #4026 review P0-3: a target reaped under the settlement has no enrolment
+/// at all, so the deferred step is dropped unrun there too.
+#[test]
+fn deferred_step_is_dropped_unrun_when_the_target_was_reaped() {
+    #[derive(Debug)]
+    struct ReapOnTransition {
+        kernel: Arc<Kernel>,
+        task: crate::kernel::ids::TaskId,
+        fired: AtomicUsize,
+    }
+    impl crate::kernel::scheduler::SchedulerGenerationObserver for ReapOnTransition {
+        fn transition(
+            &self,
+            _thread: ThreadKey,
+            _predecessor: ExecutionGeneration,
+            _successor: ExecutionGeneration,
+            _kind: crate::kernel::scheduler::SchedulerGenerationTransition,
+        ) -> Result<(), crate::kernel::scheduler::RunQueueError> {
+            self.fired.fetch_add(1, Ordering::SeqCst);
+            assert!(self.kernel.reap_task_record_for_test(self.task));
+            Err(crate::kernel::scheduler::RunQueueError::AuthorityMismatch)
+        }
+    }
+    let fixture = race_fixture(15_158);
+    let token = fixture.registration.wake_token();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    let observer = Arc::new(ReapOnTransition {
+        kernel: Arc::clone(fixture.scheduler.kernel()),
+        task: fixture.context.thread().task_key().id,
+        fired: AtomicUsize::new(0),
+    });
+    fixture
+        .scheduler
+        .install_generation_observer(
+            Arc::clone(&observer) as Arc<dyn crate::kernel::scheduler::SchedulerGenerationObserver>
+        )
+        .expect("install observer");
+    let ran = Arc::new(AtomicUsize::new(0));
+    let step_ran = Arc::clone(&ran);
+    let disposition = fixture
+        .scheduler
+        .settle_blocked_continuation_then(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+            move || {
+                step_ran.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), core::convert::Infallible>(())
+            },
+        )
+        .expect("a reaped target settles; it never fails the executor");
+    assert_eq!(observer.fired.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        disposition,
+        crate::kernel::scheduler::SettlementDisposition::TargetReaped
+    );
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "no deferred step for a target with no enrolment"
+    );
+    assert!(
+        fixture
+            .service
+            .inner
+            .state
+            .lock()
+            .entries
+            .get(&token.continuation())
+            .is_none_or(|entry| !entry.enrolment_complete),
+        "a reaped target's registration is never enrolled"
+    );
+    assert_eq!(fixture.scheduler.queued_len(), 0);
+}
+
 #[test]
 fn failed_post_handoff_enrol_retires_exact_registration_without_late_work() {
     let (fixture, futex) = control_quantum_fixture(15_146, ContinuationFamily::FutexWait);
