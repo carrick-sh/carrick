@@ -133,6 +133,9 @@ struct Turn<'a> {
     wakes: u64,
     adopted: bool,
     fail_release: bool,
+    /// The exiting record is released and reborn between the exit's record
+    /// read and its release: the proof minted for it is stale.
+    stale_release: bool,
     replace_clear_on_wake: bool,
     replaced_clear: bool,
     clears: u64,
@@ -162,6 +165,7 @@ impl<'a> Turn<'a> {
             wakes: 0,
             adopted: false,
             fail_release: false,
+            stale_release: false,
             replace_clear_on_wake: false,
             replaced_clear: false,
             clears: 0,
@@ -380,6 +384,47 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
     ) -> bool {
         assert_eq!(self.current, Some(record));
         assert_eq!(self.words[1], 0, "clear before retirement");
+        if std::mem::take(&mut self.stale_release) {
+            // The thread's record is released at a host boundary and a new
+            // incarnation of the same thread is switched in on the slot.
+            // The slot again runs this binding's thread, but the proof the
+            // exit minted names the earlier incarnation.
+            let zone = &self.process.zone;
+            let passes = carrick_sched_core::OwedPasses::new();
+            let identity = zone.record(record.id).identity();
+            assert_eq!(
+                zone.release_current(
+                    SLOT,
+                    record.id,
+                    &carrick_sched_core::BoundedSpin(1024),
+                    &passes
+                ),
+                carrick_sched_core::CurrentRelease::Released
+            );
+            let again = zone.alloc_record(identity).unwrap();
+            assert!(zone.requeue_preempted(SLOT, again, &passes).is_queued());
+            assert_eq!(zone.switch_in(SLOT, &passes), Some(again));
+            let reborn = zone.record_ref(again);
+            assert_ne!(reborn, record);
+            self.current = Some(reborn);
+            let refused = retirement.retire_current(
+                self.binding,
+                BornInZoneSource { zone, slot: SLOT },
+                again,
+                &passes,
+            );
+            assert!(
+                refused.is_err(),
+                "a proof for an earlier incarnation released the reborn record"
+            );
+            assert_eq!(zone.slot(SLOT).current(), Some(again));
+            assert_eq!(
+                zone.record_ref(again),
+                reborn,
+                "the reborn record is untouched"
+            );
+            return false;
+        }
         if std::mem::take(&mut self.fail_release) {
             // Inject a pending operation after exit_record's earlier snapshot,
             // then use the real scheduler requeue seam with actual exit tokens.
@@ -752,6 +797,82 @@ pub fn x5_clone_on_an_unstamped_carrier_is_eagain() {
             Some((entry.generation(), EntryState::Reserved)),
         );
         assert!(turn.child.is_none(), "x86={x86}: no birth");
+    }
+}
+
+/// #3948 L4d: the exit's release is bound to the proof its slot owner minted
+/// when the exit read its record. If that record is released and a new
+/// incarnation of the same thread runs on the slot before the release, the
+/// real exit policy refuses: nothing is retired, the member stays live, and
+/// a fresh exit (a fresh proof) then retires the reborn record.
+pub fn x5_exit_refuses_a_release_proof_from_an_earlier_incarnation() {
+    for x86 in [false, true] {
+        let a = Process::new(7);
+        let mut turn = Turn::new(&a, x86);
+        let entry = a
+            .page
+            .stock(
+                0,
+                EntryIdentity {
+                    tid: 50,
+                    visible_tid: 7,
+                    thread_serial: 5050,
+                    birth: carrick_core_abi::entry::BirthSerial::of_task(
+                        carrick_sched_core::process::TaskSerial::from_raw_u64(1).unwrap(),
+                    ),
+                    uid_credit: 1,
+                },
+            )
+            .unwrap();
+        a.slots[1].reset_for_host_birth(BlockedMask(0)).unwrap();
+        let args = [FLAGS, 0xdead0000, 0x1000, 0x77770000, 0x1004, 0];
+        assert_eq!(turn.syscall(220, args), dispatch::CompletionRoute::Served);
+        turn.enter_child();
+        let first = turn.current.unwrap();
+        turn.stale_release = true;
+        turn.args = [0; 6];
+        assert!(
+            carrick_personality_linux::lifecycle::invoke(
+                carrick_personality_linux::lifecycle::LifecycleCall::Exit,
+                &mut turn,
+            )
+            .is_none(),
+            "x86={x86}: a stale proof retired the thread"
+        );
+        assert!(!turn.stale_release, "x86={x86}: the release was reached");
+        assert!(turn.handoff.is_none(), "x86={x86}: no handoff receipt");
+        assert_eq!(a.page.live(), 2, "x86={x86}: the member is still live");
+        assert_eq!(
+            a.page.state(entry.index()),
+            Some((entry.generation(), EntryState::Born)),
+            "x86={x86}: no exit admission was committed"
+        );
+        let reborn = turn.current.unwrap();
+        assert_ne!(reborn, first);
+        assert!(a.zone.live(reborn).is_some(), "x86={x86}");
+        // A fresh exit mints a fresh proof for the reborn record.
+        let parent = a
+            .zone
+            .alloc_record(ThreadIdentity {
+                tid: 40,
+                serial: 1000,
+                mm: a.mm,
+                generation: 1,
+                ..a.zone.record(reborn.id).identity()
+            })
+            .unwrap();
+        assert!(
+            a.zone
+                .requeue_preempted(
+                    SlotId::new(1),
+                    parent,
+                    &carrick_sched_core::OwedPasses::new()
+                )
+                .is_queued()
+        );
+        assert_eq!(turn.syscall(93, [0; 6]), dispatch::CompletionRoute::Served);
+        assert!(a.zone.live(reborn).is_none(), "x86={x86}: retired");
+        assert_eq!(a.page.live(), 1, "x86={x86}");
     }
 }
 
