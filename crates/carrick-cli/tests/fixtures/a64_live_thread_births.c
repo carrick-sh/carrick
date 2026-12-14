@@ -8,7 +8,8 @@
  * carrier for thread stock (`CarrierWork { ThreadStock }`). The root then
  * opens the gate, joins every leaf on its cleared tid word and writes "S\n".
  * Expected stdout "S\n", exit 42 (as on Linux). 91 a clone failed, 92 a
- * leaf's gate wait failed, 93 a join failed, 94 the write failed.
+ * leaf's gate wait failed (its errno on stdout as "Ennn"), 93 a join
+ * failed, 94 the write failed.
  *
  * The leaf and join bounds (60 s) outlast the witness's 30 s run bound, so a
  * stalled birth is reported as the stall itself, not as a leaf's timeout.
@@ -69,12 +70,22 @@ static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
 static volatile u32 leaf_tidwords[LEAVES] = { 1 };
 static volatile u32 gate;
 
+/* Name a failed call on stdout before its exit: "E" and its errno in
+ * three digits, so a stalled exit still reports why it began. */
+static void report_errno(i64 r) {
+    u64 e = (u64)(-r);
+    char line[5] = { 'E', (char)('0' + (e / 100) % 10), (char)('0' + (e / 10) % 10),
+                     (char)('0' + e % 10), '\n' };
+    sys3(64, 1, (u64)line, sizeof(line));
+}
+
 static __attribute__((noreturn, used)) void leaf_entry(void) {
     struct timespec bound = { 60, 0 };
     while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) == 0) {
         /* futex(&gate, FUTEX_WAIT_PRIVATE, 0, &bound) */
         i64 r = sys4(98, (u64)&gate, 128, 0, (u64)&bound);
         if (r != 0 && r != -11 && r != -4) {
+            report_errno(r);
             exit_group(92);
         }
     }
