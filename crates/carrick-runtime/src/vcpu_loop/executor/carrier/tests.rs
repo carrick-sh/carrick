@@ -231,10 +231,13 @@ struct ProbeSeat {
 }
 
 /// An idle peer's verdict a loaded stop of the probe seat is served as.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum ProbeLoaded {
     Unsupported,
     Service,
+    /// A root exit settled by its production constructor
+    /// ([`IdleRootExit::settle`]) before the task was loaded.
+    RootExit(IdleRootExit),
 }
 
 /// What an idle entry of the probe seat stopped on.
@@ -501,6 +504,7 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
                     Some(ProbeLoaded::Service) => Ok(ServicedStop::Service(Box::new(ProbeNative(
                         Arc::clone(&lane.seat().log),
                     )))),
+                    Some(ProbeLoaded::RootExit(exit)) => Ok(ServicedStop::RootExit(exit)),
                     None => no_guest(),
                 };
             }
@@ -997,10 +1001,7 @@ fn zone_seat_idle_service_is_finished_by_the_pool_with_the_schedulers_kernel() {
 /// seat. Each idle-only verdict is refused on its own (#4070).
 #[test]
 fn loaded_stop_served_as_an_idle_peer_verdict_is_refused() {
-    for (pid, verdict) in [
-        (41_731, ProbeLoaded::Unsupported),
-        (41_732, ProbeLoaded::Service),
-    ] {
+    for (pid, verdict) in [(41_731, "Unsupported"), (41_732, "Service")] {
         let mut probe = probe(pid);
         load(&mut probe);
         let Probe {
@@ -1010,7 +1011,10 @@ fn loaded_stop_served_as_an_idle_peer_verdict_is_refused() {
             _completed: completed,
             ..
         } = probe;
-        executor.lane.seat_mut().loaded = Some(verdict);
+        executor.lane.seat_mut().loaded = Some(match verdict {
+            "Unsupported" => ProbeLoaded::Unsupported,
+            _ => ProbeLoaded::Service,
+        });
         taken(&log);
         let scheduler = Arc::clone(&executor.lane.scheduler);
         let no_descendant = |_, _| -> Result<(), TrapError> { no_guest() };
@@ -1046,6 +1050,88 @@ fn loaded_stop_served_as_an_idle_peer_verdict_is_refused() {
             "{verdict:?}: the run completes with the refusal"
         );
     }
+}
+
+/// A loaded stop served as a settled root exit is refused through the
+/// executor's production boundary (`run_until_boundary`), like the other
+/// idle-only verdicts (#4073 review P0-1). The exit is built by its only
+/// constructor, [`IdleRootExit::settle`], on the zone slot the seat leases;
+/// the loaded seat must neither resume nor hand the terminal on. The
+/// boundary is fatal, the task stays loaded on the seat, the run completes
+/// with the refusal, and the exiting task owes no terminal.
+///
+/// The settlement's own effects (the slot's installed space retired, the
+/// vCPU left on the maintenance root) are the constructor's, and production
+/// builds the value only under `StopSeat::Idle` (`soft_a64.rs` and
+/// `backend.rs`). The projection protects what follows the verdict: the
+/// resume, the terminal hand-off and the idle slot's admission.
+#[test]
+fn loaded_stop_served_as_a_settled_root_exit_is_refused() {
+    test_zone!(zone, slot);
+    let mut probe = probe(41_733);
+    let status = carrick_sched_core::process::TerminationStatus::signaled(9, false);
+    // EL1 installed the exiting space on the slot, then crossed; the host
+    // settles the crossing with the production constructor.
+    zone.occupancy
+        .install(
+            carrick_sched_core::ExecutionSlot::zone(slot),
+            probe.context.shared().mm().id().address_space(),
+        )
+        .unwrap();
+    let exit = crate::host_globals_tests::with_test_zone(zone, || {
+        IdleRootExit::settle(slot, status, exit_binding(&probe.context), || Ok(()))
+    })
+    .expect("the production settlement");
+    load(&mut probe);
+    let Probe {
+        mut executor,
+        lease,
+        log,
+        context,
+        _completed: completed,
+        ..
+    } = probe;
+    executor.lane.seat_mut().loaded = Some(ProbeLoaded::RootExit(exit));
+    taken(&log);
+    let scheduler = Arc::clone(&executor.lane.scheduler);
+    let no_descendant = |_, _| -> Result<(), TrapError> { no_guest() };
+    let mut submission = ExecutorSubmissionContext {
+        scheduler: &scheduler,
+        registration: None,
+        publish_test_descendant: &no_descendant,
+        current: None,
+        authority: super::super::ExecutionLeaseAuthoritySlot::new(Some(lease)),
+        exec_replacement: None,
+    };
+    let exit = executor.run_until_boundary(&AtomicBool::new(false), &mut submission);
+    let refusal = match exit {
+        Err(TrapError::Hypervisor(refusal)) => refusal,
+        Err(other) => panic!("a root exit was refused as another error: {other}"),
+        Ok(exit) => panic!("a loaded seat accepted a settled root exit as {exit:?}"),
+    };
+    assert_eq!(refusal, "a loaded stop yielded an idle peer's verdict");
+    assert_eq!(
+        taken(&log),
+        [Event::LoadedEntered],
+        "the task was entered once and nothing was finished"
+    );
+    assert_eq!(
+        executor.lane.loaded_task(),
+        Some(TASK),
+        "the refusal leaves the task loaded"
+    );
+    assert!(
+        completed
+            .try_recv()
+            .is_ok_and(|done| done.is_err_and(|error| error.contains(&refusal))),
+        "the run completes with the refusal"
+    );
+    let key = context.thread().key();
+    assert_eq!(
+        context.task().take_native_root_exit_for(key),
+        None,
+        "the refused root exit hands no terminal on"
+    );
 }
 
 /// An idle stop served as a loaded seat's exit is refused through the pool's
