@@ -6743,3 +6743,163 @@ fn chaining_off_drops_once_and_stays_off_for_toggle_and_epoch_saturation() {
     assert_eq!(sat.cpu().links_written_count(), written_at_sat);
     assert_eq!(sat.cpu().chained_block_count(), chained_at_sat);
 }
+
+/// #3863 slice 4: direct `CALL rel32` pushes its return word onto the per-mode
+/// RAS and matching `RET` / `RET imm16` chains through it inside translated
+/// code, preserving exact architectural state, flags, and retired counts.
+#[test]
+fn ret_ras_direct_call_and_ret_imm16_chain_through_ras() {
+    #[rustfmt::skip]
+    let prog: [u8; 35] = [
+        0xe8, 0x10, 0x00, 0x00, 0x00, // 0x00: call +0x15
+        0x48, 0x83, 0xec, 0x10,       // 0x05: sub rsp, 16
+        0xe8, 0x0e, 0x00, 0x00, 0x00, // 0x09: call +0x1c
+        0x48, 0xff, 0xc9,             // 0x0e: dec rcx
+        0x75, 0xed,                   // 0x11: jnz 0x00
+        0xe6, 0x80,                   // 0x13: out 0x80, al
+        0x48, 0x83, 0xc0, 0x03,       // 0x15: add rax, 3
+        0xc3,                         // 0x19: ret
+        0x90, 0x90,                   // 0x1a: pad
+        0x48, 0x83, 0xc2, 0x05,       // 0x1c: add rdx, 5
+        0xc2, 0x10, 0x00,             // 0x20: ret 16
+    ];
+    const ITERS: u64 = 64;
+    let mut ref_state = None;
+    for jit in [false, true] {
+        let (mut machine, _, _) = setup_apic_machine(0, &prog);
+        machine.cpu_mut().set_jit_chaining(jit);
+        let init_rsp = machine.context().gpr[reg::RSP];
+        machine.context_mut().gpr[reg::RCX] = ITERS;
+        let mut total_blocks = 0u64;
+        loop {
+            let l = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            total_blocks += l.blocks;
+            if let Some(SoftMachineExit::IoOut { port: 0x80, .. }) = l.exit {
+                break;
+            }
+            assert!(l.exit.is_none(), "unexpected exit: {:?}", l.exit);
+        }
+        assert_eq!(machine.context().gpr[reg::RAX], 3 * ITERS);
+        assert_eq!(machine.context().gpr[reg::RDX], 5 * ITERS);
+        assert_eq!(machine.context().gpr[reg::RSP], init_rsp);
+        assert_eq!(machine.context().gpr[reg::RCX], 0);
+        let snap = (
+            machine.context().gpr,
+            machine.context().rip,
+            machine.context().rflags,
+            total_blocks,
+        );
+        if let Some(expected) = ref_state {
+            assert_eq!(snap, expected, "jit=true must match jit=false exactly");
+            let cpu = machine.cpu();
+            assert!(
+                cpu.ras_hit_count() >= 2 * (ITERS - 2),
+                "expected warm RAS hits on RET and RET imm16, got ras_hits={} cflow_returns={}",
+                cpu.ras_hit_count(),
+                cpu.cflow_return_count()
+            );
+            assert!(
+                cpu.cflow_return_count() <= 4,
+                "expected near-zero resolver returns, got {}",
+                cpu.cflow_return_count()
+            );
+        } else {
+            ref_state = Some(snap);
+        }
+    }
+}
+
+/// #3863 slice 4: an unbalanced `PUSH target; RET` misses the RAS and populates
+/// the shared 16-bit `TargetTable`; warm returns hit the table, and two targets
+/// colliding at the same low 16 bits (`VA & 0xffff`) both execute accurately.
+#[test]
+fn ret_ras_table_hit_on_pushed_return_and_16bit_collision() {
+    const T1: u64 = CODE_VA + 0x1_0000;
+    const T2: u64 = CODE_VA + 0x2_0000;
+    assert_eq!(T1 & 0xffff, T2 & 0xffff);
+    #[rustfmt::skip]
+    let dispatch: [u8; 13] = [
+        0x48, 0xff, 0xc9, // dec rcx
+        0x74, 0x06,       // jz 0x0b
+        0x41, 0x50,       // push r8
+        0xc3,             // ret
+        0x90, 0x90, 0x90,
+        0xe6, 0x80,       // out 0x80, al
+    ];
+    let mk_target = |delta: u32, target_va: u64| -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(&[0x48, 0x05]);
+        v.extend_from_slice(&delta.to_le_bytes());
+        let next_va = target_va + v.len() as u64 + 5;
+        let rel = (CODE_VA as i64 - next_va as i64) as i32;
+        v.push(0xe9);
+        v.extend_from_slice(&rel.to_le_bytes());
+        v
+    };
+
+    let (mut machine, _, _) = setup_apic_machine(0, &dispatch);
+    let t1_code = mk_target(0x11, T1);
+    let t2_code = mk_target(0x100, T2);
+    let perms = Perms {
+        writable: true,
+        user: true,
+        executable: true,
+    };
+    let f1 = machine.mem_mut().map_page(T1, perms);
+    let f2 = machine.mem_mut().map_page(T2, perms);
+    machine.mem_mut().write_gpa(f1.raw(), &t1_code);
+    machine.mem_mut().write_gpa(f2.raw(), &t2_code);
+
+    machine.context_mut().gpr[reg::R8] = T1;
+    machine.context_mut().gpr[reg::RCX] = 41;
+    loop {
+        let l = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        if matches!(l.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+            break;
+        }
+    }
+    assert_eq!(machine.context().gpr[reg::RAX], 40 * 0x11);
+    assert!(
+        machine.cpu().chain_work().table_hits() >= 30,
+        "unbalanced push+ret must warm and hit TargetTable, got table_hits={}",
+        machine.cpu().chain_work().table_hits()
+    );
+
+    machine.context_mut().rip = CODE_VA;
+    machine.context_mut().gpr[reg::R8] = T2;
+    machine.context_mut().gpr[reg::RCX] = 21;
+    loop {
+        let l = machine
+            .running()
+            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+            .unwrap();
+        if matches!(l.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+            break;
+        }
+    }
+    assert_eq!(machine.context().gpr[reg::RAX], 40 * 0x11 + 20 * 0x100);
+}
+
+/// #3863 slice 4: CET shadow stacks are not advertised by the soft x86 CPU
+/// profile (`CPUID.(7,0):ECX[7] == 0`); any future profile enabling CET must
+/// revisit inline `RET`.
+#[test]
+fn ret_ras_cet_shadow_stack_is_not_advertised() {
+    use carrick_softcpu_x86::CpuidAuthority;
+    for view in [
+        carrick_softcpu_x86::GuestCpuidView::default(),
+        carrick_softcpu_x86::GuestCpuidView::x86_64_v3(),
+    ] {
+        assert_eq!(
+            view.cpuid(7, 0).ecx & (1 << 7),
+            0,
+            "soft x86 profile must keep CPUID.(7,0):ECX[7] (CET_SS) clear"
+        );
+    }
+}
