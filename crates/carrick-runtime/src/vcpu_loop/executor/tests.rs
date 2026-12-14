@@ -7404,6 +7404,74 @@ fn vfork_continuation_enrollment_failure_releases_job_reservation() {
     assert!(fixture.child_threads.is_empty());
 }
 
+/// #4026 review P0-3, on the production pool: the parent's registration is
+/// cancelled inside the seat handoff window (the process is exiting). Its
+/// enrolment finds the wait already terminal, so the prepared child
+/// activation is dropped unrun: the child is never published, its job
+/// reservation is released, and no registration stays live.
+#[test]
+fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun() {
+    let mut fixture = VforkTestFixture::new(14_511, 24_511);
+    let continuation = fixture.make_continuation();
+    let activation = fixture.make_activation(None);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let activated_in_hook = Arc::clone(&activated);
+    let _guard =
+        super::PreparedVforkChildActivation::set_test_hook(fixture.child.task(), move || {
+            activated_in_hook.fetch_add(1, Ordering::SeqCst);
+        });
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    fixture
+        .parent_binding
+        .notify_on_terminal_settlement(terminal_tx);
+    fixture
+        .parent_binding
+        .block_with_vfork_continuation(continuation, activation);
+    assert_eq!(
+        fixture.runtime_directory.live_job_group_count(),
+        1,
+        "the prepared activation holds the child's job reservation"
+    );
+
+    let pool = start_pool(
+        Arc::clone(&fixture.scheduler),
+        Arc::clone(&fixture.factory),
+        1,
+    );
+    pool.control.wait_service.cancel_next_enroll_for_test(
+        carrick_kernel::kernel::continuation::CancellationCause::ProcessExit,
+    );
+    let control = Arc::clone(&pool.control);
+    let parent_auth = fixture.parent_authority.take().unwrap();
+    parent_auth
+        .publish(&fixture.scheduler, Arc::clone(fixture.parent.thread()))
+        .unwrap();
+    drop(parent_auth);
+
+    let _ = pool.shutdown();
+
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        0,
+        "a cancelled enrolment must not activate the vfork child"
+    );
+    assert_eq!(control.wait_service.live_registration_count_for_test(), 0);
+    assert_eq!(
+        fixture.runtime_directory.live_job_group_count(),
+        0,
+        "the dropped activation released the child's job reservation"
+    );
+    assert_eq!(fixture.runtime_directory.live_process_job_count(), 0);
+    assert!(
+        fixture.child_threads.is_empty(),
+        "the child was never published"
+    );
+    assert!(
+        terminal_rx.try_iter().count() <= 1,
+        "the parent settles terminally at most once"
+    );
+}
+
 #[test]
 fn vfork_child_activation_runs_only_after_parent_registration_enrols() {
     let mut fixture = VforkTestFixture::new(14_509, 24_509);
