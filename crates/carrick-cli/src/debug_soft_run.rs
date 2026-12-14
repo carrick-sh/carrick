@@ -223,25 +223,17 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
     };
     let elf_bytes = std::fs::read(command.host_executable(options.rootfs))
         .with_context(|| format!("read {}", command.executable))?;
-    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
-        elf_bytes: &elf_bytes,
-        executable_path: &command.executable,
-        argv: command
-            .argv
-            .iter()
-            .map(|arg| arg.as_bytes().to_vec())
-            .collect(),
-        envp: options
-            .env
-            .iter()
-            .map(|entry| entry.as_bytes().to_vec())
-            .collect(),
-        rootfs_dir: Some(options.rootfs),
-        upper_dir: options.upper,
-        workdir: options.workdir,
-        el1_elf_override: Some(&el1_elf),
-        max_syscalls: options.max_syscalls,
-    };
+    let config = build_soft_run_config(
+        &elf_bytes,
+        &command.executable,
+        &command.argv,
+        options.rootfs,
+        options.upper,
+        options.workdir,
+        &el1_elf,
+        options.env,
+        options.max_syscalls,
+    );
     let mut summary = SoftRunSummary {
         executable: command.executable.clone(),
         argv: command.argv.clone(),
@@ -431,4 +423,57 @@ fn summary_line(summary: &SoftRunSummary) -> String {
         summary.runner_refused,
         enosys.join(", ")
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_soft_run_config<'a>(
+    elf_bytes: &'a [u8],
+    executable_path: &'a str,
+    argv: &'a [String],
+    rootfs: &'a Path,
+    upper: Option<&'a Path>,
+    workdir: Option<&'a str>,
+    el1_elf: &'a [u8],
+    env: &'a [String],
+    max_syscalls: usize,
+) -> carrick_softcpu_aarch64_host::SoftSingleProcessConfig<'a> {
+    carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes,
+        executable_path,
+        argv: argv.iter().map(|arg| arg.as_bytes().to_vec()).collect(),
+        envp: env.iter().map(|entry| entry.as_bytes().to_vec()).collect(),
+        rootfs_dir: Some(rootfs),
+        upper_dir: upper,
+        workdir,
+        el1_elf_override: Some(el1_elf),
+        max_syscalls,
+        stdio: carrick_spec::StdioMode::Inherit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_run_config_uses_inherited_stdio() {
+        let argv = vec!["/bin/echo".to_owned(), "hi".to_owned()];
+        let rootfs = Path::new("/tmp");
+        let cfg = build_soft_run_config(
+            b"elf",
+            "/bin/echo",
+            &argv,
+            rootfs,
+            None,
+            None,
+            b"el1",
+            &[],
+            4096,
+        );
+        assert_eq!(
+            cfg.stdio,
+            carrick_spec::StdioMode::Inherit,
+            "carrick debug soft-run must inherit stdio so stdout/stderr stream live"
+        );
+    }
 }
