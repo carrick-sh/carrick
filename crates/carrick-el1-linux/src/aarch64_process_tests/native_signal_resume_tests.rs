@@ -3903,3 +3903,162 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     assert_eq!(counters.served[134].load(Ordering::Relaxed), 1);
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
 }
+
+/// #4078 C1 (review P1-1): enabling `TrapFrame::rerun_after_owed_work` also
+/// lets ARM `Family::Unported` declines (`io_setup`, nr 0, not in the ARM
+/// ring-first allowlist) rewind onto `svc #0` with `refused == 0` while
+/// `pending_host_work` is armed, then settle to `-ENOSYS` counted once on
+/// rerun after host work settles. Under M3 (`rerun_after_owed_work` -> false,
+/// matching `main`), step 1 immediately returns `-ENOSYS` with `refused == 1`.
+#[test]
+fn arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_on_rerun() {
+    const SYS_IO_SETUP: u64 = 0;
+    const SVC_PC: u64 = 0x40_9004;
+    const AFTER_SVC_PC: u64 = 0x40_9008;
+    const ARG0: u64 = 0xfeed_face_0000_1234;
+    const ENOSYS_RET: u64 = carrick_abi::LINUX_ENOSYS.guest_retval() as u64;
+
+    let mut env = new_live_position_fixture();
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+
+    // Step 1: `io_setup` (Unported, not allowed) arrives while
+    // `pending_host_work` is armed -> rewind onto `svc #0`, preserve `x0`,
+    // publish `ServedBoundary::Completed`, and count zero refusals/forwards.
+    env.fixture.task.linux.mark_pending_host_work();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: AFTER_SVC_PC,
+        slot: u64::from(env.fixture.slot.raw()),
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    frame.x[0] = ARG0;
+    frame.x[8] = SYS_IO_SETUP;
+
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(
+        action,
+        carrick_el1_abi::Action::ServedWithWork,
+        "Unported io_setup under pending_host_work must settle owed work via ServedWithWork"
+    );
+    assert_eq!(
+        frame.elr, SVC_PC,
+        "Unported io_setup under pending_host_work must rewind ELR onto svc #0"
+    );
+    assert_eq!(
+        frame.syscall_position.get(),
+        Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+    );
+    assert_eq!(
+        frame.x[0], ARG0,
+        "declined Unported call must preserve x0 unchanged until rerun"
+    );
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed)
+    );
+    assert_eq!(
+        counters.refused[0].load(Ordering::Relaxed),
+        0,
+        "rewound Unported decline must not count ENOSYS before rerun"
+    );
+    assert_eq!(counters.forwarded[0].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.served[0].load(Ordering::Relaxed), 0);
+
+    // Step 2: settle owed host work and re-enter the same `io_setup` SVC ->
+    // now completes with `-ENOSYS` counted exactly once.
+    env.fixture
+        .task
+        .linux
+        .take_host_work_doorbell()
+        .unwrap()
+        .settled();
+    frame.elr = AFTER_SVC_PC;
+    frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let rerun_route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let rerun_action = crate::dispatch::resolve_arm_process_route(
+        rerun_route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(rerun_action, carrick_el1_abi::Action::ServedWithWork);
+    assert_eq!(frame.elr, AFTER_SVC_PC);
+    assert_eq!(
+        frame.x[0], ENOSYS_RET,
+        "settled rerun of Unported io_setup must return -ENOSYS"
+    );
+    assert_eq!(
+        counters.refused[0].load(Ordering::Relaxed),
+        1,
+        "settled rerun must count io_setup ENOSYS exactly once"
+    );
+    assert_eq!(counters.forwarded[0].load(Ordering::Relaxed), 0);
+}

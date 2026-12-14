@@ -198,6 +198,13 @@ if ! cargo test --locked -p carrick-el1-linux --lib \
     tail -n 30 "$out/baseline-el1.log" >&2
     exit 2
 fi
+if ! cargo test --locked -p carrick-el1-linux --lib \
+    arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_on_rerun \
+    -- --nocapture > "$out/baseline-el1-unported.log" 2>&1; then
+    echo "baseline el1 unported witness FAILED (see $out/baseline-el1-unported.log)" >&2
+    tail -n 30 "$out/baseline-el1-unported.log" >&2
+    exit 2
+fi
 soft_zone_bin=""
 if [ "$is_linux_arm64" -eq 1 ]; then
     soft_zone_bin=$(build_soft_zone_bin "$out/baseline-soft-build.log") || exit 2
@@ -248,6 +255,21 @@ for m in "${mutants[@]}"; do
         else
             echo "$m el1: SURVIVED or build error (exit $rc)"
             tail -n 20 "$out/$m-el1.log"
+            status=1
+        fi
+    fi
+
+    if [ "$m" = "M3" ]; then
+        cargo test --locked -p carrick-el1-linux --lib \
+            arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_on_rerun \
+            -- --nocapture > "$out/$m-el1-unported.log" 2>&1
+        rc=$?
+        if [ "$rc" -eq 101 ]; then
+            echo "$m el1-unported: KILLED (exit $rc)"
+            grep -E 'panicked at|assertion|left:|right:' "$out/$m-el1-unported.log" | head -n 4 || true
+        else
+            echo "$m el1-unported: SURVIVED or build error (exit $rc)"
+            tail -n 20 "$out/$m-el1-unported.log"
             status=1
         fi
     fi
