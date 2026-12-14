@@ -3587,10 +3587,11 @@ fn drive_root_pool<X: PoolExecutor>(
     // the published image restores.
     carrier.as_mut().ok_or_else(no_root)?.start_zone()?;
     root_driver_stage!(stop, ZoneStarted);
+    let budget = config.max_syscalls.max(1);
     let capabilities = carrier
         .as_ref()
         .ok_or_else(no_root)?
-        .dispatch_capabilities(config.max_syscalls)?;
+        .dispatch_capabilities(budget)?;
     let SoftRootView {
         engine,
         context: root,
@@ -3617,7 +3618,6 @@ fn drive_root_pool<X: PoolExecutor>(
     );
     #[cfg(test)]
     let shared = (shared.0, shared.1, shared.2, idle_observations);
-    let budget = config.max_syscalls;
     let futex = Arc::new(carrick_thread::thread::FutexTable::new());
     let pool = assemble_carrier_root_pool::<SoftA64Seat<X>, SoftA64TaskBinding>(
         root,

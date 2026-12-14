@@ -3,7 +3,7 @@
 # the production-entry witness
 # `soft_zone.rs::soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root`.
 #
-#   M1: soft AArch64 `publish_soft_host_signals` stops marking
+#   M1: soft AArch64 `entering_loaded` stops marking
 #       `pending_host_work` when `entry_action` returns
 #       `MarkPendingHostWorkAndEnter`. The one-shot pump kick lands during the
 #       forced odd `zone_record` seqlock window, the guest keeps spinning in
@@ -12,11 +12,11 @@
 #
 # Runs on Linux arm64 only (the soft-a64-dispatch workflow's host). Finds the
 # production EL1 ELF built by the workflow unless CARRICK_A64_ELF is set.
-# Refuses a dirty tree and restores `runner.rs` on exit.
+# Refuses a dirty tree and restores `soft_a64.rs` on exit.
 set -euo pipefail
 repo=$(git rev-parse --show-toplevel)
 cd "$repo"
-runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
+runner=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
 
@@ -47,14 +47,11 @@ replace() {
     FROM=$1 TO=$2 perl -0pi -e 's/\Q$ENV{FROM}\E/$ENV{TO}/' "$3"
 }
 
-soft_mark_block='    if external_signals.entry_action(
-        target,
-        context.thread().registry_id(),
-        host_signal.as_ref(),
-    ) == carrick_kernel::signal_ingress_producer::HostSignalEntryAction::MarkPendingHostWorkAndEnter
-    {
-        carrick_el1_abi::mark_pending_host_work(SOFT_ZONE_SLOT.index());
-    }
+soft_mark_block='        if ingress.entry_action(&self.external_signals)
+            == HostSignalEntryAction::MarkPendingHostWorkAndEnter
+        {
+            carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+        }
 '
 
 run() {

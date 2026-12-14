@@ -1570,29 +1570,18 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 /// `FUTEX_WAKE_PRIVATE` (`ReturnVenue::InZone`, zero host exits unless
 /// `pending_host_work` is set or kicked). When the one-shot pump kick lands
 /// while `ThreadControlSlot::bind_zone_record`'s seqlock is odd (`zone_record()`
-/// returns `None`), `publish_soft_host_signals` must mark `pending_host_work`
+/// returns `None`), `publish_ingress` must mark `pending_host_work`
 /// on `SOFT_ZONE_SLOT` so the very next ring syscall forwards to host dispatch
 /// (`DispatchOutcome::ZoneFutexWoken`), publishes the pending `SIGTERM`, runs the
 /// guest's handler (writing `T`), and exits 0.
 ///
-/// The hook forces the odd window on every publish boundary while armed
-/// (pre-entry, idle exit and syscall completion: `SoftSignalPublishSite`),
-/// so no publish can take the SIGTERM with the record bound before an entry
-/// boundary has published it inside the window. It counts the entry boundary
-/// (pre-entry or idle exit) whose window sees the SIGTERM pending. #3704's
-/// version left the syscall-completion publish unhooked; a population of 20
-/// runs under load showed that site carrying the SIGTERM in 11 (run
-/// 47722286898), with the record bound, so the window fired 0 times (#3728).
-/// A completion-site window alone is not the claim: the loop's next
-/// pre-entry publish would deliver the signal with or without the mark, so
-/// the hit must be an entry boundary, after which the guest re-enters the
-/// ring with nothing but `pending_host_work` to bring it back.
+/// The pool publishes at the loaded entry boundary, including the entry
+/// following a forwarded syscall. Force the odd window around both the
+/// target lookup and publication. A hit must carry a pending signal at
+/// this boundary and leave it pending throughout the window (#3728).
 ///
-/// Red when the `MarkPendingHostWorkAndEnter` block in
-/// `crates/carrick-softcpu-aarch64-host/src/runner.rs::publish_soft_host_signals`
-/// is removed: the one-shot kick is already spent, `FUTEX_WAKE_PRIVATE` keeps
-/// returning `Action::Served` in ring without exiting to the host, and the
-/// guest exhausts its block budget instead of delivering `SIGTERM`.
+/// Removing the pending-work mark from `SoftA64ExitService::entering_loaded`
+/// spends the one-shot kick and leaves the guest spinning in the ring.
 #[test]
 #[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
 fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root() {
@@ -1745,14 +1734,8 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             },
         )
         .with_signal_hook(move |site, ctx, publish| {
-            // Every publish boundary (pre-entry, idle exit, syscall
-            // completion) passes through here. While armed, each one a native
-            // signal owner reaches runs inside a forced odd window: there
-            // `zone_record()` is `None`, the producer has no ring target and
-            // cannot take the SIGTERM, so it stays pending however and
-            // whenever it lands, until an entry boundary (pre-entry or idle
-            // exit) publishes it inside the window. That window is the hit;
-            // it disarms the hook (#3728).
+            // Keep forcing the odd window until the signal is present
+            // during publication, even if it arrives after hook entry.
             let control = ctx.thread().control_slot();
             if !arm_in_hook.load(Ordering::Acquire) {
                 return publish();
@@ -1779,7 +1762,7 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             let result = control.with_zone_record_seqlock_odd_for_test(|| {
                 assert!(
                     control.zone_record().is_none(),
-                    "odd seqlock must hide zone_record during publish_soft_host_signals"
+                    "odd seqlock must hide zone_record during publish_ingress"
                 );
                 let pending_in_window = carrick_signal_linux::has_process_pending();
                 let result = publish();

@@ -3739,6 +3739,12 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
     let prod_entry = "run_soft_a64_root";
 
     let specs: &[(&str, &str, &[&str])] = &[
+        ("common/mod.rs", "run_pool", &[]),
+        (
+            "soft_zone.rs",
+            "soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root",
+            &[],
+        ),
         ("soft_fork_refusal.rs", "run_rootfs", &[]),
         (
             "soft_pipe_readiness.rs",
@@ -3764,16 +3770,17 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
         ),
     ];
 
-    for file in [
-        "boot_probe.rs",
-        "soft_zone.rs",
-        "soft_high_va.rs",
-        "soft_dispatch_witness.rs",
-        "../src/runner.rs",
+    for (file, setup_sites) in [
+        ("boot_probe.rs", 1),
+        ("soft_zone.rs", 3),
+        ("soft_high_va.rs", 1),
+        ("soft_dispatch_witness.rs", 26),
+        ("../src/runner.rs", 0),
     ] {
         let src = std::fs::read_to_string(tests_dir.join(file)).unwrap();
-        for token in lex_rust_code_tokens(&src) {
-            if let L9aCodeTokenKind::Ident(name) = token.kind {
+        let tokens = lex_rust_code_tokens(&src);
+        for token in &tokens {
+            if let L9aCodeTokenKind::Ident(name) = &token.kind {
                 assert!(
                     !name.starts_with(legacy_root)
                         && name != "SoftRootLane"
@@ -3783,6 +3790,17 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
                 );
             }
         }
+        let calls = tokens
+            .windows(2)
+            .filter(|pair| {
+                matches!(&pair[0].kind, L9aCodeTokenKind::Ident(name) if name == "run_pool")
+                    && matches!(pair[1].kind, L9aCodeTokenKind::LParen)
+            })
+            .count();
+        assert!(
+            calls >= setup_sites,
+            "{file} lost a pool setup site ({calls} of {setup_sites})"
+        );
     }
 
     for &(file, helper_fn, site_fns) in specs {

@@ -53,7 +53,7 @@ soft-a64-test-support = ["dep:carrick-softcpu-aarch64-host"]
 # features, so the only way to pull in carrick-vmm-hvf is via `platform-macos`.
 platform-macos = ["dep:carrick-vmm-hvf", "dep:carrick-host-bsd"]
 # On Linux arm64 `dep:carrick-softcpu-aarch64-host` is the soft A64 carrier
-# seat (#3631); its arch-scoped table below keeps it off x86_64 builds.
+# seat (#3631). The portable test feature also builds the seat on other hosts.
 platform-linux = ["dep:carrick-vmm-kvm", "dep:carrick-vmm-soft", "dep:carrick-x86", "dep:carrick-x86-cpl0-host", "dep:carrick-softcpu-aarch64-host"]
 # FreeBSD/bhyve backend (scaffolding; aarch64 FreeBSD host needed for L2).
 # Mirrors platform-linux.
