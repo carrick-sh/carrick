@@ -207,32 +207,185 @@ fn host_readiness_capture_has_no_guest_syscall_number() {
     );
 }
 
+/// The id of a real blocked continuation of a fresh task: the kernel alone
+/// mints continuation ids, one per park.
+fn parked_continuation_id(pid: i32, marker: u64) -> ContinuationId {
+    use carrick_kernel::kernel::continuation::BlockedContinuation;
+    use carrick_kernel::kernel::continuation::test_support::{capture, publish};
+    let (_kernel, context) = bootstrap(pid);
+    let generation = publish(&context, marker);
+    BlockedContinuation::from_dispatch_outcome(fd_wait(), capture(&context, generation))
+        .expect("a parked fd wait")
+        .id()
+}
+
+fn readiness_forward(frame: u64) -> RetainedForward<u64, ()> {
+    RetainedForward {
+        frame,
+        request: ForwardRequest::HostReadiness(()),
+    }
+}
+
+const FIRST_FRAME: u64 = 0xa5a5_0000_0000_0001;
+const SECOND_FRAME: u64 = 0x5a5a_0000_0000_0002;
+
 /// A task parks on one forward at a time: a second retain refuses and keeps
-/// the first frame, and a take from an empty slot refuses.
+/// the first frame, and a claim or drain of an empty slot finds nothing.
 #[test]
 fn retained_forward_slot_refuses_a_second_frame_and_an_empty_take() {
+    let first = parked_continuation_id(162_921, 1);
+    let second = parked_continuation_id(162_922, 2);
+    assert_ne!(first, second, "each park has its own continuation id");
     let slot = RetainedForwardSlot::<u64, ()>::default();
-    assert!(slot.take().is_err(), "nothing retained yet");
-    slot.retain(RetainedForward {
-        frame: 0xa5a5_0000_0000_0001,
-        request: ForwardRequest::HostReadiness(()),
-    })
-    .expect("first retain");
+    assert!(slot.claim(first).is_err(), "nothing retained yet");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Empty);
+    assert!(slot.drain().unwrap().is_none(), "nothing to drain");
+    slot.retain(first, readiness_forward(FIRST_FRAME))
+        .expect("first retain");
     assert!(
-        slot.retain(RetainedForward {
-            frame: 0x5a5a_0000_0000_0002,
-            request: ForwardRequest::HostReadiness(()),
-        })
-        .is_err(),
+        slot.retain(second, readiness_forward(SECOND_FRAME))
+            .is_err(),
         "a second forward is refused"
     );
-    assert!(slot.is_retained().unwrap());
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Retained(first));
+    let (claim, retained) = slot.claim(first).expect("first frame");
+    assert_eq!(retained.frame, FIRST_FRAME);
+    slot.commit(claim).expect("commit the claimed frame");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Empty);
+    assert!(slot.claim(first).is_err(), "the slot is empty again");
+}
+
+/// Only the resume of the continuation a forward parked on claims it (W5):
+/// a foreign continuation's claim and a second claim are refused with the
+/// slot unchanged, and the one winner holds the forward until it commits.
+#[test]
+fn retained_forward_slot_gives_its_forward_to_one_claim_of_its_continuation() {
+    let own = parked_continuation_id(162_923, 3);
+    let foreign = parked_continuation_id(162_924, 4);
+    let slot = RetainedForwardSlot::<u64, ()>::default();
+    slot.retain(own, readiness_forward(FIRST_FRAME))
+        .expect("retain");
+
+    assert!(slot.claim(foreign).is_err(), "a foreign continuation");
     assert_eq!(
-        slot.take().expect("first frame").frame,
-        0xa5a5_0000_0000_0001
+        slot.phase().unwrap(),
+        ForwardSlotPhase::Retained(own),
+        "a refused claim leaves the forward retained"
     );
-    assert!(!slot.is_retained().unwrap());
-    assert!(slot.take().is_err(), "the slot is empty again");
+
+    let (claim, retained) = slot.claim(own).expect("the continuation's own claim");
+    assert_eq!(retained.frame, FIRST_FRAME);
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Claimed(own));
+    assert!(slot.claim(own).is_err(), "a second claim finds no forward");
+    assert!(slot.claim(foreign).is_err(), "nor does a foreign one");
+    assert!(
+        slot.retain(foreign, readiness_forward(SECOND_FRAME))
+            .is_err(),
+        "a claimed slot takes no second forward before its commit"
+    );
+    assert!(
+        slot.drain().is_err(),
+        "a claimed forward is its resume's to settle"
+    );
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Claimed(own));
+
+    slot.commit(claim).expect("frame commit");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Empty);
+    // The same live thread's next blocking forward retains after the commit.
+    slot.retain(foreign, readiness_forward(SECOND_FRAME))
+        .expect("the next forward retains after the first commit");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Retained(foreign));
+    assert!(
+        slot.claim(own).is_err(),
+        "the committed continuation is stale"
+    );
+    let (claim, retained) = slot.claim(foreign).expect("the second forward");
+    assert_eq!(retained.frame, SECOND_FRAME);
+    slot.commit(claim).expect("second commit");
+}
+
+/// A redispatch that blocks again parks the same frame under the new
+/// continuation: the old continuation no longer claims it.
+#[test]
+fn retained_forward_slot_reparks_a_claimed_forward_under_its_new_continuation() {
+    let first = parked_continuation_id(162_925, 5);
+    let reparked = parked_continuation_id(162_926, 6);
+    let slot = RetainedForwardSlot::<u64, ()>::default();
+    slot.retain(first, readiness_forward(FIRST_FRAME))
+        .expect("retain");
+    let (claim, retained) = slot.claim(first).expect("claim");
+    slot.repark(claim, reparked, retained).expect("park again");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Retained(reparked));
+    assert!(slot.claim(first).is_err(), "the first park is over");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Retained(reparked));
+    let (claim, retained) = slot.claim(reparked).expect("the re-parked forward");
+    assert_eq!(retained.frame, FIRST_FRAME, "the same stopped frame");
+    slot.commit(claim).expect("commit");
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Empty);
+}
+
+/// A claim settles only the slot that issued it, and only while that slot
+/// is claimed by the same continuation.
+#[test]
+fn retained_forward_slot_refuses_a_claim_that_does_not_hold_it() {
+    let own = parked_continuation_id(162_927, 7);
+    let other = parked_continuation_id(162_928, 8);
+    let issuer = RetainedForwardSlot::<u64, ()>::default();
+    issuer
+        .retain(own, readiness_forward(FIRST_FRAME))
+        .expect("retain");
+
+    // Another slot, empty: the claim commits nothing there.
+    let empty = RetainedForwardSlot::<u64, ()>::default();
+    let (claim, _forward) = issuer.claim(own).expect("claim");
+    assert!(empty.commit(claim).is_err());
+    assert_eq!(empty.phase().unwrap(), ForwardSlotPhase::Empty);
+    assert_eq!(issuer.phase().unwrap(), ForwardSlotPhase::Claimed(own));
+
+    // Another slot, claimed by another continuation: neither a commit nor a
+    // re-park through the foreign claim changes it.
+    let busy = RetainedForwardSlot::<u64, ()>::default();
+    busy.retain(other, readiness_forward(SECOND_FRAME))
+        .expect("retain");
+    let (busy_claim, busy_forward) = busy.claim(other).expect("claim");
+    let stale = RetainedForwardSlot::<u64, ()>::default();
+    stale
+        .retain(own, readiness_forward(FIRST_FRAME))
+        .expect("retain");
+    let (foreign_claim, foreign_forward) = stale.claim(own).expect("claim");
+    assert!(busy.commit(foreign_claim).is_err());
+    assert_eq!(busy.phase().unwrap(), ForwardSlotPhase::Claimed(other));
+    let (foreign_claim, _) = {
+        let fresh = RetainedForwardSlot::<u64, ()>::default();
+        fresh.retain(own, foreign_forward).expect("retain");
+        fresh.claim(own).expect("claim")
+    };
+    assert!(
+        busy.repark(foreign_claim, own, readiness_forward(FIRST_FRAME))
+            .is_err()
+    );
+    assert_eq!(busy.phase().unwrap(), ForwardSlotPhase::Claimed(other));
+    busy.repark(busy_claim, other, busy_forward)
+        .expect("its own claim still settles it");
+    assert_eq!(busy.phase().unwrap(), ForwardSlotPhase::Retained(other));
+}
+
+/// A terminal, exec or cancel drain takes the parked forward out of the
+/// slot, so the frame is retired by its caller and no later resume finds it.
+#[test]
+fn retained_forward_slot_drain_retires_the_parked_forward() {
+    let parked = parked_continuation_id(162_929, 9);
+    let slot = RetainedForwardSlot::<u64, ()>::default();
+    slot.retain(parked, readiness_forward(FIRST_FRAME))
+        .expect("retain");
+    let drained = slot.drain().expect("drain").expect("the parked forward");
+    assert_eq!(drained.frame, FIRST_FRAME);
+    assert_eq!(slot.phase().unwrap(), ForwardSlotPhase::Empty);
+    assert!(
+        slot.claim(parked).is_err(),
+        "a drained forward never resumes"
+    );
+    assert!(slot.drain().unwrap().is_none(), "one drain retires it once");
 }
 
 /// Only the exact current root is replaced on exec: a stale predecessor

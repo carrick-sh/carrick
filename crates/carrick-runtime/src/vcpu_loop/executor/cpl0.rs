@@ -55,10 +55,10 @@ use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, Submis
 use super::carrier::forward::{
     DeferredSink, ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding,
     ForwardClass, ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat,
-    ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
-    RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
-    lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
-    settle_dispatched,
+    ForwardSlotPhase, ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing,
+    RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject,
+    block_bound_forward, lower_forwarded_outcome, refuse_host_file, resume_retained_forward,
+    serve_seat_forward, settle_dispatched,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
@@ -1554,7 +1554,7 @@ impl Cpl0TaskBinding {
                 "CPL0 exec successor names another task or a stale predecessor".to_owned(),
             ));
         }
-        if self.retained.is_retained()? {
+        if self.retained.phase()? != ForwardSlotPhase::Empty {
             return Err(TrapError::Hypervisor(
                 "CPL0 exec predecessor still retains a blocked forward".to_owned(),
             ));
@@ -2023,8 +2023,29 @@ mod tests {
             Some(frame),
         )
         .expect("block_forward");
-        assert!(matches!(exit, ExecutorExit::BlockedContinuation { .. }));
-        let retained = slot.take().expect("the stopped frame is retained");
+        let ExecutorExit::BlockedContinuation { continuation, .. } = &exit else {
+            panic!("block_forward parks the lease");
+        };
+        let parked = continuation.id();
+        assert_eq!(
+            slot.phase().expect("phase"),
+            ForwardSlotPhase::Retained(parked),
+            "the stopped frame is retained under the continuation it parked on"
+        );
+        assert!(
+            slot.retain(
+                parked,
+                RetainedForward {
+                    frame: 0x5a5a_0000_0000_0002,
+                    request: ForwardRequest::HostReadiness(()),
+                }
+            )
+            .is_err(),
+            "one retained forward per task"
+        );
+        let (claim, retained) = slot
+            .claim(parked)
+            .expect("the continuation's resume claims");
         assert_eq!(retained.frame, frame);
         assert_eq!(
             retained
@@ -2035,16 +2056,8 @@ mod tests {
                 .0,
             0x7_0048
         );
-        slot.retain(retained).expect("retain again");
-        assert!(
-            slot.retain(RetainedForward {
-                frame: 0x5a5a_0000_0000_0002,
-                request: ForwardRequest::HostReadiness(()),
-            })
-            .is_err(),
-            "one retained forward per task"
-        );
-        assert_eq!(slot.take().expect("first frame").frame, frame);
+        slot.commit(claim).expect("frame commit");
+        assert_eq!(slot.phase().expect("phase"), ForwardSlotPhase::Empty);
     }
     #[test]
     fn kvm_block_forward_ppoll_host_readiness_installs_temporary_signal_mask_and_binds_futex() {

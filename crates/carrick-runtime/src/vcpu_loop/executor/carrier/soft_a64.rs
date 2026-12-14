@@ -47,8 +47,8 @@ use super::forward::{
     ForwardAction, ForwardBinding, ForwardDecision, ForwardDisposition, ForwardRequest,
     ForwardSeat, GuestDeathSignal, GuestExitStatus, GuestTerminal, HostAliasForward,
     HostContextCrossing, RetainedForwardSlot, SeatForwardHost, SeatServed, SharedForwardHost,
-    block_bound_forward, lower_forwarded_outcome, resume_retained_forward, serve_seat_forward,
-    settle_dispatched,
+    block_bound_forward, drain_retained_forward, lower_forwarded_outcome, resume_retained_forward,
+    serve_seat_forward, settle_dispatched,
 };
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleRootExit, IdleStop, IsaExitService, IsaTaskBinding, Lane,
@@ -1512,7 +1512,7 @@ impl SoftA64ExitService {
         let Some(status) = task.take_native_root_exit_for(owner) else {
             return Ok(None);
         };
-        let _ = binding.retained().take();
+        drain_retained_forward::<SoftA64Seat, _>(binding)?;
         let exit = self.publish_native_root_exit(lane, status)?;
         #[cfg(test)]
         {
@@ -2686,7 +2686,7 @@ impl IsaExitService<SoftA64Seat, SoftA64TaskBinding> for SoftA64ExitService {
                 )
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
             }
-            let _ = binding.retained().take();
+            drain_retained_forward::<SoftA64Seat, _>(binding)?;
             return Self::settle_thread_exit(
                 lane,
                 binding,

@@ -39,7 +39,7 @@ use carrick_kernel::dispatch::{
 };
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::{
-    BlockedContinuationRequest, ContinuationResumeEffects, RestartDecision,
+    BlockedContinuationRequest, ContinuationId, ContinuationResumeEffects, RestartDecision,
     fold_continuation_completion,
 };
 
@@ -642,43 +642,190 @@ pub(crate) struct RetainedForward<F, H> {
     pub(crate) request: ForwardRequest<H>,
 }
 
+/// Where a task binding's one forward is, keyed by the blocked continuation
+/// it waits on (W5, `docs/design/executor-l4-l5a.md` §2.2).
+enum ForwardSlotState<F, H> {
+    Empty,
+    /// Parked: only the resume of continuation `.0` may claim it.
+    Retained(ContinuationId, RetainedForward<F, H>),
+    /// Claimed by the resume of continuation `.0`, which holds the forward
+    /// until it commits the frame or parks again.
+    Claimed(ContinuationId),
+}
+
+/// What a [`RetainedForwardSlot`] holds, without its forward.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardSlotPhase {
+    Empty,
+    Retained(ContinuationId),
+    Claimed(ContinuationId),
+}
+
+/// The one winner's right to settle a claimed forward: commit its frame or
+/// park it again. Only [`RetainedForwardSlot::claim`] mints it, and it is
+/// neither `Clone` nor `Copy`, so one claim settles once.
+#[must_use = "a claimed forward is committed or parked again"]
+pub(crate) struct ForwardClaim(ContinuationId);
+
 /// The one forward a task binding retains while its continuation waits.
-pub(crate) struct RetainedForwardSlot<F, H>(Mutex<Option<RetainedForward<F, H>>>);
+pub(crate) struct RetainedForwardSlot<F, H>(Mutex<ForwardSlotState<F, H>>);
 
 impl<F, H> Default for RetainedForwardSlot<F, H> {
     fn default() -> Self {
-        Self(Mutex::new(None))
+        Self(Mutex::new(ForwardSlotState::Empty))
     }
 }
 
 impl<F, H> RetainedForwardSlot<F, H> {
-    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Option<RetainedForward<F, H>>>, TrapError> {
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ForwardSlotState<F, H>>, TrapError> {
         self.0
             .lock()
             .map_err(|_| TrapError::Hypervisor("retained forward poisoned".into()))
     }
 
-    /// Retain `retained`. A slot already holding a forward refuses and keeps
-    /// the one it holds: a task parks on one forward at a time.
-    pub(crate) fn retain(&self, retained: RetainedForward<F, H>) -> Result<(), TrapError> {
+    /// Retain `retained` for the resume of `continuation`. A slot that is not
+    /// empty refuses and is unchanged: a task parks on one forward at a time.
+    pub(crate) fn retain(
+        &self,
+        continuation: ContinuationId,
+        retained: RetainedForward<F, H>,
+    ) -> Result<(), TrapError> {
         let mut slot = self.lock()?;
-        if slot.is_some() {
+        if !matches!(*slot, ForwardSlotState::Empty) {
             return Err(TrapError::Hypervisor("forward already retained".into()));
         }
-        *slot = Some(retained);
+        *slot = ForwardSlotState::Retained(continuation, retained);
         Ok(())
     }
 
-    /// Take the retained forward for its task's resume.
-    pub(crate) fn take(&self) -> Result<RetainedForward<F, H>, TrapError> {
-        self.lock()?
-            .take()
-            .ok_or_else(|| TrapError::Hypervisor("blocked task lost its forward frame".into()))
+    /// Claim the forward retained for `continuation`, for that
+    /// continuation's resume. The check and the take are one step under the
+    /// slot's lock, so one claim wins; a claim for another continuation, a
+    /// second claim, or a claim on an empty slot refuses and the slot is
+    /// unchanged.
+    pub(crate) fn claim(
+        &self,
+        continuation: ContinuationId,
+    ) -> Result<(ForwardClaim, RetainedForward<F, H>), TrapError> {
+        let mut slot = self.lock()?;
+        match &*slot {
+            ForwardSlotState::Retained(retained, _) if *retained == continuation => {}
+            ForwardSlotState::Empty => {
+                return Err(TrapError::Hypervisor(
+                    "blocked task lost its forward frame".into(),
+                ));
+            }
+            ForwardSlotState::Retained(other, _) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "forward retained for continuation {} claimed by {}",
+                    other.raw(),
+                    continuation.raw()
+                )));
+            }
+            ForwardSlotState::Claimed(other) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "forward of continuation {} is already claimed (claim by {})",
+                    other.raw(),
+                    continuation.raw()
+                )));
+            }
+        }
+        let ForwardSlotState::Retained(_, retained) =
+            std::mem::replace(&mut *slot, ForwardSlotState::Claimed(continuation))
+        else {
+            unreachable!("matched as retained under the same lock");
+        };
+        Ok((ForwardClaim(continuation), retained))
     }
 
-    pub(crate) fn is_retained(&self) -> Result<bool, TrapError> {
-        Ok(self.lock()?.is_some())
+    /// The slot's state when it is `claim`'s own: anything else is a claim
+    /// from another slot or one already settled.
+    fn claimed<'slot>(
+        slot: &'slot mut ForwardSlotState<F, H>,
+        claim: &ForwardClaim,
+    ) -> Result<&'slot mut ForwardSlotState<F, H>, TrapError> {
+        match slot {
+            ForwardSlotState::Claimed(claimed) if *claimed == claim.0 => Ok(slot),
+            _ => Err(TrapError::Hypervisor(format!(
+                "forward claim of continuation {} does not hold its slot",
+                claim.0.raw()
+            ))),
+        }
     }
+
+    /// Park the claimed forward again, for the resume of `continuation` (the
+    /// redispatched call blocked once more).
+    pub(crate) fn repark(
+        &self,
+        claim: ForwardClaim,
+        continuation: ContinuationId,
+        retained: RetainedForward<F, H>,
+    ) -> Result<(), TrapError> {
+        let mut slot = self.lock()?;
+        *Self::claimed(&mut slot, &claim)? = ForwardSlotState::Retained(continuation, retained);
+        Ok(())
+    }
+
+    /// The claimed forward's frame committed: the slot is empty and takes the
+    /// task's next forward.
+    pub(crate) fn commit(&self, claim: ForwardClaim) -> Result<(), TrapError> {
+        let mut slot = self.lock()?;
+        *Self::claimed(&mut slot, &claim)? = ForwardSlotState::Empty;
+        Ok(())
+    }
+
+    /// Drain a parked forward at its task's terminal, exec or cancellation:
+    /// the forward, if one was retained, leaves the slot for the caller to
+    /// retire with no guest write. A forward its resume has claimed is that
+    /// resume's to settle; draining it refuses and the slot is unchanged.
+    pub(crate) fn drain(&self) -> Result<Option<RetainedForward<F, H>>, TrapError> {
+        let mut slot = self.lock()?;
+        match &*slot {
+            ForwardSlotState::Empty => Ok(None),
+            ForwardSlotState::Claimed(claimed) => Err(TrapError::Hypervisor(format!(
+                "terminal drain of a forward claimed by continuation {}",
+                claimed.raw()
+            ))),
+            ForwardSlotState::Retained(..) => {
+                let ForwardSlotState::Retained(_, retained) =
+                    std::mem::replace(&mut *slot, ForwardSlotState::Empty)
+                else {
+                    unreachable!("matched as retained under the same lock");
+                };
+                Ok(Some(retained))
+            }
+        }
+    }
+
+    pub(crate) fn phase(&self) -> Result<ForwardSlotPhase, TrapError> {
+        Ok(match &*self.lock()? {
+            ForwardSlotState::Empty => ForwardSlotPhase::Empty,
+            ForwardSlotState::Retained(continuation, _) => {
+                ForwardSlotPhase::Retained(*continuation)
+            }
+            ForwardSlotState::Claimed(continuation) => ForwardSlotPhase::Claimed(*continuation),
+        })
+    }
+}
+
+/// The continuation a park's exit hands to the scheduler.
+fn parked_continuation(exit: &ExecutorExit) -> Result<ContinuationId, TrapError> {
+    match exit {
+        ExecutorExit::BlockedContinuation { continuation, .. } => Ok(continuation.id()),
+        _ => Err(TrapError::Hypervisor(
+            "a parked forward left no blocked continuation".into(),
+        )),
+    }
+}
+
+/// Retire the forward `binding` still retains when its task ends, execs or
+/// is cancelled while parked: the one terminal drain on every ISA. The frame
+/// is dropped with no guest write.
+pub(crate) fn drain_retained_forward<S: ForwardSeat, B: ForwardBinding<S>>(
+    binding: &B,
+) -> Result<(), TrapError> {
+    drop(binding.retained().drain()?);
+    Ok(())
 }
 
 /// Park the bound task on `outcome`'s continuation, keyed on its own lease in
@@ -701,7 +848,10 @@ pub(crate) fn block_forward<F, H: Copy>(
         futex,
     )?;
     if let Some(frame) = frame {
-        retained.retain(RetainedForward { frame, request })?;
+        retained.retain(
+            parked_continuation(&blocked)?,
+            RetainedForward { frame, request },
+        )?;
     }
     Ok(blocked)
 }
@@ -865,7 +1015,14 @@ where
     S: ForwardSeat,
     B: ForwardBinding<S>,
 {
-    let retained = binding.retained().take()?;
+    // The lease names the continuation it resumes; only that continuation's
+    // forward is this resume's.
+    let resumed = submission
+        .execution_lease_mut()?
+        .blocked_continuation()
+        .ok_or_else(|| TrapError::Hypervisor("carrier continuation vanished".into()))?
+        .id();
+    let (claim, retained) = binding.retained().claim(resumed)?;
     let context = binding.fresh_context()?;
     let mut result = resume_blocked_lease(submission, &context)?;
     let restart = match route_resume_effects(result.take_resume_effects()) {
@@ -873,6 +1030,7 @@ where
         ResumeEffect::Refuse(errno) => {
             lane.seat_mut()
                 .complete_forward(task, retained.frame, errno.guest_retval())?;
+            binding.retained().commit(claim)?;
             return lane.loaded_syscall_boundary();
         }
     };
@@ -926,8 +1084,11 @@ where
         NeutralOutcome::Other(other) => {
             drop(dispatcher);
             sink.unsettled()?;
-            binding.retained().retain(retained)?;
-            return block_bound_forward::<S, B>(binding, submission, request, other, None);
+            let blocked = block_bound_forward::<S, B>(binding, submission, request, other, None)?;
+            binding
+                .retained()
+                .repark(claim, parked_continuation(&blocked)?, retained)?;
+            return Ok(blocked);
         }
     };
     drop(dispatcher);
@@ -946,6 +1107,7 @@ where
     };
     lane.seat_mut()
         .complete_forward(task, retained.frame, value)?;
+    binding.retained().commit(claim)?;
     lane.loaded_syscall_boundary()
 }
 
