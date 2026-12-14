@@ -1,0 +1,4 @@
+test = "carrick_runtime::runtime::tests::interception_blocking_write_partial_completion_publishes_actual_value_once"
+reason = "#4081: deleted with the code it covered. The HVF single-threaded fixture loop (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop/SplitView and the run_syscall_loop entries) was a second HVF run loop that no product run reached; every run takes run_threaded_hvf_loop -> vcpu_loop. It drove the fixture loop's own blocking-write partial completion; the production loop's partial publication is witnessed by its own test."
+replaced_by = "carrick_runtime::vcpu_loop::exec::tests::interception_completion_dynamic_blocking_partial_runs_driver_before_one_publication"
+pr = 4082

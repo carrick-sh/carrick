@@ -1,0 +1,4 @@
+test = "carrick_runtime::runtime::tests::host_syscall_loop_serves_sched_yield_with_zero"
+reason = "#4081: deleted with the code it covered. The HVF single-threaded fixture loop (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop/SplitView and the run_syscall_loop entries) was a second HVF run loop that no product run reached; every run takes run_threaded_hvf_loop -> vcpu_loop. The fixture loop was its process's own scheduler and answered sched_yield with 0; the threaded loop routes sched_yield to the vCPU scheduler, witnessed by its own test."
+replaced_by = "carrick_kernel::dispatch::tests::threaded_sched_yield_reaches_the_vcpu_scheduler"
+pr = 4082
