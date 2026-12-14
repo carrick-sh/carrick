@@ -7,6 +7,10 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(clippy::expect_used, clippy::panic)]
 
+#[allow(
+    dead_code,
+    reason = "this target uses only the configured bounded child runner"
+)]
 #[path = "common/bounded_child.rs"]
 mod bounded_child;
 #[path = "common/idle_peer_host_kick.rs"]
