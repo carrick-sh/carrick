@@ -3689,6 +3689,7 @@ enum AfterMint {
 
 #[test]
 fn ring_exit_proof_refuses_the_same_record_in_another_zone() {
+    ring_exit_release(true, AfterMint::ForeignZone);
     ring_exit_release(false, AfterMint::ForeignZone);
 }
 
@@ -3796,11 +3797,12 @@ fn ring_exit_proof_refuses_another_slot() {
     ));
 }
 
-/// A proof minted for an earlier incarnation of the slot's home record is
-/// stale once that record is released and its index reused.
+/// A proof minted for an earlier incarnation of the slot's record is stale
+/// once that record is released and its index reused, on either route.
 #[test]
 fn ring_exit_proof_refuses_a_stale_incarnation() {
     ring_exit_release(true, AfterMint::Reincarnated);
+    ring_exit_release(false, AfterMint::Reincarnated);
 }
 
 /// A home proof is refused once a record is switched in; a switched proof
@@ -3812,10 +3814,12 @@ fn ring_exit_proof_never_falls_back_to_the_other_route() {
     ring_exit_release(false, AfterMint::CurrentChanged);
 }
 
-/// A switched proof is refused once its record holds no on-CPU claim.
+/// A switched proof is refused once its record holds no on-CPU claim, and
+/// a home proof is refused once its record is claimed (requeued).
 #[test]
 fn ring_exit_switched_proof_refuses_a_lost_claim() {
     ring_exit_release(false, AfterMint::ClaimLost);
+    ring_exit_release(true, AfterMint::ClaimLost);
 }
 
 /// Only a slot that runs a record mints a proof: an empty slot has no
@@ -3907,6 +3911,16 @@ fn ring_exit_release(loaded_home: bool, after: AfterMint) {
     let proof = if after == AfterMint::ForeignZone {
         foreign = compact_zone();
         let (other_slot, other_record, other_binding) = running_compact(&foreign, 19);
+        let other_record = if loaded_home {
+            let other_id = foreign.record(other_record).identity();
+            assert_eq!(
+                foreign.release_current(other_slot, other_record, &BoundedSpin(1024), &passes),
+                carrick_sched_core::CurrentRelease::Released
+            );
+            foreign.current_or_new(other_slot, other_id).unwrap()
+        } else {
+            other_record
+        };
         assert_eq!(
             (other_slot, other_record, other_binding),
             (slot, record, binding)
@@ -3920,11 +3934,22 @@ fn ring_exit_release(loaded_home: bool, after: AfterMint) {
     let retired = match after {
         AfterMint::Unchanged | AfterMint::ForeignZone => record,
         AfterMint::OtherRecord => zone.alloc_record(id).unwrap(),
-        AfterMint::Reincarnated => {
-            assert!(loaded_home);
+        AfterMint::Reincarnated if loaded_home => {
             assert!(zone.release_host_home(slot, record));
             let again = zone.current_or_new(slot, id).unwrap();
             assert_eq!(again, record, "the index is reused");
+            assert_ne!(zone.record_ref(again), proof.record());
+            again
+        }
+        AfterMint::Reincarnated => {
+            assert_eq!(
+                zone.release_current(slot, record, &BoundedSpin(1024), &passes),
+                carrick_sched_core::CurrentRelease::Released
+            );
+            let again = zone.alloc_record(id).unwrap();
+            assert_eq!(again, record, "the index is reused");
+            assert!(zone.requeue_preempted(slot, again, &passes).is_queued());
+            assert_eq!(zone.switch_in(slot, &passes), Some(again));
             assert_ne!(zone.record_ref(again), proof.record());
             again
         }
@@ -3940,8 +3965,8 @@ fn ring_exit_release(loaded_home: bool, after: AfterMint) {
             record
         }
         AfterMint::ClaimLost => {
-            assert!(!loaded_home);
-            // Requeued: no longer current, and its claim is the queue's.
+            // Requeued: home is no longer Free; switched is no longer current
+            // and its claim is the queue's.
             assert!(zone.requeue_preempted(slot, record, &passes).is_queued());
             record
         }

@@ -2018,12 +2018,15 @@ enum Removal {
     ForeignRegistration,
 }
 
-/// #3984: if a sibling calls `exit_group(7)` after the entryless ring leader
-/// committed its raw `exit(5)` in `serve_exit` but before `retire_thread_identity`
-/// unregistered it from `NativeProcessRegistry`, `exit_group(7)` must stay
-/// parked. Only exact registry removal may publish the ring retirement.
+/// #3984 / #4060 (L4d): if a sibling calls `exit_group(7)` after the entryless
+/// ring leader committed its raw `exit(5)` in `serve_exit` (on either its
+/// loaded `Home` proof or its `Switched` proof) but before
+/// `retire_thread_identity` unregistered it from `NativeProcessRegistry`,
+/// `exit_group(7)` must stay parked. Only exact registry removal may publish
+/// the ring retirement.
 #[cfg(test)]
 fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C, B>(
+    switched: bool,
     removal: Removal,
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
     isa: carrick_personality_linux::crossing::HostCrossingSet,
@@ -2031,6 +2034,7 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
     C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
     B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
 {
+    use carrick_core::lifecycle::MemberControl;
     use carrick_personality_linux::dispatch::CompletionRoute;
     use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -2041,6 +2045,37 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
         spawn_born_sibling(fixture, make_words);
     assert!(fixture.control.entry().is_none());
     assert_eq!(fixture.page.live(), 2);
+    if switched {
+        let passes = carrick_sched_core::OwedPasses::new();
+        assert!(
+            fixture
+                .zone
+                .requeue_preempted(fixture.slot, fixture.record.id, &passes)
+                .is_queued()
+        );
+        assert_eq!(
+            fixture.zone.switch_in(fixture.slot, &passes),
+            Some(fixture.record.id)
+        );
+        assert_eq!(
+            fixture.zone.slot(fixture.slot).current(),
+            Some(fixture.record.id)
+        );
+    } else {
+        assert_eq!(fixture.zone.slot(fixture.slot).current(), None);
+        assert_eq!(
+            fixture.zone.slot(fixture.slot).host_record(),
+            Some(fixture.record.id)
+        );
+    }
+    assert_eq!(
+        fixture
+            .zone
+            .exit_release(fixture.slot)
+            .unwrap()
+            .vacates_home(),
+        !switched
+    );
 
     let retirement = fixture
         .registry
@@ -2059,6 +2094,16 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
     *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(move || {
         // Observe the actual release boundary, before the registry write.
         assert_eq!(fixture.zone.slot(fixture.slot).current(), None);
+        assert_eq!(fixture.zone.slot(fixture.slot).host_record(), None);
+        assert!(fixture.control.exit_custody().exit_claimed_or_terminal());
+        assert!(carrick_core::entry::terminal_matches(
+            carrick_core::entry::binding(&fixture.task.execution, &fixture.task.mm),
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            carrick_sched_core::TerminalPhase::PendingRetirement,
+        ));
         assert_ne!(fixture.zone.record_ref(fixture.record.id), fixture.record);
         assert!(observed.receipt().is_none());
         assert!(observed.registration.lock().is_some());
@@ -2285,27 +2330,33 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
 #[cfg(test)]
 #[test]
 fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x86() {
-    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
-        super::ParkedContextWords,
-        carrick_mmu_core::x86::owner_mmu::X86Mmu,
-    >(
-        Removal::Exact,
-        words,
-        carrick_personality_linux::crossing::HostCrossingSet::X86,
-    );
+    for switched in [false, true] {
+        ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+            super::ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(
+            switched,
+            Removal::Exact,
+            words,
+            carrick_personality_linux::crossing::HostCrossingSet::X86,
+        );
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_aarch64() {
-    ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
-        carrick_sched_core::Aarch64ParkedContext,
-        carrick_mmu_core::owner_mmu::Aarch64Mmu,
-    >(
-        Removal::Exact,
-        arm_syscall_words,
-        carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
-    );
+    for switched in [false, true] {
+        ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+            carrick_sched_core::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(
+            switched,
+            Removal::Exact,
+            arm_syscall_words,
+            carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2316,6 +2367,7 @@ fn ring_leader_refused_removal_leaves_close_parked_x86() {
             super::ParkedContextWords,
             carrick_mmu_core::x86::owner_mmu::X86Mmu,
         >(
+            false,
             fault,
             words,
             carrick_personality_linux::crossing::HostCrossingSet::X86,
@@ -2331,7 +2383,244 @@ fn ring_leader_refused_removal_leaves_close_parked_aarch64() {
             carrick_sched_core::Aarch64ParkedContext,
             carrick_mmu_core::owner_mmu::Aarch64Mmu,
         >(
+            false,
             fault,
+            arm_syscall_words,
+            carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        );
+    }
+}
+
+/// #4060 (L4d): when the ring leader's slot release fails (a `Home` proof
+/// whose record was claimed, or a `Switched` proof whose current slot was
+/// cleared even while `host_record` still names it), nothing is committed:
+/// no `ZoneTerminal`, no close receipt, no notification, no settlement, and
+/// the leader's registry row and registration token remain intact.
+#[cfg(test)]
+fn ring_leader_failed_release_leaves_close_parked<C, B>(
+    switched: bool,
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    isa: carrick_personality_linux::crossing::HostCrossingSet,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    use carrick_core::lifecycle::MemberControl;
+    use carrick_personality_linux::dispatch::CompletionRoute;
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    let _mode = RingEntrylessModeGuard::enter();
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let (sibling_task, _sibling_control, sibling_slot, sibling_record) =
+        spawn_born_sibling(fixture, make_words);
+    assert!(fixture.control.entry().is_none());
+    fixture.control.set_clear_child_tid(0x4000);
+    assert_eq!(fixture.page.live(), 2);
+    let passes = carrick_sched_core::OwedPasses::new();
+    if switched {
+        assert!(
+            fixture
+                .zone
+                .requeue_preempted(fixture.slot, fixture.record.id, &passes)
+                .is_queued()
+        );
+        assert_eq!(
+            fixture.zone.switch_in(fixture.slot, &passes),
+            Some(fixture.record.id)
+        );
+    }
+    assert_eq!(
+        fixture
+            .zone
+            .exit_release(fixture.slot)
+            .unwrap()
+            .vacates_home(),
+        !switched
+    );
+
+    let retirement = fixture
+        .registry
+        .state
+        .lock()
+        .members
+        .values()
+        .find(|member| member.record == fixture.record)
+        .unwrap()
+        .retirement
+        .clone();
+
+    let perturbed = std::sync::Arc::new(AtomicBool::new(false));
+    let perturbed_hook = perturbed.clone();
+    super::set_before_signal_copy_hook(Box::new(move |address| {
+        assert_eq!(address, super::UserVa::new(0x4000));
+        // Park a sibling close while the leader's raw exit is in flight.
+        let mut sibling_service = fixture.service();
+        let mut sibling_entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: sibling_slot,
+                },
+                sibling_task,
+                fixture.address,
+                &make_words(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        assert!(matches!(
+            sibling_entry.exit_group(7),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(sibling_entry.take_run_failure().is_none());
+        assert_eq!(sibling_entry.take_root_exit(), None);
+        assert!(matches!(
+            fixture.zone.record(sibling_record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        // Now invalidate the minted slot release proof before `release_current`.
+        let hook_passes = carrick_sched_core::OwedPasses::new();
+        if switched {
+            // `host_record` still points at `fixture.record.id`, but clearing
+            // `current` invalidates the `Switched` proof with no fallback to home.
+            fixture.zone.clear_current(fixture.slot);
+            assert_eq!(fixture.zone.slot(fixture.slot).current(), None);
+            assert_eq!(
+                fixture.zone.slot(fixture.slot).host_record(),
+                Some(fixture.record.id)
+            );
+        } else {
+            // Requeuing the home record claims it away from `Claim::Free`.
+            assert!(
+                fixture
+                    .zone
+                    .requeue_preempted(fixture.slot, fixture.record.id, &hook_passes)
+                    .is_queued()
+            );
+        }
+        perturbed_hook.store(true, Ordering::Release);
+    }));
+
+    let mut leader_service = fixture.service();
+    leader_service.waker_slot = fixture.slot;
+    leader_service.tid_words.insert((1, 0x4000), 41);
+    let mut leader_entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &make_words(fixture.address),
+            &mut leader_service,
+        )
+        .unwrap();
+    assert_eq!(
+        dispatch_raw_exit(
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.page,
+            fixture.control,
+            leader_entry.as_mut(),
+            isa,
+            5,
+        ),
+        CompletionRoute::InvalidCompletion,
+        "a refused slot release on an entryless ring leader must fail closed, never commit or forward"
+    );
+    assert_eq!(
+        leader_entry.take_run_failure().map(|f| f.reason),
+        Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined)
+    );
+    assert!(perturbed.load(Ordering::Acquire));
+    assert_eq!(
+        fixture.zone.record_ref(fixture.record.id),
+        fixture.record,
+        "the exiting record's incarnation is unchanged"
+    );
+    assert!(
+        !fixture.control.exit_custody().exit_claimed_or_terminal(),
+        "failed release must not claim or publish ZoneTerminal"
+    );
+    assert!(
+        !carrick_core::entry::terminal_matches(
+            carrick_core::entry::binding(&fixture.task.execution, &fixture.task.mm),
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            carrick_sched_core::TerminalPhase::PendingRetirement,
+        ),
+        "failed release must not publish slot terminal"
+    );
+    assert!(
+        retirement.receipt().is_none(),
+        "failed release must mint no close receipt"
+    );
+    assert_eq!(leader_entry.take_root_exit(), None);
+    assert_eq!(
+        fixture.zone.slot(sibling_slot).queued(),
+        0,
+        "failed release must not wake the parked closer"
+    );
+    assert!(matches!(
+        fixture.zone.record(sibling_record.id).claim(),
+        carrick_sched_core::Claim::Parked { .. }
+    ));
+    {
+        let graph = fixture.runtime.graph.lock();
+        let pending = graph.pending.exit(&graph.root_key).expect("no settlement");
+        assert!(pending.wake.is_some());
+        assert!(pending.readiness(fixture.page).unwrap().is_err());
+    }
+    assert!(
+        fixture
+            .registry
+            .state
+            .lock()
+            .members
+            .values()
+            .any(|m| m.record == fixture.record),
+        "failed release retains the registered row"
+    );
+    assert!(
+        retirement.registration.lock().is_some(),
+        "failed release retains the registration token"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_failed_release_leaves_close_parked_x86() {
+    for switched in [false, true] {
+        ring_leader_failed_release_leaves_close_parked::<
+            super::ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(
+            switched,
+            words,
+            carrick_personality_linux::crossing::HostCrossingSet::X86,
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_failed_release_leaves_close_parked_aarch64() {
+    for switched in [false, true] {
+        ring_leader_failed_release_leaves_close_parked::<
+            carrick_sched_core::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(
+            switched,
             arm_syscall_words,
             carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
         );

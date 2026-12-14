@@ -8370,7 +8370,8 @@ fn exit_release_refuses_a_current_record_without_its_on_cpu_claim() {
 
 /// #3948 L4d: a switched exit release is refused once its record is no
 /// longer the slot's current one (it parked), and it never takes the home
-/// release instead. Nothing changes and no terminal commit runs.
+/// release instead — even when the record is also the slot's host home and
+/// every home precondition holds. Nothing changes and no terminal commit runs.
 #[test]
 fn exit_release_refuses_a_switched_record_that_is_no_longer_current() {
     let zone = zone();
@@ -8406,6 +8407,115 @@ fn exit_release_refuses_a_switched_record_that_is_no_longer_current() {
     );
     assert!(!committed, "no terminal commit on a refused proof");
     assert_eq!(state(), before);
+
+    // Even when the switched record is also this slot's homed host_record
+    // and its claim is back to Free (so `release_host_home_with` would
+    // succeed if called), a `Switched` proof must still refuse and never
+    // fall back to the home release.
+    let home_zone = self::zone();
+    host_publish(&home_zone, SLOT, MM, None, 0);
+    let home = home_zone.current_or_new(SLOT, identity(2)).unwrap();
+    assert!(home_zone.requeue_preempted(SLOT, home, &passes).is_queued());
+    assert_eq!(home_zone.switch_in(SLOT, &passes), Some(home));
+    let switched_proof = home_zone.exit_release(SLOT).unwrap();
+    assert!(!switched_proof.vacates_home());
+    home_zone.clear_current(SLOT);
+    home_zone
+        .record(home)
+        .claim
+        .store(Claim::Free.encode(), Ordering::Release);
+    let home_before = (
+        home_zone.slot(SLOT).current(),
+        home_zone.slot(SLOT).host_record(),
+        home_zone.record(home).claim(),
+        home_zone.record(home).home(),
+        home_zone.record(home).incarnation(),
+    );
+    assert_eq!(home_before.0, None);
+    assert_eq!(home_before.1, Some(home));
+    assert_eq!(home_before.2, Claim::Free);
+    assert_eq!(home_before.3, Some(SLOT));
+    let mut home_committed = false;
+    assert_eq!(
+        home_zone.release_exit_with(
+            switched_proof,
+            &HostWait,
+            || {
+                home_committed = true;
+                true
+            },
+            &passes
+        ),
+        None
+    );
+    assert!(
+        !home_committed,
+        "switched proof must never take home commit"
+    );
+    assert_eq!(
+        (
+            home_zone.slot(SLOT).current(),
+            home_zone.slot(SLOT).host_record(),
+            home_zone.record(home).claim(),
+            home_zone.record(home).home(),
+            home_zone.record(home).incarnation(),
+        ),
+        home_before
+    );
+    // A fresh proof minted now IS a home proof and vacates the home cleanly.
+    let fresh_home = home_zone.exit_release(SLOT).unwrap();
+    assert!(fresh_home.vacates_home());
+    assert_eq!(
+        home_zone.release_exit_with(fresh_home, &HostWait, || true, &passes),
+        Some(CurrentRelease::Released)
+    );
+    assert_eq!(home_zone.slot(SLOT).host_record(), None);
+}
+
+#[test]
+fn exit_release_refuses_on_cpu_requested_at_mint_and_honors_it_at_release() {
+    use crate::seat::ExitReleaseRefusal;
+    let zone = zone();
+    let passes = OwedPasses::new();
+    let a = park(&zone, 1, 0x1000);
+    assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [a]);
+    assert_eq!(zone.switch_in(SLOT, &passes), Some(a));
+    let proof = zone.exit_release(SLOT).unwrap();
+    assert!(!proof.vacates_home());
+
+    // A host claim raised before mint refuses minting a new proof (`Claim`),
+    // while a proof minted before the request still enters `release_current_with`.
+    let _ = zone.claim_for_host(
+        zone.record_ref(a),
+        None,
+        Handback::Cancelled,
+        &HostWait,
+        &|_| {},
+        &passes,
+    );
+    assert!(matches!(
+        zone.record(a).claim(),
+        Claim::OnCpuRequested { slot, .. } if slot == SLOT
+    ));
+    assert_eq!(
+        zone.exit_release(SLOT).err(),
+        Some(ExitReleaseRefusal::Claim)
+    );
+    let mut committed = false;
+    assert_eq!(
+        zone.release_exit_with(
+            proof,
+            &HostWait,
+            || {
+                committed = true;
+                true
+            },
+            &passes
+        ),
+        Some(CurrentRelease::Released)
+    );
+    assert!(committed);
+    assert_eq!(zone.slot(SLOT).current(), None);
 }
 
 #[test]

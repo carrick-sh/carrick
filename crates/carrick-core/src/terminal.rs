@@ -2082,6 +2082,52 @@ mod tests {
         assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![7]);
         assert!(members.get(&7).unwrap().registration.borrow().is_some());
 
+        // Missing or foreign ring registration on a ring-retiring entryless
+        // row must be rejected before any index mutation or token take.
+        let saved_reg = members.get(&7).unwrap().registration.borrow_mut().take();
+        assert!(
+            remove_exact_ring_member::<Brand, _, _, _, _, _>(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_none()
+        );
+        assert_eq!(members.len(), 1);
+        assert_eq!(records.get(&91), Some(&7));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![7]);
+        let other_member = Box::new(Member {
+            birth,
+            exit: MemberExitCustody::new(),
+        });
+        let foreign_reg =
+            RingMemberRegistration::<Brand>::register(&Seal(()), &*other_member, birth).unwrap();
+        *members.get(&7).unwrap().registration.borrow_mut() = Some(foreign_reg);
+        assert!(
+            remove_exact_ring_member::<Brand, _, _, _, _, _>(
+                &Seal(()),
+                &mut members,
+                &mut records,
+                &mut by_process,
+                7,
+                91,
+                2,
+            )
+            .is_none()
+        );
+        assert_eq!(members.len(), 1);
+        assert_eq!(records.get(&91), Some(&7));
+        assert_eq!(by_process.get(&2).unwrap().1, alloc::vec![7]);
+        assert!(
+            members.get(&7).unwrap().registration.borrow().is_some(),
+            "refused foreign registration leaves the token untouched"
+        );
+        *members.get(&7).unwrap().registration.borrow_mut() = saved_reg;
+
         // A second, host-retired row beside it: removing one exact row
         // leaves the other filed, and names whose lane still owes it.
         let host_birth = birth_receipt(
