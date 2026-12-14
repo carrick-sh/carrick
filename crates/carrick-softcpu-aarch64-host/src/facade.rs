@@ -6263,6 +6263,7 @@ mod tests {
         // 2. Negative witness: explicit `set_block_bound(4, 2)` must still stop
         //    with "soft CPU block budget (8) exhausted".
         let mut bounded_cpu = boot_cpu(0, vmm.boot_count);
+        bounded_cpu.pstate.el = carrick_softcpu_aarch64::state::ExceptionLevel::El1;
         bounded_cpu.pc = ProgramCounter(code_ipa);
         let mut bounded = SoftAarch64Vcpu::new_seated(
             bounded_cpu,
