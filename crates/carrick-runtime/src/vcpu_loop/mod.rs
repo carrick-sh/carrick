@@ -1798,7 +1798,7 @@ where
                 &mut request,
                 &mut self.external_signals,
             )? {
-                zone::IpcHandbackRoute::Complete(outcome) => ipc_prepared = Some(outcome),
+                zone::IpcHandbackRoute::Complete(outcome) => ipc_prepared = Some(outcome.into()),
                 zone::IpcHandbackRoute::OwnerMemory { pending, outcome } => {
                     self.pending_ipc_owner = Some(pending);
                     ipc_prepared = Some(outcome);
