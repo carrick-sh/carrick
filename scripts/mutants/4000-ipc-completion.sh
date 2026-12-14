@@ -6,6 +6,8 @@
 #   C1: an errno completion writes 0 (the removed `_ => 0` arm, re-expressed
 #       on the typed value).
 #   C2: `complete_ipc_el0` leaves the PC on the `svc` (no step past it).
+#   C4: the `DispatchOutcome` conversion (HVF prepared outcome, soft A64
+#       HostTrap settle) turns an errno into a successful 0.
 #   C3: the literal restore: `complete_ipc_el0` takes a `DispatchOutcome`
 #       again with `_ => 0`. Expected to be refused by the compiler (the
 #       callers pass an `IpcCompletion`), which is the type's claim.
@@ -72,6 +74,12 @@ restore
 replace '        .set_reg(carrick_hal::Reg::Pc, pc.wrapping_add(4))' \
     '        .set_reg(carrick_hal::Reg::Pc, pc)' "$zone"
 killed C2
+restore
+
+replace '            IpcCompletion::Errno(errno) => DispatchOutcome::Errno { errno },
+' '            IpcCompletion::Errno(_) => DispatchOutcome::Returned { value: 0 },
+' "$zone"
+killed C4
 restore
 
 replace '    outcome: IpcCompletion,

@@ -3516,6 +3516,20 @@ mod ipc_tests {
             IpcCompletion::from_guest_retval(0x1_0000_0006),
             IpcCompletion::Returned(0x1_0000_0006)
         );
+        // Callers that still route a `DispatchOutcome` (the HVF prepared
+        // outcome, the soft A64 HostTrap settle) convert one to one.
+        assert_eq!(
+            DispatchOutcome::from(IpcCompletion::Errno(carrick_abi::LINUX_EAGAIN)),
+            DispatchOutcome::Errno {
+                errno: carrick_abi::LINUX_EAGAIN
+            }
+        );
+        assert_eq!(
+            DispatchOutcome::from(IpcCompletion::Returned(0x1_0000_0006)),
+            DispatchOutcome::Returned {
+                value: 0x1_0000_0006
+            }
+        );
     }
 
     fn dispatcher_and_context() -> (
