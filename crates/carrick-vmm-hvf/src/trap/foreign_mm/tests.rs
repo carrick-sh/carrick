@@ -8827,7 +8827,10 @@ fn serial_host_releasable_stage2_lease_lifecycle_and_deterministic_allocator_reu
     );
     assert!(
         !alias_backing_is_live(host_addr),
-        "host mapping must be unmapped after final holder drop"
+        "host mapping must be unmapped after final holder drop (#4093: the region now at \
+         {host_addr:#x} is {:?} as (start, size, protection, shared); this test's own \
+         mapping was ({host_addr:#x}, {size:#x}))",
+        crate::trap::memory_protection::host_region_at(host_addr)
     );
 
     let events = ScopedStage2MapTestStub::events();

@@ -528,6 +528,49 @@ pub(crate) fn alias_backing_is_live(host_addr: usize) -> bool {
         && host_addr < (addr as usize).saturating_add(size as usize)
 }
 
+/// Diagnostics for #4093: the VM region `mach_vm_region` reports at or after
+/// `host_addr`, as `(start, size, protection, shared)`. A test that finds a
+/// just-unmapped address "live" can name the region it found: a region that
+/// is not the test's own `(host_addr, len)` is another owner's mapping that
+/// reused the freed range.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn host_region_at(host_addr: usize) -> Option<(usize, usize, i32, i32)> {
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+    unsafe extern "C" {
+        fn mach_vm_region(
+            target_task: libc::vm_map_t,
+            address: *mut libc::mach_vm_address_t,
+            size: *mut libc::mach_vm_size_t,
+            flavor: i32,
+            info: *mut i32,
+            info_count: *mut u32,
+            object_name: *mut libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+    let mut addr = host_addr as libc::mach_vm_address_t;
+    let mut size: libc::mach_vm_size_t = 0;
+    let mut info = [0i32; 16];
+    let mut count = VM_REGION_BASIC_INFO_COUNT_64;
+    let mut obj: libc::mach_port_t = 0;
+    // SAFETY: queries this task's VM map only.
+    #[allow(deprecated)]
+    let kr = unsafe {
+        mach_vm_region(
+            libc::mach_task_self_,
+            &mut addr,
+            &mut size,
+            VM_REGION_BASIC_INFO_64,
+            info.as_mut_ptr(),
+            &mut count,
+            &mut obj,
+        )
+    };
+    // vm_region_basic_info_64: protection, max_protection, inheritance,
+    // shared, ...
+    (kr == 0).then_some((addr as usize, size as usize, info[0], info[3]))
+}
+
 /// Find the registered alias whose `hv_vm_map`'d IPA window contains `ipa`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn lookup_shared_alias(ipa: u64) -> Option<AliasBacking> {

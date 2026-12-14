@@ -4573,7 +4573,9 @@ fn serial_host_failed_stage2_unmap_preserves_custody_and_succeeds_on_retry() {
     );
     assert!(
         !alias_backing_is_live(host_addr),
-        "host mapping must be unmapped after successful retirement"
+        "host mapping must be unmapped after successful retirement (#4093: the region now at \
+         {host_addr:#x} is {:?} as (start, size, protection, shared))",
+        crate::trap::memory_protection::host_region_at(host_addr)
     );
 }
 
