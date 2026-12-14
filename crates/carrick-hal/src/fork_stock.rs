@@ -4349,6 +4349,57 @@ impl<T> ReservedLoan<T> {
     }
 }
 
+/// Each stopped root's live executable identity, seeded at its root fork
+/// seed and consumed by its fork's reserve or settlement (#4102 L6a-1,
+/// moved from `carrick-vmm-hvf`'s fork stock).
+///
+/// Keyed by the root's execution binding, never its CPU: a fork that
+/// parks and reruns settles on whichever CPU runs it, and another root may
+/// have seeded that CPU (#3250).
+#[derive(Debug, Default)]
+pub struct RootExecutableSeeds(Vec<(GrantExecution, std::sync::Arc<dyn ExecutableIdentity>)>);
+
+impl RootExecutableSeeds {
+    /// Seed `execution`'s root executable, replacing any earlier seed of
+    /// the same binding. `None` only clears it.
+    pub fn seed(
+        &mut self,
+        execution: GrantExecution,
+        executable: Option<std::sync::Arc<dyn ExecutableIdentity>>,
+    ) {
+        self.take(execution);
+        if let Some(executable) = executable {
+            self.0.push((execution, executable));
+        }
+    }
+
+    /// The root executable `execution` seeded: the same binding and address
+    /// context, on any CPU.
+    pub fn of(&self, execution: GrantExecution) -> Option<&std::sync::Arc<dyn ExecutableIdentity>> {
+        self.0
+            .iter()
+            .find(|(seed, _)| seed.is_execution(execution))
+            .map(|(_, executable)| executable)
+    }
+
+    /// Consume `execution`'s seed (its binding's), leaving every other
+    /// root's seed, whatever CPU it was seeded on.
+    pub fn take(&mut self, execution: GrantExecution) {
+        self.0.retain(|(seed, _)| seed.binding != execution.binding);
+    }
+
+    /// Release every seed of a root of `mm`, on its exit or image
+    /// replacement.
+    pub fn retire_mm(&mut self, mm: carrick_el1_abi::ReservationMm) {
+        self.0.retain(|(seed, _)| seed.binding.mm.raw() != mm.raw());
+    }
+
+    /// No root holds a seed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 pub mod crossing;
 mod lifecycle_loan;
 pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};

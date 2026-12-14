@@ -4726,3 +4726,72 @@ fn successor_tables_in_place_keep_their_answer_on_a_returned_tail() {
         Some(2)
     );
 }
+
+#[derive(Debug)]
+struct SeededExecutable;
+impl ExecutableIdentity for SeededExecutable {
+    fn display_path(&self) -> String {
+        "/root-image".into()
+    }
+}
+
+/// A root's executable seed (#4102 L6a-1, moved from `carrick-vmm-hvf`)
+/// is found only by its own binding and address context, on any CPU; a
+/// reseed replaces it; taking it leaves every other root's; and retiring
+/// an MM releases only that MM's seeds, dropping their identities.
+#[test]
+fn root_executable_seeds_bind_execution_and_retire_only_the_matching_mm() {
+    let mut seeds = RootExecutableSeeds::default();
+    let retired = execution(41, 0, 301, 0x1000);
+    let other = execution(42, 1, 302, 0x2000);
+    let first: std::sync::Arc<dyn ExecutableIdentity> = std::sync::Arc::new(SeededExecutable);
+    let second: std::sync::Arc<dyn ExecutableIdentity> = std::sync::Arc::new(SeededExecutable);
+    let other_seed: std::sync::Arc<dyn ExecutableIdentity> = std::sync::Arc::new(SeededExecutable);
+    let (first_live, second_live, other_live) = (
+        std::sync::Arc::downgrade(&first),
+        std::sync::Arc::downgrade(&second),
+        std::sync::Arc::downgrade(&other_seed),
+    );
+    seeds.seed(retired, Some(first));
+    seeds.seed(other, Some(other_seed));
+    // A reseed of the same binding replaces the earlier identity.
+    seeds.seed(retired, Some(second));
+    assert_eq!(first_live.strong_count(), 0);
+    let found = |seeds: &RootExecutableSeeds, exec| {
+        seeds
+            .of(exec)
+            .map(|seed| std::sync::Arc::as_ptr(seed).cast::<()>())
+    };
+    assert_eq!(
+        found(&seeds, retired),
+        Some(second_live.as_ptr().cast::<()>())
+    );
+    // The same binding and context on another CPU finds it.
+    let mut moved = retired;
+    moved.cpu = CpuId::new(3);
+    assert_eq!(
+        found(&seeds, moved),
+        Some(second_live.as_ptr().cast::<()>())
+    );
+    // Another address context of the same binding does not.
+    let mut rerooted = retired;
+    rerooted.context.root = page(0x3000);
+    assert_eq!(found(&seeds, rerooted), None);
+    // Taking one root's seed leaves the other's.
+    seeds.take(moved);
+    assert_eq!(second_live.strong_count(), 0);
+    assert_eq!(found(&seeds, retired), None);
+    assert_eq!(other_live.strong_count(), 1);
+    // Retiring an MM releases only that MM's seeds.
+    seeds.seed(retired, Some(std::sync::Arc::new(SeededExecutable)));
+    seeds.retire_mm(mm(301));
+    assert_eq!(found(&seeds, retired), None);
+    assert_eq!(other_live.strong_count(), 1);
+    assert!(!seeds.is_empty());
+    seeds.retire_mm(mm(302));
+    assert_eq!(other_live.strong_count(), 0);
+    assert!(seeds.is_empty());
+    // A `None` seed only clears.
+    seeds.seed(other, None);
+    assert!(seeds.is_empty());
+}
