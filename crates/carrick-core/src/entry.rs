@@ -483,7 +483,7 @@ pub(crate) fn retire_current_with<C: EntryContext>(
         // proof's route before any terminal mutation; a refused route never
         // takes the other one.
         Some(proof) => {
-            if proof.slot() != source.slot || proof.record().id != record {
+            if proof.slot() != source.slot {
                 return None;
             }
             source.zone.release_exit_with(
