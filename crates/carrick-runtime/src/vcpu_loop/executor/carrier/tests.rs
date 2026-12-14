@@ -4,7 +4,7 @@
 //! [`CarrierExecutor`], driven through [`PersistentExecutor`]; only the seat,
 //! the binding and the exit service are doubles, so this runs on every host.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
 
 use carrick_abi::LinuxGuestAbi;
@@ -65,6 +65,8 @@ enum Event {
     IdleEntered,
     /// The pool finished a parked native service with this kernel.
     NativeFinished(usize),
+    /// The loaded task was entered.
+    LoadedEntered,
 }
 
 type Log = Arc<Mutex<Vec<Event>>>;
@@ -223,6 +225,16 @@ struct ProbeSeat {
     /// that is after the pool's last runnable probe and its shutdown check,
     /// right before the idle entry.
     on_bound_cpu: Option<Box<dyn FnOnce() + Send>>,
+    /// The idle-only verdict the next loaded stop is served as; an
+    /// unscripted loaded entry is an error.
+    loaded: Option<ProbeLoaded>,
+}
+
+/// An idle peer's verdict a loaded stop of the probe seat is served as.
+#[derive(Clone, Copy, Debug)]
+enum ProbeLoaded {
+    Unsupported,
+    Service,
 }
 
 /// What an idle entry of the probe seat stopped on.
@@ -237,6 +249,9 @@ enum ProbeIdle {
     ),
     /// Fail the idle entry so `wait_in_guest` returns `Err`.
     Error,
+    /// Serve the idle stop as a loaded seat's exit, which the idle peer
+    /// cannot yield.
+    LoadedExit,
 }
 
 /// A parked native service: it records the kernel the pool finished it with.
@@ -296,7 +311,11 @@ impl CarrierSeat for ProbeSeat {
         ArmedKick::arm(&mut self.cpu, kick)
     }
     fn run_loaded(&mut self, _: ProbeTask, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
-        no_guest()
+        if self.loaded.is_none() {
+            return no_guest();
+        }
+        record(&self.log, Event::LoadedEntered);
+        Ok(())
     }
     fn reset_for_shutdown(&mut self, _: ProbeTask) -> Result<(), TrapError> {
         Ok(())
@@ -448,12 +467,15 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     }
     fn publish_ingress(
         &mut self,
-        _: &mut Lane<ProbeSeat, ProbeBinding>,
+        lane: &mut Lane<ProbeSeat, ProbeBinding>,
         _: &Arc<ProbeBinding>,
         _: ProbeTask,
         _: ExecutionGeneration,
     ) -> Result<(), TrapError> {
-        no_guest()
+        if lane.seat().loaded.is_none() {
+            return no_guest();
+        }
+        Ok(())
     }
     fn resume_blocked(
         &mut self,
@@ -472,12 +494,22 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
         lane: &mut Lane<ProbeSeat, ProbeBinding>,
         seat: StopSeat<'_, '_, ProbeSeat, ProbeBinding, ()>,
     ) -> Result<ServicedStop, TrapError> {
-        let StopSeat::Idle(stopped) = seat else {
-            return no_guest();
+        let stopped = match seat {
+            StopSeat::Loaded(_, ()) => {
+                return match lane.seat_mut().loaded.take() {
+                    Some(ProbeLoaded::Unsupported) => Ok(ServicedStop::Unsupported),
+                    Some(ProbeLoaded::Service) => Ok(ServicedStop::Service(Box::new(ProbeNative(
+                        Arc::clone(&lane.seat().log),
+                    )))),
+                    None => no_guest(),
+                };
+            }
+            StopSeat::Idle(stopped) => stopped,
         };
         match stopped {
             ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(ServicedStop::Returned),
             ProbeIdle::Error => no_guest(),
+            ProbeIdle::LoadedExit => Ok(ServicedStop::Settled(ExecutorExit::Exited)),
             ProbeIdle::Service => Ok(ServicedStop::Service(Box::new(ProbeNative(Arc::clone(
                 &lane.seat().log,
             ))))),
@@ -580,6 +612,7 @@ fn executor_on(
                 physical_idle: false,
                 idle,
                 on_bound_cpu: None,
+                loaded: None,
             },
             idle_kick: ProbeKick::default(),
             idle_armed: None,
@@ -953,6 +986,108 @@ fn zone_seat_idle_service_is_finished_by_the_pool_with_the_schedulers_kernel() {
             core::ptr::from_ref(scheduler.kernel().as_ref()).addr()
         )],
         "the pool finishes the seat's service once, with its own kernel"
+    );
+    executor.destroy().unwrap();
+    scheduler.unregister_executor(&registration).unwrap();
+}
+
+/// A loaded stop served as one of the idle peer's verdicts is refused through
+/// the executor's production boundary (`run_until_boundary`): the boundary is
+/// fatal, the run completes with the refusal, and the task stays loaded on the
+/// seat. Each idle-only verdict is refused on its own (#4070).
+#[test]
+fn loaded_stop_served_as_an_idle_peer_verdict_is_refused() {
+    for (pid, verdict) in [
+        (41_731, ProbeLoaded::Unsupported),
+        (41_732, ProbeLoaded::Service),
+    ] {
+        let mut probe = probe(pid);
+        load(&mut probe);
+        let Probe {
+            mut executor,
+            lease,
+            log,
+            _completed: completed,
+            ..
+        } = probe;
+        executor.lane.seat_mut().loaded = Some(verdict);
+        taken(&log);
+        let scheduler = Arc::clone(&executor.lane.scheduler);
+        let no_descendant = |_, _| -> Result<(), TrapError> { no_guest() };
+        let mut submission = ExecutorSubmissionContext {
+            scheduler: &scheduler,
+            registration: None,
+            publish_test_descendant: &no_descendant,
+            current: None,
+            authority: super::super::ExecutionLeaseAuthoritySlot::new(Some(lease)),
+            exec_replacement: None,
+        };
+        let exit = executor.run_until_boundary(&AtomicBool::new(false), &mut submission);
+        let refusal = match exit {
+            Err(TrapError::Hypervisor(refusal)) => refusal,
+            Err(other) => panic!("{verdict:?}: refused as another error: {other}"),
+            Ok(_) => panic!("{verdict:?}: a loaded seat accepted an idle-only verdict"),
+        };
+        assert_eq!(refusal, "a loaded stop yielded an idle peer's verdict");
+        assert_eq!(
+            taken(&log),
+            [Event::LoadedEntered],
+            "{verdict:?}: the task was entered once and nothing was finished"
+        );
+        assert_eq!(
+            executor.lane.loaded_task(),
+            Some(TASK),
+            "{verdict:?}: the refusal leaves the task loaded"
+        );
+        assert!(
+            completed
+                .try_recv()
+                .is_ok_and(|done| done.is_err_and(|error| error.contains(&refusal))),
+            "{verdict:?}: the run completes with the refusal"
+        );
+    }
+}
+
+/// An idle stop served as a loaded seat's exit is refused through the pool's
+/// idle wait: the wait is fatal, the slot is not admitted as idle, and the
+/// idle kick is disarmed (#4070).
+#[test]
+fn idle_stop_served_as_a_loaded_exit_is_refused() {
+    test_zone!(zone, slot);
+    let (kernel, _root) = bootstrap(23_611);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let registration = scheduler.register_executor(kick.clone()).unwrap();
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::LoadedExit),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &registration, &kick);
+        match next {
+            Err(super::super::NextError::Fatal(refusal)) => assert!(
+                refusal.contains("the idle peer's stop yielded a loaded exit"),
+                "refusal: {refusal}"
+            ),
+            Ok(next) => panic!(
+                "an idle seat accepted a loaded exit (a task: {})",
+                next.is_some()
+            ),
+            Err(_) => panic!("an idle seat refused a loaded exit as a non-fatal error"),
+        }
+    });
+    assert!(
+        executor.lane.idle_armed.is_none(),
+        "the refused idle stop disarms the idle kick"
+    );
+    assert_eq!(executor.lane.idle_kick.snapshot(), (false, 1, 1));
+    assert_eq!(
+        taken(&log),
+        [Event::BoundCpu(Some(0)), Event::IdleEntered],
+        "the idle peer was entered once and nothing was finished"
     );
     executor.destroy().unwrap();
     scheduler.unregister_executor(&registration).unwrap();
