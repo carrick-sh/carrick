@@ -7448,7 +7448,10 @@ fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun(
         .unwrap();
     drop(parent_auth);
 
-    let _ = pool.shutdown();
+    terminal_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("parent terminal settlement");
+    pool.shutdown().expect("clean shutdown");
 
     assert_eq!(
         activated.load(Ordering::SeqCst),
@@ -7467,8 +7470,8 @@ fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun(
         "the child was never published"
     );
     assert!(
-        terminal_rx.try_iter().count() <= 1,
-        "the parent settles terminally at most once"
+        terminal_rx.try_iter().count() == 0,
+        "the parent settles terminally exactly once"
     );
 }
 
@@ -7522,7 +7525,7 @@ fn vfork_parent_reaped_under_its_settlement_drops_the_child_activation_unrun() {
     );
     resume.wait();
 
-    let _ = pool.shutdown();
+    pool.shutdown().expect("clean shutdown after reap");
 
     assert_eq!(
         fixture
@@ -7537,10 +7540,7 @@ fn vfork_parent_reaped_under_its_settlement_drops_the_child_activation_unrun() {
         0,
         "a reaped parent must not activate its vfork child"
     );
-    assert_eq!(
-        control.wait_service.enrolled_registration_count_for_test(),
-        0
-    );
+    assert_eq!(control.wait_service.live_registration_count_for_test(), 0);
     assert_eq!(
         fixture.runtime_directory.live_job_group_count(),
         0,
