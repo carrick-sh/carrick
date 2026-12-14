@@ -1880,6 +1880,18 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group<C, B>(
         closer_parked_hook.store(true, Ordering::Release);
     }));
 
+    *fixture.runtime.retire_before_unregister_hook.lock() = Some(Box::new(move || {
+        assert_eq!(
+            fixture.zone.slot(sibling_slot).queued(),
+            0,
+            "no wake before unregister"
+        );
+        assert!(matches!(
+            fixture.zone.record(sibling_record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+    }));
+
     let mut leader_service = fixture.service();
     leader_service.waker_slot = fixture.slot;
     leader_service.tid_words.insert((1, 0x4000), 41);
@@ -1998,12 +2010,21 @@ fn ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64() {
     );
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removal {
+    Exact,
+    MissingIndex,
+    ForeignRegistration,
+}
+
 /// #3984: if a sibling calls `exit_group(7)` after the entryless ring leader
 /// committed its raw `exit(5)` in `serve_exit` but before `retire_thread_identity`
 /// unregistered it from `NativeProcessRegistry`, `exit_group(7)` must stay
 /// parked. Only exact registry removal may publish the ring retirement.
 #[cfg(test)]
 fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C, B>(
+    removal: Removal,
     make_words: fn(super::AddressContext<super::RootGpa>) -> C,
     isa: carrick_personality_linux::crossing::HostCrossingSet,
 ) where
@@ -2032,9 +2053,24 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
         .retirement
         .clone();
 
+    let observed = retirement.clone();
     let closed_at_boundary = std::sync::Arc::new(AtomicBool::new(false));
     let closed_at_boundary_hook = closed_at_boundary.clone();
     *fixture.runtime.raw_exit_after_commit_hook.lock() = Some(Box::new(move || {
+        // Observe the actual release boundary, before the registry write.
+        assert_eq!(fixture.zone.slot(fixture.slot).current(), None);
+        assert_ne!(fixture.zone.record_ref(fixture.record.id), fixture.record);
+        assert!(observed.receipt().is_none());
+        assert!(observed.registration.lock().is_some());
+        assert!(
+            fixture
+                .registry
+                .state
+                .lock()
+                .members
+                .values()
+                .any(|m| m.record == fixture.record)
+        );
         let mut sibling_service = fixture.service();
         let mut sibling_entry = fixture
             .runtime
@@ -2064,6 +2100,36 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
             fixture.zone.record(sibling_record.id).claim(),
             carrick_sched_core::Claim::Parked { .. }
         ));
+        assert_eq!(fixture.zone.slot(sibling_slot).queued(), 0);
+        match removal {
+            Removal::Exact => {}
+            Removal::MissingIndex => {
+                let mut state = fixture.registry.state.lock();
+                let key = *state
+                    .members
+                    .iter()
+                    .find(|(_, m)| m.record == fixture.record)
+                    .unwrap()
+                    .0;
+                state.records.retain(|_, owner| *owner != key);
+            }
+            Removal::ForeignRegistration => {
+                // Same fixture identity, different control allocation and registration.
+                let foreign = super::native_exec_fixture_for::<C, B>(make_words);
+                let other = foreign
+                    .registry
+                    .state
+                    .lock()
+                    .members
+                    .values()
+                    .find(|m| m.record == foreign.record)
+                    .unwrap()
+                    .retirement
+                    .clone();
+                let token = other.registration.lock().take().unwrap();
+                *observed.registration.lock() = Some(token);
+            }
+        }
         closed_at_boundary_hook.store(true, Ordering::Release);
     }));
 
@@ -2098,6 +2164,44 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group<C
         CompletionRoute::Suspended
     );
     assert!(closed_at_boundary.load(Ordering::Acquire));
+    if removal != Removal::Exact {
+        assert!(retirement.receipt().is_none());
+        assert_eq!(leader_entry.take_root_exit(), None);
+        assert_eq!(
+            fixture.zone.slot(sibling_slot).queued(),
+            0,
+            "no close notification"
+        );
+        assert!(matches!(
+            fixture.zone.record(sibling_record.id).claim(),
+            carrick_sched_core::Claim::Parked { .. }
+        ));
+        {
+            let graph = fixture.runtime.graph.lock();
+            let pending = graph.pending.exit(&graph.root_key).expect("no settlement");
+            assert!(pending.wake.is_some());
+            assert!(pending.readiness(fixture.page).unwrap().is_err());
+        }
+        assert!(
+            fixture
+                .registry
+                .state
+                .lock()
+                .members
+                .values()
+                .any(|m| m.record == fixture.record),
+            "refusal retains the registered row"
+        );
+        assert!(
+            retirement.registration.lock().is_some(),
+            "refusal retains the token"
+        );
+        assert_eq!(
+            leader_entry.take_run_failure().map(|f| f.reason),
+            Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined)
+        );
+        return;
+    }
     assert!(leader_entry.take_run_failure().is_none());
     assert_eq!(leader_entry.take_root_exit(), None);
     drop(leader_entry);
@@ -2185,6 +2289,7 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x
         super::ParkedContextWords,
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
     >(
+        Removal::Exact,
         words,
         carrick_personality_linux::crossing::HostCrossingSet::X86,
     );
@@ -2197,9 +2302,40 @@ fn ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_a
         carrick_sched_core::Aarch64ParkedContext,
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
     >(
+        Removal::Exact,
         arm_syscall_words,
         carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
     );
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_refused_removal_leaves_close_parked_x86() {
+    for fault in [Removal::MissingIndex, Removal::ForeignRegistration] {
+        ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+            super::ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(
+            fault,
+            words,
+            carrick_personality_linux::crossing::HostCrossingSet::X86,
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ring_leader_refused_removal_leaves_close_parked_aarch64() {
+    for fault in [Removal::MissingIndex, Removal::ForeignRegistration] {
+        ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group::<
+            carrick_sched_core::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(
+            fault,
+            arm_syscall_words,
+            carrick_personality_linux::crossing::HostCrossingSet::Aarch64,
+        );
+    }
 }
 
 /// #4022: a worker's raw `exit` leaves `resources.members` and drops the
