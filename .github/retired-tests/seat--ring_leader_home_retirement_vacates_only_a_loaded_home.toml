@@ -1,0 +1,4 @@
+test = "seat::tests::ring_leader_home_retirement_vacates_only_a_loaded_home"
+reason = "#4060 (L4d): the RingLeaderHome enum this table test covered is deleted; the proof's route is read from the slot and witnessed at the release."
+replaced_by = "entry_completion::ring_exit_proof_is_minted_only_from_the_running_slot"
+pr = 4062
