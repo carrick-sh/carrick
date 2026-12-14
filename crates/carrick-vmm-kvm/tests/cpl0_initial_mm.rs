@@ -4,6 +4,8 @@
 
 use carrick_mem::x86_initial_image::prepare_x86_elf;
 use carrick_vmm_kvm::cpl0_boot::{Cpl0Carrier, InitialReservationLimits, InitialTaskBinding};
+#[path = "common/idle_peer_host_kick.rs"]
+mod idle_peer_host_kick;
 #[path = "common/kvm_pool_fixture.rs"]
 mod kvm_pool_fixture;
 use carrick_x86::cpl0_entry::OBSERVE_INITIAL_MM;
@@ -7264,6 +7266,33 @@ fn idle_kick_with_switched_native_record_reenters_after_second_kick() {
 #[test]
 fn idle_kick_with_switched_native_record_waits_for_busy_holder_release() {
     idle_kick_with_switched_native_record_case(false, true);
+}
+
+/// #4010: the KVM row of the shared host-kick witness
+/// (`common/idle_peer_host_kick.rs`; soft x86 row:
+/// `cpl0_soft_pool::soft_idle_host_kick_with_switched_native_record_settles_before_next_load`).
+/// A real host SIGHUP, which the guest ignores, makes the pool's signal pump
+/// kick the idle peer while its slot still holds the child's switched native
+/// record; the shared issuer settles the slot before any host probe or load.
+#[test]
+fn idle_host_kick_with_switched_native_record_settles_before_next_load() {
+    const TEST: &str = "idle_host_kick_with_switched_native_record_settles_before_next_load";
+    carrick_test_support::require_kvm!();
+    if !is_bounded_child(TEST) {
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            TEST,
+            Duration::from_secs(60),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "2");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let elf = idle_peer_host_kick::fixture(3_000_000_000);
+    let (carrier, root, dispatcher) =
+        boot_initial_mm_carrier(&elf, idle_peer_host_kick::ROOT_AFFINITY_IDLE_PEER);
+    idle_peer_host_kick::host_kick_on_occupied_idle_peer_settles(carrier, root, dispatcher);
 }
 
 fn idle_kick_with_switched_native_record_case(second_kick: bool, expect_busy: bool) {
