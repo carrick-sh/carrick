@@ -4,14 +4,15 @@
  * thread-stock ticket), on the #3988 terminal-owner harness.
  *
  * The root blocks in `read(pipe)` into an untouched anonymous page (the
- * #3902 owner-wait origin), so it waits on the host. The worker first asks
- * getrandom for entropy: its first call, on the idle seat, which holds no
- * task lease, so the entropy ticket goes back to the pool (S4). It then
- * waits for one byte from the real stdin pipe; the host witness writes it
- * only after the run's report shows the root's host wait. Then it:
+ * #3902 owner-wait origin), so it waits on the host. The worker makes no
+ * host crossing before its tickets, so it runs on the idle seat, which
+ * holds no task lease. There it:
+ *   - asks getrandom for entropy: the ticket goes back to the pool (S4);
  *   - clones LEAVES threads one after another, each joined before the next,
  *     so the host-stocked birth pool runs dry and EL1 asks the carrier for
- *     thread stock from the idle seat;
+ *     thread stock from the idle seat (S6);
+ *   - waits for one byte from the real stdin pipe, which the host witness
+ *     writes only after the run's report shows the root's host wait;
  *   - writes one byte into the root's pipe, which ends the root's wait.
  * The root then joins the worker and exits 0. No timing sleeps.
  *
@@ -170,10 +171,9 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     if (sys3(278, (u64)entropy, sizeof(entropy), 0) != (i64)sizeof(entropy)) {
         exit_group(83);
     }
-    char release = 0;
-    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
-        exit_group(81);
-    }
+    /* Still before any host crossing: each leaf is born, runs and is joined
+     * in the ring on the idle seat, so a birth that finds the host-stocked
+     * pool empty asks for thread stock there (S6). */
     for (int i = 0; i < LEAVES; i++) {
         if (spawn_leaf(i) < 0) {
             exit_group(84);
@@ -181,6 +181,10 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         if (join_tid(&leaf_tidwords[i]) != 0) {
             exit_group(85);
         }
+    }
+    char release = 0;
+    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
+        exit_group(81);
     }
     static const char done = 'd';
     if (sys3(64, (u64)pipe_a[1], (u64)&done, 1) != 1) {
