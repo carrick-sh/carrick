@@ -113,6 +113,7 @@ fn soft_two_thread_pipe_epoll_wake_stays_in_ring() {
             bounded_child::run_bounded_child_with(TEST, Duration::from_secs(180), |command| {
                 command.env("CARRICK_EXPOSED_CPUS", "2");
             });
+        println!("{child}");
         assert!(child.passed(), "{child}");
         return;
     }

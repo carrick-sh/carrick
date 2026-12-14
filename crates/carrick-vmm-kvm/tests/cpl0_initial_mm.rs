@@ -7317,6 +7317,7 @@ fn two_thread_pipe_epoll_wake_stays_in_ring() {
                 command.env("CARRICK_EXPOSED_CPUS", "2");
             },
         );
+        println!("{child}");
         assert!(child.passed(), "{child}");
         return;
     }
