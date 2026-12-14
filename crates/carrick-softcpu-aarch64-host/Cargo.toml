@@ -43,13 +43,13 @@ tempfile.workspace = true
 # Integration tests supply their own block executor to the production pool.
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-linux", "soft-a64-test-support"] }
+carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-linux", "carrier-pool-test-control"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-macos", "soft-a64-test-support"] }
+carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-macos", "carrier-pool-test-control"] }
 
 [target.'cfg(target_os = "freebsd")'.dev-dependencies]
-carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-freebsd", "soft-a64-test-support"] }
+carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-freebsd", "carrier-pool-test-control"] }
 
 [target.'cfg(target_os = "netbsd")'.dev-dependencies]
-carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-netbsd", "soft-a64-test-support"] }
+carrick-runtime = { path = "../carrick-runtime", default-features = false, features = ["platform-netbsd", "carrier-pool-test-control"] }

@@ -54,7 +54,7 @@ pub(crate) mod aarch64;
 pub(crate) mod births;
 pub(crate) mod forward;
 #[cfg(any(
-    feature = "soft-a64-test-support",
+    feature = "carrier-pool-test-control",
     all(
         feature = "platform-linux",
         target_os = "linux",

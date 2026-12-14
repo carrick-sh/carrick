@@ -116,7 +116,7 @@ pub(crate) struct SoftA64IdleStop {
 pub(crate) struct SoftA64SeatFactory<X: PoolExecutor = HostBlockRunner> {
     carrier: Mutex<Option<SoftSeatCarrier<X>>>,
     returned: Arc<Mutex<Option<SoftSeatCarrier<X>>>>,
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     signal: Option<SignalHook>,
     scheduler: Mutex<Option<std::sync::Weak<Scheduler>>>,
     deadline_notifier: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -138,7 +138,7 @@ impl<X: PoolExecutor> SoftA64SeatFactory<X> {
         Self {
             carrier: Mutex::new(carrier),
             returned: Arc::new(Mutex::new(None)),
-            #[cfg(feature = "soft-a64-test-support")]
+            #[cfg(feature = "carrier-pool-test-control")]
             signal: None,
             scheduler: Mutex::new(None),
             deadline_notifier: Mutex::new(None),
@@ -258,7 +258,7 @@ impl<X: PoolExecutor> CarrierSeatFactory for SoftA64SeatFactory<X> {
         Ok(SoftA64Seat {
             carrier: Some(carrier),
             returned: Arc::clone(&self.returned),
-            #[cfg(feature = "soft-a64-test-support")]
+            #[cfg(feature = "carrier-pool-test-control")]
             signal: self.signal.clone(),
             wake_slot,
             loaded: None,
@@ -272,7 +272,7 @@ impl<X: PoolExecutor> CarrierSeatFactory for SoftA64SeatFactory<X> {
 pub(crate) struct SoftA64Seat<X: PoolExecutor = HostBlockRunner> {
     carrier: Option<SoftSeatCarrier<X>>,
     returned: Arc<Mutex<Option<SoftSeatCarrier<X>>>>,
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     signal: Option<SignalHook>,
     wake_slot: Arc<SingleCarrierHandbackWait>,
     loaded: Option<SoftA64Task>,
@@ -2630,13 +2630,13 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             }
             Ok::<_, TrapError>(())
         };
-        #[cfg(feature = "soft-a64-test-support")]
+        #[cfg(feature = "carrier-pool-test-control")]
         if let Some(hook) = &lane.seat().signal {
             hook(SoftSignalPublishSite::PreEntry, &context, &mut publish)?;
         } else {
             publish()?;
         }
-        #[cfg(not(feature = "soft-a64-test-support"))]
+        #[cfg(not(feature = "carrier-pool-test-control"))]
         publish()?;
         Ok(LoadedHostIngress {
             context,
@@ -3076,9 +3076,9 @@ impl TaskBindingResolver<SoftA64TaskBinding> for TaskBindingDirectory<SoftA64Tas
 pub struct RootLaunch<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> {
     stall_report: Option<&'a std::path::Path>,
     executor: Result<X, String>,
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     setup: Option<Setup<'a, X>>,
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     signal: Option<SignalHook>,
 }
 
@@ -3088,25 +3088,25 @@ impl<'a> From<Option<&'a std::path::Path>> for RootLaunch<'a, HostBlockRunner> {
             stall_report,
             executor: HostBlockRunner::new()
                 .map_err(|e| format!("HostBlockRunner::new failed: {e:?}")),
-            #[cfg(feature = "soft-a64-test-support")]
+            #[cfg(feature = "carrier-pool-test-control")]
             setup: None,
-            #[cfg(feature = "soft-a64-test-support")]
+            #[cfg(feature = "carrier-pool-test-control")]
             signal: None,
         }
     }
 }
 
-#[cfg(feature = "soft-a64-test-support")]
+#[cfg(feature = "carrier-pool-test-control")]
 type Setup<'a, X> = Box<dyn FnOnce(&mut SoftAarch64Engine<X>) -> Result<(), String> + 'a>;
 
-#[cfg(feature = "soft-a64-test-support")]
+#[cfg(feature = "carrier-pool-test-control")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftSignalPublishSite {
     PreEntry,
     SyscallCompletion,
 }
 
-#[cfg(feature = "soft-a64-test-support")]
+#[cfg(feature = "carrier-pool-test-control")]
 type SignalHook = Arc<
     dyn Fn(
             SoftSignalPublishSite,
@@ -3117,7 +3117,7 @@ type SignalHook = Arc<
         + Sync,
 >;
 
-#[cfg(feature = "soft-a64-test-support")]
+#[cfg(feature = "carrier-pool-test-control")]
 impl<'a, X: SpawnExecutor<Error: std::fmt::Debug> + Send + 'static> RootLaunch<'a, X> {
     pub fn for_test(
         executor: X,
@@ -3224,7 +3224,7 @@ pub(crate) fn run_prepared_soft_a64_root(
         None,
         &seats,
         Some(boot.into_carrier()),
-        #[cfg(feature = "soft-a64-test-support")]
+        #[cfg(feature = "carrier-pool-test-control")]
         None,
         #[cfg(test)]
         None,
@@ -3409,7 +3409,7 @@ fn execute_root<X: PoolExecutor>(
     // below, or here with `seats` or as `carrier`), and its own release
     // orders the zone, the kernel graph, the aperture and the engine.
     let factory = SoftA64SeatFactory::unsupplied();
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     let factory = SoftA64SeatFactory {
         signal: launch.signal,
         ..factory
@@ -3424,7 +3424,7 @@ fn execute_root<X: PoolExecutor>(
         launch.stall_report,
         &seats,
         Some(boot.into_carrier()),
-        #[cfg(feature = "soft-a64-test-support")]
+        #[cfg(feature = "carrier-pool-test-control")]
         launch.setup,
         #[cfg(test)]
         idle_observations,
@@ -3550,7 +3550,7 @@ fn drive_root_pool<X: PoolExecutor>(
     stall_report: Option<&std::path::Path>,
     seats: &Arc<SoftA64SeatFactory<X>>,
     mut carrier: Option<SoftSeatCarrier<X>>,
-    #[cfg(feature = "soft-a64-test-support")] setup: Option<Setup<'_, X>>,
+    #[cfg(feature = "carrier-pool-test-control")] setup: Option<Setup<'_, X>>,
     #[cfg(test)] idle_observations: Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
 ) -> Result<SoftRootDriven, String> {
     use carrick_softcpu_aarch64_host::{SoftHostSignalScope, SoftRootView};
@@ -3650,7 +3650,7 @@ fn drive_root_pool<X: PoolExecutor>(
     )
     .map_err(|error| format!("install the soft A64 thread births: {error}"))?;
     let host_signals = SoftHostSignalScope::bind(engine);
-    #[cfg(feature = "soft-a64-test-support")]
+    #[cfg(feature = "carrier-pool-test-control")]
     if let Some(setup) = setup {
         setup(engine)?;
     }

@@ -143,7 +143,7 @@ impl Aarch64LoadIdentity {
     /// and nothing here can begin an ASID load or publish a space. Only the
     /// soft A64 seat's build has it: an HVF binding always holds its lease.
     #[cfg(any(
-        feature = "soft-a64-test-support",
+        feature = "carrier-pool-test-control",
         all(
             feature = "platform-linux",
             target_os = "linux",
