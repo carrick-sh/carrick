@@ -6393,4 +6393,254 @@ mod tests {
             "unexpected bounded-run error: {msg}"
         );
     }
+
+    /// #4078 Factor #1 red-first counter-budget witness: across EL0 <-> EL1
+    /// `SVC`/`ERET` transitions, `Stop::Budget` quanta, and unchanged-epoch
+    /// `HVC` host exits, `SoftAarch64Vcpu::run` must keep chains and stage-1
+    /// translations resident (`link_drops{mode} == 0`, total `link_drops == 0`,
+    /// cold-only `stage1_walks`) while still dropping links on real code writes
+    /// (`LinkDropCause::Code`) and stage-2 permission/TLB changes
+    /// (`LinkDropCause::Tlb`).
+    #[test]
+    fn soft_vcpu_preserves_chains_and_stage1_tlb_across_el_switches_quanta_and_clean_hvcs() {
+        use carrick_softcpu_aarch64::dispatch::{
+            BlockMemory, ChainBudget, ChainExit, ExecuteBlock, ResidentBlock,
+        };
+        use carrick_softcpu_aarch64::state::{ExceptionLevel, Sctlr, StackSelect, SystemValue};
+        use carrick_softcpu_aarch64::translate::{BlockExit, TranslatedBlock};
+        use carrick_softmmu::slow_path::LinkDropCause;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        struct LinkTrackingExecutor {
+            linked: BTreeSet<(bool, u64)>,
+            unlinks: u64,
+        }
+
+        impl ExecuteBlock for LinkTrackingExecutor {
+            type Error = &'static str;
+            type Code = ();
+
+            fn chain_blocks(&self) -> bool {
+                true
+            }
+
+            fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
+                // Key by (el1, pc) when `is_el1` exists, or pc before; here we
+                // track linked addresses to observe every `unlink` call.
+                self.linked
+                    .insert((false, resident.prepared().0.guest().start().0))
+            }
+
+            fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
+                let had = !self.linked.is_empty();
+                if let Some(target) = frame {
+                    let before = self.linked.len();
+                    self.linked
+                        .retain(|&(_, pc)| (pc & !(GUEST_PAGE_BYTES - 1)) != target.raw());
+                    let dropped = self.linked.len() != before;
+                    if dropped {
+                        self.unlinks += 1;
+                    }
+                    dropped
+                } else {
+                    self.linked.clear();
+                    if had {
+                        self.unlinks += 1;
+                    }
+                    had
+                }
+            }
+
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                let _ = (block, cpu);
+                Ok(0)
+            }
+
+            fn execute_chain(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                cpu: &mut CpuState,
+                _: BlockMemory<'_>,
+                _budget: ChainBudget<'_>,
+            ) -> Result<ChainExit<()>, Self::Error> {
+                let target = match block.exits().first().copied() {
+                    Some(BlockExit::Continue(pc)) => pc,
+                    _ => cpu.pc,
+                };
+                Ok(ChainExit::single(0, target))
+            }
+        }
+
+        const TABLES: u64 = 0x4000_0000;
+        const EL0_CODE: u64 = 0x4000_4000;
+        const VBAR: u64 = 0x4000_8000;
+        const PAGE: u64 = GUEST_PAGE_BYTES;
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+
+        let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
+        {
+            let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+            stage2
+                .map_owned_anonymous(
+                    TABLES,
+                    16 * PAGE,
+                    MemPerms {
+                        read: true,
+                        write: true,
+                        exec: true,
+                    },
+                    false,
+                )
+                .expect("map test stage-2 region");
+
+            // Build 4-level stage-1 tables for VA 0x4000_0000..0x4001_0000 (L0[0]->L1[1]->L2[0]->L3).
+            let table = |next: u64| next | 0b11;
+            // AF=1 (bit 10), SH=11 (bits 9:8), AP=01 (EL0+EL1 RW, bit 6), page desc (0b11).
+            let user_exec_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (1 << 6) | 0b11;
+            // EL1-only RWX leaf (AP=00, UXN=1 bit 54).
+            let kern_exec_leaf = |pa: u64| pa | (1 << 54) | (1 << 10) | (0b11 << 8) | 0b11;
+
+            let l0 = TABLES;
+            let l1 = TABLES + PAGE;
+            let l2 = TABLES + 2 * PAGE;
+            let l3 = TABLES + 3 * PAGE;
+            stage2
+                .write_gpa_bytes(l0, &table(l1).to_le_bytes())
+                .unwrap();
+            // VA 0x4000_0000 has L1 index 1 (1 GiB).
+            stage2
+                .write_gpa_bytes(l1 + 8, &table(l2).to_le_bytes())
+                .unwrap();
+            stage2
+                .write_gpa_bytes(l2, &table(l3).to_le_bytes())
+                .unwrap();
+            // L3 indices: EL0_CODE = 4, VBAR = 8.
+            stage2
+                .write_gpa_bytes(l3 + 4 * 8, &user_exec_leaf(EL0_CODE).to_le_bytes())
+                .unwrap();
+            stage2
+                .write_gpa_bytes(l3 + 8 * 8, &kern_exec_leaf(VBAR).to_le_bytes())
+                .unwrap();
+
+            // EL0 code at EL0_CODE:
+            //   +0x00: nop; b +8 (chainable block 1 -> EL0_CODE+0x08)
+            //   +0x08: svc #0   (traps to EL1 VBAR+0x400; ELR = EL0_CODE+0x0c)
+            //   +0x0c: b -0x0c  (chainable block 2 -> EL0_CODE)
+            let el0_words: [u32; 4] = [0xd503_201f, 0x1400_0001, 0xd400_0001, 0x17ff_fffd];
+            let el0_bytes: Vec<u8> = el0_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            stage2.write_gpa_bytes(EL0_CODE, &el0_bytes).unwrap();
+
+            // EL1 vector at VBAR + 0x400 (Lower EL AArch64 sync):
+            //   +0x00: nop; b +8 (chainable EL1 block -> VBAR+0x408)
+            //   +0x08: hvc #5   (exits SoftAarch64Vcpu::run with Aarch64Exit::Halt)
+            //   +0x0c: eret     (returns to EL0 EL0_CODE+0x0c)
+            let el1_words: [u32; 4] = [0xd503_201f, 0x1400_0001, 0xd400_00a2, 0xd69f_03e0];
+            let el1_bytes: Vec<u8> = el1_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            stage2.write_gpa_bytes(VBAR + 0x400, &el1_bytes).unwrap();
+        }
+
+        let mut cpu = boot_cpu(0, vmm.boot_count);
+        cpu.pstate.el = ExceptionLevel::El0;
+        cpu.pstate.sp = StackSelect::El0;
+        cpu.pc = ProgramCounter(EL0_CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+
+        let mut vcpu = SoftAarch64Vcpu::new_seated(
+            cpu,
+            LinkTrackingExecutor {
+                linked: BTreeSet::new(),
+                unlinks: 0,
+            },
+            Arc::clone(&vmm.stage2),
+            Arc::clone(&vmm.seat),
+            None,
+            None,
+            vmm.boot_count,
+        );
+        // Small quantum (2 blocks) so each round-trip also crosses `Stop::Budget`.
+        vcpu.block_quantum = 2;
+
+        // Run 6 full EL0 -> SVC -> EL1 -> HVC #5 -> (host return) -> ERET -> EL0 cycles.
+        for cycle in 0..6 {
+            let exit = vcpu.run().expect("cycle must reach HVC #5 cleanly");
+            assert!(
+                matches!(exit, Aarch64Exit::Halt),
+                "cycle {cycle}: expected Halt from HVC #5, got {exit:?}"
+            );
+        }
+
+        let work = vcpu.run_work();
+        assert_eq!(
+            work.chain.link_drops_for(LinkDropCause::Mode),
+            0,
+            "EL0 <-> EL1 SVC/ERET transitions must not drop chain links: {work:?}"
+        );
+        assert_eq!(
+            work.chain.link_drops(),
+            0,
+            "Stop::Budget quanta and unchanged-epoch HVC exits must not drop chain links: {work:?}"
+        );
+        assert!(
+            work.stage1_walks <= 4,
+            "persistent PhysicalTlb must walk only cold pages across quanta and clean HVCs (got {} walks): {work:?}",
+            work.stage1_walks
+        );
+
+        // Negative witness 1: host code write between runs must bump code_epoch
+        // and drop links with LinkDropCause::Code.
+        {
+            let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+            stage2
+                .write_gpa_bytes(EL0_CODE, &0xd503_201f_u32.to_le_bytes())
+                .expect("rewrite code word");
+        }
+        let exit = vcpu.run().expect("post-code-write cycle");
+        assert!(matches!(exit, Aarch64Exit::Halt));
+        assert_eq!(
+            vcpu.run_work().chain.link_drops_for(LinkDropCause::Code),
+            1,
+            "host write to a code page between runs must trigger LinkDropCause::Code"
+        );
+
+        // Negative witness 2: stage-2 permission edit between runs must bump
+        // tlb_generation and drop links with LinkDropCause::Tlb.
+        {
+            let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+            stage2
+                .protect_stage2(
+                    EL0_CODE,
+                    PAGE,
+                    MemPerms {
+                        read: true,
+                        write: false,
+                        exec: true,
+                    },
+                )
+                .expect("protect code page RX");
+        }
+        let exit = vcpu.run().expect("post-protect cycle");
+        assert!(matches!(exit, Aarch64Exit::Halt));
+        assert_eq!(
+            vcpu.run_work().chain.link_drops_for(LinkDropCause::Tlb),
+            1,
+            "stage-2 permission edit between runs must trigger LinkDropCause::Tlb"
+        );
+    }
 }
