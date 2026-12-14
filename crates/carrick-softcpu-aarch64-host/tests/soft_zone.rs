@@ -1986,7 +1986,7 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
             },
         )
         .with_signal_hook(move |site, _ctx, publish| {
-            let result = publish()?;
+            publish()?;
             if site == SoftSignalPublishSite::PreEntry {
                 let kill_served = kill_counters
                     .lock()
@@ -2010,7 +2010,7 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
                     }
                 }
             }
-            Ok(result)
+            Ok(())
         }),
     )
     .expect("rt_sigreturn under owed host work must complete cleanly");
