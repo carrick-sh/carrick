@@ -1324,6 +1324,11 @@ impl Thread {
     /// the only evidence available. See
     /// [`BlockedContinuation::diagnostic`](crate::kernel::continuation::BlockedContinuation::diagnostic).
     #[cfg(test)]
+    pub(crate) fn control_quantum_pending_for_test(&self) -> bool {
+        self.execution.lock().control_quantum.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn blocked_ready_event_for_test(
         &self,
     ) -> Result<
