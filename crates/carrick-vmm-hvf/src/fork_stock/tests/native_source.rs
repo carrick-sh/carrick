@@ -241,7 +241,7 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
             .owner
             .child_physical_mut(mm, root)
             .unwrap()
-            .sources
+            .sources_mut()
             .inherit(std::sync::Arc::new(IdentitySource(source)));
         root
     };

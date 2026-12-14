@@ -4,6 +4,7 @@ use carrick_aarch64::persistent::Aarch64NativeService as _;
 use carrick_core_abi::service::{
     ServiceCell, ServiceError, ServiceFailureCode, ServiceRequest, ServiceSelector, ServiceTicket,
 };
+use carrick_hal::physical_grants::NativeSupplyCustody as _;
 use carrick_sched_core::object_wait::ObjectWaitKey;
 use core::ops::Deref;
 
@@ -134,7 +135,7 @@ fn with_native_sources_of<R>(
     }
     let root = stock.owner.child_root(handle.mm())?;
     let physical = stock.owner.child_physical_mut(handle.mm(), root)?;
-    Some(f(&mut physical.sources))
+    Some(f(physical.sources_mut()))
 }
 
 impl NativeService {
@@ -574,7 +575,7 @@ impl NativeService {
             .ok_or_else(|| stale())?;
         let source = match window.host_backing {
             None => None,
-            Some(identity) => match physical.sources.retain(identity, || None) {
+            Some(identity) => match physical.sources().retain(identity, || None) {
                 Some(source) => Some(source),
                 // A sibling thread's unmap can retire this source between
                 // ring selection and this supply step (#3912): the shared
@@ -632,10 +633,11 @@ impl NativeService {
             ),
             root_generation: carrick_guest_arch::ContextGeneration::new(handle.incarnation()),
         };
-        let grants = physical
-            .supplied
-            .get_or_insert_with(|| carrick_hal::physical_grants::NativePhysicalGrants::new(owner));
-        if grants.owner() != owner || grants.failed() || physical.rollback.failed() {
+        let (grants, rollback) =
+            carrick_hal::physical_grants::NativePreparedSupplyCustody::prepared_supply(
+                physical, owner,
+            );
+        if grants.owner() != owner || grants.failed() || rollback.failed() {
             return Err(stale());
         }
         // SAFETY: intake retains this authenticated request-owned reply.
@@ -676,7 +678,7 @@ impl NativeService {
         }
         let staged_result =
             carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
-                Arc::clone(&physical.rollback),
+                Arc::clone(&rollback),
                 inventory,
                 [carrick_guest_arch::FrameGpa::new(ipa)],
                 0,
@@ -697,8 +699,8 @@ impl NativeService {
                 // attempts undo; an unknown undo already retained the receipt.
                 // Couple this allocation to that failure custody before any
                 // backend release can discard its bytes.
-                if physical.rollback.failed() {
-                    physical.rollback.retain_allocation(retained);
+                if rollback.failed() {
+                    rollback.retain_allocation(retained);
                     stock
                         .owner
                         .quarantine_native_supply(handle, root)
@@ -710,10 +712,10 @@ impl NativeService {
                     Ok(
                         carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement,
                     ) => {
-                        physical.rollback.retain_until_mm_retirement(retained);
+                        rollback.retain_until_mm_retirement(retained);
                     }
                     Err(release_error) => {
-                        physical.rollback.retain_allocation(retained);
+                        rollback.retain_allocation(retained);
                         stock
                             .owner
                             .quarantine_native_supply(handle, root)
@@ -791,8 +793,7 @@ impl NativeService {
             .owner
             .child_physical_mut(handle.mm(), root)
             .ok_or_else(|| stale())?
-            .supplied
-            .as_mut()
+            .supplied()
             .ok_or_else(|| stale())?
             .stage_backing_reply(reply_slot, window, txn, unpublished, |backing| {
                 backing.release_unused()
@@ -905,7 +906,7 @@ impl NativeService {
         let grants = stock
             .owner
             .child_physical_mut(handle.mm(), root)
-            .and_then(|physical| physical.supplied.as_mut())
+            .and_then(|physical| physical.supplied())
             .ok_or_else(stale)?;
         // Acquire the host mutex before the guest queue, never beneath it.
         // No native-service queue holder acquires ForkStock. This queue spans
@@ -1443,15 +1444,16 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                     .owner
                     .child_physical_mut(handle.mm(), root)
                     .ok_or_else(|| stale())?;
-                let grants = physical.supplied.get_or_insert_with(|| {
-                    carrick_hal::physical_grants::NativePhysicalGrants::new(owner)
-                });
-                if grants.owner() != owner || grants.failed() || physical.rollback.failed() {
+                let (grants, rollback) =
+                    carrick_hal::physical_grants::NativePreparedSupplyCustody::prepared_supply(
+                        physical, owner,
+                    );
+                if grants.owner() != owner || grants.failed() || rollback.failed() {
                     return Err(stale());
                 }
                 let published =
                     carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
-                        Arc::clone(&physical.rollback),
+                        Arc::clone(&rollback),
                         Arc::clone(&inventory),
                         [carrick_guest_arch::FrameGpa::new(ipa)],
                         0,
@@ -1855,7 +1857,7 @@ fn settle_native_cow_grants(
         .owner
         .child_physical_mut(owner.mm(), root)
         .ok_or_else(|| stale())?;
-    let Some(grants) = &mut physical.supplied else {
+    let Some(grants) = physical.supplied() else {
         return if pool.has_completions_for(owner.mm().raw()) {
             Err(stale())
         } else {
@@ -1982,7 +1984,7 @@ pub(super) fn settle_native_descriptor_reply(
         let Some(txn) = stock
             .owner
             .child_physical_mut(owner.mm(), execution.context.root)
-            .and_then(|physical| physical.supplied.as_ref())
+            .and_then(|physical| physical.supplied_grants())
             .and_then(|grants| grants.pending_backing_reply(reply, generation))
         else {
             return Ok(false);

@@ -431,18 +431,6 @@ impl HvfAarch64Vmm {
         )
     }
 
-    /// Physical Fork custody; source tokens are checked against retained
-    /// handles only, without projecting guest mappings or permissions.
-    pub fn owner_fork_custody(
-        &self,
-        source: crate::trap::RetainHostBacking,
-    ) -> crate::trap::ForkPhysicalCustody {
-        crate::trap::ForkPhysicalCustody::new(
-            Arc::clone(&self.state.carrier_foreign_mm_transport.custody),
-            source,
-        )
-    }
-
     /// A retained handle on the carrier's fork stock, read at terminal
     /// census publication after the trap engine is gone (#3012).
     pub fn fork_stock_refusals(&self) -> ForkStockRefusalSource {

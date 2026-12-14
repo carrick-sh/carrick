@@ -181,7 +181,7 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
                 &mut reserve,
                 |_| true,
                 |_| true,
-                |_, _, _| Ok(NativeChildPhysical::default()),
+                |_, _, _| Ok(crate::trap::empty_native_child_physical()),
             )
             .unwrap();
         let mut commit = carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, done).unwrap();

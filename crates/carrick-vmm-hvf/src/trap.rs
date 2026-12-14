@@ -197,7 +197,12 @@ mod user_transfer;
 pub use carrier_custody::CarrierVmCustody;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use global_frame::*;
-pub use owner_fork::{ForkPhysicalCustody, ForkPhysicalRetention, RetainHostBacking};
+pub use owner_fork::RetainHostBacking;
+#[cfg(test)]
+pub(crate) use owner_fork::empty_native_child_physical;
+pub(crate) use owner_fork::{
+    ForkPhysicalCustody, ForkPhysicalRetention, NativeChildPhysical, native_child_physical,
+};
 pub(crate) use sparse_materialization::PublicationContext as RootTransferContext;
 pub use sparse_materialization::{PendingImport, RetainedImportSource};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

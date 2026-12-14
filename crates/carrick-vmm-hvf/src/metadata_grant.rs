@@ -1988,9 +1988,9 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                     },
                 )
                 .map(|rows| {
-                    let mut physical = crate::fork_stock::NativeChildPhysical::new(rows);
+                    let mut physical = crate::trap::native_child_physical(rows);
                     if let Some(executable) = executable {
-                        physical.sources.bind_executable(executable);
+                        physical.sources_mut().bind_executable(executable);
                     }
                     physical
                 })
@@ -2315,7 +2315,7 @@ fn service_root_fork_seed(
             stock.take_root_executable(execution);
             if let Some(executable) = executable {
                 if let Some(admitted) = stock.owner.pending_admitted_physical_mut(execution) {
-                    admitted.sources.bind_executable(executable);
+                    admitted.sources_mut().bind_executable(executable);
                 } else {
                     stock.seed_root_executable(execution, Some(executable));
                 }

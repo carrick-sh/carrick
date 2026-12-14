@@ -10,114 +10,10 @@ pub type PendingForkLoan = carrick_hal::fork_stock::PendingForkLoan<AsidGenerati
 use crate::trap::CarrierVmCustody;
 use carrick_hal::fork_stock::{ForkStock, ForkTableLedger};
 
-#[derive(Default)]
-pub(crate) struct NativeChildPhysical {
-    pub inherited: Vec<crate::trap::ForkPhysicalRetention>,
-    pub sources: carrick_hal::fork_stock::ForkHostBackingCustody,
-    pub supplied: Option<
-        carrick_hal::physical_grants::NativePhysicalGrants<std::sync::Arc<NativeFrameBacking>>,
-    >,
-    pub rollback: std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
-}
-impl carrick_hal::physical_grants::NativeSupplyCustody for NativeChildPhysical {
-    type Backing = std::sync::Arc<NativeFrameBacking>;
-    fn supplied(
-        &mut self,
-    ) -> Option<&mut carrick_hal::physical_grants::NativePhysicalGrants<Self::Backing>> {
-        self.supplied.as_mut()
-    }
-}
-impl carrick_hal::physical_grants::NativePreparedSupplyCustody for NativeChildPhysical {
-    fn retained_prepared_frame(
-        &self,
-        address: carrick_guest_arch::UserVa,
-    ) -> Option<carrick_el1_abi::PortalForkCustody> {
-        self.inherited_frame(address)
-    }
-    fn prepared_supply(
-        &mut self,
-        owner: carrick_hal::GuestFrameOwner,
-    ) -> (
-        &mut carrick_hal::physical_grants::NativePhysicalGrants<Self::Backing>,
-        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
-    ) {
-        let rollback = std::sync::Arc::clone(&self.rollback);
-        let grants = self
-            .supplied
-            .get_or_insert_with(|| carrick_hal::physical_grants::NativePhysicalGrants::new(owner));
-        (grants, rollback)
-    }
-}
-impl NativeChildPhysical {
-    pub fn new(mut inherited: Vec<crate::trap::ForkPhysicalRetention>) -> Self {
-        // Keep the physical retentions themselves ordered, rather than a
-        // second VA-to-output authority. First touch finds one covering frame
-        // in logarithmic work even after a large fork.
-        inherited.sort_by_key(|row| match row.selected() {
-            carrick_el1_abi::PortalForkCustody::Frame { va, .. } => va,
-            _ => u64::MAX,
-        });
-        let mut sources = carrick_hal::fork_stock::ForkHostBackingCustody::default();
-        for row in &inherited {
-            if let Some(source) = row.retained_host_backing() {
-                sources.inherit(source);
-            }
-        }
-        Self {
-            inherited,
-            sources,
-            ..Default::default()
-        }
-    }
-
-    /// Every byte source this MM's custody holds, as a fork from this MM
-    /// must retain them. `sources` is that one set: `new` seeds it from the
-    /// rows inherited at birth, and an exec image or a native private file
-    /// mapping adds its source there after birth (and the ring's release
-    /// list removes it). Reading only `inherited` refused every fork whose
-    /// parent maps a source it acquired after birth (an exec successor's
-    /// own image) as `Inventory`, which the guest saw as EAGAIN.
-    pub fn fork_sources(&self) -> carrick_hal::fork_stock::ForkHostBackingCustody {
-        self.sources.clone()
-    }
-
-    pub fn inherited_frame(
-        &self,
-        address: carrick_guest_arch::UserVa,
-    ) -> Option<carrick_el1_abi::PortalForkCustody> {
-        let index = self
-            .inherited
-            .partition_point(|row| match row.selected() {
-                carrick_el1_abi::PortalForkCustody::Frame { va, .. } => va <= address.raw(),
-                _ => false,
-            })
-            .checked_sub(1)?;
-        let selected = self.inherited[index].selected();
-        let carrick_el1_abi::PortalForkCustody::Frame {
-            va,
-            len,
-            shared: false,
-            ..
-        } = selected
-        else {
-            return None;
-        };
-        address
-            .raw()
-            .checked_sub(va)?
-            .checked_add(4096)
-            .filter(|end| *end <= len)
-            .map(|_| selected)
-    }
-}
-impl core::fmt::Debug for NativeChildPhysical {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("NativeChildPhysical")
-            .field("inherited", &self.inherited)
-            .field("supplied", &self.supplied)
-            .finish_non_exhaustive()
-    }
-}
+/// A native child MM's physical custody: the shared AArch64 owner
+/// (`carrick_aarch64::owner_fork::NativeChildPhysical`, #4102 L6a-1) under
+/// HVF's owner-fork brand.
+pub(crate) use crate::trap::NativeChildPhysical;
 #[derive(Debug)]
 pub(crate) struct NativeFrameBacking {
     pub carrier: std::sync::Weak<CarrierVmCustody>,
@@ -853,7 +749,7 @@ pub(crate) mod tests {
                 &mut reserve,
                 |_| true,
                 |_| true,
-                |_, _, _| Ok(NativeChildPhysical::default()),
+                |_, _, _| Ok(crate::trap::empty_native_child_physical()),
             )
             .unwrap();
         let mut commit = carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, done).unwrap();
