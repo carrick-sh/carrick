@@ -22,7 +22,7 @@ vm_free = [
   "carrick-softcpu-aarch64::stage1::dispatcher_discards_stage1_when_translation_is_disabled",
   "carrick-softcpu-aarch64::dispatch::tests::direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark (#4078: O(occupied) SoftTlbPlane retains >2 pages and flushes cleanly)",
   "carrick-softcpu-aarch64::dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark (#4078: negative witnesses for RO, monitor-open, uncached, code-mark, regime change, and drop flush)",
-  "carrick-softmmu::tlb::tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs (#4078: shared SoftTlbPlane 4 KiB install and refusal bounds)",
+  "carrick-softmmu::tlb::layout_pin_tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs (#4078: shared SoftTlbPlane 4 KiB install and refusal bounds)",
 ]
 
 [bindings.unresolved]
