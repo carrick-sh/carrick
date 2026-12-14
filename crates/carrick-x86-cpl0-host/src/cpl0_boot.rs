@@ -3,7 +3,7 @@
 //! fixture observation ports remain separate from the production transport.
 use crate::carrier_cpu::CarrierChildBindings;
 use crate::carrier_cpu::{
-    CarrierCpu, CarrierCpuDebug, CarrierCpuIo, CarrierRootBinding, CarrierRunExit,
+    CarrierCpu, CarrierCpuDebug, CarrierCpuIo, CarrierRootBinding, CarrierRunExit, StoppedSeat,
 };
 use crate::carrier_memory::{
     BackingExtent, BackingHandle, CarrierMemory, CarrierMemoryIo, InventoryTransaction,
@@ -6879,276 +6879,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         exit: &CarrierRunExit,
         on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
     ) -> Result<Option<PhysicalProcessExit>, TrapError> {
-        self.service_idle_peer_doorbell_with_host_file(
+        self.service_doorbell_with_host_file(
+            StoppedSeat::IdlePeer,
             exit,
             on_work,
             &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
             &mut refuse_native_exec,
         )
-    }
-
-    pub fn service_idle_peer_doorbell_with_host_file(
-        &mut self,
-        exit: &CarrierRunExit,
-        on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
-        host_file: &mut NativeHostFileService<'_>,
-        exec: &mut NativeExecLoadService<'_>,
-    ) -> Result<Option<PhysicalProcessExit>, TrapError> {
-        let peer_cpu = self.idle_peer_cpu()?;
-        let CarrierRunExit::PhysicalDoorbell { port, .. } = exit else {
-            return Err(fail("idle peer service requires physical doorbell"));
-        };
-        // A carrier without a runtime resource service has no fs authority.
-        // Authenticate the synchronous request, then leave its record refused.
-        if *port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-            self.service_root_fork_seed(None, |_| (false, None))?;
-            return Ok(None);
-        }
-        let file = if *port == OWNER_GRANT_PORT {
-            self.read_owner_file(None)?
-        } else {
-            None
-        };
-        let mut custody = self
-            ._custody
-            .lock()
-            .map_err(|_| fail("physical custody poisoned"))?;
-        let native_entropy = self.native_entropy;
-        let mut work_flags = None;
-        let mut pending_file = None;
-        let mut pending_exec = None;
-        let mut pending_backing = None;
-        let mut take_work = false;
-        let (exit, register_child) = self.cpu.with_idle_peer_io(|io| {
-            let lease = StoppedCpuLease {
-                cpu: peer_cpu,
-                io,
-            };
-            let served = match *port {
-                OWNER_GRANT_PORT => {
-                    custody.owner_grant_crossings = custody
-                        .owner_grant_crossings
-                        .checked_add(1)
-                        .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    custody.service_anonymous_grant(&lease, file)?;
-                    Ok((None, None))
-                }
-                carrick_el1_abi::FORK_STOCK_PORT => {
-                    custody.owner_grant_crossings = custody
-                        .owner_grant_crossings
-                        .checked_add(1)
-                        .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    let child_binding = custody.service_fork_stock(&lease)?;
-                    Ok((None, child_binding))
-                }
-                carrick_el1_abi::NATIVE_EXEC_PORT => {
-                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::Peer, None)? {
-                        // The settlement rebound the successor itself.
-                        exec_service::NativeExecCrossing::Settled => {}
-                        // The exec owner hands a root settlement on this
-                        // lane back before anything changes.
-                        exec_service::NativeExecCrossing::RootSettled(_) => {
-                            return Err(fail("root exec settled on the idle peer"));
-                        }
-                        exec_service::NativeExecCrossing::Answered => {}
-                    }
-                    Ok((None, None))
-                }
-                carrick_el1_abi::NATIVE_CHILD_RETIRE_PORT => {
-                    custody.child_retire_crossings = custody
-                        .child_retire_crossings
-                        .checked_add(1)
-                        .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    custody.service_child_retire(&lease)?;
-                    Ok((None, None))
-                }
-                carrick_el1_abi::NATIVE_SPACE_RETIRED_PORT => {
-                    custody.service_space_retired(&lease)?;
-                    Ok((None, None))
-                }
-                carrick_core_abi::NATIVE_RUN_FAILURE_PORT => {
-                    let cause = custody.service_run_failure(&lease)?;
-                    custody.run_failure_crossings = custody
-                        .run_failure_crossings
-                        .checked_add(1)
-                        .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    Ok((Some(PhysicalProcessExit::RunFailed(cause)), None))
-                }
-                carrick_core_abi::NATIVE_ROOT_EXIT_PORT => {
-                    custody.root_exit_crossings = custody
-                        .root_exit_crossings
-                        .checked_add(1)
-                        .ok_or_else(|| fail("physical crossing counter exhausted"))?;
-                    custody
-                        .service_root_exit(&lease)
-                        .map(|status| (Some(PhysicalProcessExit::Exited(status)), None))
-                }
-                NATIVE_SERVICE_PORT => {
-                    match custody.service_native_notice(&lease, native_entropy)? {
-                        anonymous_owner::native_service::NativeNoticeStep::HostFile(pending) => {
-                            pending_file = Some(pending);
-                        }
-                        anonymous_owner::native_service::NativeNoticeStep::Exec(pending) => {
-                            pending_exec = Some(pending);
-                        }
-                        anonymous_owner::native_service::NativeNoticeStep::BackingFile {
-                            pending,
-                            request,
-                        } => {
-                            pending_backing = Some((pending, request));
-                        }
-                        anonymous_owner::native_service::NativeNoticeStep::Settled => {}
-                    }
-                    Ok((None, None))
-                }
-                WORK_PORT => {
-                    if let Ok(execution) = custody.physical_execution(&lease) {
-                        custody.drain_fork_quarantine(execution)?;
-                    } else if let Some(maintenance) = custody.maintenance_root {
-                        let live = RootGpa::page_aligned(FrameGpa::new(lease.io.get_reg(X86Reg::Cr3)?))
-                            .ok_or_else(|| fail("work root alignment"))?;
-                        if let Some(venue) = carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, maintenance) {
-                            custody.drain_fork_quarantine_in(venue)?;
-                        }
-                    }
-                    take_work = true;
-                    Ok((None, None))
-                }
-                _ => {
-                    if *port == FATAL_PORT
-                        && let Some(detail) = crate::ring_panic::fatal_port_panic_detail(&custody._vm, |reg| lease.io.get_reg(reg))?
-                    {
-                        return Err(fail(detail));
-                    }
-                    // A fatal port reached here is a ring fatal with register
-                    // arguments (an unacknowledged shootdown passes the cpu
-                    // and generation in rsi, the root in rdi): name the
-                    // shootdown table's state with it.
-                    let shootdown = if *port == FATAL_PORT {
-                        custody
-                            .ram
-                            .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())
-                            .map(|pointer| {
-                                // SAFETY: boot initialized the retained atomic
-                                // table before any CPU ran.
-                                let table = unsafe { &*pointer.cast::<ShootdownTable>() };
-                                let mut text = String::from("; shootdown table:");
-                                for (slot, member) in table.members.iter().enumerate() {
-                                    let root = member.root.load(Ordering::Acquire);
-                                    let running = member.running.load(Ordering::Acquire);
-                                    let revision = member.revision.load(Ordering::Acquire);
-                                    if root == 0 && running == 0 && revision == 0 {
-                                        continue;
-                                    }
-                                    text.push_str(&format!(
-                                        " cpu{slot}[running={running} root={root:#x} revision={revision}]"
-                                    ));
-                                }
-                                for (sender, request) in table.requests.iter().enumerate() {
-                                    let generation = request.generation.load(Ordering::Acquire);
-                                    if generation == 0 {
-                                        continue;
-                                    }
-                                    text.push_str(&format!(
-                                        " request{sender}[generation={generation:#x} root={:#x} ack={:x?} served={:x?}]",
-                                        request.root.load(Ordering::Acquire),
-                                        request.ack.iter().take(4).map(|ack| ack.load(Ordering::Acquire)).collect::<Vec<_>>(),
-                                        request.served.iter().take(4).map(|served| served.load(Ordering::Acquire)).collect::<Vec<_>>(),
-                                    ));
-                                }
-                                text
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        String::new()
-                    };
-                    let returns = crate::ring_panic::ring_return_addresses(&custody._vm, |reg| lease.io.get_reg(reg))?;
-                    let detail = format!(
-                        "unexpected idle peer physical doorbell {port:#x} on cpu {:?}: rax={:#x} rip={:#x} rsp={:#x} cr3={:#x} rsi={:#x} rdi={:#x}; ring return addresses:{returns}{shootdown}",
-                        lease.cpu,
-                        lease.io.get_reg(X86Reg::Rax)?, lease.io.get_reg(X86Reg::Rip)?,
-                        lease.io.get_reg(X86Reg::Rsp)?, lease.io.get_reg(X86Reg::Cr3)?,
-                        lease.io.get_reg(X86Reg::Rsi)?, lease.io.get_reg(X86Reg::Rdi)?,
-                    );
-                    Err(fail(detail))
-                }
-            }?;
-            // Any crossing can advance the fork stock's release, which only
-            // flags a parked exec's row: every crossing the guest continues
-            // from ends with the probe (a root exit or run failure ends it).
-            if served.0.is_none() {
-                custody.probe_parked_execs(lease.cpu)?;
-            }
-            if take_work {
-                work_flags = Some(take_production_work_boundary(custody.task(lease.cpu))?);
-            }
-            Ok(served)
-        })?;
-        if let Some((child_binding, entry_task)) = register_child {
-            self.cpu
-                .register_child_binding_with_entry_task(child_binding, entry_task)?;
-        }
-        let executable = pending_file.as_ref().and_then(|pending| {
-            custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
-        });
-        drop(custody);
-        if let Some(pending) = pending_exec {
-            let loaded = exec(
-                pending.ticket.request().identity.birth.origin,
-                &pending.payload,
-            );
-            let mut custody = self
-                ._custody
-                .lock()
-                .map_err(|_| fail("physical custody poisoned"))?;
-            self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease { cpu: peer_cpu, io };
-                custody.finish_native_exec(&lease, pending, loaded)?;
-                custody.probe_parked_execs(lease.cpu)
-            })?;
-        }
-        if let Some(mut pending) = pending_file {
-            let served = host_file(
-                NativeHostFileCaller {
-                    birth: pending.ticket.request().identity.birth,
-                    executable,
-                },
-                &mut pending.record,
-            );
-            let mut custody = self
-                ._custody
-                .lock()
-                .map_err(|_| fail("physical custody poisoned"))?;
-            let accepted = served.is_ok();
-            self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease { cpu: peer_cpu, io };
-                custody.finish_native_host_file(&lease, *pending, served)?;
-                custody.probe_parked_execs(lease.cpu)
-            })?;
-            if accepted {
-                custody.idle_peer_host_files = custody
-                    .idle_peer_host_files
-                    .checked_add(1)
-                    .ok_or_else(|| fail("idle peer host-file counter exhausted"))?;
-            }
-        }
-        if let Some((pending, request)) = pending_backing {
-            // The selected window's file is read with custody released.
-            let file = request.read()?;
-            let mut custody = self
-                ._custody
-                .lock()
-                .map_err(|_| fail("physical custody poisoned"))?;
-            self.cpu.with_idle_peer_io(|io| {
-                let lease = StoppedCpuLease { cpu: peer_cpu, io };
-                custody.finish_native_backing_file(&lease, *pending, file)?;
-                custody.probe_parked_execs(lease.cpu)
-            })?;
-        }
-        if let Some((served, doorbell)) = work_flags {
-            on_work(served, doorbell);
-        }
-        Ok(exit)
     }
 
     /// This lease's physical peer CPU (any CPU but the boot CPU, #3585).
@@ -7343,7 +7080,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
     /// by the runtime; the carrier authenticates only execution and storage.
     pub fn service_root_fork_seed(
         &mut self,
-        task: Option<carrick_guest_arch::TaskIdentity>,
+        seat: StoppedSeat,
         service: impl FnOnce(
             &mut carrick_core_abi::service::RootForkSeed,
         ) -> (
@@ -7381,10 +7118,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             let record = unsafe { *pointer.cast::<RootForkSeed>() };
             Ok((execution, address, record))
         };
-        let (execution, address, mut record) = match task {
-            Some(task) => self.cpu.with_stopped_io(task, capture)?,
-            None => self.cpu.with_idle_peer_io(capture)?,
-        };
+        let (execution, address, mut record) = self.cpu.with_seat_io(seat, capture)?;
         drop(custody);
         if record.requested().is_none() {
             return Err(fail("seed request invalid"));
@@ -7423,10 +7157,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             }
             Ok(())
         };
-        match task {
-            Some(task) => self.cpu.with_stopped_io(task, finish),
-            None => self.cpu.with_idle_peer_io(finish),
-        }
+        self.cpu.with_seat_io(seat, finish)
     }
 
     /// Service one physical doorbell on the stopped worker CPU. Task
@@ -7438,8 +7169,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         exit: &CarrierRunExit,
         on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
     ) -> Result<Option<PhysicalProcessExit>, TrapError> {
-        self.service_physical_doorbell_with_host_file(
-            task,
+        self.service_doorbell_with_host_file(
+            StoppedSeat::Loaded(task),
             exit,
             on_work,
             &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
@@ -7447,9 +7178,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         )
     }
 
-    pub fn service_physical_doorbell_with_host_file(
+    /// Service one physical doorbell on the stopped CPU `seat` names: the
+    /// one arm for a loaded task's stop and an idle peer's stop. A loaded
+    /// task's identity is the executor's claimed binding, never the doorbell
+    /// payload or the physical slot.
+    pub fn service_doorbell_with_host_file(
         &mut self,
-        task: carrick_guest_arch::TaskIdentity,
+        seat: StoppedSeat,
         exit: &CarrierRunExit,
         on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
         host_file: &mut NativeHostFileService<'_>,
@@ -7458,15 +7193,15 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let CarrierRunExit::PhysicalDoorbell { port, .. } = exit else {
             return Err(fail("physical service requires a doorbell exit"));
         };
+        // A carrier without a runtime resource service has no fs authority.
+        // Authenticate the synchronous request, then leave its record refused.
         if *port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-            self.service_root_fork_seed(Some(task), |_| (false, None))?;
+            self.service_root_fork_seed(seat, |_| (false, None))?;
             return Ok(None);
         }
-        let slot = self
-            .physical_slot()
-            .ok_or_else(|| fail("production CPU has no physical slot"))?;
+        let slot = self.stopped_seat_cpu(seat)?;
         let file = if matches!(production_port(*port), Some(ProductionPort::OwnerGrant)) {
-            self.read_owner_file(Some(task))?
+            self.read_owner_file(seat)?
         } else {
             None
         };
@@ -7481,7 +7216,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let mut pending_backing = None;
         let mut root_exec = None;
         let mut take_work = false;
-        let (exit, register_child) = self.cpu.with_stopped_io(task, |io| {
+        let (exit, register_child) = self.cpu.with_seat_io(seat, |io| {
             let lease = StoppedCpuLease { cpu: slot, io };
             let served = match production_port(*port) {
                 Some(ProductionPort::OwnerGrant) => {
@@ -7501,10 +7236,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     Ok((None, child_binding))
                 }
                 Some(ProductionPort::NativeExec) => {
-                    match custody.service_native_exec(&lease, carrick_hal::exec_owner::ExecSettleLane::RootCustody, Some(task))? {
+                    match custody.service_native_exec(&lease, seat.exec_settle_lane(), seat.task())? {
                         // The settlement rebound the successor itself.
                         exec_service::NativeExecCrossing::Settled => {}
                         exec_service::NativeExecCrossing::RootSettled(settled) => {
+                            // The exec owner hands a root settlement back
+                            // before anything changes; only the loaded root
+                            // custody may take it.
+                            if seat.task().is_none() {
+                                return Err(fail("root exec settled on the idle peer"));
+                            }
                             root_exec = Some(settled);
                         }
                         exec_service::NativeExecCrossing::Answered => {}
@@ -7574,6 +7315,48 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     {
                         return Err(fail(detail));
                     }
+                    // A fatal port reached here is a ring fatal with register
+                    // arguments (an unacknowledged shootdown passes the cpu
+                    // and generation in rsi, the root in rdi): name the
+                    // shootdown table's state with it.
+                    let shootdown = if *port == FATAL_PORT {
+                        custody
+                            .ram
+                            .host_ptr(META_GPA + SHOOTDOWN_OFFSET, size_of::<ShootdownTable>())
+                            .map(|pointer| {
+                                // SAFETY: boot initialized the retained atomic
+                                // table before any CPU ran.
+                                let table = unsafe { &*pointer.cast::<ShootdownTable>() };
+                                let mut text = String::from("; shootdown table:");
+                                for (slot, member) in table.members.iter().enumerate() {
+                                    let root = member.root.load(Ordering::Acquire);
+                                    let running = member.running.load(Ordering::Acquire);
+                                    let revision = member.revision.load(Ordering::Acquire);
+                                    if root == 0 && running == 0 && revision == 0 {
+                                        continue;
+                                    }
+                                    text.push_str(&format!(
+                                        " cpu{slot}[running={running} root={root:#x} revision={revision}]"
+                                    ));
+                                }
+                                for (sender, request) in table.requests.iter().enumerate() {
+                                    let generation = request.generation.load(Ordering::Acquire);
+                                    if generation == 0 {
+                                        continue;
+                                    }
+                                    text.push_str(&format!(
+                                        " request{sender}[generation={generation:#x} root={:#x} ack={:x?} served={:x?}]",
+                                        request.root.load(Ordering::Acquire),
+                                        request.ack.iter().take(4).map(|ack| ack.load(Ordering::Acquire)).collect::<Vec<_>>(),
+                                        request.served.iter().take(4).map(|served| served.load(Ordering::Acquire)).collect::<Vec<_>>(),
+                                    ));
+                                }
+                                text
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
                     let binding = custody.binding(slot);
                     let rip = lease.io.get_reg(X86Reg::Rip).unwrap_or(0);
                     let rax = lease.io.get_reg(X86Reg::Rax).unwrap_or(0);
@@ -7585,7 +7368,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     })
                     .unwrap_or_default();
                     Err(fail(format!(
-                        "unexpected physical production port {port:#x} at rip {rip:#x} rax {rax:#x} rsi {rsi:#x} rdi {rdi:#x} cr3 {cr3:#x}; outer fault active {}, address {:#x}, reason {}; ring return addresses:{returns}",
+                        "unexpected physical production port {port:#x} on {seat:?} cpu {slot:?} at rip {rip:#x} rax {rax:#x} rsi {rsi:#x} rdi {rdi:#x} cr3 {cr3:#x}; outer fault active {}, address {:#x}, reason {}; ring return addresses:{returns}{shootdown}",
                         binding.fault_active.load(Ordering::Acquire),
                         binding.fault_address.load(Ordering::Acquire),
                         binding.fault_reason.load(Ordering::Acquire),
@@ -7630,7 +7413,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 ._custody
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
-            self.cpu.with_stopped_io(task, |io| {
+            self.cpu.with_seat_io(seat, |io| {
                 let lease = StoppedCpuLease { cpu: slot, io };
                 custody.finish_native_exec(&lease, pending, loaded)?;
                 custody.probe_parked_execs(lease.cpu)
@@ -7648,11 +7431,18 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 ._custody
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
-            self.cpu.with_stopped_io(task, |io| {
+            let accepted = served.is_ok();
+            self.cpu.with_seat_io(seat, |io| {
                 let lease = StoppedCpuLease { cpu: slot, io };
                 custody.finish_native_host_file(&lease, *pending, served)?;
                 custody.probe_parked_execs(lease.cpu)
             })?;
+            if accepted && seat == StoppedSeat::IdlePeer {
+                custody.idle_peer_host_files = custody
+                    .idle_peer_host_files
+                    .checked_add(1)
+                    .ok_or_else(|| fail("idle peer host-file counter exhausted"))?;
+            }
         }
         if let Some((pending, request)) = pending_backing {
             // The selected window's file is read with custody released.
@@ -7661,7 +7451,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 ._custody
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
-            self.cpu.with_stopped_io(task, |io| {
+            self.cpu.with_seat_io(seat, |io| {
                 let lease = StoppedCpuLease { cpu: slot, io };
                 custody.finish_native_backing_file(&lease, *pending, file)?;
                 custody.probe_parked_execs(lease.cpu)
@@ -7671,6 +7461,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             on_work(served, doorbell);
         }
         Ok(exit)
+    }
+
+    /// The physical CPU `seat` stopped on.
+    pub(crate) fn stopped_seat_cpu(
+        &self,
+        seat: StoppedSeat,
+    ) -> Result<carrick_guest_arch::CpuId, TrapError> {
+        match seat {
+            StoppedSeat::Loaded(_) => self
+                .physical_slot()
+                .ok_or_else(|| fail("production CPU has no physical slot")),
+            StoppedSeat::IdlePeer => self.idle_peer_cpu(),
+        }
     }
 }
 

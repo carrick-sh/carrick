@@ -7,6 +7,7 @@ use carrick_vmm_kvm::cpl0_boot::{Cpl0Carrier, InitialReservationLimits, InitialT
 #[path = "common/kvm_pool_fixture.rs"]
 mod kvm_pool_fixture;
 use carrick_x86::cpl0_entry::OBSERVE_INITIAL_MM;
+use carrick_x86_cpl0_host::carrier_cpu::StoppedSeat;
 use kvm_pool_fixture::bounded_child::{in_bounded_child, is_bounded_child};
 use kvm_pool_fixture::{
     ROOT_AFFINITY_ANY, physical_inventory, run_pool_fixture, run_pool_fixture_with,
@@ -736,7 +737,7 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
                     "the root's fork read its seed before its child MM was prepared"
                 );
                 parent
-                    .service_root_fork_seed(Some(task), |record| {
+                    .service_root_fork_seed(StoppedSeat::Loaded(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
                         (
                             carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
@@ -782,7 +783,8 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
                 }
                 assert!(
                     child
-                        .service_idle_peer_doorbell_with_host_file(
+                        .service_doorbell_with_host_file(
+                            StoppedSeat::IdlePeer,
                             &exit,
                             |_, _| {},
                             &mut host_file,
@@ -855,7 +857,8 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     child
-                        .service_idle_peer_doorbell_with_host_file(
+                        .service_doorbell_with_host_file(
+                            StoppedSeat::IdlePeer,
                             &exit,
                             |_, _| {},
                             &mut host_file,
@@ -3413,7 +3416,8 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
             "thread birth exit {exit:?}"
         );
         assert!(
-            peer.service_idle_peer_doorbell_with_host_file(
+            peer.service_doorbell_with_host_file(
+                StoppedSeat::IdlePeer,
                 &exit,
                 |_, _| {},
                 &mut |caller, record| {
@@ -4366,7 +4370,8 @@ fn child_born_on_idle_peer_can_fault_and_retire_on_root_executor() {
     for _ in 0..128 {
         let exit = peer.fixture_run_idle_peer().expect("peer fork completion");
         assert!(
-            peer.service_idle_peer_doorbell_with_host_file(
+            peer.service_doorbell_with_host_file(
+                StoppedSeat::IdlePeer,
                 &exit,
                 |_, _| {},
                 &mut |caller, record| {
@@ -12311,7 +12316,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
                 if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
             {
                 leader
-                    .service_root_fork_seed(Some(task), |record| {
+                    .service_root_fork_seed(StoppedSeat::Loaded(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
                         (
                             carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
@@ -13016,7 +13021,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
                 if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
             {
                 leader
-                    .service_root_fork_seed(Some(task), |record| {
+                    .service_root_fork_seed(StoppedSeat::Loaded(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
                         (
                             carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
@@ -13414,7 +13419,7 @@ fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy
                 if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
             {
                 leader
-                    .service_root_fork_seed(Some(task), |record| {
+                    .service_root_fork_seed(StoppedSeat::Loaded(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
                         (
                             carrick_kernel::dispatch::resources::HostRootResources::capture(&root)
@@ -13578,7 +13583,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
                 if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT =>
             {
                 leader
-                    .service_root_fork_seed(Some(task), |record| {
+                    .service_root_fork_seed(StoppedSeat::Loaded(task), |record| {
                         let root = dispatcher.capture_one_task_context().expect("root context");
                         (
                             carrick_kernel::dispatch::resources::HostRootResources::capture(&root)

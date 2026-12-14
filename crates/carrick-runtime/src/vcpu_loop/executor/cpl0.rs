@@ -82,7 +82,9 @@ use carrick_kernel::dispatch::{
     DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
 use carrick_x86::arch_context::X86ArchContext;
-use carrick_x86_cpl0_host::carrier_cpu::{CarrierCpuIo, CarrierRunExit, StoppedTaskExit};
+use carrick_x86_cpl0_host::carrier_cpu::{
+    CarrierCpuIo, CarrierRunExit, StoppedSeat, StoppedTaskExit,
+};
 use carrick_x86_cpl0_host::carrier_memory::CarrierMemoryIo;
 use carrick_x86_cpl0_host::cpl0_boot::{
     ForwardSubject, ForwardVenue, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
@@ -510,6 +512,47 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             });
         }
         Ok(())
+    }
+
+    /// Serve one physical doorbell of a stopped CPU: the one arm for the
+    /// loaded stop (`loaded` names its claimed task and binding) and the
+    /// idle peer's stop (`None`). The runtime supplies the resource
+    /// authority; the carrier authenticates execution and storage.
+    fn service_doorbell(
+        &self,
+        lane: &mut Cpl0Lane<M, Mem>,
+        loaded: Option<(TaskIdentity, &Arc<Cpl0TaskBinding>)>,
+        exit: &CarrierRunExit,
+    ) -> Result<Option<PhysicalProcessExit>, TrapError> {
+        let CarrierRunExit::PhysicalDoorbell { port, .. } = exit else {
+            return Err(TrapError::Hypervisor(
+                "CPL0 doorbell service requires a doorbell exit".into(),
+            ));
+        };
+        let root = self.root_binding.current()?;
+        let (cpu, scheduler) = lane.seat_and_scheduler();
+        let (seat, kernel) = match loaded {
+            Some((task, binding)) => (StoppedSeat::Loaded(task), binding.kernel_binding.kernel()),
+            None => (StoppedSeat::IdlePeer, scheduler.kernel()),
+        };
+        if *port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
+            cpu.service_root_fork_seed(seat, |record| {
+                root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
+            })?;
+            return Ok(None);
+        }
+        let mut host_file = native_host_file_server(&self.dispatcher, &root.host_root_resources);
+        cpu.service_doorbell_with_host_file(
+            seat,
+            exit,
+            |served, doorbell| {
+                carrick_kernel::el1_delegation::settle_host_work_boundary(kernel, served, doorbell);
+            },
+            &mut host_file,
+            &mut |origin, payload| {
+                crate::runtime::exec::load_native_x86_exec(&self.dispatcher, origin, payload)
+            },
+        )
     }
 
     fn service_syscall_trap(
@@ -1258,38 +1301,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             self.observe_off_root_kick(lane, task, armed, &stopped)?;
         }
         let exit = match &stopped.exit {
-            CarrierRunExit::PhysicalDoorbell { port, .. } => {
-                let kernel = binding.kernel_binding.kernel();
-                let root = self.root_binding.current()?;
-                let status = {
-                    let mut host_file =
-                        native_host_file_server(&self.dispatcher, &root.host_root_resources);
-                    if *port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-                        lane.seat_mut()
-                            .service_root_fork_seed(Some(task), |record| {
-                                root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
-                            })?;
-                        None
-                    } else {
-                        lane.seat_mut().service_physical_doorbell_with_host_file(
-                            task,
-                            &stopped.exit,
-                            |served, doorbell| {
-                                carrick_kernel::el1_delegation::settle_host_work_boundary(
-                                    kernel, served, doorbell,
-                                );
-                            },
-                            &mut host_file,
-                            &mut |origin, payload| {
-                                crate::runtime::exec::load_native_x86_exec(
-                                    &self.dispatcher,
-                                    origin,
-                                    payload,
-                                )
-                            },
-                        )?
-                    }
-                };
+            CarrierRunExit::PhysicalDoorbell { .. } => {
+                let status = self.service_doorbell(lane, Some((task, binding)), &stopped.exit)?;
                 lane.scheduler().poke_executor_control();
                 if let Some(status) = status {
                     lane.publish_exit(initial_process_exit(status, exited))?;
@@ -1333,7 +1346,13 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                     {
                         self.maybe_inject_death_after_exec_seal(lane)?;
                         let expected_binding = binding.arch();
-                        self.maybe_arm_off_root_kick_after_doorbell(lane, *port, expected_binding)?;
+                        if let CarrierRunExit::PhysicalDoorbell { port, .. } = &stopped.exit {
+                            self.maybe_arm_off_root_kick_after_doorbell(
+                                lane,
+                                *port,
+                                expected_binding,
+                            )?;
+                        }
                     }
                     ExecutorExit::ResumeEl1
                 }
@@ -1367,37 +1386,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         stopped: CarrierRunExit,
     ) -> Result<IdleStop, TrapError> {
         match stopped {
-            exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
-                let root = self.root_binding.current()?;
-                let status = {
-                    let (seat, scheduler) = lane.seat_and_scheduler();
-                    let kernel = scheduler.kernel();
-                    let mut host_file =
-                        native_host_file_server(&self.dispatcher, &root.host_root_resources);
-                    if port == carrick_core_abi::service::ROOT_FORK_SEED_PORT {
-                        seat.service_root_fork_seed(None, |record| {
-                            root_fork_seed(&self.dispatcher, &root.host_root_resources, record)
-                        })?;
-                        None
-                    } else {
-                        seat.service_idle_peer_doorbell_with_host_file(
-                            &exit,
-                            |served, doorbell| {
-                                carrick_kernel::el1_delegation::settle_host_work_boundary(
-                                    kernel, served, doorbell,
-                                );
-                            },
-                            &mut host_file,
-                            &mut |origin, payload| {
-                                crate::runtime::exec::load_native_x86_exec(
-                                    &self.dispatcher,
-                                    origin,
-                                    payload,
-                                )
-                            },
-                        )?
-                    }
-                };
+            exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
+                let status = self.service_doorbell(lane, None, &exit)?;
                 if let Some(status) = status {
                     let exits = lane.total_exits();
                     lane.publish_exit(initial_process_exit(status, exits))?;
