@@ -964,7 +964,7 @@ impl<
         let Some(slot) = self.frame.slot() else {
             return false;
         };
-        if zone.tables.live(record).is_none() {
+        if zone.tables.record(record.id).incarnation() != record.incarnation {
             return false;
         }
         let passes = carrick_sched_core::OwedPasses::new();

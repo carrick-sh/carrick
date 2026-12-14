@@ -700,12 +700,13 @@ impl ExitRecord {
         slot: carrick_sched_core::SlotId,
     ) -> Result<ExitRecord, carrick_sched_core::seat::ExitReleaseRefusal> {
         let release = zone.exit_release(slot)?;
+        let vacates_home = release.vacates_home();
         let id = release.record().id;
         let record = zone.record(id);
         Ok(Self {
             release,
             identity: record.identity(),
-            home: zone.slot(slot).host_record() == Some(id),
+            home: vacates_home || zone.slot(slot).host_record() == Some(id),
             // No host thread adopts a native-owned execution either (#1100).
             unadopted: record.is_unadopted_birth() || record.has_native_execution_owner(),
             needs_host: record.needs_host(),

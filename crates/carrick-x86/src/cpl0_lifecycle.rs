@@ -18,6 +18,8 @@ use carrick_personality_linux::{
     sched::{FutexCall, FutexFrequency, FutexVenue, FutexWait},
     thread::LifecycleThread,
 };
+#[cfg(test)]
+use carrick_sched_core::Claim;
 use carrick_sched_core::{
     BoundedSpin, RecordRef, SlotId, ThreadIdentity, WakeEffects, WakerQueue, ZoneTables,
 };
@@ -1277,7 +1279,7 @@ impl<'a> LifecycleNative<'a> for NativeLane<'a> {
         record: RecordRef,
         retirement: carrick_core::terminal::ZoneRetirement<'_, '_>,
     ) -> bool {
-        if self.zone.live(record).is_none() {
+        if self.zone.record(record.id).incarnation() != record.incarnation {
             return false;
         }
         self.handoff = {
