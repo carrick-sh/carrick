@@ -2431,7 +2431,7 @@ where
         let stage2_owner = Arc::clone(&self.stage2);
         let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
         self.tenure.acquire();
-        let mut discarded = DispatchCache::default();
+        let mut discarded: Option<DispatchCache<X::Code>> = None;
         let mut quanta = 0;
         // Blocks of the current quantum spent by launches an SGI ended: that
         // stop ends the launch, not the quantum, so the run's block bound
@@ -2444,8 +2444,9 @@ where
             let code = match self.code.as_mut() {
                 Some(code) => code,
                 None => {
-                    discarded.clear();
-                    &mut discarded
+                    let cache = discarded.get_or_insert_with(DispatchCache::default);
+                    cache.clear();
+                    cache
                 }
             };
             let report = run_controlled(

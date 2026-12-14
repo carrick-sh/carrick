@@ -955,7 +955,7 @@ impl<M: GuestMemory> GuestMemory for MeasuredMemory<'_, M> {
         if self.inline_memory && class == AccessClass::Ordinary {
             self.sync_inline_regime(cpu);
             let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
-            let frame = pa.to_frame_gpa();
+            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));
             match access {
                 LeafAccess::Read => {
                     if let Some(host_page) = self.inner.inline_ram_page(frame, false) {
@@ -2192,13 +2192,14 @@ mod tests {
 
         let ro_va = GuestVa::new(0x10000);
         let rw_va = GuestVa::new(0x20000);
+        let rw_unaligned_va = GuestVa::new(0x20128);
         {
             let mut mm = MeasuredMemory {
                 inner: &mut inner,
                 walks: 0,
                 retain_stage1: true,
                 inline_memory: true,
-                tlb: None,
+                tlb: Some(PhysicalTlb::default()),
                 inline_regime: None,
                 inline_read: &mut read_plane,
                 inline_write: &mut write_plane,
@@ -2206,18 +2207,82 @@ mod tests {
                 code_write_failed: false,
             };
             mm.sync_inline_regime(&cpu);
-            // RO page installs into read plane only; write request is refused.
-            if let Some(h) = mm.inner.inline_ram_page(ro_frame, false) {
-                mm.inline_read.install(ro_va, h);
+            // Pre-populate PhysicalTlb at a non-zero page offset (0x128) so
+            // `translate_stage1` exercises the production install path on an
+            // unaligned guest VA/PA (`pa = 0x20128` -> aligned `FrameGpa(0x20000)`).
+            let regime = Stage1Registers::for_cpu(&cpu);
+            let r_mode = PermissionMode::for_access(&cpu, LeafAccess::Read, AccessClass::Ordinary);
+            let w_mode = PermissionMode::for_access(&cpu, LeafAccess::Write, AccessClass::Ordinary);
+            {
+                let tlb = mm.tlb.as_mut().unwrap();
+                assert!(
+                    tlb.probe(regime, rw_unaligned_va, LeafAccess::Read, r_mode)
+                        .is_none()
+                );
+                tlb.fill(
+                    rw_unaligned_va,
+                    LeafAccess::Read,
+                    r_mode,
+                    Gpa::new(rw_frame.raw() | 0x128),
+                );
+                tlb.fill(
+                    rw_unaligned_va,
+                    LeafAccess::Write,
+                    w_mode,
+                    Gpa::new(rw_frame.raw() | 0x128),
+                );
+                tlb.fill(
+                    GuestVa::new(ro_va.raw() | 0x240),
+                    LeafAccess::Read,
+                    r_mode,
+                    Gpa::new(ro_frame.raw() | 0x240),
+                );
             }
+            // RO page accessed at non-zero offset 0x240 installs into read plane only;
+            // write request for RO frame is refused.
+            let ro_pa = mm
+                .translate_stage1(
+                    &cpu,
+                    GuestVa::new(ro_va.raw() | 0x240),
+                    LeafAccess::Read,
+                    AccessClass::Ordinary,
+                )
+                .expect("RO TLB hit");
+            assert_eq!(ro_pa.raw(), ro_frame.raw() | 0x240);
+            assert!(
+                mm.inline_read
+                    .plane
+                    .entry(SoftTlb::index_for(ro_va))
+                    .is_valid(),
+                "non-zero page offset read must install page-aligned frame into inline_read"
+            );
             assert_eq!(mm.inner.inline_ram_page(ro_frame, true), None);
-            // RW page installs into both read and write planes.
-            if let Some(h) = mm.inner.inline_ram_page(rw_frame, false) {
-                mm.inline_read.install(rw_va, h);
-            }
-            if let Some(h) = mm.inner.inline_ram_page(rw_frame, true) {
-                mm.inline_write.install(rw_va, h);
-            }
+            // RW page accessed at non-zero offset 0x128 installs into both read and write planes.
+            let rw_r_pa = mm
+                .translate_stage1(
+                    &cpu,
+                    rw_unaligned_va,
+                    LeafAccess::Read,
+                    AccessClass::Ordinary,
+                )
+                .expect("RW read TLB hit");
+            assert_eq!(rw_r_pa.raw(), rw_frame.raw() | 0x128);
+            let rw_w_pa = mm
+                .translate_stage1(
+                    &cpu,
+                    rw_unaligned_va,
+                    LeafAccess::Write,
+                    AccessClass::Ordinary,
+                )
+                .expect("RW write TLB hit");
+            assert_eq!(rw_w_pa.raw(), rw_frame.raw() | 0x128);
+            assert!(
+                mm.inline_write
+                    .plane
+                    .entry(SoftTlb::index_for(rw_va))
+                    .is_valid(),
+                "non-zero page offset write must install page-aligned frame into inline_write"
+            );
             let mut monitor = ExclusiveMonitor::default();
             // Closed monitor + code-tracked block: both planes lent.
             let bm = mm.inline_ram(&cpu, true, &monitor);

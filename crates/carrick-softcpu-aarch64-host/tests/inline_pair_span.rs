@@ -426,6 +426,7 @@ fn a_pair_straddling_into_a_non_adjacent_mapped_page_moves_both_elements() {
 fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi() {
     const DATA_VA_BASE: u64 = 0x2_0000;
     const DATA_PA_BASE: u64 = 0x7_0000;
+    const DATA_OFFSET: u64 = 0x128;
     const ALT_PA: u64 = DATA_PA_BASE + 6 * PAGE;
     const ALT_SENTINEL: u64 = 0x9e37_79b9_7f4a_7c15;
     const ITERS: u64 = 20;
@@ -447,9 +448,17 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
             .map_zero(FrameGpa::new(DATA_PA_BASE + i * PAGE))
             .expect("data frame");
         let initial = 0x8000_0000_0000_0000u64 | (0x100 * (i + 1));
-        put(&mut memory, DATA_PA_BASE + i * PAGE, &initial.to_le_bytes());
+        put(
+            &mut memory,
+            DATA_PA_BASE + i * PAGE + DATA_OFFSET,
+            &initial.to_le_bytes(),
+        );
     }
-    put(&mut memory, ALT_PA, &ALT_SENTINEL.to_le_bytes());
+    put(
+        &mut memory,
+        ALT_PA + DATA_OFFSET,
+        &ALT_SENTINEL.to_le_bytes(),
+    );
 
     let table = |next: u64| next | 0b11;
     let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
@@ -532,7 +541,11 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
     set_x(&mut cpu, 2, leaf(ALT_PA));
     set_x(&mut cpu, 3, l3_page + 8 * (DATA_VA_BASE / PAGE));
     for i in 0..6u8 {
-        set_x(&mut cpu, 10 + i, DATA_VA_BASE + u64::from(i) * PAGE);
+        set_x(
+            &mut cpu,
+            10 + i,
+            DATA_VA_BASE + u64::from(i) * PAGE + DATA_OFFSET,
+        );
     }
 
     let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");

@@ -198,4 +198,18 @@ expect_killed M12_x86_runner_ignore_budget \
     cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
 restore
 
+# M13: omit 4 KiB page masking on pa when installing into SoftTlbPlane.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));" \
+    "            let frame = pa.to_frame_gpa();"
+expect_killed M13_unaligned_frame_pa_unit \
+    "non-zero page offset read must install page-aligned frame into inline_read" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M13_unaligned_frame_pa_arm64 \
+        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
+fi
+restore
+
 echo "ALL #4078 SOFT-A64 BUDGET/TLB/CHAIN/RESIDENCY SINGLE-SITE MUTANTS KILLED"
