@@ -2724,19 +2724,72 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
 }
 
 /// #4073 review P0-2 (S4, S6): the idle seat's ticket branches, through the
-/// production root driver. The fixture's worker pins itself to CPU 1, the
-/// idle vCPU, so its host crossing (a stdout write, then getrandom) stops
-/// the idle seat, which holds no task lease and hands the ticket back to
-/// the pool (`ServicedStop::Service`, S4). It then clones and joins 24
-/// threads one after another from that seat, so the host-stocked birth pool
-/// runs dry and EL1's thread-stock ticket is served by the idle seat's
-/// `finish_service` branch (S6). Linux exits 0; any refused arm ends the run
-/// with a carrier error instead.
+/// production root driver, on the #3988 terminal-owner harness. The root
+/// parks in a host wait (a pipe read into an untouched page); the worker is
+/// released only after the run's report shows that wait, so from then on it
+/// runs on the idle seat, which holds no task lease. There it asks getrandom
+/// for entropy, then clones and joins 24 threads one after another, so the
+/// host-stocked birth pool runs dry and EL1's thread-stock ticket is served
+/// by the idle seat's `finish_service` branch (S6); a ticket the idle seat
+/// cannot serve goes back to the pool as `ServicedStop::Service` (S4). The
+/// worker then ends the root's wait, and the root exits 0. A refused arm ends
+/// the run with a carrier error instead.
 #[test]
-fn soft_a64_idle_seat_serves_a_pinned_workers_tickets() {
+fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
+    const NAME: &str = "vcpu_loop::executor::carrier::soft_a64::tests::soft_a64_idle_seat_serves_a_released_workers_tickets";
+    if std::env::var_os("CARRICK_4073_RELEASE_CHILD").is_none() {
+        let dir = tempfile::tempdir().expect("create report directory");
+        let report = dir.path().join("root-wait-report");
+        let watch = carrick_test_support::report_watch::ReportWatch::new(&report)
+            .expect("watch report before starting the root driver");
+        let mut child = carrick_test_support::report_watch::bounded_self_test_command(45, NAME)
+            .expect("build witnessed root driver command")
+            .env("CARRICK_4073_RELEASE_CHILD", "1")
+            .env("CARRICK_4073_REPORT", &report)
+            .env(
+                "CARRICK_RUN_ID",
+                format!("4073-idle-seat-{}", std::process::id()),
+            )
+            .spawn()
+            .expect("start witnessed root driver");
+        let settled = match watch.wait_for(
+            std::time::Duration::from_secs(30),
+            carrick_test_support::report_watch::soft_root_has_host_wait,
+        ) {
+            Ok(report) => report,
+            Err(error) => {
+                let output = child.wait_with_output().expect("collect bounded child");
+                panic!(
+                    "the idle-seat fixture never established the root host wait: {error}; child: {:?}; stdout: {}; stderr: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        };
+        assert!(
+            carrick_test_support::report_watch::soft_root_has_host_wait(&settled),
+            "release requires a report of the root's settled host wait"
+        );
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .expect("release pipe")
+            .write_all(b"K")
+            .expect("release the worker after the root's host wait");
+        let output = child.wait_with_output().expect("witness process");
+        assert!(
+            output.status.success(),
+            "idle-seat witness failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
     let rootfs = tempfile::tempdir().expect("create the idle-seat fixture rootfs");
     let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../carrick-cli/tests/fixtures/a64_idle_seat_tickets.c");
@@ -2757,12 +2810,17 @@ fn soft_a64_idle_seat_serves_a_pinned_workers_tickets() {
     config.el1_elf_override = el1.as_deref();
 
     let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
-    let (_run, _metrics, terminal) =
-        super::execute_root(&config, super::RootDriverStop::default(), None.into(), None)
-            .expect("run the pinned worker's root through the production driver");
+    let report = std::env::var_os("CARRICK_4073_REPORT").expect("root wait report path");
+    let (_run, _metrics, terminal) = super::execute_root(
+        &config,
+        super::RootDriverStop::default(),
+        Some(std::path::Path::new(&report)).into(),
+        None,
+    )
+    .expect("the idle-seat fixture must finish through the production root driver");
     assert_eq!(
         terminal,
         GuestTerminal::Exited(GuestExitStatus::from_linux_code(0)),
-        "the worker pinned to the idle vCPU must have its tickets served (81..87 name the failed step)"
+        "the released worker's idle-seat tickets must be served (81..95 name the failed step)"
     );
 }
