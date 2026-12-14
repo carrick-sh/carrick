@@ -3,10 +3,11 @@
 //!
 //! # The loop
 //!
-//! Every `run_*` entry point converges on [`finish_and_run_image`], which
-//! finalises a loaded [`AddressSpace`] (EL0 trampoline → EL1 vectors → stage-1
-//! page tables → vDSO) and enters the trap engine. The core of the runtime is a
-//! tight loop:
+//! Both run entries `prepare.rs` calls (the rootfs image and the dispatcher
+//! overlay) converge, with the carrier lease the run reserved, on
+//! [`finish_and_run_image_on`], which finalises a loaded [`AddressSpace`] (EL0
+//! trampoline → EL1 vectors → stage-1 page tables → vDSO) and enters the trap
+//! engine. The core of the runtime is a tight loop:
 //!
 //! 1. `next_syscall` runs the vCPU (`hv_vcpu_run`) until the guest executes
 //!    `svc #0`, faults synchronously at EL0, or is forced out by a cross-thread
