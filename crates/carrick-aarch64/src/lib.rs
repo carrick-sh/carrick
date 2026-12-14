@@ -33,6 +33,7 @@ pub mod engine;
 pub mod esr;
 pub mod foreign_mm;
 pub mod fork;
+pub mod fork_crossing;
 pub mod frame_inventory;
 #[cfg(test)]
 mod guest_alias_writer_tests;
