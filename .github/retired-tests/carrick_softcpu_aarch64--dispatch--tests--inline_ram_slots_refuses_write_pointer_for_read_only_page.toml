@@ -1,0 +1,4 @@
+test = "carrick_softcpu_aarch64::dispatch::tests::inline_ram_slots_refuses_write_pointer_for_read_only_page"
+reason = "#4078: replaced soft-a64's custom 2-slot InlineRamSlots with shared carrick_softmmu::SoftTlbPlane; the replacement exercises read-only refusal, open exclusive monitor refusal, uncached block write refusal, code-page flush, and Drop cleanup."
+replaced_by = "carrick_softcpu_aarch64::dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark"
+pr = 4098
