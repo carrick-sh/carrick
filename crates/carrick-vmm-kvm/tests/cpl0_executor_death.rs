@@ -109,10 +109,10 @@ fn executor_death_after_the_guest_exit_keeps_the_exit() {
 }
 
 /// #2826: a worker dies after sealing an exec row (before the guest resumes
-/// to adopt it), so `run_prepared_kvm_pool_with_debug` returns `Err`. The
-/// carrier-exit drain must still run after `pool.shutdown()`, retiring the
-/// sealed row (`carrier_exit == 1`, `unretired() == 0`) and rolling back its
-/// staged frames to the pre-run baseline.
+/// to adopt it), so the shared `run_prepared_cpl0_pool_with_debug` returns
+/// `Err`. The carrier-exit drain must still run after `pool.shutdown()`,
+/// retiring the sealed row (`carrier_exit == 1`, `unretired() == 0`) and
+/// rolling back its staged frames to the pre-run baseline.
 #[test]
 fn exec_sealed_then_executor_death_drains_at_carrier_exit() {
     if bounded("exec_sealed_then_executor_death_drains_at_carrier_exit") {

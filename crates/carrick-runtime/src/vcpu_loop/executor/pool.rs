@@ -443,7 +443,7 @@ impl WorkerKick {
         if self.need_resched.load(Ordering::Acquire)
             && let Some(hardware) = self.hardware.lock().as_ref()
         {
-            hardware.handle.kick();
+            hardware.kick(HardwareKickSource::Publication);
         }
         true
     }
@@ -493,7 +493,7 @@ impl WorkerKick {
         }
         self.run_state.request_shutdown(|| {
             if let Some(hardware) = self.hardware.lock().as_ref() {
-                hardware.handle.kick();
+                hardware.kick(HardwareKickSource::Shutdown);
             }
         });
         drop(guest_idle);
@@ -516,16 +516,9 @@ impl WorkerKick {
         // The zone marks durable work, but KVM has no registered slot kicker:
         // the loaded carrier still needs its exact hardware exit.
         if let Some(hardware) = self.hardware.lock().as_ref() {
-            // Published before the kick, so the kicked worker's exit always
-            // follows it: the pump's delivery identity for #4010's witness.
-            #[cfg(feature = "carrier-pool-test-control")]
-            tracing::trace!(
-                target: "carrick::host_signal_kick",
-                vcpu = hardware.raw_vcpu_id,
-                physical_idle = matches!(*guest_idle, Some(GuestIdleTarget::Physical)),
-                "host signal pump kicked a worker's hardware run"
-            );
-            hardware.handle.kick();
+            hardware.kick(HardwareKickSource::HostSignal {
+                physical_idle: matches!(*guest_idle, Some(GuestIdleTarget::Physical)),
+            });
         }
         drop(guest_idle);
     }
@@ -675,7 +668,7 @@ impl ExecutorKick for WorkerKick {
         }
         self.need_resched.store(true, Ordering::Release);
         if let Some(hardware) = self.hardware.lock().as_ref() {
-            hardware.handle.kick();
+            hardware.kick(HardwareKickSource::Delivery);
         }
         #[cfg(test)]
         if let Some(gate) = self.delivery_receipt_gate.lock().clone() {
@@ -730,7 +723,7 @@ impl ExecutorKick for WorkerKick {
             }
             Some(GuestIdleTarget::Physical) => {
                 if let Some(hardware) = self.hardware.lock().as_ref() {
-                    hardware.handle.kick();
+                    hardware.kick(HardwareKickSource::GuestIdleWake);
                 }
                 true
             }
