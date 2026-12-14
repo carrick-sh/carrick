@@ -2725,15 +2725,15 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
 
 /// #4073 review P0-2 (S4, S6): the idle seat's ticket branches, through the
 /// production root driver, on the #3988 terminal-owner harness. The root
-/// parks in a host wait (a pipe read into an untouched page); the worker is
-/// released only after the run's report shows that wait, so from then on it
-/// runs on the idle seat, which holds no task lease. There it asks getrandom
-/// for entropy, then clones and joins 24 threads one after another, so the
-/// host-stocked birth pool runs dry and EL1's thread-stock ticket is served
-/// by the idle seat's `finish_service` branch (S6); a ticket the idle seat
-/// cannot serve goes back to the pool as `ServicedStop::Service` (S4). The
-/// worker then ends the root's wait, and the root exits 0. A refused arm ends
-/// the run with a carrier error instead.
+/// clones the worker and goes straight into a host wait (a pipe read into an
+/// untouched page). The worker's first call, getrandom, runs on the idle
+/// seat, which holds no task lease, so its entropy ticket goes back to the
+/// pool as `ServicedStop::Service` (S4). The worker is then released over
+/// stdin only after the run's report shows the root's wait, and clones and
+/// joins 24 threads one after another, so the host-stocked birth pool runs
+/// dry and EL1's thread-stock ticket is served by the idle seat's
+/// `finish_service` branch (S6). The worker then ends the root's wait, and
+/// the root exits 0. A refused arm ends the run with a carrier error instead.
 #[test]
 fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};

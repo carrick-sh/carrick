@@ -4,11 +4,11 @@
  * thread-stock ticket), on the #3988 terminal-owner harness.
  *
  * The root blocks in `read(pipe)` into an untouched anonymous page (the
- * #3902 owner-wait origin), so it waits on the host. The worker waits for
- * one byte from the real stdin pipe; the host witness writes it only after
- * the run's report shows the root's host wait. From then on the worker runs
- * on the idle seat, which holds no task lease. There it:
- *   - asks getrandom for entropy;
+ * #3902 owner-wait origin), so it waits on the host. The worker first asks
+ * getrandom for entropy: its first call, on the idle seat, which holds no
+ * task lease, so the entropy ticket goes back to the pool (S4). It then
+ * waits for one byte from the real stdin pipe; the host witness writes it
+ * only after the run's report shows the root's host wait. Then it:
  *   - clones LEAVES threads one after another, each joined before the next,
  *     so the host-stocked birth pool runs dry and EL1 asks the carrier for
  *     thread stock from the idle seat;
@@ -160,13 +160,19 @@ static i64 spawn_leaf(int index) {
 }
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
-    char release = 0;
-    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
-        exit_group(81);
-    }
+    /* The worker's first call. A ring-born thread that has made no host
+     * crossing yet is EL1's to schedule: the root goes straight from the
+     * clone into its host wait, and the worker first runs on the idle seat,
+     * where getrandom's entropy ticket is posted. A host crossing first
+     * (the release read) handed the worker to a host executor before it
+     * asked (#4073 fix round 2: S4 survived). */
     unsigned char entropy[16];
     if (sys3(278, (u64)entropy, sizeof(entropy), 0) != (i64)sizeof(entropy)) {
         exit_group(83);
+    }
+    char release = 0;
+    if (read_into_page(0, &release, 1) != 1 || release != 'K') {
+        exit_group(81);
     }
     for (int i = 0; i < LEAVES; i++) {
         if (spawn_leaf(i) < 0) {
