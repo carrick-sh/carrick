@@ -312,29 +312,36 @@ fn install_kvm_debug_server(
 /// `carrick debug zonedump --run-id` reaches a stamped test child exactly as
 /// it reaches a production run.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-fn install_unprepared_kvm_debug_server(
+fn install_unprepared_cpl0_debug_server(
     dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
-) -> Result<Option<PreparedKvmDebugServer>, PreparedKvmPoolFailure> {
+) -> Result<Option<PreparedKvmDebugServer>, RuntimeError> {
     let scope = carrick_kernel::kernel::CarrierScopeId::from_process_env_or_random()?;
     Ok(install_kvm_debug_server(dispatcher, &scope))
 }
 
+/// Run a booted CPL0 carrier's production executor pool: the one entry KVM
+/// and the soft x86 CPU share (#4010). The neutral pool owner chooses each
+/// worker's runnable or idle lane and the shared idle issuer settles every
+/// stopped peer; the carrier supplies only CPU creation, entry, kicks and
+/// ISA frames through [`ProductionCpl0Carrier`].
+///
+/// [`ProductionCpl0Carrier`]: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-pub fn try_run_prepared_kvm_pool(
-    machine: carrick_vmm_kvm::cpl0_boot::Cpl0Carrier,
+pub fn try_run_prepared_cpl0_pool<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    machine: C,
     root_context: carrick_kernel::kernel::KernelContext,
     dispatcher: carrick_kernel::dispatch::SyscallDispatcher,
     max_traps: usize,
-) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
-    let debug_server = install_unprepared_kvm_debug_server(&dispatcher)?;
-    run_prepared_kvm_pool_with_debug(
+) -> PreparedCpl0PoolResult<C> {
+    let debug_server = install_unprepared_cpl0_debug_server(&dispatcher)?;
+    run_prepared_cpl0_pool_with_debug(
         machine,
         root_context,
         dispatcher,
         max_traps,
         debug_server,
         #[cfg(feature = "carrier-pool-test-control")]
-        KvmPoolTestControl::default(),
+        Cpl0PoolTestControl::default(),
         None,
     )
 }
@@ -355,7 +362,7 @@ pub fn try_run_prepared_kvm_pool_with_loaded_pre_entry_hook(
     idle_exits: usize,
     hook: KvmLoadedPreEntryHook,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
-    let debug_server = install_unprepared_kvm_debug_server(&dispatcher)?;
+    let debug_server = install_unprepared_cpl0_debug_server(&dispatcher)?;
     run_prepared_kvm_pool_with_debug(
         machine,
         root_context,
@@ -889,7 +896,7 @@ pub fn try_run_prepared_kvm_pool_with_test_control(
     max_traps: usize,
     test_control: KvmPoolTestControl,
 ) -> Result<PreparedKvmPoolOutcome, PreparedKvmPoolFailure> {
-    let debug_server = install_unprepared_kvm_debug_server(&dispatcher)?;
+    let debug_server = install_unprepared_cpl0_debug_server(&dispatcher)?;
     run_prepared_kvm_pool_with_debug(
         machine,
         root_context,
@@ -1239,8 +1246,9 @@ fn run_prepared_kvm_pool_with_debug(
     )
 }
 
+/// What [`try_run_prepared_cpl0_pool`] returns for carrier `C`.
 #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-type PreparedCpl0PoolResult<C> = Result<
+pub type PreparedCpl0PoolResult<C> = Result<
     PreparedCpl0PoolOutcome<
         <C as carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>::CpuIo,
         <C as carrick_x86_cpl0_host::cpl0_boot::Cpl0BootCarrier>::Memory,

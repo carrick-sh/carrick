@@ -180,7 +180,7 @@ fn try_run_program_with_dispatcher_image(
 > {
     let (carrier, root) =
         boot_program_carrier(program, affinity, configure, &dispatcher, production_image);
-    carrick_runtime::prepare::try_run_prepared_kvm_pool(carrier, root, dispatcher, max_exits)
+    carrick_runtime::prepare::try_run_prepared_cpl0_pool(carrier, root, dispatcher, max_exits)
 }
 
 /// Run `elf` on the production pool under `test_control`.
