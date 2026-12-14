@@ -461,7 +461,7 @@ fn production_temporary_table_shortage_parks_enrols_and_succeeds_after_return() 
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     parent
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("parent doorbell")
                         .is_none()
                 );
@@ -525,7 +525,7 @@ fn production_temporary_table_shortage_parks_enrols_and_succeeds_after_return() 
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("child doorbell")
                         .is_none()
                 );
@@ -579,7 +579,7 @@ fn production_temporary_table_shortage_parks_enrols_and_succeeds_after_return() 
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("child exit doorbell")
                         .is_none()
                 );
@@ -598,7 +598,7 @@ fn production_temporary_table_shortage_parks_enrols_and_succeeds_after_return() 
                 .exit;
             match exit {
                 CarrierRunExit::PhysicalDoorbell { .. } => parent
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("parent completion doorbell"),
                 CarrierRunExit::Kick => None,
                 other => panic!("unexpected parent exit: {other:?}"),
@@ -754,7 +754,7 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
                 }
                 assert!(
                     parent
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("parent doorbell")
                         .is_none()
                 );
@@ -836,7 +836,7 @@ fn production_owner_grant_crossing_reruns_a_parked_exec_its_release_woke() {
     );
     assert!(
         parent
-            .service_physical_doorbell(task, &exit, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
             .expect("owner-grant crossing")
             .is_none()
     );
@@ -929,7 +929,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
                 let port = *port;
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("child doorbell")
                         .is_none()
                 );
@@ -967,7 +967,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     parent
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("parent doorbell")
                         .is_none()
                 );
@@ -1032,7 +1032,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
                 );
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&first, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &first, |_, _| {})
                         .expect("space-retired crossing under the borrow")
                         .is_none()
                 );
@@ -1075,7 +1075,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
         );
         assert!(
             child
-                .service_idle_peer_doorbell(&first, |_, _| {})
+                .service_doorbell(StoppedSeat::IdlePeer, &first, |_, _| {})
                 .expect("space-retired crossing after the hold")
                 .is_none()
         );
@@ -1100,7 +1100,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("child vacate doorbell")
                         .is_none()
                 );
@@ -1133,7 +1133,7 @@ fn quarantined_child_vacate_wakes_a_parked_fault(contention: VacateContention) {
                 .exit;
             match exit {
                 CarrierRunExit::PhysicalDoorbell { .. } => parent
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("parent completion doorbell"),
                 CarrierRunExit::Kick => None,
                 other => panic!("unexpected parent exit: {other:?}"),
@@ -3183,7 +3183,7 @@ fn run_to_marker_with(
             }
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 let outcome = cpu
-                    .service_physical_doorbell(task, &exit, |_, _| {
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {
                         panic!("unexpected completed host work before marker")
                     })
                     .expect("physical service");
@@ -3270,7 +3270,7 @@ fn run_idle_peer_until_kick(peer: &mut carrick_vmm_kvm::cpl0_boot::ProductionCpu
             CarrierRunExit::Kick => return,
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
-                    peer.service_idle_peer_doorbell(&exit, |_, _| {})
+                    peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("idle peer physical service")
                         .is_none()
                 );
@@ -3531,7 +3531,7 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
                 );
                 if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                     assert!(
-                        peer.service_idle_peer_doorbell(&exit, |_, _| {})
+                        peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                             .expect("waker service")
                             .is_none()
                     );
@@ -3567,7 +3567,7 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
             .exit;
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => parent
-                .service_physical_doorbell(task, &exit, |_, _| {})
+                .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                 .expect("CPU 0 service"),
             other => panic!("unexpected exit on CPU 0: {other:?}"),
         }
@@ -3585,7 +3585,7 @@ fn native_child_futex_wake_to_a_busy_pinned_cpu_queues_the_waiter_there() {
             });
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
-                    peer.service_idle_peer_doorbell(&exit, |_, _| {})
+                    peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("CPU 1 service")
                         .is_none()
                 );
@@ -3770,7 +3770,7 @@ fn native_runtime_exit_wake(hold_home: bool) {
             } else {
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("peer physical service")
                         .is_none()
                 );
@@ -3810,7 +3810,7 @@ fn native_runtime_exit_wake(hold_home: bool) {
     );
     assert!(
         child
-            .service_idle_peer_doorbell(&retiring, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &retiring, |_, _| {})
             .expect("retire physical MM")
             .is_none()
     );
@@ -3839,7 +3839,7 @@ fn native_runtime_exit_wake(hold_home: bool) {
                     retired += 1;
                     assert!(
                         child
-                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                             .expect("space-retired crossing")
                             .is_none()
                     );
@@ -3900,7 +3900,7 @@ fn native_runtime_exit_wake(hold_home: bool) {
             } else {
                 assert!(
                     child
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("peer completion")
                         .is_none()
                 );
@@ -3955,7 +3955,7 @@ fn work_port_services_bound_tasks_on_loaded_and_idle_peer_lanes() {
             .exit;
         if let CarrierRunExit::PhysicalDoorbell { port, .. } = exit {
             parent
-                .service_physical_doorbell(task, &exit, |served, pending| {
+                .service_doorbell(StoppedSeat::Loaded(task), &exit, |served, pending| {
                     loaded_deliveries.push((served, pending));
                 })
                 .expect("loaded service");
@@ -3978,7 +3978,7 @@ fn work_port_services_bound_tasks_on_loaded_and_idle_peer_lanes() {
     // exact task while the vCPU is stopped at a real physical doorbell.
     let first = peer.fixture_run_idle_peer().expect("bind idle peer child");
     assert!(matches!(first, CarrierRunExit::PhysicalDoorbell { .. }));
-    peer.service_idle_peer_doorbell(&first, |_, pending| {
+    peer.service_doorbell(StoppedSeat::IdlePeer, &first, |_, pending| {
         assert!(pending.is_none(), "no pending host work on first peer bind");
     })
     .expect("first peer service");
@@ -3989,7 +3989,7 @@ fn work_port_services_bound_tasks_on_loaded_and_idle_peer_lanes() {
     for _ in 0..128 {
         let exit = peer.fixture_run_idle_peer().expect("idle peer boundary");
         if let CarrierRunExit::PhysicalDoorbell { port, .. } = exit {
-            peer.service_idle_peer_doorbell(&exit, |served, pending| {
+            peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |served, pending| {
                 idle_deliveries.push((served, pending));
             })
             .expect("idle peer service");
@@ -4048,7 +4048,7 @@ fn terminal_close_settles_a_retained_native_service_entry() {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling setup service")
                         .is_none()
                 );
@@ -4079,7 +4079,7 @@ fn terminal_close_settles_a_retained_native_service_entry() {
     );
     assert!(
         leader
-            .service_physical_doorbell(task, &leader_exit, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &leader_exit, |_, _| {})
             .expect("leader terminal boundary")
             .is_none(),
         "the sibling still owns terminal settlement"
@@ -4087,7 +4087,7 @@ fn terminal_close_settles_a_retained_native_service_entry() {
 
     assert!(
         sibling
-            .service_idle_peer_doorbell(&retained_service, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &retained_service, |_, _| {})
             .expect("complete cancelled native service")
             .is_none()
     );
@@ -4120,7 +4120,7 @@ fn terminal_close_settles_a_retained_native_service_entry() {
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 peer_process_exit.set(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, pending| {
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, pending| {
                             if let Some(pending) = pending {
                                 pending.settled();
                             }
@@ -4145,7 +4145,7 @@ fn terminal_close_settles_a_retained_native_service_entry() {
         match exit {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 process_exit = leader
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("terminal sibling service");
                 if process_exit.is_some() {
                     break;
@@ -4183,7 +4183,7 @@ fn peer_retirement(
                 Some(exit)
             } else {
                 assert!(
-                    peer.service_idle_peer_doorbell(&exit, |_, _| {})
+                    peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("physical service")
                         .is_none()
                 );
@@ -4235,7 +4235,7 @@ fn native_autoreap_waits_for_every_mm(flags: &[&str]) {
         Claim::Queued { slot, .. } if slot == carrick_sched_core::SlotId::new(1)
     ));
     assert!(
-        peer.service_idle_peer_doorbell(&first_retire, |_, _| {})
+        peer.service_doorbell(StoppedSeat::IdlePeer, &first_retire, |_, _| {})
             .expect("first MM retirement")
             .is_none()
     );
@@ -4254,7 +4254,7 @@ fn native_autoreap_waits_for_every_mm(flags: &[&str]) {
     assert_eq!(claim, Claim::Parked { seq: 2 });
     assert_eq!(wakes, 1);
     assert!(
-        peer.service_idle_peer_doorbell(&second_retire, |_, _| {})
+        peer.service_doorbell(StoppedSeat::IdlePeer, &second_retire, |_, _| {})
             .expect("last MM retirement")
             .is_none()
     );
@@ -4354,7 +4354,7 @@ fn child_born_on_idle_peer_can_fault_and_retire_on_root_executor() {
             stock_crossings += 1;
         }
         assert!(
-            peer.service_idle_peer_doorbell(&exit, |_, _| {})
+            peer.service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                 .expect("peer fork service")
                 .is_none()
         );
@@ -4449,7 +4449,7 @@ fn child_born_on_idle_peer_can_fault_and_retire_on_root_executor() {
                 }
                 assert!(
                     parent
-                        .service_physical_doorbell(task, &exit, |_, _| {
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {
                             panic!("unexpected completed host work during grandchild retirement")
                         })
                         .expect("registered migrated MM physical service")
@@ -4465,7 +4465,7 @@ fn child_born_on_idle_peer_can_fault_and_retire_on_root_executor() {
     );
     assert!(
         parent
-            .service_physical_doorbell(task, &grandchild_retire, |_, _| {
+            .service_doorbell(StoppedSeat::Loaded(task), &grandchild_retire, |_, _| {
                 panic!("unexpected completed host work during grandchild retirement")
             })
             .expect("grandchild MM retirement")
@@ -4551,15 +4551,17 @@ fn initial_root_uses_issued_thread_and_file_table_identity() {
             data: vec![],
         };
         let wrong_error = lease
-            .service_physical_doorbell(wrong, &unknown, |_, _| {
+            .service_doorbell(StoppedSeat::Loaded(wrong), &unknown, |_, _| {
                 panic!("unexpected completed host work for wrong task")
             })
             .expect_err("wrong task cannot enter physical service");
         assert!(wrong_error.to_string().contains("task generation"));
         let port_error = lease
-            .service_physical_doorbell(root.binding().task(), &unknown, |_, _| {
-                panic!("unexpected completed host work for unknown port")
-            })
+            .service_doorbell(
+                StoppedSeat::Loaded(root.binding().task()),
+                &unknown,
+                |_, _| panic!("unexpected completed host work for unknown port"),
+            )
             .expect_err("unknown physical crossing must fail closed");
         assert!(port_error.to_string().contains("unexpected physical"));
         let saved = lease
@@ -4608,7 +4610,7 @@ fn stopped_first_receipt(
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     lease
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("physical service")
                         .is_none(),
                     "guest exited before its first marker"
@@ -4634,7 +4636,7 @@ fn run_root_to_retirement(
             .exit;
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => lease
-                .service_physical_doorbell(task, &exit, |_, _| {})
+                .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                 .expect("service root retirement"),
             CarrierRunExit::Kick => None,
             other => panic!("unexpected exit during root retirement: {other:?}"),
@@ -5018,7 +5020,7 @@ fn production_retained_signal_owner_authenticates_live_then_retired_root() {
                     );
                 }
                 lease
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("service root retirement")
             }
             CarrierRunExit::Kick => None,
@@ -6733,7 +6735,7 @@ fn file_region_guest_fork_dup_and_child_retirement_preserve_parent() {
         .expect("both live tables in retained region");
     run_until_wait_enrolled(&mut parent, task, &factory, root_tid, false);
     assert!(
-        peer.service_idle_peer_doorbell(&retiring, |_, _| {})
+        peer.service_doorbell(StoppedSeat::IdlePeer, &retiring, |_, _| {})
             .expect("real MM retirement")
             .is_none()
     );
@@ -11595,7 +11597,7 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
                 let before_reserves = before.residency.map_or(0, |r| r.checks);
                 let edits_before = pending_edits();
                 let outcome = parent
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("fork stock doorbell");
                 assert!(outcome.is_none(), "parent exited during fork: {outcome:?}");
                 let after = factory.fork_stock_counters().expect("counters after");
@@ -11615,9 +11617,13 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
                                     .expect("sibling parent-MM edit");
                                 if matches!(peer_exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                                     assert!(
-                                        peer.service_idle_peer_doorbell(&peer_exit, |_, _| {})
-                                            .expect("sibling doorbell")
-                                            .is_none(),
+                                        peer.service_doorbell(
+                                            StoppedSeat::IdlePeer,
+                                            &peer_exit,
+                                            |_, _| {}
+                                        )
+                                        .expect("sibling doorbell")
+                                        .is_none(),
                                         "sibling must raw-exit without exiting the process"
                                     );
                                 }
@@ -11655,7 +11661,7 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
             }
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 let outcome = parent
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("parent doorbell");
                 assert!(outcome.is_none(), "unexpected parent exit: {outcome:?}");
             }
@@ -11704,7 +11710,7 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
             let child_exit = peer.fixture_run_idle_peer().expect("child progress");
             if matches!(child_exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
-                    peer.service_idle_peer_doorbell(&child_exit, |_, _| {})
+                    peer.service_doorbell(StoppedSeat::IdlePeer, &child_exit, |_, _| {})
                         .expect("child doorbell")
                         .is_none()
                 );
@@ -11721,7 +11727,7 @@ fn x86_fork_rebased_during_its_stock_crossing_settles_with_one_loan() {
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 if let Some(done) = parent
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("parent exit doorbell")
                 {
                     parent_exit = Some(done);
@@ -12007,7 +12013,7 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling setup service")
                         .is_none()
                 );
@@ -12031,7 +12037,7 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
                 CarrierRunExit::PhysicalDoorbell { .. } => {
                     assert!(
                         leader
-                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                             .expect("leader doorbell while sibling stopped")
                             .is_none()
                     );
@@ -12058,7 +12064,7 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
 
     assert!(
         sibling
-            .service_idle_peer_doorbell(&retained_service, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &retained_service, |_, _| {})
             .expect("complete retained service")
             .is_none()
     );
@@ -12071,7 +12077,7 @@ fn production_stopped_sibling_defers_private_slot_reuse_until_shootdown_served()
                 .expect("sibling serves debt and exits");
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 sibling
-                    .service_idle_peer_doorbell(&exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                     .expect("sibling exit service");
             }
             exit
@@ -12137,7 +12143,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling setup service")
                         .is_none()
                 );
@@ -12187,7 +12193,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
                 CarrierRunExit::PhysicalDoorbell { .. } => {
                     assert!(
                         leader
-                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                             .expect("leader doorbell while overwritten debt pending")
                             .is_none()
                     );
@@ -12234,7 +12240,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling intermediate service")
                         .is_none()
                 );
@@ -12298,7 +12304,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling fault doorbell")
                         .is_none()
                 );
@@ -12322,7 +12328,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
             if matches!(exit, CarrierRunExit::PhysicalDoorbell { .. }) {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling exit doorbell")
                         .is_none()
                 );
@@ -12340,7 +12346,7 @@ fn production_overwritten_shootdown_drains_stopped_sibling_before_reuse() {
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 if let Some(done) = leader
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("leader exit doorbell")
                 {
                     process_exit = Some(done);
@@ -12401,7 +12407,7 @@ fn production_multichunk_owed_return_reclaims_vacated_slot_without_fresh_memslot
         match exit {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 if let Some(done) = leader
-                    .service_physical_doorbell(task, &exit, |_, _| {})
+                    .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                     .expect("leader exit doorbell")
                 {
                     process_exit = Some(done);
@@ -12464,7 +12470,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell before grant")
                         .is_none()
                 );
@@ -12504,7 +12510,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
                 if fork_stock_seen == 1 {
                     assert!(
                         leader
-                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                             .expect("serve fork lend")
                             .is_none()
                     );
@@ -12516,7 +12522,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell")
                         .is_none()
                 );
@@ -12534,7 +12540,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     //    crossings (no fresh extent allocated or withdrawn).
     assert!(
         sibling
-            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &sibling_grant, |_, _| {})
             .expect("serve sibling grant while fork pending")
             .is_none()
     );
@@ -12554,7 +12560,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
                     }
                     assert!(
                         sibling
-                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                             .expect("sibling doorbell while fork pending")
                             .is_none()
                     );
@@ -12589,7 +12595,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
     // Serve leader's held fork reserve so fork commits and wakes PendingEdit.
     assert!(
         leader
-            .service_physical_doorbell(task, &held_reserve, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &held_reserve, |_, _| {})
             .expect("serve held fork reserve")
             .is_none()
     );
@@ -12618,7 +12624,7 @@ fn production_fork_loan_pending_parks_reuse_until_fork_commits() {
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell after fork commit")
                         .is_none()
                 );
@@ -12707,7 +12713,7 @@ fn production_kvm_asm_harness_serves_shared_window_crossings() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell before OLD")
                         .is_none()
                 );
@@ -12824,7 +12830,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell")
                         .is_none()
                 );
@@ -12854,7 +12860,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             .expect("hold the root with no owed return");
         assert!(
             leader
-                .service_physical_doorbell(task, &first_grant, |_, _| {})
+                .service_doorbell(StoppedSeat::Loaded(task), &first_grant, |_, _| {})
                 .expect("serve the first window grant under the hold")
                 .is_none()
         );
@@ -12907,7 +12913,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell before its grant")
                         .is_none()
                 );
@@ -12923,7 +12929,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
         .expect("hold the root with OLD's return owed");
     assert!(
         sibling
-            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &sibling_grant, |_, _| {})
             .expect("serve the second window grant under the hold")
             .is_none()
     );
@@ -12943,7 +12949,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
                     }
                     assert!(
                         sibling
-                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                             .expect("sibling doorbell under the held root")
                             .is_none()
                     );
@@ -12994,7 +13000,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell after the release")
                         .is_none()
                 );
@@ -13029,7 +13035,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             if let CarrierRunExit::PhysicalDoorbell { .. } = exit {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling exit doorbell")
                         .is_none()
                 );
@@ -13064,7 +13070,7 @@ fn production_window_grant_parks_on_a_held_root_until_its_release() {
             .expect("transient root hold across NEW2's grant");
         assert!(
             leader
-                .service_physical_doorbell(task, &third_grant, |_, _| {})
+                .service_doorbell(StoppedSeat::Loaded(task), &third_grant, |_, _| {})
                 .expect("serve NEW2's grant under transient root hold")
                 .is_none()
         );
@@ -13170,7 +13176,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell before grant")
                         .is_none()
                 );
@@ -13209,7 +13215,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
                 if fork_stock_seen == 1 {
                     assert!(
                         leader
-                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                             .expect("serve fork lend")
                             .is_none()
                     );
@@ -13221,7 +13227,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell")
                         .is_none()
                 );
@@ -13236,7 +13242,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
     //    on PendingEdit instead of committing NEW and leaving 2 live windows.
     assert!(
         sibling
-            .service_idle_peer_doorbell(&sibling_grant, |_, _| {})
+            .service_doorbell(StoppedSeat::IdlePeer, &sibling_grant, |_, _| {})
             .expect("serve sibling window grant while fork pending")
             .is_none()
     );
@@ -13256,7 +13262,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
                     }
                     assert!(
                         sibling
-                            .service_idle_peer_doorbell(&exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                             .expect("sibling doorbell while fork pending")
                             .is_none()
                     );
@@ -13294,7 +13300,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
     //    with the forked child).
     assert!(
         leader
-            .service_physical_doorbell(task, &held_reserve, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &held_reserve, |_, _| {})
             .expect("serve held fork reserve")
             .is_none()
     );
@@ -13317,7 +13323,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell after fork commit")
                         .is_none()
                 );
@@ -13353,7 +13359,7 @@ fn production_window_grant_parks_on_fork_loan_pending_until_fork_commits() {
             if let CarrierRunExit::PhysicalDoorbell { .. } = exit {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling/child exit doorbell")
                         .is_none()
                 );
@@ -13414,7 +13420,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell before first grant")
                         .is_none()
                 );
@@ -13430,7 +13436,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
             .expect("hold root reservations with no owed returns");
         assert!(
             leader
-                .service_physical_doorbell(task, &first_grant, |_, _| {})
+                .service_doorbell(StoppedSeat::Loaded(task), &first_grant, |_, _| {})
                 .expect("serve first grant while reservations held")
                 .is_none()
         );
@@ -13466,7 +13472,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell before reuse grant")
                         .is_none()
                 );
@@ -13485,7 +13491,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
         .expect("hold root reservations with live owed returns");
     assert!(
         leader
-            .service_physical_doorbell(task, &reuse_grant, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &reuse_grant, |_, _| {})
             .expect("serve reuse grant while reservations held")
             .is_none()
     );
@@ -13506,7 +13512,7 @@ fn production_reservations_busy_parks_reuse_until_root_released() {
                     }
                     assert!(
                         leader
-                            .service_physical_doorbell(task, &exit, |_, _| {})
+                            .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                             .expect("leader doorbell while reservations held")
                             .is_none()
                     );
@@ -13609,7 +13615,7 @@ fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell")
                         .is_none()
                 );
@@ -13638,7 +13644,7 @@ fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling fault service")
                         .is_none()
                 );
@@ -13656,7 +13662,7 @@ fn production_fork_reruns_when_a_live_sibling_faults_between_its_census_and_copy
     //    fork reruns (a second loan) and returns a child pid at marker 2.
     assert!(
         leader
-            .service_physical_doorbell(task, &held, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &held, |_, _| {})
             .expect("held stock crossing")
             .is_none()
     );
@@ -13719,7 +13725,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
             } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("prepare sibling fault grant")
                         .is_none()
                 );
@@ -13729,7 +13735,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
             exit @ CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling doorbell before grant")
                         .is_none()
                 );
@@ -13773,7 +13779,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
             CarrierRunExit::PhysicalDoorbell { .. } => {
                 assert!(
                     leader
-                        .service_physical_doorbell(task, &exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::Loaded(task), &exit, |_, _| {})
                         .expect("leader doorbell")
                         .is_none()
                 );
@@ -13804,7 +13810,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
                 }
                 assert!(
                     sibling
-                        .service_idle_peer_doorbell(&exit, |_, _| {})
+                        .service_doorbell(StoppedSeat::IdlePeer, &exit, |_, _| {})
                         .expect("sibling grant settlement")
                         .is_none()
                 );
@@ -13827,7 +13833,7 @@ fn production_fork_reruns_when_a_sibling_applies_a_preselected_grant_after_censu
     //    and return a child pid at marker 2, never -ENOMEM (-12).
     assert!(
         leader
-            .service_physical_doorbell(task, &held, |_, _| {})
+            .service_doorbell(StoppedSeat::Loaded(task), &held, |_, _| {})
             .expect("held stock crossing")
             .is_none()
     );

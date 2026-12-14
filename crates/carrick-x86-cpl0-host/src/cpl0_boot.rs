@@ -6861,20 +6861,6 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.cpu.audit_unloaded_peer()
     }
 
-    pub fn service_idle_peer_doorbell(
-        &mut self,
-        exit: &CarrierRunExit,
-        on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
-    ) -> Result<Option<PhysicalProcessExit>, TrapError> {
-        self.service_doorbell_with_host_file(
-            StoppedSeat::IdlePeer,
-            exit,
-            on_work,
-            &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
-            &mut refuse_native_exec,
-        )
-    }
-
     /// This lease's physical peer CPU (any CPU but the boot CPU, #3585).
     fn idle_peer_cpu(&self) -> Result<carrick_guest_arch::CpuId, TrapError> {
         self.physical_slot()
@@ -7156,17 +7142,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.cpu.with_seat_io(seat, finish)
     }
 
-    /// Service one physical doorbell on the stopped worker CPU. Task
-    /// identity is supplied by the executor's claimed binding, never by the
-    /// doorbell payload or the physical slot.
-    pub fn service_physical_doorbell(
+    /// Service one physical doorbell on the stopped CPU `seat` names, with
+    /// no runtime host-file or exec authority: both are refused.
+    pub fn service_doorbell(
         &mut self,
-        task: carrick_guest_arch::TaskIdentity,
+        seat: StoppedSeat,
         exit: &CarrierRunExit,
         on_work: impl FnOnce(bool, Option<carrick_el1_abi::HostWorkDoorbell>),
     ) -> Result<Option<PhysicalProcessExit>, TrapError> {
         self.service_doorbell_with_host_file(
-            StoppedSeat::Loaded(task),
+            seat,
             exit,
             on_work,
             &mut |_, _| Err(carrick_hal::fork_stock::NativeHostFileRefused),
@@ -7358,13 +7343,14 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                     let rax = lease.io.get_reg(X86Reg::Rax).unwrap_or(0);
                     let rsi = lease.io.get_reg(X86Reg::Rsi).unwrap_or(0);
                     let rdi = lease.io.get_reg(X86Reg::Rdi).unwrap_or(0);
+                    let rsp = lease.io.get_reg(X86Reg::Rsp).unwrap_or(0);
                     let cr3 = lease.io.get_reg(X86Reg::Cr3).unwrap_or(0);
                     let returns = crate::ring_panic::ring_return_addresses(&custody._vm, |reg| {
                         lease.io.get_reg(reg)
                     })
                     .unwrap_or_default();
                     Err(fail(format!(
-                        "unexpected physical production port {port:#x} on {seat:?} cpu {slot:?} at rip {rip:#x} rax {rax:#x} rsi {rsi:#x} rdi {rdi:#x} cr3 {cr3:#x}; outer fault active {}, address {:#x}, reason {}; ring return addresses:{returns}{shootdown}",
+                        "unexpected physical production port {port:#x} on {seat:?} cpu {slot:?} at rip {rip:#x} rsp {rsp:#x} rax {rax:#x} rsi {rsi:#x} rdi {rdi:#x} cr3 {cr3:#x}; outer fault active {}, address {:#x}, reason {}; ring return addresses:{returns}{shootdown}",
                         binding.fault_active.load(Ordering::Acquire),
                         binding.fault_address.load(Ordering::Acquire),
                         binding.fault_reason.load(Ordering::Acquire),
