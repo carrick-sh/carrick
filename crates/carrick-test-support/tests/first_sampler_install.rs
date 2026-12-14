@@ -18,9 +18,12 @@ fn a_reader_racing_the_first_lease_never_samples_its_region_unshared() {
     );
     let region = TestEl1Region::zeroed();
     let base = region.as_ptr() as usize;
-    let (published_tx, published_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
+        // Both channels live inside the scope: a failed assertion below drops
+        // the release sender as it unwinds, so the publisher ends instead of
+        // holding the scope's join forever.
+        let (published_tx, published_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let mut publisher = None;
         let sample = carrick_el1_abi::sample_el1_region_host_around(|| {
             // The process's first lease: it installs the sampler, then
