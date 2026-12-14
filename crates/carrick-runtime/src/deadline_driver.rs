@@ -1,6 +1,7 @@
 #![cfg_attr(
     all(
         not(target_os = "macos"),
+        not(feature = "soft-a64-test-support"),
         not(all(
             feature = "platform-linux",
             target_os = "linux",

@@ -1701,30 +1701,6 @@
       "backend": "nvmm"
     },
     {
-      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
-      "symbol": "run_single_process",
-      "kind": "public_api",
-      "backend": "soft_a64"
-    },
-    {
-      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
-      "symbol": "run_single_process_with_executor",
-      "kind": "public_api",
-      "backend": "soft_a64"
-    },
-    {
-      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
-      "symbol": "run_single_process_with_executor_and_setup",
-      "kind": "public_api",
-      "backend": "soft_a64"
-    },
-    {
-      "path": "crates/carrick-softcpu-aarch64-host/src/runner.rs",
-      "symbol": "run_single_process_with_executor_setup_and_signal_publish_hook",
-      "kind": "public_api",
-      "backend": "soft_a64"
-    },
-    {
       "path": "crates/carrick-runtime/src/runtime.rs",
       "symbol": "run_syscall_loop",
       "kind": "public_api",

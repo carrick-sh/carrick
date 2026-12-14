@@ -92,7 +92,7 @@ fn loaded_program(elf: &[u8]) -> AddressSpace {
 
 /// A soft carrier engine over the production runner, its root image finished
 /// by the production seeding path (`finalize_soft_root_image`, the one
-/// `run_single_process` uses), so its CPU carries the EL1 controls (VBAR_EL1,
+/// `run_soft_a64_root` uses), so its CPU carries the EL1 controls (VBAR_EL1,
 /// MAIR_EL1, SCTLR_EL1.M) that every task load checks on its destination.
 fn engine() -> SoftAarch64Engine {
     let image =
@@ -496,7 +496,7 @@ fn soft_a64_seat_refuses_a_retained_forward_that_is_not_pending() {
 }
 
 /// #3631 L2b: the soft seat serves `PR_SET_MEM_MODEL` for the task it holds
-/// (as `SoftRootLane` does: the soft vCPU has one memory model, so the call
+/// (the soft vCPU has one memory model, so the call
 /// returns 0), and refuses it for a task it does not hold, leaving the held
 /// task's registers untouched.
 #[test]
@@ -1514,8 +1514,8 @@ fn native_owner_cancel(
     use carrick_kernel::dispatch::SyscallDispatcher;
     use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
 
+    use super::super::Lane;
     use super::super::forward::SharedForwardHost;
-    use super::super::{IsaExitService as _, Lane};
     use crate::vcpu_loop::executor::{ExecutionLeaseAuthoritySlot, ExecutorSubmissionContext};
     use crate::vcpu_loop::zone::IpcDriveOutcome;
 
@@ -1594,7 +1594,10 @@ fn native_owner_cancel(
     let capabilities =
         carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
     let host_signal = Arc::clone(&dispatcher.lock().expect("dispatcher").host_signal);
-    let mut service = super::SoftA64ExitService::create(&(
+    let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+        SoftA64Seat,
+        SoftA64TaskBinding,
+    >>::create(&(
         SharedForwardHost::new(dispatcher),
         capabilities,
         Arc::default(),
