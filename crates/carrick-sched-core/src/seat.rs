@@ -217,6 +217,7 @@ mod tests;
 /// ```compile_fail,E0451
 /// use carrick_sched_core::{RecordRef, SlotId, seat::SlotExitRelease};
 /// let _ = SlotExitRelease {
+///     owner: core::ptr::null(),
 ///     slot: SlotId::new(0),
 ///     record: RecordRef::PLACEHOLDER,
 ///     route: unreachable!(),
@@ -238,6 +239,9 @@ mod tests;
 /// `host_record` and `current`.
 #[derive(Debug, Eq, PartialEq)]
 pub struct SlotExitRelease {
+    // Slot and record numbers are local to a zone. Compare the issuing
+    // slot by identity only, never dereference it or send it off lane.
+    owner: *const crate::ZoneSlot,
     slot: crate::SlotId,
     record: crate::RecordRef,
     route: ExitRoute,
@@ -299,6 +303,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> crate::ZoneTables<C> {
             return Err(ExitReleaseRefusal::Claim);
         }
         Ok(SlotExitRelease {
+            owner: core::ptr::from_ref(lane),
             slot,
             record: self.record_ref(id),
             route,
@@ -314,18 +319,16 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> crate::ZoneTables<C> {
         // A loaded home record is unclaimed, so compare the incarnation
         // itself: `live` would refuse every home.
         let record = self.record(proof.record.id);
-        if record.incarnation() != proof.record.incarnation {
+        if !core::ptr::eq(proof.owner, self.slot(proof.slot))
+            || record.incarnation() != proof.record.incarnation
+        {
             return false;
         }
         match proof.route {
             ExitRoute::Home => true,
             ExitRoute::Switched => {
                 self.slot(proof.slot).current() == Some(proof.record.id)
-                    && matches!(
-                        record.claim(),
-                        crate::Claim::OnCpu { slot, .. }
-                        | crate::Claim::OnCpuRequested { slot, .. } if slot == proof.slot
-                    )
+                    && self.running_record(proof.slot, proof.record.id).is_some()
             }
         }
     }
