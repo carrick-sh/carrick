@@ -93,12 +93,15 @@
 //! [`DispatchOutcome::Fork`]: carrick_kernel::dispatch::DispatchOutcome::Fork
 //! [`DispatchOutcome::Execve`]: carrick_kernel::dispatch::DispatchOutcome::Execve
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "fs-memory")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::linux_abi::LinuxErrno;
 use crate::memory::{AddressSpace, AddressSpaceError};
 use carrick_kernel::dispatch::SyscallDispatcher;
 use carrick_kernel::dispatch::rosetta::ROSETTA_INTERPRETER;
+#[cfg(feature = "fs-memory")]
 use carrick_vfs::rootfs::RootFs;
 
 // The EL0 synchronous-fault translation + the threaded vCPU loop were hoisted
@@ -139,253 +142,12 @@ fn hardware_tso_for_debug_from_env(requested: bool, disable: Option<&str>) -> bo
 // `carrick_kernel::run_result::…` and there is exactly one path to each type.
 use carrick_kernel::run_result::{RunResult, RuntimeError};
 
-pub fn run_static_elf_with_hvf(
-    path: impl AsRef<Path>,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError> {
-    run_static_elf_with_hvf_and_dispatcher(
-        path,
-        SyscallDispatcher::with_bridges(crate::platform_bridges()),
-        max_traps,
-    )
-}
-
-pub fn run_static_elf_with_hvf_and_dispatcher(
-    path: impl AsRef<Path>,
-    dispatcher: SyscallDispatcher,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError> {
-    let path = path.as_ref();
-    let argv0 = canonical_host_executable_path(path);
-    run_static_elf_with_hvf_args_and_dispatcher(
-        path,
-        dispatcher,
-        [argv0],
-        std::iter::empty(),
-        max_traps,
-    )
-}
-
-pub fn run_static_elf_with_hvf_args_and_dispatcher<A, E>(
-    path: impl AsRef<Path>,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    run_static_elf_with_hvf_args_and_dispatcher_debug(path, dispatcher, argv, env, max_traps, None)
-}
-
-pub fn run_static_elf_with_hvf_args_and_dispatcher_debug<A, E>(
-    path: impl AsRef<Path>,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    let path = path.as_ref();
-    let argv: Vec<String> = argv.into_iter().collect();
-    let env: Vec<String> = env.into_iter().collect();
-    let identity = argv
-        .first()
-        .cloned()
-        .unwrap_or_else(|| canonical_host_executable_path(path));
-    dispatcher.set_executable_identity(
-        identity,
-        argv.clone(),
-        env.iter().map(|s| s.as_bytes().to_vec()).collect(),
-    );
-    let file = std::fs::read(path).map_err(AddressSpaceError::Io)?;
-    let launch_context = dispatcher.capture_one_task_context().map_err(|error| {
-        RuntimeError::Unsupported(format!("capture static launch Kernel context: {error}"))
-    })?;
-    let loaded = dispatcher.with_kernel_credentials(&launch_context, || {
-        AddressSpace::load_elf_bytes_with_reader(&file, &|p| {
-            dispatcher
-                .read_exec_file(p)
-                .or_else(|| std::fs::read(p).ok())
-        })
-    });
-    drop(launch_context);
-    let image = loaded?
-        .with_vdso_auxv(vdso_enabled_for_debug())
-        .with_linux_initial_stack_page_size(
-            argv,
-            env,
-            carrick_kernel::page_profile::DEFAULT_LINUX_PAGE_SIZE,
-        )?;
-    let requires_syscall_traps = dispatcher.requires_syscall_traps();
-    finish_and_run_image(
-        image,
-        dispatcher,
-        requires_syscall_traps,
-        max_traps,
-        debug_state_path,
-    )
-}
-
-pub struct RunStaticElfBackendOptions<'a> {
-    pub arm_ring_first: carrick_spec::ArmRingFirst,
-    pub max_traps: usize,
-    pub debug_state_path: Option<&'a PathBuf>,
-    pub exec_backend: carrick_spec::ExecBackendRequest,
-}
-
-pub fn run_static_elf_with_backend_args_and_dispatcher_debug<A, E>(
-    path: impl AsRef<Path>,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    options: RunStaticElfBackendOptions<'_>,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    let plan = carrick_kernel::page_profile::resolve_execution_plan_for_request(
-        carrick_spec::Platform::host_native(),
-        options.exec_backend,
-        crate::hardware_device_present(),
-    )?;
-    // Kept for its capability check: it refuses a non-macOS/AArch64 lane
-    // before the guest is built. HVPatch is the only backend, so the plan
-    // carries no selection any more.
-    let _plan = plan;
-    crate::hvpatch::run_static_hvpatch(
-        path.as_ref(),
-        dispatcher,
-        argv,
-        env,
-        options.max_traps,
-        options.debug_state_path,
-        options.arm_ring_first,
-    )
-}
-
-fn canonical_host_executable_path(path: &Path) -> String {
-    path.canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .into_owned()
-}
-
-pub fn run_static_elf_bytes_with_hvf_and_dispatcher(
-    bytes: &[u8],
-    dispatcher: SyscallDispatcher,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError> {
-    let image = AddressSpace::load_elf_bytes(bytes)?;
-    let requires_syscall_traps = dispatcher.requires_syscall_traps();
-    finish_and_run_image(image, dispatcher, requires_syscall_traps, max_traps, None)
-}
-
-pub fn run_static_elf_bytes_with_hvf_args_and_dispatcher<A, E>(
-    bytes: &[u8],
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    let argv: Vec<String> = argv.into_iter().collect();
-    let env: Vec<String> = env.into_iter().collect();
-    if let Some(first) = argv.first() {
-        dispatcher.set_executable_identity(
-            first.clone(),
-            argv.clone(),
-            env.iter().map(|s| s.as_bytes().to_vec()).collect(),
-        );
-    }
-    let image = AddressSpace::load_elf_bytes(bytes)?
-        .with_vdso_auxv(vdso_enabled_for_debug())
-        .with_linux_initial_stack_page_size(
-            argv,
-            env,
-            carrick_kernel::page_profile::DEFAULT_LINUX_PAGE_SIZE,
-        )?;
-    let requires_syscall_traps = dispatcher.requires_syscall_traps();
-    finish_and_run_image(image, dispatcher, requires_syscall_traps, max_traps, None)
-}
-
-pub fn run_rootfs_elf_with_hvf_args_and_dispatcher<A, E>(
-    path: impl AsRef<Path>,
-    rootfs: &RootFs,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    run_rootfs_elf_with_hvf_args_and_dispatcher_debug(
-        path,
-        rootfs,
-        dispatcher,
-        argv,
-        env,
-        max_traps,
-        None,
-        carrick_spec::ArmRingFirst::Strict,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn run_rootfs_elf_with_hvf_args_and_dispatcher_debug<A, E>(
-    path: impl AsRef<Path>,
-    rootfs: &RootFs,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-    arm_ring_first: carrick_spec::ArmRingFirst,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    run_rootfs_elf_with_hvf_args_and_dispatcher_debug_owned(
-        path,
-        rootfs,
-        dispatcher,
-        argv,
-        env,
-        RunRootfsElfExecutionOptions {
-            arm_ring_first,
-            max_traps,
-            debug_state_path,
-            ownership: None,
-        },
-    )
-}
-
 pub(crate) struct RunElfExecutionOptions<'a> {
     pub arm_ring_first: carrick_spec::ArmRingFirst,
     pub max_traps: usize,
     pub debug_state_path: Option<&'a PathBuf>,
     pub carrier: crate::carrier::CarrierRuntime,
     pub lease: crate::carrier::CarrierLease,
-}
-
-pub(crate) struct RunRootfsElfExecutionOptions<'a> {
-    pub arm_ring_first: carrick_spec::ArmRingFirst,
-    pub max_traps: usize,
-    pub debug_state_path: Option<&'a PathBuf>,
-    pub ownership: Option<(crate::carrier::CarrierRuntime, crate::carrier::CarrierLease)>,
 }
 
 #[cfg(feature = "fs-memory")]
@@ -402,37 +164,29 @@ where
     E: IntoIterator<Item = String>,
 {
     run_rootfs_elf_with_hvf_args_and_dispatcher_debug_owned(
-        path,
-        rootfs,
-        dispatcher,
-        argv,
-        env,
-        RunRootfsElfExecutionOptions {
-            arm_ring_first: options.arm_ring_first,
-            max_traps: options.max_traps,
-            debug_state_path: options.debug_state_path,
-            ownership: Some((options.carrier, options.lease)),
-        },
+        path, rootfs, dispatcher, argv, env, options,
     )
 }
 
+#[cfg(feature = "fs-memory")]
 fn run_rootfs_elf_with_hvf_args_and_dispatcher_debug_owned<A, E>(
     path: impl AsRef<Path>,
     rootfs: &RootFs,
     dispatcher: SyscallDispatcher,
     argv: A,
     env: E,
-    options: RunRootfsElfExecutionOptions<'_>,
+    options: RunElfExecutionOptions<'_>,
 ) -> Result<RunResult, RuntimeError>
 where
     A: IntoIterator<Item = String>,
     E: IntoIterator<Item = String>,
 {
-    let RunRootfsElfExecutionOptions {
+    let RunElfExecutionOptions {
         arm_ring_first,
         max_traps,
         debug_state_path,
-        ownership,
+        carrier,
+        lease,
     } = options;
     let path = path.as_ref();
     let argv: Vec<String> = argv.into_iter().collect();
@@ -480,13 +234,14 @@ where
         carrick_kernel::page_profile::DEFAULT_LINUX_PAGE_SIZE,
     )?;
     let requires_syscall_traps = dispatcher.requires_syscall_traps();
-    finish_and_run_image_owned(
+    finish_and_run_image_on(
         image.with_arm_ring_first(arm_ring_first),
         dispatcher,
         requires_syscall_traps,
         max_traps,
         debug_state_path,
-        ownership,
+        carrier,
+        lease,
     )
 }
 
@@ -589,49 +344,6 @@ where
         debug_state_path,
         carrier,
         lease,
-    )
-}
-
-pub fn run_rootfs_elf_with_hvf_args<A, E>(
-    path: impl AsRef<Path>,
-    rootfs: &RootFs,
-    argv: A,
-    env: E,
-    max_traps: usize,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    run_rootfs_elf_with_hvf_args_debug(path, rootfs, argv, env, max_traps, None)
-}
-
-pub fn run_rootfs_elf_with_hvf_args_debug<A, E>(
-    path: impl AsRef<Path>,
-    rootfs: &RootFs,
-    argv: A,
-    env: E,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    let path = path.as_ref();
-    run_rootfs_elf_with_hvf_args_and_dispatcher_debug(
-        path,
-        rootfs,
-        SyscallDispatcher::with_rootfs_and_executable_on(
-            crate::platform_bridges(),
-            rootfs.clone(),
-            path.to_string_lossy().into_owned(),
-        ),
-        argv,
-        env,
-        max_traps,
-        debug_state_path,
-        carrick_spec::ArmRingFirst::Strict,
     )
 }
 
@@ -881,29 +593,11 @@ fn finalize_hvf_initial_image(
 }
 
 /// Finish a freshly-loaded image (its initial stack already set, if any) and
-/// run it: install the EL0 trampoline, EL1 vectors, stage-1 page tables and
-/// vDSO, optionally dump debug state, then enter the HVF run loop. This
-/// trampoline→vectors→page-tables→vdso→dump→run tail was duplicated verbatim
-/// across every `run_*` entry point; the entry points now differ only in how
-/// they obtain the image bytes (host file / raw bytes / rootfs / overlay) and
-/// set up identity + Rosetta redirection.
-pub(crate) fn finish_and_run_image(
-    image: AddressSpace,
-    dispatcher: SyscallDispatcher,
-    requires_syscall_traps: bool,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-) -> Result<RunResult, RuntimeError> {
-    finish_and_run_image_owned(
-        image,
-        dispatcher,
-        requires_syscall_traps,
-        max_traps,
-        debug_state_path,
-        None,
-    )
-}
-
+/// run it on the carrier `lease` its caller reserved: install the EL0
+/// trampoline, EL1 vectors, stage-1 page tables and vDSO, optionally dump
+/// debug state, then enter the HVF run loop. Both run entries (the rootfs
+/// image and the dispatcher overlay, reached from `prepare.rs`) share this
+/// tail; neither can reach it without a carrier lease.
 pub(crate) fn finish_and_run_image_on(
     image: AddressSpace,
     dispatcher: SyscallDispatcher,
@@ -912,24 +606,6 @@ pub(crate) fn finish_and_run_image_on(
     debug_state_path: Option<&PathBuf>,
     carrier: crate::carrier::CarrierRuntime,
     lease: crate::carrier::CarrierLease,
-) -> Result<RunResult, RuntimeError> {
-    finish_and_run_image_owned(
-        image,
-        dispatcher,
-        requires_syscall_traps,
-        max_traps,
-        debug_state_path,
-        Some((carrier, lease)),
-    )
-}
-
-fn finish_and_run_image_owned(
-    image: AddressSpace,
-    dispatcher: SyscallDispatcher,
-    requires_syscall_traps: bool,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-    ownership: Option<(crate::carrier::CarrierRuntime, crate::carrier::CarrierLease)>,
 ) -> Result<RunResult, RuntimeError> {
     // The carrier's deadlock watchdog is NOT armed here. Its window is a typed
     // parameter now (`carrick_kernel::deadlock_watchdog::DeadlockWindow`),
@@ -958,14 +634,6 @@ fn finish_and_run_image_owned(
     if let Some(p) = maybe_dump_debug_state(&image, debug_state_path) {
         eprintln!("debug state written: {}", p.display());
     }
-    let (carrier, lease) = match ownership {
-        Some(ownership) => ownership,
-        None => {
-            let carrier = crate::carrier::process_carrier()?;
-            let lease = carrier.reserve(dispatcher.container().launch().clone())?;
-            (carrier, lease)
-        }
-    };
     run_address_space_with_hvf_and_dispatcher(image, dispatcher, max_traps, carrier, lease)
 }
 
@@ -1169,19 +837,31 @@ fn rosetta_unavailable(errno: LinuxErrno, path: &str) -> RuntimeError {
 mod tests {
     use super::*;
 
+    /// The rootfs run entry `prepare.rs` calls takes its ARM ring-first policy
+    /// as the typed `carrick_spec::ArmRingFirst`, and a carrier lease with it:
+    /// neither a bare flag nor an implicit process carrier reaches the HVF
+    /// image tail.
+    #[cfg(feature = "fs-memory")]
     #[test]
-    fn public_rootfs_debug_entry_requires_typed_arm_policy() {
-        type PolicyEntry = fn(
+    fn rootfs_debug_entry_requires_typed_arm_policy_and_carrier_lease() {
+        type PolicyEntry = for<'a> fn(
             PathBuf,
             &RootFs,
             SyscallDispatcher,
             Vec<String>,
             Vec<String>,
-            usize,
-            Option<&PathBuf>,
-            carrick_spec::ArmRingFirst,
+            RunElfExecutionOptions<'a>,
         ) -> Result<RunResult, RuntimeError>;
-        let _entry: PolicyEntry = run_rootfs_elf_with_hvf_args_and_dispatcher_debug;
+        let _entry: PolicyEntry = run_rootfs_elf_with_hvf_args_and_dispatcher_debug_on;
+        fn typed_policy(options: &RunElfExecutionOptions<'_>) -> carrick_spec::ArmRingFirst {
+            options.arm_ring_first
+        }
+        fn carrier_lease<'o>(
+            options: &'o RunElfExecutionOptions<'_>,
+        ) -> &'o crate::carrier::CarrierLease {
+            &options.lease
+        }
+        let _ = (typed_policy, carrier_lease);
     }
 
     #[cfg(feature = "syscall-shim")]
