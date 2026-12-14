@@ -223,8 +223,12 @@ where
         outcome.run
     );
     assert!(
-        census.enrolled_before_write,
-        "the reader's epoll_pwait never enrolled on a zone wait: {census:?}"
+        census.enrolled_before_write && census.parks_at_gate >= 1,
+        "the reader's epoll_pwait never parked on a zone wait before the write: {census:?}"
+    );
+    assert!(
+        census.el1_wakes >= 1,
+        "the ring never woke the parked reader: {census:?}"
     );
     let served_by_host: Vec<_> = census
         .ipc_calls
