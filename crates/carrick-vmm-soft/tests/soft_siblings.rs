@@ -400,7 +400,8 @@ fn per_seat_apic_id_and_per_seat_kick() {
     let h1 = std::thread::spawn(move || {
         let r = slot1.run_idle_peer(&armed1);
         if let Ok(CarrierRunExit::FaultDoorbellWord(w)) = r {
-            let rec = slot1.capture_idle_peer_fault_record(w);
+            let rec = slot1
+                .capture_fault_record(carrick_x86_cpl0_host::carrier_cpu::StoppedSeat::IdlePeer, w);
             panic!("slot1 fault: {rec:?}");
         }
         r
