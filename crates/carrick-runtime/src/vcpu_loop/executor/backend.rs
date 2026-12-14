@@ -926,7 +926,7 @@ impl std::fmt::Display for NativeMemberForwardRefusal {
 /// [`GuestIdleExit::NativeMemberForwardUnsupported`] outcome rather than
 /// misclassified as a hypervisor error (#4118 P0 #1, P1-2). HVF's idle lane
 /// does not yet requeue a switched member through the shared
-/// `settle_switched_current` disposition that soft A64's `service_idle_stop`
+/// `settle_switched_current` disposition that soft A64's `service_stop`
 /// uses; until it does, the owner ruling allows only this typed refusal. Any
 /// host-owned or unowned unexpected EL0 exit retains the hypervisor diagnostic.
 pub(crate) fn classify_persistent_idle_el0_exit(
