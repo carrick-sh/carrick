@@ -3843,20 +3843,31 @@ fn stalled(
     root: &carrick_kernel::kernel::Thread,
     directory: &TaskBindingDirectory<SoftA64TaskBinding>,
 ) -> String {
+    use carrick_el1_abi::Lifecycle as _;
     let bindings: Vec<_> = directory
         .bindings
         .lock()
         .iter()
         .map(|(key, record)| (*key, record.active))
         .collect();
+    // The root's birth pool, entry by entry (generation, state): what a
+    // ring clone can claim and what the host has stocked.
+    let lifecycle = root.control_lease().lifecycle();
+    let pool: Vec<_> = (0..lifecycle.entry_count())
+        .map(|index| lifecycle.state(index))
+        .collect();
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nbindings (thread, generation, active): {bindings:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
         root.execution_state(),
+        root.execution_diagnostic(),
         root.control_slot().zone_record(),
         root_read_wait_evidence(root),
+        scheduler
+            .kernel()
+            .degraded_snapshot(std::time::Instant::now() + std::time::Duration::from_millis(200)),
         carrick_softcpu_aarch64_host::soft_stall_census(),
     )
 }
