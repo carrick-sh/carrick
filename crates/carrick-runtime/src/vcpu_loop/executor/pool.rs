@@ -1288,29 +1288,21 @@ where
         resolver: Arc<R>,
         audit: ExecutorBoundaryAudit,
     ) -> Result<Self, ExecutorPoolStartError> {
-        Self::start_inner(
-            config,
-            scheduler,
-            factory,
-            resolver,
-            audit,
-            #[cfg(any(test, feature = "carrier-pool-test-control"))]
-            None,
-        )
+        // A test-control build starts every pool through the hooked entry,
+        // with no hooks, so that entry has a caller on every host.
+        #[cfg(any(test, feature = "carrier-pool-test-control"))]
+        {
+            Self::start_with_guest_idle_hooks(config, scheduler, factory, resolver, audit, None)
+        }
+        #[cfg(not(any(test, feature = "carrier-pool-test-control")))]
+        {
+            Self::start_inner(config, scheduler, factory, resolver, audit)
+        }
     }
 
-    /// Start the pool with guest-idle pause/handoff hooks installed. Its one
-    /// caller outside this crate's tests is the x86 CPL0 pool's test control
-    /// (`prepare.rs`), so it is built only where that caller is.
+    /// Start the pool with guest-idle pause/handoff hooks installed.
     #[doc(hidden)]
-    #[cfg(any(
-        test,
-        all(
-            feature = "carrier-pool-test-control",
-            feature = "platform-linux",
-            target_arch = "x86_64"
-        )
-    ))]
+    #[cfg(any(test, feature = "carrier-pool-test-control"))]
     pub fn start_with_guest_idle_hooks(
         config: ExecutorPoolConfig,
         scheduler: Arc<Scheduler>,
