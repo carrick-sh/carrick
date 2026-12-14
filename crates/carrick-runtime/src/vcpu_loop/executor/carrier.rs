@@ -288,26 +288,70 @@ pub(crate) trait IsaTaskBinding<S: CarrierSeat>:
     fn commit_saved(&self, side: Self::SavedSide) -> Result<(), TrapError>;
 }
 
-/// A serviced loaded stop.
-pub(crate) enum LoadedStop {
-    /// The entry returned on its kick: the lane's reschedule rule decides.
-    Kick,
-    Settled(ExecutorExit),
+/// The seat one stopped entry is served on, with the custody its service
+/// needs. A loaded seat holds the task's execution lease; the idle peer holds
+/// none, so its service may serve only what needs none.
+pub(crate) enum StopSeat<'a, 'c, S: CarrierSeat, B, I> {
+    Loaded(LoadedSeat<'a, 'c, S, B, I>),
+    Idle(S::IdleStopped),
 }
 
-/// A serviced idle stop.
-pub(crate) enum IdleStop {
-    /// The idle peer settled back to idle.
-    Idle,
-    /// The idle peer leaves the guest wait.
+/// One loaded entry's stop: the bound task and the generation it was loaded
+/// at, the boundary's host ingress, the stop itself, the exit count charged at
+/// entry, and the submission the lease's continuation settles through.
+pub(crate) struct LoadedSeat<'a, 'c, S: CarrierSeat, B, I> {
+    pub(crate) binding: &'a Arc<B>,
+    pub(crate) task: S::TaskId,
+    pub(crate) generation: ExecutionGeneration,
+    pub(crate) ingress: I,
+    pub(crate) stopped: S::Stopped,
+    pub(crate) exited: usize,
+    pub(crate) submission: &'a mut ExecutorSubmissionContext<'c>,
+}
+
+/// A served stop, on either seat. Each verdict is named once; the carrier
+/// projects it onto the seat it was served on and refuses a verdict that seat
+/// cannot yield.
+pub(crate) enum ServicedStop {
+    /// The entry returned owing the host nothing (its kick, or an idle peer
+    /// that settled back to idle): the seat's own rule continues it. A loaded
+    /// seat applies the lane's reschedule rule; the idle peer admits its
+    /// settled slot.
+    Returned,
+    /// The loaded task's stop settled as this exit. A loaded seat only.
+    Settled(ExecutorExit),
+    /// The idle peer leaves the guest wait. The idle peer only.
     Unsupported,
     /// The idle entry stopped on a parked native continuation. The pool
-    /// finishes it with the scheduler's kernel; the seat keeps no task.
+    /// finishes it with the scheduler's kernel; the seat keeps no task. The
+    /// idle peer only.
     Service(Box<dyn PendingNativeService>),
     /// The in-ring owner crossed its root exit on this idle seat. The value
     /// is the settled crossing ([`IdleRootExit::settle`] is its only
-    /// constructor); the pool hands the terminal to the exiting thread.
+    /// constructor); the pool hands the terminal to the exiting thread. The
+    /// idle peer only.
     RootExit(IdleRootExit),
+}
+
+impl ServicedStop {
+    fn verdict(&self) -> &'static str {
+        match self {
+            Self::Returned => "Returned",
+            Self::Settled(_) => "Settled",
+            Self::Unsupported => "Unsupported",
+            Self::Service(_) => "Service",
+            Self::RootExit(_) => "RootExit",
+        }
+    }
+
+    /// The verdict on the seat it was served on refused: the service named a
+    /// verdict only the other seat yields.
+    fn off_seat(&self, seat: &str) -> TrapError {
+        TrapError::Hypervisor(format!(
+            "a stop served on the {seat} seat yielded the other seat's {} verdict",
+            self.verdict()
+        ))
+    }
 }
 
 /// One loaded boundary's host signal ingress, from its publication to the
@@ -391,27 +435,12 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "one stopped entry's whole custody"
-    )]
-    fn service_loaded_stop(
+    /// Serve one stopped entry on the seat it stopped on.
+    fn service_stop(
         &mut self,
         lane: &mut Lane<S, B>,
-        binding: &Arc<B>,
-        task: S::TaskId,
-        generation: ExecutionGeneration,
-        ingress: Self::Ingress,
-        stopped: S::Stopped,
-        exited: usize,
-        submission: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError>;
-
-    fn service_idle_stop(
-        &mut self,
-        lane: &mut Lane<S, B>,
-        stopped: S::IdleStopped,
-    ) -> Result<IdleStop, TrapError>;
+        seat: StopSeat<'_, '_, S, B, Self::Ingress>,
+    ) -> Result<ServicedStop, TrapError>;
 
     /// Move the seat's custody of the loaded task from an exec `predecessor`
     /// to its `successor`. Both move, or neither does. Which loaded tasks may
@@ -1041,24 +1070,25 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             return Ok(ExecutorExit::DeferEntry(source.retain_wait(observed)));
         }
         let stopped = stopped?;
-        match service.service_loaded_stop(
-            lane,
-            &binding,
+        let seat = StopSeat::Loaded(LoadedSeat {
+            binding: &binding,
             task,
-            loaded_generation,
+            generation: loaded_generation,
             ingress,
             stopped,
             exited,
             submission,
-        )? {
-            LoadedStop::Settled(exit) => Ok(exit),
+        });
+        match service.service_stop(lane, seat)? {
+            ServicedStop::Settled(exit) => Ok(exit),
             // A kick preempts here or leaves its reschedule owed; re-entry
             // is not a syscall boundary, so the generic loop cannot preempt
             // around this rule.
-            LoadedStop::Kick => match lane.reschedule(task, need_resched)? {
+            ServicedStop::Returned => match lane.reschedule(task, need_resched)? {
                 Reschedule::Preempt => Ok(ExecutorExit::Preempted),
                 Reschedule::Continue => Ok(ExecutorExit::ResumeEl1),
             },
+            idle_only => Err(idle_only.off_seat("loaded")),
         }
     }
 
@@ -1085,11 +1115,12 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         {
             return Ok(GuestIdleExit::DeferEntry(source.retain_wait(observed)));
         }
-        match service.service_idle_stop(lane, stopped?)? {
-            IdleStop::Idle => SettledIdleSlot::admit_source(lane.seat.idle_proof_source()?),
-            IdleStop::Unsupported => Ok(GuestIdleExit::Unsupported),
-            IdleStop::Service(service) => Ok(GuestIdleExit::Service(service)),
-            IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
+        match service.service_stop(lane, StopSeat::Idle(stopped?))? {
+            ServicedStop::Returned => SettledIdleSlot::admit_source(lane.seat.idle_proof_source()?),
+            ServicedStop::Unsupported => Ok(GuestIdleExit::Unsupported),
+            ServicedStop::Service(service) => Ok(GuestIdleExit::Service(service)),
+            ServicedStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
+            loaded_only @ ServicedStop::Settled(_) => Err(loaded_only.off_seat("idle")),
         }
     }
 }

@@ -27,8 +27,8 @@ use super::super::{
     PersistentExecutor, ReceiptLog, WorkerKick, next_runnable,
 };
 use super::{
-    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
-    Lane, LoadedOwner, LoadedStop,
+    CarrierExecutor, CarrierSeat, CarrierSeatFactory, IsaExitService, IsaTaskBinding, Lane,
+    LoadedOwner, LoadedSeat, ServicedStop, StopSeat,
 };
 use crate::hvpatch::AsidGeneration;
 use crate::vcpu_loop::executor::PersistentTaskBinding;
@@ -456,28 +456,18 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     fn signal_pending_at_entry(&self, _: &Lane<ProbeSeat, ProbeBinding>, (): &()) -> bool {
         false
     }
-    fn service_loaded_stop(
-        &mut self,
-        _: &mut Lane<ProbeSeat, ProbeBinding>,
-        _: &Arc<ProbeBinding>,
-        _: ProbeTask,
-        _: ExecutionGeneration,
-        (): (),
-        (): (),
-        _: usize,
-        _: &mut ExecutorSubmissionContext<'_>,
-    ) -> Result<LoadedStop, TrapError> {
-        no_guest()
-    }
-    fn service_idle_stop(
+    fn service_stop(
         &mut self,
         lane: &mut Lane<ProbeSeat, ProbeBinding>,
-        stopped: ProbeIdle,
-    ) -> Result<IdleStop, TrapError> {
+        seat: StopSeat<'_, '_, ProbeSeat, ProbeBinding, ()>,
+    ) -> Result<ServicedStop, TrapError> {
+        let StopSeat::Idle(stopped) = seat else {
+            return no_guest();
+        };
         match stopped {
-            ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(IdleStop::Idle),
+            ProbeIdle::Idle | ProbeIdle::WaitForKick => Ok(ServicedStop::Returned),
             ProbeIdle::Error => no_guest(),
-            ProbeIdle::Service => Ok(IdleStop::Service(Box::new(ProbeNative(Arc::clone(
+            ProbeIdle::Service => Ok(ServicedStop::Service(Box::new(ProbeNative(Arc::clone(
                 &lane.seat().log,
             ))))),
             ProbeIdle::RootExit(status, binding) => {
@@ -486,7 +476,7 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
                 })?;
                 // The production constructor: the crossing's slot gives up
                 // the exiting space EL1 left installed on it.
-                Ok(IdleStop::RootExit(IdleRootExit::settle(
+                Ok(ServicedStop::RootExit(IdleRootExit::settle(
                     slot,
                     status,
                     binding,
@@ -1915,25 +1905,17 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
         fn signal_pending_at_entry(&self, _: &Lane<RetrySeat, RetryBinding>, (): &()) -> bool {
             false
         }
-        fn service_loaded_stop(
+        fn service_stop(
             &mut self,
             lane: &mut Lane<RetrySeat, RetryBinding>,
-            binding: &Arc<RetryBinding>,
-            _: ProbeTask,
-            _: ExecutionGeneration,
-            (): (),
-            (): (),
-            _: usize,
-            _: &mut ExecutorSubmissionContext<'_>,
-        ) -> Result<LoadedStop, TrapError> {
-            self.try_retire(lane, binding).map(LoadedStop::Settled)
-        }
-        fn service_idle_stop(
-            &mut self,
-            _: &mut Lane<RetrySeat, RetryBinding>,
-            (): (),
-        ) -> Result<IdleStop, TrapError> {
-            Ok(IdleStop::Unsupported)
+            seat: StopSeat<'_, '_, RetrySeat, RetryBinding, ()>,
+        ) -> Result<ServicedStop, TrapError> {
+            match seat {
+                StopSeat::Loaded(LoadedSeat { binding, .. }) => {
+                    self.try_retire(lane, binding).map(ServicedStop::Settled)
+                }
+                StopSeat::Idle(()) => Ok(ServicedStop::Unsupported),
+            }
         }
         fn retarget_loaded_exec(
             &mut self,
