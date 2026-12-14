@@ -1591,8 +1591,13 @@ impl<'ast> Visit<'ast> for StructuralScanner<'_> {
             }
         }
         let prev_fn = self.current_fn.replace(name.clone());
+        // `service_stop` is the one stop entry (#4070); the two per-seat
+        // names it replaced still count, so restoring either is a new entry.
         if self.in_isa_exit_service_impl
-            && matches!(name.as_str(), "service_loaded_stop" | "service_idle_stop")
+            && matches!(
+                name.as_str(),
+                "service_stop" | "service_loaded_stop" | "service_idle_stop"
+            )
         {
             self.service_loops.push(ServiceLoopEntry {
                 file: self.rel_path.to_owned(),
