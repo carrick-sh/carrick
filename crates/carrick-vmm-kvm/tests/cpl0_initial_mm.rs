@@ -8,6 +8,8 @@ use carrick_vmm_kvm::cpl0_boot::{Cpl0Carrier, InitialReservationLimits, InitialT
 mod idle_peer_host_kick;
 #[path = "common/kvm_pool_fixture.rs"]
 mod kvm_pool_fixture;
+#[path = "common/ring_ipc_wake.rs"]
+mod ring_ipc_wake;
 use carrick_x86::cpl0_entry::OBSERVE_INITIAL_MM;
 use carrick_x86_cpl0_host::carrier_cpu::StoppedSeat;
 use kvm_pool_fixture::bounded_child::{in_bounded_child, is_bounded_child};
@@ -7293,6 +7295,35 @@ fn idle_host_kick_with_switched_native_record_settles_before_next_load() {
     let (carrier, root, dispatcher) =
         boot_initial_mm_carrier(&elf, idle_peer_host_kick::ROOT_AFFINITY_IDLE_PEER);
     idle_peer_host_kick::host_kick_on_occupied_idle_peer_settles(carrier, root, dispatcher);
+}
+
+/// #4000 (#3948 L3c): the KVM row of the shared ring IPC wake witness
+/// (`common/ring_ipc_wake.rs`; soft x86 row:
+/// `cpl0_soft_pool::soft_two_thread_pipe_epoll_wake_stays_in_ring`). A
+/// CLONE_THREAD reader parks in `epoll_pwait` on a zone pipe; the host opens
+/// the writer's gate only once that record is enrolled on its zone wait, and
+/// the root's write must wake it. Every IPC call stays in ring (no host
+/// forward or refusal) and the zone hands no thread to a host continuation.
+#[test]
+fn two_thread_pipe_epoll_wake_stays_in_ring() {
+    const TEST: &str = "two_thread_pipe_epoll_wake_stays_in_ring";
+    carrick_test_support::require_kvm!();
+    if !is_bounded_child(TEST) {
+        ring_ipc_wake::native_oracle();
+        let child = kvm_pool_fixture::bounded_child::run_bounded_child_with(
+            TEST,
+            Duration::from_secs(90),
+            |command| {
+                command.env("CARRICK_EXPOSED_CPUS", "2");
+            },
+        );
+        assert!(child.passed(), "{child}");
+        return;
+    }
+    let gate = ring_ipc_wake::Gate::new();
+    let (carrier, root, dispatcher) =
+        boot_initial_mm_carrier(&gate.elf, ring_ipc_wake::ROOT_AFFINITY_ANY);
+    ring_ipc_wake::two_thread_pipe_epoll_wake_stays_in_ring(carrier, root, dispatcher, gate);
 }
 
 fn idle_kick_with_switched_native_record_case(second_kick: bool, expect_busy: bool) {
