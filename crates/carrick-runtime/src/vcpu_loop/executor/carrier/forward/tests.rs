@@ -503,8 +503,8 @@ fn retained_forward_routes_neutral_service_and_disposition_lowering() {
 fn soft_a64_immediate_forward_routes_disposition_lowering() {
     let immediate = between(
         include_str!("../soft_a64.rs"),
-        "fn settle_immediate(",
-        "fn service_syscall(",
+        "fn settle_immediate<X: PoolExecutor>(",
+        "fn service_syscall<X: PoolExecutor>(",
     );
     assert!(
         immediate.contains("match lower_forwarded_outcome(disposition)"),
