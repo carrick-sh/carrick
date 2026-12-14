@@ -1387,8 +1387,27 @@ pub(super) fn finish_native_service<S: carrick_aarch64::persistent::Aarch64Nativ
     Ok(())
 }
 
+/// Which pool edge kicked a worker's hardware run. Every kick goes through
+/// [`ExactHardwareKick::kick`] with its source, so a witness can tell the
+/// signal pump's kick from the scheduler's wake of the same idle peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HardwareKickSource {
+    /// A reschedule request owed when the kick was published.
+    Publication,
+    /// The pool shutting down.
+    Shutdown,
+    /// The host signal pump (`ExecutorPool::host_signal_wake`), naming
+    /// whether the worker waited as a physical idle peer.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    HostSignal { physical_idle: bool },
+    /// An exact kick delivered to the worker's current binding.
+    Delivery,
+    /// A scheduler wake of a physical idle peer.
+    GuestIdleWake,
+}
+
 pub struct ExactHardwareKick {
-    pub(crate) handle: Box<dyn carrick_hal::VcpuKickDyn>,
+    handle: Box<dyn carrick_hal::VcpuKickDyn>,
     pub(crate) raw_vcpu_id: u64,
     pub(crate) owner_thread_port: u32,
     current_owner: fn() -> u32,
@@ -1429,6 +1448,21 @@ impl ExactHardwareKick {
 
     pub(crate) fn is_current_owner(&self) -> bool {
         self.owner_thread_port == (self.current_owner)()
+    }
+
+    /// Kick the worker's hardware run, recording which pool edge did.
+    #[cfg_attr(not(feature = "carrier-pool-test-control"), allow(unused_variables))]
+    pub(crate) fn kick(&self, source: HardwareKickSource) {
+        // Emitted by the kick itself, not its caller: a caller that skips
+        // the kick leaves no record of it (#4010's witness).
+        #[cfg(feature = "carrier-pool-test-control")]
+        tracing::trace!(
+            target: "carrick::hardware_kick",
+            vcpu = self.raw_vcpu_id,
+            source = ?source,
+            "pool kicked a worker's hardware run"
+        );
+        self.handle.kick();
     }
 }
 

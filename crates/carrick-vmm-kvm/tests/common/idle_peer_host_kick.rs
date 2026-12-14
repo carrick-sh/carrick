@@ -12,10 +12,16 @@
 //! The kick is the production one: the guest ignores SIGHUP, so a host
 //! SIGHUP reaches it only as the pool's signal pump kicking every executor
 //! (`ExecutorPool::host_signal_wake`). It lands while the idle peer's slot
-//! still holds the forked child's switched native record. The witness reads
-//! the pump's delivery to that peer (`carrick::host_signal_kick`), the
+//! still holds the forked child's switched native record.
+//!
+//! The witness reads the pump's kick of that peer (`carrick::hardware_kick`,
+//! emitted by the kick itself with its typed `HardwareKickSource`), the
 //! peer's kick exit (`carrick::idle_stop`) and the issuer's verdict on it,
-//! in that order, so no other stop can stand in for the pump's kick.
+//! in that order. On KVM a second production kick may follow the pump's:
+//! publishing the signal readies the root parked in `wait4`, whose only CPU
+//! is the idle peer, so the scheduler wakes that peer too
+//! (`HardwareKickSource::GuestIdleWake`). The witness needs the pump's own
+//! kick, so that wake cannot stand in for it.
 
 #![allow(dead_code)]
 
@@ -169,24 +175,34 @@ impl tracing::field::Visit for IdleProofVerdict {
     }
 }
 
-/// One slot event from the host kick on: the pump's hardware kick of a
-/// worker (`carrick::host_signal_kick`, its `vcpu` is the worker's physical
-/// slot), or an idle peer's stop (`carrick::idle_stop`).
+/// One slot event from the host kick on: a pool hardware kick of a worker
+/// (`carrick::hardware_kick`, emitted by the kick itself; its `vcpu` is the
+/// worker's physical slot and its `source` the pool edge that kicked), or
+/// an idle peer's stop (`carrick::idle_stop`).
 #[derive(Debug, Default, Clone)]
 pub struct SlotEvent {
     pub sequence: u64,
-    pub delivery: bool,
     pub slot_id: Option<u64>,
-    /// Delivery: the worker waited as a physical idle peer. Stop: the exit
-    /// was a kick.
-    pub flag: Option<bool>,
+    /// A kick's pool edge, as its `HardwareKickSource` debug form.
+    pub kick_source: Option<String>,
+    /// A stop: whether the exit was a kick.
+    pub kick_exit: Option<bool>,
     pub stopped: Option<String>,
+}
+
+/// The signal pump's kick of a worker waiting as a physical idle peer.
+pub const PUMP_KICK_OF_PHYSICAL_IDLE_PEER: &str = "HostSignal { physical_idle: true }";
+
+impl SlotEvent {
+    fn is_kick(&self) -> bool {
+        self.kick_source.is_some()
+    }
 }
 
 impl tracing::field::Visit for SlotEvent {
     fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
-        if matches!(field.name(), "physical_idle" | "kick") {
-            self.flag = Some(value);
+        if field.name() == "kick" {
+            self.kick_exit = Some(value);
         }
     }
 
@@ -197,8 +213,10 @@ impl tracing::field::Visit for SlotEvent {
     }
 
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "stopped" {
-            self.stopped = Some(format!("{value:?}"));
+        match field.name() {
+            "source" => self.kick_source = Some(format!("{value:?}")),
+            "stopped" => self.stopped = Some(format!("{value:?}")),
+            _ => {}
         }
     }
 }
@@ -237,7 +255,7 @@ impl tracing::Subscriber for IssuerRecorder {
                 metadata.target(),
                 "carrick::idle_proof"
                     | "carrick::idle_stop"
-                    | "carrick::host_signal_kick"
+                    | "carrick::hardware_kick"
                     | "carrick::scheduler_probe"
                     | "carrick::scheduler_take"
             )
@@ -270,10 +288,9 @@ impl tracing::Subscriber for IssuerRecorder {
             self.verdicts.lock().expect("issuer verdicts").push(verdict);
             return;
         }
-        if matches!(target, "carrick::idle_stop" | "carrick::host_signal_kick") {
+        if matches!(target, "carrick::idle_stop" | "carrick::hardware_kick") {
             let mut slot_event = SlotEvent {
                 sequence,
-                delivery: target == "carrick::host_signal_kick",
                 ..SlotEvent::default()
             };
             event.record(&mut slot_event);
@@ -399,15 +416,15 @@ where
     // CPU 1 comes between the delivery and the verdict it is judged by.
     let delivery = slot_events
         .iter()
-        .find(|event| event.delivery && event.slot_id == Some(1))
+        .find(|event| {
+            event.slot_id == Some(1)
+                && event.kick_source.as_deref() == Some(PUMP_KICK_OF_PHYSICAL_IDLE_PEER)
+        })
         .unwrap_or_else(|| {
-            panic!("the signal pump never kicked the idle peer's hardware run: {slot_events:?}")
+            panic!(
+                "the signal pump never kicked the occupied physical idle peer's hardware run: {slot_events:?}"
+            )
         });
-    assert_eq!(
-        delivery.flag,
-        Some(true),
-        "the pump kicked CPU 1 outside its physical idle wait: {slot_events:?}"
-    );
     let first = verdicts
         .iter()
         .find(|verdict| verdict.sequence > delivery.sequence)
@@ -417,14 +434,14 @@ where
     let stops: Vec<_> = slot_events
         .iter()
         .filter(|event| {
-            !event.delivery
+            !event.is_kick()
                 && event.slot_id == Some(1)
                 && event.sequence > delivery.sequence
                 && event.sequence < first.sequence
         })
         .collect();
     assert!(
-        matches!(stops.as_slice(), [stop] if stop.flag == Some(true)),
+        matches!(stops.as_slice(), [stop] if stop.kick_exit == Some(true)),
         "CPU 1's one stop between the pump's delivery and the issuer's verdict must be its kick exit: {stops:?}; {slot_events:?}"
     );
     assert_eq!(
