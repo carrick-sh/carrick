@@ -1,0 +1,4 @@
+test = "carrick_vmm_kvm::guest_setup_x86::tests::cr0_cr4_efer_bit_patterns"
+reason = "#4077: guest_setup_x86 served only the retired KVM x86 M2 run-elf engine and is deleted. This test re-read the shared bootstrap CR0/CR4/EFER, which carrick-hal pins bit by bit and by full value in cr0_has_required_bits, cr4_has_required_bits and efer_has_required_bits."
+replaced_by = "carrick_hal::x8664_arch::tests::cr0_has_required_bits"
+pr = 4079

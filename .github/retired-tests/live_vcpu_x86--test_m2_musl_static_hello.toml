@@ -1,0 +1,4 @@
+test = "live_vcpu_x86::test_m2_musl_static_hello"
+reason = "#4077: the standalone run_elf_kvm_x86 loop it drove is retired. The same musl fixture and oracle now run through the production carrier (carrick run, Cpl0ExitService::service_stop), also checked against the native run and the shared-kernel entry receipt."
+replaced_by = "x86_kvm_run::mounted_static_musl_hello_matches_its_oracle_through_shared_kernel"
+pr = 4079

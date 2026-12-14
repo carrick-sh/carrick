@@ -391,8 +391,10 @@ pub(crate) fn print_kvm_stats_once(reason: &str) {
 /// sibling's `KvmVcpu` at construction (`consume` — the vcpu's `Drop` then
 /// owns the decrement), or released by this ticket's inner [`VcpuLiveGuard`] drop if the
 /// sibling never materializes (host spawn failure, spec dropped).
+#[cfg(target_arch = "aarch64")]
 pub(crate) struct VcpuLiveTicket(VcpuLiveGuard);
 
+#[cfg(target_arch = "aarch64")]
 impl VcpuLiveTicket {
     pub(crate) fn acquire() -> Self {
         Self(vcpu_census().created())
@@ -712,40 +714,29 @@ pub(crate) struct SharedVmHandle {
     #[cfg(target_arch = "x86_64")]
     tsc_khz: Arc<AtomicU32>,
 }
-/// The swappable live-vCPU identity, shared (via `Arc`) between the engine's
-/// `vcpu: KvmVcpu` field and — on the x86 M:N reclaim path — its `vm: KvmVmm`
-/// field, so a block-recycle (`KvmVmm::save_guest_state` / `rebind_to_slot`) can
-/// swap the live vCPU underneath BOTH at once. This mirrors bhyve's `VcpuHandle`
-/// (an `AtomicPtr<Vcpu>` shared between its engine fields); KVM's analogue holds
-/// the owned RAII `VcpuFd` in an `UnsafeCell` instead of a raw pointer.
+/// The live-vCPU identity a [`KvmVcpu`] owns: the owned RAII `VcpuFd` in an
+/// `UnsafeCell`, its fault slot and its sync-regs staleness.
 ///
-/// SAFETY contract (the same single-owner invariant bhyve relies on, and that
-/// the pre-existing `&self` fd accessors — e.g. `KvmVcpu::set_reg_shared` —
-/// already assume): the engine + its vCPU are owned by exactly one host thread
-/// at a time, and the `vm`-side swap (`save_guest_state`/`rebind_to_slot`) runs
-/// ONLY on that same thread while it is parked in a host futex wait — i.e. when
-/// the vCPU is NOT inside `KVM_RUN`. So the `&KvmVcpuFd` the accessors hand out
-/// never aliases a concurrent swap. No `&mut VcpuFd` exists outside
-/// [`KvmVcpuFd`] (#2962).
+/// SAFETY contract (the single-owner invariant the `&self` fd accessors
+/// assume): a vCPU is owned by exactly one host thread at a time, and only
+/// that thread touches the cells, never while another borrow is live. No
+/// `&mut VcpuFd` exists outside [`KvmVcpuFd`] (#2962).
 struct KvmVcpuSlot {
-    /// `Some` until drop / reclaim-park. The `Option` lets `Drop` (and the
-    /// block-recycle save path) MOVE the fd, with its `kvm_run` mapping, into
-    /// the recycle pool. The None arm of [`KvmVcpu::vcpu_fd`] is unreachable in
-    /// normal operation.
+    /// `Some` until drop. The `Option` lets `Drop` MOVE the fd, with its
+    /// `kvm_run` mapping, into the recycle pool. The None arm of
+    /// [`KvmVcpu::vcpu_fd`] is unreachable in normal operation.
     fd: UnsafeCell<Option<KvmVcpuFd>>,
     /// This vCPU's x86 fault-table slot (its `KVM_CREATE_VCPU` id at creation;
-    /// recycled vcpus carry the parked slot). Swapped alongside `fd` on reclaim.
+    /// recycled vcpus carry the parked slot).
     #[cfg(target_arch = "x86_64")]
     fault_slot: UnsafeCell<u64>,
     /// `true` when the mmap'd `kvm_run.s.regs` sync-out mirror is STALE w.r.t.
-    /// the authoritative kernel registers — set by the M:N reclaim
-    /// (`install_recycled` swaps in a vCPU programmed via `KVM_SET_REGS` that has
-    /// NEVER exited `KVM_RUN`, so its `s.regs` page still holds the previous
-    /// occupant's last-exit frame / zeros), cleared after the next `KVM_RUN`
-    /// repopulates it. While set, every `sync_regs()` reader on the syscall-resume
-    /// path must fall back to a `KVM_GET_REGS`/`KVM_GET_SREGS` ioctl, or it
-    /// resumes the guest on garbage RCX/R11/RIP and faults. Swapped alongside `fd`
-    /// on reclaim (it tracks the live vCPU identity).
+    /// the authoritative kernel registers: a created or recycled vCPU has never
+    /// exited `KVM_RUN` under this identity, so its `s.regs` page still holds the
+    /// previous occupant's last-exit frame or zeros. Cleared after the next
+    /// `KVM_RUN` repopulates it. While set, every `sync_regs()` reader on the
+    /// syscall-resume path must fall back to a `KVM_GET_REGS`/`KVM_GET_SREGS`
+    /// ioctl, or it resumes the guest on garbage RCX/R11/RIP and faults.
     #[cfg(target_arch = "x86_64")]
     sync_regs_stale: UnsafeCell<bool>,
 }
@@ -756,27 +747,19 @@ unsafe impl Send for KvmVcpuSlot {}
 unsafe impl Sync for KvmVcpuSlot {}
 
 pub struct KvmVcpu {
-    /// The shared, swappable live-vCPU identity (fd + fault slot). On the x86
-    /// reclaim path the engine's `vm: KvmVmm` holds a clone of this same `Arc`,
-    /// so a block-recycle swaps the live vCPU underneath the engine's separate
-    /// `vcpu` field. On every other path it is a private one-strong-ref `Arc`.
+    /// The live-vCPU identity (fd + fault slot), a private one-strong-ref `Arc`.
     ///
     /// KVM vcpu ids are a FINITE per-VM resource (KVM_CAP_MAX_VCPUS, ~512) and a
     /// created vcpu persists until VM teardown — there is no KVM_DESTROY_VCPU,
     /// and closing the fd does not free the id. A thread-churny guest (cpython's
     /// test_threading spawns thousands of short-lived threads, each a sibling
     /// vCPU) exhausts the id space and later KVM_CREATE_VCPUs fail with EINVAL
-    /// unless exited siblings' vcpus are REUSED. So both thread EXIT (`Drop`) and
-    /// block (`KvmVmm::save_guest_state`) PARK the fd into `recycle`, and
+    /// unless exited siblings' vcpus are REUSED. So thread EXIT (`Drop`) PARKS the
+    /// fd into `recycle`, and
     /// `create_vcpu_on_shared_vm` pops a parked vcpu (full architectural reset)
     /// before handing it out — same UNPROGRAMMED contract as a fresh vcpu.
     slot: Arc<KvmVcpuSlot>,
     recycle: Option<Arc<Mutex<Vec<ParkedVcpu>>>>,
-    /// `true` for a TRANSIENT view built by the x86 M:N reclaim path over an
-    /// already-live shared slot (see [`KvmReclaimHandle::with_vcpu`]): its `Drop`
-    /// must NOT take/park the fd (the real `KvmVcpu` still owns it) nor drop a lease
-    /// (it never incremented). A normal vCPU leaves this `false`.
-    borrowed: bool,
     /// `KVM_RUN` interruptions Carrick did not request (a ptrace stop,
     /// `SIGSTOP`/`SIGCONT`, an unrelated signal) that [`HvVcpu::run`]
     /// re-entered instead of surfacing (#2962). Diagnostics and witnesses.
@@ -830,14 +813,12 @@ impl KvmVcpu {
     pub(crate) fn vcpu_fd(&self) -> &KvmVcpuFd {
         // SAFETY: single-thread-owned (see `KvmVcpuSlot` doc) — no concurrent
         // swap aliases this borrow. The None arm is unreachable in normal
-        // operation (set transiently only between save-park and rebind, on the
-        // SAME thread, which makes no fd call in that window).
+        // operation: only `Drop` takes the fd.
         let opt = unsafe { &*self.slot.fd.get() };
         opt.as_ref().unwrap_or_else(|| {
             carrick_fatal!(
                 "vmm_kvm::vcpu_fd",
-                "KVM vCPU file descriptor accessed after drop-park in slot (borrowed={})",
-                self.borrowed
+                "KVM vCPU file descriptor accessed after drop-park in slot"
             );
         })
     }
@@ -873,17 +854,6 @@ impl KvmVcpu {
         }
     }
 
-    /// Close this vCPU fd on drop instead of parking it for reuse.
-    ///
-    /// Normal sibling-thread exit parks vCPU fds because KVM vCPU ids are finite
-    /// within a live VM. `execve(2)` replaces the whole VM on the x86 backend, so
-    /// parking the old vCPU into the old VM's pool would keep obsolete KVM fds
-    /// alive past image replacement.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn close_on_drop(&mut self) {
-        self.recycle = None;
-    }
-
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn record_x86_restore_state(&mut self, state: KvmX86RestoreState) {
         self.last_x86_restore = Some(state);
@@ -898,26 +868,13 @@ impl KvmVcpu {
     /// Whether the mmap'd `kvm_run.s.regs` sync-out mirror can be trusted for a
     /// register read. It is `true` only when KVM_CAP_SYNC_REGS is available AND
     /// the vCPU has exited `KVM_RUN` at least once since its registers were last
-    /// programmed via `KVM_SET_REGS` (see `KvmVcpuSlot::sync_regs_stale`). After a
-    /// reclaim swap the freshly-installed vCPU is programmed but un-run, so this
-    /// returns `false` and the caller must use a `KVM_GET_REGS` ioctl instead of
-    /// the stale mirror.
+    /// programmed via `KVM_SET_REGS` (see `KvmVcpuSlot::sync_regs_stale`). A
+    /// created or recycled vCPU is un-run, so this returns `false` and the caller
+    /// must use a `KVM_GET_REGS` ioctl instead of the stale mirror.
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn sync_regs_usable(&self) -> bool {
         // SAFETY: single-thread-owned scalar read (see `KvmVcpuSlot` doc).
         sync_regs_supported() && unsafe { !*self.slot.sync_regs_stale.get() }
-    }
-
-    /// The shared swappable-vCPU handle, for the engine's `vm: KvmVmm` to clone
-    /// so a block-recycle (x86 M:N reclaim) can swap the live vCPU underneath the
-    /// engine's separate `vcpu` field. Mirrors bhyve's `Arc<VcpuHandle>` sharing.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn reclaim_handle(&self, vm: SharedVmHandle) -> KvmReclaimHandle {
-        KvmReclaimHandle {
-            slot: Arc::clone(&self.slot),
-            recycle: self.recycle.clone(),
-            vm,
-        }
     }
 
     /// How many unrequested `KVM_RUN` interruptions [`HvVcpu::run`] has
@@ -1064,113 +1021,10 @@ mod x86_tests {
     }
 }
 
-/// The `vm`-side half of the x86 M:N block-recycle (pool-swap) reclaim. Holds a
-/// clone of the engine's live-vCPU [`Arc<KvmVcpuSlot>`] (so swapping the fd here
-/// is visible through the engine's separate `vcpu: KvmVcpu` field) plus the
-/// shared VM handle + recycle pool (so it can park the blocking thread's vCPU and
-/// pop a recycled one — the same finite-id pool the EXIT recycle uses).
-///
-/// KVM allows cross-thread `KVM_RUN`, and the bounded admission scheduler caps
-/// concurrent threads at `vcpu_budget()` ≤ KVM_CAP_MAX_VCPUS, so the total number
-/// of created vcpu ids never exceeds the cap and `KVM_CREATE_VCPU` never EINVALs.
-#[cfg(target_arch = "x86_64")]
-pub(crate) struct KvmReclaimHandle {
-    slot: Arc<KvmVcpuSlot>,
-    recycle: Option<Arc<Mutex<Vec<ParkedVcpu>>>>,
-    vm: SharedVmHandle,
-}
-
-#[cfg(target_arch = "x86_64")]
-impl KvmReclaimHandle {
-    /// Run `f` against a TRANSIENT [`KvmVcpu`] view over the live shared slot, for
-    /// the snapshot (save) / restore (rebind) which are written against the
-    /// `X86Vcpu` / `restore_kvm_vcpu` surface. The view's `borrowed` flag makes
-    /// its `Drop` a no-op (the real `KvmVcpu` still owns the fd + the VCPU_LIVE
-    /// count). The closure is the ONLY accessor for its duration (single-thread
-    /// owned), so the shared-slot borrow is sound.
-    pub(crate) fn with_vcpu<R>(&self, f: impl FnOnce(&mut KvmVcpu) -> R) -> R {
-        let mut view = KvmVcpu {
-            slot: Arc::clone(&self.slot),
-            recycle: None,
-            borrowed: true,
-            unrequested_interrupts: 0,
-            last_x86_restore: None,
-            _guard: None,
-        };
-        f(&mut view)
-    }
-
-    /// PARK the blocking thread's live vCPU into the recycle pool and leave the
-    /// shared slot empty (`fd = None`) for the no-vCPU host wait. Another admitted
-    /// thread can then pop+reuse this fd via `create_vcpu_on_shared_vm`, so the
-    /// live vcpu-id count stays ≤ budget. Idempotent-safe: a missing fd or pool
-    /// just drops the vcpu (closing the fd) — correctness over reuse.
-    pub(crate) fn park_current(&self) {
-        // SAFETY: single-thread-owned (see `KvmVcpuSlot` doc); the owning thread
-        // is between save and the futex wait, not inside KVM_RUN.
-        let fd = unsafe { (*self.slot.fd.get()).take() };
-        let fault_slot = unsafe { *self.slot.fault_slot.get() };
-        if let (Some(fd), Some(pool)) = (fd, self.recycle.as_deref())
-            && let Ok(mut parked) = pool.lock()
-        {
-            parked.push(ParkedVcpu { fd, fault_slot });
-        }
-        // No pool / poisoned lock: the fd just closes here (the `take` above
-        // dropped it) — forgoing reuse, never unsound.
-    }
-
-    /// Re-acquire a vCPU for the woken thread: pop a recycled vCPU (or create a
-    /// fresh id if the pool is empty) via the SAME path the exit-recycle uses,
-    /// then INSTALL its fd + fault slot into the shared slot so the engine's live
-    /// `vcpu` field drives it. Returns the installed fault slot for diagnostics.
-    pub(crate) fn install_recycled(&self) -> Result<u64, OsError> {
-        // `create_vcpu_on_shared_vm` pops a parked vcpu (flushing any stale MMIO
-        // completion + re-applying XCR0) or creates a fresh id — a fully-reset,
-        // UNPROGRAMMED vCPU, exactly what `restore` expects.
-        let vm = KvmVm::from_shared_vm(self.vm.clone());
-        let fresh = vm.create_vcpu_on_shared_vm()?;
-        // Move the fresh fd + fault slot out of `fresh` (its `recycle` is the same
-        // pool; neutralize its Drop so it does not re-park the fd we are adopting).
-        // SAFETY: single-thread-owned; `fresh` is a local we are dismantling.
-        let fd = unsafe { (*fresh.slot.fd.get()).take() };
-        let fault_slot = unsafe { *fresh.slot.fault_slot.get() };
-        // Prevent `fresh`'s Drop from parking the (now-None) fd or decrementing
-        // VCPU_LIVE — it never represented an independent live vCPU; we transplant
-        // its fd into the engine's existing slot, whose own Drop owns the count.
-        let mut fresh = fresh;
-        fresh.borrowed = true;
-        drop(fresh);
-        let fd = fd.ok_or_else(|| os_err("kvm reclaim install", "recycled vcpu had no fd"))?;
-        // SAFETY: single-thread-owned; the slot is empty (park_current took it).
-        unsafe {
-            *self.slot.fd.get() = Some(fd);
-            *self.slot.fault_slot.get() = fault_slot;
-            // The installed fd belongs to a vCPU that has never exited KVM_RUN in
-            // this slot's identity; its kvm_run.s.regs mirror is the previous
-            // occupant's last-exit frame (or zeros for a fresh id). The reclaim
-            // restore programs the real registers via KVM_SET_REGS, but the mirror
-            // stays stale until the next KVM_RUN — flag it so the syscall-resume
-            // readers (complete_sysret / prepare_sysret_resume) use KVM_GET_REGS
-            // instead of the garbage mirror. Without this the resumed guest
-            // sysrets to a bogus RCX/RIP and SIGSEGVs.
-            *self.slot.sync_regs_stale.get() = true;
-        }
-        Ok(fault_slot)
-    }
-}
-
 impl Drop for KvmVcpu {
     fn drop(&mut self) {
-        // A transient reclaim view owns nothing — leave the shared slot + the
-        // VCPU_LIVE count to the real `KvmVcpu`.
-        if self.borrowed {
-            return;
-        }
-        // Take the fd out of the SHARED slot (single-thread-owned, so the
-        // UnsafeCell access is sound even while `vm: KvmVmm` holds a clone of the
-        // Arc on the reclaim path). It is already `None` if a block-recycle
-        // (`KvmVmm::save_guest_state`) parked it before this drop — then there is
-        // nothing left to park here, which is correct.
+        // Take the fd out of the slot (single-thread-owned, so the UnsafeCell
+        // access is sound) and park it for reuse.
         // SAFETY: see `KvmVcpuSlot` doc — the owning thread is the only accessor.
         let taken = unsafe { (*self.slot.fd.get()).take() };
         #[cfg(target_arch = "x86_64")]
@@ -1208,15 +1062,6 @@ impl KvmVm {
             }
         };
         self.cpuid_view.with_tsc(tsc)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn x86_tsc_hz(&self) -> Option<u64> {
-        let khz = self.tsc_khz.load(Ordering::Acquire);
-        if khz != 0 {
-            return u64::from(khz).checked_mul(1_000);
-        }
-        self.cpuid_view.tsc_ratio().map(|r| r.tsc_hz().get())
     }
 
     /// Open `/dev/kvm` and `KVM_CREATE_VM` with no address space — the child
@@ -1376,6 +1221,7 @@ impl KvmVm {
     /// runs on. Delegates to [`HvVm::add_vcpu`] (`KVM_CREATE_VCPU` + preferred-
     /// target init); the vCPU is returned UNPROGRAMMED for the caller to restore
     /// the seeded `Aarch64VcpuSnapshot` onto.
+    #[cfg(target_arch = "aarch64")]
     pub(crate) fn add_sibling_vcpu(&self) -> Result<KvmVcpu, OsError> {
         // Deliberately NOT counted into VCPU_LIVE here: the sibling's +1 was
         // taken at `build_sibling_spec` time ([`VcpuLiveTicket`]) to cover the
@@ -1532,7 +1378,6 @@ impl KvmVm {
                 sync_regs_stale: UnsafeCell::new(true),
             }),
             recycle: Some(Arc::clone(&self.vcpu_pool)),
-            borrowed: false,
             unrequested_interrupts: 0,
             #[cfg(target_arch = "x86_64")]
             last_x86_restore: None,
@@ -1830,7 +1675,7 @@ impl HvVcpu for KvmVcpu {
                 Ok(exit) => {
                     // A genuine guest exit repopulated kvm_run.s.regs from the
                     // live registers — the sync-out mirror is fresh again
-                    // (clears any reclaim staleness).
+                    // (clears a created or recycled vCPU's staleness).
                     #[cfg(target_arch = "x86_64")]
                     if sync_regs_supported() {
                         // SAFETY: single-thread-owned scalar (see above).
