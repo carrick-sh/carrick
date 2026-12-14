@@ -582,8 +582,7 @@ impl<X: PoolExecutor> ForwardSeat for SoftA64Seat<X> {
         frame.check_pending(self)?;
         service(self.engine_mut()?)
     }
-    /// `prctl(PR_SET_MEM_MODEL)` on the soft vCPU, as `SoftRootLane` serves
-    /// it today.
+    /// `prctl(PR_SET_MEM_MODEL)` on the soft vCPU.
     fn set_memory_model(&mut self, task: SoftA64Task, tso: bool) -> Result<SeatServed, TrapError> {
         self.holding(task, "a memory-model edit")?;
         self.engine_mut()?.set_memory_model(tso)?;
@@ -591,7 +590,7 @@ impl<X: PoolExecutor> ForwardSeat for SoftA64Seat<X> {
     }
 
     /// Install the alias in the engine's stage 2 and stage 1 through the
-    /// neutral carrier installer `SoftRootLane` uses, under the root's
+    /// neutral carrier installer, under the root's
     /// executor participation when the seat runs a zone (a bare engine has
     /// none, so the installer takes the dispatcher's mutation directly).
     fn map_host_alias(
@@ -3439,8 +3438,7 @@ fn execute_root<X: PoolExecutor>(
     };
     // The run's summary samples the root's memory (its VMA snapshot reads
     // the delegated root's program break) while the root's address space
-    // is still published, as the single-process loop samples it before its
-    // zone closes. After the carrier retires, the space entry is retired
+    // is still published, before its zone closes. After the carrier retires, the space entry is retired
     // and the delegated root answers `Stale` (run 48265247928: every hello
     // run died on "refused a program break observation: Refused(Stale)").
     let summary = driven.and_then(|driven| {
