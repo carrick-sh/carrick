@@ -1099,12 +1099,11 @@ fn lint_source_reports_executor_census_failure_on_unadmitted_rise() {
     let target = copy
         .root()
         .join("crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs");
-    let before = fs::read_to_string(&target).expect("read soft_a64.rs");
-    let marker = "\n#[cfg(test)]\nmod tests;";
-    assert!(before.contains(marker), "soft_a64.rs test mod marker moved");
-    let injected = before.replace(
-        marker,
-        "\n#[allow(dead_code)]\nfn unadmitted_census_probe(o: &carrick_kernel::dispatch::DispatchOutcome) -> bool {\n    matches!(o, carrick_kernel::dispatch::DispatchOutcome::SchedulerYield)\n}\n#[cfg(test)]\nmod tests;",
+    // Append at file scope so the probe stays unconditional regardless of
+    // which platforms enable the carrier's test modules.
+    let mut injected = fs::read_to_string(&target).expect("read soft_a64.rs");
+    injected.push_str(
+        "\n#[allow(dead_code)]\nfn unadmitted_census_probe(o: &carrick_kernel::dispatch::DispatchOutcome) -> bool {\n    matches!(o, carrick_kernel::dispatch::DispatchOutcome::SchedulerYield)\n}\n",
     );
     fs::write(&target, injected).expect("write soft_a64.rs");
     copy.commit("add unadmitted DispatchOutcome match");
