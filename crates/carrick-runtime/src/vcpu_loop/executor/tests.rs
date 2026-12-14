@@ -7472,6 +7472,87 @@ fn vfork_registration_cancelled_during_handoff_drops_the_child_activation_unrun(
     );
 }
 
+/// #4026 review P0-3, on the production pool: the vfork parent is reaped
+/// while its worker is inside the quantum that parks it. The settlement
+/// records no successor and enrols nothing, so the prepared child activation
+/// is dropped unrun: no child publication, no stranded job reservation.
+#[test]
+fn vfork_parent_reaped_under_its_settlement_drops_the_child_activation_unrun() {
+    let mut fixture = VforkTestFixture::new(14_512, 24_512);
+    let continuation = fixture.make_continuation();
+    let activation = fixture.make_activation(None);
+    let activated = Arc::new(AtomicUsize::new(0));
+    let activated_in_hook = Arc::clone(&activated);
+    let _guard =
+        super::PreparedVforkChildActivation::set_test_hook(fixture.child.task(), move || {
+            activated_in_hook.fetch_add(1, Ordering::SeqCst);
+        });
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    *fixture.parent_binding.entered.lock() = Some(Arc::clone(&entered));
+    *fixture.parent_binding.resume.lock() = Some(Arc::clone(&resume));
+    fixture
+        .parent_binding
+        .block_with_vfork_continuation(continuation, activation);
+
+    let pool = start_pool(
+        Arc::clone(&fixture.scheduler),
+        Arc::clone(&fixture.factory),
+        1,
+    );
+    let control = Arc::clone(&pool.control);
+    // Publish through the factory so it holds the authority: the reaped
+    // rejection comes from the factory's own rollover.
+    let parent_auth = fixture.parent_authority.take().unwrap();
+    TaskBindingResolver::<FakeBinding>::publish_test_root(
+        &*fixture.factory,
+        &fixture.scheduler,
+        Arc::clone(fixture.parent.thread()),
+        parent_auth,
+    )
+    .expect("publish the parent through the factory");
+
+    // The worker holds the parent inside its quantum. Reap it here, so the
+    // parking settlement that follows names a reaped target.
+    entered.wait();
+    assert!(
+        fixture
+            .kernel
+            .reap_task_record_for_test(fixture.parent.thread().task_key().id)
+    );
+    resume.wait();
+
+    let _ = pool.shutdown();
+
+    assert_eq!(
+        fixture
+            .parent_binding
+            .reaped_settlements
+            .load(Ordering::SeqCst),
+        1,
+        "the parent's parking settlement met a reaped target"
+    );
+    assert_eq!(
+        activated.load(Ordering::SeqCst),
+        0,
+        "a reaped parent must not activate its vfork child"
+    );
+    assert_eq!(
+        control.wait_service.enrolled_registration_count_for_test(),
+        0
+    );
+    assert_eq!(
+        fixture.runtime_directory.live_job_group_count(),
+        0,
+        "the dropped activation released the child's job reservation"
+    );
+    assert_eq!(fixture.runtime_directory.live_process_job_count(), 0);
+    assert!(
+        fixture.child_threads.is_empty(),
+        "the child was never published"
+    );
+}
+
 #[test]
 fn vfork_child_activation_runs_only_after_parent_registration_enrols() {
     let mut fixture = VforkTestFixture::new(14_509, 24_509);
