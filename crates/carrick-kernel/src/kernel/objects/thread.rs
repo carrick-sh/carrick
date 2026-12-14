@@ -1824,9 +1824,6 @@ impl Thread {
                         // The host owns the record now and the event is
                         // latched: a registration still in its seat handoff
                         // is woken by its enrolment owner.
-                        if continuation.enrolled_publication().is_none() {
-                            return Ok(ThreadSchedulerAction::None);
-                        }
                     }
                     self.retire_affinity_residency(&mut execution);
                     execution.state = ThreadExecutionState::Runnable { generation };
