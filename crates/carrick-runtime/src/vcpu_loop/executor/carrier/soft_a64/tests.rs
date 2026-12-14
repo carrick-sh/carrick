@@ -774,9 +774,15 @@ fn exit_42_elf() -> Vec<u8> {
 }
 
 /// W3: a second host thread publishes SIGTERM after the loaded soft A64
-/// entry is armed. The root has installed its handler and written R at the
-/// preceding host crossing, then spins in EL0 without another syscall. The
-/// shared pre-entry recheck must republish the signal before that spin.
+/// entry is armed. The root has installed its handler and its readiness
+/// write has reached the run's stdout at the preceding host crossing; only
+/// the crossing-free EL0 spin remains. The shared pre-entry recheck must
+/// republish the signal before that spin.
+///
+/// The hook picks that entry by what the guest wrote, not by counting
+/// entries: soft A64 also crosses at the ring-served `rt_sigaction`, and a
+/// signal published there is rightly taken before the readiness write runs
+/// (hosted run 49278361537), so a counted entry does not reach this window.
 #[test]
 #[cfg(feature = "carrier-pool-test-control")]
 fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
@@ -789,23 +795,41 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
         .map(|path| std::fs::read(path).expect("read production EL1 image"));
     let calls = Arc::new(AtomicUsize::new(0));
     let hook_calls = Arc::clone(&calls);
+    // What the run's stdout held at the armed entry the signal was published
+    // in, and that entry's index.
+    let signalled = Arc::new(std::sync::OnceLock::<(usize, Vec<u8>)>::new());
+    let hook_signalled = Arc::clone(&signalled);
+    let tap = super::DispatcherTap::default();
+    let hook_tap = Arc::clone(&tap);
     let (signal_request, requested) = std::sync::mpsc::channel();
     let (signal_published, published) = std::sync::mpsc::channel();
     let published = std::sync::Mutex::new(published);
     let hook: super::super::LoadedPreEntryHook<carrick_softcpu_aarch64_host::SoftA64Kick> =
         Arc::new(move |_, _| {
-            // The first loaded entry reaches rt_sigaction and the readiness
-            // write. Their host crossing brings the second entry here.
-            if hook_calls.fetch_add(1, Ordering::AcqRel) == 1 {
-                signal_request
-                    .send(())
-                    .expect("ask the live host publisher");
-                published
-                    .lock()
-                    .expect("signal acknowledgement")
-                    .recv_timeout(std::time::Duration::from_secs(10))
-                    .expect("host publisher must complete before entry probe");
+            let call = hook_calls.fetch_add(1, Ordering::AcqRel);
+            if hook_signalled.get().is_some() {
+                return;
             }
+            // The lane holds no dispatcher guard between its arm and entry.
+            let stdout = hook_tap
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .expect("the soft root driver left its dispatcher tap")
+                .lock()
+                .expect("soft A64 dispatcher")
+                .stdout();
+            if stdout.is_empty() {
+                return;
+            }
+            let _ = hook_signalled.set((call, stdout));
+            signal_request
+                .send(())
+                .expect("ask the live host publisher");
+            published
+                .lock()
+                .expect("signal acknowledgement")
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("host publisher must complete before entry probe");
         });
     let signal_guard = crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(
         "serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler",
@@ -819,6 +843,7 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
             super::RootDriverStop {
                 armed: None,
                 loaded_pre_entry_hook: Some(hook),
+                dispatcher_tap: Some(tap),
             },
             None.into(),
             None,
@@ -828,7 +853,7 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
     });
     requested
         .recv_timeout(std::time::Duration::from_secs(10))
-        .expect("the loaded pool never reached its armed re-entry");
+        .expect("the loaded pool never reached an armed entry after the readiness write");
     signal_guard.publish_process_signal(libc::SIGTERM);
     signal_published
         .send(())
@@ -837,15 +862,31 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("armed-entry signal must stop the crossing-free guest spin")
         .expect("production soft A64 root pool signal run");
-    assert!(
-        calls.load(Ordering::Acquire) >= 2,
-        "no armed re-entry after readiness"
+    let (signal_entry, at_signal) = signalled
+        .get()
+        .cloned()
+        .expect("the hook published no signal");
+    // The signal went in after the readiness write's crossing, never before.
+    assert_eq!(
+        at_signal.as_slice(),
+        b"R\n",
+        "stdout at the signalled entry"
     );
     assert!(
-        metrics.executor_entries >= 2,
-        "the production pool did not re-enter"
+        signal_entry >= 1,
+        "the readiness write needs a crossing before its armed entry"
     );
-    assert_eq!((status, stdout.as_slice()), (0, &b"R\nT\n"[..]));
+    assert!(
+        metrics.executor_entries > signal_entry as u64,
+        "the production pool did not re-enter after the signalled entry ({} entries)",
+        metrics.executor_entries
+    );
+    assert_eq!(
+        (status, stdout.as_slice()),
+        (0, &b"R\nT\n"[..]),
+        "signalled at entry {signal_entry} of {}",
+        calls.load(Ordering::Acquire)
+    );
     assert_eq!(
         terminal,
         super::super::forward::GuestTerminal::Exited(
