@@ -3742,6 +3742,11 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
         ("common/mod.rs", "run_pool", &[]),
         (
             "soft_zone.rs",
+            "soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler",
+            &[],
+        ),
+        (
+            "soft_zone.rs",
             "soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root",
             &[],
         ),
@@ -3772,7 +3777,7 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
 
     for (file, setup_sites) in [
         ("boot_probe.rs", 1),
-        ("soft_zone.rs", 3),
+        ("soft_zone.rs", 4),
         ("soft_high_va.rs", 1),
         ("soft_dispatch_witness.rs", 26),
         ("../src/runner.rs", 0),
@@ -3793,7 +3798,7 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
         let calls = tokens
             .windows(2)
             .filter(|pair| {
-                matches!(&pair[0].kind, L9aCodeTokenKind::Ident(name) if name == "run_pool")
+                matches!(&pair[0].kind, L9aCodeTokenKind::Ident(name) if name == "run_pool" || name == "for_test")
                     && matches!(pair[1].kind, L9aCodeTokenKind::LParen)
             })
             .count();

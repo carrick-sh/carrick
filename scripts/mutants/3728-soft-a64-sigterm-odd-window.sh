@@ -71,7 +71,7 @@ for i in $(seq 1 "$runs"); do
     fi
     events=$(grep -h 'window events' "$log" || echo 'no window-events line')
     echo "run $i: $verdict $events"
-    [ "$verdict" = pass ] || grep -h -E 'panicked at|spinning root must exit|assertion|left:|right:' "$log" | head -6 || true
+    [ "$verdict" = pass ] || grep -h -E 'panicked at|spinning root must exit|^entry |^\(getpid served|assertion|left:|right:' "$log" | head -6 || true
 done
 echo "population under load: runs=$runs ok=$ok failed=$failed"
 echo "carrying publish (site, pre-window predicate input) tally:"

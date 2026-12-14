@@ -1383,37 +1383,63 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
     let mut census = None;
-    let run_res = common::run_pool(
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{RootLaunch, run_soft_a64_root};
+    let projection = Arc::new(Mutex::new(Vec::new()));
+    let projection_at_entry = Arc::clone(&projection);
+    let run_res = run_soft_a64_root(
         &config,
-        HostBlockRunner::new().expect("native arm64 block runner"),
-        |engine| {
-            let retained = engine
-                .vm()
-                .retained_metadata()
-                .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
-            census = Some(retained.clone());
-            *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
-                let deadline = Instant::now() + PARK_DEADLINE;
-                while retained.el1_counters().served[usize::from(NR_GETPID)].load(Ordering::Acquire)
-                    == 0
-                {
-                    if abort_in_setup.load(Ordering::Acquire) {
-                        return;
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                census = Some(retained.clone());
+                *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let deadline = Instant::now() + PARK_DEADLINE;
+                    while retained.el1_counters().served[usize::from(NR_GETPID)]
+                        .load(Ordering::Acquire)
+                        == 0
+                    {
+                        if abort_in_setup.load(Ordering::Acquire) {
+                            return;
+                        }
+                        assert!(
+                            Instant::now() < deadline,
+                            "guest never completed rt_sigaction + getpid"
+                        );
+                        std::thread::sleep(Duration::from_millis(1));
                     }
-                    assert!(
-                        Instant::now() < deadline,
-                        "guest never completed rt_sigaction + getpid"
-                    );
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
-                unsafe {
-                    assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
-                }
-            }));
-            Ok(())
-        },
-    );
+                    // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
+                    unsafe {
+                        assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
+                    }
+                }));
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |_, context, publish| {
+            let slot = context.thread().control_slot();
+            let pending = slot.pending().load().0;
+            let blocked = slot.blocked().0;
+            let result = publish();
+            let mut observed = projection_at_entry.lock().unwrap();
+            if observed.len() < 16 {
+                observed.push((
+                    pending,
+                    blocked,
+                    carrick_el1_abi::signal_ingress_host()
+                        .map(|queue| (queue.drain_generation(), queue.is_empty())),
+                ));
+            }
+            result
+        }),
+    )
+    .map(|(run, metrics)| {
+        assert!(metrics.executor_entries > 0);
+        run
+    });
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
     let run = run_res.unwrap_or_else(|error| {
@@ -1426,11 +1452,17 @@ fn soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler() {
                 counts.forwarded[getpid].load(Ordering::Acquire),
                 queue.drain_generation(),
                 queue.is_empty(),
-                counts.irq_taken.each_ref().map(|irq| irq.load(Ordering::Acquire)),
+                counts
+                    .irq_taken
+                    .each_ref()
+                    .map(|irq| irq.load(Ordering::Acquire)),
             )
         });
         panic!(
-            "spinning root must exit after host SIGTERM handler: {error};              (getpid served, forwarded, signal drains, empty, IRQs) = {observed:?}"
+            "spinning root must exit after host SIGTERM handler: {error}\
+             \n(getpid served, forwarded, signal drains, empty, IRQs) = {observed:?}\
+             \nentry (pending, blocked, ingress) = {:?}",
+            *projection.lock().unwrap()
         );
     });
     carrick_signal_linux::clear_proc_pending();
