@@ -272,6 +272,36 @@ impl<
     }
 }
 
+/// Whose stopped CPU a physical doorbell is served on. The loaded and the
+/// idle stop share one service arm; this names the custody that arm checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedSeat {
+    /// The task generation the executor claimed and loaded before the run.
+    Loaded(TaskIdentity),
+    /// A physical peer that stopped in the guest scheduler's idle, with no
+    /// host task.
+    IdlePeer,
+}
+
+impl StoppedSeat {
+    /// The loaded task, if the seat holds one.
+    pub fn task(self) -> Option<TaskIdentity> {
+        match self {
+            Self::Loaded(task) => Some(task),
+            Self::IdlePeer => None,
+        }
+    }
+
+    /// The lane an exec settles on from this seat: only a loaded seat holds
+    /// the root's custody.
+    pub(crate) fn exec_settle_lane(self) -> carrick_hal::exec_owner::ExecSettleLane {
+        match self {
+            Self::Loaded(_) => carrick_hal::exec_owner::ExecSettleLane::RootCustody,
+            Self::IdlePeer => carrick_hal::exec_owner::ExecSettleLane::Peer,
+        }
+    }
+}
+
 /// A stopped guest task and the reason its vCPU exited. The vCPU remains
 /// loaded: the backend may still owe completion of an I/O exit on its next entry.
 /// Physical doorbells remain distinct from the authenticated syscall trap.
@@ -758,6 +788,19 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
             );
         }
         result
+    }
+
+    /// Lend the stopped CPU `seat` names to its physical crossing service,
+    /// under that seat's own custody check.
+    pub(crate) fn with_seat_io<R>(
+        &mut self,
+        seat: StoppedSeat,
+        service: impl FnOnce(&mut I) -> Result<R, TrapError>,
+    ) -> Result<R, TrapError> {
+        match seat {
+            StoppedSeat::Loaded(task) => self.with_stopped_io(task, service),
+            StoppedSeat::IdlePeer => self.with_idle_peer_io(service),
+        }
     }
 
     pub(crate) fn with_idle_peer_io<R>(
