@@ -281,15 +281,15 @@ The implementation reused existing mechanisms where §5 planned new ones:
   control slot (`claim_member_exit`, then `commit_zone_terminal`), an
   existing atomic. No `ThreadLifecyclePage` layout change.
 - **Home record.** The host-loaded root has no switched-in record on its
-  slot, so `exit_record` falls back to the slot's `host_record` (claim
-  `Free`, homed on the slot). The existing `release_host_home_with` releases
-  it and empties `host_record`. The interim is named once as
-  `carrick_sched_core::seat::RingLeaderHome` (delete at L4; noted on #3948).
-  Review round 1 made it govern the release: `Vacate` (the loaded home,
-  nothing switched in) or `Switched` (the leader switched in) is bound to the
-  `ZoneRetirement` by `for_ring_leader`, and `entry::retire_current_with`
-  runs `release_host_home_with` or `release_current_with` from it, refusing
-  a slot that disagrees with no state change.
+  slot: its record is the slot's `host_record` (claim `Free`, homed on the
+  slot), and the existing `release_host_home_with` releases it and empties
+  `host_record`. L4d (#4060) replaced the interim `seat::RingLeaderHome`:
+  the slot's owner mints an opaque `seat::SlotExitRelease` in
+  `ZoneTables::exit_release`, naming the exact record incarnation and its
+  route (home or switched). `ExitRecord` carries it, `ZoneRetirement` binds
+  it with `released_by`, and `ZoneTables::release_exit_with` revalidates it
+  before `release_host_home_with` or `release_current_with` runs. A refused
+  proof changes nothing and never takes the other route.
 - **Status rule.** No code reads a leader status: the last thread's raw exit
   meets the floor and runs `process_exit_group` with its own code.
 - **Host route.** `route_host_thread_exit` refuses an entryless identity on a

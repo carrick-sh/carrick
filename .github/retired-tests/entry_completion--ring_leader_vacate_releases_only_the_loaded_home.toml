@@ -1,0 +1,4 @@
+test = "entry_completion::ring_leader_vacate_releases_only_the_loaded_home"
+reason = "#4060 (L4d): seat::RingLeaderHome is deleted. The slot owner's SlotExitRelease proof selects the release, so the witness now mints the proof from the slot and adds wrong-record, wrong-slot, stale-incarnation and changed-current refusals."
+replaced_by = "entry_completion::ring_exit_home_proof_vacates_the_loaded_home"
+pr = 4062
