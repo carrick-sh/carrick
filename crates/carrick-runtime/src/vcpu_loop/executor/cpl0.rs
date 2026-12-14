@@ -1366,6 +1366,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
         lane: &mut Cpl0Lane<M, Mem>,
         stopped: CarrierRunExit,
     ) -> Result<IdleStop, TrapError> {
+        // The exit the shared issuer's next verdict follows: #4010's witness
+        // tells a kicked idle peer from one that left to be served.
+        #[cfg(feature = "carrier-pool-test-control")]
+        tracing::trace!(
+            target: "carrick::idle_stop",
+            slot_id = lane.seat().physical_slot().map_or(u64::MAX, |slot| u64::from(slot.raw())),
+            kick = matches!(stopped, CarrierRunExit::Kick),
+            stopped = ?stopped,
+            "idle CPL0 peer stopped"
+        );
         match stopped {
             exit @ CarrierRunExit::PhysicalDoorbell { port, .. } => {
                 let root = self.root_binding.current()?;

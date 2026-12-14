@@ -12,7 +12,10 @@
 //! The kick is the production one: the guest ignores SIGHUP, so a host
 //! SIGHUP reaches it only as the pool's signal pump kicking every executor
 //! (`ExecutorPool::host_signal_wake`). It lands while the idle peer's slot
-//! still holds the forked child's switched native record.
+//! still holds the forked child's switched native record. The witness reads
+//! the pump's delivery to that peer (`carrick::host_signal_kick`), the
+//! peer's kick exit (`carrick::idle_stop`) and the issuer's verdict on it,
+//! in that order, so no other stop can stand in for the pump's kick.
 
 #![allow(dead_code)]
 
@@ -136,6 +139,9 @@ pub struct IdleProofVerdict {
     pub slot_id: Option<u64>,
     pub accepted: Option<bool>,
     pub current_present: Option<bool>,
+    /// The issuer's exact `current` record word, as its `Option<RecordId>`
+    /// debug form.
+    pub current: Option<String>,
     pub installed: Option<u64>,
 }
 
@@ -156,7 +162,45 @@ impl tracing::field::Visit for IdleProofVerdict {
         }
     }
 
-    fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "current" {
+            self.current = Some(format!("{value:?}"));
+        }
+    }
+}
+
+/// One slot event from the host kick on: the pump's hardware kick of a
+/// worker (`carrick::host_signal_kick`, its `vcpu` is the worker's physical
+/// slot), or an idle peer's stop (`carrick::idle_stop`).
+#[derive(Debug, Default, Clone)]
+pub struct SlotEvent {
+    pub sequence: u64,
+    pub delivery: bool,
+    pub slot_id: Option<u64>,
+    /// Delivery: the worker waited as a physical idle peer. Stop: the exit
+    /// was a kick.
+    pub flag: Option<bool>,
+    pub stopped: Option<String>,
+}
+
+impl tracing::field::Visit for SlotEvent {
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        if matches!(field.name(), "physical_idle" | "kick") {
+            self.flag = Some(value);
+        }
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if matches!(field.name(), "vcpu" | "slot_id") {
+            self.slot_id = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "stopped" {
+            self.stopped = Some(format!("{value:?}"));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +226,7 @@ struct IssuerRecorder {
     occupied_pending: Arc<AtomicBool>,
     occupied_takes: Arc<AtomicU64>,
     verdicts: Arc<Mutex<Vec<IdleProofVerdict>>>,
+    slot_events: Arc<Mutex<Vec<SlotEvent>>>,
     host_probes: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
@@ -190,7 +235,11 @@ impl tracing::Subscriber for IssuerRecorder {
         metadata.is_event()
             && matches!(
                 metadata.target(),
-                "carrick::idle_proof" | "carrick::scheduler_probe" | "carrick::scheduler_take"
+                "carrick::idle_proof"
+                    | "carrick::idle_stop"
+                    | "carrick::host_signal_kick"
+                    | "carrick::scheduler_probe"
+                    | "carrick::scheduler_take"
             )
     }
 
@@ -221,6 +270,19 @@ impl tracing::Subscriber for IssuerRecorder {
             self.verdicts.lock().expect("issuer verdicts").push(verdict);
             return;
         }
+        if matches!(target, "carrick::idle_stop" | "carrick::host_signal_kick") {
+            let mut slot_event = SlotEvent {
+                sequence,
+                delivery: target == "carrick::host_signal_kick",
+                ..SlotEvent::default()
+            };
+            event.record(&mut slot_event);
+            self.slot_events
+                .lock()
+                .expect("slot events")
+                .push(slot_event);
+            return;
+        }
         let mut cpu = HostProbeCpu::default();
         event.record(&mut cpu);
         let Some(cpu) = cpu.0 else { return };
@@ -244,8 +306,10 @@ impl tracing::Subscriber for IssuerRecorder {
 /// Run `carrier` (booted with two CPUs, the host-kick fixture bound with
 /// [`ROOT_AFFINITY_IDLE_PEER`]) through the shared production pool entry,
 /// kick it with a real host SIGHUP once the child occupies the idle peer's
-/// slot, and assert the shared settlement: the issuer refuses the occupied
-/// slot (an owed guest KICK reentry), exposes the installed-space phase,
+/// slot, and assert the shared settlement: the pump kicks the physical idle
+/// peer, its kick exit is the one stop before the issuer's next verdict,
+/// which refuses the occupied slot's exact record and space (an owed guest
+/// KICK reentry), exposes the installed-space phase,
 /// admits only a vacant slot, and CPU 1 neither probes nor takes host work
 /// before then. Installs the process-global tracing subscriber, so callers
 /// run it in a bounded child. Returns the slot-1 verdicts.
@@ -294,9 +358,18 @@ where
             std::thread::yield_now();
         };
         recorder.kicked.store(true, Ordering::Release);
+        // A real host SIGHUP, directed at this host thread, which runs no
+        // vCPU: the pump's handler takes it here, so no guest run is stopped
+        // by the signal itself. A process-directed signal may land on the
+        // idle peer's own vCPU thread instead, and KVM classifies that EINTR
+        // as a kick while a host signal is pending (`interrupted_run_requested`),
+        // which would stand in for the pump's kick this witness claims.
         // SAFETY: the bounded child owns its process; the pool's signal pump
         // handles SIGHUP while the run is live and the guest ignores it.
-        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGHUP) }, 0);
+        assert_eq!(
+            unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGHUP) },
+            0
+        );
         (worker.join().expect("pool worker"), occupied)
     });
     let outcome = outcome.unwrap_or_else(|failure| {
@@ -319,13 +392,49 @@ where
         .cloned()
         .collect();
     println!("idle peer issuer verdicts after the host kick: {verdicts:?}");
-    let first = verdicts
-        .first()
-        .unwrap_or_else(|| panic!("the kick never reached the shared issuer on CPU 1"));
+    let slot_events = recorder.slot_events.lock().expect("slot events").clone();
+    println!("pump deliveries and idle stops after the host kick: {slot_events:?}");
+    // The pump's own delivery to the occupied physical idle peer, then that
+    // peer's kick exit, then the issuer's verdict on it: no other stop of
+    // CPU 1 comes between the delivery and the verdict it is judged by.
+    let delivery = slot_events
+        .iter()
+        .find(|event| event.delivery && event.slot_id == Some(1))
+        .unwrap_or_else(|| {
+            panic!("the signal pump never kicked the idle peer's hardware run: {slot_events:?}")
+        });
     assert_eq!(
-        (first.accepted, first.current_present, first.installed),
-        (Some(false), Some(true), Some(occupied.1)),
-        "the first post-kick verdict must refuse the occupied slot's exact words: {verdicts:?}"
+        delivery.flag,
+        Some(true),
+        "the pump kicked CPU 1 outside its physical idle wait: {slot_events:?}"
+    );
+    let first = verdicts
+        .iter()
+        .find(|verdict| verdict.sequence > delivery.sequence)
+        .unwrap_or_else(|| {
+            panic!("the pump's kick never reached the shared issuer on CPU 1: {verdicts:?}")
+        });
+    let stops: Vec<_> = slot_events
+        .iter()
+        .filter(|event| {
+            !event.delivery
+                && event.slot_id == Some(1)
+                && event.sequence > delivery.sequence
+                && event.sequence < first.sequence
+        })
+        .collect();
+    assert!(
+        matches!(stops.as_slice(), [stop] if stop.flag == Some(true)),
+        "CPU 1's one stop between the pump's delivery and the issuer's verdict must be its kick exit: {stops:?}; {slot_events:?}"
+    );
+    assert_eq!(
+        (first.accepted, first.current.as_deref(), first.installed),
+        (
+            Some(false),
+            Some(format!("{:?}", occupied.0).as_str()),
+            Some(occupied.1)
+        ),
+        "the kicked peer's verdict must refuse the occupied slot's exact words: {verdicts:?}"
     );
     assert!(
         verdicts.iter().any(|verdict| {
