@@ -7792,16 +7792,11 @@ pub(crate) mod tests {
                     .expect("MM executor admission"),
             );
             let mut engine = CrashCaptureTestEngine::default();
-            let layout = std::alloc::Layout::from_size_align(
-                carrick_el1_abi::EL1_REGION_SIZE as usize,
-                4096,
-            )
-            .unwrap();
-            // SAFETY: a zeroed, page-aligned region is a valid empty zone.
-            let region = unsafe { std::alloc::alloc_zeroed(layout) };
-            assert!(!region.is_null());
+            // A zeroed region is a valid empty zone. The publication shares
+            // its mapping with any reader still inside it (#4063).
+            let region = carrick_test_support::TestEl1Region::zeroed();
             let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-            let published = host_globals.publish_el1_region(region);
+            let published = host_globals.publish_el1_region(region.as_ptr());
             let zone = carrick_el1_abi::zone_tables().expect("recorded region");
             let record =
                 carrick_core_abi::carrier_capabilities::CarrierCapabilities::decode_from_wire(
@@ -7863,8 +7858,7 @@ pub(crate) mod tests {
                 state.retire_syscall().unwrap();
             }
             drop(published);
-            // SAFETY: allocated above with `layout`; no reference outlives it.
-            unsafe { std::alloc::dealloc(region, layout) };
+            drop(region);
         }
     }
 
@@ -7889,18 +7883,15 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let layout =
-            std::alloc::Layout::from_size_align(carrick_el1_abi::EL1_REGION_SIZE as usize, 4096)
-                .unwrap();
-        let region = unsafe { std::alloc::alloc_zeroed(layout) };
-        assert!(!region.is_null());
+        let region = carrick_test_support::TestEl1Region::zeroed();
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        let published = host_globals.publish_el1_region(region);
+        let published = host_globals.publish_el1_region(region.as_ptr());
 
         let offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
             + slot * std::mem::size_of::<carrick_el1_abi::CurrentTask>();
-        let current_task =
-            unsafe { &*((region as usize + offset) as *const carrick_el1_abi::CurrentTask) };
+        let current_task = unsafe {
+            &*((region.as_ptr() as usize + offset) as *const carrick_el1_abi::CurrentTask)
+        };
 
         // Test 1: negative return value (-22, -EINVAL)
         current_task.linux.record_completed_with_work();
@@ -7943,7 +7934,7 @@ pub(crate) mod tests {
         state.retire_syscall().unwrap();
 
         drop(published);
-        unsafe { std::alloc::dealloc(region, layout) };
+        drop(region);
     }
 
     #[test]

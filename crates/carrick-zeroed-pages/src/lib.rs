@@ -148,7 +148,7 @@ impl ZeroedPages {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(mapped as usize, Arc::downgrade(&mapping));
-        debug_assert!(earlier.is_none(), "a live mapping already owns {mapped:p}");
+        assert!(earlier.is_none(), "a live mapping already owns {mapped:p}");
         Self { mapping }
     }
 
@@ -287,8 +287,15 @@ mod tests {
         // A late reader can still join the surviving owners.
         assert!(ZeroedPages::retain_at(base).is_some());
         drop(second);
-        // The last owner dropped: the address names no mapping.
+        // The last owner dropped: the address names no mapping, and its
+        // entry is gone, so a successor mapping may take the address.
         assert!(ZeroedPages::retain_at(base).is_none());
+        assert!(
+            !MAPPINGS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&(base as usize))
+        );
     }
 
     #[test]
