@@ -13,7 +13,7 @@
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use std::sync::Arc;
 
@@ -1273,8 +1273,6 @@ pub(crate) fn initialize_root_process<E: ThreadedEngine>(
 }
 
 #[cfg(any(test, feature = "platform-macos"))]
-const PAGE_SIZE: u64 = 4096;
-#[cfg(any(test, feature = "platform-macos"))]
 const STAGE2_PAGE_SIZE: u64 = crate::trap::HVF_PAGE_SIZE;
 #[cfg(any(test, feature = "platform-macos"))]
 const SVC_ZERO: u32 = 0xd400_0001;
@@ -1472,20 +1470,6 @@ pub(crate) fn prepare_exec_image(image: AddressSpace) -> Result<AddressSpace, Pr
     target_os = "macos",
     target_arch = "aarch64"
 ))]
-pub(crate) fn finish_hvpatch_image(
-    image: AddressSpace,
-    dispatcher: SyscallDispatcher,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-) -> Result<RunResult, RuntimeError> {
-    finish_hvpatch_image_owned(image, dispatcher, max_traps, debug_state_path, None)
-}
-
-#[cfg(all(
-    feature = "platform-macos",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
 pub(crate) fn finish_hvpatch_image_on(
     image: AddressSpace,
     dispatcher: SyscallDispatcher,
@@ -1493,27 +1477,6 @@ pub(crate) fn finish_hvpatch_image_on(
     debug_state_path: Option<&PathBuf>,
     carrier: crate::carrier::CarrierRuntime,
     lease: crate::carrier::CarrierLease,
-) -> Result<RunResult, RuntimeError> {
-    finish_hvpatch_image_owned(
-        image,
-        dispatcher,
-        max_traps,
-        debug_state_path,
-        Some((carrier, lease)),
-    )
-}
-
-#[cfg(all(
-    feature = "platform-macos",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
-fn finish_hvpatch_image_owned(
-    image: AddressSpace,
-    dispatcher: SyscallDispatcher,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-    ownership: Option<(crate::carrier::CarrierRuntime, crate::carrier::CarrierLease)>,
 ) -> Result<RunResult, RuntimeError> {
     // Offline stack attribution needs the exact Carrick Mach-O identity on
     // every file/rootfs/raw-image path before any syscall-service probe can
@@ -1525,75 +1488,15 @@ fn finish_hvpatch_image_owned(
     })?;
     let _patch_summary = (prepared.manifest.len(), prepared.island_bases.len());
     let requires_syscall_traps = dispatcher.requires_syscall_traps();
-    match ownership {
-        Some((carrier, lease)) => crate::runtime::finish_and_run_image_on(
-            prepared.image,
-            dispatcher,
-            requires_syscall_traps,
-            max_traps,
-            debug_state_path,
-            carrier,
-            lease,
-        ),
-        None => crate::runtime::finish_and_run_image(
-            prepared.image,
-            dispatcher,
-            requires_syscall_traps,
-            max_traps,
-            debug_state_path,
-        ),
-    }
-}
-
-#[cfg(all(
-    feature = "platform-macos",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
-pub(crate) fn run_static_hvpatch<A, E>(
-    path: &Path,
-    dispatcher: SyscallDispatcher,
-    argv: A,
-    env: E,
-    max_traps: usize,
-    debug_state_path: Option<&PathBuf>,
-    arm_ring_first: carrick_spec::ArmRingFirst,
-) -> Result<RunResult, RuntimeError>
-where
-    A: IntoIterator<Item = String>,
-    E: IntoIterator<Item = String>,
-{
-    let argv: Vec<String> = argv.into_iter().collect();
-    let env: Vec<String> = env.into_iter().collect();
-    let identity = argv.first().cloned().unwrap_or_else(|| {
-        path.canonicalize()
-            .unwrap_or_else(|_| path.to_path_buf())
-            .to_string_lossy()
-            .into_owned()
-    });
-    dispatcher.set_executable_identity(
-        identity,
-        argv.clone(),
-        env.iter().map(|value| value.as_bytes().to_vec()).collect(),
-    );
-    let file = std::fs::read(path).map_err(AddressSpaceError::Io)?;
-    let launch_context = dispatcher.capture_one_task_context().map_err(|error| {
-        RuntimeError::Unsupported(format!("capture HVPatch launch Kernel context: {error}"))
-    })?;
-    let loaded = dispatcher.with_kernel_credentials(&launch_context, || {
-        AddressSpace::load_elf_bytes_with_reader(&file, &|interpreter| {
-            dispatcher
-                .read_exec_file(interpreter)
-                .or_else(|| std::fs::read(interpreter).ok())
-        })
-    });
-    drop(launch_context);
-    let image = loaded?
-        .with_arm_ring_first(arm_ring_first)
-        .with_main_file_path(path.to_string_lossy())
-        .with_vdso_auxv(crate::runtime::vdso_enabled_for_debug())
-        .with_linux_initial_stack_page_size(argv, env, PAGE_SIZE)?;
-    finish_hvpatch_image(image, dispatcher, max_traps, debug_state_path)
+    crate::runtime::finish_and_run_image_on(
+        prepared.image,
+        dispatcher,
+        requires_syscall_traps,
+        max_traps,
+        debug_state_path,
+        carrier,
+        lease,
+    )
 }
 
 #[cfg(test)]
@@ -3924,11 +3827,11 @@ mod tests {
     fn every_hvpatch_image_publishes_host_identity_before_preparation() {
         let source = include_str!("mod.rs");
         let function = source
-            .split_once("pub(crate) fn finish_hvpatch_image")
-            .expect("finish_hvpatch_image definition")
+            .split_once("pub(crate) fn finish_hvpatch_image_on(")
+            .expect("finish_hvpatch_image_on definition")
             .1
-            .split_once("pub(crate) fn run_static_hvpatch")
-            .expect("end of finish_hvpatch_image")
+            .split_once("\n}\n")
+            .expect("end of finish_hvpatch_image_on")
             .0;
         let publish_needle = ["crate::probes::", "host_image_base();"].concat();
         let publish = function
