@@ -3739,22 +3739,19 @@ fn tokens_check_executor_entries_positive(tokens: &[L9aCodeToken]) -> bool {
 fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_process() {
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let legacy_root = concat!("run_single_", "process");
-    let legacy_setup = concat!("run_single_", "process_with_executor_and_setup");
     let prod_entry = "run_soft_a64_root";
 
-    let specs: &[(&str, &str, &[&str], Option<&str>)] = &[
-        ("soft_fork_refusal.rs", "run_rootfs", &[], None),
+    let specs: &[(&str, &str, &[&str])] = &[
+        ("soft_fork_refusal.rs", "run_rootfs", &[]),
         (
             "soft_pipe_readiness.rs",
             "run_production_soft_root",
             &["soft_root_pipe_readiness_timeouts_match_the_native_oracle"],
-            None,
         ),
         (
             "soft_topology.rs",
             "run_production_soft_root",
             &["boot_and_check"],
-            None,
         ),
         (
             "boot_probe.rs",
@@ -3767,13 +3764,31 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
                 "soft_run_resolves_the_pip_row_and_runs_its_python_through_production_dispatch",
                 "soft_cpu_cpython_sched_getaffinity_succeeds_through_production_dispatch",
             ],
-            Some(
-                "soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_production_dispatch",
-            ),
         ),
     ];
 
-    for &(file, helper_fn, site_fns, deferred_setup_fn) in specs {
+    for file in [
+        "boot_probe.rs",
+        "soft_zone.rs",
+        "soft_high_va.rs",
+        "soft_dispatch_witness.rs",
+        "../src/runner.rs",
+    ] {
+        let src = std::fs::read_to_string(tests_dir.join(file)).unwrap();
+        for token in lex_rust_code_tokens(&src) {
+            if let L9aCodeTokenKind::Ident(name) = token.kind {
+                assert!(
+                    !name.starts_with(legacy_root)
+                        && name != "SoftRootLane"
+                        && !name.starts_with("drive_single_process"),
+                    "{file}:{} still uses {name}",
+                    token.line
+                );
+            }
+        }
+    }
+
+    for &(file, helper_fn, site_fns) in specs {
         let path = tests_dir.join(file);
         let src = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -3804,41 +3819,15 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
             );
         }
 
-        // 3. Ban any code-token reference to `run_single_process` anywhere in
-        //    the file (catches direct calls, local bindings, `use` aliases, and
-        //    helper wrappers), and allow `run_single_process_with_executor_and_setup`
-        //    only in the single explicitly-deferred #3976 function.
-        let plain_hits: Vec<usize> = tokens
-            .iter()
-            .filter_map(|tok| match &tok.kind {
-                L9aCodeTokenKind::Ident(s) if s == legacy_root => Some(tok.line),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            plain_hits.is_empty(),
-            "{file} still references `{legacy_root}` at lines {plain_hits:?}"
-        );
-
-        let deferred_range = deferred_setup_fn.map(|name| find_fn_body_range(&tokens, name, file));
-        let unauthorized_legacy: Vec<(&str, usize)> = tokens
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, tok)| match &tok.kind {
-                L9aCodeTokenKind::Ident(s) if s.starts_with(legacy_root) => {
-                    let allowed_deferred = s == legacy_setup
-                        && deferred_range
-                            .as_ref()
-                            .is_some_and(|range| range.contains(&idx));
-                    (!allowed_deferred).then_some((s.as_str(), tok.line))
-                }
-                _ => None,
-            })
-            .collect();
-        assert!(
-            unauthorized_legacy.is_empty(),
-            "{file} has unauthorized `{legacy_root}*` references: {unauthorized_legacy:?}"
-        );
+        for token in &tokens {
+            if let L9aCodeTokenKind::Ident(name) = &token.kind {
+                assert!(
+                    !name.starts_with(legacy_root),
+                    "{file}:{} still uses {name}",
+                    token.line
+                );
+            }
+        }
     }
 }
 
