@@ -343,6 +343,74 @@ mod tests {
 
     static TEST_REGION_LOCK: Mutex<()> = Mutex::new(());
 
+    /// A reader inside the residency table while its fixture withdraws and
+    /// drops the region keeps reading mapped memory (#4063).
+    ///
+    /// The m4 crash was this interleaving: a test holding no lease entered
+    /// `with_host_residency` on another test's publication, that test
+    /// dropped its region, and the reader's `retire_overlapping` loaded from
+    /// unmapped pages. Here the reader is held inside the callback until the
+    /// fixture is gone.
+    #[test]
+    fn a_reader_inside_the_table_outlives_the_fixture_that_published_it() {
+        let _guard = TEST_REGION_LOCK.lock();
+        const MM_KEY: u64 = 0x9182_7364_5546_3728;
+        const VA: u64 = 0x7fff_2000_0000;
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
+        let mut region = TestEl1Region::zeroed();
+        let region_base = region.as_mut_ptr() as usize;
+        // SAFETY: aligned residency table inside the fixture EL1 region.
+        let table = unsafe {
+            let ptr =
+                (region_base + EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize).cast_mut_residency_ptr();
+            FrameGrantResidencyTable::init_in_place(ptr);
+            &*ptr
+        };
+        let row = FrameGrantResidencyIdentity {
+            mm_key: MM_KEY,
+            semantic_base: VA,
+            physical_ipa: 0x2000_0000,
+            len: GRANT_PAGE_SIZE,
+            mapping_id: 1,
+            frame_id: 1,
+            owner_generation: 1,
+            inventory_revision: 1,
+        };
+        // SAFETY: this test is the table's only guest-side publisher.
+        unsafe { table.guest_view() }
+            .try_publish(row)
+            .expect("publish the row the reader retires");
+        let publication = lease.publish_el1_region(region.as_ptr());
+        let (entered, active) = std::sync::mpsc::channel();
+        let (release, withdrawn) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                with_host_residency(|table| {
+                    entered.send(()).unwrap();
+                    withdrawn.recv().unwrap();
+                    // The whole-table walk the terminal path makes: every
+                    // slot of the bootstrap segment is loaded.
+                    assert!(
+                        table.lookup(MM_KEY, VA).is_some(),
+                        "the row published before the withdrawal is still readable"
+                    );
+                    assert!(table.retire_overlapping(MM_KEY, 0, u64::MAX));
+                    assert!(table.lookup(MM_KEY, VA).is_none());
+                })
+                .expect("the reader sampled the live publication");
+            });
+            active.recv().unwrap();
+            drop(publication);
+            drop(region);
+            // The withdrawal ends new lookups at once; only the reader that
+            // already sampled the region still holds it.
+            assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
+            assert!(current_host_residency().is_none());
+            release.send(()).unwrap();
+            reader.join().unwrap();
+        });
+    }
+
     #[test]
     fn host_residency_resolves_bootstrap_and_dynamic_aliases_for_reconciliation_and_retirement() {
         let _guard = TEST_REGION_LOCK.lock();
