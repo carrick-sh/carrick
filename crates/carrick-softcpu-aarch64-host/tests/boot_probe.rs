@@ -14,6 +14,8 @@
 // Test helpers outside #[test] fns fail loudly on malformed fixtures.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use carrick_aarch64::staged_cpu::{RootBootFields, StagedCpu};
 use carrick_el1_abi::{
     ContextGeneration, CurrentTask, DELEGATED_FLAG_READABLE, DELEGATED_FLAG_WRITABLE,
@@ -2628,7 +2630,7 @@ fn soft_cpu_runs_dynamic_glibc_hello_with_published_root_lifecycle_through_produ
         max_syscalls: 4096,
     };
     let mut entry = None;
-    let run = carrick_softcpu_aarch64_host::run_single_process_with_executor_and_setup(
+    let run = common::run_pool(
         &config,
         HostBlockRunner::new().expect("native arm64 block runner"),
         |engine| {

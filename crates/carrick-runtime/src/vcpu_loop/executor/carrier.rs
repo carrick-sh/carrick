@@ -53,10 +53,13 @@ pub(crate) mod aarch64;
 )]
 pub(crate) mod births;
 pub(crate) mod forward;
-#[cfg(all(
-    feature = "platform-linux",
-    target_os = "linux",
-    target_arch = "aarch64"
+#[cfg(any(
+    feature = "soft-a64-test-support",
+    all(
+        feature = "platform-linux",
+        target_os = "linux",
+        target_arch = "aarch64"
+    )
 ))]
 pub mod soft_a64;
 #[cfg(test)]

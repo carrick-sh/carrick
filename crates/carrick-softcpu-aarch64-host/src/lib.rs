@@ -20,26 +20,22 @@ pub use facade::{
     Stage2AbortReason, soft_carrier_capabilities, stamp_soft_boot_carrier_capabilities,
 };
 pub use memory::SoftMemory;
+#[cfg(any(test, feature = "test-support"))]
+pub use runner::take_soft_retirement_trace;
 pub use runner::{
     El1RouteCensus, Hvc2ReplyCensus, SingleProcessSummary, SoftCarrierActiveError,
     SoftEl0FaultVerdict, SoftFaultTermination, SoftHostSignalScope, SoftNativeService,
     SoftProcessRun, SoftRetirementStep, SoftRootBoot, SoftRootEnd, SoftRootPublication,
-    SoftRootTaskState, SoftRootView, SoftRunTally, SoftSeatCarrier, SoftSeatView,
-    SoftSingleProcessConfig, SoftTerminalOwner, SoftZone, SoftZoneExit, boot_soft_root,
-    boot_soft_root_with_dispatcher, drive_single_process_engine, finalize_soft_root_image,
-    finish_single_process_summary, run_single_process, run_single_process_with_executor,
-    run_single_process_with_executor_and_setup, sample_el1_counted_enosys,
+    SoftRootView, SoftRunTally, SoftSeatCarrier, SoftSeatView, SoftSingleProcessConfig,
+    SoftTerminalOwner, SoftZone, SoftZoneExit, boot_soft_root, boot_soft_root_with_dispatcher,
+    finalize_soft_root_image, finish_single_process_summary, sample_el1_counted_enosys,
     sample_el1_lifecycle_declines, sample_el1_process_entries, sample_el1_routes,
     sample_el1_served, sample_root_publication, serve_soft_el0_fault, soft_capability_refusal,
     soft_native_signal_checkpoint, soft_root_entry_verdict, soft_stall_census,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use runner::{
-    SoftSignalPublishSite, run_single_process_with_executor_setup_and_signal_publish_hook,
-    take_soft_retirement_trace,
-};
 
-use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, SpawnExecutor};
+use carrick_softcpu_aarch64::dispatch::ExecuteBlock;
+pub use carrick_softcpu_aarch64::dispatch::SpawnExecutor;
 use carrick_softcpu_aarch64::state::CpuState;
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
 use carrick_softcpu_aarch64::translate::BlockFrame;

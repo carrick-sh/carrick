@@ -748,7 +748,7 @@ fn soft_a64_native_root_reports_its_death_signal() {
     config.el1_elf_override = el1.as_deref();
     config.max_syscalls = 128;
     let (run, _, terminal) =
-        super::execute_root(&config, super::RootDriverStop::default(), None, None)
+        super::execute_root(&config, super::RootDriverStop::default(), None.into(), None)
             .expect("run self-killing soft A64 root");
     assert_eq!(
         terminal,
@@ -812,7 +812,7 @@ fn run_root_stopped_at(
         let stop = super::RootDriverStop { armed: fault };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The run (and the engine it hands back) is dropped in here.
-            super::execute_root(&config, stop, None, None).map(|(run, _, _)| run.exit_code)
+            super::execute_root(&config, stop, None.into(), None).map(|(run, _, _)| run.exit_code)
         }));
         let _ = done.send(match run {
             Ok(Ok(code)) => RootRun::Exited(code),
@@ -984,7 +984,7 @@ fn soft_a64_seat_factory_refuses_a_second_carrier_and_leaves_it_with_its_owner()
     let refused = factory.supply(&mut second).expect_err("one carrier only");
     assert!(refused.contains("already held a carrier"), "{refused}");
     assert!(second.is_some(), "the refused carrier is still its owner's");
-    let empty = SoftA64SeatFactory::unsupplied();
+    let empty = SoftA64SeatFactory::<carrick_softcpu_aarch64_host::HostBlockRunner>::unsupplied();
     empty
         .supply(&mut second)
         .expect("an empty factory takes it");

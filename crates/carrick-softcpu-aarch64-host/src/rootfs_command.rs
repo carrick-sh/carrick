@@ -1,7 +1,7 @@
 //! The program `execve` would load for an argv, inside a rootfs directory:
 //! the soft single-process runner's command lookup (#1236, #1906).
 //!
-//! [`run_single_process`](crate::run_single_process) loads one ELF; a parity
+//! [`boot_soft_root`](crate::boot_soft_root) loads one ELF; a parity
 //! row names a command (`pip --version`, `go version`). [`resolve_command`]
 //! finds it the way `execve(2)` and a shell's `PATH` search do, inside the
 //! rootfs: every path walks through [`walk_rootfs`], with the rootfs as the

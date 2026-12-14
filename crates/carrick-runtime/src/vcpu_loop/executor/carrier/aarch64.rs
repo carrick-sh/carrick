@@ -142,10 +142,13 @@ impl Aarch64LoadIdentity {
     /// hold, so loads check the MM, its ASID generation and the image ABI,
     /// and nothing here can begin an ASID load or publish a space. Only the
     /// soft A64 seat's build has it: an HVF binding always holds its lease.
-    #[cfg(all(
-        feature = "platform-linux",
-        target_os = "linux",
-        target_arch = "aarch64"
+    #[cfg(any(
+        feature = "soft-a64-test-support",
+        all(
+            feature = "platform-linux",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )
     ))]
     pub(crate) const fn engine_owned_stage1(identity: TaskLoadIdentity) -> Self {
         Self {
