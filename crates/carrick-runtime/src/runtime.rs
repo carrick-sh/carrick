@@ -865,6 +865,34 @@ mod tests {
         let _ = (typed_policy, carrier_lease);
     }
 
+    /// Both HVF image tails take the carrier and the lease their caller
+    /// reserved as required arguments: neither has a lease-less arm that
+    /// reserves an implicit process carrier on the spot (#4087). An
+    /// `Option` lease, the deleted `ownership: None` arm's shape, no longer
+    /// coerces to these entry types.
+    #[test]
+    fn hvf_image_tails_require_the_callers_carrier_lease() {
+        type ImageTail = fn(
+            AddressSpace,
+            SyscallDispatcher,
+            bool,
+            usize,
+            Option<&PathBuf>,
+            crate::carrier::CarrierRuntime,
+            crate::carrier::CarrierLease,
+        ) -> Result<RunResult, RuntimeError>;
+        type HvpatchTail = fn(
+            AddressSpace,
+            SyscallDispatcher,
+            usize,
+            Option<&PathBuf>,
+            crate::carrier::CarrierRuntime,
+            crate::carrier::CarrierLease,
+        ) -> Result<RunResult, RuntimeError>;
+        let _image: ImageTail = finish_and_run_image_on;
+        let _hvpatch: HvpatchTail = crate::hvpatch::finish_hvpatch_image_on;
+    }
+
     #[cfg(feature = "syscall-shim")]
     struct ContinueInterceptor;
 
