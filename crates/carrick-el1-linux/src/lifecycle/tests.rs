@@ -700,6 +700,16 @@ fn host_loaded_sched_yield_behind_needs_host_head_requeues_and_suspends() {
         "the needs_host sibling stays at the head of SLOT's run queue for host adoption"
     );
     assert_eq!(w.zone.slot(SLOT).queued(), 2);
+    let adopted = w
+        .zone
+        .take_service_head(SLOT, &passes)
+        .expect("executor adopts service_head from SLOT");
+    assert_eq!(adopted.id, service_head);
+    assert_eq!(
+        w.zone.runnable_head(SLOT),
+        Some(own),
+        "the yielding caller must be queued directly behind service_head"
+    );
 }
 
 /// #4078 C2: a switched-in thread (`slot.current() == Some(rec)`) calling
@@ -774,6 +784,16 @@ fn switched_in_sched_yield_behind_needs_host_head_requeues_and_suspends() {
     );
     assert_eq!(w.zone.runnable_head(SLOT), Some(service_head));
     assert_eq!(w.zone.slot(SLOT).queued(), 2);
+    let adopted = w
+        .zone
+        .take_service_head(SLOT, &passes)
+        .expect("executor adopts service_head from SLOT");
+    assert_eq!(adopted.id, service_head);
+    assert_eq!(
+        w.zone.runnable_head(SLOT),
+        Some(switched),
+        "switched-in caller must be queued directly behind service_head"
+    );
 }
 
 /// #4078 C2 negative witness: when `yield_queued` cannot authenticate the
@@ -829,13 +849,14 @@ fn host_loaded_yield_queued_refusal_discards_unpublished_home_record() {
 }
 
 /// #4078 C2 race witness: a host-loaded thread calls `sched_yield` while an
-/// in-ring runnable sibling is queued (`head_needs_host == false`), and a
-/// concurrent steal removes that sibling before `preempt_record`'s
-/// `switch_in_full`. `preempt_record` discards the fresh home record and
-/// returns `Requeue::Refused`; `yield_queued` must keep the caller running
-/// (`Action::Served`, `x0 = 0`, no leaked home record) rather than missing
-/// `slot.current() == Some(record)` and claiming `Switched` without a receipt
-/// (`InvalidCompletion` -> `EntryBinding`).
+/// in-ring runnable sibling is queued (`head_needs_host == false`), and an
+/// eligible second slot (`THIEF`) legally steals that sibling via production
+/// `ZoneTables::steal` before `preempt_record`'s `switch_in_full`.
+/// `preempt_record` discards the fresh home record and returns
+/// `Requeue::Refused`; `yield_queued` must keep the caller running
+/// (`CompletionRoute::Served`, `x0 = 0`, no leaked home record) rather than
+/// missing `slot.current() == Some(record)` and claiming `Switched` without a
+/// receipt, while `THIEF` holds legal `OnCpu` ownership of the stolen sibling.
 #[test]
 fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_completion() {
     use crate::sched::ThreadCpu;
@@ -843,7 +864,7 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
     struct StealingCpu<'a> {
         inner: FakeCpu,
         zone: &'a ZoneTables,
-        slot: SlotId,
+        thief: SlotId,
         steal_once: Option<carrick_el1_abi::RecordId>,
     }
 
@@ -852,11 +873,16 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
             self.inner.save(frame, ctx);
             if let Some(target) = self.steal_once.take() {
                 let passes = carrick_sched_core::OwedPasses::new();
-                // Model a concurrent host/remote claim removing the queued
-                // sibling right before `switch_in_full`.
-                let _ = self.zone.switch_in(self.slot, &passes);
-                self.zone.clear_current(self.slot);
-                let _ = target;
+                // Real concurrent work-stealing by an eligible sibling vCPU
+                // (`THIEF`) right before `switch_in_full` locks `SLOT`.
+                let stolen = self.zone.steal(self.thief, &passes).expect(
+                    "eligible THIEF slot must legally steal queued sibling via ZoneTables::steal",
+                );
+                assert_eq!(
+                    stolen.record(),
+                    target,
+                    "THIEF must steal the exact sibling queued on SLOT"
+                );
             }
         }
         fn load(&mut self, frame: &mut TrapFrame, ctx: &Aarch64ParkedContext) {
@@ -904,9 +930,22 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
     }
 
     const SYS_SCHED_YIELD: usize = 124;
+    const THIEF_IDX: usize = 2;
+    const THIEF: SlotId = SlotId::new(THIEF_IDX as u8);
     let w = World::new(LifecycleHatches::ON);
-    w.zone.enter_guest(SLOT);
     let passes = carrick_sched_core::OwedPasses::new();
+    // Publish a second live in-guest vCPU slot (`THIEF`) running the same MM
+    // so `ZoneTables::steal(THIEF, ...)` can legally take the queued sibling.
+    w.zone.drive(THIEF, u64::from(THIEF.raw()) + 1, &passes);
+    w.zone.publish_slot(THIEF, MM, None, 0, &passes);
+    let thief_slot = ExecutionSlot::zone(THIEF);
+    w.zone.occupancy.vacate_any(thief_slot);
+    assert!(w.zone.occupancy.replace(thief_slot, 0, MM));
+    w.zone.enter_guest(THIEF);
+    assert_eq!(w.zone.installed_space(THIEF), MM);
+    assert_eq!(w.zone.slot(THIEF).current(), None);
+
+    w.zone.enter_guest(SLOT);
     let runnable_sibling = w
         .zone
         .alloc_record(ThreadIdentity {
@@ -915,7 +954,7 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
             mm: MM,
             serial: CHILD_SERIAL,
             file_table: 5,
-            affinity: 1u64 << SLOT_IDX,
+            affinity: (1u64 << SLOT_IDX) | (1u64 << THIEF_IDX),
             ..Default::default()
         })
         .unwrap();
@@ -930,7 +969,7 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
     let mut cpu = StealingCpu {
         inner: w.cpu,
         zone: &w.zone,
-        slot: SLOT,
+        thief: THIEF,
         steal_once: Some(runnable_sibling),
     };
     let mut frame = TrapFrame {
@@ -969,14 +1008,28 @@ fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_complet
     assert_eq!(
         route,
         CompletionRoute::Served,
-        "stolen-head race during host-loaded sched_yield must keep caller running, never InvalidCompletion"
+        "stolen-head race during host-loaded sched_yield must keep caller running, never switch without a receipt"
     );
     assert_eq!(frame.x[0], 0);
     assert_eq!(w.zone.slot(SLOT).current(), None);
+    assert_eq!(w.zone.slot(SLOT).queued(), 0);
     assert_eq!(
         w.zone.slot(SLOT).host_record(),
         None,
         "discarded fresh home record must not linger on SLOT"
+    );
+    assert_eq!(
+        w.zone.slot(THIEF).current(),
+        Some(runnable_sibling),
+        "THIEF must hold current ownership of the stolen sibling"
+    );
+    assert!(
+        matches!(
+            w.zone.record(runnable_sibling).claim(),
+            carrick_sched_core::Claim::OnCpu { slot, .. } if slot == THIEF
+        ),
+        "stolen sibling must be OnCpu on THIEF, got {:?}",
+        w.zone.record(runnable_sibling).claim()
     );
 }
 

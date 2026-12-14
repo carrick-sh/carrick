@@ -8,6 +8,7 @@ files=(
     crates/carrick-aarch64/src/stopped_abi.rs
     crates/carrick-softcpu-aarch64-host/src/facade.rs
     crates/carrick-el1/src/sched.rs
+    crates/carrick-el1-linux/src/native_process_runtime.rs
 )
 logs=${LOG_DIR:-/var/tmp/4078-r2/c2-mutants}
 mkdir -p "$logs"
@@ -23,7 +24,8 @@ restore() {
 trap restore EXIT
 
 expect_killed() {
-    local name=$1 pkg=$2 test_filter=$3 expected_substr=$4
+    local name=$1 pkg=$2 test_filter=$3
+    shift 3
     local log="$logs/$name.log"
     local rc=0
     echo "=== $name: cargo test --locked -p $pkg --lib -- --exact $test_filter ==="
@@ -34,12 +36,14 @@ expect_killed() {
         tail -n 40 "$log" >&2
         exit 1
     fi
-    if ! grep -Fq "$expected_substr" "$log"; then
-        echo "MUTANT FAILED FOR WRONG REASON: $name (missing: $expected_substr)" >&2
-        tail -n 40 "$log" >&2
-        exit 1
-    fi
-    echo "KILLED: $name (matched: $expected_substr)"
+    for expected_substr in "$@"; do
+        if ! grep -Fq "$expected_substr" "$log"; then
+            echo "MUTANT FAILED FOR WRONG REASON: $name (missing: $expected_substr)" >&2
+            tail -n 40 "$log" >&2
+            exit 1
+        fi
+    done
+    echo "KILLED: $name (matched: $*)"
 }
 
 # M0: drop saved_x8 capture in shared stopped_abi::entry_binding_fatal_context.
@@ -101,7 +105,7 @@ open(p, "w").write(s.replace(old, new, 1))
 PY
 expect_killed M3_stolen_head_requeue_check carrick-el1-linux \
     lifecycle::tests::host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_completion \
-    "stolen-head race during host-loaded sched_yield must keep caller running, never InvalidCompletion"
+    "left: WithWork" "right: Served"
 restore
 
 # M4: omit discard_unpublished when prepare_handoff refuses in yield_queued.
@@ -126,4 +130,37 @@ expect_killed M4_prepare_handoff_refusal_discard carrick-el1-linux \
     "refused yield_queued must discard its fresh unpublished home record"
 restore
 
-echo "ALL 5 C2 SINGLE-SITE MUTANTS KILLED"
+# M5: make x86 native_yield decline when head_needs_host(slot) is true (parity witness).
+python3 - <<'PY'
+p = "crates/carrick-el1-linux/src/native_process_runtime.rs"
+s = open(p).read()
+old = "if zone.yield_turn(slot) == carrick_sched_core::YieldTurn::Keep {"
+new = "if zone.yield_turn(slot) == carrick_sched_core::YieldTurn::Keep || zone.head_needs_host(slot) {"
+assert s.count(old) == 1, f"expected 1 occurrence of native_yield yield_turn check"
+open(p, "w").write(s.replace(old, new, 1))
+PY
+expect_killed M5_x86_native_yield_declines_needs_host carrick-el1-linux \
+    native_process_runtime::host_test_support::native_yield_requeues_behind_needs_host_service_sibling \
+    "entry.native_yield()"
+restore
+
+# M6: check head_needs_host BEFORE switch_in_full in preempt_record (raw-clone in-ring-first ordering witness).
+python3 - <<'PY'
+p = "crates/carrick-el1/src/sched.rs"
+s = open(p).read()
+old = "        match self.owing(|passes| zone.switch_in_full(slot, passes)) {"
+new = """        if zone.head_needs_host(slot)
+            && self.owing(|passes| requeue_owned(zone, slot, prev, passes))
+        {
+            return (false, carrick_sched_core::Requeue::Queued);
+        }
+        match self.owing(|passes| zone.switch_in_full(slot, passes)) {"""
+assert s.count(old) == 1, f"expected 1 occurrence of preempt_record switch_in_full"
+open(p, "w").write(s.replace(old, new, 1))
+PY
+expect_killed M6_raw_clone_in_ring_first_order carrick-el1-linux \
+    lifecycle::tests::raw_clone_sibling_runs_when_parent_only_sched_yields \
+    "left: Idle" "right: Served"
+restore
+
+echo "ALL 7 C2 SINGLE-SITE MUTANTS KILLED"

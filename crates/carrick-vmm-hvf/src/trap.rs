@@ -8188,7 +8188,7 @@ impl HvfInner {
                         });
                         let report = match (registers.as_ref(), diagnostic.as_ref()) {
                             (_, Some(diagnostic)) => {
-                                carrick_el1_abi::ArmEl1FatalReport::Entry(diagnostic)
+                                carrick_el1_abi::ArmEl1FatalReport::Entry(&diagnostic.fatal)
                             }
                             (Some(registers), None) => {
                                 carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(registers)
