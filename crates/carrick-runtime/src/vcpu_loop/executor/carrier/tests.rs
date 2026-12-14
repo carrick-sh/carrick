@@ -1911,7 +1911,7 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
             seat: StopSeat<'_, '_, RetrySeat, RetryBinding, ()>,
         ) -> Result<ServicedStop, TrapError> {
             match seat {
-                StopSeat::Loaded(LoadedSeat { binding, .. }) => {
+                StopSeat::Loaded(LoadedSeat { binding, .. }, ()) => {
                     self.try_retire(lane, binding).map(ServicedStop::Settled)
                 }
                 StopSeat::Idle(()) => Ok(ServicedStop::Unsupported),
