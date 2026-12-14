@@ -17247,6 +17247,57 @@ fn native_yield_requeues_its_caller_behind_a_runnable_sibling() {
     assert_eq!(saved.syscall_return(), 0, "the yield completed with 0");
 }
 
+/// #4078 C2 x86 parity witness: x86 `native_yield` behind a `Handback::Service`
+/// (`needs_host`) sibling also requeues its caller with `rax = 0`, publishes a
+/// handoff receipt, clears `slot.current()`, and leaves the service sibling at
+/// the head of the slot's run queue for host adoption.
+#[test]
+#[cfg(test)]
+fn native_yield_requeues_behind_needs_host_service_sibling() {
+    let fixture = native_exec_fixture();
+    let (zone, slot) = (fixture.zone, fixture.slot);
+    let mut service = fixture.service();
+    let context = words(fixture.address).with_syscall_return(24);
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource { zone, slot },
+            fixture.task,
+            fixture.address,
+            &context,
+            &mut service,
+        )
+        .unwrap();
+    let caller = entry.record.id;
+    let mut identity = zone.record(caller).identity();
+    identity.tid += 1;
+    identity.serial += 1;
+    identity.affinity = 1u64 << slot.index();
+    let service_head = zone.alloc_host_runnable(identity).unwrap();
+    let passes = carrick_sched_core::OwedPasses::new();
+    assert!(zone.place_from_host(service_head, &passes).is_some());
+    assert!(zone.head_needs_host(slot));
+
+    assert!(matches!(
+        entry.native_yield(),
+        Some(LifecycleOutcome::Transferred {
+            progress: carrick_core::Served::Idle,
+            ..
+        })
+    ));
+    assert!(entry.take_handoff_receipt().is_some());
+    assert_eq!(zone.slot(slot).current(), None);
+    assert_eq!(
+        zone.runnable_head(slot),
+        Some(service_head),
+        "needs_host sibling remains at queue head for executor adoption"
+    );
+    // SAFETY: caller is queued behind service_head while this test reads it.
+    let saved = unsafe { *zone.record(caller).ctx_mut() };
+    assert_eq!(saved.syscall_return(), 0);
+}
+
 #[test]
 #[cfg(test)]
 fn native_futex_unplaceable_wake_keeps_mask_count_and_placement_custody() {

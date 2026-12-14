@@ -636,6 +636,350 @@ fn raw_clone_sibling_runs_when_parent_only_sched_yields() {
     assert_eq!(w.zone.slot(SLOT).queued(), 1);
 }
 
+/// #4078 C2: a host-loaded thread (`slot.current() == None`) calling
+/// `sched_yield` when the run queue head needs its host executor
+/// (`Handback::Service`) must requeue itself with `x0 = 0`, publish its
+/// handoff receipt, and suspend (`Action::Idle`) so the executor adopts the
+/// service head — never claim `Switched` without a receipt (`InvalidCompletion`
+/// -> `EntryBinding` at `dispatch.rs:804:13`).
+#[test]
+fn host_loaded_sched_yield_behind_needs_host_head_requeues_and_suspends() {
+    const SYS_SCHED_YIELD: usize = 124;
+    let mut w = World::new(LifecycleHatches::ON);
+    w.zone.enter_guest(SLOT);
+    let service_head = w
+        .zone
+        .alloc_host_runnable(ThreadIdentity {
+            tid: u64::from(CHILD_TID),
+            generation: 99,
+            mm: MM,
+            serial: CHILD_SERIAL,
+            affinity: 1u64 << SLOT_IDX,
+            ..Default::default()
+        })
+        .unwrap();
+    let passes = carrick_sched_core::OwedPasses::new();
+    assert!(w.zone.place_from_host(service_head, &passes).is_some());
+    assert_eq!(w.zone.runnable_head(SLOT), Some(service_head));
+    assert!(w.zone.head_needs_host(SLOT));
+    assert_eq!(w.zone.slot(SLOT).current(), None);
+
+    let mut frame = TrapFrame {
+        elr: CLONE_PC,
+        ..TrapFrame::default()
+    };
+    frame.x[0] = 0xfeed_face_cafe_beef;
+    assert_eq!(
+        w.call_native(&mut frame, SYS_SCHED_YIELD, &[]),
+        Action::Idle,
+        "host-loaded sched_yield behind a needs_host head must requeue and suspend"
+    );
+    assert_eq!(w.zone.slot(SLOT).current(), None);
+    let own = w
+        .zone
+        .slot(SLOT)
+        .host_record()
+        .expect("yielding host-loaded caller keeps its requeued home record");
+    assert!(
+        matches!(
+            w.zone.record(own).claim(),
+            carrick_sched_core::Claim::Queued { slot, .. } if slot == SLOT
+        ),
+        "caller home record must be Queued on SLOT, got {:?}",
+        w.zone.record(own).claim()
+    );
+    // SAFETY: `own` is queued with no running owner while this test inspects it.
+    let saved_x0 = unsafe { (*w.zone.record(own).ctx_mut()).native.x[0] };
+    assert_eq!(
+        saved_x0, 0,
+        "requeued caller must resume with yield result 0"
+    );
+    assert_eq!(
+        w.zone.runnable_head(SLOT),
+        Some(service_head),
+        "the needs_host sibling stays at the head of SLOT's run queue for host adoption"
+    );
+    assert_eq!(w.zone.slot(SLOT).queued(), 2);
+}
+
+/// #4078 C2: a switched-in thread (`slot.current() == Some(rec)`) calling
+/// `sched_yield` when the run queue head needs its host executor
+/// (`Handback::Service`) must also requeue behind it and suspend (`Action::Idle`)
+/// rather than keeping the CPU and starving the host-runnable sibling.
+#[test]
+fn switched_in_sched_yield_behind_needs_host_head_requeues_and_suspends() {
+    const SYS_SCHED_YIELD: usize = 124;
+    let mut w = World::new(LifecycleHatches::ON);
+    w.zone.enter_guest(SLOT);
+    let passes = carrick_sched_core::OwedPasses::new();
+    let switched = w
+        .zone
+        .alloc_record(ThreadIdentity {
+            tid: PARENT_TID,
+            generation: 1,
+            mm: MM,
+            serial: PARENT_TID + 1000,
+            file_table: 5,
+            affinity: 1u64 << SLOT_IDX,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        w.zone
+            .requeue_preempted(SLOT, switched, &passes)
+            .is_queued()
+    );
+    assert_eq!(w.zone.switch_in(SLOT, &passes), Some(switched));
+    assert_eq!(w.zone.slot(SLOT).current(), Some(switched));
+
+    let service_head = w
+        .zone
+        .alloc_host_runnable(ThreadIdentity {
+            tid: u64::from(CHILD_TID),
+            generation: 99,
+            mm: MM,
+            serial: CHILD_SERIAL,
+            affinity: 1u64 << SLOT_IDX,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(w.zone.place_from_host(service_head, &passes).is_some());
+    assert_eq!(w.zone.runnable_head(SLOT), Some(service_head));
+    assert!(w.zone.head_needs_host(SLOT));
+
+    let mut frame = TrapFrame {
+        elr: CLONE_PC,
+        ..TrapFrame::default()
+    };
+    frame.x[0] = 0xdead_beef_1234_5678;
+    assert_eq!(
+        w.call_native(&mut frame, SYS_SCHED_YIELD, &[]),
+        Action::Idle,
+        "switched-in sched_yield behind a needs_host head must requeue and suspend"
+    );
+    assert_eq!(w.zone.slot(SLOT).current(), None);
+    assert!(
+        matches!(
+            w.zone.record(switched).claim(),
+            carrick_sched_core::Claim::Queued { slot, .. } if slot == SLOT
+        ),
+        "switched-in caller must be Queued on SLOT, got {:?}",
+        w.zone.record(switched).claim()
+    );
+    // SAFETY: `switched` is queued with no running owner while this test inspects it.
+    let saved_x0 = unsafe { (*w.zone.record(switched).ctx_mut()).native.x[0] };
+    assert_eq!(
+        saved_x0, 0,
+        "requeued switched-in caller must resume with 0"
+    );
+    assert_eq!(w.zone.runnable_head(SLOT), Some(service_head));
+    assert_eq!(w.zone.slot(SLOT).queued(), 2);
+}
+
+/// #4078 C2 negative witness: when `yield_queued` cannot authenticate the
+/// host-loaded caller's entry binding (`prepare_handoff` refuses), it must
+/// refuse (`None`) and discard the fresh unpublished home record instead of
+/// leaking `slot.host_record`.
+#[test]
+fn host_loaded_yield_queued_refusal_discards_unpublished_home_record() {
+    let mut w = World::new(LifecycleHatches::ON);
+    w.zone.enter_guest(SLOT);
+    let passes = carrick_sched_core::OwedPasses::new();
+    let sibling = w
+        .zone
+        .alloc_host_runnable(ThreadIdentity {
+            tid: u64::from(CHILD_TID),
+            generation: 99,
+            mm: MM,
+            serial: CHILD_SERIAL,
+            affinity: 1u64 << SLOT_IDX,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(w.zone.place_from_host(sibling, &passes).is_some());
+    // Mismatch the slot's installed space against `task.mm.key` so
+    // `prepare_handoff` refuses after `current_record` allocates a fresh home
+    // record.
+    assert!(
+        w.zone
+            .occupancy
+            .replace(carrick_sched_core::ExecutionSlot::zone(SLOT), MM, MM + 1,)
+    );
+    let mut handoff = None;
+    let mut sched = crate::sched::Sched {
+        zone: &w.zone,
+        slot: SLOT,
+        task: &w.tasks[SLOT_IDX],
+        cpu: &mut w.cpu,
+        user: &HardwareUserWord,
+        counters: &w.counters,
+        handoff: Some(&mut handoff),
+    };
+    let mut frame = TrapFrame {
+        elr: CLONE_PC,
+        ..TrapFrame::default()
+    };
+    assert_eq!(sched.yield_queued(&mut frame), None);
+    assert!(handoff.is_none());
+    assert_eq!(
+        w.zone.slot(SLOT).host_record(),
+        None,
+        "refused yield_queued must discard its fresh unpublished home record"
+    );
+}
+
+/// #4078 C2 race witness: a host-loaded thread calls `sched_yield` while an
+/// in-ring runnable sibling is queued (`head_needs_host == false`), and a
+/// concurrent steal removes that sibling before `preempt_record`'s
+/// `switch_in_full`. `preempt_record` discards the fresh home record and
+/// returns `Requeue::Refused`; `yield_queued` must keep the caller running
+/// (`Action::Served`, `x0 = 0`, no leaked home record) rather than missing
+/// `slot.current() == Some(record)` and claiming `Switched` without a receipt
+/// (`InvalidCompletion` -> `EntryBinding`).
+#[test]
+fn host_loaded_sched_yield_stolen_head_race_keeps_caller_without_invalid_completion() {
+    use crate::sched::ThreadCpu;
+
+    struct StealingCpu<'a> {
+        inner: FakeCpu,
+        zone: &'a ZoneTables,
+        slot: SlotId,
+        steal_once: Option<carrick_el1_abi::RecordId>,
+    }
+
+    impl ThreadCpu for StealingCpu<'_> {
+        fn save(&mut self, frame: &TrapFrame, ctx: &mut Aarch64ParkedContext) {
+            self.inner.save(frame, ctx);
+            if let Some(target) = self.steal_once.take() {
+                let passes = carrick_sched_core::OwedPasses::new();
+                // Model a concurrent host/remote claim removing the queued
+                // sibling right before `switch_in_full`.
+                let _ = self.zone.switch_in(self.slot, &passes);
+                self.zone.clear_current(self.slot);
+                let _ = target;
+            }
+        }
+        fn load(&mut self, frame: &mut TrapFrame, ctx: &Aarch64ParkedContext) {
+            self.inner.load(frame, ctx);
+        }
+        fn publish_user_sp(&mut self, sp: carrick_guest_arch::UserVa) {
+            self.inner.publish_user_sp(sp);
+        }
+        fn set_translation(&mut self, ttbr0: u64, ttbr1: u64) {
+            self.inner.set_translation(ttbr0, ttbr1);
+        }
+        fn live_ttbr0(&self) -> Option<u64> {
+            self.inner.live_ttbr0()
+        }
+        fn invalidate_asid(&mut self, ttbr0: u64) {
+            self.inner.invalidate_asid(ttbr0);
+        }
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+        fn freq(&self) -> u64 {
+            self.inner.freq()
+        }
+        fn set_timer(&mut self, cval: Option<u64>) {
+            self.inner.set_timer(cval);
+        }
+        fn send_sgi(&mut self, sgi1r: u64) {
+            self.inner.send_sgi(sgi1r);
+        }
+        fn ack_irq(&mut self) -> u32 {
+            self.inner.ack_irq()
+        }
+        fn end_irq(&mut self, intid: u32) {
+            self.inner.end_irq(intid);
+        }
+        fn wait_for_interrupt(&mut self) {
+            self.inner.wait_for_interrupt();
+        }
+        fn spin(&mut self) {
+            self.inner.spin();
+        }
+        fn own_sgi_target(&self) -> u64 {
+            self.inner.own_sgi_target()
+        }
+    }
+
+    const SYS_SCHED_YIELD: usize = 124;
+    let w = World::new(LifecycleHatches::ON);
+    w.zone.enter_guest(SLOT);
+    let passes = carrick_sched_core::OwedPasses::new();
+    let runnable_sibling = w
+        .zone
+        .alloc_record(ThreadIdentity {
+            tid: u64::from(CHILD_TID),
+            generation: 99,
+            mm: MM,
+            serial: CHILD_SERIAL,
+            file_table: 5,
+            affinity: 1u64 << SLOT_IDX,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        w.zone
+            .requeue_preempted(SLOT, runnable_sibling, &passes)
+            .is_queued()
+    );
+    assert!(!w.zone.head_needs_host(SLOT));
+    assert_eq!(w.zone.slot(SLOT).current(), None);
+
+    let mut cpu = StealingCpu {
+        inner: w.cpu,
+        zone: &w.zone,
+        slot: SLOT,
+        steal_once: Some(runnable_sibling),
+    };
+    let mut frame = TrapFrame {
+        elr: CLONE_PC,
+        slot: SLOT_IDX as u64,
+        esr: 0x5600_0000,
+        ..TrapFrame::default()
+    };
+    frame.x[0] = 0xbaad_f00d_dead_beef;
+    frame.x[8] = SYS_SCHED_YIELD as u64;
+    let source = BornInZoneSource {
+        zone: &w.zone,
+        slot: SLOT,
+    };
+    let route = crate::dispatch::dispatch_syscall_with_native::<_, _, _, _, Aarch64ParkedContext>(
+        &mut frame,
+        &w.counters,
+        &w.tasks,
+        &[],
+        &[],
+        &[],
+        &[],
+        &InotifyNameCache::new(),
+        Some(Zone {
+            tables: &w.zone,
+            cpu: &mut cpu,
+            user: &HardwareUserWord,
+        }),
+        None,
+        Some(&*w.venue),
+        None,
+        Some(source),
+        None,
+        |_| core::ptr::null_mut(),
+    );
+    assert_eq!(
+        route,
+        CompletionRoute::Served,
+        "stolen-head race during host-loaded sched_yield must keep caller running, never InvalidCompletion"
+    );
+    assert_eq!(frame.x[0], 0);
+    assert_eq!(w.zone.slot(SLOT).current(), None);
+    assert_eq!(
+        w.zone.slot(SLOT).host_record(),
+        None,
+        "discarded fresh home record must not linger on SLOT"
+    );
+}
+
 #[test]
 fn clone_serves_libc_and_go_thread_flag_sets_and_queues_the_child() {
     for flags in [GLIBC_FLAGS, MUSL_FLAGS, GO_FLAGS] {
