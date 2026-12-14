@@ -677,7 +677,10 @@ fn drive(
             CarrierRunExit::Kick => run.exits.push("kick".to_owned()),
             CarrierRunExit::FaultDoorbellWord(first) => {
                 let record = lease
-                    .capture_fault_record(task, first)
+                    .capture_fault_record(
+                        carrick_x86_cpl0_host::carrier_cpu::StoppedSeat::Loaded(task),
+                        first,
+                    )
                     .map_err(|error| format!("fault record: {error}"))?;
                 return Err(format!("guest fault {record:?}"));
             }
