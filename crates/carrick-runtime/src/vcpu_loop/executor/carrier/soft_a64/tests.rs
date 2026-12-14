@@ -820,7 +820,7 @@ fn serial_host_soft_a64_loaded_signal_between_arm_and_entry_reaches_handler() {
                 armed: None,
                 loaded_pre_entry_hook: Some(hook),
             },
-            None,
+            None.into(),
             None,
         )
         .map(|(run, metrics, terminal)| (run.exit_code, run.stdout, metrics, terminal));
