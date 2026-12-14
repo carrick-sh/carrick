@@ -19,16 +19,83 @@
 //! zero pages on first touch, so resident memory follows what the test
 //! writes, and dropping the owner unmaps the whole range. On Linux it opts
 //! out of transparent huge pages, which would commit 2 MiB per touch.
+//!
+//! The mapping is shared-owned. [`ZeroedPages`] is its first owner, and
+//! [`ZeroedPages::retain_at`] hands a reader that knows only the base address
+//! a [`ZeroedPagesPin`], a second owner. The range is unmapped when the last
+//! owner drops, so a reader that pinned it can never touch an unmapped page
+//! because the fixture's owner went away first (carrick#4063).
 
 use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+/// The live mappings by base address. An entry is removed before its range
+/// is unmapped, so a base address never names a range that is gone.
+static MAPPINGS: Mutex<BTreeMap<usize, Weak<Mapping>>> = Mutex::new(BTreeMap::new());
+
+/// One anonymous mapping; unmapped when its last owner drops.
+struct Mapping {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the mapping is plain memory; it is not tied to the creating thread.
+unsafe impl Send for Mapping {}
+// SAFETY: shared access hands out only raw pointers; callers synchronize the
+// bytes they place there.
+unsafe impl Sync for Mapping {}
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let base = self.ptr.as_ptr() as usize;
+        // Withdraw the address before the range goes away. The strong count
+        // is already zero, so a concurrent `retain_at` could not upgrade this
+        // entry; removing it first also keeps a successor mapping that reuses
+        // the address from being unregistered by this drop.
+        MAPPINGS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&base);
+        // SAFETY: unmaps exactly the mapping this value owns, after its last
+        // owner (the `ZeroedPages` and every pin) dropped.
+        let unmapped = unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+        debug_assert_eq!(unmapped, 0);
+    }
+}
 
 /// An owned, page-aligned, zero-filled anonymous mapping.
 pub struct ZeroedPages {
-    ptr: NonNull<u8>,
-    len: usize,
+    mapping: Arc<Mapping>,
+}
+
+/// A reader's share of a [`ZeroedPages`] mapping.
+///
+/// It keeps the range mapped and grants no access to it: a reader that
+/// already addresses the range (through a published base address, say) holds
+/// one so the bytes stay mapped after the first owner drops.
+#[derive(Clone)]
+pub struct ZeroedPagesPin {
+    mapping: Arc<Mapping>,
+}
+
+impl ZeroedPagesPin {
+    /// The base address of the pinned range.
+    pub fn base(&self) -> usize {
+        self.mapping.ptr.as_ptr() as usize
+    }
+
+    /// The length of the pinned range in bytes.
+    pub fn len(&self) -> usize {
+        self.mapping.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
 }
 
 // SAFETY: the mapping is plain memory owned by this value; it is not tied to
@@ -69,36 +136,50 @@ impl ZeroedPages {
         unsafe {
             libc::madvise(mapped, len, libc::MADV_NOHUGEPAGE);
         }
-        Self {
+        let mapping = Arc::new(Mapping {
             // SAFETY: the assertion above rejects a null mapping.
             ptr: unsafe { NonNull::new_unchecked(mapped.cast()) },
             len,
-        }
+        });
+        // The address is free of any earlier entry: `Mapping::drop` removes
+        // its entry before it unmaps, and the host reuses an address only
+        // after that unmap.
+        let earlier = MAPPINGS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(mapped as usize, Arc::downgrade(&mapping));
+        debug_assert!(earlier.is_none(), "a live mapping already owns {mapped:p}");
+        Self { mapping }
+    }
+
+    /// Share ownership of the live mapping whose base address is `base`.
+    ///
+    /// `None` when no `ZeroedPages` mapping starts there, or when its last
+    /// owner already dropped. An interior address is refused: a pin stands
+    /// for the whole range a publisher named by its base.
+    pub fn retain_at(base: *const u8) -> Option<ZeroedPagesPin> {
+        let mapping = MAPPINGS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(base as usize))
+            .and_then(Weak::upgrade)?;
+        Some(ZeroedPagesPin { mapping })
     }
 
     pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
+        self.mapping.ptr.as_ptr()
     }
 
     pub fn as_non_null(&self) -> NonNull<u8> {
-        self.ptr
+        self.mapping.ptr
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.mapping.len
     }
 
     pub fn is_empty(&self) -> bool {
         false
-    }
-}
-
-impl Drop for ZeroedPages {
-    fn drop(&mut self) {
-        // SAFETY: unmaps exactly the mapping this value owns; no view
-        // outlives the owner.
-        let unmapped = unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
-        debug_assert_eq!(unmapped, 0);
     }
 }
 
@@ -184,6 +265,43 @@ mod tests {
         assert!(bytes.iter().all(|&b| b == 0));
         bytes[pages.len() - 1] = 7;
         assert_eq!(bytes[pages.len() - 1], 7);
+    }
+
+    /// A pin taken by base address keeps the bytes mapped and intact after
+    /// the first owner drops; the range goes away with the last pin.
+    #[test]
+    fn a_pin_keeps_the_range_mapped_after_its_first_owner_drops() {
+        let pages = ZeroedPages::new(1 << 16);
+        let base = pages.as_ptr();
+        // SAFETY: the range is this mapping's.
+        unsafe { base.add((1 << 16) - 1).write(0xA5) };
+        let pin = ZeroedPages::retain_at(base).expect("a live mapping is retained by its base");
+        assert_eq!((pin.base(), pin.len()), (base as usize, 1 << 16));
+        let second = pin.clone();
+        drop(pages);
+        // SAFETY: `pin` keeps the range mapped.
+        assert_eq!(unsafe { base.add((1 << 16) - 1).read() }, 0xA5);
+        drop(pin);
+        // SAFETY: `second` keeps the range mapped.
+        assert_eq!(unsafe { base.add((1 << 16) - 1).read() }, 0xA5);
+        // A late reader can still join the surviving owners.
+        assert!(ZeroedPages::retain_at(base).is_some());
+        drop(second);
+        // The last owner dropped: the address names no mapping.
+        assert!(ZeroedPages::retain_at(base).is_none());
+    }
+
+    #[test]
+    fn retain_refuses_an_interior_or_unknown_address() {
+        let pages = ZeroedPages::new(1 << 16);
+        let base = pages.as_ptr();
+        assert!(ZeroedPages::retain_at(base.wrapping_add(4096)).is_none());
+        assert!(ZeroedPages::retain_at(base.wrapping_sub(4096)).is_none());
+        let boxed = Box::new(0u8);
+        assert!(ZeroedPages::retain_at(&raw const *boxed).is_none());
+        assert!(ZeroedPages::retain_at(base).is_some());
+        drop(pages);
+        assert!(ZeroedPages::retain_at(base).is_none());
     }
 
     #[test]

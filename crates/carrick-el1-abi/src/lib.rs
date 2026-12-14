@@ -4252,6 +4252,76 @@ pub fn clear_el1_region_host_ptr_if(expected: usize) -> bool {
         .is_ok()
 }
 
+/// A host reader's share of the mapping behind the published EL1 region.
+///
+/// It grants no access; it keeps the region's bytes mapped while held.
+pub type El1RegionMappingPin = alloc::sync::Arc<dyn core::any::Any + Send + Sync>;
+
+/// One consistent reading of the published EL1 region for a host reader that
+/// keeps addressing it after the read (carrick#4063).
+pub struct El1RegionHostSample {
+    /// The published host address, or zero when no region is published.
+    pub ptr: usize,
+    /// Ownership of the mapping at `ptr`, when its publisher shares it. A
+    /// reader that keeps this alive may address the region after the
+    /// publisher withdrew it. `None` means the publisher keeps sole
+    /// ownership (a carrier's region lives as long as its VM) and the reader
+    /// relies on that publisher's own retirement order, as before.
+    pub mapping: Option<El1RegionMappingPin>,
+}
+
+/// Reads the published word together with the ownership its publisher
+/// shares, atomically with respect to that publisher's withdrawal.
+pub type El1RegionHostSampler = fn() -> El1RegionHostSample;
+
+static EL1_REGION_HOST_SAMPLER: core::sync::atomic::AtomicPtr<()> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the sampler of a publisher that shares ownership of the regions
+/// it publishes. One publisher kind per process installs one; installing the
+/// same sampler again is a no-op.
+///
+/// # Panics
+///
+/// When a different sampler is already installed: two publishers would each
+/// believe they order every withdrawal against every sample.
+pub fn install_el1_region_host_sampler(sampler: El1RegionHostSampler) {
+    let new = sampler as *mut ();
+    match EL1_REGION_HOST_SAMPLER.compare_exchange(
+        core::ptr::null_mut(),
+        new,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {}
+        Err(installed) => assert!(
+            core::ptr::fn_addr_eq(
+                // SAFETY: the only values stored are null and
+                // `El1RegionHostSampler` pointers, and this one is not null.
+                unsafe { core::mem::transmute::<*mut (), El1RegionHostSampler>(installed) },
+                sampler
+            ),
+            "a different EL1 region host sampler is already installed"
+        ),
+    }
+}
+
+/// Read the published EL1 region for a host reader that keeps addressing it:
+/// the address, and the mapping ownership its publisher shares, if any.
+pub fn sample_el1_region_host() -> El1RegionHostSample {
+    let installed = EL1_REGION_HOST_SAMPLER.load(Ordering::Acquire);
+    if installed.is_null() {
+        return El1RegionHostSample {
+            ptr: get_el1_region_host_ptr(),
+            mapping: None,
+        };
+    }
+    // SAFETY: the only non-null values stored are `El1RegionHostSampler`
+    // pointers (see `install_el1_region_host_sampler`).
+    let sampler = unsafe { core::mem::transmute::<*mut (), El1RegionHostSampler>(installed) };
+    sampler()
+}
+
 /// Shared aperture control word.
 #[repr(C, align(64))]
 pub struct ApertureControl {
@@ -4556,11 +4626,24 @@ pub fn frame_grant_residency_host() -> Option<&'static FrameGrantResidencyTable>
     if ptr == 0 {
         return None;
     }
-    // SAFETY: the EL1 region owner retains this mapping; the table contains
-    // only atomics and its layout is checked against the image hash.
-    Some(unsafe {
-        &*((ptr + EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize) as *const FrameGrantResidencyTable)
-    })
+    // SAFETY: the EL1 region owner retains this mapping.
+    Some(unsafe { frame_grant_residency_in(ptr) })
+}
+
+/// The residency table of the EL1 region mapped at `region_ptr`, for a host
+/// reader that sampled the address once and must not read the word again.
+///
+/// # Safety
+///
+/// `region_ptr` is the host address of a mapped EL1 region that stays mapped
+/// for as long as the returned reference is used.
+pub unsafe fn frame_grant_residency_in(region_ptr: usize) -> &'static FrameGrantResidencyTable {
+    // SAFETY: the caller retains the mapping; the table contains only
+    // atomics and its layout is checked against the image hash.
+    unsafe {
+        &*((region_ptr + EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+            as *const FrameGrantResidencyTable)
+    }
 }
 
 /// Host view of the retained external-signal ingress reservation. The region
