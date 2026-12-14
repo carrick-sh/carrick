@@ -3375,7 +3375,16 @@ pub(crate) struct RootDriverStop {
     pub(crate) armed: Option<(root_driver_fault::Stage, root_driver_fault::Exit)>,
     #[cfg(feature = "carrier-pool-test-control")]
     pub(crate) loaded_pre_entry_hook: Option<super::LoadedPreEntryHook<SoftA64Kick>>,
+    /// Where the driver leaves a weak handle on the run's dispatcher, so a
+    /// witness can read what the guest wrote before it chooses an entry.
+    #[cfg(feature = "carrier-pool-test-control")]
+    pub(crate) dispatcher_tap: Option<DispatcherTap>,
 }
+
+/// A witness's weak view of the soft root's dispatcher (test control only).
+#[cfg(feature = "carrier-pool-test-control")]
+pub(crate) type DispatcherTap =
+    Arc<std::sync::OnceLock<std::sync::Weak<Mutex<carrick_kernel::dispatch::SyscallDispatcher>>>>;
 
 /// A witness's stop of the root driver; nothing in a product build.
 macro_rules! root_driver_stage {
@@ -3613,6 +3622,10 @@ fn drive_root_pool<X: PoolExecutor>(
         asid_generation: mm.raw(),
     };
 
+    #[cfg(feature = "carrier-pool-test-control")]
+    if let Some(tap) = &stop.dispatcher_tap {
+        let _ = tap.set(Arc::downgrade(dispatcher));
+    }
     let shared = (
         SharedForwardHost::new(Arc::clone(dispatcher)),
         capabilities,
