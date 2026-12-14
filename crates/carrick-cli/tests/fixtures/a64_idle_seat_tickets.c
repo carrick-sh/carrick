@@ -9,9 +9,10 @@
  * the run's report shows the root's host wait. From then on the worker runs
  * on the idle seat, which holds no task lease. There it:
  *   - asks getrandom for entropy;
- *   - clones LEAVES threads one after another, each joined before the next,
- *     so the host-stocked birth pool runs dry and EL1 asks the carrier for
- *     thread stock from the idle seat;
+ *   - clones LEAVES threads that all stay alive, parked on one futex word,
+ *     until the last is born, so the host-stocked birth pool runs dry and
+ *     EL1 asks the carrier for thread stock from the idle seat; then wakes
+ *     and joins them all;
  *   - writes one byte into the root's pipe, which ends the root's wait.
  * The root then joins the worker and exits 0. No timing sleeps.
  *
@@ -134,7 +135,13 @@ static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
 static volatile u32 worker_tidword = 1;
 static volatile u32 leaf_tidwords[LEAVES];
 
+static volatile u32 leaves_released = 0;
+
 static __attribute__((noreturn, used)) void leaf_entry(void) {
+    /* Stay alive (holding this birth) until every leaf is born. */
+    while (__atomic_load_n(&leaves_released, __ATOMIC_ACQUIRE) == 0) {
+        (void)sys4(98, (u64)&leaves_released, 0, 0, 0); /* FUTEX_WAIT on 0 */
+    }
     exit_thread(0);
 }
 
@@ -172,6 +179,10 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         if (spawn_leaf(i) < 0) {
             exit_group(84);
         }
+    }
+    __atomic_store_n(&leaves_released, 1, __ATOMIC_RELEASE);
+    (void)sys3(98, (u64)&leaves_released, 1, LEAVES); /* FUTEX_WAKE */
+    for (int i = 0; i < LEAVES; i++) {
         if (join_tid(&leaf_tidwords[i]) != 0) {
             exit_group(85);
         }
