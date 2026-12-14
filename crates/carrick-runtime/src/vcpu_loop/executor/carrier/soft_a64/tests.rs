@@ -330,7 +330,7 @@ fn soft_a64_seat_refuses_a_task_it_does_not_hold() {
         ..
     } = bound(3633);
     let task = binding.task();
-    let kick = SoftA64Cpu::for_current_thread_kick();
+    let kick = <SoftA64Cpu>::for_current_thread_kick();
     let unloaded = seat
         .arm_loaded_kick(task, &kick)
         .err()
@@ -388,7 +388,7 @@ fn soft_a64_seat_refuses_an_entry_armed_on_another_cpu() {
     .expect("pc");
 
     let mut other = engine();
-    let kick = SoftA64Cpu::for_current_thread_kick();
+    let kick = <SoftA64Cpu>::for_current_thread_kick();
     let foreign = ArmedKick::arm(other.vcpu_mut(), &kick).expect("arm the other CPU");
     let stop = seat
         .run_loaded(task, &foreign)
@@ -1558,7 +1558,7 @@ fn native_owner_cancel(
     let (completed, _completions) = std::sync::mpsc::channel();
     let mut lane = Lane::<SoftA64Seat, SoftA64TaskBinding> {
         seat,
-        idle_kick: SoftA64Cpu::for_current_thread_kick(),
+        idle_kick: <SoftA64Cpu>::for_current_thread_kick(),
         idle_armed: None,
         completed,
         loaded_exits: Arc::default(),
