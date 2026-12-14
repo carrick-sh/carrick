@@ -348,4 +348,50 @@ mod tests {
         assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
         assert_eq!(stops.discharge(&SEAL, held).ok(), Some(FIRST));
     }
+
+    /// One load completes at most one parked crossing (#4049 review P0-3):
+    /// the loaded image goes back to the guest after one frame commit, so a
+    /// second receipt discharged onto it would overwrite that answer.
+    #[test]
+    fn a_load_discharges_one_receipt_then_refuses_without_change() {
+        let mut stops = StopIssuer::<TestLeaf>::new();
+        let first = stops.publish_stop(&SEAL).unwrap();
+        let stale = stops.issue(&SEAL, FIRST).expect("first issue");
+        let second = stops.publish_stop(&SEAL).unwrap();
+        let current = stops.issue(&SEAL, SECOND).expect("second issue");
+        stops.publish_load(&SEAL);
+        assert_eq!(stops.admits(&current), Ok(()));
+        assert_eq!(stops.discharge(&SEAL, current).ok(), Some(SECOND));
+
+        let spent = stops.admits(&stale).expect_err("one load, one discharge");
+        assert!(
+            spent.to_string().contains("already completed its crossing"),
+            "refused for the spent load: {spent}"
+        );
+        let (refusal, stale) = stops.discharge(&SEAL, stale).expect_err("spent load");
+        assert_eq!(refusal, spent);
+        // Twice: the refusal changed nothing.
+        assert_eq!(stops.admits(&stale), Err(spent));
+        assert_eq!(stops.issuable(), Err(IssueRefusal::NotStopped));
+        // The next stop of the loaded image is a stop like any other: the
+        // stale receipt is stale against it, and it issues its own receipt.
+        let third = stops.publish_stop(&SEAL).unwrap();
+        assert!(third > second);
+        assert_eq!(
+            stops.admits(&stale),
+            Err(DischargeRefusal::Stale {
+                receipt: first,
+                current: Some(third),
+            })
+        );
+        assert_eq!(stops.issuable(), Ok(third));
+        // A fresh load admits a retained receipt again.
+        stops.publish_load(&SEAL);
+        assert_eq!(stops.discharge(&SEAL, stale).ok(), Some(FIRST));
+        assert_eq!(
+            stops.issuable(),
+            Err(IssueRefusal::NotStopped),
+            "a load that discharged still holds no stop"
+        );
+    }
 }
