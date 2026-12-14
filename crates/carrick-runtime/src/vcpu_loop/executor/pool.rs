@@ -1299,8 +1299,18 @@ where
         )
     }
 
+    /// Start the pool with guest-idle pause/handoff hooks installed. Its one
+    /// caller outside this crate's tests is the x86 CPL0 pool's test control
+    /// (`prepare.rs`), so it is built only where that caller is.
     #[doc(hidden)]
-    #[cfg(any(test, feature = "carrier-pool-test-control"))]
+    #[cfg(any(
+        test,
+        all(
+            feature = "carrier-pool-test-control",
+            feature = "platform-linux",
+            target_arch = "x86_64"
+        )
+    ))]
     pub fn start_with_guest_idle_hooks(
         config: ExecutorPoolConfig,
         scheduler: Arc<Scheduler>,
