@@ -1383,6 +1383,13 @@
       "target_kind": "lib"
     },
     {
+      "path": "crates/carrick-aarch64/src/fork_crossing.rs",
+      "backend": "aarch64_shared",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
       "path": "crates/carrick-aarch64/src/frame_inventory.rs",
       "backend": "aarch64_shared",
       "role": "r4_owner_memory",
