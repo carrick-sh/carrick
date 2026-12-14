@@ -3468,6 +3468,56 @@ mod ipc_tests {
         assert_eq!(engine.written_registers, [(carrick_hal::Reg::X(3), 4999)]);
     }
 
+    /// #4000: the IPC step completes the original call at `svc #0` with
+    /// exactly its typed result. An errno and a high-bit value both reach
+    /// `x0` unchanged and the PC steps past the `svc`; no result becomes `0`
+    /// (the removed `_ => 0` arm). The decoder's errno window edges stay
+    /// exact: `-4095` is an errno, `-4096` a value.
+    #[test]
+    fn complete_ipc_el0_writes_the_typed_result_word_and_steps_past_svc() {
+        let GuestCpuState::Aarch64V1(cpu) =
+            crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x100)
+        else {
+            unreachable!();
+        };
+        let svc_pc = 0x0000_7f3a_c0de_1004;
+        let mut cpu = (*cpu).clone();
+        cpu.pc = svc_pc;
+        let state = GuestCpuState::Aarch64V1(std::sync::Arc::new(cpu));
+        let cases = [
+            (IpcCompletion::Errno(carrick_abi::LINUX_EAGAIN), -11_i64),
+            (IpcCompletion::Returned(0x1_0000_0006), 0x1_0000_0006),
+            (IpcCompletion::Errno(carrick_abi::LINUX_EPIPE), -32),
+        ];
+        for (completion, word) in cases {
+            let mut engine = super::super::tests::CrashCaptureTestEngine {
+                snapshot_cpu: Some(state.clone()),
+                ..Default::default()
+            };
+            assert_eq!(complete_ipc_el0(&mut engine, completion).unwrap(), word);
+            assert_eq!(
+                engine.written_registers,
+                [
+                    (carrick_hal::Reg::X(0), word as u64),
+                    (carrick_hal::Reg::Pc, svc_pc + 4),
+                ],
+                "{completion:?}"
+            );
+        }
+        assert_eq!(
+            IpcCompletion::from_guest_retval(-4095),
+            IpcCompletion::Errno(carrick_abi::LinuxErrno::new(4095))
+        );
+        assert_eq!(
+            IpcCompletion::from_guest_retval(-4096),
+            IpcCompletion::Returned(-4096)
+        );
+        assert_eq!(
+            IpcCompletion::from_guest_retval(0x1_0000_0006),
+            IpcCompletion::Returned(0x1_0000_0006)
+        );
+    }
+
     fn dispatcher_and_context() -> (
         SyscallDispatcher,
         carrick_kernel::kernel::KernelContext,
