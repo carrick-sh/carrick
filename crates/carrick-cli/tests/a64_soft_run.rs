@@ -504,6 +504,20 @@ fn soft_run_non_last_thread_raw_exit_leaves_its_siblings_running() {
     );
 }
 
+/// #4099: 24 live thread births. Every leaf parks on a gate until the root
+/// opens it, so the births drain the host-stocked pool and a clone asks the
+/// carrier for thread stock. The root then joins every leaf: stdout `S`,
+/// exit 42, as on Linux. The fixture's header names its 91..94 exits.
+#[test]
+fn soft_run_live_thread_births_restock_the_pool() {
+    assert_thread_fixture(
+        "a64_live_thread_births.c",
+        "live_births",
+        b"S\n",
+        "24 live soft A64 thread births did not all run and join",
+    );
+}
+
 /// #3901: `exit_group` ends the process beside a worker that spins in user
 /// code and never parks: stdout `G`, exit 42. Exit 91 on main (the thread
 /// `clone` is refused).
