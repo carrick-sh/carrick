@@ -71,7 +71,7 @@ static volatile u32 leaf_tidwords[LEAVES] = { 1 };
 static volatile u32 gate;
 
 /* Name a failed call on stdout before its exit: "E" and its errno in
- * three digits, so a stalled exit still reports why it began. */
+ * three digits. */
 static void report_errno(i64 r) {
     u64 e = (u64)(-r);
     char line[5] = { 'E', (char)('0' + (e / 100) % 10), (char)('0' + (e / 10) % 10),
@@ -86,7 +86,9 @@ static __attribute__((noreturn, used)) void leaf_entry(void) {
         i64 r = sys4(98, (u64)&gate, 128, 0, (u64)&bound);
         if (r != 0 && r != -11 && r != -4) {
             report_errno(r);
-            exit_group(92);
+            /* Status 92; the errno rides above the status byte, so a
+             * stalled exit's record (its x0) still names it. */
+            exit_group(92 + 256 * (int)(-r));
         }
     }
     exit_thread(0);
