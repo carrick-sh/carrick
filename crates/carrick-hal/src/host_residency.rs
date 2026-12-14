@@ -343,6 +343,33 @@ mod tests {
 
     static TEST_REGION_LOCK: Mutex<()> = Mutex::new(());
 
+    /// Reproduce the terminal reader outliving a concurrent fixture (#4063).
+    #[test]
+    fn terminal_retirement_retains_the_withdrawn_fixture_mapping() {
+        let _guard = TEST_REGION_LOCK.lock();
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
+        let region = TestEl1Region::zeroed();
+        let publication = lease.publish_el1_region(region.as_ptr());
+        let (entered, active) = std::sync::mpsc::channel();
+        let (release, withdrawn) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(move || {
+                with_host_residency(|table| {
+                    entered.send(()).unwrap();
+                    withdrawn.recv().unwrap();
+                    assert!(table.retire_overlapping(0x9182_7364, 0, u64::MAX));
+                })
+                .expect("published fixture");
+            });
+            active.recv().unwrap();
+            drop(publication);
+            drop(region);
+            assert!(current_host_residency().is_none());
+            release.send(()).unwrap();
+            reader.join().unwrap();
+        });
+    }
+
     #[test]
     fn host_residency_resolves_bootstrap_and_dynamic_aliases_for_reconciliation_and_retirement() {
         let _guard = TEST_REGION_LOCK.lock();
