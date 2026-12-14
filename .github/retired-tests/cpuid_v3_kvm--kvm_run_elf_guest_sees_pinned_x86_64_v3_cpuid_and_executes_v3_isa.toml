@@ -1,0 +1,4 @@
+test = "cpuid_v3_kvm::kvm_run_elf_guest_sees_pinned_x86_64_v3_cpuid_and_executes_v3_isa"
+reason = "#4077: the standalone carrick-vmm-kvm run-elf path it drove (run_elf_kvm_x86 over X86EngineCore<KvmVmm>) is retired. Its CPUID-leaf, XGETBV and v3 ISA assertions already run on both vCPUs of the Cpl0Carrier case; its one extra witness, MOVBE, moved there too."
+replaced_by = "cpuid_v3_kvm::kvm_cpl0_guest_sees_pinned_x86_64_v3_profile"
+pr = 4079
