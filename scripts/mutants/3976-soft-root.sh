@@ -19,7 +19,7 @@ if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
         test -n "$elf"
         export CARRICK_A64_ELF="$PWD/$elf"
     fi
-    LOG_DIR="$logs/odd" RUNS=10 M1_RUNS=1 bash scripts/mutants/3728-soft-a64-sigterm-odd-window.sh
+    LOG_DIR="$logs/odd" CHECK_EL0_SPIN=1 RUNS=10 M1_RUNS=1 bash scripts/mutants/3728-soft-a64-sigterm-odd-window.sh
     host+=(--release)
 fi
 
