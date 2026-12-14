@@ -1015,7 +1015,10 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
         ),
     );
     let (ok, _out, err) = f.xtask(&["executor-census", "--check", "--base", &mid]);
-    assert!(!ok, "a service_stop entry beside the per-seat entries must fail");
+    assert!(
+        !ok,
+        "a service_stop entry beside the per-seat entries must fail"
+    );
     assert!(
         err.contains("service_loop_entry x86_cpl0: 2 -> 3"),
         "stderr: {err}"
