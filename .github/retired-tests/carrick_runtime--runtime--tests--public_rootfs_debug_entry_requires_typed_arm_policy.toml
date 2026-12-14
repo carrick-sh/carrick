@@ -1,0 +1,3 @@
+test = "carrick_runtime::runtime::tests::public_rootfs_debug_entry_requires_typed_arm_policy"
+reason = "#4087: replaced by the strictly stronger carrick_runtime::runtime::tests::rootfs_debug_entry_requires_typed_arm_policy_and_carrier_lease. It pinned the signature of runtime::run_rootfs_elf_with_hvf_args_and_dispatcher_debug, a public wrapper no crate called, deleted with the other lease-less HVF run wrappers. The replacement pins the same typed ArmRingFirst on the production rootfs entry (run_rootfs_elf_with_hvf_args_and_dispatcher_debug_on, fs-memory gated like that entry) and also pins its required CarrierLease."
+pr = 4088
