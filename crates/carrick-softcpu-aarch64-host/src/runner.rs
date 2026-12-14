@@ -2323,7 +2323,7 @@ where
 }
 
 /// After the entry's host signals were published: when the native signal
-/// owner has a queued signal, enter EL1's signal checkpoint, or owe it to the
+/// owner has signal work, enter EL1's signal checkpoint, or owe it to the
 /// EL0 boundary a pending syscall return reaches (#3368).
 pub fn soft_native_signal_checkpoint<X>(
     engine: &mut SoftAarch64Engine<X>,
@@ -2333,9 +2333,17 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    if pre_ctx.thread().control_slot().native_signal_owner()
-        && carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty())
-    {
+    let thread = pre_ctx.thread();
+    let control = thread.control_slot();
+    if !control.native_signal_owner() {
+        return Ok(());
+    }
+    // EL1 can drain ingress and then defer delivery for host work. Once
+    // that work settles, the exact member's pending projection still owes
+    // the checkpoint, even if EL0 never issues another syscall (#4061).
+    let ingress = carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty());
+    let pending = carrick_abi::SigSet::from_raw(control.pending().load().0);
+    if ingress || !pending.difference(thread.blocked_mask()).is_empty() {
         let returning = engine
             .vcpu()
             .pending_syscall_return()
