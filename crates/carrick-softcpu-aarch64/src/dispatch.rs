@@ -857,11 +857,15 @@ impl<M: GuestMemory> MeasuredMemory<'_, M> {
     }
 
     fn mark_code_page_and_flush_inline_write(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+        let already_code = self.inner.code_generation(frame).is_some();
         let generation = self.inner.mark_code_page(frame);
-        if generation.is_some() {
-            // A frame just became (or is confirmed) code-tracked: drop any
-            // previously installed writable inline entry so stores to it go
-            // through `GuestMemory::write` and trigger code invalidation.
+        if !already_code && generation.is_some() {
+            // A frame just transitioned to code-tracked: drop any previously
+            // installed writable inline entry so stores to it go through
+            // `GuestMemory::write` and trigger code invalidation. Already-tracked
+            // frames are already refused by `inline_ram_page(..., true)`, so
+            // translating another cold block on the same code page must not
+            // discard unrelated writable inline entries.
             self.inline_write.flush();
         }
         generation
@@ -2147,6 +2151,9 @@ mod tests {
             fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> {
                 Ok(())
             }
+            fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+                (frame == self.rw_frame && self.code_marked).then_some(CodeGeneration(1))
+            }
             fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
                 if frame == self.rw_frame {
                     self.code_marked = true;
@@ -2254,10 +2261,26 @@ mod tests {
             let bm_uncached = mm.inline_ram(&cpu, false, &monitor);
             assert!(bm_uncached.read_tlb.is_some());
             assert!(bm_uncached.write_tlb.is_none());
-            // Negative witness 3: mark_code_page flushes inline write plane and refuses future writes.
+            // Negative witness 3: first mark_code_page (non-code -> code) flushes
+            // inline write plane and refuses future writes to that frame.
             assert!(mm.mark_code_page_and_flush_inline_write(rw_frame).is_some());
             assert!(mm.inline_write.is_empty());
             assert_eq!(mm.inner.inline_ram_page(rw_frame, true), None);
+            // Positive witness 3b: re-marking an already-tracked code frame (e.g.
+            // translating another cold block on the same code page) must NOT flush
+            // unrelated writable entries in inline_write.
+            let data_buf = [0x33u8; CODE_PAGE_BYTES as usize];
+            let data_va = GuestVa::new(0x30000);
+            mm.inline_write
+                .install(data_va, HostVa::new(data_buf.as_ptr() as usize));
+            assert!(mm.mark_code_page_and_flush_inline_write(rw_frame).is_some());
+            assert!(
+                mm.inline_write
+                    .plane
+                    .entry(SoftTlb::index_for(data_va))
+                    .is_valid(),
+                "already-tracked code page must not flush unrelated writable inline entries"
+            );
             // Negative witness 4: regime change (EL1 -> EL0) flushes both planes.
             cpu.pstate.el = ExceptionLevel::El0;
             let bm_el0 = mm.inline_ram(&cpu, true, &monitor);

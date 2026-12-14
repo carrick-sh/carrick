@@ -99,9 +99,9 @@ restore
 
 # M5: omit inline_write.flush() on mark_code_page_and_flush_inline_write.
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-    "            // through \`GuestMemory::write\` and trigger code invalidation.
+    "            // discard unrelated writable inline entries.
             self.inline_write.flush();" \
-    "            // through \`GuestMemory::write\` and trigger code invalidation.
+    "            // discard unrelated writable inline entries.
             // mutated: omit inline_write.flush()"
 expect_killed M5_mark_code_page_flush_unit \
     "assertion failed: mm.inline_write.is_empty()" \
@@ -110,6 +110,20 @@ if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
     expect_killed M5_mark_code_page_flush_arm64 \
         "marking_code_revokes_the_inline_store_loan" \
         cargo test --locked -p carrick-softcpu-aarch64-host --test boot_probe -- --exact marking_code_revokes_the_inline_store_loan
+fi
+restore
+
+# M5b: flush inline_write even when frame was already code-tracked.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "        if !already_code && generation.is_some() {" \
+    "        if generation.is_some() {"
+expect_killed M5b_already_code_spurious_flush_unit \
+    "already-tracked code page must not flush unrelated writable inline entries" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M5b_already_code_spurious_flush_arm64 \
+        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
 fi
 restore
 
