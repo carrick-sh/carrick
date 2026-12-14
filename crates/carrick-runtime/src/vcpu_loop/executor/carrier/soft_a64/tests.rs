@@ -2722,3 +2722,47 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
     scheduler.settle_exited(running).unwrap();
     scheduler.unregister_executor(&executor).unwrap();
 }
+
+/// #4073 review P0-2 (S4, S6): the idle seat's ticket branches, through the
+/// production root driver. The fixture's worker pins itself to CPU 1, the
+/// idle vCPU, so its host crossing (a stdout write, then getrandom) stops
+/// the idle seat, which holds no task lease and hands the ticket back to
+/// the pool (`ServicedStop::Service`, S4). It then clones and joins 24
+/// threads one after another from that seat, so the host-stocked birth pool
+/// runs dry and EL1's thread-stock ticket is served by the idle seat's
+/// `finish_service` branch (S6). Linux exits 0; any refused arm ends the run
+/// with a carrier error instead.
+#[test]
+fn soft_a64_idle_seat_serves_a_pinned_workers_tickets() {
+    use super::super::forward::{GuestExitStatus, GuestTerminal};
+    use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
+
+    let rootfs = tempfile::tempdir().expect("create the idle-seat fixture rootfs");
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../carrick-cli/tests/fixtures/a64_idle_seat_tickets.c");
+    let binary = rootfs.path().join("idle_seat_tickets");
+    let compile = carrick_test_support::static_fixture_cc_command(&source, &binary)
+        .output()
+        .expect("compile the idle-seat fixture");
+    assert!(
+        compile.status.success(),
+        "idle-seat fixture compilation failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let elf = std::fs::read(&binary).expect("read the idle-seat fixture ELF");
+    let el1 = std::env::var_os("CARRICK_A64_ELF")
+        .map(|path| std::fs::read(path).expect("read the production EL1 image"));
+    let mut config = SoftSingleProcessConfig::new(&elf, "/idle_seat_tickets");
+    config.rootfs_dir = Some(rootfs.path());
+    config.el1_elf_override = el1.as_deref();
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let (_run, _metrics, terminal) =
+        super::execute_root(&config, super::RootDriverStop::default(), None.into(), None)
+            .expect("run the pinned worker's root through the production driver");
+    assert_eq!(
+        terminal,
+        GuestTerminal::Exited(GuestExitStatus::from_linux_code(0)),
+        "the worker pinned to the idle vCPU must have its tickets served (81..87 name the failed step)"
+    );
+}
