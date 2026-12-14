@@ -110,6 +110,10 @@ struct HostResidencySnapshot {
     region_ptr: usize,
     table: &'static FrameGrantResidencyTable,
     resolved: Box<ResolvedResidencyTable<DynamicResidencyPin>>,
+    /// The publisher's share of the mapping `table` and the bootstrap
+    /// segments of `resolved` point into, when it shares one. Declared last:
+    /// it drops after every pointer into the region (carrick#4063).
+    _region_mapping: Option<carrick_el1_abi::El1RegionMappingPin>,
 }
 
 static HOST_RESIDENCY_CACHE: Mutex<Option<Arc<HostResidencySnapshot>>> = Mutex::new(None);
@@ -247,11 +251,20 @@ impl Drop for HostResidencyRetirement {
 /// bootstrap and dynamic extension segment. An unchanged extension count hits
 /// the cached snapshot with zero resolution or allocation work.
 pub fn current_host_residency() -> Option<HostResidencyView> {
-    let region_ptr = carrick_el1_abi::get_el1_region_host_ptr();
+    // One reading of the publication: the address, and the publisher's share
+    // of its mapping. Everything below addresses the region through this
+    // reading, so a concurrent withdrawal cannot unmap it underneath.
+    let carrick_el1_abi::El1RegionHostSample {
+        ptr: region_ptr,
+        mapping: region_mapping,
+    } = carrick_el1_abi::sample_el1_region_host();
     if region_ptr == 0 {
         return None;
     }
-    let table = carrick_el1_abi::frame_grant_residency_host()?;
+    // SAFETY: `region_ptr` was published when sampled, and `region_mapping`
+    // (or, for a publisher that shares none, its own retirement order) keeps
+    // the region mapped.
+    let table = unsafe { carrick_el1_abi::frame_grant_residency_in(region_ptr) };
     let extensions = table.extension_count();
     {
         let cache = HOST_RESIDENCY_CACHE.lock();
@@ -293,6 +306,7 @@ pub fn current_host_residency() -> Option<HostResidencyView> {
         region_ptr,
         table,
         resolved,
+        _region_mapping: region_mapping,
     });
     let mut cache = HOST_RESIDENCY_CACHE.lock();
     if let Some(existing) = cache.as_ref()
@@ -409,6 +423,13 @@ mod tests {
             release.send(()).unwrap();
             reader.join().unwrap();
         });
+        // The last reader is gone; the snapshot cache may still hold the
+        // mapping, and clearing it for that region lets the range go.
+        clear_host_residency_resolver(region_base);
+        assert!(
+            carrick_test_support::ZeroedPages::retain_at(region_base as *const u8).is_none(),
+            "the mapping outlived its last reader"
+        );
     }
 
     #[test]
