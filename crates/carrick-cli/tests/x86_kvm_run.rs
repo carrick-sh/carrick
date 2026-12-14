@@ -712,6 +712,22 @@ fn mounted_static_musl_hello_matches_its_oracle_through_shared_kernel() {
             )
         });
     let json: serde_json::Value = serde_json::from_slice(envelope).expect("run JSON receipt");
+    // The whole stdout byte stream, as the deleted M2 test compared it: the
+    // oracle, then exactly the receipt `carrick run --json` prints
+    // (`println!("{}", serde_json::to_string_pretty(..))`). `from_slice`
+    // alone skips leading whitespace, so a stray guest byte such as an extra
+    // newline between the oracle and the receipt would otherwise pass.
+    let receipt = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json).expect("re-encode the run receipt")
+    );
+    let expected = [oracle.as_slice(), receipt.as_bytes()].concat();
+    assert_eq!(
+        run.stdout,
+        expected,
+        "stdout must be exactly the oracle followed by the receipt; got {:?}",
+        String::from_utf8_lossy(&run.stdout)
+    );
     let witness = &json["report"]["execution_witness"];
     assert_eq!(witness["backend"], expected_backend_label(), "{witness}");
     assert!(
