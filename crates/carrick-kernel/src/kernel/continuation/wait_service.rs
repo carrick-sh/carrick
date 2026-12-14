@@ -494,6 +494,11 @@ pub struct CarrierWaitServiceInner {
     reactor_cycle_visits: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     fail_next_enroll: AtomicBool,
+    /// Test schedule: the next enrolment first meets a production
+    /// cancellation of its own registration, as one landing inside the seat
+    /// handoff window does.
+    #[cfg(any(test, feature = "test-support"))]
+    cancel_next_enroll: Mutex<Option<CancellationCause>>,
     #[cfg(test)]
     /// Test observer for "a poll cycle completed", paired with the
     /// `reactor_poll_calls` value when it was installed so a cycle that had
@@ -606,6 +611,16 @@ impl CarrierWaitServiceInner {
         ) {
             entry.subscriptions.push(subscription);
         }
+    }
+
+    /// Whether `token`'s registration is bound but not yet enrolled: the
+    /// window between a seat handoff's release and its enrolment.
+    pub(super) fn enrolment_pending(&self, token: ContinuationWakeToken) -> bool {
+        self.state
+            .lock()
+            .entries
+            .get(&token.continuation)
+            .is_some_and(|entry| entry.token == token && !entry.enrolment_complete)
     }
 
     pub(super) fn complete_enrolment(
@@ -1391,6 +1406,8 @@ impl CarrierWaitService {
             reactor_cycle_visits: AtomicU64::new(0),
             #[cfg(any(test, feature = "test-support"))]
             fail_next_enroll: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            cancel_next_enroll: Mutex::new(None),
             #[cfg(test)]
             reactor_poll_observer: Mutex::new(None),
             #[cfg(test)]
@@ -1507,6 +1524,10 @@ impl CarrierWaitService {
         if self.inner.fail_next_enroll.swap(false, Ordering::AcqRel) {
             return Err(WaitServiceError::StaleRegistration);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(cause) = self.inner.cancel_next_enroll.lock().take() {
+            self.inner.cancel_exact(registration.token, cause);
+        }
         if registration.enrolled
             || !Weak::ptr_eq(&registration.service, &Arc::downgrade(&self.inner))
         {
@@ -1602,6 +1623,14 @@ impl CarrierWaitService {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    /// Cancel the next enrolment's own registration with `cause`, through
+    /// the production cancellation, immediately before it enrols: the
+    /// deterministic form of a cancellation inside the seat handoff window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn cancel_next_enroll_for_test(&self, cause: CancellationCause) {
+        *self.inner.cancel_next_enroll.lock() = Some(cause);
+    }
+
     pub fn fail_next_enroll_for_test(&self) {
         self.inner.fail_next_enroll.store(true, Ordering::Release);
     }

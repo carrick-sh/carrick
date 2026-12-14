@@ -1997,14 +1997,77 @@ fn second_wake_during_handoff_cannot_queue_the_unenrolled_runnable_successor() {
     );
     release.wait();
     settle.join().expect("settler").expect("enrolled handoff");
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+        "the enrolled successor holds its ready event before it is claimed",
+    );
+    assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");
     let claim = fixture
         .scheduler
         .take(&fixture.executor)
         .expect("the enrolled successor is claimable");
     assert_eq!(claim.thread_key(), root);
+    assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
+    fixture
+        .scheduler
+        .settle_exited(claim)
+        .expect("release root");
+}
+
+/// #4026 review P0-1, the control arm: a control wake inside the handoff
+/// window latches its quantum but does not queue the unenrolled Runnable
+/// successor. The settlement publishes it after enrolment, and that one claim
+/// carries the quantum.
+#[test]
+fn control_wake_during_handoff_latches_its_quantum_without_queueing_the_unenrolled_successor() {
+    let fixture = race_fixture(15_159);
+    let token = fixture.registration.wake_token();
+    let root = fixture.context.thread().key();
+    fixture
+        .scheduler
+        .begin_switch_out(&fixture.running)
+        .expect("switch out");
+    fixture.scheduler.wake(root).expect("latched wake");
+    let at_clear = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    fixture
+        .scheduler
+        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+    let scheduler = Arc::clone(&fixture.scheduler);
+    let settle = thread::spawn(move || {
+        scheduler.settle_blocked_continuation(
+            fixture.running,
+            fixture.continuation,
+            fixture.registration,
+        )
+    });
+    at_clear.wait();
+    assert!(!fixture.service.inner.state.lock().entries[&token.continuation()].enrolment_complete);
+    fixture
+        .scheduler
+        .wake_control(root)
+        .expect("control wake inside the handoff window");
+    assert!(
+        fixture.context.thread().control_quantum_pending_for_test(),
+        "the control quantum is latched"
+    );
     assert_eq!(
-        fixture.context.thread().blocked_ready_event_for_test(),
-        Ok(ContinuationEvent::Ready),
+        fixture.scheduler.queued_len(),
+        0,
+        "the successor is published by its settlement, after enrolment"
+    );
+    release.wait();
+    settle.join().expect("settler").expect("enrolled handoff");
+    assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");
+    let claim = fixture
+        .scheduler
+        .take(&fixture.executor)
+        .expect("the enrolled successor is claimable");
+    assert_eq!(claim.thread_key(), root);
+    assert!(
+        fixture.context.thread().control_quantum_pending_for_test(),
+        "the one claim carries the latched quantum"
     );
     assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
     fixture
@@ -2043,15 +2106,16 @@ fn close_with_a_latched_wake_keeps_the_queue_open_until_the_successor_is_publish
         1,
         "the successor has its row"
     );
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+        "the published successor is enrolled and holds its ready event",
+    );
     let claim = fixture
         .scheduler
         .take(&fixture.executor)
         .expect("the successor is claimable while the queue drains");
     assert_eq!(claim.thread_key(), root);
-    assert_eq!(
-        fixture.context.thread().blocked_ready_event_for_test(),
-        Ok(ContinuationEvent::Ready),
-    );
     fixture
         .scheduler
         .settle_exited(claim)
@@ -2092,7 +2156,7 @@ fn deferred_step_is_dropped_unrun_when_the_registration_is_cancelled_during_hand
             fixture.running,
             fixture.continuation,
             fixture.registration,
-            move || {
+            move |_enrolled| {
                 let _captured = &captured;
                 step_ran.fetch_add(1, Ordering::SeqCst);
                 Ok::<(), core::convert::Infallible>(())
@@ -2188,7 +2252,7 @@ fn deferred_step_is_dropped_unrun_when_the_target_was_reaped() {
             fixture.running,
             fixture.continuation,
             fixture.registration,
-            move || {
+            move |_enrolled| {
                 step_ran.fetch_add(1, Ordering::SeqCst);
                 Ok::<(), core::convert::Infallible>(())
             },

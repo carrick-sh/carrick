@@ -1324,6 +1324,11 @@ impl Thread {
     /// the only evidence available. See
     /// [`BlockedContinuation::diagnostic`](crate::kernel::continuation::BlockedContinuation::diagnostic).
     #[cfg(test)]
+    pub(crate) fn control_quantum_pending_for_test(&self) -> bool {
+        self.execution.lock().control_quantum.is_some()
+    }
+
+    #[cfg(test)]
     pub(crate) fn blocked_ready_event_for_test(
         &self,
     ) -> Result<
@@ -1628,6 +1633,13 @@ impl Thread {
                         continuation.publish_ready_event(
                             crate::kernel::continuation::ContinuationEvent::Ready,
                         );
+                        // Publish first, then ask: a registration still in
+                        // its seat handoff keeps the event latched and its
+                        // enrolment owner wakes this exact thread. Only the
+                        // registration owner's grant makes it claimable.
+                        if continuation.enrolled_publication().is_none() {
+                            return Ok(ThreadSchedulerAction::None);
+                        }
                     }
                     self.retire_affinity_residency(execution);
                     execution.state = ThreadExecutionState::Runnable { generation };
@@ -1640,6 +1652,16 @@ impl Thread {
                 }
             }
             ThreadExecutionState::Runnable { generation } => {
+                // A successor settled Runnable inside a seat handoff is
+                // published by that settlement, after its enrolment: a wake
+                // in between queues nothing.
+                if execution
+                    .blocked_continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.enrolled_publication().is_none())
+                {
+                    return Ok(ThreadSchedulerAction::None);
+                }
                 if execution.control_quantum.is_some()
                     && let Some(continuation) = execution.blocked_continuation.as_ref()
                     && continuation.accepts_scheduler_wake_now()
@@ -1799,6 +1821,12 @@ impl Thread {
                         continuation.publish_ready_event(
                             crate::kernel::continuation::ContinuationEvent::Ready,
                         );
+                        // The host owns the record now and the event is
+                        // latched: a registration still in its seat handoff
+                        // is woken by its enrolment owner.
+                        if continuation.enrolled_publication().is_none() {
+                            return Ok(ThreadSchedulerAction::None);
+                        }
                     }
                     self.retire_affinity_residency(&mut execution);
                     execution.state = ThreadExecutionState::Runnable { generation };
@@ -1855,6 +1883,18 @@ impl Thread {
                     generation,
                     closing_authorized: true,
                 }
+            }
+            // The control quantum is latched above. A successor settled
+            // Runnable inside a seat handoff is published by that
+            // settlement after its enrolment, and its claimant runs the
+            // quantum: queue nothing in between.
+            ThreadExecutionState::Runnable { .. }
+                if execution
+                    .blocked_continuation
+                    .as_ref()
+                    .is_some_and(|continuation| continuation.enrolled_publication().is_none()) =>
+            {
+                ThreadSchedulerAction::None
             }
             ThreadExecutionState::Runnable { generation } => ThreadSchedulerAction::Queue {
                 key: self.key,
