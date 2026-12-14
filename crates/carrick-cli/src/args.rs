@@ -462,8 +462,8 @@ pub(crate) enum Commands {
         #[arg(long)]
         find_text: Option<String>,
     },
-    /// `run-elf` drives a freestanding ELF straight through the HVF run loop
-    /// (`run_static_elf_with_hvf_…`), macOS-only.
+    /// `run-elf` runs a freestanding host ELF on the HVF carrier, through the
+    /// same leased run path as `run`, macOS-only.
     #[cfg(feature = "platform-macos")]
     RunElf {
         #[clap(flatten)]
