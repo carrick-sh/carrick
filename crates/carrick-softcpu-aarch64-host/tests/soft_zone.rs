@@ -1913,6 +1913,7 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
 
     let _carrier_lock = lock_soft_carrier_test();
     const NR_WRITE: u16 = 64;
+    const NR_GETTID: u16 = 178;
     const H_BYTE_OFFSET: u64 = 0x110;
     const HANDLER_WORD: usize = 0x800 / 4;
 
@@ -1946,12 +1947,18 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
     assert!(code.len() <= HANDLER_WORD);
     code.resize(HANDLER_WORD, A64_NOP);
 
-    // Handler: write(1, "H", 1) so the carrier observes two PreEntry boundaries
-    // inside the handler (first from syscall completion -> HVC #4 kick to EL0,
-    // second resuming directly at EL0 with pending_host_work armed), then store
-    // x0 into CAUGHT_OFFSET and `ret` into the kernel sigreturn trampoline.
+    // Handler: write(1, "H", 1), record caught signum, then call `gettid()`
+    // as the final syscall before `ret` to the kernel sigreturn trampoline.
+    // `gettid()` completes in ring via `ServedBoundary::Completed` (`HVC #2`),
+    // so gating the `PreEntry` hook on `served[NR_GETTID] >= 1` guarantees no
+    // intervening syscall runs before `rt_sigreturn` (139):
+    // - Phase 0 -> 1: PreEntry returning from `gettid()` marks pending_host_work,
+    //   making `SignalCheck` bounce through `HVC #4` to EL0.
+    // - Phase 1 -> 2: PreEntry resuming directly at EL0 right before
+    //   `mov x30, x20; ret` marks pending_host_work so `rt_sigreturn` traps
+    //   into EL1 with host work owed.
     code.push(mov(19, 0));
-    code.push(mov(20, 30)); // save LR (0x30_0000_0000) across write SVC
+    code.push(mov(20, 30)); // save LR (0x30_0000_0000) across handler SVCs
     code.push(movz(0, 1, 0));
     code.extend(mov32(1, DATA_VA + H_BYTE_OFFSET));
     code.push(movz(2, 1, 0));
@@ -1959,6 +1966,8 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
     code.push(A64_SVC_0);
     code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
     code.push(str_imm(19, 9, 0));
+    code.push(movz(8, NR_GETTID, 0));
+    code.push(A64_SVC_0);
     code.push(mov(30, 20));
     code.push(A64_RET);
 
@@ -1967,8 +1976,8 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
     let mut config = SoftSingleProcessConfig::new(&elf, "/rt-sigreturn-owed-work");
     config.el1_elf_override = Some(&el1);
 
-    let kill_counters = Arc::new(Mutex::new(None));
-    let kill_counters_in_setup = Arc::clone(&kill_counters);
+    let el1_counters = Arc::new(Mutex::new(None));
+    let el1_counters_in_setup = Arc::clone(&el1_counters);
     let arm_phase = Arc::new(AtomicUsize::new(0));
     let arm_phase_in_hook = Arc::clone(&arm_phase);
 
@@ -1981,28 +1990,24 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
                     .vm()
                     .retained_metadata()
                     .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
-                *kill_counters_in_setup.lock().unwrap() = Some(retained);
+                *el1_counters_in_setup.lock().unwrap() = Some(retained);
                 Ok(())
             },
         )
         .with_signal_hook(move |site, _ctx, publish| {
             publish()?;
             if site == SoftSignalPublishSite::PreEntry {
-                let kill_served = kill_counters
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|retained| {
-                        retained.el1_counters().served[usize::from(NR_KILL)].load(Ordering::Acquire)
-                            >= 1
-                    });
-                if kill_served {
-                    // Phase 0 -> 1: PreEntry returning from write(1, "H", 1) in
-                    // the handler; marking pending_host_work makes SignalCheck
-                    // bounce through HVC #4 to EL0.
-                    // Phase 1 -> 2: PreEntry resuming directly at EL0 right before
-                    // `ret` to `0x30_0000_0000`; marking pending_host_work here
-                    // guarantees `rt_sigreturn` enters EL1 with host work owed.
+                let handler_gettid_served =
+                    el1_counters
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|retained| {
+                            retained.el1_counters().served[usize::from(NR_GETTID)]
+                                .load(Ordering::Acquire)
+                                >= 1
+                        });
+                if handler_gettid_served {
                     let phase = arm_phase_in_hook.load(Ordering::Acquire);
                     if phase < 2 {
                         arm_phase_in_hook.store(phase + 1, Ordering::Release);
@@ -2033,6 +2038,11 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
         run.counted_enosys,
         Vec::new(),
         "rt_sigreturn must never be refused with counted ENOSYS"
+    );
+    assert!(
+        run.reply_census.ring_completed >= 5,
+        "rt_sigaction, getpid, kill, handler gettid, and rewound rt_sigreturn must all settle via ring_completed: {:?}",
+        run.reply_census
     );
     assert_eq!(run.stdout, b"H");
     assert_eq!(run.exit_code, 0);
