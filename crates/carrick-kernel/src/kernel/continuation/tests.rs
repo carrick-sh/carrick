@@ -2021,59 +2021,84 @@ fn second_wake_during_handoff_cannot_queue_the_unenrolled_runnable_successor() {
 /// carries the quantum.
 #[test]
 fn control_wake_during_handoff_latches_its_quantum_without_queueing_the_unenrolled_successor() {
-    let fixture = race_fixture(15_159);
-    let token = fixture.registration.wake_token();
-    let root = fixture.context.thread().key();
-    fixture
-        .scheduler
-        .begin_switch_out(&fixture.running)
-        .expect("switch out");
-    fixture.scheduler.wake(root).expect("latched wake");
-    let at_clear = Arc::new(Barrier::new(2));
-    let release = Arc::new(Barrier::new(2));
-    fixture
-        .scheduler
-        .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
-    let scheduler = Arc::clone(&fixture.scheduler);
-    let settle = thread::spawn(move || {
-        scheduler.settle_blocked_continuation(
-            fixture.running,
-            fixture.continuation,
-            fixture.registration,
-        )
-    });
-    at_clear.wait();
-    assert!(!fixture.service.inner.state.lock().entries[&token.continuation()].enrolment_complete);
-    fixture
-        .scheduler
-        .wake_control(root)
-        .expect("control wake inside the handoff window");
-    assert!(
-        fixture.context.thread().control_quantum_pending_for_test(),
-        "the control quantum is latched"
-    );
-    assert_eq!(
-        fixture.scheduler.queued_len(),
-        0,
-        "the successor is published by its settlement, after enrolment"
-    );
-    release.wait();
-    settle.join().expect("settler").expect("enrolled handoff");
-    assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");
-    let claim = fixture
-        .scheduler
-        .take(&fixture.executor)
-        .expect("the enrolled successor is claimable");
-    assert_eq!(claim.thread_key(), root);
-    assert!(
-        fixture.context.thread().control_quantum_pending_for_test(),
-        "the one claim carries the latched quantum"
-    );
-    assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
-    fixture
-        .scheduler
-        .settle_exited(claim)
-        .expect("release root");
+    for latched in [false, true] {
+        let fixture = race_fixture(15_159);
+        let token = fixture.registration.wake_token();
+        let root = fixture.context.thread().key();
+        fixture
+            .scheduler
+            .begin_switch_out(&fixture.running)
+            .expect("switch out");
+        if latched {
+            fixture.scheduler.wake(root).expect("latched wake");
+        }
+        let at_clear = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        fixture
+            .scheduler
+            .install_continuation_settlement_barriers(Arc::clone(&at_clear), Arc::clone(&release));
+        let scheduler = Arc::clone(&fixture.scheduler);
+        let settle = thread::spawn(move || {
+            scheduler.settle_blocked_continuation(
+                fixture.running,
+                fixture.continuation,
+                fixture.registration,
+            )
+        });
+        at_clear.wait();
+        assert!(
+            !fixture.service.inner.state.lock().entries[&token.continuation()].enrolment_complete
+        );
+        fixture
+            .scheduler
+            .wake_control(root)
+            .expect("control wake inside the handoff window");
+        assert!(
+            fixture
+                .context
+                .thread()
+                .scheduler_control_quantum(root)
+                .unwrap()
+                .is_some(),
+            "the control quantum is latched"
+        );
+        assert_eq!(
+            fixture.scheduler.queued_len(),
+            0,
+            "the successor is published by its settlement, after enrolment"
+        );
+        release.wait();
+        settle.join().expect("settler").expect("enrolled handoff");
+        assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");
+        assert_eq!(
+            fixture
+                .context
+                .thread()
+                .blocked_ready_event_for_test()
+                .is_ok(),
+            latched,
+            "a control quantum alone does not publish guest readiness"
+        );
+        let claim = fixture
+            .scheduler
+            .take(&fixture.executor)
+            .expect("the enrolled successor is claimable");
+        assert_eq!(claim.thread_key(), root);
+        assert!(
+            fixture
+                .context
+                .thread()
+                .scheduler_control_quantum(root)
+                .unwrap()
+                .is_some(),
+            "the one claim carries the latched quantum"
+        );
+        assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
+        fixture
+            .scheduler
+            .settle_exited(claim)
+            .expect("release root");
+    }
 }
 
 /// #4026 review P0-2: the settlement gives its claim up before enrolment, and
