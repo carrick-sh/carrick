@@ -1482,10 +1482,10 @@ pub(crate) fn finish_hvpatch_image_on(
     // every file/rootfs/raw-image path before any syscall-service probe can
     // fire. All dyld queries remain inside the USDT closure, so an untraced
     // launch pays only this disabled-probe call.
-    crate::probes::host_image_base();
     let prepared = prepare_image(image).map_err(|error| {
         RuntimeError::Unsupported(format!("hvpatch image preparation failed: {error}"))
     })?;
+    crate::probes::host_image_base();
     let _patch_summary = (prepared.manifest.len(), prepared.island_bases.len());
     let requires_syscall_traps = dispatcher.requires_syscall_traps();
     crate::runtime::finish_and_run_image_on(
