@@ -5015,31 +5015,23 @@ impl FileSupplyRequest {
 }
 
 impl<I: CarrierCpuIo, M: CarrierMemoryIo> super::ProductionCpuLease<I, M> {
+    /// Read the owner file the stopped CPU `seat` names asks for. An idle
+    /// peer is this lease's own CPU, any non-boot CPU of the topology
+    /// (#3680): its task, binding and grant lane are read beside its own
+    /// CR3, never CPU 1's.
     pub(super) fn read_owner_file(
         &mut self,
-        task: Option<carrick_guest_arch::TaskIdentity>,
+        seat: crate::carrier_cpu::StoppedSeat,
     ) -> Result<Option<FileSupply>, TrapError> {
         let request = {
+            let cpu = self.stopped_seat_cpu(seat)?;
             let mut custody = self
                 ._custody
                 .lock()
                 .map_err(|_| fail("physical custody poisoned"))?;
-            if let Some(task) = task {
-                let cpu = self
-                    .physical_slot()
-                    .ok_or_else(|| fail("file supply CPU slot"))?;
-                self.cpu.with_stopped_io(task, |io| {
-                    custody.file_supply_request(&StoppedCpuLease { cpu, io })
-                })?
-            } else {
-                // The idle peer stopped here is this lease's own CPU, any
-                // non-boot CPU of the topology (#3680): its task, binding
-                // and grant lane are read beside its own CR3, never CPU 1's.
-                let cpu = self.idle_peer_cpu()?;
-                self.cpu.with_idle_peer_io(|io| {
-                    custody.file_supply_request(&StoppedCpuLease { cpu, io })
-                })?
-            }
+            self.cpu.with_seat_io(seat, |io| {
+                custody.file_supply_request(&StoppedCpuLease { cpu, io })
+            })?
         };
         // No carrier custody, CPU-I/O borrow or MM editor survives file I/O.
         request.map(|request| request.read()).transpose()
