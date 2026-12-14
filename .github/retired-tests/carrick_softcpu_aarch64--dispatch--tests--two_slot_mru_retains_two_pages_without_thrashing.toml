@@ -1,0 +1,4 @@
+test = "carrick_softcpu_aarch64::dispatch::tests::two_slot_mru_retains_two_pages_without_thrashing"
+reason = "#4078: replaced soft-a64's custom 2-slot MRU inline page cache with shared 1,024-entry direct-mapped carrick_softmmu::SoftTlbPlane; the replacement exercises 6-page residency and O(occupied) flushing."
+replaced_by = "carrick_softcpu_aarch64::dispatch::tests::direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark"
+pr = 4098

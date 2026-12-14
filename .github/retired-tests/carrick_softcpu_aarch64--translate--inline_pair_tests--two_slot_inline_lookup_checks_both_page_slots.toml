@@ -1,0 +1,4 @@
+test = "carrick_softcpu_aarch64::translate::inline_pair_tests::two_slot_inline_lookup_checks_both_page_slots"
+reason = "#4078: replaced soft-a64's 2-slot inline JIT lookup with direct-mapped carrick_softmmu::SoftTlbPlane probe (INLINE_READ_TLB / INLINE_WRITE_TLB, TBNZ invalid-tag bit 0, addend translation); the replacement asserts the new emitted instruction sequence."
+replaced_by = "carrick_softcpu_aarch64::translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane"
+pr = 4098

@@ -1,0 +1,4 @@
+test = "carrick_softcpu_aarch64_host::facade::tests::inline_ram_slots_loans_two_pages_deduplicates_alias_and_refuses_code_page"
+reason = "#4078: replaced GuestMemory::inline_ram_slots with GuestMemory::inline_ram_page backing shared SoftTlbPlane; the replacement exercises RW/RO stage-2 permissions, code-page refusal, and misaligned frame refusal."
+replaced_by = "carrick_softcpu_aarch64_host::facade::tests::inline_ram_page_resolves_pages_and_refuses_readonly_and_code_page_writes"
+pr = 4098
