@@ -701,6 +701,13 @@
       "ceiling": 11,
       "reason": "#3976 moves the #3954 runtime dev-dependency from Linux arm64 to the four supported host OS targets (8 to 11 personality_reach edges). The same carrier-pool-test-control feature serves all portable tests. Each host must select its own runtime platform feature so a standalone cargo test builds the correct trap and host bridges without feature unification across OSes. No production host dependency changes. #3816 retires this dev-only cohort by moving the soft A64 seat out of carrick-runtime.",
       "issue": 3816
+    },
+    {
+      "family": "personality_reach",
+      "crate_name": "carrick-vmm-kvm",
+      "ceiling": 15,
+      "reason": "#4010: one production CPL0 pool witness body (tests/common/idle_peer_host_kick.rs), generic over ProductionCpl0Carrier, runs its KVM row in cpl0_initial_mm and its soft x86 row in cpl0_soft_pool through the shared try_run_prepared_cpl0_pool entry. The soft row needs a Linux dev-dependency on carrick-vmm-soft (14 to 15 personality_reach edges; carrick-vmm-kvm already dev-depends on carrick-runtime). Putting the row in carrick-vmm-soft instead would add a carrick-runtime edge there (5 to 6). No production dependency changes. It retires when the CPL0 carriers' shared pool witnesses move behind a neutral carrier test-support crate under the #3734 ratchets.",
+      "issue": 3734
     }
   ]
 }
