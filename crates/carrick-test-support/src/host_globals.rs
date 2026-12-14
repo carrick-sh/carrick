@@ -22,7 +22,8 @@
 //! which reads the word and the publication's [`ZeroedPagesPin`] under one
 //! lock, and a withdrawal clears both under that lock. A reader that keeps
 //! the sample keeps the region mapped after the fixture is gone, and a reader
-//! that samples after the withdrawal finds no region.
+//! that samples after the withdrawal finds no region. A region the lease
+//! cannot own (anything but the base of a `ZeroedPages` mapping) is refused.
 
 use carrick_el1_abi::{El1RegionHostSample, El1RegionMappingPin};
 use carrick_zeroed_pages::{ZeroedPages, ZeroedPagesPin};
@@ -93,14 +94,26 @@ impl HostGlobalsLease {
     /// publication lives. `region` must address `EL1_REGION_SIZE` bytes that
     /// outlive the publication; readers dereference it.
     ///
-    /// When `region` is the base of a [`ZeroedPages`] mapping (a
-    /// [`crate::TestEl1Region`], say), the publication shares that mapping's
-    /// ownership with every reader that samples it, so a reader still inside
-    /// the region when the fixture drops it reads mapped memory.
+    /// `region` must be the base of a [`ZeroedPages`] mapping (a
+    /// [`crate::TestEl1Region`] or another fixture built on one). The
+    /// publication shares that mapping's ownership with every reader that
+    /// samples it, so a reader still inside the region when the fixture
+    /// drops it reads mapped memory (#4063).
+    ///
+    /// # Panics
+    ///
+    /// When `region` is not such a base (heap or stack storage, an interior
+    /// address): the lease could not keep it mapped for a late reader. When
+    /// another region is still published.
     pub fn publish_el1_region(&self, region: *const u8) -> PublishedEl1Region<'_> {
         let address = region as usize;
         assert_ne!(address, 0, "a published EL1 region must be mapped");
-        let mapping = ZeroedPages::retain_at(region).map(Arc::new);
+        let Some(mapping) = ZeroedPages::retain_at(region) else {
+            panic!(
+                "EL1 region {address:#x} is not the base of a ZeroedPages mapping: \
+                 publish a TestEl1Region, whose mapping the lease can share with readers"
+            );
+        };
         let mut published = PUBLISHED_MAPPING
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -109,7 +122,7 @@ impl HostGlobalsLease {
             previous, 0,
             "EL1 region {previous:#x} is still published; drop its publication first"
         );
-        *published = mapping.map(|pin| (address, pin));
+        *published = Some((address, Arc::new(mapping)));
         carrick_el1_abi::record_el1_region_host_ptr(address);
         drop(published);
         PublishedEl1Region {
@@ -233,21 +246,54 @@ mod tests {
         );
     }
 
-    /// A region the lease cannot own (not a `ZeroedPages` base) is published
-    /// as before, with no ownership to share, and a later fixture publication
-    /// never inherits an earlier one's ownership.
+    /// The lease refuses a region it cannot own, and the refusal publishes
+    /// nothing: heap storage and an interior address are both turned away.
     #[test]
-    fn a_foreign_region_is_published_without_ownership() {
+    fn a_region_the_lease_cannot_own_is_refused() {
+        let lease = HostGlobalsLease::acquire();
+        let heap = vec![0u8; 4096].into_boxed_slice();
+        let owned = TestEl1Region::zeroed();
+        for foreign in [heap.as_ptr(), owned.as_ptr().wrapping_add(4096)] {
+            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _publication = lease.publish_el1_region(foreign);
+            }));
+            let message = *refused
+                .expect_err("an unowned region must be refused")
+                .downcast::<String>()
+                .expect("a formatted refusal");
+            assert!(
+                message.contains("is not the base of a ZeroedPages mapping"),
+                "{message}"
+            );
+            let sample = carrick_el1_abi::sample_el1_region_host();
+            assert_eq!(sample.ptr, 0, "the refusal published nothing");
+            assert!(sample.mapping.is_none());
+        }
+        // The lease still publishes a region it can own.
+        let publication = lease.publish_el1_region(owned.as_ptr());
+        assert!(carrick_el1_abi::sample_el1_region_host().mapping.is_some());
+        drop(publication);
+    }
+
+    /// A sample never pairs one address with another region's mapping: when
+    /// a raw publisher replaces the word under a live publication, the
+    /// sample reports the raw address with no ownership.
+    #[test]
+    fn a_sample_binds_the_mapping_to_its_own_address() {
         let lease = HostGlobalsLease::acquire();
         let owned = TestEl1Region::zeroed();
-        drop(lease.publish_el1_region(owned.as_ptr()));
-        let foreign = vec![0u8; 4096].into_boxed_slice();
-        let publication = lease.publish_el1_region(foreign.as_ptr());
-        let sample = carrick_el1_abi::sample_el1_region_host();
-        assert_eq!(sample.ptr, foreign.as_ptr() as usize);
-        assert!(sample.mapping.is_none());
+        let other = TestEl1Region::zeroed();
+        let publication = lease.publish_el1_region(owned.as_ptr());
+        carrick_el1_abi::record_el1_region_host_ptr(other.as_ptr() as usize);
+        let raw = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(raw.ptr, other.as_ptr() as usize);
+        assert!(raw.mapping.is_none());
+        carrick_el1_abi::record_el1_region_host_ptr(owned.as_ptr() as usize);
+        let restored = carrick_el1_abi::sample_el1_region_host();
+        assert_eq!(restored.ptr, owned.as_ptr() as usize);
+        assert!(restored.mapping.is_some());
+        drop(restored);
         drop(publication);
-        assert_eq!(carrick_el1_abi::sample_el1_region_host().ptr, 0);
     }
 
     /// A second publisher kind cannot replace the lease's sampler: its
