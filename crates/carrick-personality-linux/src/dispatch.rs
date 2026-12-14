@@ -3204,6 +3204,292 @@ mod ring_first_tests {
             assert_eq!(pending.refused[ordinal as usize].load(Ordering::Relaxed), 0);
         }
     }
+
+    /// #4078: every ring-owned `Family::Signal` call declined solely because
+    /// host work is owed must settle that work via the completed boundary and
+    /// rerun in the ring (or restore in ring on venues that settle work at
+    /// continuation boundaries), never publishing `ForwardOriginal` to a host
+    /// syscall dispatcher that has no signal-delivery authority.
+    #[test]
+    fn signal_calls_under_owed_work_never_publish_forward_original_on_either_isa() {
+        struct SignalOwedWorkVenue {
+            set: HostCrossingSet,
+            state: crate::abi::entry::LinuxTaskState,
+            native: u64,
+            arg0: u64,
+            result: i64,
+            reruns: u32,
+            allow_rerun: bool,
+            signal_restore_calls: u32,
+            refused: AtomicU64,
+            forwarded: AtomicU64,
+            served: AtomicU64,
+        }
+        impl<'a> PendingFamilies<'a> for SignalOwedWorkVenue {
+            fn guest_isa(&self) -> carrick_guest_arch::GuestIsa {
+                match self.set {
+                    HostCrossingSet::X86 => carrick_guest_arch::GuestIsa::X86_64,
+                    HostCrossingSet::Aarch64 => carrick_guest_arch::GuestIsa::Aarch64,
+                }
+            }
+            fn binding(&self) -> Option<ExecutionBinding> {
+                Some(ExecutionBinding {
+                    task: EntryTaskKey::from_raw(1),
+                    generation: SnapshotGeneration::from_raw(1),
+                    mm: EntryMmKey::from_raw(1),
+                    thread_generation: EntryThreadGeneration::from_raw(1),
+                })
+            }
+            fn task_state(&self) -> Option<&crate::abi::entry::LinuxTaskState> {
+                Some(&self.state)
+            }
+            fn crossing_set(&self) -> HostCrossingSet {
+                self.set
+            }
+            fn settles_owed_work_at_continuation_boundary(&self) -> bool {
+                self.set == HostCrossingSet::X86
+            }
+            fn ring_first_strict(&self) -> bool {
+                true
+            }
+            fn native_number(&self) -> Option<carrick_syscall_abi::NativeNr> {
+                Some(carrick_syscall_abi::NativeNr(self.native))
+            }
+            fn signal_native(&mut self) -> Option<&mut dyn crate::signal::SignalNative<'a>> {
+                Some(self)
+            }
+            fn rerun_after_owed_work(&mut self) -> bool {
+                if self.allow_rerun {
+                    self.reruns += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            fn original_argument0(&self) -> u64 {
+                self.arg0
+            }
+            fn install_result(&mut self, result: SyscallResult) {
+                self.result = result.raw();
+            }
+            fn record_refusal(&self, _: usize) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_forwarded(&self, _: u64) {
+                self.forwarded.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_served(&self, _: u64) {
+                self.served.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl crate::lifecycle::UserCopy for SignalOwedWorkVenue {
+            fn copy_in(
+                &mut self,
+                _: &mut [u8],
+                _: carrick_guest_arch::UserVa,
+            ) -> carrick_core::user_copy::CopyOutcome {
+                carrick_core::user_copy::CopyOutcome::from_completed(false)
+            }
+            fn copy_out(
+                &mut self,
+                _: carrick_guest_arch::UserVa,
+                _: &[u8],
+            ) -> carrick_core::user_copy::CopyOutcome {
+                carrick_core::user_copy::CopyOutcome::from_completed(false)
+            }
+        }
+        impl<'a> crate::signal::SignalNative<'a> for SignalOwedWorkVenue {
+            #[allow(clippy::panic)]
+            fn wait_guest_copy(
+                &mut self,
+                _: carrick_core::user_copy::GuestCopyRequest,
+            ) -> crate::signal::SignalOutcome {
+                panic!("unexpected guest copy wait")
+            }
+            #[allow(clippy::panic)]
+            fn finish_signal_output(
+                &mut self,
+                _: carrick_guest_arch::UserVa,
+                _: alloc::vec::Vec<u8>,
+            ) -> crate::signal::SignalOutcome {
+                panic!("unexpected signal output wait")
+            }
+            fn arguments(&self) -> [u64; 6] {
+                [self.arg0, 0, 0, 8, 0, 0]
+            }
+            fn process_signals(&mut self) -> Option<&mut dyn crate::signal::ProcessSignals> {
+                None
+            }
+            fn current_blocked(&self) -> carrick_signal_core::policy::SigBlockMask {
+                carrick_signal_core::policy::SigBlockMask::blocking_all_of(
+                    carrick_signal_core::SignalSet::from_bits(0),
+                )
+            }
+            fn set_current_blocked(&mut self, _: carrick_signal_core::policy::SigBlockMask) {}
+            fn set_current_altstack(&mut self, _: crate::abi::thread::AltStack) {}
+            fn current_pid(&self) -> u32 {
+                1
+            }
+            fn current_tid(&self) -> u32 {
+                1
+            }
+            fn restore_signal_frame(
+                &mut self,
+            ) -> Result<crate::signal::RestoredSignalFrame, carrick_syscall_abi::LinuxErrno>
+            {
+                self.signal_restore_calls += 1;
+                Ok(crate::signal::RestoredSignalFrame {
+                    mask: self.current_blocked(),
+                    stack: crate::abi::thread::AltStack::DISABLED,
+                })
+            }
+        }
+
+        const UNTOUCHED: i64 = 0x5a5a_1234;
+        const ARG0: u64 = 0xfeed_face_cafe_babe;
+        // Every `Family::Signal` ordinal routed on both AArch64 and x86.
+        let signal_ordinals: &[(u64, u64)] = &[
+            (139, 15),  // rt_sigreturn
+            (134, 13),  // rt_sigaction
+            (129, 62),  // kill
+            (130, 200), // tkill
+            (131, 234), // tgkill
+            (133, 130), // rt_sigsuspend
+            (136, 127), // rt_sigpending
+            (137, 128), // rt_sigtimedwait
+            (138, 129), // rt_sigqueueinfo
+            (240, 297), // rt_tgsigqueueinfo
+            (102, 36),  // getitimer
+            (103, 38),  // setitimer
+        ];
+
+        for &(canonical, x86_native) in signal_ordinals {
+            for set in [HostCrossingSet::Aarch64, HostCrossingSet::X86] {
+                let mut venue = SignalOwedWorkVenue {
+                    set,
+                    state: crate::abi::entry::LinuxTaskState::new(),
+                    native: if set == HostCrossingSet::X86 {
+                        x86_native
+                    } else {
+                        canonical
+                    },
+                    arg0: ARG0,
+                    result: UNTOUCHED,
+                    reruns: 0,
+                    allow_rerun: true,
+                    signal_restore_calls: 0,
+                    refused: AtomicU64::new(0),
+                    forwarded: AtomicU64::new(0),
+                    served: AtomicU64::new(0),
+                };
+                venue.state.mark_pending_host_work();
+                assert_eq!(
+                    dispatch(canonical, u64::MAX, &mut venue),
+                    CompletionRoute::WithWork,
+                    "canonical={canonical} set={set:?}: owed work must settle at boundary"
+                );
+                assert_eq!(
+                    venue.result, UNTOUCHED,
+                    "canonical={canonical} set={set:?}: declined call must not install an errno"
+                );
+                assert_eq!(
+                    venue.refused.load(Ordering::Relaxed),
+                    0,
+                    "canonical={canonical} set={set:?}: owed work must never count a refusal"
+                );
+                assert_eq!(
+                    venue.forwarded.load(Ordering::Relaxed),
+                    0,
+                    "canonical={canonical} set={set:?}: ring signal call must never forward to host"
+                );
+                assert_eq!(
+                    venue.state.take_served_boundary(),
+                    Some(crate::abi::entry::ServedBoundary::Completed),
+                    "canonical={canonical} set={set:?}: must publish Completed, never ForwardOriginal"
+                );
+                if set == HostCrossingSet::X86 && canonical == 139 {
+                    assert_eq!(venue.reruns, 0);
+                    assert_eq!(venue.signal_restore_calls, 1);
+                } else {
+                    assert_eq!(
+                        venue.reruns, 1,
+                        "canonical={canonical} set={set:?}: must rewind to rerun in ring"
+                    );
+                    assert_eq!(venue.signal_restore_calls, 0);
+                    assert_eq!(venue.served.load(Ordering::Relaxed), 0);
+                }
+                // Settle the work doorbell and verify `rt_sigreturn` runs in ring on rerun.
+                venue
+                    .state
+                    .take_host_work_doorbell()
+                    .expect("owed work doorbell remains live until settled")
+                    .settled();
+                if canonical == 139 && set == HostCrossingSet::Aarch64 {
+                    assert_eq!(dispatch(139, u64::MAX, &mut venue), CompletionRoute::Served);
+                    assert_eq!(venue.signal_restore_calls, 1);
+                    assert_eq!(venue.served.load(Ordering::Relaxed), 1);
+                    assert_eq!(venue.forwarded.load(Ordering::Relaxed), 0);
+                    assert_eq!(venue.refused.load(Ordering::Relaxed), 0);
+                }
+            }
+        }
+
+        // Negative witness 1: an allowed ARM host crossing (`lseek`, 62) under
+        // owed host work keeps its `ForwardOriginal` replay boundary and never
+        // takes the ring-rerun rewind path.
+        let mut lseek = SignalOwedWorkVenue {
+            set: HostCrossingSet::Aarch64,
+            state: crate::abi::entry::LinuxTaskState::new(),
+            native: 62,
+            arg0: ARG0,
+            result: UNTOUCHED,
+            reruns: 0,
+            allow_rerun: true,
+            signal_restore_calls: 0,
+            refused: AtomicU64::new(0),
+            forwarded: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+        };
+        lseek.state.mark_pending_host_work();
+        assert_eq!(
+            dispatch(62, u64::MAX, &mut lseek),
+            CompletionRoute::WithWork
+        );
+        assert_eq!(lseek.reruns, 0);
+        assert_eq!(
+            lseek.state.take_served_boundary(),
+            Some(crate::abi::entry::ServedBoundary::ForwardOriginal { x0: ARG0 })
+        );
+
+        // Negative witness 2: when the venue refuses to rewind (`allow_rerun = false`),
+        // `rt_sigreturn` must not falsely publish `ServedBoundary::Completed` with
+        // zero frame restoration.
+        let mut cannot_rewind = SignalOwedWorkVenue {
+            set: HostCrossingSet::Aarch64,
+            state: crate::abi::entry::LinuxTaskState::new(),
+            native: 139,
+            arg0: ARG0,
+            result: UNTOUCHED,
+            reruns: 0,
+            allow_rerun: false,
+            signal_restore_calls: 0,
+            refused: AtomicU64::new(0),
+            forwarded: AtomicU64::new(0),
+            served: AtomicU64::new(0),
+        };
+        cannot_rewind.state.mark_pending_host_work();
+        assert_eq!(
+            dispatch(139, u64::MAX, &mut cannot_rewind),
+            CompletionRoute::WithWork
+        );
+        assert_eq!(cannot_rewind.reruns, 0);
+        assert_eq!(cannot_rewind.signal_restore_calls, 0);
+        assert_ne!(
+            cannot_rewind.state.take_served_boundary(),
+            Some(crate::abi::entry::ServedBoundary::Completed),
+            "a venue that refused to rewind must not claim Completed without restoring"
+        );
+    }
 }
 
 #[cfg(test)]

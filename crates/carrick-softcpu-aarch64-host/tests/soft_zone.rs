@@ -1891,3 +1891,155 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     assert_eq!(run.stdout, b"T", "SIGTERM handler must write T");
     assert_eq!(run.exit_code, 0, "SIGTERM handler must run and exit 0");
 }
+
+/// #4078 soft AArch64 production-entry witness: a guest installs a `SIGUSR1`
+/// handler with `sa_restorer = 0` (so EL1 points `x30` at the kernel sigreturn
+/// trampoline `0x30_0000_0000`, matching Go on arm64), raises `SIGUSR1`, and
+/// enters `rt_sigreturn` while `pending_host_work` is armed on slot 0.
+///
+/// Red on main: EL1 declines `139 (rt_sigreturn)` with `ForwardOriginal`,
+/// `soft_a64` capability-refuses it with `-ENOSYS` (`SignalDelivery::DefaultActionOnly`),
+/// and EL0 walks off the 16 KiB trampoline page to die with `SIGILL` at `0x3000004000`.
+/// Green with the fix: EL1 rewinds onto `svc #0`, settles `pending_host_work`
+/// through `ServedBoundary::Completed`, and restores the interrupted context in
+/// ring on rerun, exiting 0 with zero counted `ENOSYS`.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const NR_WRITE: u16 = 64;
+    const H_BYTE_OFFSET: u64 = 0x110;
+    const HANDLER_WORD: usize = 0x800 / 4;
+
+    // `sa_flags = 0`, `sa_restorer = 0`: EL1 sets x30 = LINUX_SIGRETURN_TRAMPOLINE_BASE.
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGUSR1, &action, NULL, 8)
+    code.push(movz(0, SIGUSR1, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    code.push(mov(19, 0));
+    // kill(getpid(), SIGUSR1)
+    code.push(movz(8, NR_GETPID, 0));
+    code.push(A64_SVC_0);
+    code.push(movz(1, SIGUSR1, 0));
+    code.push(movz(8, NR_KILL, 0));
+    code.push(A64_SVC_0);
+    code.push(mov(20, 0));
+    // After rt_sigreturn resumes: exit (caught - SIGUSR1) + sigaction + kill.
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(ldr(21, 9, 0));
+    code.push(sub_imm(0, 21, u32::from(SIGUSR1)));
+    code.push(add(0, 0, 19));
+    code.push(add(0, 0, 20));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+
+    // Handler: write(1, "H", 1) so the carrier observes two PreEntry boundaries
+    // inside the handler (first from syscall completion -> HVC #4 kick to EL0,
+    // second resuming directly at EL0 with pending_host_work armed), then store
+    // x0 into CAUGHT_OFFSET and `ret` into the kernel sigreturn trampoline.
+    code.push(mov(19, 0));
+    code.push(mov(20, 30)); // save LR (0x30_0000_0000) across write SVC
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + H_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(19, 9, 0));
+    code.push(mov(30, 20));
+    code.push(A64_RET);
+
+    let elf = build_elf(&code, &[(SIGACTION_OFFSET, &action), (H_BYTE_OFFSET, b"H")]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/rt-sigreturn-owed-work");
+    config.el1_elf_override = Some(&el1);
+
+    let kill_counters = Arc::new(Mutex::new(None));
+    let kill_counters_in_setup = Arc::clone(&kill_counters);
+    let arm_phase = Arc::new(AtomicUsize::new(0));
+    let arm_phase_in_hook = Arc::clone(&arm_phase);
+
+    let (run, metrics) = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *kill_counters_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, _ctx, publish| {
+            let result = publish()?;
+            if site == SoftSignalPublishSite::PreEntry {
+                let kill_served = kill_counters
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|retained| {
+                        retained.el1_counters().served[usize::from(NR_KILL)].load(Ordering::Acquire)
+                            >= 1
+                    });
+                if kill_served {
+                    // Phase 0 -> 1: PreEntry returning from write(1, "H", 1) in
+                    // the handler; marking pending_host_work makes SignalCheck
+                    // bounce through HVC #4 to EL0.
+                    // Phase 1 -> 2: PreEntry resuming directly at EL0 right before
+                    // `ret` to `0x30_0000_0000`; marking pending_host_work here
+                    // guarantees `rt_sigreturn` enters EL1 with host work owed.
+                    let phase = arm_phase_in_hook.load(Ordering::Acquire);
+                    if phase < 2 {
+                        arm_phase_in_hook.store(phase + 1, Ordering::Release);
+                        carrick_el1_abi::mark_pending_host_work(0);
+                    }
+                }
+            }
+            Ok(result)
+        }),
+    )
+    .expect("rt_sigreturn under owed host work must complete cleanly");
+    assert!(metrics.executor_entries > 0);
+    assert_eq!(
+        arm_phase.load(Ordering::Acquire),
+        2,
+        "witness must have armed pending_host_work on direct EL0 entry before rt_sigreturn"
+    );
+    let served = sample_el1_served(&run.engine);
+    println!(
+        "rt_sigreturn under pending_host_work: exit={} stdout={:?} fault={:?} census={:?} served={served:?} counted_enosys={:?}",
+        run.exit_code, run.stdout, run.terminating_fault, run.reply_census, run.counted_enosys
+    );
+    assert_eq!(
+        run.terminating_fault, None,
+        "must not fault off the sigreturn trampoline at 0x3000004000"
+    );
+    assert_eq!(
+        run.counted_enosys,
+        Vec::new(),
+        "rt_sigreturn must never be refused with counted ENOSYS"
+    );
+    assert_eq!(run.stdout, b"H");
+    assert_eq!(run.exit_code, 0);
+    assert!(
+        served
+            .iter()
+            .any(|&(nr, _, count)| nr == u64::from(NR_RT_SIGRETURN) && count == 1),
+        "rt_sigreturn must be served once in ring: {served:?}"
+    );
+}

@@ -3475,3 +3475,412 @@ fn arm_process_entry_census_records_dispatch_syscall_return_and_irq_return() {
     assert_eq!(count(ProcessEntrySite::SyscallReturn), 1);
     assert_eq!(count(ProcessEntrySite::IrqReturn), 1);
 }
+
+/// #4078 production-entry ARM witness: when `rt_sigreturn` (and other
+/// ring-owned `Family::Signal` calls) traps into `dispatch_arm_syscall_with_native_process`
+/// on a real `TrapFrame` while `pending_host_work` is armed, EL1 must rewind
+/// `frame.elr` onto the `svc #0` instruction (`SavedSyscallPc::AtSyscall`) and
+/// publish `ServedBoundary::Completed` so the carrier settles host work without
+/// dispatching `rt_sigreturn` to the host or capability-refusing it with ENOSYS.
+/// Once the doorbell settles, the guest's re-execution of `svc #0` restores the
+/// interrupted registers, PC and SP_EL0 in ring.
+///
+/// Idempotency & negative witnesses: an already-rewound frame
+/// (`SavedSyscallPc::AtSyscall`) keeps its PC without double-rewinding and still
+/// publishes `ServedBoundary::Completed`; a corrupt `SavedSyscallPcWord` is
+/// refused by `TrapFrame::rerun_after_owed_work` without modifying `frame.elr`
+/// or publishing `ServedBoundary::Completed`.
+#[test]
+fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
+    const RESTORED_PC: u64 = 0x0000_0055_0001_2348;
+    const RESTORED_X0: u64 = 0xfeed_face_cafe_babe;
+    const TRAMPOLINE_SVC_PC: u64 = carrick_syscall_abi::LINUX_SIGRETURN_TRAMPOLINE_BASE + 4;
+    const TRAMPOLINE_AFTER_SVC_PC: u64 = carrick_syscall_abi::LINUX_SIGRETURN_TRAMPOLINE_BASE + 8;
+    const HANDLER_ARG0: u64 = 0x9abc_def0_1234_5678;
+
+    let mut env = new_live_position_fixture();
+    let usr1 = Signal::from_number(10).unwrap();
+    let stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+    let sp_top = stack.va_at(stack.len());
+    {
+        let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
+        with_admitted_process(
+            env.source,
+            &env.fixture.task,
+            Aarch64EntryContext::saved(&words),
+            env.ttbr0,
+            env.fixture.page,
+            env.fixture.control,
+            &mut env.service,
+            |entry| {
+                entry
+                    .rt_sigaction(
+                        usr1,
+                        Some(Action {
+                            disposition: Disposition::Handler(HandlerAddress(0x70_0000)),
+                            mask: carrick_signal_core::SignalSet::EMPTY,
+                            restorer: None,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                entry
+                    .tgkill(
+                        SignalThreadSelector::from_abi(41),
+                        SignalThreadSelector::from_abi(41),
+                        SignalRequest::from_abi(10).unwrap(),
+                        SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    }
+
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    cpu.regs.sp_el0 = sp_top.raw();
+
+    // Deliver SIGUSR1 to build a real Linux ARM64 signal frame on `stack`,
+    // with x30 pointing at the kernel sigreturn trampoline (`0x30_0000_0000`).
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0,
+        elr: RESTORED_PC,
+        slot: u64::from(env.fixture.slot.raw()),
+        ..Default::default()
+    };
+    frame.x[0] = RESTORED_X0;
+    assert_eq!(
+        crate::dispatch::arm_signal_user_return_with_cpu(
+            &mut frame,
+            &env.fixture.task,
+            env.fixture.page,
+            env.fixture.control,
+            env.fixture.zone,
+            &mut cpu,
+            env.ttbr0,
+            true,
+            &mut env.service,
+        ),
+        carrick_el1_abi::Action::Served
+    );
+    assert_eq!(frame.elr, 0x70_0000);
+    assert_eq!(
+        frame.x[30],
+        carrick_syscall_abi::LINUX_SIGRETURN_TRAMPOLINE_BASE
+    );
+    let handler_sp = cpu.regs.sp_el0;
+    assert_ne!(handler_sp, sp_top.raw());
+
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+
+    // Step 1: `rt_sigreturn` from the trampoline (`0x30_0000_0004` -> `ELR = +8`)
+    // arrives while `pending_host_work` is armed.
+    env.fixture.task.linux.mark_pending_host_work();
+    frame.esr = 0x5600_0000;
+    frame.elr = TRAMPOLINE_AFTER_SVC_PC;
+    frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    frame.x[0] = HANDLER_ARG0;
+    frame.x[8] = 139; // SYS_rt_sigreturn
+
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::ServedWithWork);
+    assert_eq!(
+        frame.elr, TRAMPOLINE_SVC_PC,
+        "owed host work must rewind rt_sigreturn back onto svc #0"
+    );
+    assert_eq!(
+        frame.syscall_position.get(),
+        Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+    );
+    assert_eq!(
+        frame.x[0], HANDLER_ARG0,
+        "declining for owed work must preserve x0 unchanged"
+    );
+    assert_eq!(
+        cpu.regs.sp_el0, handler_sp,
+        "declining for owed work must not pop the signal frame before rerun"
+    );
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed),
+        "must publish Completed so carrier settles work without host-dispatching rt_sigreturn"
+    );
+    assert_eq!(counters.forwarded[139].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.refused[139].load(Ordering::Relaxed), 0);
+    assert_eq!(counters.served[139].load(Ordering::Relaxed), 0);
+
+    // Witness idempotency: an already-rewound frame (`AtSyscall` at
+    // `TRAMPOLINE_SVC_PC`) keeps its PC (never double-rewinds before `svc #0`)
+    // and still publishes `Completed` via `rerun_declined_for_work` without
+    // forwarding `rt_sigreturn` to the host.
+    let mut already_rewound = frame;
+    already_rewound.elr = TRAMPOLINE_SVC_PC;
+    already_rewound.syscall_position =
+        carrick_guest_arch::SavedSyscallPcWord::new(carrick_sched_core::SavedSyscallPc::AtSyscall);
+    let mut saved_rewound = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &already_rewound, &mut saved_rewound);
+    let _ = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut already_rewound,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved_rewound),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        already_rewound.elr, TRAMPOLINE_SVC_PC,
+        "an already-rewound frame must never be double-rewound"
+    );
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed),
+        "idempotent AtSyscall rerun must still publish Completed, never ForwardOriginal"
+    );
+
+    // Negative witness: a frame with a corrupt syscall position word must be
+    // refused by `TrapFrame::rerun_after_owed_work` without modifying `elr` or
+    // publishing `ServedBoundary::Completed`.
+    let mut corrupt_frame = frame;
+    corrupt_frame.elr = TRAMPOLINE_AFTER_SVC_PC;
+    corrupt_frame.syscall_position =
+        carrick_guest_arch::SavedSyscallPcWord::from_stored(0xdead_beef);
+    let mut saved_corrupt = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &corrupt_frame, &mut saved_corrupt);
+    let _ = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut corrupt_frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved_corrupt),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        corrupt_frame.elr, TRAMPOLINE_AFTER_SVC_PC,
+        "refused rewind on corrupt syscall position must leave elr untouched"
+    );
+    assert_ne!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed),
+        "refused rewind must not publish Completed"
+    );
+
+    // Step 2: carrier settles host work, guest re-executes `svc #0` at
+    // `TRAMPOLINE_SVC_PC` (so EL1 traps with `ELR = TRAMPOLINE_AFTER_SVC_PC`,
+    // `AfterSyscall`), and EL1 restores the signal frame in ring.
+    env.fixture
+        .task
+        .linux
+        .take_host_work_doorbell()
+        .expect("owed work doorbell must remain live until carrier settles it")
+        .settled();
+    frame.elr = TRAMPOLINE_AFTER_SVC_PC;
+    frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let rerun_route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let rerun_action = crate::dispatch::resolve_arm_process_route(
+        rerun_route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(rerun_action, carrick_el1_abi::Action::Served);
+    assert_eq!(frame.elr, RESTORED_PC);
+    assert_eq!(frame.x[0], RESTORED_X0);
+    assert_eq!(cpu.regs.sp_el0, sp_top.raw());
+    assert_eq!(counters.served[139].load(Ordering::Relaxed), 1);
+    assert_eq!(counters.refused[139].load(Ordering::Relaxed), 0);
+
+    // Step 3: verify another `Family::Signal` call (`rt_sigaction` query, 134)
+    // under `pending_host_work` also rewinds and completes in ring without
+    // forwarding to the host.
+    let old_action = carrick_test_support::GuestUserBuffer::zeroed(32);
+    env.fixture.task.linux.mark_pending_host_work();
+    let mut sigact_frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: 0x40_8008,
+        slot: u64::from(env.fixture.slot.raw()),
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    sigact_frame.x[0] = 10; // SIGUSR1
+    sigact_frame.x[1] = 0; // query only
+    sigact_frame.x[2] = old_action.arg();
+    sigact_frame.x[3] = 8;
+    sigact_frame.x[8] = 134; // SYS_rt_sigaction
+    crate::sched::ThreadCpu::save(&mut cpu, &sigact_frame, &mut saved);
+    let sigact_route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut sigact_frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        sigact_route,
+        carrick_personality_linux::dispatch::CompletionRoute::WithWork
+    );
+    assert_eq!(sigact_frame.elr, 0x40_8004);
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed)
+    );
+    assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
+    env.fixture
+        .task
+        .linux
+        .take_host_work_doorbell()
+        .unwrap()
+        .settled();
+    sigact_frame.elr = 0x40_8008;
+    sigact_frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    crate::sched::ThreadCpu::save(&mut cpu, &sigact_frame, &mut saved);
+    let sigact_rerun = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut sigact_frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    assert_eq!(
+        sigact_rerun,
+        carrick_personality_linux::dispatch::CompletionRoute::Served
+    );
+    assert_eq!(sigact_frame.x[0], 0);
+    assert_eq!(counters.served[134].load(Ordering::Relaxed), 1);
+    assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
+}
