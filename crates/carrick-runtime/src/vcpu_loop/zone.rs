@@ -1904,7 +1904,13 @@ fn ipc_error(what: &str, error: impl std::fmt::Debug) -> RuntimeError {
 /// step writes exactly this to the guest's result register, so a blocking,
 /// owner-memory or terminal outcome can never be reported as a result
 /// (#4000: `complete_ipc_el0` used to map every other outcome to `0`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 pub(crate) enum IpcCompletion {
     Returned(i64),
     Errno(LinuxErrno),
