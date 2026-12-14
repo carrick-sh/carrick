@@ -125,8 +125,12 @@ pub struct RingIpcCensus {
     pub el1_wakes: u64,
     /// Zone threads handed to a host continuation.
     pub host_handbacks: u64,
-    /// `(name, forwarded, refused)` for each [`RING_IPC_ORDINALS`] call.
+    /// `(name, host forwards, ring refusals)` for each
+    /// [`RING_IPC_ORDINALS`] call: the forward from the stopped syscall
+    /// counters, the refusal from the run's compat report.
     pub ipc_calls: Vec<(&'static str, u64, u64)>,
+    /// Every counted ring refusal (ENOSYS) of the run.
+    pub ring_refusals: u64,
 }
 
 fn zone_of(ram: &carrick_x86_cpl0_host::guest_ram::GuestRam) -> &X86Cpl0Zone {
@@ -208,13 +212,22 @@ where
         ipc_calls: RING_IPC_ORDINALS
             .iter()
             .map(|(name, ordinal)| {
+                let refused = outcome
+                    .run
+                    .report
+                    .ring_refused_syscalls
+                    .iter()
+                    .filter(|refusal| refusal.number == *ordinal as u64)
+                    .map(|refusal| refusal.count)
+                    .sum();
                 (
                     *name,
                     counters.forwarded[*ordinal].load(Ordering::Acquire),
-                    counters.refused[*ordinal].load(Ordering::Acquire),
+                    refused,
                 )
             })
             .collect(),
+        ring_refusals: outcome.run.report.summary.ring_refused_invocations,
     };
     println!("two-thread pipe epoll_pwait census: {census:?}");
     assert_eq!(
@@ -238,6 +251,11 @@ where
     assert!(
         served_by_host.is_empty(),
         "IPC calls the ring forwarded or refused (name, forwarded, refused): {served_by_host:?}"
+    );
+    assert_eq!(
+        census.ring_refusals, 0,
+        "the guest must run without ring refusals: {:?}",
+        outcome.run.report.ring_refused_syscalls
     );
     assert_eq!(
         census.host_handbacks, 0,
