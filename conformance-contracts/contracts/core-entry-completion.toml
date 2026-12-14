@@ -73,6 +73,7 @@ ISA adapter. The existing return-work and x86 context witnesses still apply.
 [bindings]
 vm_free = [
   "carrick-el1-linux::dispatch::tests::native_service_refusals_keep_the_error_in_the_fatal_transport",
+  "carrick-core::entry_completion::{ring_exit_home_proof_vacates_the_loaded_home,ring_exit_switched_proof_releases_the_switched_in_record,ring_exit_proof_refuses_a_stale_incarnation,ring_exit_proof_refuses_the_same_record_in_another_zone,ring_exit_proof_never_falls_back_to_the_other_route}",
   "carrick-kernel::dispatch::routing::root_only::tests::root_only_compatibility_covers_existing_handlers_and_may_only_shrink",
   "carrick-personality-linux::dispatch::service_owner_tests::service_owner_preserves_both_isa_routes_and_crossing_policy",
   "carrick-personality-linux::dispatch::service_owner_tests::private_aliases_and_isa_gaps_are_explicit",

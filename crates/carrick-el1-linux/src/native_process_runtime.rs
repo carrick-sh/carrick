@@ -3473,6 +3473,14 @@ impl<M: Clone, C: ProcessContext> carrick_core::terminal::RingRegistryRow<Native
         self.control.control()
     }
 
+    fn ring_registration(
+        &self,
+    ) -> impl core::ops::Deref<
+        Target = Option<carrick_core::terminal::RingMemberRegistration<NativeRegistryRingBrand>>,
+    > {
+        self.retirement.registration.lock()
+    }
+
     fn take_ring_registration(
         &self,
     ) -> Option<carrick_core::terminal::RingMemberRegistration<NativeRegistryRingBrand>> {
@@ -13686,7 +13694,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 Some(carrick_core_abi::NativeRunFailureReason::NativeStale.at_caller());
             return;
         };
-        if let Some(notification) = notification {
+        // A pool exit owes its lifecycle-page wake. An entryless ring
+        // leader instead owes the PendingExit wake below, which requires
+        // the exact registry retirement receipt even at zero live members.
+        if identity.entry().is_some()
+            && let Some(notification) = notification
+        {
             publish_terminal_notification(
                 &notification,
                 self.source.zone,
@@ -13701,10 +13714,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         // Reuse follows clear-child-tid publication and its wake. Replenishing
         // stock may drop the final namespace claim, so it belongs after both.
         self.retire_thread_identity(tid);
-        if identity.entry().is_none()
-            && self.service.entryless_retirement() == EntrylessRetirement::Ring
-            && self.lifecycle_admission_settled().is_err()
-        {
+        if identity.entry().is_none() && self.lifecycle_admission_settled().is_err() {
             self.run_failure = Some(NativeFailure::Quarantined.run_failure_reason().at_caller());
         }
     }

@@ -196,18 +196,21 @@ impl<O: RingRegistryBrand> RingMemberRegistration<O> {
         )
     }
 
-    /// Consume the unique row token after exact registry removal. Core owns
-    /// the terminal/birth validation and the receipt constructor.
-    fn retire(self, member: &dyn MemberControl) -> Option<RingLeaderIdentityRetirementReceipt<O>> {
-        (self.member_address == core::ptr::from_ref(member).addr()
+    fn matches(&self, member: &dyn MemberControl) -> bool {
+        self.member_address == core::ptr::from_ref(member).addr()
             && member.member_entry().is_none()
             && member.host_birth_identity() == Some(self.birth)
-            && member.exit_custody().native_zone_terminal())
-        .then_some(RingLeaderIdentityRetirementReceipt {
-            birth: self.birth,
-            member_address: self.member_address,
-            brand: PhantomData,
-        })
+    }
+
+    /// Consume the unique row token after exact registry removal.
+    fn retire(self, member: &dyn MemberControl) -> Option<RingLeaderIdentityRetirementReceipt<O>> {
+        (self.matches(member) && member.exit_custody().native_zone_terminal()).then_some(
+            RingLeaderIdentityRetirementReceipt {
+                birth: self.birth,
+                member_address: self.member_address,
+                brand: PhantomData,
+            },
+        )
     }
 }
 
@@ -218,6 +221,9 @@ pub trait RingRegistryBrand {
 
 pub trait RingRegistryRow<O: RingRegistryBrand> {
     fn ring_member(&self) -> &dyn MemberControl;
+    fn ring_registration(
+        &self,
+    ) -> impl core::ops::Deref<Target = Option<RingMemberRegistration<O>>>;
     fn take_ring_registration(&self) -> Option<RingMemberRegistration<O>>;
 }
 
@@ -380,6 +386,21 @@ where
         let Entry::Occupied(member) = members.entry(key) else {
             return None;
         };
+        // The registry writer still owns all three indexes. Reject a
+        // misplaced token before a fold can retire graph membership or
+        // unregister can consume the row. Pool and host exits have their
+        // own close authorities.
+        let row = member.get();
+        let control = row.ring_member();
+        if control.member_entry().is_none()
+            && control.exit_custody().native_zone_terminal()
+            && !row
+                .ring_registration()
+                .as_ref()
+                .is_some_and(|token| token.matches(control))
+        {
+            return None;
+        }
         Some(Self {
             member,
             record,
@@ -1940,6 +1961,11 @@ mod tests {
         impl RingRegistryRow<Brand> for Row {
             fn ring_member(&self) -> &dyn MemberControl {
                 &*self.member
+            }
+            fn ring_registration(
+                &self,
+            ) -> impl core::ops::Deref<Target = Option<RingMemberRegistration<Brand>>> {
+                self.registration.borrow()
             }
             fn take_ring_registration(&self) -> Option<RingMemberRegistration<Brand>> {
                 self.registration.borrow_mut().take()
