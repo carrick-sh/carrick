@@ -6122,6 +6122,93 @@ die:
     assert_eq!(record.cs & 3, 3);
 }
 
+/// #4076: the idle seat's half of the one fault-record arm, through the
+/// runtime's `Cpl0ExitService::service_stop`. The root and every thread it
+/// clones may run only on CPU 1 (affinity 2), the idle peer: the root starts
+/// on the executor's loaded CPU 0, clones a sibling that EL1 can queue only
+/// on CPU 1, and parks in `FUTEX_WAIT`. The sibling raises #UD there, so its
+/// fault doorbell stops the idle peer, never the loaded seat, and the record
+/// is captured by the idle arm (charge the idle stop, disarm the idle kick,
+/// capture from `StoppedSeat::IdlePeer`, publish `InitialProcessExit::Fault`).
+/// `idle_peer_user_fault_doorbell_publishes_fault_record` lets EL1 place the
+/// sibling on either CPU, so either arm can capture its record.
+#[test]
+fn idle_seat_user_fault_doorbell_publishes_fault_record() {
+    let asm = r#"
+.global _start
+.text
+_start:
+    xor %edi, %edi
+    mov $0x3000, %esi
+    mov $3, %edx
+    mov $0x22, %r10d
+    mov $-1, %r8
+    xor %r9d, %r9d
+    mov $9, %eax
+    syscall
+    test %rax, %rax
+    js fail_mmap
+    mov %rax, %r12
+
+    movq $0, 0x0000(%r12)
+    movq $0, 0x1000(%r12)
+    movq $0, 0x2000(%r12)
+    movq $5, 0x20(%r12)
+    movq $0, 0x28(%r12)
+
+    /* The sibling inherits affinity 2: EL1 queues it only on CPU 1. */
+    mov $0x013d0f00, %edi
+    lea 0x2ff0(%r12), %rsi
+    mov %r12, %rdx
+    mov %r12, %r10
+    lea 0x100(%r12), %r8
+    mov $56, %eax
+    syscall
+    test %rax, %rax
+    js fail_clone
+    jz sibling_fault
+
+    /* Park the root, so the sibling's fault ends the run. */
+1:
+    mov (%r12), %edx
+    test %edx, %edx
+    jz fail_joined
+    mov %r12, %rdi
+    xor %esi, %esi
+    lea 0x20(%r12), %r10
+    mov $202, %eax
+    syscall
+    jmp 1b
+
+sibling_fault:
+    /* #UD (vector 6 -> FAULT_DOORBELL_PORT) on the idle peer, with a
+     * high-bit, asymmetric rax the record must carry whole. */
+    movabs $0x8badf00d40760002, %rax
+    ud2
+
+fail_mmap:   mov $91, %edi; jmp die
+fail_clone:  mov $92, %edi; jmp die
+fail_joined: mov $93, %edi; jmp die
+die:
+    mov $231, %eax
+    syscall
+    ud2
+"#;
+    let elf = compile_static_gas_witness(asm);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_root_affinity(&program, 32, 2, |_| {})
+        .expect("idle seat fault run");
+    assert_eq!(outcome.run.terminating_signal, Some(libc::SIGILL));
+    assert_eq!(outcome.run.exit_code, 128 + libc::SIGILL);
+    let record = outcome
+        .fault_record
+        .expect("idle seat fault doorbell must publish FaultDoorbellRecord");
+    assert_eq!(record.vector, 6);
+    assert_eq!(record.cs & 3, 3);
+    // Every record word came from the idle peer's own re-entries.
+    assert_eq!(record.saved_rax, 0x8bad_f00d_4076_0002);
+}
+
 /// #4057: the loaded seat's half of the one fault-record arm. The root may
 /// run only on CPU 0 (affinity 1), the executor's claimed and loaded seat,
 /// and raises #UD there before any syscall, so its fault doorbell stops a
