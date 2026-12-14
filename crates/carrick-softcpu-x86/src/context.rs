@@ -437,22 +437,6 @@ impl Default for FxsaveArea {
     }
 }
 
-/// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
-///
-/// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_mem_slow_path};
-/// softcpu_mem_slow_path(&mut SoftCpuContext::new(), 0, 0);
-/// ```
-///
-/// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_commit_bounce};
-/// softcpu_commit_bounce(&mut SoftCpuContext::new());
-/// ```
-///
-/// ```compile_fail
-/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_step_complex};
-/// softcpu_step_complex(&mut SoftCpuContext::new(), 0);
-/// ```
 /// Unique, non-reusable identity of one [`SoftCpuContext`] instance (#3863).
 ///
 /// Allocated monotonically from a process-wide counter in
@@ -476,6 +460,23 @@ impl ContextIdentity {
     }
 }
 
+/// Per-CPU architectural and runtime context pointed to by `%r15` during block execution.
+///
+/// ```compile_fail
+/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_mem_slow_path};
+/// softcpu_mem_slow_path(&mut SoftCpuContext::new(), 0, 0);
+/// ```
+///
+/// ```compile_fail
+/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_commit_bounce};
+/// softcpu_commit_bounce(&mut SoftCpuContext::new());
+/// ```
+///
+/// ```compile_fail
+/// use carrick_softcpu_x86::context::{SoftCpuContext, softcpu_step_complex};
+/// softcpu_step_complex(&mut SoftCpuContext::new(), 0);
+/// ```
+///
 /// The raw translated entry is internal even for callers using unsafe Rust.
 /// ```compile_fail
 /// use carrick_softcpu_x86::context::softcpu_enter_translated;

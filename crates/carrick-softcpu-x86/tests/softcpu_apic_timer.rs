@@ -5792,14 +5792,6 @@ fn mode_key_isolates_direct_links_across_cpl0_and_cpl3() {
     let pf_isr = [
         0x4c, 0x8b, 0x24, 0x24, // mov r12, [rsp] (error code)
         0x4c, 0x8b, 0x6c, 0x24, 0x08, // mov r13, [rsp + 8] (saved rip)
-        0x44, 0x0f, 0x20, 0xd6, // mov rsi, cr2 -> wait: CR2 via mov r14, cr2 = 44 0f 20 d6?
-        // Use: mov rax, cr2 (0f 20 d0) -> mov r14, rax (49 89 c6)
-        0xe6, 0x82,
-    ];
-    let _ = pf_isr;
-    let pf_isr = [
-        0x4c, 0x8b, 0x24, 0x24, // mov r12, [rsp] (error code)
-        0x4c, 0x8b, 0x6c, 0x24, 0x08, // mov r13, [rsp + 8] (saved rip)
         0x0f, 0x20, 0xd0, // mov rax, cr2
         0x49, 0x89, 0xc6, // mov r14, rax
         0xe6, 0x82, // out 0x82, al
@@ -6149,14 +6141,15 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             .mem_mut()
             .write_gpa(user_data.raw(), &0x0123_4567_89ab_cdefu64.to_le_bytes());
 
-        // Run twice: pass 0 warms A->A and A->B (and, for POPFQ, runs with
-        // unchanged AC and r10=0 so any illegal POPFQ chain tail would link
+        // Run twice: pass 0 warms A->A and A->B (for POPFQ and MOV CR4, pass 0
+        // writes the unchanged AC / CR4 value with r10=0 so no TLB flush drops
+        // the warmed A->A / A->B links and any illegal chain tail would link
         // B->C under the original mode); pass 1 runs A chained with fuel left
         // straight into B and flips mode!
         let is_popfq = matches!(op, ModeOp::PopfqSetAc | ModeOp::PopfqClearAc);
         let is_mov_cr4 = matches!(op, ModeOp::MovCr4ClearSmap | ModeOp::MovCr4SetSmap);
         for pass in 0..2 {
-            let warm_same_mode = pass == 0 && is_popfq;
+            let warm_same_mode = pass == 0 && (is_popfq || is_mov_cr4);
             let ctx = machine.context_mut();
             ctx.set_smap_enabled(init_smap);
             ctx.rflags = if init_ac { 0x2 | (1 << 18) } else { 0x2 };
@@ -6174,20 +6167,26 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                     _ => 0,
                 }
             };
-            ctx.gpr[reg::RAX] = match op {
-                ModeOp::MovCr4ClearSmap => ctx.cr4 & !(1 << 21),
-                ModeOp::MovCr4SetSmap => ctx.cr4 | (1 << 21),
-                _ => 0,
+            ctx.gpr[reg::RAX] = if warm_same_mode && is_mov_cr4 {
+                ctx.cr4
+            } else {
+                match op {
+                    ModeOp::MovCr4ClearSmap => ctx.cr4 & !(1 << 21),
+                    ModeOp::MovCr4SetSmap => ctx.cr4 | (1 << 21),
+                    _ => 0,
+                }
             };
             ctx.rip = CODE_VA;
             ctx.gpr[reg::RSP] = STACK_VA + 0x800;
 
             let dispatches_before = machine.cpu().dispatch_count();
             let chained_before = machine.cpu().chained_block_count();
+            let tlb_gen_before = machine.context().tlb_flush_generation();
             let mut final_exit = None;
-            if pass == 1 && !is_mov_cr4 {
+            if pass == 1 {
                 // Single dispatcher launch with full fuel: A chains A->A (3x)->B
-                // (5 blocks total) and MUST stop at `c_va` before C runs!
+                // (5 blocks total: 1 entry + 4 chained) and MUST stop at `c_va`
+                // before C runs — including when B is `MOV CR4`!
                 let first = machine
                     .running()
                     .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
@@ -6202,30 +6201,42 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                     c_va,
                     "RIP must stop at C so C runs in a fresh launch under the new mode"
                 );
+                assert_eq!(
+                    machine.cpu().dispatch_count(),
+                    dispatches_before + 1,
+                    "pass 1 first launch must reach B through the warmed chain in one dispatch"
+                );
+                assert_eq!(
+                    machine.cpu().chained_block_count(),
+                    chained_before + 4,
+                    "pass 1 first launch must follow 3x A->A plus A->B (4 chained edges)"
+                );
+                assert_eq!(
+                    machine.context().gpr[reg::RDX],
+                    0,
+                    "C's user read must not execute inside the chained launch"
+                );
+                if is_mov_cr4 {
+                    assert_eq!(
+                        (machine.context().cr4 & (1 << 21)) != 0,
+                        matches!(op, ModeOp::MovCr4SetSmap),
+                        "chained MOV CR4 must toggle CR4.SMAP before returning to dispatcher"
+                    );
+                    assert_eq!(
+                        machine.context().tlb_flush_generation(),
+                        tlb_gen_before + 1,
+                        "chained MOV CR4 SMAP toggle must flush the TLB"
+                    );
+                }
             }
             for _ in 0..8 {
                 let launch = machine
                     .running()
                     .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
                     .unwrap();
-                match launch.exit {
-                    Some(SoftMachineExit::UnhandledSensitive {
-                        next_rip,
-                        op: carrick_softcpu_x86::SensitiveOp::Lmsw,
-                        ..
-                    }) => {
-                        // SoftMachine surfaces LMSW as a sensitive exit; the
-                        // embedder applies CR0[3:0] (without clearing PE) and resumes.
-                        let ctx = machine.context_mut();
-                        let ax = ctx.gpr[reg::RAX] & 0xf;
-                        ctx.cr0 = (ctx.cr0 & !0xe) | (ax & 0xe) | (ctx.cr0 & 1) | (ax & 1);
-                        ctx.rip = next_rip;
-                    }
-                    Some(exit) => {
-                        final_exit = Some(exit);
-                        break;
-                    }
-                    None => {}
+                if let Some(exit) = launch.exit {
+                    final_exit = Some(exit);
+                    break;
                 }
             }
             if warm_same_mode {
@@ -6233,6 +6244,13 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
                     final_exit,
                     Some(SoftMachineExit::IoOut { port: 0x80, .. })
                 ));
+                if is_mov_cr4 {
+                    assert_eq!(
+                        machine.context().tlb_flush_generation(),
+                        tlb_gen_before,
+                        "pass 0 unchanged MOV CR4 must not flush the TLB before pass 1"
+                    );
+                }
             } else if expect_read_ok {
                 assert!(
                     matches!(final_exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })),
@@ -6248,7 +6266,7 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
             }
             if pass == 1 {
                 assert!(
-                    machine.cpu().chained_block_count() >= chained_before + 2,
+                    machine.cpu().chained_block_count() >= chained_before + 4,
                     "pass 2 must run inside a warmed chain before entering B"
                 );
                 assert!(
@@ -6261,9 +6279,13 @@ fn invariant_m_mode_key_cannot_change_inside_a_chained_launch() {
 }
 
 /// #3863 slice 3 (Invariant S): `STI` (IF was 0), `POPFQ` setting TF,
-/// `MOV DR7` arming a breakpoint on the next instruction, `MOV CR0` setting
-/// TS, and `LMSW` setting TS, each inside a warmed chain with fuel left,
-/// always end the launch so the next instruction runs in a new stepping launch.
+/// `MOV DR7` arming a breakpoint on the next instruction, and `MOV CR0`
+/// setting TS, each inside a warmed chain with fuel left, always end the
+/// launch so the next instruction runs in a new stepping launch. `LMSW` is
+/// unemulated in `SoftMachine` (`UnhandledSensitive`, stopped by the carrier
+/// with `SoftStop::Unsupported`), so its case witnesses the real production
+/// exit boundary reached through a warmed chain: exact `UnhandledSensitive`
+/// exit, exact RIP, untouched CR0, and untouched successor.
 #[test]
 fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
     #[derive(Clone, Copy)]
@@ -6289,12 +6311,14 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
         // A: inc rcx; cmp rcx, 4; jb A (warms and chains inside translated code
         //    with fuel left before falling into B!)
         // B: <step-enabling op>
-        // C: next instruction (tested for exact trap/interrupt/step boundary!)
+        // C: next instruction (tested for exact trap/interrupt/step boundary,
+        //    or untouched state for unemulated LMSW)
         let mut code = vec![
             0x48, 0xff, 0xc1, // inc rcx
             0x48, 0x83, 0xf9, 0x04, // cmp rcx, 4
             0x72, 0xf7, // jb A (-9)
         ];
+        let b_va = CODE_VA + code.len() as u64;
         match op {
             StepOp::Sti => code.push(0xfb),
             StepOp::PopfqTf => code.extend_from_slice(&[0x41, 0x53, 0x9d]),
@@ -6312,9 +6336,16 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                 // C: inc r11 (3B); inc r12 (3B); out 0x80
                 code.extend_from_slice(&[0x49, 0xff, 0xc3, 0x49, 0xff, 0xc4, 0xe6, 0x80]);
             }
-            StepOp::MovCr0Ts | StepOp::LmswTs => {
+            StepOp::MovCr0Ts => {
                 // C: movq xmm0, rax (5B -> must raise #NM at c_va); out 0x80
                 code.extend_from_slice(&[0x66, 0x48, 0x0f, 0x6e, 0xc0, 0xe6, 0x80]);
+            }
+            StepOp::LmswTs => {
+                // C: inc r11 (3B); movq xmm0, rax (5B); out 0x80 — must remain
+                // completely untouched when LMSW stops at UnhandledSensitive.
+                code.extend_from_slice(&[
+                    0x49, 0xff, 0xc3, 0x66, 0x48, 0x0f, 0x6e, 0xc0, 0xe6, 0x80,
+                ]);
             }
         }
 
@@ -6329,13 +6360,14 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
 
         // Pass 0 warms A->A and A->B (for PopfqTf, pass 0 runs with TF=0 so an
         // illegal POPFQ chain tail would link B->C while non-stepping); Pass 1
-        // enters A chained directly into B with full fuel and turns stepping ON!
+        // enters A chained directly into B with full fuel!
         for pass in 0..2 {
             let warm_no_tf = pass == 0 && matches!(op, StepOp::PopfqTf);
             let ctx = machine.context_mut();
             ctx.rflags = 0x2; // IF=0, TF=0
             ctx.interrupt_shadow = false;
             ctx.cr0 &= !(1 << 3);
+            let cr0_before = ctx.cr0;
             ctx.dr[0] = c_va;
             ctx.dr[7] = 0;
             ctx.gpr[reg::RCX] = 0;
@@ -6359,22 +6391,113 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                 // Clear any ISR bit left by pass 0 before injecting again on pass 1.
                 ctx.lapic_mmio_write(carrick_softcpu_x86::LAPIC_EOI_OFFSET, &0u32.to_le_bytes());
                 assert!(machine.apic_node().inject_interrupt(CHAIN_VECTOR));
+                if pass == 1 {
+                    // `inject_interrupt` sets the APIC attention word, which forces
+                    // the very next edge to exit once and clear attention while
+                    // `IRR[CHAIN_VECTOR]` stays pending (IF=0). Clear that one-shot
+                    // attention edge with a 1-block launch, then reset `rcx`/`rip`
+                    // so the pass 1 launch chains A(4x) -> B(STI) in one dispatch.
+                    let drain = machine.running().run_chain(1, &|| true, |_, _| {}).unwrap();
+                    assert_eq!(drain.exit, None);
+                    let ctx = machine.context_mut();
+                    ctx.gpr[reg::RCX] = 0;
+                    ctx.rip = CODE_VA;
+                }
             }
 
             let step_before = machine.cpu().stepping_launch_count();
             let dispatches_before = machine.cpu().dispatch_count();
             let chained_before = machine.cpu().chained_block_count();
-            if pass == 1 && matches!(op, StepOp::PopfqTf) {
+            if matches!(op, StepOp::LmswTs) {
+                let exit = if pass == 1 {
+                    let first = machine
+                        .running()
+                        .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
+                        .unwrap();
+                    assert_eq!(
+                        first.blocks, 5,
+                        "LMSW pass 1 must reach LMSW after A (4x) + B in one chained launch"
+                    );
+                    assert_eq!(
+                        machine.cpu().dispatch_count(),
+                        dispatches_before + 1,
+                        "LMSW pass 1 must enter B through the warmed chain in one dispatch"
+                    );
+                    assert_eq!(
+                        machine.cpu().chained_block_count(),
+                        chained_before + 4,
+                        "LMSW pass 1 must follow 3x A->A plus A->B (4 chained edges)"
+                    );
+                    first.exit
+                } else {
+                    let mut exit = None;
+                    for _ in 0..8 {
+                        let launch = machine
+                            .running()
+                            .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                            .unwrap();
+                        if launch.exit.is_some() {
+                            exit = launch.exit;
+                            break;
+                        }
+                    }
+                    exit
+                };
+                assert_eq!(
+                    exit,
+                    Some(SoftMachineExit::UnhandledSensitive {
+                        rip: b_va,
+                        next_rip: c_va,
+                        op: carrick_softcpu_x86::SensitiveOp::Lmsw,
+                    }),
+                    "pass {pass}: LMSW must end the launch at the real UnhandledSensitive exit"
+                );
+                assert_eq!(
+                    machine.context().rip,
+                    b_va,
+                    "pass {pass}: LMSW exit must leave RIP at the LMSW instruction"
+                );
+                assert_eq!(
+                    machine.context().cr0,
+                    cr0_before,
+                    "pass {pass}: unemulated LMSW must leave CR0 untouched"
+                );
+                assert_eq!(machine.context().gpr[reg::RCX], 4);
+                assert_eq!(
+                    machine.context().gpr[reg::R11],
+                    0,
+                    "pass {pass}: successor C must remain untouched after LMSW exit"
+                );
+                assert_eq!(machine.context().gpr[reg::R12], 0);
+                assert_eq!(machine.context().gpr[reg::R13], 0);
+                assert_eq!(machine.cpu().stepping_launch_count(), step_before);
+                continue;
+            }
+            if pass == 1 {
                 let first = machine
                     .running()
                     .run_chain(CHAIN_QUANTUM, &|| true, |_, _| {})
                     .unwrap();
                 assert_eq!(
                     first.blocks, 5,
-                    "POPFQ setting TF must end the launch after A (4x) + B, before C"
+                    "pass 1 first launch must stop after A (4x) + step-enabling B, before C"
                 );
                 assert_eq!(first.exit, None);
-                assert_eq!(machine.context().rip, c_va);
+                assert_eq!(
+                    machine.context().rip,
+                    c_va,
+                    "RIP must stop at C so C runs in a fresh stepping launch"
+                );
+                assert_eq!(
+                    machine.cpu().dispatch_count(),
+                    dispatches_before + 1,
+                    "pass 1 first launch must reach B through the warmed chain in one dispatch"
+                );
+                assert_eq!(
+                    machine.cpu().chained_block_count(),
+                    chained_before + 4,
+                    "pass 1 first launch must follow 3x A->A plus A->B (4 chained edges)"
+                );
             }
             let mut final_exit = None;
             for _ in 0..8 {
@@ -6382,24 +6505,9 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     .running()
                     .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
                     .unwrap();
-                match launch.exit {
-                    Some(SoftMachineExit::UnhandledSensitive {
-                        next_rip,
-                        op: carrick_softcpu_x86::SensitiveOp::Lmsw,
-                        ..
-                    }) => {
-                        // SoftMachine surfaces LMSW as a sensitive exit; the
-                        // embedder applies CR0[3:0] (without clearing PE) and resumes.
-                        let ctx = machine.context_mut();
-                        let ax = ctx.gpr[reg::RAX] & 0xf;
-                        ctx.cr0 = (ctx.cr0 & !0xe) | (ax & 0xe) | (ctx.cr0 & 1) | (ax & 1);
-                        ctx.rip = next_rip;
-                    }
-                    Some(exit) => {
-                        final_exit = Some(exit);
-                        break;
-                    }
-                    None => {}
+                if let Some(exit) = launch.exit {
+                    final_exit = Some(exit);
+                    break;
                 }
             }
             if warm_no_tf {
@@ -6437,7 +6545,7 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     assert_eq!(machine.context().gpr[reg::R11], 0, "pre-fetch #DB before C");
                     assert_eq!(machine.context().gpr[reg::R13], c_va);
                 }
-                StepOp::MovCr0Ts | StepOp::LmswTs => {
+                StepOp::MovCr0Ts => {
                     assert_eq!(
                         machine.context().gpr[reg::R13],
                         c_va,
@@ -6447,10 +6555,11 @@ fn invariant_s_step_bit_cannot_turn_on_inside_a_chained_launch() {
                     // launches inside the #NM ISR while CR0.TS remains set.
                     assert_eq!(machine.cpu().stepping_launch_count(), step_before + 3);
                 }
+                StepOp::LmswTs => unreachable!(),
             }
             if pass == 1 {
                 assert!(
-                    machine.cpu().chained_block_count() >= chained_before + 2,
+                    machine.cpu().chained_block_count() >= chained_before + 4,
                     "pass 2 must run inside a warmed chain before entering B"
                 );
                 assert!(
