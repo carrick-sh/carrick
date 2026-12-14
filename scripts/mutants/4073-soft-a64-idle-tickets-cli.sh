@@ -4,10 +4,10 @@
 # each applied ALONE (run 49273879433 applied S4 and S6 together):
 #   S4  idle ticket handed back to the pool -> ServicedStop::Service, on its
 #       witness soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
-#   S6  idle thread-stock ticket in `finish_service`, on its witness
-#       soft_run_live_thread_births_stock_the_pool_from_the_idle_seat (the
-#       whole lane left S6 alive: run 49406395626)
-#   C4, C6  each filter with no mutant (the head's green controls)
+#   S6  idle thread-stock ticket in `finish_service`, across the whole lane
+#       (it survives: run 49406395626; 24 live births, its likely witness,
+#       hang the run on this lane too, #4099)
+#   C4  S4's filter with no mutant (the head's green control)
 # A mutant is KILLED when the run fails and a test fails carrying that
 # mutant's message. The mutation text is the one in
 # 4073-soft-a64-idle-tickets.sh.
@@ -70,10 +70,9 @@ PY
 }
 
 s4_filter=soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
-s6_filter=soft_run_live_thread_births_stock_the_pool_from_the_idle_seat
 status=0
 # name mutant filter ("" runs the whole lane)
-for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "C6 - $s6_filter" "S6 S6 $s6_filter"; do
+for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "S6 S6 -"; do
     read -r name mutant filter <<<"$row"
     restore
     [[ "$mutant" != - ]] && mutate "$mutant"
