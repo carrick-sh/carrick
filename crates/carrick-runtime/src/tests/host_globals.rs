@@ -64,9 +64,10 @@ pub(crate) fn subscribe_first_entry(
 /// The host globals `just lint-host-globals` keeps behind the lease.
 /// Dropping one from its configuration would let raw calls back in
 /// unnoticed, so the list is pinned here.
-const LEASED_PATHS: [&str; 15] = [
+const LEASED_PATHS: [&str; 16] = [
     "carrick_el1_abi::record_el1_region_host_ptr",
     "carrick_el1_abi::clear_el1_region_host_ptr_if",
+    "carrick_el1_abi::install_el1_region_host_sampler",
     "carrick_kernel::el1_delegation::clear_el1_region_host_ptr",
     "carrick_kernel::el1_zone::with_test_zone",
     "carrick_kernel::el1_zone::first_entry_test_control::subscribe",
