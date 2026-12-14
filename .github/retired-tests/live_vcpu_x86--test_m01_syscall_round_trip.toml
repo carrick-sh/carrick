@@ -1,0 +1,4 @@
+test = "live_vcpu_x86::test_m01_syscall_round_trip"
+reason = "#4077: deleted with the code it covered. It ran the M0/M1 blob through the standalone carrick-vmm-kvm run-elf binary (run_elf_kvm_x86 over X86EngineCore<KvmVmm>), which is retired; a static hello through the shared carrier is witnessed on KVM and soft x86 by x86_kvm_run."
+replaced_by = "x86_kvm_run::mounted_static_x86_elf_writes_hello_and_exits_seven_through_shared_kernel"
+pr = 4079

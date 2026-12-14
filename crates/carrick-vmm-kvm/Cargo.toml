@@ -61,8 +61,8 @@ carrick-mem = { path = "../carrick-mem" }
 # Executable publication returns the neutral page-table error domain.
 carrick-mmu-core = { path = "../carrick-mmu-core" }
 carrick-abi = { path = "../carrick-abi" }
-# The shared x86 engine scaffold (Stage 4-KVM): the KVM x86 lane is migrated onto
-# `X86EngineCore<KvmVmm>` instead of the hand-rolled `KvmX86TrapEngine`.
+# The shared x86 ISA mechanics (`X86Vcpu`, segment and snapshot types, CPL0 entry
+# and lifecycle) the CPL0 carrier drives on KVM.
 carrick-x86 = { path = "../carrick-x86" }
 carrick-x86-cpl0-host = { path = "../carrick-x86-cpl0-host" }
 # The shared aarch64 engine scaffold (Stage 2-KVM): the KVM aarch64 lane is

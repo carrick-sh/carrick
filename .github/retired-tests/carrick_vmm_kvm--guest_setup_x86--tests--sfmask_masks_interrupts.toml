@@ -1,0 +1,4 @@
+test = "carrick_vmm_kvm::guest_setup_x86::tests::sfmask_masks_interrupts"
+reason = "#4077: guest_setup_x86 served only the retired KVM x86 M2 run-elf engine and is deleted. The test covers the shared X8664GuestArch::bootstrap_sysregs SFMASK, so it moved unchanged to carrick-hal beside that value."
+replaced_by = "carrick_hal::x8664_arch::tests::sfmask_masks_interrupts"
+pr = 4079

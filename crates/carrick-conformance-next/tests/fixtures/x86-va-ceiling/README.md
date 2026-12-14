@@ -9,8 +9,11 @@ Build from the repository root (the same static ELF runs natively and in KVM):
 ```
 cargo build --locked --release --manifest-path crates/carrick-conformance-next/tests/fixtures/x86-va-ceiling/Cargo.toml --target x86_64-unknown-linux-musl --target-dir target/x86-va-ceiling
 target/x86-va-ceiling/x86_64-unknown-linux-musl/release/x86-va-ceiling
-CARRICK_RUN_ID=x86-va-ceiling-live target/debug/carrick-vmm-kvm run-elf target/x86-va-ceiling/x86_64-unknown-linux-musl/release/x86-va-ceiling
 ```
+
+The standalone `carrick-vmm-kvm run-elf` host that recorded the KVM
+observation is retired (#4077); a live KVM run now goes through `carrick run`
+and the shared kernel.
 
 The committed oracle records the source hash and native executable hash.
 Refresh `oracle.json` deliberately after a source change, recording
@@ -26,8 +29,8 @@ The green contract checks errno `12` and zero backend protection calls at
 64, 512 and 2048 GiB; a separate test leaves one gap ending exactly at `2^47-4096`.
 
 The conformance-next in-process runner requires a macOS/AArch64 host and
-AArch64 guest for HVPatch. This fixture therefore has native and standalone
-KVM observations, with the shared-dispatcher live binding explicitly open.
+AArch64 guest for HVPatch. This fixture therefore has native and (historical)
+standalone KVM observations, with the shared-dispatcher live binding explicitly open.
 The existing KVM CPL0
 entry (6 tests) and standalone live-vCPU smoke (2 tests, including musl hello)
 pass on this host but do not exercise the shared dispatcher mmap placement.
