@@ -516,6 +516,15 @@ impl WorkerKick {
         // The zone marks durable work, but KVM has no registered slot kicker:
         // the loaded carrier still needs its exact hardware exit.
         if let Some(hardware) = self.hardware.lock().as_ref() {
+            // Published before the kick, so the kicked worker's exit always
+            // follows it: the pump's delivery identity for #4010's witness.
+            #[cfg(feature = "carrier-pool-test-control")]
+            tracing::trace!(
+                target: "carrick::host_signal_kick",
+                vcpu = hardware.raw_vcpu_id,
+                physical_idle = matches!(*guest_idle, Some(GuestIdleTarget::Physical)),
+                "host signal pump kicked a worker's hardware run"
+            );
             hardware.handle.kick();
         }
         drop(guest_idle);
