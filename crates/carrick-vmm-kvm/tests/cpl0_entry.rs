@@ -6000,6 +6000,36 @@ die:
     assert_eq!(record.cs & 3, 3);
 }
 
+/// #4057: the loaded seat's half of the one fault-record arm. The root may
+/// run only on CPU 0 (affinity 1), the executor's claimed and loaded seat,
+/// and raises #UD there before any syscall, so its fault doorbell stops a
+/// loaded CPU and the record is captured by re-entering that loaded task.
+/// The idle peer's half is `idle_peer_user_fault_doorbell_publishes_fault_record`.
+#[test]
+fn loaded_seat_user_fault_doorbell_publishes_fault_record() {
+    let asm = r#"
+.global _start
+.text
+_start:
+    movabs $0x8badf00d40570001, %rax
+    ud2
+"#;
+    let elf = compile_static_gas_witness(asm);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_root_affinity(&program, 32, 1, |_| {})
+        .expect("loaded seat fault run");
+    assert_eq!(outcome.run.terminating_signal, Some(libc::SIGILL));
+    assert_eq!(outcome.run.exit_code, 128 + libc::SIGILL);
+    let record = outcome
+        .fault_record
+        .expect("loaded seat fault doorbell must publish FaultDoorbellRecord");
+    assert_eq!(record.vector, 6);
+    assert_eq!(record.cs & 3, 3);
+    // Every record word came from this loaded CPU's own re-entries: the
+    // high-bit, asymmetric rax survives whole.
+    assert_eq!(record.saved_rax, 0x8bad_f00d_4057_0001);
+}
+
 /// #2660: a woken member whose MM's Gate (the host's exclusion) refuses its
 /// install in `schedule` is "not now": it parks on the Gate's release and
 /// resumes exactly as the refused switch-in would have, never requeued to
