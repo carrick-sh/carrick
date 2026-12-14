@@ -613,8 +613,8 @@ fn drive(
                 };
                 let kernel = root.kernel();
                 let status = lease
-                    .service_physical_doorbell_with_host_file(
-                        task,
+                    .service_doorbell_with_host_file(
+                        carrick_x86_cpl0_host::carrier_cpu::StoppedSeat::Loaded(task),
                         &stopped.exit,
                         |served, doorbell| {
                             carrick_kernel::el1_delegation::settle_host_work_boundary(
