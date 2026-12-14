@@ -7,10 +7,8 @@
 #   M1: a removed write is not edited (the #3299 hole)
 #   M2: an execute grant is not edited
 #   M3: PROT_NONE is not edited
-#   M4: runtime.rs's single-threaded loop skips the edit (killed by
-#       carrick-runtime runtime_loop_narrows_a_read_only_alias_published_writable,
-#       a platform-macos test: run `scripts/mutants/3299-alias-protection.sh M4`
-#       on a Mac)
+# (M4 mutated runtime.rs's single-threaded fixture loop, which #4081 retired
+# with its runtime_loop witness.)
 # A mutant counts as killed only when a test result reads FAILED; a build
 # error is reported NOT RUN.
 set -euo pipefail
@@ -30,8 +28,6 @@ mutate() {
     M2) replace 'let exec_granted = !self.executable && flags.contains(carrick_abi::LinuxProtFlags::EXEC);' \
         'let exec_granted = false;' "$2/$file" ;;
     M3) replace '        if prot_none {' '        if false && prot_none {' "$2/$file" ;;
-    M4) replace 'published.protection_edit(prot, prot_none)' 'carrick_hal::HostAliasProtectionEdit::None' \
-        "$2/crates/carrick-runtime/src/runtime.rs" ;;
     *) echo "unknown mutant $1" >&2; return 2 ;;
     esac
     if git -C "$2" diff --quiet; then
@@ -50,18 +46,13 @@ if [ "${1:-}" = "--patch" ]; then
 fi
 
 status=0
-# Mutants to run: the arguments, else all four (`... M4` on a Mac).
-if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3 M4); fi
+# Mutants to run: the arguments, else all three.
+if [ "$#" -gt 0 ]; then mutants=("$@"); else mutants=(M1 M2 M3); fi
 for m in "${mutants[@]}"; do
     tree=$(mktemp -d)
     git -C "$repo" worktree add -q --detach "$tree" HEAD
     mutate "$m" "$tree"
-    if [ "$m" = M4 ]; then
-        # runtime_loop is platform-macos only: M4 runs on a Mac.
-        run=(cargo test -q -p carrick-runtime --test runtime_loop runtime_loop_narrows_a_read_only_alias_published_writable)
-    else
-        run=(cargo test -q -p carrick-hal --lib host_alias_protection)
-    fi
+    run=(cargo test -q -p carrick-hal --lib host_alias_protection)
     if (cd "$tree" && CARGO_TARGET_DIR="$tree/target" "${run[@]}") > "$tree.log" 2>&1; then
         echo "$m SURVIVED (see $tree.log)"
         status=1
