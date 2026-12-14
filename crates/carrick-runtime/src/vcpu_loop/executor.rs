@@ -1566,7 +1566,7 @@ where
                     // enrolment succeed; when either refuses, the scheduler
                     // drops it unrun and that drop releases the child's job
                     // reservation before the child is ever published.
-                    let activate = move || match vfork_activation {
+                    let activate = move |_enrolled| match vfork_activation {
                         Some(activation) => activation
                             .activate()
                             .map_err(|error| death.publish(error.to_string())),

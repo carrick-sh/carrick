@@ -1997,15 +1997,17 @@ fn second_wake_during_handoff_cannot_queue_the_unenrolled_runnable_successor() {
     );
     release.wait();
     settle.join().expect("settler").expect("enrolled handoff");
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+        "the enrolled successor holds its ready event before it is claimed",
+    );
+    assert_eq!(fixture.scheduler.queued_len(), 1, "published after enrol");
     let claim = fixture
         .scheduler
         .take(&fixture.executor)
         .expect("the enrolled successor is claimable");
     assert_eq!(claim.thread_key(), root);
-    assert_eq!(
-        fixture.context.thread().blocked_ready_event_for_test(),
-        Ok(ContinuationEvent::Ready),
-    );
     assert_eq!(fixture.scheduler.queued_len(), 0, "one row, not two");
     fixture
         .scheduler
@@ -2043,15 +2045,16 @@ fn close_with_a_latched_wake_keeps_the_queue_open_until_the_successor_is_publish
         1,
         "the successor has its row"
     );
+    assert_eq!(
+        fixture.context.thread().blocked_ready_event_for_test(),
+        Ok(ContinuationEvent::Ready),
+        "the published successor is enrolled and holds its ready event",
+    );
     let claim = fixture
         .scheduler
         .take(&fixture.executor)
         .expect("the successor is claimable while the queue drains");
     assert_eq!(claim.thread_key(), root);
-    assert_eq!(
-        fixture.context.thread().blocked_ready_event_for_test(),
-        Ok(ContinuationEvent::Ready),
-    );
     fixture
         .scheduler
         .settle_exited(claim)
@@ -2092,7 +2095,7 @@ fn deferred_step_is_dropped_unrun_when_the_registration_is_cancelled_during_hand
             fixture.running,
             fixture.continuation,
             fixture.registration,
-            move || {
+            move |_enrolled| {
                 let _captured = &captured;
                 step_ran.fetch_add(1, Ordering::SeqCst);
                 Ok::<(), core::convert::Infallible>(())
@@ -2188,7 +2191,7 @@ fn deferred_step_is_dropped_unrun_when_the_target_was_reaped() {
             fixture.running,
             fixture.continuation,
             fixture.registration,
-            move || {
+            move |_enrolled| {
                 step_ran.fetch_add(1, Ordering::SeqCst);
                 Ok::<(), core::convert::Infallible>(())
             },

@@ -608,6 +608,16 @@ impl CarrierWaitServiceInner {
         }
     }
 
+    /// Whether `token`'s registration is bound but not yet enrolled: the
+    /// window between a seat handoff's release and its enrolment.
+    pub(super) fn enrolment_pending(&self, token: ContinuationWakeToken) -> bool {
+        self.state
+            .lock()
+            .entries
+            .get(&token.continuation)
+            .is_some_and(|entry| entry.token == token && !entry.enrolment_complete)
+    }
+
     pub(super) fn complete_enrolment(
         &self,
         token: ContinuationWakeToken,

@@ -883,6 +883,9 @@ enum DrainPhase {
     Authority,
     Queued,
     Claimed,
+    /// A blocked-continuation settlement between its claim's release and
+    /// its successor's publication or exact retirement.
+    Settlement,
 }
 
 /// Non-cloneable custody of one conserved drain obligation. Queued-to-claimed
@@ -912,6 +915,7 @@ impl Drop for DrainObligation {
                 DrainPhase::Authority => queue.retire_authority(),
                 DrainPhase::Queued => queue.release_queued(),
                 DrainPhase::Claimed => queue.finish_claim(),
+                DrainPhase::Settlement => queue.release_settlement_drain(),
             }
         } else {
             self.work.release();
@@ -2185,6 +2189,14 @@ impl RunQueueInner {
     fn finish_claim(&self) {
         Self::release_authority(&self.claimed, "claimed count underflow in finish_claim");
         self.claim_boundaries.fetch_add(1, Ordering::SeqCst);
+        self.drain_work.release();
+        self.settle_close_if_closing();
+    }
+
+    /// Retire the obligation a blocked-continuation settlement kept across
+    /// its seat handoff. Its successor is published (or exactly retired) by
+    /// now, so a closing queue may finish.
+    fn release_settlement_drain(&self) {
         self.drain_work.release();
         self.settle_close_if_closing();
     }
@@ -5163,7 +5175,7 @@ impl Scheduler {
         continuation: crate::kernel::continuation::BlockedContinuation,
         registration: crate::kernel::continuation::ContinuationRegistration,
     ) -> Result<SettlementDisposition, SchedulerError> {
-        self.settle_blocked_continuation_then(running, continuation, registration, || {
+        self.settle_blocked_continuation_then(running, continuation, registration, |_enrolled| {
             Ok::<(), core::convert::Infallible>(())
         })
         .map_err(|error| match error {
@@ -5177,16 +5189,23 @@ impl Scheduler {
     ///
     /// `after_enrol` is the deferred publication step of a parked operation
     /// whose wake source does not exist until it runs (a vfork child's
-    /// activation). It never runs when enrolment fails, so dropping its
-    /// captured state is the rollback. When it fails after a successful
-    /// enrolment the parked thread is failed exactly once at its successor
-    /// generation, which also cancels its wait registration.
+    /// activation). It runs only against the registration owner's
+    /// [`EnrolledHandoff`](crate::kernel::continuation::EnrolledHandoff)
+    /// proof: never when enrolment fails, when the registration was
+    /// cancelled inside the handoff window, or when the target was reaped.
+    /// Dropping its captured state is the rollback. When it fails after a
+    /// successful enrolment the parked thread is failed exactly once at its
+    /// successor generation, which also cancels its wait registration.
+    ///
+    /// The settlement keeps one drain obligation from its claim's release
+    /// until its successor is published or exactly retired, so a closing
+    /// queue cannot finish while a latched wake's successor has no row.
     pub fn settle_blocked_continuation_then<E>(
         &self,
         mut running: RunnableThread,
         mut continuation: crate::kernel::continuation::BlockedContinuation,
         registration: crate::kernel::continuation::ContinuationRegistration,
-        after_enrol: impl FnOnce() -> Result<(), E>,
+        after_enrol: impl FnOnce(crate::kernel::continuation::EnrolledHandoff) -> Result<(), E>,
     ) -> Result<SettlementDisposition, BlockedHandoffError<E>> {
         let _transition = self.generation_transition.lock();
         let predecessor = running.generation();
@@ -5258,29 +5277,54 @@ impl Scheduler {
             at_clear.wait();
             release.wait();
         }
+        // The claim was this settlement's drain obligation, and a latched
+        // wake may already have made the successor Runnable: keep one
+        // obligation from here until that successor is published or exactly
+        // retired, so a closing queue cannot finish in between. The seat
+        // itself is released now, before enrolment.
+        let settlement_drain = DrainObligation::retain(&self.queue.inner, DrainPhase::Settlement);
         running.finish_claim();
         let reason = super::objects::ExecutionFailure::SnapshotRestoreFailed;
-        if observed == GenerationTransitionOutcome::Recorded {
-            if let Some(handoff) = enrol_handoff {
-                if handoff.enrol().is_err() {
-                    // `after_enrol` is dropped unrun: its captured state is
-                    // the only rollback the deferred step needs.
+        // Only a successful enrolment admits the deferred step. A reaped
+        // target has no enrolment, and a registration cancelled inside the
+        // handoff window is already terminal: in both, `after_enrol` is
+        // dropped unrun, and its captured state is the only rollback the
+        // deferred step needs.
+        let enrolled = if observed == GenerationTransitionOutcome::Recorded {
+            match enrol_handoff {
+                crate::kernel::continuation::HandoffRegistration::Enrolled(enrolled) => {
+                    Some(enrolled)
+                }
+                crate::kernel::continuation::HandoffRegistration::Pending(handoff) => match handoff
+                    .enrol()
+                {
+                    Ok(crate::kernel::continuation::HandoffEnrolment::Enrolled(enrolled)) => {
+                        Some(enrolled)
+                    }
+                    Ok(crate::kernel::continuation::HandoffEnrolment::AlreadyTerminal) => None,
+                    Err(_) => {
+                        if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
+                            self.fail_runnable_exact(running.thread_key(), successor, reason)?;
+                        }
+                        return Err(SchedulerError::from(RunQueueError::AuthorityMismatch).into());
+                    }
+                },
+            }
+        } else {
+            None
+        };
+        match enrolled {
+            // The registration is live, so the deferred step may now publish
+            // the source that wakes it.
+            Some(enrolled) => {
+                if let Err(error) = after_enrol(enrolled) {
                     if !self.fail_blocked_exact(running.thread_key(), successor, reason)? {
                         self.fail_runnable_exact(running.thread_key(), successor, reason)?;
                     }
-                    return Err(SchedulerError::from(RunQueueError::AuthorityMismatch).into());
+                    return Err(BlockedHandoffError::AfterEnrol(error));
                 }
             }
-        }
-        // The registration is live (or the target is already terminal), so
-        // the deferred step may now publish the source that wakes it.
-        if let Err(error) = after_enrol() {
-            if observed == GenerationTransitionOutcome::Recorded
-                && !self.fail_blocked_exact(running.thread_key(), successor, reason)?
-            {
-                self.fail_runnable_exact(running.thread_key(), successor, reason)?;
-            }
-            return Err(BlockedHandoffError::AfterEnrol(error));
+            None => drop(after_enrol),
         }
         if observed == GenerationTransitionOutcome::Recorded {
             self.apply_settlement_action(
@@ -5290,6 +5334,7 @@ impl Scheduler {
                 None,
             )?;
         }
+        drop(settlement_drain);
         Ok(SettlementDisposition::from_outcome(observed))
     }
 
