@@ -34,7 +34,11 @@ use carrick_hal::fork_stock::crossing::{ForkStockRoute, ForkStockServed};
 use crate::stopped_abi::{RetainedAbiRegion, abi_stack_ptr, abi_stack_record, stopped_execution};
 
 /// The X0 answer of one AArch64 fork-stock crossing: `SUCCESS`, `DENIED`
-/// or `INVALID`, and nothing else.
+/// or `INVALID`, and nothing else. No other crate can mint another word:
+///
+/// ```compile_fail,E0423
+/// let _ = carrick_aarch64::fork_crossing::ForkStockReply(5);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForkStockReply(u64);
 
@@ -122,7 +126,14 @@ impl CrossingRecord for VforkLifecycleExchange {}
 /// under.
 ///
 /// Every view of the record borrows the crossing mutably, so one custody
-/// step holds at most one live view of it.
+/// step holds at most one live view of it. The views are the four wire
+/// records a crossing names; no other type is read off the stopped stack:
+///
+/// ```compile_fail,E0624
+/// fn read(crossing: &mut carrick_aarch64::fork_crossing::StoppedForkCrossing<'_>) {
+///     let _ = crossing.record::<&'static str>();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct StoppedForkCrossing<'a> {
     region: RetainedAbiRegion<'a>,
