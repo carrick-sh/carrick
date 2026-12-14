@@ -415,8 +415,8 @@ impl PreparedNativeExecSuccessor {
             .asid_allocator()
             .allocate_unpublished()
             .map_err(|error| TrapError::Hypervisor(format!("test exec ASID: {error}")))?;
-        let mut physical = crate::fork_stock::NativeChildPhysical::default();
-        physical.sources.bind_executable(executable);
+        let mut physical = crate::trap::empty_native_child_physical();
+        physical.sources_mut().bind_executable(executable);
         Ok(Self {
             physical,
             asid,
@@ -494,9 +494,9 @@ pub(crate) fn prepare_native_exec_successor(
         TrapError::Hypervisor("native exec successor has no initial stack".to_owned())
     })?;
     let mut physical = install_native_exec_physical(backing, root_slot)?;
-    physical.sources.bind_executable(executable);
+    physical.sources_mut().bind_executable(executable);
     for source in sources {
-        physical.sources.inherit(source);
+        physical.sources_mut().inherit(source);
     }
     Ok(PreparedNativeExecSuccessor {
         physical,
@@ -959,7 +959,7 @@ fn install_native_exec_physical(
             })?;
         inherited.push(retained);
     }
-    Ok(crate::fork_stock::NativeChildPhysical::new(inherited))
+    Ok(crate::trap::native_child_physical(inherited))
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

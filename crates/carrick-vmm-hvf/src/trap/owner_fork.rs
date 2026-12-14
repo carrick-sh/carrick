@@ -193,39 +193,35 @@ unsafe impl OwnerForkPhysicalBackend for HvfOwnerForkBackend {
 
 /// A pin owns the exact physical record and allocation selected by the owner.
 /// No host pointer can outlive its source allocation through this receipt.
-pub struct ForkPhysicalRetention(
-    carrick_aarch64::owner_fork::ForkPhysicalRetention<
-        HvfOwnerForkBrand,
-        CarrierStage2Pin,
-        Arc<GlobalFrameSharedMapping>,
-        Arc<crate::fork_stock::NativeFrameBacking>,
-    >,
-);
+pub(crate) type ForkPhysicalRetention = carrick_aarch64::owner_fork::ForkPhysicalRetention<
+    HvfOwnerForkBrand,
+    CarrierStage2Pin,
+    Arc<GlobalFrameSharedMapping>,
+    Arc<crate::fork_stock::NativeFrameBacking>,
+>;
 
-impl core::fmt::Debug for ForkPhysicalRetention {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Debug::fmt(&self.0, formatter)
-    }
+/// A native child MM's physical custody in HVF's fork stock: the shared
+/// AArch64 owner (#4102 L6a-1) over HVF's stage-2 pins and frame backings.
+pub(crate) type NativeChildPhysical = carrick_aarch64::owner_fork::NativeChildPhysical<
+    HvfOwnerForkBrand,
+    CarrierStage2Pin,
+    Arc<GlobalFrameSharedMapping>,
+    Arc<crate::fork_stock::NativeFrameBacking>,
+>;
+
+/// A native child's custody over the rows its fork retained, under HVF's
+/// owner-fork seal.
+pub(crate) fn native_child_physical(inherited: Vec<ForkPhysicalRetention>) -> NativeChildPhysical {
+    NativeChildPhysical::new(&HVF_OWNER_FORK_SEAL, inherited)
 }
 
-impl ForkPhysicalRetention {
-    pub fn retained_host_backing(
-        &self,
-    ) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>> {
-        self.0.retained_host_backing()
-    }
-
-    pub fn selected(&self) -> PortalForkCustody {
-        self.0.selected()
-    }
-
-    #[cfg(test)]
-    fn retained_frames(&self) -> &[(CarrierStage2Pin, Arc<GlobalFrameSharedMapping>)] {
-        self.0.retained_frames(&HVF_OWNER_FORK_SEAL)
-    }
+/// Custody with no inherited rows, under HVF's owner-fork seal.
+#[cfg(test)]
+pub(crate) fn empty_native_child_physical() -> NativeChildPhysical {
+    NativeChildPhysical::empty(&HVF_OWNER_FORK_SEAL)
 }
 
-pub struct ForkPhysicalCustody(
+pub(crate) struct ForkPhysicalCustody(
     carrick_aarch64::owner_fork::ForkPhysicalCustody<HvfOwnerForkBrand, HvfOwnerForkBackend>,
 );
 
@@ -261,10 +257,8 @@ impl ForkPhysicalCustody {
         ipa: u64,
         len: u64,
     ) -> Result<Option<ForkPhysicalRetention>, TrapError> {
-        Ok(self
-            .0
-            .retain_published_exec_mapping(&HVF_OWNER_FORK_SEAL, va, ipa, len)?
-            .map(ForkPhysicalRetention))
+        self.0
+            .retain_published_exec_mapping(&HVF_OWNER_FORK_SEAL, va, ipa, len)
     }
 }
 
@@ -281,7 +275,7 @@ impl ForkCustody for ForkPhysicalCustody {
         request: PortalForkRequest,
         selected: PortalForkCustody,
     ) -> Result<Option<Self::Retention>, TrapError> {
-        Ok(self.0.retain(request, selected)?.map(ForkPhysicalRetention))
+        self.0.retain(request, selected)
     }
 }
 
@@ -927,7 +921,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        let destination = &retained.retained_frames()[1].1;
+        let destination = &retained.retained_frames(&HVF_OWNER_FORK_SEAL)[1].1;
         // SAFETY: the receipt pins the copied destination extent.
         assert_eq!(unsafe { *destination.host_base() }, 0x53);
         assert_eq!(custody.publish_user_executable(
@@ -985,12 +979,18 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(a.retained_frames().len(), 1);
-        assert_eq!(b.retained_frames().len(), 1);
+        assert_eq!(a.retained_frames(&HVF_OWNER_FORK_SEAL).len(), 1);
+        assert_eq!(b.retained_frames(&HVF_OWNER_FORK_SEAL).len(), 1);
         // SAFETY: each exact record pin keeps its allocation alive.
         unsafe {
-            assert_eq!(*a.retained_frames()[0].1.host_base(), 0x41);
-            assert_eq!(*b.retained_frames()[0].1.host_base(), 0x42);
+            assert_eq!(
+                *a.retained_frames(&HVF_OWNER_FORK_SEAL)[0].1.host_base(),
+                0x41
+            );
+            assert_eq!(
+                *b.retained_frames(&HVF_OWNER_FORK_SEAL)[0].1.host_base(),
+                0x42
+            );
         }
         // A block receipt spans physical records; custody follows records,
         // rather than assuming one allocation for one owner-selected leaf.
@@ -1006,7 +1006,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(both.retained_frames().len(), 2);
+        assert_eq!(both.retained_frames(&HVF_OWNER_FORK_SEAL).len(), 2);
         drop((a, b, both));
         for ipa in [ipa_a, ipa_b] {
             assert!(matches!(

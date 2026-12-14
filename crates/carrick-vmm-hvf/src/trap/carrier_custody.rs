@@ -4230,12 +4230,7 @@ mod carrier_vm_custody_tests {
                             &mut reserve,
                             |_| true,
                             |_| true,
-                            |_, _, _| {
-                                Ok(crate::fork_stock::NativeChildPhysical {
-                                    inherited: vec![retained],
-                                    ..Default::default()
-                                })
-                            },
+                            |_, _, _| Ok(crate::trap::native_child_physical(vec![retained])),
                         )
                         .expect("reserve custody");
                     let mut commit =

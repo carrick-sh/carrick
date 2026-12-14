@@ -269,6 +269,179 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
     }
 }
 
+/// One native child MM's physical custody in an AArch64 carrier's fork
+/// stock (#4102 L6a-1, moved from `carrick-vmm-hvf`'s `fork_stock.rs`): the
+/// [`ForkPhysicalRetention`]s its fork inherited, ordered by VA, every byte
+/// source its custody holds, and the frames supplied to it since birth with
+/// their rollback.
+///
+/// Building one takes the owning carrier's `&B::Seal`, so no other crate
+/// can mint custody under a carrier's brand:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::owner_fork::{NativeChildPhysical, OwnerForkBrand};
+/// enum ForeignBrand {}
+/// pub struct ForeignSeal(());
+/// unsafe impl OwnerForkBrand for ForeignBrand {
+///     type Seal = ForeignSeal;
+/// }
+/// let _ = NativeChildPhysical::<ForeignBrand, (), (), ()> {
+///     inherited: Vec::new(),
+///     sources: Default::default(),
+///     supplied: None,
+///     rollback: Default::default(),
+/// };
+/// ```
+pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
+    inherited: Vec<ForkPhysicalRetention<B, P, M, N>>,
+    sources: carrick_hal::fork_stock::ForkHostBackingCustody,
+    supplied: Option<carrick_hal::physical_grants::NativePhysicalGrants<N>>,
+    rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+}
+
+impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
+    /// A child's custody over the rows its fork retained.
+    ///
+    /// The retentions themselves are kept ordered, rather than a second
+    /// VA-to-output authority: first touch finds one covering frame in
+    /// logarithmic work even after a large fork. Every inherited host
+    /// backing seeds [`Self::fork_sources`].
+    pub fn new(_seal: &B::Seal, mut inherited: Vec<ForkPhysicalRetention<B, P, M, N>>) -> Self {
+        inherited.sort_by_key(|row| match row.selected() {
+            PortalForkCustody::Frame { va, .. } => va,
+            _ => u64::MAX,
+        });
+        let mut sources = carrick_hal::fork_stock::ForkHostBackingCustody::default();
+        for row in &inherited {
+            if let Some(source) = row.retained_host_backing() {
+                sources.inherit(source);
+            }
+        }
+        Self {
+            inherited,
+            sources,
+            supplied: None,
+            rollback: Arc::default(),
+        }
+    }
+
+    /// Custody with no inherited rows: an exec successor's, or a child
+    /// whose fork selected none.
+    pub fn empty(seal: &B::Seal) -> Self {
+        Self::new(seal, Vec::new())
+    }
+
+    /// Every byte source this MM's custody holds, as a fork from this MM
+    /// must retain them. `sources` is that one set: [`Self::new`] seeds it
+    /// from the rows inherited at birth, and an exec image or a native
+    /// private file mapping adds its source there after birth (and the
+    /// ring's release list removes it). Reading only the inherited rows
+    /// refused every fork whose parent maps a source it acquired after
+    /// birth (an exec successor's own image) as `Inventory`, which the guest
+    /// saw as EAGAIN.
+    pub fn fork_sources(&self) -> carrick_hal::fork_stock::ForkHostBackingCustody {
+        self.sources.clone()
+    }
+
+    /// The byte sources this MM's custody holds.
+    pub fn sources(&self) -> &carrick_hal::fork_stock::ForkHostBackingCustody {
+        &self.sources
+    }
+
+    /// Add or release a byte source acquired after birth.
+    pub fn sources_mut(&mut self) -> &mut carrick_hal::fork_stock::ForkHostBackingCustody {
+        &mut self.sources
+    }
+
+    /// The frames supplied to this MM since birth, if any.
+    pub fn supplied_grants(
+        &self,
+    ) -> Option<&carrick_hal::physical_grants::NativePhysicalGrants<N>> {
+        self.supplied.as_ref()
+    }
+
+    /// The rollback every supplied frame's transaction shares.
+    pub fn rollback(&self) -> &Arc<carrick_hal::physical_grants::PhysicalGrantRollback> {
+        &self.rollback
+    }
+
+    /// The private inherited frame row covering the page at `address`, if
+    /// one does: a shared row, a host backing or a structural copy never
+    /// does, nor a row that ends inside the page.
+    pub fn inherited_frame(
+        &self,
+        address: carrick_guest_arch::UserVa,
+    ) -> Option<PortalForkCustody> {
+        let index = self
+            .inherited
+            .partition_point(|row| match row.selected() {
+                PortalForkCustody::Frame { va, .. } => va <= address.raw(),
+                _ => false,
+            })
+            .checked_sub(1)?;
+        let selected = self.inherited[index].selected();
+        let PortalForkCustody::Frame {
+            va,
+            len,
+            shared: false,
+            ..
+        } = selected
+        else {
+            return None;
+        };
+        address
+            .raw()
+            .checked_sub(va)?
+            .checked_add(4096)
+            .filter(|end| *end <= len)
+            .map(|_| selected)
+    }
+}
+
+impl<B: OwnerForkBrand, P, M, N: Send + 'static> carrick_hal::physical_grants::NativeSupplyCustody
+    for NativeChildPhysical<B, P, M, N>
+{
+    type Backing = N;
+    fn supplied(
+        &mut self,
+    ) -> Option<&mut carrick_hal::physical_grants::NativePhysicalGrants<Self::Backing>> {
+        self.supplied.as_mut()
+    }
+}
+
+impl<B: OwnerForkBrand, P, M, N: Send + 'static>
+    carrick_hal::physical_grants::NativePreparedSupplyCustody for NativeChildPhysical<B, P, M, N>
+{
+    fn retained_prepared_frame(
+        &self,
+        address: carrick_guest_arch::UserVa,
+    ) -> Option<PortalForkCustody> {
+        self.inherited_frame(address)
+    }
+    fn prepared_supply(
+        &mut self,
+        owner: carrick_hal::GuestFrameOwner,
+    ) -> (
+        &mut carrick_hal::physical_grants::NativePhysicalGrants<Self::Backing>,
+        Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+    ) {
+        let rollback = Arc::clone(&self.rollback);
+        let grants = self
+            .supplied
+            .get_or_insert_with(|| carrick_hal::physical_grants::NativePhysicalGrants::new(owner));
+        (grants, rollback)
+    }
+}
+
+impl<B: OwnerForkBrand, P, M, N> core::fmt::Debug for NativeChildPhysical<B, P, M, N> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("NativeChildPhysical")
+            .field("inherited", &self.inherited)
+            .field("supplied", &self.supplied)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Carrier-neutral owner-fork physical custody driver, generic over
 /// [`OwnerForkPhysicalBackend`].
 ///
@@ -971,6 +1144,144 @@ mod tests {
             child_tables: PortalForkTableArena::new(0x0000_0008_0020_0000, 0x20_0000).unwrap(),
             parent_tables: PortalForkTableArena::new(0x0000_0008_0040_0000, 0x20_0000).unwrap(),
         }
+    }
+
+    struct Source(carrick_el1_abi::HostBackingIdentity);
+    impl carrick_hal::fork_stock::HostBackingRetention for Source {
+        fn identity(&self) -> carrick_el1_abi::HostBackingIdentity {
+            self.0
+        }
+        fn read(
+            &self,
+            _: carrick_hal::fork_stock::HostBackingRead,
+        ) -> Result<Vec<u8>, carrick_hal::fork_stock::HostBackingReadError> {
+            Err(carrick_hal::fork_stock::HostBackingReadError::Unavailable)
+        }
+    }
+
+    fn identity(handle: u64, generation: u64) -> carrick_el1_abi::HostBackingIdentity {
+        carrick_el1_abi::HostBackingIdentity::new(
+            NonZeroU64::new(handle).unwrap(),
+            NonZeroU64::new(generation).unwrap(),
+            0,
+        )
+    }
+
+    /// A child's custody, built from rows the production
+    /// [`ForkPhysicalCustody::retain`] retained in the guest's (unsorted)
+    /// selection order, finds the private frame row covering a page in VA
+    /// order; a shared row, a host backing, a page past a row's end and a
+    /// page below every row find none. Its fork sources are the inherited
+    /// host backings plus what was bound after birth (#4102 L6a-1, moved
+    /// from `carrick-vmm-hvf`).
+    #[test]
+    fn native_child_physical_orders_rows_and_finds_the_private_frame_covering_a_page() {
+        let arena_ipa = 0x0000_0004_1000_0000;
+        let arena = VecArena::new(arena_ipa, 0x5a, 0x10000);
+        let backend = TestBackend {
+            carrier: NonZeroU64::new(9).unwrap(),
+            extents: vec![(101, Arc::clone(&arena), None)],
+            native_upgrades: AtomicUsize::new(0),
+            published_exec: AtomicBool::new(false),
+        };
+        let inherited_source: Arc<dyn carrick_hal::fork_stock::HostBackingRetention> =
+            Arc::new(Source(identity(0x51, 0x61)));
+        let retained_source = Arc::clone(&inherited_source);
+        let custody = ForkPhysicalCustody::<TestBrand, TestBackend>::new(
+            &TestSeal,
+            backend,
+            Arc::new(move |handle, generation| {
+                (handle.get() == 0x51 && generation.get() == 0x61)
+                    .then(|| Arc::clone(&retained_source))
+            }),
+        );
+        let request = sample_request(9, arena_ipa);
+        let frame = |va: u64, offset: u64, len: u64, shared: bool| PortalForkCustody::Frame {
+            va,
+            ipa: arena_ipa + offset,
+            len,
+            shared,
+        };
+        // Selection order is the guest's, not VA order.
+        let selected = [
+            frame(0x9000_0000, 0x8000, 0x1800, false),
+            PortalForkCustody::HostBacking {
+                handle: NonZeroU64::new(0x51).unwrap(),
+                generation: NonZeroU64::new(0x61).unwrap(),
+            },
+            frame(0x7000_0000, 0x4000, 0x2000, true),
+            frame(0x5000_0000, 0, 0x3000, false),
+        ];
+        let rows = selected
+            .iter()
+            .map(|selected| custody.retain(request, *selected).unwrap().unwrap())
+            .collect();
+        let mut physical =
+            NativeChildPhysical::<TestBrand, u64, Arc<VecArena>, (u64, u64)>::new(&TestSeal, rows);
+
+        let at = |va: u64| carrick_guest_arch::UserVa::new(va);
+        for (va, expected, why) in [
+            (0x5000_0000, Some(selected[3]), "first page"),
+            (0x5000_2000, Some(selected[3]), "last whole page"),
+            (0x5000_3000, None, "past the row's end"),
+            (0x4fff_f000, None, "below every row"),
+            (0x7000_0000, None, "a shared row"),
+            (0x9000_0000, Some(selected[0]), "a row's first page"),
+            (0x9000_1000, None, "a page the row ends inside"),
+            (0xffff_0000, None, "above every frame row"),
+        ] {
+            assert_eq!(physical.inherited_frame(at(va)), expected, "{why}");
+        }
+
+        assert_eq!(physical.fork_sources().len(), 1, "the inherited backing");
+        assert!(
+            physical
+                .fork_sources()
+                .retain(identity(0x51, 0x61), || None)
+                .is_some()
+        );
+        physical
+            .sources_mut()
+            .inherit(Arc::new(Source(identity(0x52, 0x62))));
+        assert_eq!(
+            physical.fork_sources().len(),
+            2,
+            "a source bound after birth"
+        );
+        assert!(
+            physical
+                .sources()
+                .retain(identity(0x52, 0x62), || None)
+                .is_some()
+        );
+    }
+
+    /// The first supply creates the child's grants under its owner, and a
+    /// later one reuses them and the one rollback every supply shares.
+    #[test]
+    fn native_child_physical_supply_reuses_one_grant_set_and_rollback() {
+        use carrick_hal::physical_grants::{NativePreparedSupplyCustody, NativeSupplyCustody};
+        let mut physical =
+            NativeChildPhysical::<TestBrand, u64, Arc<VecArena>, (u64, u64)>::empty(&TestSeal);
+        assert!(physical.supplied().is_none());
+        assert!(physical.supplied_grants().is_none());
+        let owner = carrick_hal::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(6).unwrap()),
+            root_generation: carrick_guest_arch::ContextGeneration::new(
+                NonZeroU64::new(7).unwrap(),
+            ),
+        };
+        let other = carrick_hal::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(8).unwrap()),
+            ..owner
+        };
+        let (grants, first) = physical.prepared_supply(owner);
+        assert_eq!(grants.owner(), owner);
+        let (grants, second) = physical.prepared_supply(other);
+        assert_eq!(grants.owner(), owner, "one grant set per child");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, physical.rollback()));
+        assert_eq!(physical.supplied_grants().unwrap().owner(), owner);
     }
 
     #[test]
