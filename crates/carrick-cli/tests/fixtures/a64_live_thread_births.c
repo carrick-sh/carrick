@@ -62,7 +62,9 @@ static __attribute__((noreturn)) void exit_thread(int code) {
 #define LEAVES 24
 
 static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
-static volatile u32 leaf_tidwords[LEAVES];
+/* Initialized, so the RW segment carries .data and its file offset stays
+ * inside the file: a bss-only PT_LOAD past EOF is refused today (#4104). */
+static volatile u32 leaf_tidwords[LEAVES] = { 1 };
 static volatile u32 gate;
 
 static __attribute__((noreturn, used)) void leaf_entry(void) {
