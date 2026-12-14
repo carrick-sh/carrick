@@ -1366,7 +1366,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             }
             CarrierRunExit::Kick => return Ok(LoadedStop::Kick),
             CarrierRunExit::FaultDoorbellWord(first) => {
-                let record = lane.seat_mut().capture_fault_record(task, *first)?;
+                let record = lane
+                    .seat_mut()
+                    .capture_fault_record(StoppedSeat::Loaded(task), *first)?;
                 lane.publish_exit(InitialProcessExit::Fault {
                     record,
                     exits: exited,
@@ -1409,7 +1411,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 // on its own: retire the idle arm first, because the CPU holds
                 // one live arm at a time.
                 lane.disarm_idle();
-                let record = lane.seat_mut().capture_idle_peer_fault_record(first)?;
+                let record = lane
+                    .seat_mut()
+                    .capture_fault_record(StoppedSeat::IdlePeer, first)?;
                 lane.publish_exit(InitialProcessExit::Fault {
                     record,
                     exits: exited,
