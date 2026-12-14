@@ -71,7 +71,7 @@ for i in $(seq 1 "$runs"); do
     fi
     events=$(grep -h 'window events' "$log" || echo 'no window-events line')
     echo "run $i: $verdict $events"
-    [ "$verdict" = pass ] || grep -h -E 'panicked at|spinning root must exit|^entry |^\(getpid served|assertion|left:|right:' "$log" | head -6 || true
+    [ "$verdict" = pass ] || grep -h -E 'panicked at|pending_host_work FUTEX|spinning root must exit|^entry |^\(getpid served|assertion|left:|right:' "$log" | head -6 || true
 done
 echo "population under load: runs=$runs ok=$ok failed=$failed"
 echo "carrying publish (site, pre-window predicate input) tally:"
@@ -90,4 +90,33 @@ for k in $(seq 1 "$m1_runs"); do
     fi
     grep -h -E '^M1 |baseline' "$logs/m1-$k.log" || true
 done
+if [[ ${CHECK_EL0_SPIN:-0} == 1 ]]; then
+    # Delete the post-drain projection check alone. Require a real stall
+    # with unblocked SIGTERM and empty ingress, not just any failing test.
+    runner=crates/carrick-softcpu-aarch64-host/src/runner.rs
+    git diff --quiet HEAD -- "$runner" || exit 2
+    trap 'git restore --worktree -- "$runner"; stop_load' EXIT
+    sed -i 's/if ingress || !pending.difference(thread.blocked_mask()).is_empty() {/if ingress {/' "$runner"
+    git diff --quiet -- "$runner" && exit 2
+    spin=(cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone -- --ignored
+        --nocapture --exact soft_zone_host_sigterm_interrupts_spinning_root_and_runs_handler)
+    echo "queue-only mutant: ${spin[*]}"
+    red=0
+    for i in $(seq 1 "$runs"); do
+        log="$logs/queue-only-$i.log"
+        rc=0
+        "${spin[@]}" > "$log" 2>&1 || rc=$?
+        if [[ $rc == 101 ]] && grep -q 'spinning root must exit.*block budget' "$log" &&
+            grep -qF '(16384, 0, Some((1, true)))' "$log"; then
+            echo "queue-only mutant trial $i rc=$rc"
+            grep -E 'spinning root must exit|^entry ' "$log"
+            red=$((red+1))
+        elif [[ $rc != 0 ]]; then
+            tail -30 "$log"
+            exit 1
+        fi
+    done
+    echo "queue-only stalls under load: $red/$runs"
+    [[ $red -gt 0 ]] || status=1
+fi
 exit "$status"
