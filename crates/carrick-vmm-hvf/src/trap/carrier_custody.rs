@@ -1798,7 +1798,11 @@ mod carrier_vm_custody_tests {
             super::GlobalFrameRetirementOutcome::RetiredUnmapped { .. }
         ));
         assert_eq!(unmap_calls, 2);
-        assert!(!super::alias_backing_is_live(host_addr));
+        assert!(
+            !super::alias_backing_is_live(host_addr),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+        );
     }
 
     #[test]
@@ -1977,7 +1981,11 @@ mod carrier_vm_custody_tests {
             super::GlobalFrameRetirementOutcome::RetiredUnmapped { .. }
         ));
         assert_eq!(retry_calls, 1);
-        assert!(!super::alias_backing_is_live(host_addr));
+        assert!(
+            !super::alias_backing_is_live(host_addr),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+        );
     }
 
     #[test]
@@ -2315,7 +2323,11 @@ mod carrier_vm_custody_tests {
         super::retry_pending_global_frame_retirements_in_using(&custody, &mut |_, _| Ok(()))
             .expect("detached custody retries the lost directory claim");
         assert_eq!(custody.pending_global_frame_owner_count(), 0);
-        assert!(!super::alias_backing_is_live(host_addr));
+        assert!(
+            !super::alias_backing_is_live(host_addr),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+        );
     }
 
     #[test]
@@ -2387,7 +2399,11 @@ mod carrier_vm_custody_tests {
         );
         assert_eq!(rollback_calls, 2);
         assert_eq!(custody.pending_global_frame_owner_count(), 0);
-        assert!(!super::alias_backing_is_live(candidate_host));
+        assert!(
+            !super::alias_backing_is_live(candidate_host),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(candidate_host)
+        );
         assert_eq!(
             super::global_frame_host_owner_generation_in(&custody, key.0, key.1),
             incumbent_generation
@@ -2975,7 +2991,11 @@ mod carrier_vm_custody_tests {
         assert_eq!(report.retired, 1);
         assert_eq!(releases, 1);
         assert!(!custody.global_frame_host_owners.lock().contains_key(&key));
-        assert!(!super::alias_backing_is_live(host_addr));
+        assert!(
+            !super::alias_backing_is_live(host_addr),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+        );
     }
 
     /// #2826: the carrier-exit arm that finds the VM already gone (a retry
@@ -3648,7 +3668,11 @@ mod carrier_vm_custody_tests {
         )
         .expect("explicit safe point retires structural backing");
         assert!(custody.stage2_record_snapshot(identity.record_id).is_none());
-        assert!(!super::alias_backing_is_live(host_addr));
+        assert!(
+            !super::alias_backing_is_live(host_addr),
+            "{}",
+            crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+        );
     }
 
     #[test]

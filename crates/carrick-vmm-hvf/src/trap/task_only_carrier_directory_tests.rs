@@ -3224,7 +3224,11 @@ fn serial_host_process_descriptor_lease_retires_while_host_backing_is_live() {
         "stage-2 must retire while the host backing is still live"
     );
     drop(descriptor);
-    assert!(!alias_backing_is_live(host_addr as usize));
+    assert!(
+        !alias_backing_is_live(host_addr as usize),
+        "{}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr as usize)
+    );
 }
 
 #[test]

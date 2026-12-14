@@ -523,20 +523,34 @@ pub(crate) fn alias_backing_is_live(host_addr: usize) -> bool {
             &mut obj,
         )
     };
-    kr == 0
+    let live = kr == 0
         && (addr as usize) <= host_addr
-        && host_addr < (addr as usize).saturating_add(size as usize)
+        && host_addr < (addr as usize).saturating_add(size as usize);
+    // #4093 diagnostics: remember which VM object this thread last saw live
+    // at `host_addr`, so a later "still live" verdict can say whether it is
+    // the same object or another owner's mapping that reused the range.
+    #[cfg(test)]
+    if live {
+        host_backing_diagnostics::record_live(host_addr);
+    }
+    live
 }
 
-/// Diagnostics for #4093: the VM region `mach_vm_region` reports at or after
-/// `host_addr`, as `(start, size, protection, shared)`. A test that finds a
-/// just-unmapped address "live" can name the region it found: a region that
-/// is not the test's own `(host_addr, len)` is another owner's mapping that
-/// reused the freed range.
+/// Diagnostics for #4093 (test-only): name the VM region and VM object a
+/// host address resolves to. `alias_backing_is_live` answers "is any region
+/// mapped here", not "is this owner's mapping still here"; when a negative
+/// probe reads "live", `describe` says which object it found and whether it
+/// is the object this thread last saw live at the same address.
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn host_region_at(host_addr: usize) -> Option<(usize, usize, i32, i32)> {
+pub(crate) mod host_backing_diagnostics {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
     const VM_REGION_BASIC_INFO_64: i32 = 9;
     const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+    const VM_REGION_TOP_INFO: i32 = 12;
+    const VM_REGION_TOP_INFO_COUNT: u32 = 5;
+
     unsafe extern "C" {
         fn mach_vm_region(
             target_task: libc::vm_map_t,
@@ -548,27 +562,102 @@ pub(crate) fn host_region_at(host_addr: usize) -> Option<(usize, usize, i32, i32
             object_name: *mut libc::mach_port_t,
         ) -> libc::kern_return_t;
     }
-    let mut addr = host_addr as libc::mach_vm_address_t;
-    let mut size: libc::mach_vm_size_t = 0;
-    let mut info = [0i32; 16];
-    let mut count = VM_REGION_BASIC_INFO_COUNT_64;
-    let mut obj: libc::mach_port_t = 0;
-    // SAFETY: queries this task's VM map only.
-    #[allow(deprecated)]
-    let kr = unsafe {
-        mach_vm_region(
-            libc::mach_task_self_,
-            &mut addr,
-            &mut size,
+
+    /// One region as the kernel reports it at or after a queried address.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct HostRegion {
+        pub(crate) start: usize,
+        pub(crate) size: usize,
+        pub(crate) protection: i32,
+        pub(crate) shared: i32,
+        /// `vm_region_top_info.obj_id`: the kernel's hashed VM-object id.
+        pub(crate) obj_id: u32,
+        pub(crate) ref_count: u32,
+        pub(crate) share_mode: u8,
+    }
+
+    thread_local! {
+        static LAST_LIVE: RefCell<HashMap<usize, HostRegion>> = RefCell::new(HashMap::new());
+    }
+
+    fn query(host_addr: usize, flavor: i32, count: u32) -> Option<(usize, usize, [i32; 16])> {
+        let mut addr = host_addr as libc::mach_vm_address_t;
+        let mut size: libc::mach_vm_size_t = 0;
+        let mut info = [0i32; 16];
+        let mut count = count;
+        let mut obj: libc::mach_port_t = 0;
+        // SAFETY: queries this task's VM map only; `info` holds every flavor
+        // used here.
+        #[allow(deprecated)]
+        let kr = unsafe {
+            mach_vm_region(
+                libc::mach_task_self_,
+                &mut addr,
+                &mut size,
+                flavor,
+                info.as_mut_ptr(),
+                &mut count,
+                &mut obj,
+            )
+        };
+        (kr == 0).then_some((addr as usize, size as usize, info))
+    }
+
+    /// The region at or after `host_addr`, with its VM object's identity.
+    pub(crate) fn region_at(host_addr: usize) -> Option<HostRegion> {
+        let (start, size, basic) = query(
+            host_addr,
             VM_REGION_BASIC_INFO_64,
-            info.as_mut_ptr(),
-            &mut count,
-            &mut obj,
+            VM_REGION_BASIC_INFO_COUNT_64,
+        )?;
+        // vm_region_basic_info_64: protection, max_protection, inheritance,
+        // shared, ...; vm_region_top_info: obj_id, ref_count,
+        // private_pages_resident, shared_pages_resident, share_mode (u8).
+        let top = query(host_addr, VM_REGION_TOP_INFO, VM_REGION_TOP_INFO_COUNT)
+            .filter(|(top_start, _, _)| *top_start == start)
+            .map(|(_, _, info)| info);
+        Some(HostRegion {
+            start,
+            size,
+            protection: basic[0],
+            shared: basic[3],
+            obj_id: top.map_or(0, |info| info[0] as u32),
+            ref_count: top.map_or(0, |info| info[1] as u32),
+            share_mode: top.map_or(0, |info| (info[4] & 0xff) as u8),
+        })
+    }
+
+    pub(crate) fn record_live(host_addr: usize) {
+        if let Some(region) = region_at(host_addr) {
+            LAST_LIVE.with(|last| last.borrow_mut().insert(host_addr, region));
+        }
+    }
+
+    /// One line for a failing negative probe: the region found now and the
+    /// region this thread last saw live at the same address. A different
+    /// `obj_id` (or start/size) proves another owner's mapping reused the
+    /// range; the same `obj_id` means this owner's object is still mapped
+    /// (or the kernel reused the object's slot, which a ref_count of 1 and a
+    /// fresh, empty object would show).
+    pub(crate) fn describe(host_addr: usize) -> String {
+        let now = region_at(host_addr);
+        let before = LAST_LIVE.with(|last| last.borrow().get(&host_addr).copied());
+        let verdict = match (now, before) {
+            (Some(now), Some(before))
+                if now.obj_id != before.obj_id
+                    || now.start != before.start
+                    || now.size != before.size =>
+            {
+                "a DIFFERENT object now occupies the address: address reuse by another owner"
+            }
+            (Some(_), Some(_)) => "the SAME object is still mapped: retained custody",
+            (Some(_), None) => "no live observation recorded on this thread",
+            (None, _) => "no region at or after the address",
+        };
+        format!(
+            "#4093 host_addr={host_addr:#x}: now={now:x?} last_seen_live={before:x?}: {verdict}"
         )
-    };
-    // vm_region_basic_info_64: protection, max_protection, inheritance,
-    // shared, ...
-    (kr == 0).then_some((addr as usize, size as usize, info[0], info[3]))
+    }
 }
 
 /// Find the registered alias whose `hv_vm_map`'d IPA window contains `ipa`.

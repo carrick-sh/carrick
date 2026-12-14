@@ -4250,7 +4250,11 @@ fn serial_host_structural_backing_owner_invalid_arguments_and_exact_drop_order()
         &mut release_retired_stage2_ipa,
     )
     .expect("explicitly retire structural drop-order fixture");
-    assert!(!alias_backing_is_live(host_addr));
+    assert!(
+        !alias_backing_is_live(host_addr),
+        "{}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+    );
 }
 
 #[test]
@@ -4294,7 +4298,11 @@ fn serial_host_global_frame_host_owner_drop_does_no_hv_and_explicit_retirement_r
         GlobalFrameRetirementOutcome::RetiredUnmapped { .. }
     ));
     assert!(!ScopedStage2MapTestStub::is_mapped(ipa, size));
-    assert!(!alias_backing_is_live(host_addr));
+    assert!(
+        !alias_backing_is_live(host_addr),
+        "{}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+    );
 }
 
 #[test]
@@ -8827,10 +8835,8 @@ fn serial_host_releasable_stage2_lease_lifecycle_and_deterministic_allocator_reu
     );
     assert!(
         !alias_backing_is_live(host_addr),
-        "host mapping must be unmapped after final holder drop (#4093: the region now at \
-         {host_addr:#x} is {:?} as (start, size, protection, shared); this test's own \
-         mapping was ({host_addr:#x}, {size:#x}))",
-        crate::trap::memory_protection::host_region_at(host_addr)
+        "host mapping must be unmapped after final holder drop: {}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
     );
 
     let events = ScopedStage2MapTestStub::events();
@@ -11392,7 +11398,8 @@ fn serial_host_foreign_mm_failure_injection_at_composition_boundaries() {
     drop(owner_retire);
     assert!(
         !alias_backing_is_live(host_addr_retire),
-        "host mapping must be unmapped after owner drop"
+        "host mapping must be unmapped after owner drop: {}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr_retire)
     );
     assert!(
         !observed_live_retire.load(std::sync::atomic::Ordering::SeqCst),

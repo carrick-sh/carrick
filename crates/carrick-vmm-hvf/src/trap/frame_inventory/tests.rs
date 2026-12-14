@@ -1414,7 +1414,11 @@ fn serial_host_exec_predecessor_backing_stays_live_until_detached_cleanup() {
         !observed.load(std::sync::atomic::Ordering::SeqCst),
         "lease Drop must not execute stage-2 retirement"
     );
-    assert!(!alias_backing_is_live(host_addr as usize));
+    assert!(
+        !alias_backing_is_live(host_addr as usize),
+        "{}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr as usize)
+    );
     assert!(task.pending_exec_stage2_cleanup.is_none());
 }
 
@@ -4573,9 +4577,8 @@ fn serial_host_failed_stage2_unmap_preserves_custody_and_succeeds_on_retry() {
     );
     assert!(
         !alias_backing_is_live(host_addr),
-        "host mapping must be unmapped after successful retirement (#4093: the region now at \
-         {host_addr:#x} is {:?} as (start, size, protection, shared))",
-        crate::trap::memory_protection::host_region_at(host_addr)
+        "host mapping must be unmapped after successful retirement: {}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
     );
 }
 
@@ -4654,7 +4657,8 @@ fn serial_host_shared_arc_global_frame_owner_transitions_to_pending_until_all_ho
     );
     assert!(
         !alias_backing_is_live(host_addr),
-        "host backing must be unmapped after drain",
+        "host backing must be unmapped after drain: {}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr),
     );
 }
 
@@ -5039,7 +5043,11 @@ fn serial_host_mapped_setup_failure_explicitly_unmaps_before_backing_drop_withou
     )
     .expect_err("vacant custody rejects mapped publication after explicit rollback");
     assert!(!ScopedStage2MapTestStub::is_mapped(key.0, key.1 as usize));
-    assert!(!alias_backing_is_live(host_addr));
+    assert!(
+        !alias_backing_is_live(host_addr),
+        "{}",
+        crate::trap::memory_protection::host_backing_diagnostics::describe(host_addr)
+    );
 }
 
 #[test]
