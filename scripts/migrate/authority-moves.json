@@ -644,8 +644,8 @@
     {
       "family": "personality_reach",
       "crate_name": "carrick-runtime",
-      "ceiling": 25,
-      "reason": "#3976 widens the target of the existing optional soft host dependency for portable pool tests. The dependency count stays at 25. As before, the soft A64 carrier seat lives beside the CPL0 seat in carrick-runtime's executor (Linux arm64 and carrier-pool-test-control, over carrick-softcpu-aarch64-host) until #3816 moves it into a backend crate; soft ARM fork lands first (director ruling, #3631)",
+      "ceiling": 26,
+      "reason": "#3976 keeps the production soft host dependency on Linux arm64 and adds a disjoint optional target selector for portable carrier-pool-test-control builds (25 to 26). Linux authority job 151373068854 showed that enabling the edge via platform-linux on all targets compiled the ARM rootfs reader into production Linux x86. Each target still resolves one soft host at most. Retire this selector when #3816 moves the soft A64 seat into its backend crate.",
       "issue": 3816
     },
     {
