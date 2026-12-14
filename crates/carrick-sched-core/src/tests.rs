@@ -8407,3 +8407,22 @@ fn exit_release_refuses_a_switched_record_that_is_no_longer_current() {
     assert!(!committed, "no terminal commit on a refused proof");
     assert_eq!(state(), before);
 }
+
+#[test]
+fn exit_release_refuses_another_slots_home() {
+    let zone = zone();
+    let record = zone.current_or_new(SLOT, identity(1)).unwrap();
+    let other = SlotId::new(4);
+    // A stale host index alone cannot make this free record local.
+    zone.slot(other)
+        .host_record
+        .store(record.raw(), Ordering::Release);
+    assert_eq!(
+        zone.exit_release(other).err(),
+        Some(crate::seat::ExitReleaseRefusal::Claim)
+    );
+    assert_eq!(zone.slot(other).host_record(), Some(record));
+    assert_eq!(zone.record(record).claim(), Claim::Free);
+    assert_eq!(zone.record(record).home(), Some(SLOT));
+    assert!(zone.exit_release(SLOT).unwrap().vacates_home());
+}

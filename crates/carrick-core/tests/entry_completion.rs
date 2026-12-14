@@ -3984,6 +3984,10 @@ fn ring_exit_release(loaded_home: bool, after: AfterMint) {
         assert_ne!(zone.record(record).incarnation(), before.3, "{case}");
         // ZoneTerminal: the member's terminal commit and the slot's
         // terminal publication both happened with the release.
+        // An uncommitted reservation would still look claimed here.
+        // Dropping it must not restore the retired member's live unit.
+        drop(membership);
+        assert_eq!(page.live(), 1, "{case}");
         assert!(leader.0.exit_claimed_or_terminal(), "{case}");
         assert!(terminal, "{case}");
     } else {
