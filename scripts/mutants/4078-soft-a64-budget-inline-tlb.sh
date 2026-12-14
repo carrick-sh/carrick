@@ -99,8 +99,10 @@ restore
 
 # M5: omit inline_write.flush() on mark_code_page_and_flush_inline_write.
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-    "            self.inline_write.flush();" \
-    "            // mutated: omit inline_write.flush()"
+    "            // through \`GuestMemory::write\` and trigger code invalidation.
+            self.inline_write.flush();" \
+    "            // through \`GuestMemory::write\` and trigger code invalidation.
+            // mutated: omit inline_write.flush()"
 expect_killed M5_mark_code_page_flush_unit \
     "assertion failed: mm.inline_write.is_empty()" \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
@@ -173,8 +175,10 @@ restore
 
 # M12: make x86 SoftCarrier::boot ignore its explicit max_blocks bound.
 replace_once crates/carrick-vmm-soft/src/carrier.rs \
-    "            carrick_softmmu::SoftBlockBudget::bounded(max_blocks)," \
-    "            carrick_softmmu::SoftBlockBudget::Unbounded,"
+    "            carrick_softmmu::SoftBlockBudget::bounded(max_blocks),
+            topology," \
+    "            carrick_softmmu::SoftBlockBudget::Unbounded,
+            topology,"
 expect_killed M12_x86_runner_ignore_budget \
     "bounded SoftCarrier::boot must stop at StepBudget" \
     cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
