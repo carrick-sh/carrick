@@ -441,33 +441,29 @@ pub mod frame {
     pub const NZCV: u32 = 0x100;
     pub const HOST_SP: u32 = 0x108;
     pub const SCRATCH: u32 = 0x110;
-    pub const INLINE_READ_VA: u32 = 0x120;
-    pub const INLINE_READ_PTR: u32 = 0x128;
-    pub const INLINE_WRITE_VA: u32 = 0x130;
-    pub const INLINE_WRITE_PTR: u32 = 0x138;
-    pub const CHAIN_TABLE: u32 = 0x140;
-    pub const CHAIN_REMAINING: u32 = 0x148;
-    pub const CHAIN_RETIRED: u32 = 0x150;
-    pub const CHAIN_LAST: u32 = 0x158;
-    pub const CHAIN_TARGET: u32 = 0x160;
-    pub const CHAIN_EXIT: u32 = 0x168;
-    pub const CHAIN_PENDING: u32 = 0x170;
-    pub const CHAIN_POLL_MASK: u32 = 0x178;
-    pub const CHAIN_X2: u32 = 0x180;
-    pub const FPCR: u32 = 0x188;
-    pub const FPSR: u32 = 0x190;
-    pub const HOST_FPCR: u32 = 0x198;
-    pub const HOST_FPSR: u32 = 0x1a0;
-    pub const INLINE_READ_VA_1: u32 = 0x1a8;
-    pub const INLINE_READ_PTR_1: u32 = 0x1b0;
-    pub const INLINE_WRITE_VA_1: u32 = 0x1b8;
-    pub const INLINE_WRITE_PTR_1: u32 = 0x1c0;
-    pub const SLOTS: usize = 58;
+    pub const SCRATCH_2: u32 = 0x120;
+    pub const INLINE_READ_TLB: u32 = 0x128;
+    pub const INLINE_WRITE_TLB: u32 = 0x130;
+    pub const CHAIN_TABLE: u32 = 0x138;
+    pub const CHAIN_REMAINING: u32 = 0x140;
+    pub const CHAIN_RETIRED: u32 = 0x148;
+    pub const CHAIN_LAST: u32 = 0x150;
+    pub const CHAIN_TARGET: u32 = 0x158;
+    pub const CHAIN_EXIT: u32 = 0x160;
+    pub const CHAIN_PENDING: u32 = 0x168;
+    pub const CHAIN_POLL_MASK: u32 = 0x170;
+    pub const CHAIN_X2: u32 = 0x178;
+    pub const FPCR: u32 = 0x180;
+    pub const FPSR: u32 = 0x188;
+    pub const HOST_FPCR: u32 = 0x190;
+    pub const HOST_FPSR: u32 = 0x198;
+    pub const SLOTS: usize = 52;
 
-    pub const CHAIN_INDEX_BITS: u32 = 6;
+    pub const CHAIN_INDEX_BITS: u32 = 12;
     pub const CHAIN_SLOTS: usize = 1 << CHAIN_INDEX_BITS;
-    // Fold virtual page bits into the index so equal page offsets can coexist.
-    pub const CHAIN_PAGE_XOR_SHIFT: u32 = 10;
+    // Fold upper virtual page bits (bits 16..28) into bits 2..14 so hot blocks
+    // across Go and CPython's code space do not alias equal page offsets.
+    pub const CHAIN_PAGE_XOR_SHIFT: u32 = 14;
 
     pub const fn chain_slot(pc: u64) -> usize {
         (((pc ^ (pc >> CHAIN_PAGE_XOR_SHIFT)) >> 2) as usize) & (CHAIN_SLOTS - 1)
@@ -482,6 +478,7 @@ pub mod frame {
 
 const _: () = {
     use carrick_softmmu::block_cache::TargetRecord;
+    use carrick_softmmu::{SOFT_TLB_BITS, SoftTlbEntry, TLB_TAG_INVALID};
     assert!(TargetRecord::SIZE == 16);
     assert!(TargetRecord::ALIGN == 8);
     assert!(TargetRecord::SHIFT == 4);
@@ -491,6 +488,12 @@ const _: () = {
     assert!(frame::LINK_ENTRY as usize == TargetRecord::ENTRY_OFFSET);
     assert!(frame::LINK_SHIFT == TargetRecord::SHIFT);
     assert!((1usize << frame::LINK_SHIFT) == TargetRecord::SIZE);
+    assert!(SOFT_TLB_BITS == 10);
+    assert!(SoftTlbEntry::SIZE == 16);
+    assert!(SoftTlbEntry::TAG_OFFSET == 0);
+    assert!(SoftTlbEntry::ADDEND_OFFSET == 8);
+    assert!((TLB_TAG_INVALID & 1) == 1);
+    assert!(frame::VECTORS.is_multiple_of(16));
 };
 
 /// The frame a block runs against. The host adapter places it at the top of a
@@ -705,6 +708,14 @@ pub mod encode {
     }
     pub(super) const fn cbz(rt: u32, nonzero: bool, words: usize) -> u32 {
         0xb400_0000 | ((nonzero as u32) << 24) | ((words as u32) << 5) | rt
+    }
+    /// TBNZ Rt, #bit, label (C6.2.323), `words` forward from this instruction.
+    pub(super) const fn tbnz(rt: u32, bit: u32, words: usize) -> u32 {
+        0x3700_0000
+            | (((bit >> 5) & 1) << 31)
+            | ((bit & 0x1f) << 19)
+            | (((words as u32) & 0x3fff) << 5)
+            | rt
     }
     /// MOVZ Xd, #imm16, LSL #(16 * hw).
     pub const fn movz(rd: u32, imm16: u16, hw: u32) -> u32 {
@@ -1161,11 +1172,13 @@ impl Emitter {
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
-        let mut scratches = [9, 10, 11, 12, 13]
+        let mut scratches = [9, 10, 11, 12, 13, 14]
             .into_iter()
             .filter(|r| *r != rn && *r != rt && Some(*r) != rt2)
             .filter(|r| index.is_none_or(|(rm, _, _)| *r != rm));
-        let (Some(address), Some(temp)) = (scratches.next(), scratches.next()) else {
+        let (Some(address), Some(temp), Some(entry_ptr)) =
+            (scratches.next(), scratches.next(), scratches.next())
+        else {
             return Err(TranslateError::Encoding(i.word));
         };
         let store = matches!(
@@ -1181,23 +1194,14 @@ impl Emitter {
                 ..
             })
         );
-        let (page_slot_0, ptr_slot_0, page_slot_1, ptr_slot_1) = if store {
-            (
-                frame::INLINE_WRITE_VA,
-                frame::INLINE_WRITE_PTR,
-                frame::INLINE_WRITE_VA_1,
-                frame::INLINE_WRITE_PTR_1,
-            )
+        let tlb_slot = if store {
+            frame::INLINE_WRITE_TLB
         } else {
-            (
-                frame::INLINE_READ_VA,
-                frame::INLINE_READ_PTR,
-                frame::INLINE_READ_VA_1,
-                frame::INLINE_READ_PTR_1,
-            )
+            frame::INLINE_READ_TLB
         };
         let w = &mut self.words;
         w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
+        w.push(encode::str(entry_ptr, SP, frame::SCRATCH_2));
         let base_reg = if rn == SP {
             w.push(encode::ldr(address, SP, frame::GUEST_SP));
             address
@@ -1228,8 +1232,8 @@ impl Emitter {
             None => step(address, base_reg, magnitude & 4095),
         });
         // Natural element alignment; for a single element it also proves the
-        // access fits in the borrowed page. Checked before the 2-slot lookup
-        // so `temp` is free to carry the winning host page pointer.
+        // access fits in the borrowed page. Checked before the inline TLB
+        // lookup so `temp` is free for the slot index and tag compare.
         let alignment_miss = if element > 1 {
             w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
             let site = w.len();
@@ -1249,31 +1253,37 @@ impl Emitter {
         } else {
             None
         };
-        // Compare the whole virtual page tag against slot 0, then slot 1,
-        // preserving guest NZCV. Two slots keep the stack page and the hot
-        // data/zone page resident together instead of thrashing on every call.
-        w.push(encode::ldr(temp, SP, page_slot_0));
-        w.push(encode::eor(temp, address, temp));
-        w.push(encode::ubfx(temp, temp, 12, 52));
-        let hit0_branch = w.len();
+        // Direct-mapped 1,024-entry `carrick_softmmu::SoftTlbPlane` probe,
+        // preserving guest NZCV. Valid entries store `tag = va_page` (bit 0
+        // clear) and `addend = host_page - va_page`; invalid entries store
+        // `TLB_TAG_INVALID` (bit 0 set, rejecting even `0xffff_ffff_ffff_fxxx`).
+        w.push(encode::ldr(entry_ptr, SP, tlb_slot));
+        let no_tlb = w.len();
         w.push(0);
-        w.push(encode::ldr(temp, SP, page_slot_1));
+        w.push(encode::ubfx(
+            temp,
+            address,
+            12,
+            carrick_softmmu::SOFT_TLB_BITS,
+        ));
+        w.push(encode::add_shift(entry_ptr, entry_ptr, temp, 4));
+        w.push(encode::ldr(
+            temp,
+            entry_ptr,
+            carrick_softmmu::SoftTlbEntry::TAG_OFFSET as u32,
+        ));
+        let invalid_miss = w.len();
+        w.push(0);
         w.push(encode::eor(temp, address, temp));
         w.push(encode::ubfx(temp, temp, 12, 52));
         let tag_miss = w.len();
         w.push(0);
-        w.push(encode::ldr(temp, SP, ptr_slot_1));
-        let after_slot1 = w.len();
-        w.push(0);
-        let hit0 = w.len();
-        w[hit0_branch] = encode::cbz(temp, false, hit0 - hit0_branch);
-        w.push(encode::ldr(temp, SP, ptr_slot_0));
-        let check_ptr = w.len();
-        w[after_slot1] = encode::b(4 * (check_ptr - after_slot1) as i64);
-        let ptr_miss = w.len();
-        w.push(0);
-        w.push(encode::ubfx(address, address, 0, 12));
-        w.push(encode::add(address, temp, address));
+        w.push(encode::ldr(
+            temp,
+            entry_ptr,
+            carrick_softmmu::SoftTlbEntry::ADDEND_OFFSET as u32,
+        ));
+        w.push(encode::add(address, address, temp));
         // Reuse the admitted opcode with the translated base and immediate
         // zero. Width, Rt and Rt2 (including ZR) remain unchanged.
         // A pair's writeback forms keep their opcode in bits 24:23; the host
@@ -1308,15 +1318,18 @@ impl Emitter {
                 w.push(step_by(negative, rn, rn, delta));
             }
         }
+        w.push(encode::ldr(entry_ptr, SP, frame::SCRATCH_2));
         w.push(encode::ldp(address, temp, SP, frame::SCRATCH as i32));
         let skip = w.len();
         w.push(0);
         let slow = w.len();
+        w[no_tlb] = encode::cbz(entry_ptr, false, slow - no_tlb);
+        w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);
         w[tag_miss] = encode::cbz(temp, true, slow - tag_miss);
         for site in [alignment_miss, span_miss].into_iter().flatten() {
             w[site] = encode::cbz(temp, true, slow - site);
         }
-        w[ptr_miss] = encode::cbz(temp, false, slow - ptr_miss);
+        w.push(encode::ldr(entry_ptr, SP, frame::SCRATCH_2));
         w.push(encode::ldp(address, temp, SP, frame::SCRATCH as i32));
         self.exit(BlockExit::Handler(*i));
         self.words[skip] = encode::b(4 * (self.words.len() - skip) as i64);
@@ -1785,22 +1798,28 @@ mod inline_pair_tests {
         }
     }
 
-    /// #3901: inline loads and stores probe both MRU page slots (`VA`/`PTR`
-    /// and `VA_1`/`PTR_1`) so a stack page and a data/zone page stay resident
-    /// together without thrashing to the handler.
+    /// #4078: inline loads and stores probe the shared 1,024-entry direct-mapped
+    /// `carrick_softmmu::SoftTlbPlane` (`INLINE_READ_TLB` / `INLINE_WRITE_TLB`),
+    /// testing `TLB_TAG_INVALID` bit 0 via `TBNZ` and translating via `addend`.
     #[test]
-    fn two_slot_inline_lookup_checks_both_page_slots() {
+    fn direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane() {
         let read_words = emitted(0xc8df_fc00); // ldar x0, [x0]
-        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_VA)));
-        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_VA_1)));
-        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_PTR)));
-        assert!(read_words.contains(&encode::ldr(10, SP, frame::INLINE_READ_PTR_1)));
+        assert!(read_words.contains(&encode::ldr(11, SP, frame::INLINE_READ_TLB)));
+        assert!(read_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
+        assert!(read_words.contains(&encode::add_shift(11, 11, 10, 4)));
+        assert!(read_words.contains(&encode::add(9, 9, 10)));
+        assert!(read_words.iter().any(|&w| (w & 0xff00_001f) == 0x3700_000a));
 
         let write_words = emitted(0xc89f_fc41); // stlr x1, [x2]
-        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_VA)));
-        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_VA_1)));
-        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR)));
-        assert!(write_words.contains(&encode::ldr(10, SP, frame::INLINE_WRITE_PTR_1)));
+        assert!(write_words.contains(&encode::ldr(11, SP, frame::INLINE_WRITE_TLB)));
+        assert!(write_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
+        assert!(write_words.contains(&encode::add_shift(11, 11, 10, 4)));
+        assert!(write_words.contains(&encode::add(9, 9, 10)));
+        assert!(
+            write_words
+                .iter()
+                .any(|&w| (w & 0xff00_001f) == 0x3700_000a)
+        );
     }
 
     /// #4078: soft-a64's chain target table must hold at least 4,096 slots so

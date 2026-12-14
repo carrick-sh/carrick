@@ -2754,8 +2754,9 @@ fn soft_carrier_keeps_a_4096_block_working_set_resident_across_passes() {
 }
 
 /// Cold one-shot blocks, `COLD_CHUNK_BLOCKS` per hot-loop iteration. The
-/// scan is larger than any resident budget, so residency must choose.
-const SCAN_CHUNKS: usize = 1024;
+/// scan is larger than `2 * AARCH64_RESIDENCY.blocks` (2,049 * 64 = 131,136 >
+/// 131,072), so residency must choose.
+const SCAN_CHUNKS: usize = 2049;
 
 /// A 16-block hot loop interleaved with a 65,536-block cold scan: the scan
 /// may evict only cold code, so every hot block is emitted exactly once.
@@ -3598,13 +3599,11 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
     let code_gen = memory.mark_code_page(f0).expect("mark code page");
     assert_eq!(memory.stage2().code_generation(f0), Some(code_gen));
     let misaligned = FrameGpa::new(base + 8);
-    let (reads, writes) = memory
-        .inline_ram_slots([Some(misaligned), Some(f0)], [Some(f1), Some(misaligned)])
-        .ptrs();
-    assert_eq!(reads[0], 0);
-    assert_ne!(reads[1], 0);
-    assert_ne!(writes[0], 0);
-    assert_eq!(writes[1], 0);
+    assert_eq!(memory.inline_ram_page(misaligned, false), None);
+    assert!(memory.inline_ram_page(f0, false).is_some());
+    assert!(memory.inline_ram_page(f1, true).is_some());
+    assert_eq!(memory.inline_ram_page(f0, true), None);
+    assert_eq!(memory.inline_ram_page(misaligned, true), None);
     memory
         .stage2_mut()
         .protect_stage2(
@@ -3618,13 +3617,14 @@ fn soft_memory_shares_stage2_extent_table_and_enforces_alignment_and_perms() {
         )
         .expect("protect RO");
     let sentinel = [0x11, 0x22, 0x33, 0x44];
-    let (reads, writes) = memory
-        .inline_ram_slots([Some(f1), Some(f0)], [Some(f1), Some(f0)])
-        .ptrs();
-    assert_ne!(reads[0], 0);
-    assert_ne!(reads[1], 0);
-    assert_ne!(writes[0], 0);
-    assert_eq!(writes[1], 0, "stage-2 RO page refused in write slot 1");
+    assert!(memory.inline_ram_page(f1, false).is_some());
+    assert!(memory.inline_ram_page(f0, false).is_some());
+    assert!(memory.inline_ram_page(f1, true).is_some());
+    assert_eq!(
+        memory.inline_ram_page(f0, true),
+        None,
+        "stage-2 RO page refused for write"
+    );
     assert!(memory.write(VirtualAddress(base), &sentinel).is_err());
     let mut readback = [0xffu8; 4];
     memory

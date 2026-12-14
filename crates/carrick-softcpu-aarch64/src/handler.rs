@@ -40,67 +40,6 @@ pub struct MemoryFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeGeneration(pub u64);
 
-/// One distinct 4 KiB direct-access RAM page loaned for a single native block.
-pub enum InlinePage<'a> {
-    Read(&'a [u8; PAGE as usize]),
-    ReadWrite(&'a mut [u8; PAGE as usize]),
-}
-
-/// Up to two read and two write direct RAM loans for one native block launch.
-///
-/// Distinct physical frames are loaned once in `pages` so separate virtual
-/// pages aliasing the same physical frame share one Rust reference without
-/// aliasing `&mut`.
-#[derive(Default)]
-pub struct InlineRamSlots<'a> {
-    pages: [Option<InlinePage<'a>>; 4],
-    read: [Option<u8>; 2],
-    write: [Option<u8>; 2],
-}
-
-impl<'a> InlineRamSlots<'a> {
-    /// Construct a multi-slot loan from distinct physical page borrows and
-    /// slot indices into `pages`. A `write` slot pointing to a read-only page
-    /// or out-of-range index yields a null pointer.
-    #[must_use]
-    pub fn new(
-        pages: [Option<InlinePage<'a>>; 4],
-        read: [Option<u8>; 2],
-        write: [Option<u8>; 2],
-    ) -> Self {
-        Self { pages, read, write }
-    }
-
-    /// Return `(read_ptrs, write_ptrs)` for the block frame slots.
-    #[must_use]
-    pub fn ptrs(&mut self) -> ([u64; 2], [u64; 2]) {
-        let mut raw_read = [0u64; 4];
-        let mut raw_write = [0u64; 4];
-        for (i, page) in self.pages.iter_mut().enumerate() {
-            match page {
-                Some(InlinePage::Read(p)) => {
-                    raw_read[i] = p.as_ptr() as u64;
-                }
-                Some(InlinePage::ReadWrite(p)) => {
-                    let ptr = p.as_mut_ptr() as u64;
-                    raw_read[i] = ptr;
-                    raw_write[i] = ptr;
-                }
-                None => {}
-            }
-        }
-        let read_ptrs = self.read.map(|slot| {
-            slot.and_then(|idx| raw_read.get(usize::from(idx)).copied())
-                .unwrap_or(0)
-        });
-        let write_ptrs = self.write.map(|slot| {
-            slot.and_then(|idx| raw_write.get(usize::from(idx)).copied())
-                .unwrap_or(0)
-        });
-        (read_ptrs, write_ptrs)
-    }
-}
-
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
@@ -116,15 +55,21 @@ pub trait GuestMemory {
         self.read(address, bytes)
     }
 
-    /// Borrow up to two read and two write direct-access RAM pages for this
-    /// block launch (e.g., stack page + data/zone page). Writable loans must
-    /// exclude code-tracked frames and memory with provider side effects.
-    fn inline_ram_slots(
+    /// Resolve one 4 KiB guest-physical RAM frame to its host page base for
+    /// direct-mapped inline [`carrick_softmmu::SoftTlbPlane`] access during
+    /// this run.
+    ///
+    /// Providers MUST return `None` when stage-2 lacks the requested
+    /// permission, the extent table is terminal, the address is not 4 KiB RAM
+    /// backing, or `writable` is true and the frame is code-tracked or has
+    /// provider side effects. Returned pointers stay valid only for the
+    /// enclosing `&mut self` dispatcher run while no stage-2 extents change.
+    fn inline_ram_page(
         &mut self,
-        _reads: [Option<FrameGpa>; 2],
-        _writes: [Option<FrameGpa>; 2],
-    ) -> InlineRamSlots<'_> {
-        InlineRamSlots::default()
+        _frame: FrameGpa,
+        _writable: bool,
+    ) -> Option<carrick_softmmu::HostVa> {
+        None
     }
 
     /// Identify the inventory whose code generations stay valid across

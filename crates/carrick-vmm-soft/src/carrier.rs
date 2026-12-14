@@ -269,7 +269,7 @@ const MAX_SEEN_USER_STACKS: usize = 8;
 /// [`SoftRunTrace`]. The stopped carrier and the worker backend share it.
 pub struct SoftRunner {
     machine: SoftMachine<SoftCarrierMemory>,
-    max_blocks: u64,
+    max_blocks: carrick_softmmu::SoftBlockBudget,
     /// The most blocks one launch chains before it polls again.
     chain_quantum: u64,
     trace: SoftRunTrace,
@@ -284,7 +284,17 @@ pub struct SoftRunner {
 }
 
 impl SoftRunner {
-    pub fn new(mut machine: SoftMachine<SoftCarrierMemory>, max_blocks: u64) -> Self {
+    pub fn new(machine: SoftMachine<SoftCarrierMemory>, max_blocks: u64) -> Self {
+        Self::with_budget(
+            machine,
+            carrick_softmmu::SoftBlockBudget::bounded(max_blocks),
+        )
+    }
+
+    pub fn with_budget(
+        mut machine: SoftMachine<SoftCarrierMemory>,
+        max_blocks: carrick_softmmu::SoftBlockBudget,
+    ) -> Self {
         let clock = machine.mem().tsc_clock();
         machine.set_shared_block_tsc_clock(clock);
         let chain_quantum = carrick_softmmu::block_cache::chain_quantum_for_owner();
@@ -359,7 +369,7 @@ impl SoftRunner {
                 self.trace.stop = Some(SoftStop::Kicked);
                 return None;
             }
-            if self.trace.blocks >= self.max_blocks {
+            if self.max_blocks.is_exhausted(self.trace.blocks) {
                 self.trace.stop = Some(SoftStop::StepBudget {
                     rip: session.context().rip,
                 });
@@ -392,8 +402,9 @@ impl SoftRunner {
             let budget = if self.step_observer.is_some() || self.step_irq_injector.is_some() {
                 1
             } else {
-                self.chain_quantum
-                    .min(self.max_blocks - self.trace.blocks)
+                self.max_blocks
+                    .remaining(self.trace.blocks)
+                    .map_or(self.chain_quantum, |rem| self.chain_quantum.min(rem))
                     .max(1)
             };
             let step = session.run_chain(
@@ -576,7 +587,7 @@ impl SoftCarrier {
                 fixture_image: false,
                 ipc,
             },
-            u64::MAX,
+            carrick_softmmu::SoftBlockBudget::Unbounded,
             *topology,
         )
     }
@@ -590,13 +601,18 @@ impl SoftCarrier {
         max_blocks: u64,
     ) -> Result<Self, TrapError> {
         let topology = carrick_hal::carrier::carrier_topology(&SoftX86Carrier);
-        Self::boot_with_topology_inner(frame_inventory, image, max_blocks, topology)
+        Self::boot_with_topology_inner(
+            frame_inventory,
+            image,
+            carrick_softmmu::SoftBlockBudget::bounded(max_blocks),
+            topology,
+        )
     }
 
     fn boot_with_topology_inner(
         frame_inventory: Arc<dyn PhysicalFrameInventory>,
         image: SoftBootImage<'_>,
-        max_blocks: u64,
+        max_blocks: carrick_softmmu::SoftBlockBudget,
         topology: carrick_hal::carrier::CarrierTopology<SoftX86Carrier>,
     ) -> Result<Self, TrapError> {
         let production = image.initial_extent_bytes.is_some();
@@ -760,10 +776,10 @@ impl SoftCarrier {
         }
         Ok(Self {
             topology,
-            runner: SoftRunner::new(machine, max_blocks),
+            runner: SoftRunner::with_budget(machine, max_blocks),
             peers: peer_machines
                 .into_iter()
-                .map(|machine| SoftRunner::new(machine, max_blocks))
+                .map(|machine| SoftRunner::with_budget(machine, max_blocks))
                 .collect(),
             custody: BootstrapCustody::new(
                 memory,
@@ -831,7 +847,7 @@ impl SoftCarrier {
                 .set_shared_block_tsc_clock(Arc::clone(&clock));
         }
         self.runner.machine_mut().set_shared_block_tsc_clock(clock);
-        self.runner.max_blocks = max_blocks;
+        self.runner.max_blocks = carrick_softmmu::SoftBlockBudget::bounded(max_blocks);
     }
 
     /// Observe `(before_cpl, after_cpl, highest_isr_vector)` after each soft

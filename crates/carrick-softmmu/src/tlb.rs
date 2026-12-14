@@ -80,6 +80,38 @@ impl SoftTlbPlane {
     pub const fn entry(&self, index: usize) -> SoftTlbEntry {
         self.entries[index]
     }
+    /// Base pointer to the contiguous `[SoftTlbEntry; SOFT_TLB_ENTRIES]`
+    /// direct-mapped table, shared by x86 and AArch64 inline JIT probes.
+    pub const fn entries_ptr(&self) -> *const SoftTlbEntry {
+        self.entries.as_ptr()
+    }
+    /// Install a direct-mapped 4 KiB page translation (`tag = va_page`,
+    /// `addend = host_page - va_page`) and return its slot index.
+    ///
+    /// Refuses unaligned `va_page` or a null `host_page` without mutating the
+    /// plane, preserving the invariant that every valid entry has bit 0 of
+    /// `tag` clear (distinct from [`TLB_TAG_INVALID`]).
+    pub fn install_page_4k(&mut self, va_page: GuestVa, host_page: HostVa) -> Option<usize> {
+        if (va_page.raw() & crate::domains::PAGE_OFFSET_MASK_4K) != 0 || host_page.raw() == 0 {
+            return None;
+        }
+        let index = SoftTlb::index_for(va_page);
+        self.entries[index] = SoftTlbEntry {
+            tag: va_page.raw(),
+            addend: (host_page.raw() as u64).wrapping_sub(va_page.raw()),
+        };
+        Some(index)
+    }
+    /// Invalidate a single direct-mapped slot (no-op if out of range).
+    pub fn invalidate_slot(&mut self, index: usize) {
+        if let Some(entry) = self.entries.get_mut(index) {
+            *entry = SoftTlbEntry::INVALID;
+        }
+    }
+    /// Invalidate every slot in this plane.
+    pub fn invalidate_all(&mut self) {
+        self.flush_all();
+    }
     pub(crate) fn flush_all(&mut self) {
         self.entries.fill(SoftTlbEntry::INVALID);
     }
@@ -544,6 +576,63 @@ mod layout_pin_tests {
         for (access, offset) in planes {
             let plane = core::ptr::from_ref(tlb.plane(access)) as usize;
             assert_eq!(plane - base, offset, "{access:?}");
+        }
+    }
+
+    #[test]
+    fn plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs() {
+        use crate::domains::AuthenticatedGpa;
+        use crate::placement::{LinearPlacement, MmioHoles};
+        // SAFETY: only address arithmetic is tested below; nothing is dereferenced.
+        let placement = unsafe {
+            LinearPlacement::new(0x0000_7f00_0001_0000usize, 0x30_000, MmioHoles::empty())
+        }
+        .expect("linear placement");
+        let host_at = |offset: u64| {
+            placement
+                .host(AuthenticatedGpa::from_authenticated_raw(offset))
+                .expect("placed host page")
+        };
+        let mut plane = SoftTlbPlane::new();
+        // Negative witnesses: unaligned guest VA or null host page must be refused.
+        assert_eq!(
+            plane.install_page_4k(GuestVa::new(0x1001), host_at(0)),
+            None
+        );
+        assert_eq!(
+            plane.install_page_4k(
+                GuestVa::new(0x1000),
+                HostVa::from_ptr(core::ptr::null::<u8>())
+            ),
+            None
+        );
+        assert!(
+            !plane
+                .entry(SoftTlb::index_for(GuestVa::new(0x1000)))
+                .is_valid()
+        );
+
+        // Extreme VAs: page 0 and highest canonical 64-bit page 0xffff_ffff_ffff_f000.
+        for (va_page, host_off, off) in [
+            (0x0000_0000_0000_0000u64, 0x0000u64, 0x234u64),
+            (0xffff_ffff_ffff_f000u64, 0x10000u64, 0xff8u64),
+            (0x0000_0060_0017_4000u64, 0x20000u64, 0x080u64),
+        ] {
+            let host_page = host_at(host_off);
+            let idx = plane
+                .install_page_4k(GuestVa::new(va_page), host_page)
+                .expect("aligned page must install");
+            let entry = plane.entry(idx);
+            assert!(entry.is_valid());
+            assert_eq!(entry.tag, va_page);
+            assert_eq!(entry.tag & 1, 0, "valid tag must keep bit 0 clear");
+            assert_eq!(
+                entry.translate(GuestVa::new(va_page | off)),
+                host_page.raw() + off as usize
+            );
+            plane.invalidate_slot(idx);
+            assert_eq!(plane.entry(idx), SoftTlbEntry::INVALID);
+            assert_eq!(SoftTlbEntry::INVALID.tag & 1, 1);
         }
     }
 }

@@ -132,12 +132,12 @@ impl GuestMemory for Pages {
         self.memory.write(address, bytes)
     }
 
-    fn inline_ram_slots(
+    fn inline_ram_page(
         &mut self,
-        reads: [Option<FrameGpa>; 2],
-        writes: [Option<FrameGpa>; 2],
-    ) -> carrick_softcpu_aarch64::handler::InlineRamSlots<'_> {
-        self.memory.inline_ram_slots(reads, writes)
+        frame: FrameGpa,
+        writable: bool,
+    ) -> Option<carrick_softmmu::HostVa> {
+        self.memory.inline_ram_page(frame, writable)
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -385,7 +385,9 @@ fn translating_blocks_makes_no_mapping_call_per_block() {
             .collect()
     };
     let mut census = Vec::new();
-    for blocks in [1024u64, 4096, 20_000] {
+    // 98,304 blocks = 1.5x AARCH64_RESIDENCY (65,536), matching x86's
+    // `translating_blocks_makes_no_mapping_call_per_block` (#3863, #4078).
+    for blocks in [1024u64, 4096, 98_304] {
         let mut memory = Pages::default();
         // `b .+4` per block, then hvc #2.
         for index in 0..blocks {
@@ -723,18 +725,18 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
     }
 
     // 2. Colliding tags on distinct frames: `COLLIDE_A` and `COLLIDE_B` share
-    // the same 6-bit `TargetTable` slot (`frame::chain_slot == 5`). Toggling
+    // the same 12-bit `TargetTable` slot (`frame::chain_slot == 0x400`). Toggling
     // between them forces full-width tag checks on every edge; omitting the
     // tag compare would run the wrong block and corrupt `x5`.
     {
         const DISPATCH: u64 = 0x4000;
         const COLLIDE_A: u64 = 0x5000;
-        const COLLIDE_B: u64 = 0x600c;
+        const COLLIDE_B: u64 = 0x1_5004;
         const ITERATIONS: u64 = 20;
         assert_eq!(
             frame::chain_slot(COLLIDE_A),
             frame::chain_slot(COLLIDE_B),
-            "targets must collide in the same 6-bit target-table slot"
+            "targets must collide in the same 12-bit target-table slot"
         );
         assert_ne!(COLLIDE_A & !(PAGE - 1), COLLIDE_B & !(PAGE - 1));
 

@@ -85,3 +85,69 @@ pub use walker::{
     ResolvedLeaf, ResolvedSpan, RetiredIdentity, Retirement, SoftMmuMemory, SoftWalker,
     SoftWalkerStats, WalkOutcome, resolve_leaf,
 };
+
+/// Execution budget for a soft-CPU run, shared by the x86 and AArch64 soft
+/// carriers (#4078).
+///
+/// Production runs use [`Self::Unbounded`] (matching hardware carriers, where
+/// only traps, timer IRQs, kicks, and external deadlines end pure compute
+/// loops); tests and probes that witness a finite block ceiling opt into
+/// [`Self::Bounded`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SoftBlockBudget {
+    #[default]
+    Unbounded,
+    Bounded(u64),
+}
+
+impl SoftBlockBudget {
+    pub const UNBOUNDED: Self = Self::Unbounded;
+
+    #[must_use]
+    pub const fn bounded(limit: u64) -> Self {
+        Self::Bounded(limit)
+    }
+
+    #[must_use]
+    pub const fn bound(self) -> Option<u64> {
+        match self {
+            Self::Unbounded => None,
+            Self::Bounded(limit) => Some(limit),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_exhausted(self, spent: u64) -> bool {
+        matches!(self, Self::Bounded(limit) if spent >= limit)
+    }
+
+    #[must_use]
+    pub const fn remaining(self, spent: u64) -> Option<u64> {
+        match self {
+            Self::Unbounded => None,
+            Self::Bounded(limit) => Some(limit.saturating_sub(spent)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::SoftBlockBudget;
+
+    #[test]
+    fn soft_block_budget_distinguishes_unbounded_from_bounded() {
+        let unbounded = SoftBlockBudget::Unbounded;
+        assert_eq!(unbounded.bound(), None);
+        assert!(!unbounded.is_exhausted(0));
+        assert!(!unbounded.is_exhausted(u64::MAX));
+        assert_eq!(unbounded.remaining(100_000_000), None);
+
+        let bounded = SoftBlockBudget::bounded(8);
+        assert_eq!(bounded.bound(), Some(8));
+        assert!(!bounded.is_exhausted(7));
+        assert!(bounded.is_exhausted(8));
+        assert!(bounded.is_exhausted(9));
+        assert_eq!(bounded.remaining(3), Some(5));
+        assert_eq!(bounded.remaining(10), Some(0));
+    }
+}

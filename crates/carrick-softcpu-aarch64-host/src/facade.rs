@@ -99,9 +99,11 @@ impl carrick_hal::carrier::CarrierBackend for SoftArmCarrier {
     }
 }
 
-/// Default soft-CPU block slice per `run_controlled` poll and total slice cap per exit.
+/// Default soft-CPU block slice per `run_controlled` poll; production runs
+/// keep an unbounded [`carrick_softmmu::SoftBlockBudget::Unbounded`] ceiling
+/// (matching soft-x86) while still polling SGIs, virtual timers, kicks, and
+/// handoffs every quantum.
 const DEFAULT_BLOCK_QUANTUM: u64 = 250_000;
-const DEFAULT_MAX_QUANTA_PER_EXIT: u64 = 400;
 /// The virtual counter counts nanoseconds since the vCPU's boot, so a
 /// counter value is directly a host duration from it.
 const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
@@ -1820,102 +1822,32 @@ impl SoftGuestMemory for SoftStage2 {
         Ok(())
     }
 
-    fn inline_ram_slots(
+    fn inline_ram_page(
         &mut self,
-        reads: [Option<FrameGpa>; 2],
-        writes: [Option<FrameGpa>; 2],
-    ) -> carrick_softcpu_aarch64::handler::InlineRamSlots<'_> {
-        use carrick_softcpu_aarch64::handler::{InlinePage, InlineRamSlots};
-        if self.extents.is_terminal() {
-            return InlineRamSlots::default();
+        frame: FrameGpa,
+        writable: bool,
+    ) -> Option<carrick_softmmu::HostVa> {
+        if self.extents.is_terminal() || !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+            return None;
         }
-        let resolve_write = |slot: Option<FrameGpa>| -> Option<*mut [u8; PAGE_BYTES_USIZE]> {
-            let frame = slot?;
-            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
-                return None;
-            }
-            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-            if !self.perms_for_frame(win, frame.raw()).write {
+        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+        let perms = self.perms_for_frame(win, frame.raw());
+        if writable {
+            if !perms.write {
                 return None;
             }
             let page = self.extents.authenticate_frame(frame, OWNER)?;
             if self.extents.is_code_page(page) {
                 return None;
             }
-            let off = usize::try_from(frame.raw() - win.start).ok()?;
-            // SAFETY: `window_for_range` verified a full 4 KiB non-code page inside `win`.
-            Some(unsafe { win.host.as_ptr().add(off).cast::<[u8; PAGE_BYTES_USIZE]>() })
-        };
-        let resolve_read = |slot: Option<FrameGpa>| -> Option<*const [u8; PAGE_BYTES_USIZE]> {
-            let frame = slot?;
-            if !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
-                return None;
-            }
-            let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-            if !self.perms_for_frame(win, frame.raw()).read {
-                return None;
-            }
-            let off = usize::try_from(frame.raw() - win.start).ok()?;
-            // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`.
-            Some(unsafe {
-                win.host
-                    .as_ptr()
-                    .add(off)
-                    .cast::<[u8; PAGE_BYTES_USIZE]>()
-                    .cast_const()
-            })
-        };
-        let mut pages: [Option<InlinePage<'_>>; 4] = [None, None, None, None];
-        let mut addrs = [0usize; 4];
-        let mut len = 0usize;
-        let mut write_idx = [None; 2];
-        for (slot_i, slot) in writes.into_iter().enumerate() {
-            let Some(ptr) = resolve_write(slot) else {
-                continue;
-            };
-            let addr = ptr as usize;
-            if let Some(existing) = addrs[..len].iter().position(|&a| a == addr) {
-                write_idx[slot_i] = u8::try_from(existing).ok();
-                continue;
-            }
-            if addrs[..len]
-                .iter()
-                .any(|&a| a.abs_diff(addr) < PAGE_BYTES_USIZE)
-            {
-                continue;
-            }
-            // SAFETY: `&mut self` grants exclusive access to the stage-2 RAM
-            // backing; deduplication above ensures no existing loan overlaps
-            // this 4 KiB non-code page.
-            pages[len] = Some(InlinePage::ReadWrite(unsafe { &mut *ptr }));
-            addrs[len] = addr;
-            write_idx[slot_i] = u8::try_from(len).ok();
-            len += 1;
+        } else if !perms.read {
+            return None;
         }
-        let mut read_idx = [None; 2];
-        for (slot_i, slot) in reads.into_iter().enumerate() {
-            let Some(ptr) = resolve_read(slot) else {
-                continue;
-            };
-            let addr = ptr as usize;
-            if let Some(existing) = addrs[..len].iter().position(|&a| a == addr) {
-                read_idx[slot_i] = u8::try_from(existing).ok();
-                continue;
-            }
-            if addrs[..len]
-                .iter()
-                .any(|&a| a.abs_diff(addr) < PAGE_BYTES_USIZE)
-            {
-                continue;
-            }
-            // SAFETY: `&mut self` keeps the window live and deduplication above
-            // ensures this 4 KiB page does not overlap any existing loan.
-            pages[len] = Some(InlinePage::Read(unsafe { &*ptr }));
-            addrs[len] = addr;
-            read_idx[slot_i] = u8::try_from(len).ok();
-            len += 1;
-        }
-        InlineRamSlots::new(pages, read_idx, write_idx)
+        let off = usize::try_from(frame.raw() - win.start).ok()?;
+        // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
+        // and `&mut self` holds exclusive stage-2 access for the enclosing run.
+        let ptr = unsafe { win.host.as_ptr().add(off) } as usize;
+        Some(carrick_softmmu::HostVa::new(ptr))
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -2365,7 +2297,7 @@ pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     /// The physical count at this vCPU's boot: its virtual count's offset.
     boot_count: u64,
     block_quantum: u64,
-    max_quanta_per_exit: u64,
+    max_quanta_per_exit: carrick_softmmu::SoftBlockBudget,
     work: RunWork,
     idle_parks: u64,
     /// This vCPU's tenure of the stage-2 borrow, under its hand-off rule.
@@ -2429,7 +2361,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     #[doc(hidden)]
     pub fn set_block_bound(&mut self, block_quantum: u64, max_quanta_per_exit: u64) {
         self.block_quantum = block_quantum;
-        self.max_quanta_per_exit = max_quanta_per_exit;
+        self.max_quanta_per_exit = carrick_softmmu::SoftBlockBudget::bounded(max_quanta_per_exit);
     }
 
     /// Cross-thread kick handle interrupting this vCPU's own seat.
@@ -2506,7 +2438,7 @@ where
         // (`block_quantum * max_quanta_per_exit`) holds however often the
         // guest sends one.
         let mut spent = 0;
-        while quanta < self.max_quanta_per_exit {
+        while !self.max_quanta_per_exit.is_exhausted(quanta) {
             self.absorb_sgis();
             self.sample_counter();
             let code = match self.code.as_mut() {
@@ -2783,7 +2715,8 @@ where
         Err(TrapError::UnexpectedExit {
             reason: format!(
                 "soft CPU block budget ({}) exhausted at PC={:#x}",
-                self.block_quantum.saturating_mul(self.max_quanta_per_exit),
+                self.block_quantum
+                    .saturating_mul(self.max_quanta_per_exit.bound().unwrap_or(quanta)),
                 self.cpu.pc.0
             ),
         })
@@ -3473,7 +3406,7 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             sp_dirty: AtomicBool::new(false),
             boot_count,
             block_quantum: DEFAULT_BLOCK_QUANTUM,
-            max_quanta_per_exit: DEFAULT_MAX_QUANTA_PER_EXIT,
+            max_quanta_per_exit: carrick_softmmu::SoftBlockBudget::Unbounded,
             work: RunWork::default(),
             idle_parks: 0,
             tenure: Tenure::new(default_handoff_rule()),
@@ -5960,7 +5893,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_ram_slots_loans_two_pages_deduplicates_alias_and_refuses_code_page() {
+    fn inline_ram_page_resolves_pages_and_refuses_readonly_and_code_page_writes() {
         use carrick_softcpu_aarch64::handler::GuestMemory as _;
         let (vmm, _dispatcher, _kernel, _mm) = make_test_vmm();
         let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
@@ -5976,29 +5909,63 @@ mod tests {
                 false,
             )
             .unwrap()
-            .as_ptr() as u64;
+            .as_ptr() as usize;
+        let ro_host = stage2
+            .map_owned_anonymous(
+                0x4001_0000,
+                GUEST_PAGE_BYTES,
+                MemPerms {
+                    read: true,
+                    write: false,
+                    exec: false,
+                },
+                false,
+            )
+            .unwrap()
+            .as_ptr() as usize;
         let page0 = FrameGpa::new(0x4000_0000);
         let page1 = FrameGpa::new(0x4000_1000);
         let page2 = FrameGpa::new(0x4000_2000);
+        let ro_page = FrameGpa::new(0x4001_0000);
 
-        // Two distinct read pages and two write pages, with page1 aliased across
-        // read[1] and write[0].
-        let mut slots =
-            stage2.inline_ram_slots([Some(page0), Some(page1)], [Some(page1), Some(page2)]);
-        let (read_ptrs, write_ptrs) = slots.ptrs();
-        assert_eq!(read_ptrs, [base_host, base_host + 0x1000]);
-        assert_eq!(write_ptrs, [base_host + 0x1000, base_host + 0x2000]);
+        assert_eq!(
+            stage2.inline_ram_page(page0, false),
+            Some(carrick_softmmu::HostVa::new(base_host))
+        );
+        assert_eq!(
+            stage2.inline_ram_page(page1, true),
+            Some(carrick_softmmu::HostVa::new(base_host + 0x1000))
+        );
+        assert_eq!(
+            stage2.inline_ram_page(page2, true),
+            Some(carrick_softmmu::HostVa::new(base_host + 0x2000))
+        );
+        // Negative witness: read-only stage-2 page resolves for reads, never writes.
+        assert_eq!(
+            stage2.inline_ram_page(ro_page, false),
+            Some(carrick_softmmu::HostVa::new(ro_host))
+        );
+        assert_eq!(
+            stage2.inline_ram_page(ro_page, true),
+            None,
+            "read-only stage-2 page must never receive a writable inline RAM page"
+        );
+        // Negative witness: unaligned frame is refused.
+        assert_eq!(
+            stage2.inline_ram_page(FrameGpa::new(0x4000_0004), false),
+            None
+        );
 
         // Once a frame is tracked as a code page, write loans for it must be
-        // refused (yield 0) while read loans remain valid.
+        // refused while read loans remain valid.
         let _ = stage2.mark_code_page(page2).unwrap();
-        let mut slots =
-            stage2.inline_ram_slots([Some(page2), Some(page0)], [Some(page2), Some(page1)]);
-        let (read_ptrs, write_ptrs) = slots.ptrs();
-        assert_eq!(read_ptrs, [base_host + 0x2000, base_host]);
         assert_eq!(
-            write_ptrs,
-            [0, base_host + 0x1000],
+            stage2.inline_ram_page(page2, false),
+            Some(carrick_softmmu::HostVa::new(base_host + 0x2000))
+        );
+        assert_eq!(
+            stage2.inline_ram_page(page2, true),
+            None,
             "code-tracked frame must never receive a writable inline RAM loan"
         );
     }
@@ -6266,6 +6233,7 @@ mod tests {
         //    and finish cleanly at 405 quanta (101,250,000 blocks).
         let target_blocks = DEFAULT_BLOCK_QUANTUM * 405;
         let mut cpu = boot_cpu(0, vmm.boot_count);
+        cpu.pstate.el = carrick_softcpu_aarch64::state::ExceptionLevel::El1;
         cpu.pc = ProgramCounter(code_ipa);
         let mut vcpu = SoftAarch64Vcpu::new_seated(
             cpu,
