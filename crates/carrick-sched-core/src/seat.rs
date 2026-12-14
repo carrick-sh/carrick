@@ -305,10 +305,12 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> crate::ZoneTables<C> {
         })
     }
 
-    /// Whether the facts `proof` was minted from still hold. A preemption
-    /// request raised since the mint keeps a switched record on its CPU.
+    /// Whether the facts `proof` was minted from still hold: the exact
+    /// incarnation and, for a switched record, that it is still current
+    /// with an on-CPU claim (a preemption request raised since the mint
+    /// keeps it on its CPU). A home's slot facts are
+    /// [`Self::release_host_home_with`]'s own refusal checks.
     fn exit_release_holds(&self, proof: &SlotExitRelease) -> bool {
-        let lane = self.slot(proof.slot);
         // A loaded home record is unclaimed, so compare the incarnation
         // itself: `live` would refuse every home.
         let record = self.record(proof.record.id);
@@ -316,14 +318,9 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> crate::ZoneTables<C> {
             return false;
         }
         match proof.route {
-            ExitRoute::Home => {
-                lane.current().is_none()
-                    && lane.host_record() == Some(proof.record.id)
-                    && record.claim() == crate::Claim::Free
-                    && record.home() == Some(proof.slot)
-            }
+            ExitRoute::Home => true,
             ExitRoute::Switched => {
-                lane.current() == Some(proof.record.id)
+                self.slot(proof.slot).current() == Some(proof.record.id)
                     && matches!(
                         record.claim(),
                         crate::Claim::OnCpu { slot, .. }
