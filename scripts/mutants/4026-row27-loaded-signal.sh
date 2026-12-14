@@ -72,12 +72,32 @@ run() {
 
 echo "host: $(uname -s)/$(uname -m), $(nproc) CPUs; head $(git rev-parse HEAD)"
 status=0
-for i in 1 2 3; do
+# The witness races a host publisher thread against the armed entry: its
+# unmutated population runs under deliberate CPU load (one busy loop per
+# CPU, bounded), CARRICK_ALLOW_LOAD=1.
+runs=${CARRICK_ROW27_RUNS:-10}
+cargo test --locked -p carrick-runtime --lib --no-default-features \
+    --features platform-linux,syscall-shim,test-support,carrier-pool-test-control \
+    --no-run > "$logs/build.log" 2>&1 || { echo "NOT RUN: witness build failed"; tail -20 "$logs/build.log"; exit 1; }
+export CARRICK_ALLOW_LOAD=1
+load=()
+for _ in $(seq "$(nproc)"); do
+    timeout 1200 sh -c 'while :; do :; done' &
+    load+=("$!")
+done
+green=0
+for i in $(seq "$runs"); do
     case $(run "baseline-$i" "$witness") in
-    pass) echo "baseline $i green: the witness passes on the unmutated tree" ;;
-    *) echo "baseline $i NOT GREEN (see $logs/baseline-$i.log)"; grep -h -E 'panicked at|left:|right:|calls=' "$logs/baseline-$i.log" | head -12 || true; status=1 ;;
+    pass) green=$((green + 1)) ;;
+    *) echo "baseline $i NOT GREEN under load (see $logs/baseline-$i.log)"
+        grep -h -E 'panicked at|left:|right:|signalled at|production soft A64' "$logs/baseline-$i.log" | head -12 || true
+        status=1 ;;
     esac
 done
+kill "${load[@]}" 2>/dev/null || true
+wait 2>/dev/null || true
+unset CARRICK_ALLOW_LOAD
+echo "baseline under load ($(nproc) busy loops): $green/$runs green"
 
 replace "$recheck_block" '' "$carrier"
 case $(run M1 "$witness") in
