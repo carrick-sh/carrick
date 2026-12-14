@@ -815,6 +815,7 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
             }
             "syscall-loop" => {
                 assert!(count("link_drops") <= 100, "{report}");
+                assert!(count("link_drops{tlb}") < 100, "{report}");
                 assert!(count("links_written") <= 4_280, "{report}");
                 assert_eq!(count("link_drops{mode}"), 0, "{report}");
                 assert_eq!(count("link_drops{step}"), 0, "{report}");
@@ -842,6 +843,11 @@ fn soft_x86_cost_fixture_rows_report_red_until_enforced() {
                     count("link_drops"),
                     warm["isas"][0]["work"]["link_drops"].as_u64().unwrap(),
                     "syscall-loop must drop zero links across 99,000 extra exits"
+                );
+                assert_eq!(
+                    count("link_drops{tlb}"),
+                    warm["isas"][0]["work"]["link_drops{tlb}"].as_u64().unwrap(),
+                    "syscall-loop must trigger zero extra TLB link drops across 99,000 extra exits"
                 );
             }
             "fault-loop" => {
