@@ -17,6 +17,7 @@ allow-panic-in-tests = true
 disallowed-methods = [
     { path = "carrick_el1_abi::record_el1_region_host_ptr", reason = "HOST-GLOBALS: publish a test EL1 region through HostGlobalsLease::publish_el1_region (#3674)" },
     { path = "carrick_el1_abi::clear_el1_region_host_ptr_if", reason = "HOST-GLOBALS: a PublishedEl1Region withdraws its own region (#3674)" },
+    { path = "carrick_el1_abi::install_el1_region_host_sampler", reason = "HOST-GLOBALS: HostGlobalsLease installs the one sampler that shares a published region's mapping (#4063)" },
     { path = "carrick_kernel::el1_delegation::clear_el1_region_host_ptr", reason = "HOST-GLOBALS: a PublishedEl1Region withdraws its own region (#3674)" },
     { path = "carrick_kernel::el1_zone::with_test_zone", reason = "HOST-GLOBALS: bind a test zone through crate::host_globals_tests (#3674)", allow-invalid = true },
     { path = "carrick_kernel::el1_zone::first_entry_test_control::subscribe", reason = "HOST-GLOBALS: subscribe through crate::host_globals_tests::subscribe_first_entry (#3674)", allow-invalid = true },
