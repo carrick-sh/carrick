@@ -210,7 +210,7 @@ mod tests;
 ///                 freed (or requeued with its operation custody)
 /// ```
 ///
-/// Only [`ZoneTables::exit_release`] mints one, from the slot the caller
+/// Only [`crate::ZoneTables::exit_release`] mints one, from the slot the caller
 /// runs on. It names the exact record incarnation, so no caller can build
 /// one from a record number or a host stop subject:
 ///
@@ -232,7 +232,16 @@ mod tests;
 /// }
 /// ```
 ///
-/// [`ZoneTables::release_exit_with`] revalidates the same facts before any
+/// It is `!Send`: a proof never leaves the lane whose slot minted it.
+///
+/// ```compile_fail,E0277
+/// fn send<T: Send>(_: T) {}
+/// fn off_lane(proof: carrick_sched_core::seat::SlotExitRelease) {
+///     send(proof);
+/// }
+/// ```
+///
+/// [`crate::ZoneTables::release_exit_with`] revalidates the same facts before any
 /// terminal mutation. A proof whose route no longer holds is refused; a
 /// `Switched` proof never falls back to a home release, nor the reverse.
 /// Owner: the ring scheduler's slot binding, the owner that sets
