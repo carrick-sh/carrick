@@ -2801,13 +2801,15 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         seat: StopSeat<'_, '_, SoftA64Seat<X>, SoftA64TaskBinding, LoadedHostIngress>,
     ) -> Result<ServicedStop, TrapError> {
         let (next, loaded) = match seat {
-            StopSeat::Loaded(LoadedSeat {
-                binding,
-                task,
+            StopSeat::Loaded(
+                LoadedSeat {
+                    binding,
+                    task,
+                    submission,
+                    ..
+                },
                 stopped,
-                submission,
-                ..
-            }) => {
+            ) => {
                 // Mirror HVF (`binding.rs`): whenever EL1's `exit_group` has
                 // published `page.exit_wait()`, wake every host-blocked
                 // sibling with `terminal_requested` so it can run and publish
