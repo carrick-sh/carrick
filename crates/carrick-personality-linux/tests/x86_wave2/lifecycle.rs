@@ -353,18 +353,10 @@ impl<'a> LifecycleNative<'a> for Turn<'a> {
         let reference = self
             .current
             .ok_or(carrick_sched_core::seat::ExitReleaseRefusal::NoRecord)?;
-        let release = self.process.zone.exit_release(SLOT)?;
-        assert_eq!(release.record(), reference);
-        let rec = self.process.zone.live(reference).unwrap();
-        Ok(ExitRecord {
-            release,
-            identity: rec.identity(),
-            home: false,
-            unadopted: !self.adopted,
-            needs_host: false,
-            cancelled: false,
-            object_operation: false,
-        })
+        assert_eq!(self.process.zone.current_record_ref(SLOT), Some(reference));
+        let mut record = ExitRecord::on(&self.process.zone, SLOT)?;
+        record.unadopted = !self.adopted;
+        Ok(record)
     }
     fn wake_child_tid(&mut self, mm: EntryMmKey, address: UserVa) -> bool {
         assert_eq!(mm.raw(), self.process.mm);
