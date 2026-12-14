@@ -7177,9 +7177,25 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         self.cpu.is_physical_peer()
     }
 
+    /// Capture this stop's forward: authenticate it, issue its one receipt,
+    /// then serve it. A service that fails has spent the stop.
     pub fn capture_forward<R>(
         &mut self,
         task: carrick_guest_arch::TaskIdentity,
+        forward: impl FnOnce(&mut ForwardVenue<'_, M, Mem>, &NativeFrame) -> Result<R, TrapError>,
+    ) -> Result<(R, ProductionForwardFrame), TrapError> {
+        self.capture_admitted_forward(task, |_| Ok(()), forward)
+    }
+
+    /// [`Self::capture_forward`] with an admission check that reads only
+    /// the authenticated frame, before the receipt is issued. An admission
+    /// refusal has no venue, so it can have no effect: the stop keeps its
+    /// unspent authority and a later capture may serve it. Once admitted,
+    /// the receipt is issued before the service runs.
+    pub fn capture_admitted_forward<R>(
+        &mut self,
+        task: carrick_guest_arch::TaskIdentity,
+        admit: impl FnOnce(&NativeFrame) -> Result<(), TrapError>,
         forward: impl FnOnce(&mut ForwardVenue<'_, M, Mem>, &NativeFrame) -> Result<R, TrapError>,
     ) -> Result<(R, ProductionForwardFrame), TrapError> {
         let slot = self
@@ -7213,9 +7229,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 ForwardVenue::new(&mut custody, StoppedCpuLease { cpu: slot, io }, &children)?;
             let execution = venue.execution;
             execution.authenticate(active_binding, "forward capture MM binding mismatch")?;
-            // Validate, then move the stop's unspent authority into its
-            // receipt before any service runs: a service that fails has
-            // spent the stop, so no stop is served twice (#4049 review).
+            // Validate (the caller's admission reads only the frame), then
+            // move the stop's unspent authority into its receipt before any
+            // service runs: a service that fails has spent the stop, so no
+            // stop is served twice (#4049 review).
+            admit(&frame)?;
             let receipt = stops
                 .issue(
                     &crate::carrier_cpu::CPL0_STOP_SEAL,
