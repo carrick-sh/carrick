@@ -11340,6 +11340,11 @@ mod tests {
                 zone.live(record).unwrap().claim(),
                 carrick_el1_abi::Claim::Host { .. }
             ));
+            assert_eq!(
+                scheduler.queued_len(),
+                1,
+                "the zone claim must queue its enrolled owner"
+            );
             let running = scheduler.take(&executor).unwrap();
             let owned = running.lease().blocked_continuation().unwrap();
             assert_eq!(owned.id(), continuation_id);
