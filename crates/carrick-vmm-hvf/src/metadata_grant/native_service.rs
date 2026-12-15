@@ -1984,24 +1984,14 @@ pub(super) fn settle_native_descriptor_reply(
         }
         drop(ledger);
         let mut stock = custody.fork_stock.lock();
-        if !stock.owner.child_execution_matches(execution, owner) {
-            return Ok(false);
-        }
-        let Some(txn) = stock
-            .owner
-            .child_physical_mut(owner.mm(), execution.context.root)
-            .and_then(|physical| physical.supplied_grants())
-            .and_then(|grants| grants.pending_backing_reply(reply, generation))
-        else {
-            return Ok(false);
-        };
-        settle_backing_and_tables(
-            custody,
-            &mut stock,
+        let mut table_ledger = crate::fork_stock::fork_table_accounting(custody);
+        stock.owner.settle_child_descriptor_reply(
+            &mut table_ledger,
+            execution,
             owner,
-            execution.context.root,
+            generation,
             reply,
-            &txn,
+            |backing| backing.release_unused(),
         )
     })();
     match accepted {

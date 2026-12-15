@@ -542,6 +542,26 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
         }
     }
 
+    /// End this MM's custody under the owning carrier's seal, releasing every
+    /// inherited pin to `venue` and then every supplied backing owner `N` to
+    /// `release_backing` (for carriers whose supplied backing owners retire
+    /// under a stage-2 borrow rather than a `Drop` impl).
+    pub fn release_with_backings(
+        self,
+        seal: &B::Seal,
+        venue: &mut impl OwnerForkPinRelease<P>,
+        release_backing: impl FnMut(N),
+    ) where
+        N: Send + 'static,
+    {
+        for row in self.inherited {
+            row.release(seal, venue);
+        }
+        if let Some(supplied) = self.supplied {
+            supplied.release_backings(release_backing);
+        }
+    }
+
     /// Every byte source this MM's custody holds, as a fork from this MM
     /// must retain them. `sources` is that one set: [`Self::new`] seeds it
     /// from the rows inherited at birth, and an exec image or a native

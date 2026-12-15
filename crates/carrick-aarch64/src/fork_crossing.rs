@@ -318,6 +318,103 @@ pub unsafe fn reclaim_fork_stock<
     )
 }
 
+/// Retain one aligned ring-owned record of type `T` at kernel virtual
+/// `address`: in the retained bootstrap/heap slice of `region` (no dynamic
+/// pin needed) or in a granted dynamic metadata extent pinned via
+/// `pin_dynamic(address, size, align)`.
+pub fn retain_ring_record<T, P>(
+    region: RetainedAbiRegion<'_>,
+    address: carrick_guest_arch::KernelVa,
+    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
+) -> Option<(core::ptr::NonNull<T>, Option<P>)> {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    if address.raw() < carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE {
+        let offset = address
+            .raw()
+            .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|offset| fork_custody_in_retained_region(*offset, size))?;
+        let pointer = region.record_ptr::<T>(offset)?;
+        return Some((core::ptr::NonNull::new(pointer)?, None));
+    }
+    let (pointer, pin) = pin_dynamic(address.raw(), size, align)?;
+    if !pointer.as_ptr().addr().is_multiple_of(align) {
+        return None;
+    }
+    Some((pointer.cast::<T>(), Some(pin)))
+}
+
+/// Settle one native child's op-3 descriptor settlement record on AArch64:
+/// validates the request's MM against `execution`, retains the `PortalGrantSlot`
+/// (bootstrap or dynamic extent), authenticates the slot window's exact
+/// `(carrier, mm, incarnation, generation)`, and settles physical + table
+/// custody through [`ForkStock::settle_child_descriptor_reply`] under the
+/// sealed `ChildIncarnation`.
+///
+/// Updates `settlement` in place (`accept` on `Ok(true)`, `refuse` on
+/// `Ok(false)` or `Err`).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_child_descriptor_settlement<
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativeSupplyCustody,
+    P,
+>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
+    region: RetainedAbiRegion<'_>,
+    execution: GrantExecution,
+    settlement: &mut NativeDescriptorSettlement,
+    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
+    release: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<bool, carrick_hal::TrapError> {
+    let accepted = (|| -> Result<bool, carrick_hal::TrapError> {
+        let Some((owner, generation, reply_address)) = settlement.request() else {
+            return Ok(false);
+        };
+        if execution.binding.mm.raw() != owner.mm().raw() {
+            return Ok(false);
+        }
+        let Some((reply_ptr, _pin)) = retain_ring_record::<carrick_el1_abi::PortalGrantSlot, P>(
+            region,
+            reply_address,
+            pin_dynamic,
+        ) else {
+            return Ok(false);
+        };
+        // SAFETY: `retain_ring_record` retains the complete aligned atomic
+        // `PortalGrantSlot` for the duration of this synchronous crossing.
+        let reply = unsafe { reply_ptr.as_ref() };
+        let Some(window) = reply.window() else {
+            return Ok(false);
+        };
+        if window.operation.carrier != owner.carrier()
+            || window.operation.mm != owner.mm()
+            || window.operation.incarnation != owner.incarnation()
+            || window.operation.sequence != generation
+        {
+            return Ok(false);
+        }
+        stock.settle_child_descriptor_reply(ledger, execution, owner, generation, reply, release)
+    })();
+    match accepted {
+        Ok(true) => Ok(settlement.accept()),
+        Ok(false) => {
+            settlement.refuse();
+            Ok(false)
+        }
+        Err(error) => {
+            settlement.refuse();
+            Err(error)
+        }
+    }
+}
+
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
 /// of words every bit pattern of which is valid, so a view of guest bytes
 /// as one is sound. Sealed: no other type is read off a stopped stack here.

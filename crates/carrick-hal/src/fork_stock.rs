@@ -3203,6 +3203,58 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(Some(txn))
     }
 
+    /// Authenticate the stopped child execution against its committed
+    /// `ChildIncarnation`, look up its exact pending backing-reply descriptor
+    /// transaction, and settle physical + table custody through
+    /// [`Self::settle_native_backing_reply`].
+    ///
+    /// Returns `Ok(false)` unchanged when `execution` or `owner` does not
+    /// match a live committed child, or when no pending transaction matches
+    /// `(reply, generation)`.
+    pub fn settle_child_descriptor_reply(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        execution: GrantExecution,
+        owner: carrick_el1_abi::El1MmHandle,
+        generation: core::num::NonZeroU64,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        release: impl FnOnce(
+            &<C as crate::physical_grants::NativeSupplyCustody>::Backing,
+        )
+            -> Result<crate::physical_grants::PhysicalGrantRelease, crate::TrapError>,
+    ) -> Result<bool, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        if !self.child_execution_matches(execution, owner) {
+            return Ok(false);
+        }
+        let Some(child) = self.authenticate_child_owner(
+            owner,
+            execution.context.root,
+            ChildCustodyAccess::Committed,
+        ) else {
+            return Ok(false);
+        };
+        let Some(txn) = self
+            .child_custody_entry_mut(child, ChildCustodyAccess::Committed)
+            .and_then(|row| {
+                crate::physical_grants::NativeSupplyCustody::supplied(&mut row.physical)
+            })
+            .and_then(|grants| grants.pending_backing_reply(reply, generation))
+        else {
+            return Ok(false);
+        };
+        self.settle_native_backing_reply(
+            ledger,
+            owner,
+            execution.context.root,
+            reply,
+            &txn,
+            release,
+        )
+    }
+
     /// One neutral physical/table/transport settlement owner. Guest candidates
     /// without an exact retained transaction return `Ok(false)` unchanged.
     /// Uncertain undo of an authenticated transaction retains the remaining

@@ -775,6 +775,21 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
     pub fn fail_backing_reply(&mut self) {
         self.failed = true;
     }
+
+    /// Consume this retired MM's grant table and hand every retained backing
+    /// owner `R` (applied grants and any unsettled replies) to `release`.
+    /// Carriers whose backing owners retire through a stage-2 borrow rather
+    /// than a `Drop` impl drain them here during MM retirement or teardown.
+    pub fn release_backings(self, mut release: impl FnMut(R)) {
+        for grant in self.grants.into_values() {
+            release(grant._retained);
+        }
+        for mut reply in self.replies.into_values() {
+            if let Some(grant) = reply.physical.take() {
+                release(grant._retained);
+            }
+        }
+    }
     fn reply_failure() -> TrapError {
         TrapError::Hypervisor("native backing transaction settlement indeterminate".into())
     }
