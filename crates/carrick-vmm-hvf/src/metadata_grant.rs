@@ -86,15 +86,8 @@ fn terminal_child_binding(
     cpu: carrick_guest_arch::CpuId,
     phase: carrick_sched_core::TerminalPhase,
 ) -> Option<carrick_el1_abi::ExecutionBinding> {
-    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
     let region = retained_abi_region(custody)?;
-    let (task, zone) = stopped_records(region, cpu)?;
-    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
-    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
-    if !carrick_core::entry::terminal_matches(binding, source, phase) {
-        return None;
-    }
-    Some(binding)
+    carrick_aarch64::stopped_abi::terminal_child_binding(region, cpu, phase)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2170,30 +2163,32 @@ fn service_root_fork_seed(
     claimed_cpu: u64,
     ttbr0: u64,
 ) -> [u64; 4] {
-    let refused = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    if claimed_cpu != u64::from(cpu.raw())
-        || !request_has_live_vm(custody, generation)
-        || stopped_execution(region, cpu, ttbr0).is_none()
-    {
-        return refused;
+    if !request_has_live_vm(custody, generation) {
+        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
     }
-    let Ok((record, _pin)) = native_service::retain_reply::<carrick_core_abi::service::RootForkSeed>(
-        custody, region, address,
-    ) else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    // SAFETY: retain_reply pins the complete aligned ring-owned record, which
-    // the stopped CPU exclusively retains through this synchronous crossing.
-    let record = unsafe { &mut *record.as_ptr() };
-    let Some(capability) = record.requested() else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    match custody.native_exec_services.resolve(capability) {
-        Ok(service) if service.root_fork_seed(record) => {
-            let executable = service.root_executable_seed();
-            let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-                return refused;
-            };
+    carrick_aarch64::fork_crossing::serve_root_fork_seed(
+        region,
+        cpu,
+        address,
+        claimed_cpu,
+        ttbr0,
+        |addr, _size, _align| {
+            let (ptr, pin) =
+                native_service::retain_reply::<carrick_core_abi::service::RootForkSeed>(
+                    custody,
+                    region,
+                    carrick_guest_arch::KernelVa::new(addr),
+                )
+                .ok()?;
+            Some((ptr.cast::<u8>(), pin))
+        },
+        |capability, record| {
+            let service = custody.native_exec_services.resolve(capability).ok()?;
+            service
+                .root_fork_seed(record)
+                .then(|| service.root_executable_seed())
+        },
+        |execution, executable| {
             let mut stock = custody.fork_stock.lock();
             stock.take_root_executable(execution);
             if let Some(executable) = executable {
@@ -2203,10 +2198,8 @@ fn service_root_fork_seed(
                     stock.seed_root_executable(execution, Some(executable));
                 }
             }
-            [METADATA_GRANT_SUCCESS, 0, 0, 0]
-        }
-        _ => refused,
-    }
+        },
+    )
 }
 
 /// Consume one exact prepared exec receipt for the stopped predecessor. The

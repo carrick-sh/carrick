@@ -415,6 +415,377 @@ pub fn serve_child_descriptor_settlement<
     }
 }
 
+/// Serve op 14 (`GRANT_OP_ROOT_FORK_SEED`) on AArch64: authenticates `cpu`
+/// and `ttbr0`, retains the `RootForkSeed` record (bootstrap or dynamic
+/// extent), invokes `serve(capability, record)`, re-authenticates the stopped
+/// execution, and hands the returned root executable seed to `bind_executable`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_root_fork_seed<P>(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    address: carrick_guest_arch::KernelVa,
+    claimed_cpu: u64,
+    ttbr0: u64,
+    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
+    serve: impl FnOnce(
+        carrick_core_abi::service::ExecCapabilityId,
+        &mut carrick_core_abi::service::RootForkSeed,
+    ) -> Option<
+        Option<std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+    >,
+    bind_executable: impl FnOnce(
+        GrantExecution,
+        Option<std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+    ),
+) -> [u64; 4] {
+    let refused = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if claimed_cpu != u64::from(cpu.raw()) || stopped_execution(region, cpu, ttbr0).is_none() {
+        return refused;
+    }
+    let Some((record_ptr, _pin)) = retain_ring_record::<carrick_core_abi::service::RootForkSeed, P>(
+        region,
+        address,
+        pin_dynamic,
+    ) else {
+        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+    };
+    // SAFETY: `retain_ring_record` retains the complete aligned ring-owned
+    // `RootForkSeed` exclusively owned by this synchronously stopped CPU.
+    let record = unsafe { &mut *record_ptr.as_ptr() };
+    let Some(capability) = record.requested() else {
+        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+    };
+    let Some(executable) = serve(capability, record) else {
+        return refused;
+    };
+    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
+        return refused;
+    };
+    bind_executable(execution, executable);
+    [METADATA_GRANT_SUCCESS, 0, 0, 0]
+}
+
+/// Classification of an op-6 (`GRANT_OP_COW_SUPPLY`) crossing on AArch64.
+#[derive(Debug)]
+pub enum CowSupplyDecision {
+    /// Authenticated live native child: caller answers
+    /// `METADATA_GRANT_ERR_NATIVE_SERVICE` so EL1 routes the fault to native
+    /// service.
+    NativeChild,
+    /// Authenticated non-child (root) selection on this carrier.
+    Root {
+        execution: GrantExecution,
+        window: carrick_el1_abi::PortalGrantWindow,
+    },
+    /// Unauthenticated, mismatched, or missing COW selection.
+    Denied,
+}
+
+/// Authenticate and classify one op-6 (`GRANT_OP_COW_SUPPLY`) crossing on
+/// AArch64 using `stock.is_live_child_operation` (sealed `ChildIncarnation`,
+/// zero bare `child_owner` lookup).
+#[allow(clippy::too_many_arguments)]
+pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+    stock: &carrick_hal::fork_stock::ForkStock<T, C>,
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    ttbr0: u64,
+    address: u64,
+    claimed_cpu: u64,
+) -> CowSupplyDecision {
+    if claimed_cpu != u64::from(cpu.raw()) {
+        return CowSupplyDecision::Denied;
+    }
+    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
+        return CowSupplyDecision::Denied;
+    };
+    let Some(pointer) = region.record_ptr::<carrick_el1_abi::MmPortalSlots>(
+        carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize,
+    ) else {
+        return CowSupplyDecision::Denied;
+    };
+    // SAFETY: the retained ABI mapping owns this atomic portal record while
+    // the stopped CPU owns its slot's selection.
+    let slots = unsafe { &*pointer };
+    let Some(slot) = slots.grant(cpu.raw() as usize) else {
+        return CowSupplyDecision::Denied;
+    };
+    let mm = execution.binding.mm.raw();
+    let Some((_, window)) = slot.pending_cow_fault_selection(mm, address) else {
+        return CowSupplyDecision::Denied;
+    };
+    if slots.carrier() != Some(window.operation.carrier)
+        || window.operation.carrier != stock.carrier()
+        || window.fault_page != address & !4095
+    {
+        return CowSupplyDecision::Denied;
+    }
+    if stock.is_live_child_operation(execution, window.operation) {
+        return CowSupplyDecision::NativeChild;
+    }
+    CowSupplyDecision::Root { execution, window }
+}
+
+/// Serve op 10 (`GRANT_OP_CHILD_RECLAIM`) on AArch64: authenticates the
+/// retired terminal binding and maintenance (`idle_ttbr`) root, then drives
+/// [`reclaim_fork_stock`].
+///
+/// Safe code cannot call this directly because it clears quarantined table
+/// frames and lifecycle records through `venue`'s raw host pointers:
+///
+/// ```compile_fail,E0133
+/// use carrick_aarch64::fork_crossing::serve_child_reclaim;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_core_abi::MetadataExtentResolver;
+/// use carrick_guest_arch::CpuId;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::fork_stock::{ChildAddressTags, ForkCustodySink, ForkStock, ForkTableLedger};
+/// fn probe<T: ChildAddressTags, C, S: ForkCustodySink<C>>(
+///     stock: &mut ForkStock<T, C>,
+///     ledger: &mut impl ForkTableLedger,
+///     venue: &impl ForkFrameVenue,
+///     resolver: &impl MetadataExtentResolver,
+///     region: RetainedAbiRegion<'_>,
+///     cpu: CpuId,
+///     sink: &mut S,
+/// ) {
+///     let _ = serve_child_reclaim(
+///         stock, ledger, venue, resolver, None, region, cpu, [0; 3], 0, sink,
+///     );
+/// }
+/// ```
+///
+/// # Safety
+///
+/// Same as [`reclaim_fork_stock`]: `venue` retains `stock`'s read-write table
+/// arenas and lifecycle extent for the duration of the call under `stock`'s
+/// exclusion.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn serve_child_reclaim<
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C,
+    S: carrick_hal::fork_stock::ForkCustodySink<C>,
+>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    resolver: &impl carrick_core_abi::MetadataExtentResolver,
+    inventory: Option<&dyn carrick_hal::PhysicalFrameInventory>,
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    args: [u64; 3],
+    ttbr0: u64,
+    sink: &mut S,
+) -> Result<[u64; 4], carrick_hal::fork_stock::ForkStockServiceError> {
+    let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if args[2] != u64::from(cpu.raw()) {
+        return Ok(denied);
+    }
+    let Some(binding) = crate::stopped_abi::terminal_child_binding(
+        region,
+        cpu,
+        carrick_sched_core::TerminalPhase::Retired,
+    ) else {
+        return Ok(denied);
+    };
+    let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return Ok(denied);
+    };
+    let idle = zone.spaces.idle_ttbr();
+    if idle == 0
+        || (ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
+            != (idle & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
+        || args[0] != binding.mm.raw()
+    {
+        return Ok(denied);
+    }
+    let root = |raw| {
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+            raw & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+        ))
+    };
+    let Some(execution) = root(ttbr0).zip(root(idle)).and_then(|(live, idle)| {
+        carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, idle)
+    }) else {
+        return Ok(denied);
+    };
+    // SAFETY: caller upholds `reclaim_fork_stock`'s venue and stock exclusion contract.
+    match unsafe {
+        reclaim_fork_stock(
+            stock, ledger, venue, resolver, inventory, region, zone, execution, sink,
+        )
+    } {
+        Ok(count) => Ok([METADATA_GRANT_SUCCESS, count as u64, 0, 0]),
+        Err(broken @ carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(_)) => {
+            Err(broken)
+        }
+        Err(_) => Ok(denied),
+    }
+}
+
+/// Serve op 7 (`GRANT_OP_WAIT_CHANNEL_WAKE`) on AArch64: authenticates the
+/// retired terminal binding and maintenance (`idle_ttbr`) root, then calls
+/// `wake(mm, address)`.
+pub fn serve_wait_channel_wake(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    args: [u64; 3],
+    ttbr0: u64,
+    wake: impl FnOnce(carrick_el1_abi::EntryMmKey, core::num::NonZeroU64) -> Option<u32>,
+) -> [u64; 4] {
+    let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if args[2] != u64::from(cpu.raw()) {
+        return denied;
+    }
+    if crate::stopped_abi::terminal_child_binding(
+        region,
+        cpu,
+        carrick_sched_core::TerminalPhase::Retired,
+    )
+    .is_none()
+    {
+        return denied;
+    }
+    let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return denied;
+    };
+    let idle = zone.spaces.idle_ttbr();
+    if idle == 0
+        || (ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
+            != (idle & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
+    {
+        return denied;
+    }
+    let Some(address) = core::num::NonZeroU64::new(args[1]) else {
+        return denied;
+    };
+    match wake(carrick_el1_abi::EntryMmKey::from_raw(args[0]), address) {
+        Some(count) => [METADATA_GRANT_SUCCESS, u64::from(count), 0, 0],
+        None => denied,
+    }
+}
+
+/// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on AArch64: authenticates the
+/// `PendingRetirement` terminal binding and live `ttbr0` root directly
+/// (never via a bare `child_root` side lookup), excludes the MM's editor,
+/// runs carrier hooks (`on_excluded`, `before_retire`), quarantines the child
+/// via [`ForkStock::retire_child`] (full `ChildIncarnation` authentication),
+/// and accepts terminal state in `zone`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_child_retire(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    args: [u64; 3],
+    ttbr0: u64,
+    deliver: &dyn for<'z> Fn(
+        &'z carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    on_excluded: impl FnOnce(
+        &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>,
+    before_retire: impl FnOnce(
+        RetainedAbiRegion<'_>,
+        &carrick_el1_abi::ZoneTables,
+        GrantExecution,
+    ) -> bool,
+    retire_in_stock: impl FnOnce(
+        GrantExecution,
+        &mut carrick_el1_abi::NativeChildRetire,
+    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError>,
+) -> Result<[u64; 4], carrick_hal::TrapError> {
+    let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if args[1] != u64::from(cpu.raw()) {
+        return Ok(denied);
+    }
+    let Some(binding) = crate::stopped_abi::terminal_child_binding(
+        region,
+        cpu,
+        carrick_sched_core::TerminalPhase::PendingRetirement,
+    ) else {
+        return Ok(denied);
+    };
+    let Some((task, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return Ok(denied);
+    };
+    let Some(mm_nonzero) = core::num::NonZeroU64::new(binding.mm.raw()) else {
+        return Ok(denied);
+    };
+    let Some(root) = carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+        ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+    )) else {
+        return Ok(denied);
+    };
+    let Some(generation) = task.root_generation() else {
+        return Ok(denied);
+    };
+    let execution = GrantExecution::new(
+        cpu,
+        binding,
+        carrick_guest_arch::AddressContext {
+            root,
+            mm: carrick_guest_arch::MmGeneration::new(mm_nonzero),
+            generation,
+        },
+    );
+    let Some(pointer) = abi_stack_ptr::<carrick_el1_abi::NativeChildRetire>(
+        region,
+        cpu,
+        carrick_guest_arch::KernelVa::new(args[0]),
+    ) else {
+        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    };
+    let Some(index) = zone.spaces.find(binding.mm.raw()) else {
+        return Ok(denied);
+    };
+    let forward = |zone: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| deliver(zone, effects);
+    let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &forward,
+            ),
+        },
+    );
+    let Ok(exclusion) = access.try_exclude_editor(index, binding.mm.raw()) else {
+        return Ok(denied);
+    };
+    on_excluded(exclusion.proof())?;
+    drop(exclusion);
+    if !before_retire(region, zone, execution) {
+        return Ok(denied);
+    }
+    // SAFETY: the synchronous crossing retains the stopped CPU's aligned
+    // `NativeChildRetire` wire record exclusively.
+    let retire = unsafe { &mut *pointer };
+    if retire_in_stock(execution, retire).is_err() {
+        return Ok(denied);
+    }
+    let Some(slot) = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize) else {
+        return Ok(denied);
+    };
+    let identity = carrick_sched_core::ThreadIdentity {
+        tid: execution.binding.task.raw(),
+        generation: execution.binding.generation.raw(),
+        mm: execution.binding.mm.raw(),
+        serial: execution.binding.thread_generation.raw(),
+        ..Default::default()
+    };
+    if !zone.accept_terminal(slot, identity) {
+        return Ok(denied);
+    }
+    Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
+}
+
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
 /// of words every bit pattern of which is valid, so a view of guest bytes
 /// as one is sound. Sealed: no other type is read off a stopped stack here.

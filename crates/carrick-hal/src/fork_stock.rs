@@ -3203,6 +3203,26 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(Some(txn))
     }
 
+    /// Whether `operation` names the live committed child running under
+    /// `execution`, authenticated through the sealed `ChildIncarnation`
+    /// (`authenticate_child_operation` + `child_custody_entry` +
+    /// `child_execution_matches`).
+    pub fn is_live_child_operation(
+        &self,
+        execution: GrantExecution,
+        operation: carrick_el1_abi::PortalOperation,
+    ) -> bool {
+        let Some(child) = self.authenticate_child_operation(
+            operation,
+            execution.context.root,
+            ChildCustodyAccess::Live,
+        ) else {
+            return false;
+        };
+        self.child_custody_entry(child, ChildCustodyAccess::Live)
+            .is_some_and(|row| self.child_execution_matches(execution, row.owner))
+    }
+
     /// Publish a staged backing-reply descriptor transaction into `reply`
     /// under the child's sealed `ChildIncarnation` (zero `child_physical_mut`
     /// side path). Returns `false` if the child is not live or no matching
