@@ -25,11 +25,12 @@
 //! beside it was retired in #4081; no product run reached it):
 //!
 //! - **HVPatch unified kernel loop** ([`run_threaded_hvf_loop`] →
-//!   `threaded_loop::run_threaded_loop` → `vcpu_loop::run_vcpu_until_exit`):
-//!   every Linux process and thread of the container is a logical task in
-//!   Carrick's kernel graph, multiplexed inside ONE host process (the carrier)
-//!   and ONE HVF VM. Each logical guest thread has a host pthread, but HVF
-//!   vCPUs are a bounded, reclaimable set of leases (`carrick_hal::vcpu_sched`).
+//!   `threaded_loop::run_threaded_loop` →
+//!   `vcpu_loop::launch_persistent_hvpatch_job`): every Linux process and
+//!   thread of the container is a logical task in Carrick's kernel graph,
+//!   multiplexed inside ONE host process (the carrier) and ONE HVF VM. Each
+//!   logical guest thread has a host pthread, but HVF vCPUs are a bounded,
+//!   reclaimable set of leases (`carrick_hal::vcpu_sched`).
 //!   Shared kernel state lives behind [`KernelState`](crate::vcpu_loop::KernelState)
 //!   (an `Arc`, each subsystem internally synchronised — there is no single big
 //!   lock). This is the path every product run takes (Go, CPython, Node,
@@ -969,13 +970,14 @@ fn finish_and_run_image_owned(
 }
 
 // ===================================================================
-// Multi-threaded HVF runtime: one host thread + one HVF vCPU per guest
-// thread, sharing ONE process VM. The loop ITSELF was hoisted into the
-// unconditional `crate::vcpu_loop` (generic over `carrick_hal::ThreadedEngine`);
-// `KernelState`/`Kernel`/`VcpuLoopOutcome`/`ThreadRuntimeState`/
-// `run_vcpu_until_exit`/`service_signals_threaded`/`deliver_pending_signal`/
-// `shared_futex_wait` (now `PlatformFutex::shared_wait`) all live there. Only the
-// HVF SETUP WRAPPER (`run_threaded_hvf_loop`) stays here, building the concrete
+// Multi-threaded HVF runtime: logical guest threads share ONE process VM and
+// a bounded set of vCPU leases. The loop ITSELF lives in the unconditional
+// `crate::vcpu_loop` (generic over `carrick_hal::ThreadedEngine`):
+// `threaded_loop::run_threaded_loop` launches it through
+// `vcpu_loop::launch_persistent_hvpatch_job`. A blocking syscall (a shared
+// futex wait included) leaves the vCPU through `persistent_block_exit` as a
+// kernel continuation, and the kernel's readiness wakes it. Only the HVF
+// SETUP WRAPPER (`run_threaded_hvf_loop`) stays here, building the concrete
 // HVF kicker / futex table / signal-pump control and threading them in.
 // ===================================================================
 
@@ -983,9 +985,8 @@ use crate::thread::{FutexTable, ThreadId};
 use std::sync::Arc;
 
 /// Top-level multi-threaded HVF entry. Builds the shared dispatcher lock + the
-/// thread registry + futex table, then runs the MAIN guest thread's vCPU
-/// through `run_vcpu_until_exit`. Thread-creating clones spawn sibling host
-/// threads that run the same function on their own vCPU.
+/// thread registry + futex table, then launches the root's logical job
+/// through `vcpu_loop::launch_persistent_hvpatch_job`.
 /// HVF's [`crate::threaded_loop::HostBackend`]: `hvf_futex`, the kqueue
 /// signal-pump control, `VcpuKicker`, `HvfTimerDelivery`, the `HvfSignalArrival`
 /// kqueue-pump wake, and HVF's pre-loop setup (default cross-process signal
@@ -1038,8 +1039,9 @@ impl crate::threaded_loop::HostBackend for HvfHostBackend {
 /// Thin wrapper over the shared [`crate::threaded_loop::run_threaded_loop`] with
 /// [`HvfHostBackend`] — the macOS twin of `run_threaded_kvm_loop` (F3). The shared
 /// loop owns the scaffold (thread registry, root-pid + child-CPU table, PID-ns
-/// fallback, M:N scheduler, `KernelState`, `run_vcpu_until_exit`, result
-/// assembly); only HVF's host trait-objects differ, and those are `HvfHostBackend`.
+/// fallback, M:N scheduler, `KernelState`, the persistent HVPatch job launch,
+/// result assembly); only HVF's host trait-objects differ, and those are
+/// `HvfHostBackend`.
 fn run_threaded_hvf_loop(
     trap: HvfTrapEngine,
     dispatcher: SyscallDispatcher,
