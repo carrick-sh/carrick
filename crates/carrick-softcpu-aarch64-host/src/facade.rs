@@ -105,8 +105,10 @@ impl carrick_hal::carrier::CarrierBackend for SoftArmCarrier {
 /// (matching soft-x86) while still polling SGIs, virtual timers, kicks, and
 /// handoffs every quantum.
 const DEFAULT_BLOCK_QUANTUM: u64 = 250_000;
-/// The virtual counter counts nanoseconds since the vCPU's boot, so a
-/// counter value is directly a host duration from it.
+/// The virtual counter ticks at 1 GHz (1 tick = 1 ns) aligned to the host's
+/// uptime monotonic clock (`carrick_host::clock::host_clock_uptime_ns`), so
+/// counter values share the exact epoch of host `CLOCK_MONOTONIC` (matching
+/// HVF and KVM ARM64).
 const DEFAULT_CNTFRQ_HZ: u64 = 1_000_000_000;
 
 /// Build the immutable carrier-wide `CarrierCapabilities` published by the
@@ -161,17 +163,17 @@ const _: () = assert!(
     "the soft CPU's timer PPI is the one Carrick's EL1 acknowledges"
 );
 
-/// The soft carrier's physical count: nanoseconds since one process epoch.
-/// A vCPU's virtual count is this less its boot count, so the guest
-/// programs, compares and is interrupted against one live count, and a
-/// host deadline converts it back to an instant.
+/// The soft carrier's physical count: nanoseconds of host uptime from the
+/// shared [`carrick_host::clock::host_clock_uptime_ns`] clock.
+///
+/// EPOCH INVARIANT: the shared host dispatcher (`clock_gettime(CLOCK_MONOTONIC)`)
+/// and ring-served `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` compare
+/// guest `CNTVCT_EL0 / CNTFRQ_EL0` directly against host monotonic uptime
+/// (matching HVF `cow_engine.rs` and KVM ARM64 `kvm.rs`). Zeroing `CNTVCT_EL0`
+/// at VM boot shifted every ring-served absolute monotonic deadline by
+/// +host_uptime (~hours on hosted runners), hanging CPython `time.sleep` (#4151).
 fn soft_physical_count() -> u64 {
-    u64::try_from(soft_counter_epoch().elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
-
-fn soft_counter_epoch() -> Instant {
-    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *EPOCH.get_or_init(Instant::now)
+    carrick_host::clock::host_clock_uptime_ns()
 }
 
 /// Read-only handle to a soft A64 carrier's virtual counter (`CNTVCT_EL0`),
@@ -191,17 +193,18 @@ impl SoftVirtualClock {
 
     /// The host instant the virtual counter reaches `count`.
     fn counter_instant(&self, count: u64) -> Option<Instant> {
-        soft_counter_epoch().checked_add(Duration::from_nanos(count.checked_add(self.boot_count)?))
+        let remaining = self.until_virtual_count(count)?;
+        Instant::now().checked_add(remaining)
     }
 
     /// How long until this carrier's virtual counter reaches `count` (zero
     /// once it has); `None` when `count` is outside the counter's range.
     #[must_use]
     pub fn until_virtual_count(&self, count: u64) -> Option<Duration> {
-        Some(
-            self.counter_instant(count)?
-                .saturating_duration_since(Instant::now()),
-        )
+        let target = count.checked_add(self.boot_count)?;
+        Some(Duration::from_nanos(
+            target.saturating_sub(soft_physical_count()),
+        ))
     }
 }
 
@@ -4354,9 +4357,13 @@ where
             .ok_or_else(|| TrapError::Hypervisor("soft carrier stamp missing".into()))?;
         if let Some(zone) = zone {
             // SAFETY: this stopped engine retains the zone and has not entered EL1.
-            unsafe { &*zone }
-                .publish_stamped_carrier_topology()
+            let zone = unsafe { &*zone };
+            zone.publish_stamped_carrier_topology()
                 .ok_or_else(|| TrapError::Hypervisor("soft online topology missing".into()))?;
+            // Publish the carrier-owned initial realtime offset against the
+            // same host uptime clock backing `CNTVCT_EL0`, matching HVF
+            // (`cow_engine.rs`) and x86 CPL0 (`cpl0_boot.rs`).
+            zone.publish_initial_realtime_offset(carrick_host::clock::host_realtime_offset_ns());
         }
         let mailbox_ptr = stage2
             .host_ptr(
@@ -4380,7 +4387,10 @@ where
             el1_vectors_base: image.el1_vectors_base(),
             stage1_page_tables_base: image.stage1_page_tables_base(),
         });
-        let boot_count = soft_physical_count();
+        // Keep virtual offset 0 so `CNTVCT_EL0` reads host monotonic uptime
+        // directly (EPOCH INVARIANT: matches HVF, KVM ARM64, and host
+        // `clock_gettime(CLOCK_MONOTONIC)`).
+        let boot_count = 0;
         let cpu = boot_cpu(0, boot_count);
 
         let mut vcpu = SoftAarch64Vcpu::new_seated(

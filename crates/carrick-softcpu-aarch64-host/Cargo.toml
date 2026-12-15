@@ -21,6 +21,7 @@ carrick-fatal.workspace = true
 carrick-guest-arch = { path = "../carrick-guest-arch" }
 carrick-guest-mem = { path = "../carrick-guest-mem" }
 carrick-hal = { path = "../carrick-hal" }
+carrick-host = { path = "../carrick-host" }
 carrick-host-jit = { path = "../carrick-host-jit" }
 carrick-kernel = { path = "../carrick-kernel" }
 carrick-mem = { path = "../carrick-mem" }

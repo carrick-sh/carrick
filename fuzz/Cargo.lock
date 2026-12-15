@@ -695,6 +695,7 @@ dependencies = [
  "carrick-guest-arch",
  "carrick-guest-mem",
  "carrick-hal",
+ "carrick-host",
  "carrick-host-jit",
  "carrick-kernel",
  "carrick-mem",
