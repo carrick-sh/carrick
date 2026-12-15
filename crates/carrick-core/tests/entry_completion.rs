@@ -2073,6 +2073,7 @@ fn fork_loan_outliving_finish_wakes_and_serves_the_original_mapping() {
         };
         let finish_loan = || {
             let mut abort = carrick_el1_abi::ForkStockSettlement::abort(loan);
+            let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.borrow().carrier());
             stock
                 .borrow_mut()
                 .settle(
@@ -2082,6 +2083,7 @@ fn fork_loan_outliving_finish_wakes_and_serves_the_original_mapping() {
                     |_| true,
                     |_| true,
                     |_| true,
+                    &mut sink,
                 )
                 .unwrap();
             assert!(!stock.borrow().loan_names(mm));
