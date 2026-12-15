@@ -756,6 +756,12 @@ pub(in crate::dispatch) struct RuntimeIo {
     /// Whether the dispatch in progress hands its host sink write back to
     /// the carrier (#4034). Armed and taken within one `&mut` dispatch.
     deferral: Mutex<StdioDeferral>,
+    /// Readiness source identity for native blocking reads on implicit host stdin.
+    stdin_readiness_token: Arc<crate::host_readiness::HostReadinessToken>,
+    /// Hermetic pipe override for unit tests exercising implicit host stdin
+    /// readiness without mutating the test runner's real fd 0.
+    #[cfg(test)]
+    stdin_host_fd_override: Mutex<Option<Arc<std::os::fd::OwnedFd>>>,
 }
 
 /// One dispatch's stdio sink deferral (#4034).
@@ -775,6 +781,9 @@ impl RuntimeIo {
             stderr: Arc::new(Mutex::new(Vec::new())),
             route: Mutex::new(StdioRoute::Captured),
             deferral: Mutex::new(StdioDeferral::Off),
+            stdin_readiness_token: Arc::new(crate::host_readiness::HostReadinessToken::new()),
+            #[cfg(test)]
+            stdin_host_fd_override: Mutex::new(None),
         }
     }
 
@@ -835,7 +844,15 @@ impl RuntimeIo {
 
     pub(in crate::dispatch) fn stdio_readiness(&self, fd: i32) -> Option<StdioReadiness> {
         match fd {
-            0 => carrick_el1_abi::HostBoundFd::new(0).map(StdioReadiness::Host),
+            0 => {
+                #[cfg(test)]
+                if let Some(override_fd) = self.stdin_host_fd_override.lock().as_ref() {
+                    use std::os::fd::AsRawFd as _;
+                    return carrick_el1_abi::HostBoundFd::new(override_fd.as_raw_fd())
+                        .map(StdioReadiness::Host);
+                }
+                carrick_el1_abi::HostBoundFd::new(0).map(StdioReadiness::Host)
+            }
             1 | 2 => match self.route() {
                 StdioRoute::Captured => Some(StdioReadiness::AlwaysWritable),
                 StdioRoute::Inherit(_) => {
@@ -849,6 +866,17 @@ impl RuntimeIo {
         }
     }
 
+    pub(in crate::dispatch) fn stdin_readiness_source(
+        &self,
+    ) -> crate::host_readiness::HostReadinessSource {
+        self.stdin_readiness_token.source()
+    }
+
+    #[cfg(test)]
+    pub(in crate::dispatch) fn set_stdin_host_fd_for_test(&self, fd: std::os::fd::OwnedFd) {
+        *self.stdin_host_fd_override.lock() = Some(Arc::new(fd));
+    }
+
     pub(in crate::dispatch) fn fork_clone(&self) -> Self {
         Self {
             // A guest fork's children write into the same output buffers as their
@@ -858,6 +886,9 @@ impl RuntimeIo {
             // Same route object: a piped tree shares ONE caller writer.
             route: Mutex::new(self.route()),
             deferral: Mutex::new(StdioDeferral::Off),
+            stdin_readiness_token: Arc::clone(&self.stdin_readiness_token),
+            #[cfg(test)]
+            stdin_host_fd_override: Mutex::new(self.stdin_host_fd_override.lock().clone()),
         }
     }
 }

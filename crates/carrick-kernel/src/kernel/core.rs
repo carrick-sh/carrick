@@ -276,6 +276,59 @@ impl KernelTaskBinding {
         Ok(context)
     }
 
+    /// Capture the root task and thread resources for a host-root resource
+    /// crossing. While the bound leader thread is live, captures its current
+    /// resources directly (rejecting any reused numeric thread identity). If
+    /// the host leader retired on a non-last raw `exit(2)` beside live
+    /// ring-owned siblings on a `ring_stocked()` lifecycle page, falls back to
+    /// the live task's retained `dead_leader` matching `leader` by exact
+    /// [`ThreadKey`] (#4118). Non-ring-stocked tasks, mismatched thread
+    /// incarnations, and non-live tasks are refused.
+    pub(crate) fn capture_root_resources(
+        &self,
+        leader: ThreadKey,
+    ) -> Result<(TaskRef, Arc<ThreadResources>), KernelError> {
+        match self.capture(leader.tid) {
+            Ok(context) => {
+                if context.thread().key() != leader {
+                    return Err(KernelError::StaleTaskBinding(self.task.id));
+                }
+                return Ok((
+                    Arc::clone(context.task()),
+                    Arc::clone(context.resources()),
+                ));
+            }
+            Err(KernelError::UnknownThread(_)) => {}
+            Err(error) => return Err(error),
+        }
+        let state = self.kernel.registry.settled().read();
+        let record = state
+            .tasks
+            .get(&self.task.id)
+            .ok_or(KernelError::UnknownTask(self.task.id))?;
+        if record.task.key() != self.task || record.task.lifecycle() != TaskLifecycle::Live {
+            return Err(KernelError::StaleTaskBinding(self.task.id));
+        }
+        if !record
+            .task
+            .shared()
+            .pending_signals()
+            .lifecycle_lease()
+            .ring_stocked()
+        {
+            return Err(KernelError::UnknownThread(leader.tid));
+        }
+        let Some(dead_leader) = record
+            .dead_leader
+            .as_ref()
+            .and_then(|dead| dead.thread.upgrade())
+            .filter(|thread| thread.key() == leader)
+        else {
+            return Err(KernelError::UnknownThread(leader.tid));
+        };
+        Ok((Arc::clone(&record.task), dead_leader.resources()))
+    }
+
     /// Retain a coherent thread census for a closed-admission terminal drain.
     /// Each context keeps its exact thread claim and predecessor MM alive even
     /// if a member retires immediately after this snapshot is released.
@@ -1574,6 +1627,28 @@ impl Kernel {
     /// host-readiness waits (#231).
     pub(crate) fn host_readiness(&self) -> &Arc<crate::host_readiness::HostReadinessReactor> {
         &self.host_readiness
+    }
+
+    /// Live tasks whose lifecycle page has entered `Closing`
+    /// (`exit_wait().is_some()`), so an idle-seat exit across any backend can
+    /// wake host-blocked members that owe retirement receipts (#4118).
+    pub fn live_closing_tasks(&self) -> Vec<TaskRef> {
+        let state = self.registry.settled().read();
+        state
+            .tasks
+            .values()
+            .filter(|record| {
+                record.task.lifecycle() == TaskLifecycle::Live
+                    && record
+                        .task
+                        .shared()
+                        .pending_signals()
+                        .lifecycle_lease()
+                        .exit_wait()
+                        .is_some()
+            })
+            .map(|record| Arc::clone(&record.task))
+            .collect()
     }
 
     pub(crate) fn existing_ipc(&self) -> Option<Arc<crate::el1_ipc::HostIpc>> {
