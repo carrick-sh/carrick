@@ -688,6 +688,54 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
     Ok(state)
 }
 
+/// Return `current`, a ring-owned record EL1 switched onto `slot` that
+/// stopped at a plain syscall forward the host served (`value`), to the ring
+/// with that call completed: its EL0 state resumes after the `svc` with
+/// `value` in x0, at the head of `slot`'s run queue (#4125). A ring-owned
+/// record has no host thread to adopt it, so it is never handed back
+/// ([`handback_switched_current`] is for host-owned records); its owner
+/// stays the ring, which selects it next. The caller settled EL1's boundary
+/// while serving the call.
+pub(crate) fn requeue_served_native_forward<E: ThreadedEngine>(
+    engine: &mut E,
+    zone: &ZoneTables,
+    slot: SlotId,
+    current: carrick_el1_abi::RecordId,
+    value: i64,
+) -> Result<(), RuntimeError> {
+    if !zone.record(current).is_native_owned() {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} record {current:?} is host-owned: its forward is its executor's"
+        )));
+    }
+    let state = engine.snapshot_guest_state_for_publication()?;
+    let GuestCpuState::Aarch64V1(cpu) = &state else {
+        return Err(RuntimeError::Configuration(
+            "a ring-owned forward on a non-AArch64 task".to_owned(),
+        ));
+    };
+    let mut cpu = (**cpu).clone();
+    cpu.gprs[0] = value as u64;
+    let state = GuestCpuState::from_aarch64_v1(cpu);
+    let ctx = zone_ctx_from_state(&state, ZoneExit::Syscall { completed: true })?;
+    engine.discard_terminal_syscall_continuation()?;
+    // SAFETY: `current` is OnCpu on this slot and the vCPU is stopped: this
+    // executor is its only owner until the requeue below.
+    unsafe {
+        *zone.record(current).ctx_mut() =
+            parked_context(&ctx, &state, zone.record(current).identity())?
+    };
+    let passes = carrick_sched_core::OwedPasses::new();
+    let requeued = zone.requeue_checkpoint_head(slot, current, &passes);
+    passes.deliver(carrick_kernel::el1_zone::resched_slot);
+    if !requeued.is_queued() {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} could not requeue served ring-owned record {current:?}: {requeued:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Park the stopped thread's live EL0 state in `queue` for a host-served
 /// `DispatchOutcome::ZoneFutexWait`: snapshot its registers, re-check the
 /// futex word under the bucket lock, allocate and enqueue a zone record, and
