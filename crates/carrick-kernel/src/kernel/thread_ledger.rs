@@ -1565,21 +1565,22 @@ mod tests {
             .unwrap();
         kernel.exit_thread(&host_sibling, None).unwrap();
         let page = root.thread().control_lease().lifecycle();
-        assert_eq!(page.live(), 1, "only the leader is live before the ring birth");
+        assert_eq!(
+            page.live(),
+            1,
+            "only the leader is live before the ring birth"
+        );
         // The ring's native stock owner admits the page (#4114 option A):
         // from here its births never announce to the host ledger.
         page.admit_ring_stock();
         // EL1's clone: claim stock, then record the birth on the page.
-        let (_entry, _tid, record_birth) = staged_abi_birth(&kernel, &root);
+        let (_entry, tid, record_birth) = staged_abi_birth(&kernel, &root);
         record_birth();
         assert_eq!(page.live(), 2, "the ring birth is a live member");
-        let participants = root
-            .task()
-            .thread_exit_participants(root.thread().key())
-            .unwrap();
+        kernel.settle_thread_ledger();
         assert!(
-            !participants.permits_nonfinal_exit(),
-            "the host graph has not folded the ring birth"
+            root.task().thread(tid).is_none(),
+            "the host graph never folds a ring-stocked page's birth"
         );
 
         let retired = kernel.exit_thread(&root, None);
@@ -1588,7 +1589,10 @@ mod tests {
             "the leader's exit beside a live ring member retires the thread, \
              not the process: {retired:?}"
         );
-        assert!(!root.exact_thread_is_live(), "the leader's host thread retired");
+        assert!(
+            !root.exact_thread_is_live(),
+            "the leader's host thread retired"
+        );
         assert!(
             kernel.task_is_live(root.task().key().id),
             "the process stays live for its ring member"
@@ -1618,7 +1622,10 @@ mod tests {
             Err(KernelOperationError::LastThreadRequiresTaskExit(tid))
                 if tid == root.thread().key().tid
         ));
-        assert!(root.exact_thread_is_live(), "a refused exit retires nothing");
+        assert!(
+            root.exact_thread_is_live(),
+            "a refused exit retires nothing"
+        );
         assert!(kernel.task_is_live(root.task().key().id));
         assert_eq!(page.live(), 1, "a refused exit leaves the page unchanged");
     }

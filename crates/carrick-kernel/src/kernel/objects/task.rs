@@ -195,22 +195,6 @@ impl CrashBarrierParticipants {
 }
 
 #[derive(Debug)]
-pub struct ThreadExitParticipants {
-    survivors: BTreeSet<ThreadKey>,
-}
-
-impl ThreadExitParticipants {
-    pub(crate) fn permits_nonfinal_exit(&self) -> bool {
-        self.survivors.iter().next().is_some()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains_survivor(&self, key: ThreadKey) -> bool {
-        self.survivors.contains(&key)
-    }
-}
-
-#[derive(Debug)]
 pub struct CrashCaptureParticipants {
     members: BTreeMap<ThreadKey, ThreadRef>,
 }
@@ -2338,29 +2322,6 @@ impl Task {
                 .values()
                 .map(|(key, _)| *key)
                 .filter(|key| *key != fatal_owner)
-                .collect(),
-        })
-    }
-
-    pub(in crate::kernel) fn thread_exit_participants(
-        &self,
-        departing: ThreadKey,
-    ) -> Result<ThreadExitParticipants, TaskParticipantError> {
-        let threads = self.threads.lock();
-        if threads
-            .get(&departing.tid)
-            .is_none_or(|(published, _)| *published != departing)
-        {
-            return Err(TaskParticipantError::UnknownThread {
-                task: self.key,
-                thread: departing,
-            });
-        }
-        Ok(ThreadExitParticipants {
-            survivors: threads
-                .values()
-                .map(|(key, _)| *key)
-                .filter(|key| *key != departing)
                 .collect(),
         })
     }
