@@ -1211,11 +1211,16 @@ impl Kernel {
         binding: carrick_core_abi::ExecutionBinding,
         status: carrick_sched_core::process::TerminationStatus,
     ) -> Result<ThreadKey, IdleRootExitRefusal> {
-        let owner = ThreadKey::from_execution_binding(binding)
+        let exiting = ThreadKey::from_execution_binding(binding)
             .ok_or(IdleRootExitRefusal::UnissuedBinding)?;
+        // A ring-owned member (#4114, #4123) has no host thread: the ring's
+        // owner already decided the process's exit, and a host member of the
+        // same process applies it.
         let thread = self
-            .exact_thread_for_scheduler(owner)
-            .ok_or(IdleRootExitRefusal::OwnerGone { owner })?;
+            .exact_thread_for_scheduler(exiting)
+            .or_else(|| self.ring_member_terminal_host(binding))
+            .ok_or(IdleRootExitRefusal::OwnerGone { owner: exiting })?;
+        let owner = thread.key();
         let task = thread
             .task()
             .ok_or(IdleRootExitRefusal::OwnerGone { owner })?;
@@ -1231,6 +1236,43 @@ impl Kernel {
             return Err(IdleRootExitRefusal::AlreadyPublished { owner });
         }
         Ok(owner)
+    }
+
+    /// The live host member that applies a root exit a ring-owned member
+    /// took: the exiting member's zone record names its process by lifecycle
+    /// page and MM, and the first record of that same page and MM that is a
+    /// live host thread owns the terminal. Records of another process,
+    /// including a vfork child sharing the MM, name another page.
+    fn ring_member_terminal_host(
+        &self,
+        binding: carrick_core_abi::ExecutionBinding,
+    ) -> Option<Arc<crate::kernel::objects::Thread>> {
+        let zone = crate::el1_zone::zone()?;
+        let records = || {
+            (1..carrick_sched_core::ZONE_RECORDS).filter_map(|raw| {
+                let id = carrick_sched_core::RecordId::from_raw(raw as u32)?;
+                let identity = zone.record(id).identity();
+                (identity.tid != 0 && identity.mm == binding.mm.raw()).then_some(identity)
+            })
+        };
+        let page = records()
+            .find(|identity| {
+                identity.tid == binding.task.raw()
+                    && identity.serial == binding.thread_generation.raw()
+            })?
+            .lifecycle_page;
+        if page == 0 {
+            return None;
+        }
+        records()
+            .filter(|identity| identity.lifecycle_page == page)
+            .find_map(|identity| {
+                let key = ThreadKey::from_zone_identity(
+                    i32::try_from(identity.tid).ok()?,
+                    std::num::NonZeroU64::new(identity.serial)?,
+                )?;
+                self.exact_thread_for_scheduler(key)
+            })
     }
 
     /// Deliver only the released member's record interests. Record reuse and a
