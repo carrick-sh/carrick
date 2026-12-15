@@ -5745,6 +5745,121 @@ fn root_first_touch_waits_out_an_editor_held_under_the_backing_plan() {
     );
 }
 
+/// #2941: a live member's raw `exit` (x86 60) entered while its task owes
+/// host work. The shared dispatcher declines it before the lifecycle owner
+/// runs; that decline is "not now": the work settles at the member's
+/// WORK_PORT boundary and the exit reruns in ring, so the root joins the
+/// member through its CLONE_CHILD_CLEARTID word and exits 7. Red on main:
+/// the decline forwarded the exit to the carrier, which refuses a member's
+/// terminal (`HostTaskContext`) and fails the run. The test image publishes
+/// the owed work at the member's exit entry, where a sibling's completion
+/// published it in the #2941 flake; dispatch from there is production.
+#[test]
+fn member_exit_under_owed_host_work_reruns_in_ring() {
+    let elf = compile_static_gas_witness(&member_exit_under_owed_work_witness(false));
+    let outcome = try_run_instrumented_pool_fixture(&elf, 64).unwrap_or_else(|failure| {
+        panic!("member exit under owed work failed the run: {failure:?}")
+    });
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.terminating_signal),
+        (7, None),
+        "member exit under owed work: {:?}",
+        outcome.run
+    );
+}
+
+/// #2941: as [`member_exit_under_owed_host_work_reruns_in_ring`], with the
+/// member ending the group: its `exit_group(7)` (x86 231) declined for owed
+/// work reruns in ring and closes the group with the member's status.
+#[test]
+fn member_exit_group_under_owed_host_work_reruns_in_ring() {
+    let elf = compile_static_gas_witness(&member_exit_under_owed_work_witness(true));
+    let outcome = try_run_instrumented_pool_fixture(&elf, 64).unwrap_or_else(|failure| {
+        panic!("member exit_group under owed work failed the run: {failure:?}")
+    });
+    assert_eq!(
+        (outcome.run.exit_code, outcome.run.terminating_signal),
+        (7, None),
+        "member exit_group under owed work: {:?}",
+        outcome.run
+    );
+}
+
+/// The #2941 member-exit fixture. The root clones one member and joins it
+/// on its CLONE_CHILD_CLEARTID word. The member arms the test image's
+/// owed-work publication for its next exit entry, then raw-exits (or ends
+/// the group with 7). After the join the root checks that exactly one exit
+/// entry consumed the publication (exit 3 otherwise) and exits 7. Exit 91:
+/// the image refused the arming.
+fn member_exit_under_owed_work_witness(group: bool) -> String {
+    let member_exit = if group {
+        "    mov $7, %edi\n    mov $231, %eax\n    syscall\n"
+    } else {
+        "    xor %edi, %edi\n    mov $60, %eax\n    syscall\n"
+    };
+    format!(
+        r#"
+#define INJECT_OWED_WORK_AT_NEXT_EXIT 0xfffffffffffffe79
+#define INJECT_OWED_WORK_AT_EXIT_CENSUS 0xfffffffffffffe7a
+.global _start
+.text
+_start:
+    xor %edi, %edi
+    mov $0x4000, %esi
+    mov $3, %edx
+    mov $0x22, %r10d
+    mov $-1, %r8
+    xor %r9d, %r9d
+    mov $9, %eax
+    syscall
+    mov %rax, %r12
+    movl $0, 0x3000(%r12)
+    /* VM|FS|FILES|SIGHAND|THREAD|SYSVSEM|PARENT_SETTID|CHILD_CLEARTID */
+    mov $0x00350f00, %edi
+    lea 0x2ff0(%r12), %rsi
+    lea 0x3000(%r12), %rdx
+    mov %rdx, %r10
+    xor %r8d, %r8d
+    mov $56, %eax
+    syscall
+    test %rax, %rax
+    jz member
+    js failure
+join:
+    mov 0x3000(%r12), %edx
+    test %edx, %edx
+    jz joined
+    lea 0x3000(%r12), %rdi
+    xor %esi, %esi
+    xor %r10d, %r10d
+    mov $202, %eax
+    syscall
+    jmp join
+joined:
+    movabs $INJECT_OWED_WORK_AT_EXIT_CENSUS, %rax
+    syscall
+    cmp $1, %rax
+    je 1f
+    mov $3, %edi
+    mov $231, %eax
+    syscall
+1:  mov $7, %edi
+    mov $231, %eax
+    syscall
+member:
+    movabs $INJECT_OWED_WORK_AT_NEXT_EXIT, %rax
+    syscall
+    test %rax, %rax
+    jnz failure
+{member_exit}    ud2
+failure:
+    mov $91, %edi
+    mov $231, %eax
+    syscall
+"#
+    )
+}
+
 /// The #2581 fixture: two live threads sharing the root MM concurrently
 /// first-touch the same and adjacent anonymous pages across 8 lazy 2 MiB
 /// grant blocks, then synchronize via CLONE_CHILD_CLEARTID + futex_wait and
