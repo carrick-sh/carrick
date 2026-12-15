@@ -539,7 +539,7 @@ pub const METADATA_VA: u64 = X86_CPL0_DYNAMIC_METADATA_BASE;
 // above it, the thread control slots. More records than CPUs keep a parent's
 // fork from racing a reaped child that has not yet left its slot.
 pub const FORK_LIFECYCLE_OFFSET: u64 = 0x8_8000;
-pub const FORK_LIFECYCLE_STRIDE: u64 = carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE;
+pub const FORK_LIFECYCLE_STRIDE: u64 = carrick_el1_abi::LIFECYCLE_SLOT_STRIDE;
 pub const FORK_LIFECYCLE_SLOTS: u64 = 8;
 const _: () = {
     assert!(
@@ -548,15 +548,12 @@ const _: () = {
     );
     assert!(FORK_LIFECYCLE_OFFSET.is_multiple_of(0x4000));
     assert!(
-        carrick_hal::fork_stock::LIFECYCLE_CONTROLS_OFFSET
+        carrick_el1_abi::LIFECYCLE_CONTROLS_OFFSET
             + (carrick_el1_abi::THREAD_POOL_ENTRIES as u64 + 1)
                 * size_of::<ThreadControlSlot>() as u64
             <= FORK_LIFECYCLE_STRIDE
     );
-    assert!(
-        size_of::<ThreadLifecyclePage>() as u64
-            <= carrick_hal::fork_stock::LIFECYCLE_CONTROLS_OFFSET
-    );
+    assert!(size_of::<ThreadLifecyclePage>() as u64 <= carrick_el1_abi::LIFECYCLE_CONTROLS_OFFSET);
     assert!(FORK_LIFECYCLE_OFFSET + FORK_LIFECYCLE_SLOTS * FORK_LIFECYCLE_STRIDE <= META_LEN);
 };
 /// The fork lifecycle reserve (#3012): never-issued slots the fork stock
