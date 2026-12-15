@@ -1456,23 +1456,31 @@ fn covering_snapshot(
 ///     type Released = ();
 /// }
 /// let ledger = CarrierVmLedger::<Brand>::new(&Seal(()));
-/// let _ = tables_clean(&ledger, &[]);
+/// // SAFETY: no page is named.
+/// let _ = unsafe { tables_clean(&ledger, &[]) };
 /// ```
 ///
 /// # Safety
 ///
 /// Every record registered or published under this brand must name, at its
-/// `host_addr`, host memory valid for reads and writes of its `len` bytes
-/// that backs exactly guest-physical `ipa..ipa + len`, for as long as the
-/// carrier retains that mapping.
+/// `host_addr`, the host memory that backs exactly guest-physical
+/// `ipa..ipa + len`, mapped for as long as the carrier retains that
+/// mapping. Its host access is the mapping's own (a shared file alias may be
+/// read-only); the venue answers only where bytes live, and every read or
+/// write through an answer is an `unsafe` caller's to vouch for.
 pub unsafe trait HostBackedRecords: CarrierCustodyBrand {}
 
 // SAFETY: `HostBackedRecords` promises every mapped record's host span backs
 // exactly its IPA range while the carrier retains it. `frame_host` answers
-// only a span one such record covers, and `retained_metadata` only a whole
-// record inside the dynamic metadata aperture, identity-mapped.
+// only a non-empty span one such record covers, and `retained_metadata` only
+// a whole record inside the dynamic metadata aperture, identity-mapped.
 unsafe impl<B: HostBackedRecords> ForkFrameVenue for CarrierVmLedger<B> {
     fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<core::ptr::NonNull<u8>> {
+        // An empty span names no byte: at a record's end it would answer a
+        // pointer one past the record.
+        if len == 0 {
+            return None;
+        }
         let address = frame.raw();
         let snapshot = covering_snapshot(&self.state.lock(), address, len)?;
         let offset = usize::try_from(address.checked_sub(snapshot.ipa)?).ok()?;
@@ -1486,6 +1494,9 @@ unsafe impl<B: HostBackedRecords> ForkFrameVenue for CarrierVmLedger<B> {
         address: carrick_guest_arch::KernelVa,
         len: usize,
     ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
+        if len == 0 {
+            return None;
+        }
         let snapshot = covering_snapshot(&self.state.lock(), address.raw(), len)?;
         if !el1_dynamic_metadata_holds(snapshot.ipa, snapshot.len) {
             return None;

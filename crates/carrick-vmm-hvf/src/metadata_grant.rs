@@ -1768,8 +1768,14 @@ fn reclaim_fork_stock(
             unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages) }
         },
         |life| {
-            carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                .is_some_and(|window| window.clear(life))
+            // SAFETY: the stock's lifecycle extent is the read-write extent
+            // `install_fork_lifecycle` mapped, which `custody` retains for
+            // the carrier's life; this crossing holds the stock's exclusion
+            // over the loan's record for as long as it uses the window.
+            unsafe {
+                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+            }
+            .is_some_and(|window| window.clear(life))
         },
         |absence| {
             carrick_hal::fork_stock::release_unpublished_child_mm(
@@ -1927,7 +1933,13 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             return Ok(ForkStockReply::DENIED);
         }
         let result = stock.loan(&mut ledger, execution, exchange, |life| {
-            carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+            // SAFETY: the stock's lifecycle extent is the read-write extent
+            // `install_fork_lifecycle` mapped, which `custody` retains for
+            // the carrier's life; this crossing holds the stock's exclusion
+            // over the loan's record for as long as it uses the window.
+            unsafe {
+                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+            }
         });
         if let Err(refusal) = result {
             report_stock_refusal(
@@ -2002,7 +2014,14 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                     .is_ok()
                 })
             },
-            |pages| carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages),
+            |pages| {
+                // SAFETY: the stock checks only its own loaned tables,
+                // installed read-write in arenas `custody` retains, before
+                // any published MM can reach them.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
+                }
+            },
             |request, address, count| {
                 retain_fork_custody_rows(
                     custody,
@@ -2065,10 +2084,23 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                     .is_ok()
                 })
             },
-            |pages| carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages),
+            |pages| {
+                // SAFETY: the stock checks only its own loaned tables,
+                // installed read-write in arenas `custody` retains, before
+                // any published MM can reach them.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
+                }
+            },
             |life| {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                    .is_some_and(|window| window.clear(life))
+                // SAFETY: the stock's lifecycle extent is the read-write extent
+                // `install_fork_lifecycle` mapped, which `custody` retains for
+                // the carrier's life; this crossing holds the stock's exclusion
+                // over the loan's record for as long as it uses the window.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                }
+                .is_some_and(|window| window.clear(life))
             },
         ) {
             Ok(()) => {
@@ -2156,7 +2188,13 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         }
         self.stock
             .lend_lifecycle(execution, borrower, |life| {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                // SAFETY: the stock's lifecycle extent is the read-write extent
+                // `install_fork_lifecycle` mapped, which `custody` retains for
+                // the carrier's life; this crossing holds the stock's exclusion
+                // over the loan's record for as long as it uses the window.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                }
             })
             .inspect_err(|refusal| {
                 report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
@@ -2173,8 +2211,14 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         self.stock
             .owner
             .return_lent_lifecycle_named(raw, execution, borrower, |life| {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                    .is_some_and(|window| window.clear(life))
+                // SAFETY: the stock's lifecycle extent is the read-write extent
+                // `install_fork_lifecycle` mapped, which `custody` retains for
+                // the carrier's life; this crossing holds the stock's exclusion
+                // over the loan's record for as long as it uses the window.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                }
+                .is_some_and(|window| window.clear(life))
             })
     }
 }

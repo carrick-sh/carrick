@@ -1785,7 +1785,8 @@ fn retain_exec_payload(
             )
             .map_err(|_| stale())?
     };
-    // SAFETY: retained_dynamic_metadata checked the complete payload range.
+    // SAFETY: the ledger venue's `retained_metadata` proved one retained
+    // record covers the complete payload range, and `pin` holds that record.
     let pointer = unsafe {
         pin.host_base()
             .as_ptr()
