@@ -162,6 +162,10 @@ fn get(memory: &SoftMemory, pa: u64, len: usize) -> Vec<u8> {
     unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()
 }
 
+fn get_u64(memory: &SoftMemory, pa: u64) -> u64 {
+    u64::from_le_bytes(get(memory, pa, 8).try_into().unwrap())
+}
+
 /// A 4 KiB-granule, 48-bit stage-1 regime: identity for the code, vector and
 /// table pages; page 1 and (when mapped) page 2 at their own frames.
 fn fixture(row: Row, at: u64, page2: Page2) -> Fixture {
@@ -578,24 +582,13 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         ALT_SENTINEL,
         "TLBI VMALLE1 must flush direct-mapped inline read SoftTlbPlane"
     );
-    let mut post_tlbi_alt = [0u8; 8];
-    memory
-        .read(VirtualAddress(ALT_PA + DATA_OFFSET), &mut post_tlbi_alt)
-        .expect("read ALT_PA");
     assert_eq!(
-        u64::from_le_bytes(post_tlbi_alt),
+        get_u64(&memory, ALT_PA + DATA_OFFSET),
         POST_TLBI_STORE_SENTINEL,
         "TLBI VMALLE1 must flush direct-mapped inline write SoftTlbPlane so post-TLBI store updates ALT_PA"
     );
-    let mut post_tlbi_old = [0u8; 8];
-    memory
-        .read(
-            VirtualAddress(DATA_PA_BASE + DATA_OFFSET),
-            &mut post_tlbi_old,
-        )
-        .expect("read DATA_PA_BASE");
     assert_eq!(
-        u64::from_le_bytes(post_tlbi_old),
+        get_u64(&memory, DATA_PA_BASE + DATA_OFFSET),
         (0x8000_0000_0000_0100u64).wrapping_add(ITERS),
         "TLBI VMALLE1 must flush direct-mapped inline write SoftTlbPlane so post-TLBI store does NOT clobber old DATA_PA_BASE"
     );
@@ -798,9 +791,6 @@ fn inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permiss
     }
     put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
 
-    let get_u64 = |mem: &SoftMemory, pa: u64| -> u64 {
-        u64::from_le_bytes(get(mem, pa, 8).try_into().unwrap())
-    };
     put(
         &mut memory,
         DATA_A + DATA_OFF,
