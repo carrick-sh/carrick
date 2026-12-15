@@ -73,6 +73,10 @@ fn test_hardware_kick(raw_vcpu_id: u64) -> super::ExactHardwareKick {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
     Syscalls(usize),
+    /// Return `ExecutorExit::Syscall` on every boundary until
+    /// `FakeBinding::syscall_loop_stop`'s flag is set, failing closed if its
+    /// deadline elapses first.
+    SyscallsUntilDone,
     SetAffinity(GuestCpuId),
     /// Exits taken mid-EL1 (a stage-1 COW fault resolved), resumed in place.
     ResumeEl1(usize),
@@ -132,6 +136,7 @@ struct FakeBinding {
     save_fails: AtomicBool,
     audit_fails: AtomicBool,
     entered: parking_lot::Mutex<Option<Arc<Barrier>>>,
+    syscall_loop_stop: parking_lot::Mutex<Option<(Arc<AtomicBool>, Instant)>>,
     run_notification: parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>,
     run_release: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     shutdown_kick_armed: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
@@ -209,6 +214,7 @@ impl FakeBinding {
             save_fails: AtomicBool::new(false),
             audit_fails: AtomicBool::new(false),
             entered: parking_lot::Mutex::new(None),
+            syscall_loop_stop: parking_lot::Mutex::new(None),
             run_notification: parking_lot::Mutex::new(None),
             run_release: parking_lot::Mutex::new(None),
             shutdown_kick_armed: parking_lot::Mutex::new(None),
@@ -686,6 +692,10 @@ struct FakeFactory {
     native_services: Option<Arc<parking_lot::Mutex<carrick_el1_linux::native_process_runtime::host_test_support::NativeServiceCapacityFixture>>>,
     native_progress: Option<std::sync::mpsc::Sender<usize>>,
     armed_idle: Option<(Option<carrick_el1_abi::SlotId>, FakeIdleKick)>,
+    zone_idle_entry: Option<(
+        carrick_el1_abi::SlotId,
+        Arc<parking_lot::Mutex<Box<dyn FnMut() + Send>>>,
+    )>,
     idle_waits_at_load: Arc<parking_lot::Mutex<Vec<usize>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     topology: Option<Arc<carrick_vmm_hvf::trap::VcpuTopologyTestFixture>>,
@@ -1180,7 +1190,11 @@ impl PersistentExecutorFactory for FakeFactory {
             residency_generation: super::residency::ResidencyGeneration::INITIAL,
             resident_task: None,
             exit_seen: false,
-            idle_slot: self.armed_idle.as_ref().and_then(|(slot, _)| *slot),
+            idle_slot: self
+                .armed_idle
+                .as_ref()
+                .and_then(|(slot, _)| *slot)
+                .or_else(|| self.zone_idle_entry.as_ref().map(|(slot, _)| *slot)),
             // A physical armed-idle seat has no process-global zone slot: like
             // the CPL0 peer it proves idle from its own retained zone region.
             retained_idle_zone: matches!(self.armed_idle, Some((None, _)))
@@ -1270,6 +1284,12 @@ impl PersistentExecutor for FakeExecutor {
             return super::SettledIdleSlot::admit_source(super::IdleProofSource::Retained(
                 Box::new(FixtureRetainedIdleSlot(words)),
             ));
+        }
+        if let Some((slot, ref handler)) = self.factory.zone_idle_entry {
+            (handler.lock())();
+            return Ok(super::GuestIdleExit::Idle(super::SettledIdleSlot::admit(
+                Some(slot),
+            )?));
         }
         if let Some(entry) = self.idle_entry.take() {
             entry();
@@ -1499,6 +1519,26 @@ impl PersistentExecutor for FakeExecutor {
         self.system_ns = self.system_ns.saturating_add(3_000);
         match step {
             Step::Syscalls(_) => Ok(ExecutorExit::Syscall),
+            Step::SyscallsUntilDone => {
+                let (done, deadline) = binding
+                    .syscall_loop_stop
+                    .lock()
+                    .as_ref()
+                    .map(|(flag, deadline)| (Arc::clone(flag), *deadline))
+                    .expect("SyscallsUntilDone requires syscall_loop_stop");
+                if done.load(Ordering::Acquire) {
+                    self.exit_seen = true;
+                    Ok(ExecutorExit::Exited)
+                } else if Instant::now() >= deadline {
+                    Err(TrapError::Hypervisor(
+                        "fake syscall leader was never preempted".to_owned(),
+                    ))
+                } else {
+                    binding.steps.lock().push_front(Step::SyscallsUntilDone);
+                    thread::yield_now();
+                    Ok(ExecutorExit::Syscall)
+                }
+            }
             Step::SetAffinity(cpu) => {
                 binding
                     .thread
@@ -13729,4 +13769,247 @@ fn serial_host_idle_exit_wakes_host_blocked_terminal_member_once() {
     scheduler.close();
     phys_scheduler.unregister_executor(&phys_reg).unwrap();
     phys_scheduler.close();
+}
+
+/// #4141 end-to-end production-pool witness (director ruling (a), 2026-12-15):
+/// two live threads on one guest CPU — a host-loaded leader that never yields
+/// (compute-spinning or looping on host-forwarded syscalls) and a ring-owned
+/// member whose `nanosleep` expires through production `expire_native_timers`
+/// onto live slot 0 (`host_queued == 0`, `zone.queued_on_cpu(0) == 1`).
+///
+/// No EL1 slice timer exists in this pool: only the host preemption driver
+/// reading `ZoneTables::queued_on_cpu(0)` and `should_preempt` /
+/// `note_syscall_boundary` can preempt the leader so `next_runnable` enters
+/// guest idle and EL1 `Sched::idle` runs the ring member within one slice.
+fn run_zone_fairness_preemption_witness(syscall_loop: bool, base_pid: i32) {
+    use carrick_el1_abi::{CurrentTask, SlotId};
+    use carrick_sched_core::OwedPasses;
+
+    struct ResetHandbackPublisher;
+    impl Drop for ResetHandbackPublisher {
+        fn drop(&mut self) {
+            carrick_kernel::el1_zone::register_handback_publisher(Arc::new(|_| {}));
+        }
+    }
+
+    const MM: u64 = 0x4141_1000;
+    let region = carrick_test_support::TestEl1Region::zeroed();
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _published = host_globals.publish_el1_region(region.as_ptr());
+    let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+    let _reset_handback = ResetHandbackPublisher;
+
+    let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+    zone.publish_carrier_cpu_count(1);
+    let slot = SlotId::new(0);
+    let passes = OwedPasses::new();
+    zone.drive(slot, 1, &passes);
+    zone.publish_slot(slot, MM, Some(0), 0, &passes);
+    zone.spaces.set_idle_ttbr(0x30000);
+    let space = zone.spaces.publish_closed(MM, 0x10000, 0x10000).unwrap();
+    zone.spaces.open(space);
+
+    // Park a ring-owned member on a native timed wait, then move its timer
+    // to carrier deadline custody as a host-leader load does (`reset_slot`).
+    let member = zone
+        .alloc_record(carrick_el1_abi::ThreadIdentity {
+            tid: (base_pid + 1) as u64,
+            serial: (base_pid + 1) as u64,
+            mm: MM,
+            file_table: 9,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1 << 0,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .expect("allocate ring member record");
+    assert!(zone.mark_native_owned(member));
+    let seq = zone.next_seq(member);
+    {
+        let guard = zone
+            .lock(
+                carrick_sched_core::ZoneTables::bucket_of(MM, 0x4400),
+                &carrick_kernel::el1_zone::HostLockWait,
+            )
+            .unwrap();
+        zone.arm_timer_result(slot, member, seq, carrick_guest_arch::NativeReturnWord(0))
+            .unwrap();
+        zone.enqueue(&guard, member, seq, MM, 0x4400, u32::MAX, 0)
+            .unwrap();
+    }
+    zone.set_deadline(member, 100);
+    zone.publish_park(member, seq);
+    zone.leave_guest(slot, &carrick_kernel::el1_zone::HostLockWait, &passes);
+    assert!(zone.take_foreign_timer(slot).unwrap().native);
+    assert!(zone.reset_slot(slot));
+    zone.drive(slot, 1, &passes);
+    zone.publish_slot(slot, MM, Some(0), 0, &passes);
+
+    let (kernel, leader) = bootstrap(base_pid);
+    leader
+        .thread()
+        .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+    let control = leader.thread().control_slot();
+    // SAFETY: this retained control is directly mapped in the VM-free fixture
+    // so `place_service` queues the preempted host leader behind `member`.
+    unsafe {
+        control.publish_affinity_aliases(carrick_guest_arch::GuestVa::new(
+            core::ptr::from_ref(control).expose_provenance() as u64,
+        ));
+    }
+
+    let scheduler = Arc::new(Scheduler::new_with_policy(
+        Arc::clone(&kernel),
+        Arc::new(GuestCpuPolicy::new(1)),
+    ));
+    carrick_kernel::el1_zone::register_handback_publisher(
+        carrick_kernel::el1_zone::carrier_handback_publisher(
+            Arc::downgrade(&scheduler),
+            None,
+            None,
+        ),
+    );
+
+    let member_runs = Arc::new(AtomicUsize::new(0));
+    let member_done = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(Barrier::new(2));
+    let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+    let leader_binding = if syscall_loop {
+        let binding = FakeBinding::new(414, [Step::SyscallsUntilDone]);
+        *binding.syscall_loop_stop.lock() = Some((
+            Arc::clone(&member_done),
+            Instant::now() + Duration::from_secs(2),
+        ));
+        binding
+    } else {
+        FakeBinding::new(414, [Step::ComputeUntilKick, Step::Exit])
+    };
+    *leader_binding.entered.lock() = Some(Arc::clone(&entered));
+    leader_binding.notify_on_terminal_settlement(terminal_tx);
+
+    let idle_member_runs = Arc::clone(&member_runs);
+    let idle_member_done = Arc::clone(&member_done);
+    let task_ptr = unsafe {
+        region
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize) as usize
+    };
+    let idle_handler: Box<dyn FnMut() + Send> = Box::new(move || {
+        if zone.slot(slot).queued() == 0 || zone.head_needs_host(slot) {
+            thread::yield_now();
+            return;
+        }
+        // SAFETY: `region` outlives the executor pool (dropped after
+        // `pool.shutdown()`), and slot 0's `CurrentTask` sits at `task_ptr`.
+        let task = unsafe { &*(task_ptr as *const CurrentTask) };
+        let mut cpu = carrick_el1_linux::sched::FakeCpu::default();
+        let counters = carrick_el1_abi::Counters::default();
+        let mut sched = carrick_el1_linux::sched::Sched {
+            zone,
+            slot,
+            task,
+            cpu: &mut cpu,
+            user: &carrick_el1_linux::sched::HardwareUserWord,
+            counters: &counters,
+            handoff: None,
+        };
+        assert_eq!(
+            sched.idle(&mut carrick_el1_abi::TrapFrame::default(), u64::MAX),
+            carrick_core::Served::Returned { switched: true },
+            "EL1 idle must switch the queued ring member onto slot 0"
+        );
+        assert_eq!(
+            zone.slot(slot).current(),
+            Some(member),
+            "EL1 idle must run the exact ring-owned member"
+        );
+        idle_member_runs.fetch_add(1, Ordering::AcqRel);
+        idle_member_done.store(true, Ordering::Release);
+        // The ring member finishes its turn and vacates slot 0 cleanly so the
+        // host executor resumes the leader waiting behind it.
+        zone.clear_current(slot);
+        let _ = zone.release_space(slot);
+        zone.free_record(member);
+        zone.leave_guest(
+            slot,
+            &carrick_kernel::el1_zone::HostLockWait,
+            &OwedPasses::new(),
+        );
+    });
+
+    let factory = Arc::new(FakeFactory {
+        zone_idle_entry: Some((slot, Arc::new(parking_lot::Mutex::new(idle_handler)))),
+        ..FakeFactory::default()
+    });
+    factory.install(&leader, Arc::clone(&leader_binding));
+
+    let generation = publish(&leader, 414);
+    let authority = enqueue_root(&scheduler, &leader, generation);
+    let pool = start_pool(Arc::clone(&scheduler), Arc::clone(&factory), 1);
+
+    // Wait until the host-loaded leader is actively running on CPU 0.
+    entered.wait();
+    assert_eq!(member_runs.load(Ordering::Acquire), 0);
+    assert_eq!(scheduler.scheduler_summary().host_queued, 0);
+
+    // Expire the ring member's timed park through the production carrier path.
+    carrick_kernel::el1_zone::expire_native_timers(zone, carrick_sched_core::CounterTick::new(100));
+    assert_eq!(
+        scheduler.scheduler_summary().host_queued,
+        0,
+        "no host-queued row stands for the ring member"
+    );
+
+    // Wait for the fairness preemption, the ring member's turn in EL1 idle,
+    // and the leader's clean exit BEFORE shutting down the pool, so shutdown's
+    // own kick can never mask a missing fairness preemption.
+    let settled = terminal_rx.recv_timeout(Duration::from_secs(3));
+    drop(authority);
+    let report = pool.shutdown();
+    assert!(
+        settled.is_ok(),
+        "ring member must run and leader must settle BEFORE pool shutdown (member_runs={}, shutdown={report:?})",
+        member_runs.load(Ordering::Acquire)
+    );
+    let report = report
+        .expect("host fairness preemption must yield to the ring member and shut down cleanly");
+    assert!(report.fair_preemption_enabled());
+    assert_eq!(
+        member_runs.load(Ordering::Acquire),
+        1,
+        "ring member must run beside the never-yielding host leader"
+    );
+
+    let events = factory.events.lock();
+    let loads = events
+        .iter()
+        .filter(|event| event.kind == BackendEventKind::Load)
+        .count();
+    let saves = events
+        .iter()
+        .filter(|event| event.kind == BackendEventKind::Save)
+        .count();
+    assert_eq!(
+        loads, 2,
+        "ring member must run after exactly one leader fairness slice (1 spin + 1 post-member exit)"
+    );
+    assert_eq!(
+        saves, 2,
+        "leader must save once on fairness preemption and once on terminal exit"
+    );
+    assert!(matches!(
+        leader.thread().execution_state(),
+        ThreadExecutionState::Exited { .. }
+    ));
+}
+
+#[test]
+fn serial_host_zone_queued_ring_member_runs_within_one_slice_beside_compute_leader() {
+    run_zone_fairness_preemption_witness(false, 19_970);
+}
+
+#[test]
+fn serial_host_zone_queued_ring_member_runs_within_one_slice_beside_syscall_leader() {
+    run_zone_fairness_preemption_witness(true, 19_972);
 }
