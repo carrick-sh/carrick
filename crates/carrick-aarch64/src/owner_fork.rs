@@ -292,6 +292,25 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///     rollback: Default::default(),
 /// };
 /// ```
+///
+/// Nor through a constructor with another brand's seal:
+///
+/// ```compile_fail,E0308
+/// use carrick_aarch64::owner_fork::{NativeChildPhysical, OwnerForkBrand};
+/// enum Carrier {}
+/// pub struct CarrierSeal(());
+/// unsafe impl OwnerForkBrand for Carrier {
+///     type Seal = CarrierSeal;
+/// }
+/// enum Foreign {}
+/// pub struct ForeignSeal(());
+/// unsafe impl OwnerForkBrand for Foreign {
+///     type Seal = ForeignSeal;
+/// }
+/// fn forge(seal: &ForeignSeal) -> NativeChildPhysical<Carrier, (), (), ()> {
+///     NativeChildPhysical::empty(seal)
+/// }
+/// ```
 pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
     inherited: Vec<ForkPhysicalRetention<B, P, M, N>>,
     sources: carrick_hal::fork_stock::ForkHostBackingCustody,
