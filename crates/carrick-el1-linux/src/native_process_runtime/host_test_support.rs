@@ -19733,9 +19733,17 @@ fn native_exec_owed_fork_abort_bare_busy_is_a_broken_invariant_not_a_yield() {
             crate::native_process_runtime::NativeServiceQuarantine::OwedForkAbortUnnamedContention,
         )
         .run_failure_reason();
-        assert!(
-            matches!(resumed, Err(cause) if cause.reason == quarantined),
+        let Err(cause) = resumed else {
+            panic!("#3708: a bare Busy at the exec settle is the typed quarantine, never a yield");
+        };
+        assert_eq!(
+            cause.reason, quarantined,
             "#3708: a bare Busy at the exec settle is the typed quarantine, never a yield"
+        );
+        assert_eq!(
+            cause.reason.as_str(),
+            "native process quarantined: OwedForkAbortUnnamedContention",
+            "#4022: run_failure_reason must report the exact NativeServiceQuarantine variant"
         );
     }
     assert!(
