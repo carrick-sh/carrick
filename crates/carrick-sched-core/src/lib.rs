@@ -2659,6 +2659,12 @@ pub struct WakeEffects {
     pub handed_to_host: bool,
     /// The waker's own run queue gained a thread.
     pub queued_own: bool,
+    /// A host waker placed a woken thread straight onto a running slot's
+    /// zone run queue (`Placement::Placed`), without handing it back: that
+    /// queueing is demand on the slot's CPU, which the host scheduler must
+    /// recompute (#4141). A handed-back thread publishes its own demand
+    /// where the host places it.
+    pub host_placed: bool,
 }
 
 impl WakeEffects {

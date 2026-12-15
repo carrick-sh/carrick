@@ -1399,6 +1399,7 @@ impl<'a, C: Copy + Send + Sync + zerocopy::FromZeros> ObjectWaitGuard<'a, C> {
                                 if placement.resched {
                                     effects.push_sgi(placement.slot);
                                 }
+                                effects.host_placed = true;
                                 true
                             }
                             Placement::Lost => true,
