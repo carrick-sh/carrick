@@ -2253,7 +2253,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// Bind an empty stock to `carrier`. Every loan, owner row and custody
     /// the stock admits is keyed to its carrier, and the custody sink is
     /// admitted against it, so a stock that holds any of them
-    /// ([`Self::holds_custody`]) refuses
+    /// (`holds_custody`) refuses
     /// ([`ForkStockServiceError::CustodyHeld`]) and keeps its carrier: its
     /// custody never reaches another carrier's sink, and no owner row it
     /// admitted under one carrier is compared under another.
