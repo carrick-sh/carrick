@@ -1767,13 +1767,14 @@ impl SoftStage2 {
 
 /// Private rank-2 run view over `&'run mut SoftStage2`.
 ///
-/// Exposes ONLY `GuestMemory` / `InlineRunMemory<'run>` operations (never
-/// `unmap_stage2_range`, `protect_stage2`, or `&mut SoftStage2`), so no frame
-/// loaned through `inline_ram_page_for_run` can be unmapped or permission-
-/// downgraded during `'run`.
+/// Implements ONLY [`InlineRunMemory<'run>`] (never `GuestMemory`, never
+/// `mark_code_page`, `unmap_stage2_range`, `protect_stage2`, or
+/// `&mut SoftStage2`), so no frame loaned through `inline_ram_page_for_run`
+/// can be unmapped, permission-downgraded, or transitioned from non-code to
+/// code-tracked during `'run`.
 struct SoftStage2RunView<'run>(&'run mut SoftStage2);
 
-impl SoftGuestMemory for SoftStage2RunView<'_> {
+impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
     fn stage1_is_local(&self) -> bool {
         self.0.stage1_is_local()
     }
@@ -1794,38 +1795,25 @@ impl SoftGuestMemory for SoftStage2RunView<'_> {
         self.0.write(address, bytes)
     }
 
-    fn inline_ram_page(
-        &self,
-        frame: FrameGpa,
-        writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
-        self.0.inline_ram_page(frame, writable)
-    }
-
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
         self.0.invalidate_code_frame(frame)
-    }
-
-    fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-        self.0.mark_code_page(frame)
     }
 
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
         self.0.code_generation(frame)
     }
-}
 
-impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
     fn inline_ram_page_for_run(
-        &mut self,
+        &self,
         frame: FrameGpa,
         writable: bool,
     ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
         // SAFETY: `SoftStage2RunView<'run>` holds `&'run mut SoftStage2`
         // privately for the entire rank-2 `enter_inline_run` scope `'run` and
-        // exposes no unmap or permission-downgrade methods on `self.0`.
-        // `mark_code_page` only marks code tracking, paired with dispatcher
-        // write-plane flushing before any code launch.
+        // exposes no unmap, permission-downgrade, or `mark_code_page` methods
+        // on `self.0`. Every returned read or write loan therefore remains
+        // mapped, permission-valid, and (for writes) non-code-tracked for all
+        // of `'run`.
         unsafe { self.0.inline_ram_page_pinned(frame, writable) }
     }
 }

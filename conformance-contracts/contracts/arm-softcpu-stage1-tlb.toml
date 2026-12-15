@@ -28,6 +28,7 @@ vm_free = [
   "carrick-softcpu-aarch64::dispatch::tests::inline_regime_switch_flushes_both_populated_read_and_write_planes (#4098: dedicated non-masked EL/TTBR0/ASID/PAN regime-read and regime-write invalidation witness)",
   "carrick-softcpu-aarch64-host::memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch (#4098: production run_controlled + SoftMemory witness for PA masking, backing/permission change, and MSR TTBR0_EL1 switch)",
   "carrick-softcpu-aarch64-host::memory::tests::run_controlled_refuses_read_only_inline_ram_page_from_buggy_provider (#4098: production run_controlled consumer-side refusal of read-only InlineRamPage)",
+  "carrick-softcpu-aarch64-host::memory::tests::run_controlled_flushes_inline_write_tlb_before_marking_rwx_frame_as_code (#4098: production run_controlled exits enter_inline_run to drop/flush write lease before mark_code_page)",
   "carrick-softmmu::tlb::layout_pin_tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs (#4078: shared SoftTlbPlane 4 KiB install and refusal bounds)",
   "carrick-softmmu::tlb::layout_pin_tests::inline_leases_enforce_read_write_separation_and_flush_on_drop (#4098: permission-typed InlineReadLease/InlineWriteLease refusal and RAII drop flush)",
   "carrick-softmmu::tlb::layout_pin_tests::forgotten_inline_read_and_write_leases_clear_stale_entries_on_reacquire (#4098: leak-safe acquire flush after core::mem::forget on both read and write planes)",

@@ -870,21 +870,6 @@ impl MeasuredMemory<'_, '_> {
         self.inline_write.flush();
     }
 
-    fn mark_code_page_and_flush_inline_write(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-        let already_code = self.inner.code_generation(frame).is_some();
-        let generation = self.inner.mark_code_page(frame);
-        if !already_code && generation.is_some() {
-            // A frame just transitioned to code-tracked: drop any previously
-            // installed writable inline entry so stores to it go through
-            // `GuestMemory::write` and trigger code invalidation. Already-tracked
-            // frames are already refused by `inline_ram_page(..., true)`, so
-            // translating another cold block on the same code page must not
-            // discard unrelated writable inline entries.
-            self.inline_write.flush();
-        }
-        generation
-    }
-
     fn inline_ram(
         &mut self,
         cpu: &CpuState,
@@ -1085,347 +1070,392 @@ fn run_inner<X: ExecuteBlock>(
     }
     residency.context = context;
     let initial_undefined = cpu.undefined_el0_deliveries;
-    let (stop, walks) = memory.enter_inline_run(|run_mem| {
-        let mut measured = MeasuredMemory {
-            inline_read: residency.inline_read.lease(),
-            inline_write: residency.inline_write.lease(),
-            inner: run_mem,
-            walks: 0,
-            retain_stage1,
-            inline_memory,
-            tlb: None,
-            inline_regime: None,
-            code_writes: chaining.then(Vec::new),
-            code_write_failed: false,
-        };
-        let memory = &mut measured;
-        let cache = &mut residency.blocks;
-        let stop = loop {
-            if blocks >= budget {
-                break Stop::Budget;
-            }
-            if let Some(control) = control {
-                // An SGI to another PE is owed to it now (12.2.21), not when this
-                // launch ends: the next block waits until the provider routes it.
-                if !cpu.sgi_writes.is_empty() {
-                    break Stop::SgiSent;
+    enum RunStep<E> {
+        Done(Stop<E>),
+        MarkCodePage(FrameGpa),
+    }
+    let mut tlb: Option<PhysicalTlb<Stage1Registers, PermissionMode>> = None;
+    let mut tried_mark_frame: Option<FrameGpa> = None;
+    let mut walks = 0u64;
+    let stop = loop {
+        let (step, step_walks, returned_tlb) = memory.enter_inline_run(|run_mem| {
+            let mut measured = MeasuredMemory {
+                inline_read: residency.inline_read.lease(),
+                inline_write: residency.inline_write.lease(),
+                inner: run_mem,
+                walks: 0,
+                retain_stage1,
+                inline_memory,
+                tlb: tlb.take(),
+                inline_regime: None,
+                code_writes: chaining.then(Vec::new),
+                code_write_failed: false,
+            };
+            let memory = &mut measured;
+            let cache = &mut residency.blocks;
+            let step = loop {
+                if blocks >= budget {
+                    break RunStep::Done(Stop::Budget);
                 }
-                if control.take(RunControl::KICK) {
-                    break Stop::Kicked;
-                }
-                if let Some(tenure) = tenure.as_deref_mut() {
-                    match tenure.boundary(control.pending(RunControl::HANDOFF), monitor.is_open()) {
-                        Boundary::HandOff if control.take(RunControl::HANDOFF) => {
-                            break Stop::Handoff;
+                if let Some(control) = control {
+                    // An SGI to another PE is owed to it now (12.2.21), not when this
+                    // launch ends: the next block waits until the provider routes it.
+                    if !cpu.sgi_writes.is_empty() {
+                        break RunStep::Done(Stop::SgiSent);
+                    }
+                    if control.take(RunControl::KICK) {
+                        break RunStep::Done(Stop::Kicked);
+                    }
+                    if let Some(tenure) = tenure.as_deref_mut() {
+                        match tenure
+                            .boundary(control.pending(RunControl::HANDOFF), monitor.is_open())
+                        {
+                            Boundary::HandOff if control.take(RunControl::HANDOFF) => {
+                                break RunStep::Done(Stop::Handoff);
+                            }
+                            // A withheld hand-off keeps the request: a take-then-
+                            // decline would lose the hand-off owed once the window
+                            // closes (#3391's lost hand-off again).
+                            Boundary::Withhold | Boundary::HandOff | Boundary::Run => {}
                         }
-                        // A withheld hand-off keeps the request: a take-then-
-                        // decline would lose the hand-off owed once the window
-                        // closes (#3391's lost hand-off again).
-                        Boundary::Withhold | Boundary::HandOff | Boundary::Run => {}
                     }
                 }
-            }
-            // D1.13.4: an unmasked IRQ is taken at the next instruction
-            // boundary, from the provider's line or the GIC CPU interface.
-            if !cpu.pstate.daif.irq_masked()
-                && (control.is_some_and(|control| control.take(RunControl::IRQ))
-                    || cpu.irq_pending())
-            {
-                monitor.clear();
-                take_exception(cpu, Exception::Irq);
-            }
-            // DDI0487G.a D1.12.4: PC alignment precedes instruction aborts
-            // and illegal execution state, so both checks precede block fetch.
-            if !cpu.pc.0.is_multiple_of(4) {
-                take_exception(cpu, Exception::PcAlignment);
-            } else if cpu.pstate.il {
-                take_exception(cpu, Exception::IllegalExecutionState);
-            }
-            // D5.8: an instruction abort on the block's first word is taken at
-            // that PC; later words that fault end the block before them, and
-            // fault as the first word of the next block.
-            let pa = match fetch_address(cpu, memory, cpu.pc) {
-                Ok(pa) => pa,
-                Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
-                    Some(exception) => {
-                        // A taken abort spends one budget step, so a vector that
-                        // itself faults cannot spin without bound.
-                        take_exception(cpu, exception);
-                        blocks += 1;
-                        if let Some(tenure) = tenure.as_deref_mut() {
-                            tenure.ran_blocks(1);
+                // D1.13.4: an unmasked IRQ is taken at the next instruction
+                // boundary, from the provider's line or the GIC CPU interface.
+                if !cpu.pstate.daif.irq_masked()
+                    && (control.is_some_and(|control| control.take(RunControl::IRQ))
+                        || cpu.irq_pending())
+                {
+                    monitor.clear();
+                    take_exception(cpu, Exception::Irq);
+                }
+                // DDI0487G.a D1.12.4: PC alignment precedes instruction aborts
+                // and illegal execution state, so both checks precede block fetch.
+                if !cpu.pc.0.is_multiple_of(4) {
+                    take_exception(cpu, Exception::PcAlignment);
+                } else if cpu.pstate.il {
+                    take_exception(cpu, Exception::IllegalExecutionState);
+                }
+                // D5.8: an instruction abort on the block's first word is taken at
+                // that PC; later words that fault end the block before them, and
+                // fault as the first word of the next block.
+                let pa = match fetch_address(cpu, memory, cpu.pc) {
+                    Ok(pa) => pa,
+                    Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
+                        Some(exception) => {
+                            // A taken abort spends one budget step, so a vector that
+                            // itself faults cannot spin without bound.
+                            take_exception(cpu, exception);
+                            blocks += 1;
+                            if let Some(tenure) = tenure.as_deref_mut() {
+                                tenure.ran_blocks(1);
+                            }
+                            continue;
                         }
-                        continue;
-                    }
-                    None => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
-                },
-                Err(_) => break Stop::Fetch(VirtualAddress(cpu.pc.0)),
-            };
-            let key = BlockKey::for_cpu(cpu);
-            if chaining {
-                let regime = BlockKey { pc: 0, ..key };
-                if chain_regime
-                    .replace(regime)
-                    .is_some_and(|previous| previous != regime)
-                    && executor.unlink(None)
-                {
-                    work.chain.record_link_drop(Some(LinkDropCause::Mode));
-                }
-            }
-            let frame = Gpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1)).to_frame_gpa();
-            let code = if retain_blocks {
-                memory
-                    .code_generation(frame)
-                    .map(|generation| CodeIdentity { frame, generation })
-            } else {
-                None
-            };
-            let uncached;
-            let key_hash = ((cpu.pc.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
-            let cached = cache.get_hashed(&key, key_hash);
-            let (resident, (block, executable)) = if let Some(resident) =
-                cached.filter(|r| Some(r.identity) == code)
-            {
-                (Some(resident), resident.prepared())
-            } else {
-                if chaining
-                    && let Some(stale) = cached
-                    && executor.unlink(Some(stale.identity.frame))
-                {
-                    work.chain.record_link_drop(Some(LinkDropCause::Code));
-                }
-                let Ok(first) = read_word(memory, pa) else {
-                    break Stop::Fetch(VirtualAddress(cpu.pc.0));
-                };
-                work.decoded_blocks += 1;
-                let mut fetched_whole_block = true;
-                let guest = split_block_for_run(
-                    cpu.pc,
-                    limits,
-                    cpu.pstate.el,
-                    inline_memory && mmu::enabled(cpu),
-                    |pc| {
-                        let word = if pc == cpu.pc {
-                            Some(first)
-                        } else {
-                            fetch_address(cpu, memory, pc)
-                                .ok()
-                                .and_then(|pa| read_word(memory, pa).ok())
-                        };
-                        fetched_whole_block &= word.is_some();
-                        word
+                        None => break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0))),
                     },
-                );
-                work.emitted_blocks += 1;
-                let block = match emit_block_for_run(&guest, chaining) {
-                    Ok(block) => block,
-                    Err(error) => break Stop::Translate(error),
+                    Err(_) => break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0))),
                 };
-                let executable = match executor.prepare(&block) {
-                    Ok(code) => code,
-                    Err(error) => break Stop::Execute(error),
-                };
-                let prepared = (block, executable);
-                let identity = if retain_blocks && fetched_whole_block {
+                let key = BlockKey::for_cpu(cpu);
+                if chaining {
+                    let regime = BlockKey { pc: 0, ..key };
+                    if chain_regime
+                        .replace(regime)
+                        .is_some_and(|previous| previous != regime)
+                        && executor.unlink(None)
+                    {
+                        work.chain.record_link_drop(Some(LinkDropCause::Mode));
+                    }
+                }
+                let frame = Gpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1)).to_frame_gpa();
+                let code = if retain_blocks {
                     memory
-                        .mark_code_page_and_flush_inline_write(frame)
+                        .code_generation(frame)
                         .map(|generation| CodeIdentity { frame, generation })
                 } else {
                     None
                 };
-                if let Some(identity) = identity {
-                    let bytes = prepared.1.code_bytes();
-                    let resident =
-                        cache.insert(key, Arc::new(ResidentBlock { identity, prepared }), bytes);
-                    (Some(resident), resident.prepared())
-                } else {
-                    uncached = prepared;
-                    (None, (&uncached.0, &uncached.1))
-                }
-            };
-            if chaining
-                && let Some(resident) = resident
-                && executor.link_block(resident)
-            {
-                work.chain.record_link_written();
-            }
-            work.dispatches += 1;
-            // Every successor inherits these loans. The memory owner refuses
-            // writable loans to all tracked code, including other linked pages.
-            let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
-            let inline_ram = if block.has_inline_memory()
-                || (chain_exit && inline_memory && mmu::enabled(cpu))
-            {
-                // Only code-tracked blocks (`resident.is_some()`) allow inline
-                // writes: `mark_code_page_and_flush_inline_write` already
-                // flushed any stale writable entry for `frame`, and
-                // `inline_ram_page(..., true)` refuses code-tracked frames.
-                memory.inline_ram(cpu, resident.is_some(), monitor)
-            } else {
-                BlockMemory::default()
-            };
-            let result = if chain_exit {
-                // A chained launch runs at least one block. It exits for a
-                // hand-off request only where the next boundary would serve it:
-                // not while the monitor withholds it (each exit would be one
-                // more withheld boundary), and not before the quantum, which
-                // instead bounds the launch to end where the quantum is met.
-                let handoff = tenure
-                    .as_deref()
-                    .is_some_and(|tenure| tenure.may_hand_off(monitor.is_open()));
-                let poll_mask = RunControl::KICK
-                    | if handoff { RunControl::HANDOFF } else { 0 }
-                    | if cpu.pstate.daif.irq_masked() {
-                        0
+                let uncached;
+                let key_hash = ((cpu.pc.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+                let cached = cache.get_hashed(&key, key_hash);
+                let (resident, (block, executable)) =
+                    if let Some(resident) = cached.filter(|r| Some(r.identity) == code) {
+                        (Some(resident), resident.prepared())
                     } else {
-                        RunControl::IRQ
-                    };
-                let until_quantum =
-                    tenure
-                        .as_deref()
-                        .map_or(u64::MAX, |tenure| match tenure.quantum_left() {
-                            0 => u64::MAX,
-                            left => left,
-                        });
-                executor.execute_chain(
-                    block,
-                    executable,
-                    cpu,
-                    inline_ram,
-                    ChainBudget {
-                        steps: if resident.is_some() {
-                            (budget - blocks).min(CHAIN_QUANTUM).min(until_quantum)
+                        if chaining
+                            && let Some(stale) = cached
+                            && executor.unlink(Some(stale.identity.frame))
+                        {
+                            work.chain.record_link_drop(Some(LinkDropCause::Code));
+                        }
+                        let Ok(first) = read_word(memory, pa) else {
+                            break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0)));
+                        };
+                        let mut fetched_whole_block = true;
+                        let guest = split_block_for_run(
+                            cpu.pc,
+                            limits,
+                            cpu.pstate.el,
+                            inline_memory && mmu::enabled(cpu),
+                            |pc| {
+                                let word = if pc == cpu.pc {
+                                    Some(first)
+                                } else {
+                                    fetch_address(cpu, memory, pc)
+                                        .ok()
+                                        .and_then(|pa| read_word(memory, pa).ok())
+                                };
+                                fetched_whole_block &= word.is_some();
+                                word
+                            },
+                        );
+                        if retain_blocks
+                            && fetched_whole_block
+                            && memory.inner.code_generation(frame).is_none()
+                            && tried_mark_frame != Some(frame)
+                        {
+                            // Exit `enter_inline_run` so both RAII inline TLB leases drop
+                            // and flush every borrowed host pointer BEFORE `mark_code_page`
+                            // transitions `frame` from writable data to code-tracked.
+                            break RunStep::MarkCodePage(frame);
+                        }
+                        work.decoded_blocks += 1;
+                        work.emitted_blocks += 1;
+                        let block = match emit_block_for_run(&guest, chaining) {
+                            Ok(block) => block,
+                            Err(error) => break RunStep::Done(Stop::Translate(error)),
+                        };
+                        let executable = match executor.prepare(&block) {
+                            Ok(code) => code,
+                            Err(error) => break RunStep::Done(Stop::Execute(error)),
+                        };
+                        let prepared = (block, executable);
+                        let identity = if retain_blocks && fetched_whole_block {
+                            memory
+                                .code_generation(frame)
+                                .map(|generation| CodeIdentity { frame, generation })
                         } else {
-                            1
+                            None
+                        };
+                        if let Some(identity) = identity {
+                            let bytes = prepared.1.code_bytes();
+                            let resident = cache.insert(
+                                key,
+                                Arc::new(ResidentBlock { identity, prepared }),
+                                bytes,
+                            );
+                            (Some(resident), resident.prepared())
+                        } else {
+                            uncached = prepared;
+                            (None, (&uncached.0, &uncached.1))
+                        }
+                    };
+                if chaining
+                    && let Some(resident) = resident
+                    && executor.link_block(resident)
+                {
+                    work.chain.record_link_written();
+                }
+                work.dispatches += 1;
+                // Every successor inherits these loans. The memory owner refuses
+                // writable loans to all tracked code, including other linked pages.
+                let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
+                let inline_ram = if block.has_inline_memory()
+                    || (chain_exit && inline_memory && mmu::enabled(cpu))
+                {
+                    // Only code-tracked blocks (`resident.is_some()`) allow inline
+                    // writes: `mark_code_page_and_flush_inline_write` already
+                    // flushed any stale writable entry for `frame`, and
+                    // `inline_ram_page(..., true)` refuses code-tracked frames.
+                    memory.inline_ram(cpu, resident.is_some(), monitor)
+                } else {
+                    BlockMemory::default()
+                };
+                let result = if chain_exit {
+                    // A chained launch runs at least one block. It exits for a
+                    // hand-off request only where the next boundary would serve it:
+                    // not while the monitor withholds it (each exit would be one
+                    // more withheld boundary), and not before the quantum, which
+                    // instead bounds the launch to end where the quantum is met.
+                    let handoff = tenure
+                        .as_deref()
+                        .is_some_and(|tenure| tenure.may_hand_off(monitor.is_open()));
+                    let poll_mask = RunControl::KICK
+                        | if handoff { RunControl::HANDOFF } else { 0 }
+                        | if cpu.pstate.daif.irq_masked() {
+                            0
+                        } else {
+                            RunControl::IRQ
+                        };
+                    let until_quantum =
+                        tenure
+                            .as_deref()
+                            .map_or(u64::MAX, |tenure| match tenure.quantum_left() {
+                                0 => u64::MAX,
+                                left => left,
+                            });
+                    executor.execute_chain(
+                        block,
+                        executable,
+                        cpu,
+                        inline_ram,
+                        ChainBudget {
+                            steps: if resident.is_some() {
+                                (budget - blocks).min(CHAIN_QUANTUM).min(until_quantum)
+                            } else {
+                                1
+                            },
+                            pending: control.map(|control| &control.0),
+                            poll_mask,
                         },
-                        pending: control.map(|control| &control.0),
-                        poll_mask,
-                    },
-                )
-            } else {
-                executor
-                    .execute_with_memory(block, executable, cpu, inline_ram)
-                    .map(|exit| ChainExit::single(exit, cpu.pc))
-            };
-            let result = match result {
-                Ok(result) => result,
-                Err(e) => break Stop::Execute(e),
-            };
-            blocks += 1 + result.preceding_blocks;
-            if let Some(tenure) = tenure.as_deref_mut() {
-                tenure.ran_blocks(1 + result.preceding_blocks);
-            }
-            work.executed_blocks += result.preceding_blocks;
-            work.retired_instructions += result.preceding_instructions;
-            if chain_exit {
-                work.chain.record_table_hits(result.preceding_blocks);
-                if result.table_miss {
-                    work.chain.record_table_misses(1);
+                    )
+                } else {
+                    executor
+                        .execute_with_memory(block, executable, cpu, inline_ram)
+                        .map(|exit| ChainExit::single(exit, cpu.pc))
+                };
+                let result = match result {
+                    Ok(result) => result,
+                    Err(e) => break RunStep::Done(Stop::Execute(e)),
+                };
+                blocks += 1 + result.preceding_blocks;
+                if let Some(tenure) = tenure.as_deref_mut() {
+                    tenure.ran_blocks(1 + result.preceding_blocks);
                 }
-            }
-            let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
-            let index = result.exit;
-            let Some(exit) = block.exits().get(index).copied() else {
-                break Stop::BadExit(index);
-            };
-            work.executed_blocks += 1;
-            let instructions = block.guest().instructions().len() as u64;
-            match exit {
-                BlockExit::Continue(pc) => {
-                    work.retired_instructions += instructions;
-                    cpu.pc = pc;
-                }
-                BlockExit::Indirect => {
-                    work.retired_instructions += instructions;
-                    cpu.pc = result.indirect_target;
-                }
-                BlockExit::Handler(i) => {
-                    // The generated block retires the prefix before the handler.
-                    work.retired_instructions += i.pc().0.wrapping_sub(block.guest().start().0) / 4;
-                    if i.class() == InstructionClass::Exit(ExitReason::Memory)
-                        || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
-                    {
-                        work.memory_exits += 1;
-                        let cause = classify_memory_exit(&i, memory, monitor);
-                        record_memory_exit(&mut residency.memory_exits, cpu.pstate.el, &i, cause);
+                work.executed_blocks += result.preceding_blocks;
+                work.retired_instructions += result.preceding_instructions;
+                if chain_exit {
+                    work.chain.record_table_hits(result.preceding_blocks);
+                    if result.table_miss {
+                        work.chain.record_table_misses(1);
                     }
-                    cpu.pc = i.pc();
-                    let outcome = handler::execute(cpu, monitor, memory, &i);
-                    if let Some(frames) = &mut memory.code_writes {
-                        for frame in frames.drain(..) {
-                            if executor.unlink(Some(frame)) {
+                }
+                let block = result.last.as_ref().map_or(block, |last| last.prepared().0);
+                let index = result.exit;
+                let Some(exit) = block.exits().get(index).copied() else {
+                    break RunStep::Done(Stop::BadExit(index));
+                };
+                work.executed_blocks += 1;
+                let instructions = block.guest().instructions().len() as u64;
+                match exit {
+                    BlockExit::Continue(pc) => {
+                        work.retired_instructions += instructions;
+                        cpu.pc = pc;
+                    }
+                    BlockExit::Indirect => {
+                        work.retired_instructions += instructions;
+                        cpu.pc = result.indirect_target;
+                    }
+                    BlockExit::Handler(i) => {
+                        // The generated block retires the prefix before the handler.
+                        work.retired_instructions +=
+                            i.pc().0.wrapping_sub(block.guest().start().0) / 4;
+                        if i.class() == InstructionClass::Exit(ExitReason::Memory)
+                            || matches!(i.instruction(), crate::Instruction::DataCacheZero(_))
+                        {
+                            work.memory_exits += 1;
+                            let cause = classify_memory_exit(&i, memory, monitor);
+                            record_memory_exit(
+                                &mut residency.memory_exits,
+                                cpu.pstate.el,
+                                &i,
+                                cause,
+                            );
+                        }
+                        cpu.pc = i.pc();
+                        let outcome = handler::execute(cpu, monitor, memory, &i);
+                        if let Some(frames) = &mut memory.code_writes {
+                            for frame in frames.drain(..) {
+                                if executor.unlink(Some(frame)) {
+                                    work.chain.record_link_drop(Some(LinkDropCause::Code));
+                                }
+                            }
+                            if core::mem::take(&mut memory.code_write_failed)
+                                && executor.unlink(None)
+                            {
                                 work.chain.record_link_drop(Some(LinkDropCause::Code));
                             }
                         }
-                        if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
-                            work.chain.record_link_drop(Some(LinkDropCause::Code));
-                        }
-                    }
-                    match outcome {
-                        Outcome::Continue => {
-                            work.retired_instructions += 1;
-                            // A flat access bypasses the TLB. Drop the previous
-                            // regime now, even if the guest later restores its
-                            // exact register values before re-enabling stage 1.
-                            if memory.tlb.is_some() && !mmu::enabled(cpu) {
-                                memory.tlb = None;
-                                memory.flush_inline();
-                            }
-                        }
-                        Outcome::Fault => {}
-                        Outcome::Event(event) => {
-                            match event {
-                                Event::Ic(_) => {
-                                    work.code_flushes += 1;
-                                    cache.clear();
-                                    if chaining && executor.unlink(None) {
-                                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                                    }
-                                }
-                                Event::IcFrame(frame) if chaining => {
-                                    if executor.unlink(Some(frame)) {
-                                        work.chain.record_link_drop(Some(LinkDropCause::Code));
-                                    }
-                                }
-                                Event::Tlbi(_) => {
-                                    work.tlb_invalidations += 1;
-                                    if chaining && executor.unlink(None) {
-                                        work.chain.record_link_drop(Some(LinkDropCause::Tlb));
-                                    }
-                                    // One local seat. A full flush also covers every
-                                    // cached 4 KiB subpage of a large stage-1 leaf.
-                                    if let Some(tlb) = &mut memory.tlb {
-                                        tlb.invalidate();
-                                    }
+                        match outcome {
+                            Outcome::Continue => {
+                                work.retired_instructions += 1;
+                                // A flat access bypasses the TLB. Drop the previous
+                                // regime now, even if the guest later restores its
+                                // exact register values before re-enabling stage 1.
+                                if memory.tlb.is_some() && !mmu::enabled(cpu) {
+                                    memory.tlb = None;
                                     memory.flush_inline();
                                 }
-                                _ => {}
                             }
-                            if matches!(
-                                event,
-                                Event::ProviderExit(_)
-                                    | Event::Tlbi(_)
-                                    | Event::Ic(_)
-                                    | Event::IcFrame(_)
-                                    | Event::Hint(_)
-                            ) {
-                                work.retired_instructions += 1;
-                            }
-                            if !absorbed(event) {
-                                break Stop::Event {
-                                    instruction: i,
+                            Outcome::Fault => {}
+                            Outcome::Event(event) => {
+                                match event {
+                                    Event::Ic(_) => {
+                                        work.code_flushes += 1;
+                                        cache.clear();
+                                        if chaining && executor.unlink(None) {
+                                            work.chain.record_link_drop(Some(LinkDropCause::Code));
+                                        }
+                                    }
+                                    Event::IcFrame(frame) if chaining => {
+                                        if executor.unlink(Some(frame)) {
+                                            work.chain.record_link_drop(Some(LinkDropCause::Code));
+                                        }
+                                    }
+                                    Event::Tlbi(_) => {
+                                        work.tlb_invalidations += 1;
+                                        if chaining && executor.unlink(None) {
+                                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                                        }
+                                        // One local seat. A full flush also covers every
+                                        // cached 4 KiB subpage of a large stage-1 leaf.
+                                        if let Some(tlb) = &mut memory.tlb {
+                                            tlb.invalidate();
+                                        }
+                                        memory.flush_inline();
+                                    }
+                                    _ => {}
+                                }
+                                if matches!(
                                     event,
-                                };
+                                    Event::ProviderExit(_)
+                                        | Event::Tlbi(_)
+                                        | Event::Ic(_)
+                                        | Event::IcFrame(_)
+                                        | Event::Hint(_)
+                                ) {
+                                    work.retired_instructions += 1;
+                                }
+                                if !absorbed(event) {
+                                    break RunStep::Done(Stop::Event {
+                                        instruction: i,
+                                        event,
+                                    });
+                                }
                             }
                         }
                     }
                 }
+            };
+            let step_walks = memory.walks;
+            let returned_tlb = memory.tlb.take();
+            drop(measured);
+            (step, step_walks, returned_tlb)
+        });
+        walks += step_walks;
+        tlb = returned_tlb;
+        match step {
+            RunStep::Done(stop) => break stop,
+            RunStep::MarkCodePage(frame) => {
+                // Both RAII inline TLB leases dropped and flushed when
+                // `enter_inline_run` returned; `memory` is mutably owned again.
+                // Always record `tried_mark_frame = Some(frame)` so a provider
+                // whose `code_generation` stays `None` cannot livelock.
+                let _ = memory.mark_code_page(frame);
+                tried_mark_frame = Some(frame);
             }
-        };
-        let walks = memory.walks;
-        drop(measured);
-        (stop, walks)
-    });
+        }
+    };
     if chaining && executor.unlink(None) {
         work.chain.record_link_drop(None);
     }
@@ -2334,29 +2364,7 @@ mod tests {
         let bm_uncached = mm.inline_ram(&cpu, false, &monitor);
         assert!(bm_uncached.read_tlb().is_some());
         assert!(bm_uncached.write_tlb().is_none());
-        // Negative witness 3: first mark_code_page (non-code -> code) flushes
-        // inline write plane.
-        assert!(
-            mm.mark_code_page_and_flush_inline_write(code_frame)
-                .is_some()
-        );
-        assert!(mm.inline_write.is_empty());
-        // Positive witness 3b: re-marking an already-tracked code frame (e.g.
-        // translating another cold block on the same code page) must NOT flush
-        // unrelated writable entries in inline_write.
-        mm.inline_write
-            .install_write_page_4k(data_va, InlineWritePage::new(&mut data_buf))
-            .expect("install unrelated data page");
-        assert!(
-            mm.mark_code_page_and_flush_inline_write(code_frame)
-                .is_some()
-        );
-        assert!(
-            mm.inline_write
-                .entry(SoftTlb::index_for(data_va))
-                .is_valid(),
-            "already-tracked code page must not flush unrelated writable inline entries"
-        );
+        let _ = (&data_va, &mut data_buf);
     }
 
     /// Dedicated non-masked Drop witness (#4098 P0-2): both `inline_read` and
@@ -2367,7 +2375,6 @@ mod tests {
     fn inline_lease_drop_flushes_populated_read_and_write_planes() {
         use carrick_softmmu::{
             InlineReadPage, InlineReadTlbStorage, InlineWritePage, InlineWriteTlbStorage, SoftTlb,
-            SoftTlbEntry,
         };
 
         let ro_buf = [0x11u8; CODE_PAGE_BYTES as usize];
@@ -2408,18 +2415,16 @@ mod tests {
             read_storage.is_empty(),
             "Drop of MeasuredMemory/InlineReadLease must flush populated read plane"
         );
-        assert_eq!(
-            read_storage.entry(SoftTlb::index_for(ro_va)),
-            SoftTlbEntry::INVALID,
+        assert!(
+            !read_storage.entry_is_valid(SoftTlb::index_for(ro_va)),
             "read entry must be INVALID after lease drop"
         );
         assert!(
             write_storage.is_empty(),
             "Drop of MeasuredMemory/InlineWriteLease must flush populated write plane"
         );
-        assert_eq!(
-            write_storage.entry(SoftTlb::index_for(rw_va)),
-            SoftTlbEntry::INVALID,
+        assert!(
+            !write_storage.entry_is_valid(SoftTlb::index_for(rw_va)),
             "write entry must be INVALID after lease drop"
         );
     }

@@ -97,15 +97,13 @@ expect_killed M4_residency_16k \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::aarch64_residency_holds_64k_blocks_matching_x86
 restore
 
-# M5: omit inline_write.flush() on mark_code_page_and_flush_inline_write.
+# M5: omit RunStep::MarkCodePage exit when an untracked RWX frame becomes code (Daybreak P0-1).
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-    "            // discard unrelated writable inline entries.
-            self.inline_write.flush();" \
-    "            // discard unrelated writable inline entries.
-            // mutated: omit inline_write.flush()"
-expect_killed M5_mark_code_page_flush_unit \
-    "assertion failed: mm.inline_write.is_empty()" \
-    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+    "                            break RunStep::MarkCodePage(frame);" \
+    "                            let _ = frame; // mutated: skip RunStep::MarkCodePage"
+expect_killed M5_mark_code_page_flush_run_controlled \
+    "TARGET must be code-tracked after RunStep::MarkCodePage" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_write_tlb_before_marking_rwx_frame_as_code
 if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
     expect_killed M5_mark_code_page_flush_arm64 \
         "marking_code_revokes_the_inline_store_loan" \
@@ -113,13 +111,14 @@ if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
 fi
 restore
 
-# M5b: flush inline_write even when frame was already code-tracked.
+# M5b: spuriously exit RunStep::MarkCodePage even when frame is already code-tracked.
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-    "        if !already_code && generation.is_some() {" \
-    "        if generation.is_some() {"
-expect_killed M5b_already_code_spurious_flush_unit \
-    "already-tracked code page must not flush unrelated writable inline entries" \
-    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+    "                            && memory.inner.code_generation(frame).is_none()
+                            && tried_mark_frame != Some(frame)" \
+    "                            && tried_mark_frame != Some(frame)"
+expect_killed M5b_already_code_spurious_flush_run_controlled \
+    "control: store to non-code RWX TARGET must populate inline write TLB before jump" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_write_tlb_before_marking_rwx_frame_as_code
 if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
     expect_killed M5b_already_code_spurious_flush_arm64 \
         "6-page loop must hit direct-mapped SoftTlbPlane after cold fills" \
