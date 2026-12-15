@@ -4991,7 +4991,7 @@ fn native_fork_stock_install_refuses_a_malformed_arena_or_extent_and_installs_no
     let lifecycle_base = metadata + 0x10_0000;
     let whole = || Ok::<_, &str>((lifecycle_base, LIFECYCLE_SLOT_STRIDE));
     let arena = 0x9a_0000_0000;
-    let top = page(u64::MAX & !0xfff);
+    let top = page(!0xfff_u64);
     let live = std::sync::Arc::new(());
     let backed = RefCell::new(0);
     let back = |_: RootGpa| -> Result<std::sync::Arc<()>, &'static str> {
