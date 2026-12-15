@@ -1257,6 +1257,13 @@
       "target_kind": "lib"
     },
     {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade/owner_fork.rs",
+      "backend": "soft_a64",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
       "path": "crates/carrick-softcpu-aarch64-host/src/lib.rs",
       "backend": "soft_a64",
       "role": "r10_carrier_topology",

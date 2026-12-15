@@ -189,6 +189,9 @@ pub struct LiveExtentView<'a, B> {
     pub extent: GpaExtent,
     pub host_addr: usize,
     pub lease: &'a B,
+    /// Pins outstanding on the extent: a retirement now would defer until
+    /// the last one returns ([`Retire::Deferred`]).
+    pub pins: u64,
 }
 
 /// A read-only view of one installed backend mapping.
@@ -508,6 +511,7 @@ impl<V: CoreVenue, M, B, G> CarrierCore<V, M, B, G> {
             extent: entry.extent,
             host_addr: entry.host_addr,
             lease: &entry.lease,
+            pins: entry.pins,
         })
     }
 

@@ -1510,6 +1510,8 @@ surfaces = [
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "softcpu.seat-arbiter" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock/tests.rs", contract = "kernel.el1.fork-cow" },
+  { path = "crates/carrick-softcpu-aarch64-host/src/facade/owner_fork.rs", contract = "kernel.el1.fork-cow" },
+  { path = "crates/carrick-softcpu-aarch64-host/src/facade/owner_fork/tests.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-softcpu-aarch64-host/src/lib.rs", contract = "arm.softcpu.cache-hot-set" },
   { path = "crates/carrick-softcpu-aarch64-host/src/lib.rs", contract = "arm.softcpu.hvc2-kernel-dispatch" },
   { path = "crates/carrick-softcpu-aarch64-host/src/lib.rs", contract = "arm.softcpu.stage1-tlb" },
