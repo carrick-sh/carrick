@@ -2309,3 +2309,26 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
         String::from_utf8_lossy(&rest_err)
     );
 }
+
+/// #4151: a ring-owned worker thread calling `clock_nanosleep` (relative and
+/// `TIMER_ABSTIME`, `CLOCK_MONOTONIC` and `CLOCK_REALTIME`) while every other
+/// thread is parked on an untimed futex must wake at its deadline and finish
+/// cleanly (stdout `T\n`, exit 42). On `origin/main` soft A64 zeroes
+/// `CNTVCT_EL0` at VM boot while forwarding `clock_gettime(CLOCK_MONOTONIC)` to
+/// host uptime, so `TIMER_ABSTIME` on `CLOCK_MONOTONIC` (CPython `time.sleep`)
+/// parks for +host_uptime (~hours) and stalls until killed.
+#[test]
+fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
+    let started = Instant::now();
+    let _record = assert_thread_fixture(
+        "a64_clock_nanosleep_parked.c",
+        "clock_nanosleep_parked",
+        b"T\n",
+        "ring-served clock_nanosleep (rel/abs MONOTONIC/REALTIME) with root parked did not wake",
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(80),
+        "four 20 ms clock_nanosleep cases finished too early: {:?}",
+        started.elapsed()
+    );
+}
