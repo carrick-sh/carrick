@@ -812,8 +812,8 @@ fn a_stale_borrowed_exec_commit_cannot_retire_a_newer_child_on<T: ChildAddressTa
         released,
         [
             (1, first.child, CustodyRetirement::Reclaimed),
-            (2, successor, CustodyRetirement::Teardown),
             (3, second.child, CustodyRetirement::Teardown),
+            (2, successor, CustodyRetirement::Teardown),
         ]
     );
     assert_eq!(leaked, Vec::<u8>::new());
@@ -979,6 +979,48 @@ fn each_held_custody_alone_refuses_a_new_carrier_on<T: ChildAddressTags>(tags: i
             "{why} let the stock take a new carrier"
         );
         assert_eq!(held.stock.carrier(), CARRIER, "{why} changed the carrier");
+    }
+    // The table and quarantine maps only ever exist beside a child or root
+    // row through the production entries; each is set alone here, inside
+    // the stock's own module, so each refusal arm is witnessed by itself.
+    let key = MmKey::of(mm(402)).unwrap();
+    let mut quarantined = fresh();
+    quarantined
+        .stock
+        .quarantine
+        .insert(key, QuarantinedChild::default());
+    let mut tabled = fresh();
+    tabled
+        .stock
+        .committed_tables
+        .insert(key, vec![page(0x71_0000)]);
+    let mut cow_tabled = fresh();
+    cow_tabled.stock.pending_cow_tables.insert(
+        (key, 0x4_8000_5000),
+        PendingNativeCowTables {
+            mm: mm(402),
+            pages: vec![page(0x72_0000)],
+        },
+    );
+    let mut successor_tabled = fresh();
+    successor_tabled.stock.reserved_successor_tables = 1;
+    for (why, mut held) in [
+        ("a quarantined MM", quarantined),
+        ("committed tables", tabled),
+        ("pending COW tables", cow_tabled),
+        ("reserved successor tables", successor_tabled),
+    ] {
+        assert_eq!(
+            held.stock.set_carrier(OTHER_CARRIER),
+            Err(ForkStockServiceError::CustodyHeld),
+            "{why} let the stock take a new carrier"
+        );
+        assert_eq!(held.stock.carrier(), CARRIER, "{why} changed the carrier");
+        // Hand the injected state back so the stock ends empty.
+        held.stock.quarantine.clear();
+        held.stock.committed_tables.clear();
+        held.stock.pending_cow_tables.clear();
+        held.stock.reserved_successor_tables = 0;
     }
     let mut empty = fresh();
     assert_eq!(empty.stock.set_carrier(OTHER_CARRIER), Ok(()));

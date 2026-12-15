@@ -295,14 +295,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// successor root's; the carrier's boot-built root has none), and an MM
     /// that is neither retired nor an exec's pending predecessor.
     fn exact_lender(&self, execution: GrantExecution) -> Option<MmKey> {
-        let key = bound_mm(execution)?;
-        let mm = key.mm()?;
-        let context = execution.context;
-        let lender = super::ChildIncarnation::of(mm, context)?;
-        let row_exact = match (self.children.get(&key), self.roots.get(&key)) {
-            (Some(child), _) => lender.names(self.carrier, child.owner, child.root),
-            (None, Some((owner, root))) => lender.names(self.carrier, *owner, *root),
-            (None, None) => true,
+        let lender = super::ChildIncarnation::of_execution(execution)?;
+        let (key, mm) = (lender.key, lender.mm);
+        let row_exact = match (self.children.contains_key(&key), self.roots.get(&key)) {
+            (true, _) => self.committed_child(lender).is_some(),
+            (false, Some((owner, root))) => lender.names(self.carrier, *owner, *root),
+            (false, None) => true,
         };
         let retiring = self.quarantine.contains_key(&key)
             || self
@@ -402,7 +400,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             self.committed_tables
                 .insert(successor_key, successor_tables);
         }
-        let retained_child = self.children.contains_key(&lent.lender_key);
+        // The lender row the borrowed MM was at this commit, by its whole
+        // identity: its settlement may retire only that incarnation.
+        let retained_child = self
+            .children
+            .get(&lent.lender_key)
+            .and_then(|row| super::ChildIncarnation::of_owner(row.owner, row.root));
         self.counters.lifecycle_loan_exec_commits =
             self.counters.lifecycle_loan_exec_commits.saturating_add(1);
         Ok(super::ExecCommit::Borrowed(super::BorrowedExecCommit {

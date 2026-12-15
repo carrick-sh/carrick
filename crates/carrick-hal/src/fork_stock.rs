@@ -993,43 +993,85 @@ impl MmKey {
     }
 }
 
-/// One MM's exact live incarnation, as an authenticated execution names it:
-/// the MM, and the root and owner incarnation of the one address context the
-/// execution runs. Only [`ChildIncarnation::of`] builds one, from the MM and
-/// that whole context, and only [`ChildIncarnation::names`] compares one with
-/// a stock row, so every authority keyed on a child or root MM (its retire,
-/// its exec predecessor, its lifecycle loans) refuses a stale incarnation on
-/// a recycled MM and root by construction (#4137 review P0).
+/// The full identity of one live child or root MM: its MM, root and owner
+/// incarnation, and the carrier when the caller named one. It is the only key
+/// a custody action on a child takes, and it has exactly two constructors,
+/// each the whole identity at once:
+///
+/// - [`ChildIncarnation::of_execution`]: from a stopped execution, only for
+///   an issued binding whose MM is the MM its address context runs, at that
+///   context's root and generation;
+/// - [`ChildIncarnation::of_owner`]: from an admitted owner handle and root a
+///   receipt or record carries, for paths with no stopped execution.
+///
+/// Only [`ForkStock::live_child`] and [`ForkStock::committed_child`] (through
+/// the private `names`) compare one with a stock row, so every authority over
+/// a child's custody refuses a stale incarnation, a foreign context, an
+/// unissued binding or a foreign carrier by construction (#4137 review
+/// rounds 1 and 2). It is carrier-private: nothing outside this module builds
+/// or reads one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ChildIncarnation {
     key: MmKey,
     mm: ReservationMm,
-    context: AddressContext<RootGpa>,
+    root: RootGpa,
+    incarnation: NonZeroU64,
+    carrier: Option<NonZeroU64>,
 }
 
 impl ChildIncarnation {
-    /// `mm` running `context`.
-    fn of(mm: ReservationMm, context: AddressContext<RootGpa>) -> Option<Self> {
+    /// The MM `execution` runs, as that execution names it: `None` unless
+    /// its binding is issued and binds the MM its address context runs.
+    fn of_execution(execution: GrantExecution) -> Option<Self> {
+        let raw = execution.context.mm.raw().get();
+        if !execution.binding.issued() || execution.binding.mm.raw() != raw {
+            return None;
+        }
+        let mm = ReservationMm::new(raw)?;
         Some(Self {
             key: MmKey::of(mm)?,
             mm,
-            context,
+            root: execution.context.root,
+            incarnation: execution.context.generation.raw(),
+            carrier: None,
         })
     }
 
-    /// Whether the stock row `owner`, running `root`, is exactly this
-    /// incarnation under `carrier`: the one place a row and an execution's
-    /// incarnation are compared.
+    /// The MM `owner` names, running `root`.
+    fn of_owner(owner: carrick_el1_abi::El1MmHandle, root: RootGpa) -> Option<Self> {
+        Self::of_parts(owner.carrier(), owner.mm(), owner.incarnation(), root)
+    }
+
+    /// The MM a portal operation names (its carrier, MM and owner
+    /// incarnation), running `root`.
+    fn of_parts(
+        carrier: NonZeroU64,
+        mm: ReservationMm,
+        incarnation: NonZeroU64,
+        root: RootGpa,
+    ) -> Option<Self> {
+        Some(Self {
+            key: MmKey::of(mm)?,
+            mm,
+            root,
+            incarnation,
+            carrier: Some(carrier),
+        })
+    }
+
+    /// Whether the row `owner`, running `root`, of the stock bound to
+    /// `carrier` is exactly this incarnation.
     fn names(
         self,
         carrier: NonZeroU64,
         owner: carrick_el1_abi::El1MmHandle,
         root: RootGpa,
     ) -> bool {
-        owner.carrier() == carrier
+        self.carrier.is_none_or(|named| named == carrier)
+            && owner.carrier() == carrier
             && owner.mm() == self.mm
-            && root == self.context.root
-            && owner.incarnation() == self.context.generation.raw()
+            && root == self.root
+            && owner.incarnation() == self.incarnation
     }
 }
 
@@ -1199,12 +1241,14 @@ pub struct BorrowedExecCommit<T> {
     lender: ReservationMm,
     successor: ReservationMm,
     successor_tag: T,
-    /// The predecessor is a stock child (never the boot-built root MM), either
-    /// retained by its own lender exec ([`ExecPredecessorForm::RetainedChild`])
-    /// or borrowed from a stock child ([`ExecPredecessorForm::Borrowed`]):
-    /// only a stock child's settlement may retire it with
-    /// [`carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED`].
-    retained_child: bool,
+    /// The exact stock child the predecessor was at the commit (never the
+    /// boot-built root MM), either retained by its own lender exec
+    /// ([`ExecPredecessorForm::RetainedChild`]) or borrowed from a stock
+    /// child ([`ExecPredecessorForm::Borrowed`]): only that incarnation's
+    /// settlement may retire it with
+    /// [`carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED`], never a
+    /// newer child that took the same MM after it was reclaimed.
+    retained_child: Option<ChildIncarnation>,
 }
 
 impl<T: Copy> BorrowedExecCommit<T> {
@@ -2166,22 +2210,60 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.carrier
     }
 
-    /// Bind an empty stock to `carrier`. Every loan and custody the stock
-    /// admits is keyed to its carrier, and the custody sink is admitted
-    /// against it, so a stock that holds a pending loan, a child, an owed
-    /// exec predecessor or a lent lifecycle record refuses
+    /// Bind an empty stock to `carrier`. Every loan, owner row and custody
+    /// the stock admits is keyed to its carrier, and the custody sink is
+    /// admitted against it, so a stock that holds any of them
+    /// ([`Self::holds_custody`]) refuses
     /// ([`ForkStockServiceError::CustodyHeld`]) and keeps its carrier: its
-    /// custody never reaches another carrier's sink.
+    /// custody never reaches another carrier's sink, and no owner row it
+    /// admitted under one carrier is compared under another.
     pub fn set_carrier(&mut self, carrier: NonZeroU64) -> Result<(), ForkStockServiceError> {
-        if !self.pending.is_empty()
-            || !self.children.is_empty()
-            || !self.exec_predecessors.is_empty()
-            || !self.lent_lifecycles.is_empty()
-        {
+        if self.holds_custody() {
             return Err(ForkStockServiceError::CustodyHeld);
         }
         self.carrier = carrier;
         Ok(())
+    }
+
+    /// Whether the stock holds anything keyed to its carrier. Every field is
+    /// named, so a new one must be classified here: carrier-keyed state
+    /// (loans, owner rows, custody, tables bound to an MM) or stock that is
+    /// carrier-neutral until a loan draws it (spare tables, records,
+    /// controls, tags, counters).
+    fn holds_custody(&self) -> bool {
+        let Self {
+            carrier: _,
+            controls: _,
+            unused_control: _,
+            tables: _,
+            lifecycles: _,
+            lifecycle_reserve: _,
+            pending,
+            lent_lifecycles,
+            next_loan: _,
+            next_exec_predecessor: _,
+            children,
+            roots,
+            exec_predecessors,
+            committed_tables,
+            pending_descriptor_tables,
+            pending_cow_tables,
+            quarantine,
+            reserved_successor_tables,
+            last_refusal: _,
+            tags: _,
+            counters: _,
+        } = self;
+        !pending.is_empty()
+            || !lent_lifecycles.is_empty()
+            || !children.is_empty()
+            || !roots.is_empty()
+            || !exec_predecessors.is_empty()
+            || !committed_tables.is_empty()
+            || !pending_descriptor_tables.is_empty()
+            || !pending_cow_tables.is_empty()
+            || !quarantine.is_empty()
+            || *reserved_successor_tables != 0
     }
 
     pub fn tags(&self) -> &T {
@@ -2448,6 +2530,23 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Some(self.children.get(&MmKey::of(mm)?)?.root)
     }
 
+    /// The committed child row that is exactly `child`, retired or not: the
+    /// one place a [`ChildIncarnation`] meets a row.
+    fn committed_child(&self, child: ChildIncarnation) -> Option<&CommittedChild<T::Tag, C>> {
+        self.children
+            .get(&child.key)
+            .filter(|row| child.names(self.carrier, row.owner, row.root))
+    }
+
+    /// The live child that is exactly `child`: committed, the same carrier,
+    /// MM, root and owner incarnation, and not retired. Every custody action
+    /// on a live child (its retire, its exec, its retained-exec settlement,
+    /// its lifecycle loans, its inherited custody) finds its row only here.
+    fn live_child(&self, child: ChildIncarnation) -> Option<&CommittedChild<T::Tag, C>> {
+        self.committed_child(child)
+            .filter(|_| !self.quarantine.contains_key(&child.key))
+    }
+
     /// Borrow inherited custody only for the exact committed owner and root.
     /// Retired children retain pins for reclamation, but cannot admit births.
     pub fn child_custody(
@@ -2455,13 +2554,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         operation: carrick_el1_abi::PortalOperation,
         root: RootGpa,
     ) -> Option<&C> {
-        let key = MmKey::of(operation.mm)?;
-        let child = self.children.get(&key)?;
-        (child.owner.carrier() == operation.carrier
-            && child.owner.incarnation() == operation.incarnation
-            && child.root == root
-            && !self.quarantine.contains_key(&key))
-        .then_some(&child.physical)
+        let child = ChildIncarnation::of_parts(
+            operation.carrier,
+            operation.mm,
+            operation.incarnation,
+            root,
+        )?;
+        self.live_child(child).map(|row| &row.physical)
     }
 
     /// Physical access requires the committed root; this grants no new
@@ -2496,8 +2595,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     fn descriptor_owner_matches(&self, owner: carrick_el1_abi::El1MmHandle, root: RootGpa) -> bool {
         MmKey::of(owner.mm()).and_then(|key| self.roots.get(&key)) == Some(&(owner, root))
-            || (self.child_owner(owner.mm()) == Some(owner)
-                && self.child_root(owner.mm()) == Some(root))
+            || ChildIncarnation::of_owner(owner, root)
+                .is_some_and(|child| self.committed_child(child).is_some())
     }
 
     pub fn child_lifecycle(&self, mm: ReservationMm) -> Option<ForkLifecycleLoan> {
@@ -3204,24 +3303,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_tables,
             );
         }
-        let exact_predecessor = match self.children.get(&predecessor_key) {
-            Some(child) if !root_predecessor => {
-                execution.context.mm.raw().get() == predecessor_mm.raw()
-                    && ChildIncarnation::of(predecessor_mm, execution.context).is_some_and(
-                        |predecessor| predecessor.names(self.carrier, child.owner, child.root),
-                    )
-            }
-            None if root_predecessor => {
-                execution.context.mm.raw().get() == predecessor_mm.raw()
-                    && self
-                        .roots
-                        .get(&predecessor_key)
-                        .is_none_or(|(owner, root)| {
-                            ChildIncarnation::of(predecessor_mm, execution.context).is_some_and(
-                                |predecessor| predecessor.names(self.carrier, *owner, *root),
-                            )
-                        })
-            }
+        // The predecessor is the MM the issued execution runs, by its whole
+        // identity: a live stock child through the one entry, or the root
+        // row (or the boot-built root, which has none).
+        let predecessor =
+            ChildIncarnation::of_execution(execution).filter(|named| named.key == predecessor_key);
+        let exact_predecessor = match (predecessor, self.children.contains_key(&predecessor_key)) {
+            (Some(named), true) if !root_predecessor => self.live_child(named).is_some(),
+            (Some(named), false) if root_predecessor => self
+                .roots
+                .get(&predecessor_key)
+                .is_none_or(|(owner, root)| named.names(self.carrier, *owner, *root)),
             _ => false,
         };
         if !exact_predecessor
@@ -3291,7 +3383,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 lender: predecessor_mm,
                 successor: successor_mm,
                 successor_tag,
-                retained_child: !root_predecessor,
+                retained_child: predecessor.filter(|_| !root_predecessor),
             }));
         }
         let sequence = self.next_exec_predecessor;
@@ -3381,12 +3473,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
             return Ok(BorrowedExecSettlement::Kept);
         }
-        let key = MmKey::of(commit.lender).filter(|key| {
-            commit.retained_child
-                && self.children.contains_key(key)
-                && !self.quarantine.contains_key(key)
-                && !self.lends(*key)
-        });
+        let key = commit
+            .retained_child
+            .filter(|child| {
+                child.mm == commit.lender
+                    && self.live_child(*child).is_some()
+                    && !self.lends(child.key)
+            })
+            .map(|child| child.key);
         let Some(key) = key else {
             self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
             return Err(ForkStockServiceError::StaleExecution);
@@ -3511,11 +3605,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         owner: carrick_el1_abi::El1MmHandle,
         root: RootGpa,
     ) -> Result<(), ForkStockServiceError> {
-        let key = MmKey::of(owner.mm()).ok_or(ForkStockServiceError::StaleExecution)?;
-        if self.child_owner(owner.mm()) != Some(owner) || self.child_root(owner.mm()) != Some(root)
-        {
-            return Err(ForkStockServiceError::StaleExecution);
-        }
+        let key = ChildIncarnation::of_owner(owner, root)
+            .filter(|child| self.committed_child(*child).is_some())
+            .map(|child| child.key)
+            .ok_or(ForkStockServiceError::StaleExecution)?;
         self.quarantine.entry(key).or_default().supply_indeterminate = true;
         self.wake_if_exhausted();
         Ok(())
@@ -3987,9 +4080,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         execution: GrantExecution,
         owner: carrick_el1_abi::El1MmHandle,
     ) -> bool {
-        execution.binding.mm.raw() == owner.mm().raw()
-            && self.child_owner(owner.mm()) == Some(owner)
-            && self.child_root(owner.mm()) == Some(execution.context.root)
+        ChildIncarnation::of_execution(execution)
+            .and_then(|child| self.committed_child(child))
+            .is_some_and(|row| row.owner == owner)
     }
 
     /// The outstanding loan of an authenticated stopped lane's execution,
@@ -4346,16 +4439,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         execution: GrantExecution,
         retire: &mut NativeChildRetire,
     ) -> Result<(), ForkStockServiceError> {
-        let incarnation = ReservationMm::new(execution.binding.mm.raw())
-            .and_then(|mm| ChildIncarnation::of(mm, execution.context));
-        let admitted = incarnation
+        let admitted = ChildIncarnation::of_execution(execution)
             .filter(|child| {
                 retire.request_matches(execution.binding, execution.context)
-                    && self
-                        .children
-                        .get(&child.key)
-                        .is_some_and(|row| child.names(self.carrier, row.owner, row.root))
-                    && !self.quarantine.contains_key(&child.key)
+                    && self.live_child(*child).is_some()
             })
             .map(|child| child.key);
         let Some(key) = admitted else {
