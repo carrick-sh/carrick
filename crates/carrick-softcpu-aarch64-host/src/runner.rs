@@ -2927,7 +2927,7 @@ mod tests {
             assert_eq!(
                 lifecycles.len(),
                 carrick_el1_abi::EL1_DYNAMIC_METADATA_EXTENT_SIZE
-                    / carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE as usize,
+                    / carrick_el1_abi::LIFECYCLE_SLOT_STRIDE as usize,
                 "the booted carrier stocked no lifecycle record, or not one extent's"
             );
             let extent =
@@ -3040,6 +3040,9 @@ mod tests {
             carrick_hal::GuestVmBackend::host_ptr(engine.backend(), foreign.address().raw(), 4096)
                 .is_none(),
             "a refused install mapped its arena"
+        );
+    }
+
     /// #4125 (P3 of #4114): the production soft A64 root boot binds the
     /// carrier's ring realtime word to the container clock, as HVF and x86
     /// CPL0 do, so EL1 serves CLOCK_REALTIME (`counter_ns + word`) for a
