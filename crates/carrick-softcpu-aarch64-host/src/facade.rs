@@ -63,7 +63,8 @@ use carrick_softcpu_aarch64::dispatch::{
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    CodeGeneration, Event, ExclusiveMonitor, GuestMemory as SoftGuestMemory, MemoryFault,
+    CodeGeneration, Event, ExclusiveMonitor, GuestMemory as SoftGuestMemory, InlineRunMemory,
+    MemoryFault,
 };
 use carrick_softcpu_aarch64::state::{
     CounterSource, CpuState, ProgramCounter, Pstate, RegisterValue, SavedPstate, Sctlr,
@@ -1712,6 +1713,121 @@ impl SoftStage2 {
         }
         Ok(())
     }
+    /// Resolve one 4 KiB frame into a pinned [`carrick_softmmu::InlineRamPage`]
+    /// bound to lifetime `'m`.
+    ///
+    /// # Safety
+    /// Caller must guarantee that `self` cannot be unmapped, permission-downgraded,
+    /// or dropped for the entire lifetime `'m`, and that no conflicting host
+    /// mutable alias exists to any loaned writable frame during `'m`.
+    unsafe fn inline_ram_page_pinned<'m>(
+        &self,
+        frame: FrameGpa,
+        writable: bool,
+    ) -> Option<carrick_softmmu::InlineRamPage<'m>> {
+        if self.extents.is_terminal() || !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
+            return None;
+        }
+        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
+        let perms = self.perms_for_frame(win, frame.raw());
+        let off = usize::try_from(frame.raw() - win.start).ok()?;
+        // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
+        // `win.host` is non-null, and the caller upholds the `'m` pinning
+        // invariant above.
+        let ptr = unsafe {
+            core::ptr::NonNull::new_unchecked(
+                win.host
+                    .as_ptr()
+                    .add(off)
+                    .cast::<[u8; carrick_softmmu::PAGE_SIZE_4K_USIZE]>(),
+            )
+        };
+        if writable {
+            if !perms.write {
+                return None;
+            }
+            let page = self.extents.authenticate_frame(frame, OWNER)?;
+            if self.extents.is_code_page(page) {
+                return None;
+            }
+            // SAFETY: verified `perms.write`, `!is_code_page`, `!is_terminal`,
+            // and 4 KiB in-bounds backing pinned for `'m`.
+            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_write(ptr) })
+        } else {
+            if !perms.read {
+                return None;
+            }
+            // SAFETY: verified `perms.read`, `!is_terminal`, and 4 KiB
+            // in-bounds backing pinned for `'m`. Read requests always yield a
+            // read-only loan that cannot populate a write plane.
+            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_only(ptr) })
+        }
+    }
+}
+
+/// Private rank-2 run view over `&'run mut SoftStage2`.
+///
+/// Exposes ONLY `GuestMemory` / `InlineRunMemory<'run>` operations (never
+/// `unmap_stage2_range`, `protect_stage2`, or `&mut SoftStage2`), so no frame
+/// loaned through `inline_ram_page_for_run` can be unmapped or permission-
+/// downgraded during `'run`.
+struct SoftStage2RunView<'run>(&'run mut SoftStage2);
+
+impl SoftGuestMemory for SoftStage2RunView<'_> {
+    fn stage1_is_local(&self) -> bool {
+        self.0.stage1_is_local()
+    }
+
+    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+        self.0.code_cache_domain()
+    }
+
+    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.0.read(address, bytes)
+    }
+
+    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.0.fetch(address, bytes)
+    }
+
+    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        self.0.write(address, bytes)
+    }
+
+    fn inline_ram_page(
+        &self,
+        frame: FrameGpa,
+        writable: bool,
+    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
+        self.0.inline_ram_page(frame, writable)
+    }
+
+    fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
+        self.0.invalidate_code_frame(frame)
+    }
+
+    fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+        self.0.mark_code_page(frame)
+    }
+
+    fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+        self.0.code_generation(frame)
+    }
+}
+
+impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
+    fn inline_ram_page_for_run(
+        &mut self,
+        frame: FrameGpa,
+        writable: bool,
+    ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
+        // SAFETY: `SoftStage2RunView<'run>` holds `&'run mut SoftStage2`
+        // privately for the entire rank-2 `enter_inline_run` scope `'run` and
+        // exposes no unmap or permission-downgrade methods on `self.0`.
+        // `mark_code_page` only marks code tracking, paired with dispatcher
+        // write-plane flushing before any code launch.
+        unsafe { self.0.inline_ram_page_pinned(frame, writable) }
+    }
 }
 
 impl SoftGuestMemory for SoftStage2 {
@@ -1823,48 +1939,22 @@ impl SoftGuestMemory for SoftStage2 {
     }
 
     fn inline_ram_page(
-        &mut self,
+        &self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage> {
-        if self.extents.is_terminal() || !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
-            return None;
-        }
-        let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
-        let perms = self.perms_for_frame(win, frame.raw());
-        let off = usize::try_from(frame.raw() - win.start).ok()?;
-        // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
-        // `win.host` is non-null, and `&mut self` holds exclusive stage-2
-        // access for the enclosing dispatcher run while no stage-2 windows
-        // can be unmapped or re-protected.
-        let ptr = unsafe {
-            core::ptr::NonNull::new_unchecked(
-                win.host
-                    .as_ptr()
-                    .add(off)
-                    .cast::<[u8; carrick_softmmu::PAGE_SIZE_4K_USIZE]>(),
-            )
-        };
-        if writable {
-            if !perms.write {
-                return None;
-            }
-            let page = self.extents.authenticate_frame(frame, OWNER)?;
-            if self.extents.is_code_page(page) {
-                return None;
-            }
-            // SAFETY: verified `perms.write`, `!is_code_page`, `!is_terminal`,
-            // and 4 KiB in-bounds backing pinned for `&mut self`.
-            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_write(ptr) })
-        } else {
-            if !perms.read {
-                return None;
-            }
-            // SAFETY: verified `perms.read`, `!is_terminal`, and 4 KiB
-            // in-bounds backing pinned for `&mut self`. Read requests always
-            // yield a read-only loan that cannot populate a write plane.
-            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_only(ptr) })
-        }
+    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
+        // SAFETY: `&self` borrows `SoftStage2` for the returned loan's
+        // lifetime, preventing any `&mut self` unmap, re-protect, or drop while
+        // the loan exists.
+        unsafe { self.inline_ram_page_pinned(frame, writable) }
+    }
+
+    fn enter_inline_run<R>(
+        &mut self,
+        f: impl for<'a, 'run> FnOnce(&'a mut (dyn InlineRunMemory<'run> + 'a)) -> R,
+    ) -> R {
+        let mut view = SoftStage2RunView(self);
+        f(&mut view)
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {

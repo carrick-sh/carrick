@@ -433,6 +433,7 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
     const ALT_PA: u64 = DATA_PA_BASE + 6 * PAGE;
     const ALT_SENTINEL: u64 = 0x9e37_79b9_7f4a_7c15;
     const ITERS: u64 = 20;
+    const POST_TLBI_STORE_SENTINEL: u64 = 0xcafe_babe_1234_5678;
 
     let mut memory = SoftMemory::new().expect("physical inventory");
     for pa in [
@@ -491,7 +492,7 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         );
     }
 
-    let code: [u32; 32] = [
+    let code: [u32; 33] = [
         0xf940_0144, // ldr x4, [x10]
         0x8b04_0000, // add x0, x0, x4
         0x9100_0484, // add x4, x4, #1
@@ -523,6 +524,7 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         0xd503_3b9f, // dsb ish
         0xd503_3fdf, // isb
         0xf940_0145, // ldr x5, [x10] (must see ALT_SENTINEL after TLBI)
+        0xf900_0146, // str x6, [x10] (must write ALT_PA, not stale DATA_PA_BASE)
         HVC_DONE,    // hvc #2
     ];
     for (index, word) in code.into_iter().enumerate() {
@@ -543,6 +545,7 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
     set_x(&mut cpu, 1, ITERS);
     set_x(&mut cpu, 2, leaf(ALT_PA));
     set_x(&mut cpu, 3, l3_page + 8 * (DATA_VA_BASE / PAGE));
+    set_x(&mut cpu, 6, POST_TLBI_STORE_SENTINEL);
     for i in 0..6u8 {
         set_x(
             &mut cpu,
@@ -561,7 +564,7 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
         BlockLimits::default(),
         1024,
     );
-    assert_eq!(provider_exit(&report), (CODE + 31 * 4, 2), "{report}");
+    assert_eq!(provider_exit(&report), (CODE + 32 * 4, 2), "{report}");
     let mut expected_sum = 0u64;
     for i in 0..6u64 {
         let base = 0x8000_0000_0000_0000u64 | (0x100 * (i + 1));
@@ -573,12 +576,33 @@ fn direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_
     assert_eq!(
         x(&cpu, 5),
         ALT_SENTINEL,
-        "TLBI VMALLE1 must flush direct-mapped inline SoftTlbPlane"
+        "TLBI VMALLE1 must flush direct-mapped inline read SoftTlbPlane"
     );
-    // 6 cold reads + 6 cold writes + 1 L3 PTE write + 1 post-TLBI read = 14 exits
-    // (out of 242 guest memory ops; the old 2-slot TLB took 242 exits).
+    let mut post_tlbi_alt = [0u8; 8];
+    memory
+        .read(VirtualAddress(ALT_PA + DATA_OFFSET), &mut post_tlbi_alt)
+        .expect("read ALT_PA");
     assert_eq!(
-        report.work.memory_exits, 14,
+        u64::from_le_bytes(post_tlbi_alt),
+        POST_TLBI_STORE_SENTINEL,
+        "TLBI VMALLE1 must flush direct-mapped inline write SoftTlbPlane so post-TLBI store updates ALT_PA"
+    );
+    let mut post_tlbi_old = [0u8; 8];
+    memory
+        .read(
+            VirtualAddress(DATA_PA_BASE + DATA_OFFSET),
+            &mut post_tlbi_old,
+        )
+        .expect("read DATA_PA_BASE");
+    assert_eq!(
+        u64::from_le_bytes(post_tlbi_old),
+        (0x8000_0000_0000_0100u64).wrapping_add(ITERS),
+        "TLBI VMALLE1 must flush direct-mapped inline write SoftTlbPlane so post-TLBI store does NOT clobber old DATA_PA_BASE"
+    );
+    // 6 cold reads + 6 cold writes + 1 L3 PTE write + 1 post-TLBI read + 1 post-TLBI write = 15 exits
+    // (out of 243 guest memory ops; the old 2-slot TLB took 243 exits).
+    assert_eq!(
+        report.work.memory_exits, 15,
         "6-page loop must hit direct-mapped SoftTlbPlane after cold fills: {report}"
     );
 }

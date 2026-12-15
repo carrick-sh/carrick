@@ -133,11 +133,85 @@ impl GuestMemory for Pages {
     }
 
     fn inline_ram_page(
-        &mut self,
+        &self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage> {
+    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
         self.memory.inline_ram_page(frame, writable)
+    }
+
+    fn enter_inline_run<R>(
+        &mut self,
+        f: impl for<'a, 'run> FnOnce(
+            &'a mut (dyn carrick_softcpu_aarch64::handler::InlineRunMemory<'run> + 'a),
+        ) -> R,
+    ) -> R {
+        struct PagesRunView<'a, 'run> {
+            inner: &'a mut (dyn carrick_softcpu_aarch64::handler::InlineRunMemory<'run> + 'a),
+            read_boot_root: &'a mut bool,
+        }
+        impl GuestMemory for PagesRunView<'_, '_> {
+            fn stage1_is_local(&self) -> bool {
+                self.inner.stage1_is_local()
+            }
+            fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+                self.inner.code_cache_domain()
+            }
+            fn fetch(
+                &mut self,
+                address: VirtualAddress,
+                bytes: &mut [u8],
+            ) -> Result<(), MemoryFault> {
+                self.inner.fetch(address, bytes)
+            }
+            fn read(
+                &mut self,
+                address: VirtualAddress,
+                bytes: &mut [u8],
+            ) -> Result<(), MemoryFault> {
+                self.inner.read(address, bytes)?;
+                if address.0 == LINUX_PAGE_TABLES_BASE && bytes.len() == size_of::<u64>() {
+                    *self.read_boot_root = true;
+                }
+                Ok(())
+            }
+            fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+                self.inner.write(address, bytes)
+            }
+            fn inline_ram_page(
+                &self,
+                frame: FrameGpa,
+                writable: bool,
+            ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
+                self.inner.inline_ram_page(frame, writable)
+            }
+            fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
+                self.inner.invalidate_code_frame(frame)
+            }
+            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.inner.mark_code_page(frame)
+            }
+            fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.inner.code_generation(frame)
+            }
+        }
+        impl<'run> carrick_softcpu_aarch64::handler::InlineRunMemory<'run> for PagesRunView<'_, 'run> {
+            fn inline_ram_page_for_run(
+                &mut self,
+                frame: FrameGpa,
+                writable: bool,
+            ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
+                self.inner.inline_ram_page_for_run(frame, writable)
+            }
+        }
+        let read_boot_root = &mut self.read_boot_root;
+        self.memory.enter_inline_run(|inner| {
+            let mut view = PagesRunView {
+                inner,
+                read_boot_root,
+            };
+            f(&mut view)
+        })
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {

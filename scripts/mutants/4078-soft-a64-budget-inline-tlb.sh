@@ -127,16 +127,44 @@ if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
 fi
 restore
 
-# M6: omit memory.flush_inline() on Event::Tlbi(_) (tested on hosted arm64 JIT).
+# M6a / M6b: independently omit read-plane or write-plane flush on TLBI VMALLE1.
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "    fn flush_inline(&mut self) {
+        self.inline_read.flush();
+        self.inline_write.flush();
+    }" \
+    "    fn flush_inline(&mut self) {
+        // mutated: omit TLBI inline_read.flush()
+        self.inline_write.flush();
+    }"
+expect_killed M6a_tlbi_read_flush_unit \
+    "post-TLBI load must observe remapped DATA_B (tlbi-read flush)" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
 if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
-    replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-        "                                memory.flush_inline();" \
-        "                                // mutated: omit TLBI inline flush"
-    expect_killed M6_tlbi_flush_arm64 \
-        "TLBI VMALLE1 must flush direct-mapped inline SoftTlbPlane" \
+    expect_killed M6a_tlbi_read_flush_arm64 \
+        "TLBI VMALLE1 must flush direct-mapped inline read SoftTlbPlane" \
         cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
-    restore
 fi
+restore
+
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "    fn flush_inline(&mut self) {
+        self.inline_read.flush();
+        self.inline_write.flush();
+    }" \
+    "    fn flush_inline(&mut self) {
+        self.inline_read.flush();
+        // mutated: omit TLBI inline_write.flush()
+    }"
+expect_killed M6b_tlbi_write_flush_unit \
+    "tlbi-write flush" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M6b_tlbi_write_flush_arm64 \
+        "TLBI VMALLE1 must flush direct-mapped inline write SoftTlbPlane" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
+fi
+restore
 
 # M7: omit is_code_page refusal in SoftStage2::inline_ram_page.
 replace_once crates/carrick-softcpu-aarch64-host/src/facade.rs \
@@ -187,6 +215,15 @@ expect_killed M10b_tbnz_wrong_bit_selector \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane
 restore
 
+# M10c: point TBNZ at the success-path restore (`slow - 3`) instead of the slow-path handler exit.
+replace_once crates/carrick-softcpu-aarch64/src/translate.rs \
+    "        w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);" \
+    "        w[invalid_miss] = encode::tbnz(temp, 0, (slow - 3) - invalid_miss);"
+expect_killed M10c_tbnz_wrong_target_success_path \
+    "must be the success-path unconditional skip branch" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane
+restore
+
 # M11 / M12: x86-only SoftCarrier budget tests (gated by uname -m so arm64 runs through M13-M18).
 if [[ $(uname -m) == x86_64 ]]; then
     # M11: bound x86 SoftCarrier::boot_production_with_topology to 1 block.
@@ -227,7 +264,7 @@ restore
 # M14: let InlineRamPage::into_write accept read-only loans (consumer-side P0-1 invariant).
 replace_once crates/carrick-softmmu/src/tlb.rs \
     "            InlineRamPageInner::Read(_) => None," \
-    "            InlineRamPageInner::Read(page) => Some(PinnedWritePage(page.0)),"
+    "            InlineRamPageInner::Read(page) => Some(PinnedWritePage(page.0, PhantomData)),"
 expect_killed M14_write_plane_accepts_read_loan_softmmu \
     "read-only InlineRamPage::into_write must return None" \
     cargo test --locked -p carrick-softmmu --lib -- --exact tlb::layout_pin_tests::inline_leases_enforce_read_write_separation_and_flush_on_drop
@@ -326,6 +363,31 @@ if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
         "regime-write flush" \
         cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change
 fi
+restore
+
+# M19 / M20: omit leak-safe acquire flush in InlineReadTlbStorage::lease / InlineWriteTlbStorage::lease (Astra P0-2).
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineReadLease<'storage, 'backing> {
+        self.0.flush();
+        InlineReadLease {" \
+    "    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineReadLease<'storage, 'backing> {
+        // mutated: omit read acquire flush
+        InlineReadLease {"
+expect_killed M19_acquire_read_flush \
+    "re-acquiring InlineReadLease after mem::forget must clear occupied list" \
+    cargo test --locked -p carrick-softmmu --lib -- --exact tlb::layout_pin_tests::forgotten_inline_read_and_write_leases_clear_stale_entries_on_reacquire
+restore
+
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineWriteLease<'storage, 'backing> {
+        self.0.flush();
+        InlineWriteLease {" \
+    "    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineWriteLease<'storage, 'backing> {
+        // mutated: omit write acquire flush
+        InlineWriteLease {"
+expect_killed M20_acquire_write_flush \
+    "re-acquiring InlineWriteLease after mem::forget must clear occupied list" \
+    cargo test --locked -p carrick-softmmu --lib -- --exact tlb::layout_pin_tests::forgotten_inline_read_and_write_leases_clear_stale_entries_on_reacquire
 restore
 
 echo "ALL #4078 SOFT-A64 BUDGET/TLB/CHAIN/RESIDENCY SINGLE-SITE MUTANTS KILLED"

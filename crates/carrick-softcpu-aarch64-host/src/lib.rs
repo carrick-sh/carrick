@@ -447,10 +447,14 @@ impl HostBlockRunner {
         // index in x0. `memory` is a sealed `BlockMemory<'_>` that only
         // `carrick-softcpu-aarch64::dispatch` can construct from live
         // `InlineReadLease` (`ReadTlbView`) and `InlineWriteLease`
-        // (`WriteTlbView`) guards tied to the active `&mut GuestMemory` run;
-        // every installed entry comes from an audited `unsafe` `InlineRamPage`
-        // whose 4 KiB backing remains mapped and permission-valid for the
-        // entire run, and read-only loans can never enter `WriteTlbView`.
+        // (`WriteTlbView`) guards bound to the rank-2 `enter_inline_run`
+        // `'run` scope (`InlineRunMemory<'run>`, which privately holds
+        // `&'run mut SoftStage2` without exposing unmap or re-protect); every
+        // installed entry comes from a non-`Copy`, invariant-lifetime `'run`
+        // `InlineRamPage<'run>` whose 4 KiB backing remains mapped and
+        // permission-valid for `'run`, lease acquisition clears any residual
+        // entries even after `mem::forget`, and read-only loans can never
+        // enter `WriteTlbView`.
         // Inline accesses probe those direct-mapped `SoftTlbPlane`s after
         // checking natural alignment and page span; invalid slots
         // (`TLB_TAG_INVALID`, bit 0 set) or a null plane exit before
