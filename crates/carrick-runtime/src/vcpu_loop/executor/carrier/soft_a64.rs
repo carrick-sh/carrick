@@ -908,6 +908,7 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
         // with (cleared of any stale syscall continuation), which its resume
         // completes from the record.
         let parked = self.zone_parked.swap(false, Ordering::AcqRel);
+        let idle_parked = seat.idle_parked;
         let SoftSeatView { engine, zone, .. } = seat.view()?;
         let cpu = if parked {
             engine.discard_terminal_syscall_continuation()?;
@@ -917,6 +918,16 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
             *self.image_slot()? = Some(saved.clone());
             saved
         };
+        if let GuestCpuState::Aarch64V1(saved) = &cpu
+            && saved.gprs[8] == 98
+        {
+            trail_futex_frame(format!(
+                "save tid={} zone_parked={parked} idle_parked={idle_parked} pc={:#x} x0={:#x}",
+                self.thread.tid.raw(),
+                saved.pc,
+                saved.gprs[0],
+            ));
+        }
         if let Some(zone) = zone {
             zone.vacate_task_slot();
         }
@@ -1402,6 +1413,21 @@ impl SoftA64ExitService {
         let context = binding.fresh_context()?;
         let lifecycle = context.thread().control_lease().lifecycle();
         let siblings = !lifecycle.live_is_sole_uncontested() || lifecycle.exit_wait().is_some();
+        trail_futex_frame(format!(
+            "parked tid={} own={} requeued={requeued} siblings={siblings} host_owned={} service={} next={}",
+            binding.thread.tid.raw(),
+            own.raw(),
+            carrick_kernel::el1_zone::zone().is_some_and(|zone| matches!(
+                zone.record(own).claim(),
+                carrick_el1_abi::Claim::Host { .. }
+            )),
+            service.is_some(),
+            match &next {
+                Ok(Some(raw)) => format!("syscall {}", raw.native_number.0),
+                Ok(None) => "none".to_owned(),
+                Err(_) => "error".to_owned(),
+            },
+        ));
         if requeued && matches!(next, Ok(Some(_))) {
             lane.seat_mut()
                 .engine_mut()?
