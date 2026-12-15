@@ -1531,7 +1531,8 @@ fn chain_table_holds_8192_hot_blocks_without_thrashing() {
 /// 5. **Never split page-crossing accesses:** unaligned cross-page `Scalar`
 ///    (2/4/8B) and `Pair` (8/16B) on warmed Page 1 cross cleanly onto a mapped
 ///    non-adjacent Page 2, and fault cleanly with zero partial write and zero
-///    writeback when Page 2 is unmapped.
+///    writeback when Page 2 is unmapped (L3 Translation fault) or read-only
+///    (L3 Permission fault, while cross-page reads into RO Page 2 succeed).
 #[test]
 fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split() {
     const DEV_VA: u64 = 0x1_4000;
@@ -1541,8 +1542,15 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
     const SENTINEL_BYTE: u8 = 0x5a;
     const SENTINEL_U64: u64 = 0x5a5a_5a5a_5a5a_5a5a;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Page2Mode {
+        Unmapped,
+        MappedRw,
+        MappedRo,
+    }
+
     let b_ne = |back_words: i32| 0x5400_0001u32 | (((back_words as u32) & 0x7_ffff) << 5);
-    let make_stage1 = |page2_mapped: bool| -> SoftMemory {
+    let make_stage1 = |page2: Page2Mode| -> SoftMemory {
         let mut memory = SoftMemory::new().expect("physical inventory");
         for pa in [
             TABLES,
@@ -1555,7 +1563,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         ] {
             memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
         }
-        if page2_mapped {
+        if page2 != Page2Mode::Unmapped {
             memory
                 .stage2_mut()
                 .map_owned_anonymous(
@@ -1575,7 +1583,9 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         }
         let table = |next: u64| next | 0b11;
         // AttrIndx 0 = Normal WB (0xff), AttrIndx 1 = Device-nGnRnE (0x00).
+        // AP[2:1] = 0b00 (EL1 RW), 0b10 (EL1 RO).
         let leaf_normal = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let leaf_normal_ro = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (0b10 << 6) | 0b11;
         let leaf_device = |pa: u64| pa | (1 << 10) | (1 << 2) | 0b11;
         put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
         put(
@@ -1597,12 +1607,22 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         ] {
             put(&mut memory, l3 + 8 * (va / PAGE), &desc.to_le_bytes());
         }
-        if page2_mapped {
-            put(
-                &mut memory,
-                l3 + 8 * (PAGE2_VA / PAGE),
-                &leaf_normal(PAGE2_PA).to_le_bytes(),
-            );
+        match page2 {
+            Page2Mode::Unmapped => {}
+            Page2Mode::MappedRw => {
+                put(
+                    &mut memory,
+                    l3 + 8 * (PAGE2_VA / PAGE),
+                    &leaf_normal(PAGE2_PA).to_le_bytes(),
+                );
+            }
+            Page2Mode::MappedRo => {
+                put(
+                    &mut memory,
+                    l3 + 8 * (PAGE2_VA / PAGE),
+                    &leaf_normal_ro(PAGE2_PA).to_le_bytes(),
+                );
+            }
         }
         put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
         put(&mut memory, PAGE1_PA, &[FILL1; PAGE as usize]);
@@ -1625,7 +1645,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
 
     // --- Part A: SCTLR_EL1.A == 0 on Normal RAM runs 500 unaligned same-page loops inline ---
     {
-        let mut memory = make_stage1(false);
+        let mut memory = make_stage1(Page2Mode::Unmapped);
         let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
         // Loop body:
         //   0: msr nzcv, x10
@@ -1722,7 +1742,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         (0xa940_2066u32, false, 0u64, "ldp x6, x8, [x3]"),
         (0xa900_0861u32, true, 0u64, "stp x1, x2, [x3]"),
     ] {
-        let mut memory = make_stage1(false);
+        let mut memory = make_stage1(Page2Mode::Unmapped);
         let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP | (1 << 1), MAIR_EL1_BOOTSTRAP);
         // Warm BOTH read and write SoftTlbPlanes with aligned accesses first!
         for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
@@ -1776,7 +1796,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         (0xa900_0861u32, true, "device stp x1, x2, [x3]"),
         (0xd50b_7423u32, true, "device dc zva, x3"),
     ] {
-        let mut memory = make_stage1(false);
+        let mut memory = make_stage1(Page2Mode::Unmapped);
         let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), 0x00_ff);
         // Warm aligned read & write on DEV_VA first — Device page must NOT enter SoftTlbPlane!
         for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
@@ -1822,7 +1842,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         (0xf900_0061u32, "post-mair str x1, [x3]"),
         (0xd50b_7423u32, "post-mair dc zva, x3"),
     ] {
-        let mut memory = make_stage1(false);
+        let mut memory = make_stage1(Page2Mode::Unmapped);
         let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
         // Warm PAGE1_VA as Normal RAM (aligned store -> populates INLINE_WRITE_TLB),
         // then `msr mair_el1, x13` (0x00 -> Device!), then retry unaligned store / DC ZVA.
@@ -1874,7 +1894,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         (0xc804_7c61u32, true, "stxr w4, x1, [x3]"),
         (0xf821_0064u32, false, "ldadd x1, x4, [x3]"),
     ] {
-        let mut memory = make_stage1(false);
+        let mut memory = make_stage1(Page2Mode::Unmapped);
         let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
         // Warm BOTH read and write SoftTlbPlane first!
         for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
@@ -1934,6 +1954,14 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         ),
         (0xa900_0861u32, true, 0xff3u64, 16usize, 0i64, "stp x cross"),
         (
+            0xa900_0861u32,
+            true,
+            0xff5u64,
+            16usize,
+            0i64,
+            "stp x second-half cross",
+        ),
+        (
             0xa940_2066u32,
             false,
             0xff3u64,
@@ -1947,9 +1975,9 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
         let first_bytes = (PAGE - (effective_va - PAGE1_VA)) as usize;
         let second_bytes = span - first_bytes;
 
-        // E1: Page 2 mapped at non-adjacent PAGE2_PA -> exact cross-page read/write!
+        // E1: Page 2 mapped RW at non-adjacent PAGE2_PA -> exact cross-page read/write!
         {
-            let mut memory = make_stage1(true);
+            let mut memory = make_stage1(Page2Mode::MappedRw);
             let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
             let primer = if is_write { STR_X7_X0 } else { LDR_X7_X0 };
             for (idx, w) in [primer, word, HVC_DONE].into_iter().enumerate() {
@@ -2010,7 +2038,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
 
         // E2: Page 2 unmapped -> L3 Translation abort at PAGE2_VA, zero partial write, zero writeback!
         {
-            let mut memory = make_stage1(false);
+            let mut memory = make_stage1(Page2Mode::Unmapped);
             let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
             let primer = if is_write { STR_X7_X0 } else { LDR_X7_X0 };
             for (idx, w) in [primer, word, HVC_DONE].into_iter().enumerate() {
@@ -2064,6 +2092,89 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
                 vec![FILL2; 16],
                 "{label}: unmapped page 2 backing untouched"
             );
+        }
+
+        // E3: Page 2 mapped RO (AP_EL1_RO) -> cross-page writes raise L3 Permission
+        //     fault (ESR=0x9600_004f, FAR=PAGE2_VA) with zero partial write to Page 1,
+        //     zero write to RO Page 2, and zero writeback; cross-page reads succeed!
+        {
+            let mut memory = make_stage1(Page2Mode::MappedRo);
+            let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+            let primer = if is_write { STR_X7_X0 } else { LDR_X7_X0 };
+            for (idx, w) in [primer, word, HVC_DONE].into_iter().enumerate() {
+                put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+            }
+            set_x(&mut cpu, 0, PAGE1_VA);
+            set_x(&mut cpu, 7, PRIMER);
+            set_x(&mut cpu, 3, base_va);
+            set_x(&mut cpu, 1, X1);
+            set_x(&mut cpu, 2, X2);
+            set_x(&mut cpu, 4, PRIMER);
+            set_x(&mut cpu, 6, PRIMER);
+            set_x(&mut cpu, 8, PRIMER);
+            let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+            let report = run(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                &mut runner,
+                BlockLimits::default(),
+                16,
+            );
+            if is_write {
+                assert_eq!(
+                    provider_exit(&report),
+                    (VBAR + 0x200, 3),
+                    "{label} RO page 2 write must fault with Permission: {report}"
+                );
+                assert_eq!(cpu.el1.far.0, PAGE2_VA, "{label} RO: FAR must be PAGE2_VA");
+                assert_eq!(
+                    cpu.el1.esr.0, 0x9600_004f,
+                    "{label} RO: ESR must be EL1 L3 permission write fault"
+                );
+                assert_eq!(
+                    x(&cpu, 3),
+                    base_va,
+                    "{label} RO: base/writeback must stay untouched"
+                );
+                assert_eq!(
+                    page_bytes(
+                        &memory,
+                        PAGE1_PA,
+                        effective_va - PAGE1_VA,
+                        first_bytes as u64
+                    ),
+                    vec![FILL1; first_bytes],
+                    "{label} RO: page 1 must have zero partial write"
+                );
+                assert_eq!(
+                    page_bytes(&memory, PAGE2_PA, 0, 16),
+                    vec![FILL2; 16],
+                    "{label} RO: read-only page 2 must stay untouched"
+                );
+            } else {
+                assert_eq!(
+                    provider_exit(&report),
+                    (CODE + 8, 2),
+                    "{label} RO page 2 read must succeed: {report}"
+                );
+                let mut raw = vec![FILL1; first_bytes];
+                raw.extend(core::iter::repeat_n(FILL2, second_bytes));
+                if span == 16 {
+                    let lo = u64::from_le_bytes(raw[..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    assert_eq!(x(&cpu, 6), lo, "{label} RO: pair lo");
+                    assert_eq!(x(&cpu, 8), hi, "{label} RO: pair hi");
+                } else {
+                    let mut buf = [0u8; 8];
+                    buf[..span].copy_from_slice(&raw);
+                    assert_eq!(
+                        x(&cpu, 4),
+                        u64::from_le_bytes(buf),
+                        "{label} RO: scalar load"
+                    );
+                }
+            }
         }
     }
 }

@@ -901,3 +901,136 @@ fn el0_unaligned_scalar_and_pair_to_device_memory_raise_alignment_with_a_clear()
         "page 2 must remain unmodified on second-page Device alignment fault"
     );
 }
+
+#[test]
+fn el0_unaligned_cross_page_write_into_ro_page_faults_without_partial_write() {
+    // Unaligned cross-page writes straddling RW Normal Page 1 (UDATA) into RO
+    // Normal Page 2 (HOLE, AP_ALL_RO) must raise an L3 Permission fault at
+    // HOLE with zero partial write to Page 1, zero write to Page 2, and zero
+    // writeback — while cross-page unaligned reads succeed across the boundary.
+    const AP_ALL_RO: u64 = 0b11 << 6;
+    const SENTINEL_P1: u64 = 0x1122_3344_5566_7788;
+    const SENTINEL_P2: u64 = 0x99aa_bbcc_ddee_ff01;
+    const WRITE_LO: u64 = 0x8123_4567_89ab_cdef;
+    const WRITE_HI: u64 = 0xfeed_face_cafe_beef;
+    let ro_pa = 0x80_e000;
+
+    let setup_ro_page2 = || -> Rig {
+        let mut r = Rig::el0();
+        r.cpu.el1.sctlr = Sctlr(1); // M=1, A=0
+        r.cpu.el1.mair = SystemValue(0xff); // AttrIndx 0 = Normal WB
+        r.memory.back(ro_pa);
+        let l3 = ROOT_A + 3 * PAGE;
+        r.memory.put(
+            l3 + ((HOLE >> 12) & 511) * 8,
+            ro_pa | LEAF_PAGE | AF | AP_ALL_RO | PXN,
+        );
+        r.memory.put(UDATA_PA + PAGE - 16, SENTINEL_P1);
+        r.memory.put(UDATA_PA + PAGE - 8, SENTINEL_P1);
+        r.memory.put(ro_pa, SENTINEL_P2);
+        r.memory.put(ro_pa + 8, SENTINEL_P2);
+        r
+    };
+
+    // 1. Cross-page unaligned writes (scalar 2/4/8B, pre-index 8B, pair first-half
+    //    straddle, and pair second-half straddle) all raise EL0 L3 Permission fault
+    //    (DFSC=0x0f, WnR=1 -> ESR=0x9200_004f) with FAR=HOLE and zero partial write.
+    for (word, base, name) in [
+        (0x7900_0001u32, HOLE - 1, "strh w1, [x0] cross into RO"),
+        (0xb900_0001u32, HOLE - 3, "str w1, [x0] cross into RO"),
+        (0xf900_0001u32, HOLE - 5, "str x1, [x0] cross into RO"),
+        (
+            0xf800_8c01u32,
+            HOLE - 5 - 8,
+            "str x1, [x0, #8]! pre-index cross into RO",
+        ),
+        (
+            0xa900_0801u32,
+            HOLE - 5,
+            "stp x1, x2, [x0] first-half cross into RO",
+        ),
+        (
+            0xa900_0801u32,
+            HOLE - 11,
+            "stp x1, x2, [x0] second-half cross into RO",
+        ),
+    ] {
+        let mut r = setup_ro_page2();
+        r.set(0, base);
+        r.set(1, WRITE_LO);
+        r.set(2, WRITE_HI);
+        assert_eq!(
+            r.run(word),
+            Outcome::Fault,
+            "{name}: cross-page write into RO page 2 must fault with Permission"
+        );
+        r.assert_abort(0x400, 0x9200_004f, HOLE);
+        assert_eq!(r.get(0), base, "{name}: base/writeback must stay untouched");
+        assert_eq!(
+            r.memory.get(UDATA_PA + PAGE - 16),
+            SENTINEL_P1,
+            "{name}: page 1 [-16] must have zero partial write"
+        );
+        assert_eq!(
+            r.memory.get(UDATA_PA + PAGE - 8),
+            SENTINEL_P1,
+            "{name}: page 1 [-8] must have zero partial write"
+        );
+        assert_eq!(
+            r.memory.get(ro_pa),
+            SENTINEL_P2,
+            "{name}: RO page 2 [0] must stay untouched"
+        );
+        assert_eq!(
+            r.memory.get(ro_pa + 8),
+            SENTINEL_P2,
+            "{name}: RO page 2 [8] must stay untouched"
+        );
+    }
+
+    // 2. Cross-page unaligned read across RW Page 1 -> RO Page 2 succeeds cleanly.
+    let mut r = setup_ro_page2();
+    r.set(0, HOLE - 3);
+    assert_eq!(
+        r.run(0xf940_0001),
+        Outcome::Continue,
+        "cross-page read into RO page 2 must succeed"
+    );
+    let mut expected = [0u8; 8];
+    expected[..3].copy_from_slice(&SENTINEL_P1.to_le_bytes()[5..8]);
+    expected[3..].copy_from_slice(&SENTINEL_P2.to_le_bytes()[..5]);
+    assert_eq!(r.get(1), u64::from_le_bytes(expected));
+}
+
+#[test]
+fn el0_unaligned_vector_scalar_and_pair_on_normal_ram() {
+    // DDI0487G.a C6.2 / B2.5.2: unaligned LDR/STR and LDP/STP (SIMD&FP)
+    // succeed on stage-1 Normal RAM (`M=1, A=0, MAIR=0xff`) while flat mode
+    // (`M=0`, Device-nGnRnE) raises Alignment.
+    let mut r = Rig::el0();
+    r.cpu.el1.sctlr = Sctlr(1); // M=1, A=0
+    r.cpu.el1.mair = SystemValue(0xff); // Normal WB RAM
+    let off = 0x113u64;
+    let a = UDATA + off;
+    let pa = UDATA_PA + off;
+    r.set(0, a);
+    r.memory.put(pa, 0x0123_4567_89ab_cdef);
+    r.memory.put(pa + 8, 0xfedc_ba98_7654_3210);
+    r.memory.put(pa + 16, 0x1122_3344_5566_7788);
+    r.memory.put(pa + 24, 0xaabb_ccdd_eeff_0102);
+
+    assert_eq!(r.run(0x3dc0_001f), Outcome::Continue); // LDR Q31, [X0]
+    assert_eq!(r.run(0x3d80_0c1f), Outcome::Continue); // STR Q31, [X0, #48]
+    assert_eq!(r.memory.get(pa + 48), 0x0123_4567_89ab_cdef);
+    assert_eq!(r.memory.get(pa + 56), 0xfedc_ba98_7654_3210);
+    assert_eq!(r.run(0xad40_7c1e), Outcome::Continue); // LDP Q30, Q31, [X0]
+    assert_eq!(r.run(0xad02_7c1e), Outcome::Continue); // STP Q30, Q31, [X0, #64]
+    for offset in [0, 8, 16, 24] {
+        assert_eq!(r.memory.get(pa + 64 + offset), r.memory.get(pa + offset));
+    }
+    assert_eq!(r.run(0xfd40_001f), Outcome::Continue); // LDR D31, [X0]
+    assert_eq!(r.run(0x3d80_181f), Outcome::Continue); // STR Q31, [X0, #96]
+    assert_eq!(r.memory.get(pa + 96), 0x0123_4567_89ab_cdef);
+    assert_eq!(r.memory.get(pa + 104), 0);
+    assert_eq!(r.cpu.pc, ProgramCounter(CODE + 24));
+}
