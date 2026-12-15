@@ -17,6 +17,18 @@
 //! released keeps its extent pinned, and the carrier core reports the leak as
 //! a broken invariant when the carrier drops.
 //!
+//! **A pin isolates the span it names (#4128).** Soft backs a guest mapping
+//! as one alias window, often many pages long, and every soft stage-2 cut is
+//! page-aligned. Before it pins, [`SoftStage2::pin_frame`] splits the
+//! covering window in place at the page bounds of the pinned span, moving
+//! and dropping no byte, so the pin covers exactly one whole window. The
+//! neutral custody retains a `Frame` row one page at a time
+//! (`retain_extent(cursor, 1)`), so every frame pin is one page: a later
+//! cut covers it whole (deferred, below) or misses it, and a parent's
+//! partial `munmap` of a mapping its child inherited succeeds, as on Linux.
+//! Only a span one pin names whole (a structural copy's) can be more than a
+//! page, and only a cut through such a span is refused.
+//!
 //! **A pinned window's unmap is deferred, as a typed state.** Retiring a
 //! pinned window ([`WindowRetirement::Deferred`](super::WindowRetirement))
 //! leaves its extent `Retiring` in the core: the window stays reserved (no
@@ -25,10 +37,12 @@
 //!
 //! | From | Event | To | Owner |
 //! |---|---|---|---|
-//! | Live, 0 pins | `retain_extent` | Live, n pins | [`SoftStage2::pin_frame`] → `CarrierCore::pin` |
+//! | Live, 0 pins, wider than the pinned span | `retain_extent` | split in place: the span is a window of its own, its neighbours keep their bytes; then Live, 1 pin | [`SoftStage2::pin_frame`] → `isolate_span`, then `CarrierCore::pin` |
+//! | Live, 0 pins, exactly the span | `retain_extent` | Live, 1 pin | [`SoftStage2::pin_frame`] → `CarrierCore::pin` |
+//! | Live, n pins | `retain_extent` inside it | Live, n + 1 pins | [`SoftStage2::pin_frame`] → `CarrierCore::pin` |
 //! | Live, 0 pins | unmap or retire of the window | Gone | `retire_window`: `retire_extent` = `Released`, then the core unmap |
 //! | Live, n pins | unmap or retire of the whole window | Retiring | `retire_window`: `retire_extent` = `Deferred` |
-//! | Live, n pins | a cut of part of the window | Live, n pins (refused) | `unmap_stage2_range` |
+//! | Live, n pins, more than one page | a cut of part of the window | Live, n pins (refused) | `unmap_stage2_range` |
 //! | Retiring, 1 pin | the neutral custody's release | Gone | [`SoftStage2::release_frame_pin`]: `unpin` = `Released`, then the core unmap |
 
 use core::cell::RefCell;
@@ -44,7 +58,10 @@ use carrick_core::mm::retirement::CarrierStage2RecordId;
 use carrick_hal::TrapError;
 use carrick_mmu_core::aarch64::PageTableError;
 
-use super::{HostAccess, SoftGuestMemory, SoftStage2, soft_carrier_broken};
+use super::{
+    BackingSlice, GUEST_PAGE_BYTES, HostAccess, SoftGuestMemory, SoftStage2, SplitBacking,
+    Stage2Window, WindowBacking, WindowRetirement, WindowTemplate, soft_carrier_broken,
+};
 
 /// The soft carrier's owner-fork brand. Its seal is private to this crate,
 /// so no other crate mints, reads or releases soft fork custody.
@@ -127,24 +144,46 @@ unsafe impl OwnerForkMappingView for SoftWindowView {
 pub(crate) enum SoftNativeOwner {}
 
 impl SoftStage2 {
-    /// Pin the live window holding `[ipa, ipa + len)` for a fork's custody,
-    /// with a view of its bytes and its record. `None` when no live window
-    /// holds the whole range (the owner may select again), or when the
-    /// window is not [`HostAccess::ReadWrite`]: external memory (a retained
-    /// metadata or IPC window) whose owner frees it on its own retirement,
-    /// so a deferred unmap would not keep it, or a shared alias the host
-    /// cannot read and write.
+    /// Pin `[ipa, ipa + len)` for a fork's custody, with a view of its bytes
+    /// and its record. The page-aligned span holding the range is isolated
+    /// first: a live, unpinned window wider than the span is split in place
+    /// at the span's page bounds (`isolate_span`), so the pin covers exactly
+    /// one whole window and no later page-aligned cut can split it (#4128).
+    /// A window some pin already holds is pinned again whole.
+    ///
+    /// `None` when no live window holds the whole span (the owner may
+    /// select again), or when the window is not [`HostAccess::ReadWrite`]:
+    /// external memory (a retained metadata or IPC window) whose owner frees
+    /// it on its own retirement, so a deferred unmap would not keep it, or a
+    /// shared alias the host cannot read and write. Neither is split.
     pub(crate) fn pin_frame(
         &mut self,
         ipa: u64,
         len: u64,
     ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
-        let Some(window) = self.window_for_range(ipa, usize::try_from(len).unwrap_or(usize::MAX))
-        else {
+        let Some(span) = page_span(ipa, len) else {
+            return Ok(None);
+        };
+        let span_len = usize::try_from(span.len().get())
+            .map_err(|_| TrapError::Hypervisor("soft pin span exceeds usize".into()))?;
+        let Some(mut window) = self.window_for_range(span.ipa(), span_len) else {
             return Ok(None);
         };
         if window.access != HostAccess::ReadWrite {
             return Ok(None);
+        }
+        if (window.start, window.end) != (span.ipa(), span.end()) && self.window_pins(window) == 0 {
+            self.isolate_span(window, span)?;
+            window = self
+                .window_for_range(span.ipa(), span_len)
+                .filter(|isolated| (isolated.start, isolated.end) == (span.ipa(), span.end()))
+                .unwrap_or_else(|| {
+                    soft_carrier_broken(format_args!(
+                        "soft pin span {:#x}..{:#x} lost its isolated window",
+                        span.ipa(),
+                        span.end()
+                    ))
+                });
         }
         let extent = GpaExtent::new(window.start, window.end - window.start)
             .ok_or_else(|| TrapError::Hypervisor("soft window extent overflows".into()))?;
@@ -181,6 +220,68 @@ impl SoftStage2 {
         }))
     }
 
+    /// Pins outstanding on `window`'s frame extent.
+    fn window_pins(&self, window: Stage2Window) -> u64 {
+        self.core
+            .live_extent_at(window.start)
+            .filter(|live| (live.extent.ipa(), live.extent.end()) == (window.start, window.end))
+            .map_or(0, |live| live.pins)
+    }
+
+    /// Split the live, unpinned window `window` in place so that `span`, a
+    /// page-aligned range inside it, is a window of its own (#4128). The
+    /// window's extent retires (`Released`: nothing pins it), its code
+    /// record goes, and its backing splits at the span's bounds with no
+    /// byte moved, dropped or copied; a host page a bound straddles is
+    /// shared between both sides (`WindowBacking::split_at`). Up to three
+    /// windows are installed back over the same range, each with the
+    /// window's permissions, sharing and host access and its own frame
+    /// extent. Per-frame permissions are keyed by frame and stay.
+    fn isolate_span(&mut self, window: Stage2Window, span: GpaExtent) -> Result<(), TrapError> {
+        debug_assert!(window.start <= span.ipa() && span.end() <= window.end);
+        let whole = Self::checked_window_extent(window.start, window.end)?;
+        let host_granule = usize::try_from(self.geometry.host_backing_granule)
+            .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
+        self.retire_code_record(whole.ipa())?;
+        let WindowRetirement::Unmapped { host_ptr, host } = self.retire_window(whole)? else {
+            soft_carrier_broken(format_args!(
+                "unpinned soft window {:#x}..{:#x} deferred its isolation",
+                whole.ipa(),
+                whole.end()
+            ));
+        };
+        let template = WindowTemplate::of(&host);
+        let mut rest = BackingSlice {
+            host_ptr,
+            backing: host._backing,
+        };
+        let mut rest_start = whole.ipa();
+        for cut in [span.ipa(), span.end()] {
+            if cut <= rest_start || cut >= whole.end() {
+                continue;
+            }
+            let guest_len = usize::try_from(whole.end() - rest_start)
+                .map_err(|_| TrapError::Hypervisor("soft window exceeds usize".into()))?;
+            let at = usize::try_from(cut - rest_start)
+                .map_err(|_| TrapError::Hypervisor("soft window exceeds usize".into()))?;
+            let (left, right) = rest
+                .backing
+                .split_at(rest.host_ptr, guest_len, at, host_granule);
+            self.reinstall_survivor(
+                Self::checked_window_extent(rest_start, cut)?,
+                left,
+                template,
+            );
+            rest = right;
+            rest_start = cut;
+        }
+        self.reinstall_survivor(
+            Self::checked_window_extent(rest_start, whole.end())?,
+            rest,
+            template,
+        );
+        Ok(())
+    }
     /// End one fork pin. The last pin of a window whose retirement it
     /// deferred finishes that window's unmap, and the window's backing drops
     /// here. A pin this carrier's core did not mint is refused and handed
@@ -247,6 +348,40 @@ impl SoftStage2 {
             frame += super::GUEST_PAGE_BYTES;
         }
         Ok(())
+    }
+}
+
+/// The page-aligned span holding `[ipa, ipa + len)`; `None` for an empty or
+/// overflowing range.
+fn page_span(ipa: u64, len: u64) -> Option<GpaExtent> {
+    let end = ipa.checked_add(len).filter(|_| len != 0)?;
+    let first = ipa & !(GUEST_PAGE_BYTES - 1);
+    let last = end.checked_add(GUEST_PAGE_BYTES - 1)? & !(GUEST_PAGE_BYTES - 1);
+    GpaExtent::new(first, last - first)
+}
+
+impl WindowBacking {
+    /// Split this backing at guest byte `at`, strictly inside
+    /// `[0, guest_len)`, keeping both sides: the empty cut of
+    /// [`WindowBacking::split_and_drop`], so cutting and isolating share one
+    /// split. No byte moves, drops or is copied; a host page `at` straddles
+    /// is one `Shared` segment both sides hold.
+    fn split_at(
+        self,
+        host_ptr: NonNull<u8>,
+        guest_len: usize,
+        at: usize,
+        host_granule: usize,
+    ) -> (BackingSlice, BackingSlice) {
+        match self.split_and_drop(host_ptr, guest_len, at, at, host_granule) {
+            SplitBacking {
+                left: Some(left),
+                right: Some(right),
+            } => (left, right),
+            _ => soft_carrier_broken(format_args!(
+                "soft window split at {at:#x} of {guest_len:#x} lost a side"
+            )),
+        }
     }
 }
 
