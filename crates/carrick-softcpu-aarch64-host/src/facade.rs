@@ -1272,6 +1272,54 @@ impl SoftStage2 {
         Ok(base)
     }
 
+    /// Allocate and map one 2 MiB-aligned stage-1 table pool slot after the
+    /// reserved fork-stock arenas, returning its root GPA, host pointer, and
+    /// exact linear `SoftNativeOwner` token.
+    pub(crate) fn allocate_table_pool_slot_with_owner(
+        &mut self,
+    ) -> Result<
+        (
+            carrick_guest_arch::RootGpa,
+            NonNull<u8>,
+            owner_fork::SoftNativeOwner,
+        ),
+        TrapError,
+    > {
+        let arena = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let pool_start = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+            + (fork_stock::SOFT_FORK_TABLE_ARENAS as u64) * arena;
+        let pool_end = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+            + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE;
+        let mut cursor = pool_start.next_multiple_of(arena);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, pool_end, arena)
+                .ok_or_else(|| TrapError::Hypervisor("soft stage-1 table pool exhausted".into()))?;
+            if found.is_multiple_of(arena) {
+                break found;
+            }
+            cursor = found.next_multiple_of(arena);
+        };
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let host = self.map_owned_anonymous(base, arena, rw, true)?;
+        let live = self.core.live_extent_at(base).ok_or_else(|| {
+            TrapError::Hypervisor("soft stage-1 table pool slot missing live extent".into())
+        })?;
+        let root =
+            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)).ok_or_else(|| {
+                TrapError::Hypervisor("soft stage-1 table pool slot unaligned".into())
+            })?;
+        Ok((
+            root,
+            host,
+            owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
+        ))
+    }
+
     /// Register an installed window with the code-generation table; a
     /// refusal removes the window again.
     fn install_code_record(&mut self, extent: GpaExtent) -> Result<(), TrapError> {
@@ -5014,6 +5062,130 @@ impl<X: SpawnExecutor> GuestVmBackend for SoftAarch64Vmm<X> {
     fn wait_for_vcpu_slot() {}
 }
 
+impl<X: SpawnExecutor + Send + 'static> SoftAarch64Vmm<X>
+where
+    X::Error: core::fmt::Debug,
+{
+    /// Table arena source allocating 2 MiB stage-1 table pool slots for the
+    /// soft root's relocated primary root and any extension arenas.
+    pub fn table_arena_source(&self) -> Box<dyn carrick_mmu_core::aarch64::TableArenaSource> {
+        Box::new(SoftStage1ArenaSource {
+            stage2: Arc::clone(&self.stage2),
+        })
+    }
+}
+
+/// Resolves live read-write stage-1 table arenas in `SoftStage2` for
+/// `Stage1Authority` (relocating the root into the stage-1 table pool and
+/// editing extension arenas).
+struct SoftStage1HostResolver {
+    stage2: Arc<ExclusiveStage2>,
+}
+
+// SAFETY: Every pointer answered by `frame_host` points into a live
+// `HostAccess::ReadWrite` stage-2 window retained by `self.stage2` for the
+// carrier's lifetime (or until explicitly unmapped as unused).
+unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for SoftStage1HostResolver {
+    fn host_ptr_for_range(&self, base: u64, len: usize) -> Option<*mut u8> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let needed = if len == 0 {
+            if base == carrick_mem::memory::LINUX_PAGE_TABLES_BASE {
+                carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize
+            } else {
+                carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize
+            }
+        } else {
+            len
+        };
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .frame_host(FrameGpa::new(base), needed)
+            .map(NonNull::as_ptr)
+    }
+
+    fn host_ptr_for_base(&self, base: u64) -> Option<*mut u8> {
+        self.host_ptr_for_range(base, 0)
+    }
+
+    fn publish_user_executable(&self, output: u64, len: u64) -> Result<(), PageTableError> {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .publish_user_executable(output, len)
+    }
+}
+
+impl carrick_aarch64::stage1_authority::TableArenaPublisher for SoftStage1HostResolver {
+    fn publish_extension_arenas(
+        &self,
+        manager: &carrick_mmu_core::aarch64::PageTableManager,
+    ) -> Result<(), String> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let stage2 = self.stage2.arbiter.borrow_when_released();
+        let arena_len = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
+        for base in manager.extension_arena_bases() {
+            if stage2.frame_host(FrameGpa::new(base), arena_len).is_none() {
+                return Err(format!("soft stage-1 extension arena {base:#x} not backed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_raw_table_arena(&self, base: u64) -> Result<(), String> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let arena_len = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .frame_host(FrameGpa::new(base), arena_len)
+            .map(|_| ())
+            .ok_or_else(|| format!("soft stage-1 raw table arena {base:#x} not backed"))
+    }
+
+    fn retire_raw_table_arena(&self, _base: u64) -> Result<(), String> {
+        // `SoftStage1ArenaSource::return_arena` unmaps the unused pool slot.
+        Ok(())
+    }
+}
+
+/// Allocates 2 MiB pool slots in `AARCH64_STAGE1_TABLE_POOL_BASE` (after the
+/// fork-stock arenas) for the soft root's relocated primary table and growth.
+struct SoftStage1ArenaSource {
+    stage2: Arc<ExclusiveStage2>,
+}
+
+impl core::fmt::Debug for SoftStage1ArenaSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SoftStage1ArenaSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl carrick_mmu_core::aarch64::TableArenaSource for SoftStage1ArenaSource {
+    fn id(&self) -> carrick_mmu_core::aarch64::TableArenaSourceId {
+        carrick_mmu_core::aarch64::TableArenaSourceId(carrick_mmu_core::aarch64::SubstrateGpa(
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+        ))
+    }
+
+    fn take_arena(&mut self) -> Option<carrick_mmu_core::aarch64::SubstrateGpa> {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .allocate_table_pool_slot_with_owner()
+            .ok()
+            .map(|(root, _, _)| carrick_mmu_core::aarch64::SubstrateGpa(root.address().raw()))
+    }
+
+    fn return_arena(&mut self, arena: carrick_mmu_core::aarch64::SubstrateGpa) {
+        let _ = self.stage2.arbiter.borrow_when_released().unmap_stage2(
+            arena.0,
+            carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE,
+        );
+    }
+}
+
 impl<X: SpawnExecutor + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
@@ -5071,6 +5243,22 @@ where
         self.stage2
             .fork_stock
             .install(&mut stage2, &self.stage2.aperture, resources)
+    }
+
+    fn bind_stage1_page_tables(
+        &mut self,
+        page_tables: carrick_aarch64::stage1_authority::Stage1Authority,
+    ) {
+        let resolver = Arc::new(SoftStage1HostResolver {
+            stage2: Arc::clone(&self.stage2),
+        });
+        page_tables.set_arena_publisher(Arc::clone(&resolver)
+            as Arc<dyn carrick_aarch64::stage1_authority::TableArenaPublisher>);
+        // SAFETY: `SoftStage1HostResolver` resolves only live `HostAccess::ReadWrite`
+        // stage-2 windows retained by `self.stage2` (`Arc<ExclusiveStage2>`).
+        unsafe {
+            let _ = page_tables.bind_live_backing(resolver);
+        }
     }
 
     /// The carrier's one ASID allocator: the root's ASID and every forked

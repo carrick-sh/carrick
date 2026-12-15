@@ -2062,6 +2062,19 @@ where
                 (served, served.then(|| root_executable.clone()).flatten())
             });
     }
+    // Relocate the root's bootstrap stage-1 page tables into the stage-1 table
+    // pool (after the fork-stock arenas) and map `AARCH64_STAGE1_TABLES_ALIAS_BASE`
+    // to that pool slot, as HVF's initial root bring-up does. EL1's
+    // `fork_table_window` requires the parent's published root to lie in this pool.
+    {
+        let table_source = engine.vm().table_arena_source();
+        engine
+            .install_stage1_table_arena_source(table_source)
+            .map_err(|e| carrier_failed(format!("install soft root table arena source: {e}")))?;
+        engine
+            .publish_initial_stage1_root(&mut |_| Ok(()))
+            .map_err(|e| carrier_failed(format!("publish soft initial stage-1 root: {e}")))?;
+    }
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)
         .map_err(|e| carrier_failed(format!("stamp identity page: {e}")))?;
@@ -2974,6 +2987,52 @@ mod tests {
             stock_child.raw(),
             "the hook's allocator is not the stock's"
         );
+    }
+
+    /// #4102 L6a-2: an AArch64 EL1 fork (`fork_table_window`) requires the
+    /// parent's published stage-1 root (`TTBR0 & PA`) to lie inside
+    /// `AARCH64_STAGE1_TABLE_POOL_BASE`, disjoint from the fork stock's arenas.
+    /// Production `boot_soft_root` relocates the bootstrap image into a pool
+    /// slot and maps `AARCH64_STAGE1_TABLES_ALIAS_BASE` to it before the zone
+    /// binds the root address space.
+    #[test]
+    fn soft_boot_relocates_root_stage1_tables_into_table_pool_outside_fork_stock() {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-root-pool-slot");
+        carrier.start_zone().expect("start the root's zone");
+        let ttbr0 = carrier.zone.as_ref().expect("the root's zone").root_ttbr0();
+        let root_pa = ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK;
+        let pool_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let pool_end = pool_base + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE;
+        let arena = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let engine = carrier.engine.as_ref().expect("booted engine");
+        let fork_arenas = carrick_aarch64::Aarch64Vmm::native_fork_table_arenas(engine.vm()) as u64;
+        assert!(
+            root_pa >= pool_base + fork_arenas * arena && root_pa + arena <= pool_end,
+            "root stage-1 table {root_pa:#x} must lie in the stage-1 table pool after the {fork_arenas} fork-stock arenas ({:#x}..{pool_end:#x})",
+            pool_base + fork_arenas * arena,
+        );
+        assert_eq!(
+            root_pa % arena,
+            0,
+            "root stage-1 pool slot {root_pa:#x} must be 2 MiB aligned"
+        );
+        engine.vm().with_fork_stock(|stock, stage2, _| {
+            assert!(
+                stage2
+                    .frame_host(carrick_guest_arch::FrameGpa::new(root_pa), arena as usize)
+                    .is_some(),
+                "root stage-1 pool slot {root_pa:#x} must be backed read-write in SoftStage2"
+            );
+            assert!(
+                stock
+                    .table_stock()
+                    .iter()
+                    .all(|page| page.address().raw() < root_pa
+                        || page.address().raw() >= root_pa + arena),
+                "root stage-1 pool slot {root_pa:#x} overlaps fork stock"
+            );
+        });
     }
 
     /// The install hook on the booted carrier: an identical install is a
