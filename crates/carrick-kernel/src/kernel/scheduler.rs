@@ -11364,6 +11364,107 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4141, the host object-wake edge: a ring member parked on an
+        /// object wait queue (a pipe or epoll wait in the ring) is woken by a
+        /// host notification. The production completion
+        /// (`el1_zone::complete_object_wake`) hands the native waiter to its
+        /// native route, which places it on the live slot whose executor runs
+        /// the host-loaded leader (`deliver_placement`). That queueing is
+        /// demand on the slot's CPU: the leader's residency gets a deadline
+        /// at once.
+        #[test]
+        fn a_host_object_wake_queueing_a_ring_member_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::OwedPasses;
+            use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+            const MM: u64 = 0x4141_1000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            let completion =
+                |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                    '_,
+                    carrick_el1_abi::Aarch64ParkedContext,
+                >| crate::el1_zone::complete_object_wake(owned.zone(), owned);
+            let key = ObjectWaitKey::new(3, 41).unwrap();
+            zone.bind_object_wait_with_completion(key, &crate::el1_zone::HostLockWait, &completion)
+                .unwrap();
+            let ticket = zone
+                .admit_object_notification(key, &crate::el1_zone::HostLockWait, &completion)
+                .unwrap();
+            // The ring member parks on the object in the ring.
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_42,
+                    serial: 41_420,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            {
+                let guard = zone
+                    .object_wait_with_completion(key, &crate::el1_zone::HostLockWait, &completion)
+                    .unwrap();
+                guard
+                    .park(
+                        guard.snapshot(),
+                        member,
+                        OperationToken::new(441, 41).unwrap(),
+                    )
+                    .unwrap();
+            }
+
+            let (kernel, root) = bootstrap(14_142);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 42);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+            let publisher =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    // The host leader's write notifies the object.
+                    ticket.publish(carrick_sched_core::Waker::Host, &completion);
+                });
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "the woken member waits on live slot 0's zone queue"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "the host wake's queueing on the leader's live slot is demand on its CPU"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
         /// #4026 review P0-1, the zone control claim: a control wake inside
         /// the seat handoff window claims the parked record for the host and
         /// latches Ready, but the thread is not claimable until its
