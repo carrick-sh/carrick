@@ -2765,12 +2765,14 @@ fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
         }
     };
 
+    let l3_a = ROOT_A + 3 * PAGE;
     install_root(
         &mut memory,
         ROOT_A,
         &[
             (VBAR, global_leaf(VBAR)),
             (TRAMP_VA, global_leaf(TRAMP_VA)),
+            (l3_a, ng_leaf(l3_a)),
             (P1_WORK_VA, ng_leaf(P1_WORK_VA)),
             (WORK_VA, ng_leaf(WORK_PA_A)),
             (DATA_VA, ng_leaf(DATA_PA_A)),
@@ -2816,6 +2818,9 @@ fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
 
     // TRAMP_VA + 0x00 (Phase 1 narrow TLBI VAE1 loop):
     //   +0x00: tlbi vae1, x15; ldr x2, [x11]; ldr x3, [x12]; b P1_WORK_VA
+    // TRAMP_VA + 0x20 (Phase 1b live-session inline TLB narrow TLBI VAE1 eviction):
+    //   +0x20: ldr x2, [x11]; ldr x3, [x12]; str x16, [x17]; tlbi vae1, x15;
+    //          ldr x2, [x11]; ldr x3, [x12]; hvc #2
     put_words(
         &mut memory,
         TRAMP_VA,
@@ -2824,6 +2829,19 @@ fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
             0xf940_0162, // ldr x2, [x11]
             0xf940_0183, // ldr x3, [x12]
             b_rel(TRAMP_VA + 0x0c, P1_WORK_VA),
+        ],
+    );
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0x20,
+        &[
+            0xf940_0162, // ldr x2, [x11]  (warms DATA_VA in live inline read bank)
+            0xf940_0183, // ldr x3, [x12]  (warms KEEP_DATA_VA in live inline read bank)
+            0xf900_0230, // str x16, [x17] (remaps DATA_VA L3 PTE in-guest inside same session!)
+            0xd508_872f, // tlbi vae1, x15 (narrow TLBI VAE1 evicts ONLY DATA_VA from live inline bank)
+            0xf940_0162, // ldr x2, [x11]  (must observe DATA_PA_A2, never stale inline DATA_PA_A!)
+            0xf940_0183, // ldr x3, [x12]  (must still hit KEEP_DATA_VA inline)
+            HVC_DONE,
         ],
     );
     put_words(
@@ -3098,10 +3116,18 @@ fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
         "data-page TLBI VAE1 must not flush untouched pages from PhysicalTlb (walks={})",
         t1.walks
     );
-    // Remap DATA_VA -> DATA_PA_A2: narrow data TLBI observes it with 0 drops.
-    set_l3(&mut memory, ROOT_A, DATA_VA, ng_leaf(DATA_PA_A2));
-    cpu.pc = ProgramCounter(TRAMP_VA);
-    set_x(&mut cpu, 1, 1);
+    // Phase 1b: In-session live inline bank eviction via narrow `TLBI VAE1`:
+    // Guest warms DATA_VA and KEEP_DATA_VA in the live inline read bank, rewrites
+    // DATA_VA's L3 PTE -> DATA_PA_A2 inside the SAME `with_inline_session`, issues
+    // `TLBI VAE1 DATA_VA`, and reloads both VAs. `DATA_VA` MUST observe DATA_PA_A2
+    // (evicted from the live inline bank!) while `KEEP_DATA_VA` remains untouched
+    // and zero code chain links drop.
+    cpu.pc = ProgramCounter(TRAMP_VA + 0x20);
+    set_x(&mut cpu, 11, DATA_VA);
+    set_x(&mut cpu, 12, KEEP_DATA_VA);
+    set_x(&mut cpu, 15, (1u64 << 48) | (DATA_VA >> 12));
+    set_x(&mut cpu, 16, ng_leaf(DATA_PA_A2));
+    set_x(&mut cpu, 17, l3_a + 8 * ((DATA_VA >> 12) & 0x1ff));
     let t1b = run_session(
         &mut memory,
         &mut cpu,
@@ -3111,8 +3137,18 @@ fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
         &mut tenure,
         64,
     );
-    assert_eq!(x(&cpu, 2), 0xaaaa_2222_0000_0002);
+    assert_eq!(
+        x(&cpu, 2),
+        0xaaaa_2222_0000_0002,
+        "in-session narrow TLBI VAE1 must evict DATA_VA from the live inline read bank"
+    );
+    assert_eq!(x(&cpu, 3), 0xcccc_3333_0000_0004);
     assert_eq!(t1b.tlb_drops, 0);
+    assert!(
+        t1b.mem_exits <= 4,
+        "narrow TLBI VAE1 must preserve KEEP_DATA_VA in the live inline bank (got {} mem_exits)",
+        t1b.mem_exits
+    );
     // Code-page TLBI VAE1 on P1_WORK_VA invalidates native JIT links!
     set_l3(&mut memory, ROOT_A, P1_WORK_VA, ng_leaf(P1_WORK_PA_NEW));
     cpu.pc = ProgramCounter(TRAMP_VA);
