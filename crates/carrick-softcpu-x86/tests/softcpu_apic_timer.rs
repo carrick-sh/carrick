@@ -7077,8 +7077,10 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
     let data_a = mem.map_page(DATA_VA, Perms::KERNEL_RW);
     let _stack = mem.map_page(STACK_VA, Perms::KERNEL_RW);
     let work_a = mem.map_page(WORK_VA, Perms::KERNEL_RX);
+    let work_a2 = mem.alloc_frame();
     mem.write_gpa(code_frame.raw(), &tramp);
     mem.write_gpa(work_a.raw(), &make_work(TAG_A));
+    mem.write_gpa(work_a2.raw(), &make_work(TAG_A2));
     mem.write_u64(data_a.raw(), 0x1111_0000_aaaa_0001);
 
     // Alternate root B (PCID 2): same trampoline & stack, distinct WORK_VA and DATA_VA!
@@ -7155,14 +7157,19 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
         "#4038: pooled PCID 1 <-> PCID 2 switches must drop zero identity links"
     );
 
-    // Negative check: remap PCID 1's WORK_VA -> work_a2 and switch with NOFLUSH=0
-    // for PCID 1 (keeping NOFLUSH=1 for PCID 2). PCID 1 must observe TAG_A2 and
-    // drop once, while PCID 2 keeps TAG_B cleanly.
-    let work_a2 = machine.mem_mut().alloc_frame();
-    machine.mem_mut().write_gpa(work_a2.raw(), &make_work(TAG_A2));
+    // Negative check: remap PCID 1's WORK_VA -> pre-populated work_a2 (without
+    // touching code_epoch!) and switch with NOFLUSH=0 for PCID 1 (keeping
+    // NOFLUSH=1 for PCID 2). PCID 1 must observe TAG_A2 and drop with
+    // LinkDropCause::Tlb, while PCID 2 keeps TAG_B cleanly.
+    let code_epoch_before = machine.context().code_epoch();
     machine
         .mem_mut()
         .map_va_to_frame(WORK_VA, work_a2, Perms::KERNEL_RX);
+    assert_eq!(
+        machine.context().code_epoch(),
+        code_epoch_before,
+        "PTE remap alone must not bump code_epoch so NOFLUSH=0 is solely responsible"
+    );
     {
         let ctx = machine.context_mut();
         ctx.rip = CODE_VA;
@@ -7191,11 +7198,20 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
         "PCID 2 must remain isolated and intact"
     );
     assert!(
+        machine.cpu().chained_block_count() > 0,
+        "Phase 1 must actually execute chained blocks across PCID switches: work={:?} links={}",
+        machine.cpu().chain_work(),
+        machine.cpu().chain_link_count()
+    );
+    assert!(
         machine
             .cpu()
             .chain_work()
             .link_drops_for(LinkDropCause::Tlb)
             >= 1,
-        "NOFLUSH=0 CR3 load must drop PCID 1's links"
+        "NOFLUSH=0 CR3 load must drop PCID 1's links: work={:?} links={} chained={}",
+        machine.cpu().chain_work(),
+        machine.cpu().chain_link_count(),
+        machine.cpu().chained_block_count()
     );
 }

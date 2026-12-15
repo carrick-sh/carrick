@@ -1,12 +1,15 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_softmmu::block_cache::{
-    BlockCache, BlockCacheL1Stats, BlockLink, ChainGeneration, ChainSlot, ChainSlots, ChainState,
-    ChainTransition, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
-    block_cache_l1_hash,
+    BlockCache, BlockCacheL1Stats, BlockLink, ChainSlot, ChainSlots, CodeBytes,
+    RegimeChainGeneration, RegimeChainState, RegimeChainTransition, RegimeHandle, ResidencyBudget,
+    ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
 };
 use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
-use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
+use carrick_softmmu::{
+    ExtentTable, InventoryTerminal, SOFT_TLB_REGIME_SLOTS, SoftRequester, SoftSeatError, SoftTlb,
+    SoftTlbRegimeKey, VaMatch,
+};
 use iced_x86::{Instruction, Mnemonic};
 
 use crate::GuestCpuidView;
@@ -59,18 +62,30 @@ pub enum SoftCpuExit {
 
 pub use carrick_host_jit::JitCodeBuffer;
 
-/// Access-mode tag bits captured once per dispatcher launch (`SoftCpuContext::tlb_tag_bits`).
+/// Access-mode tag bits captured once per dispatcher launch (`SoftTlb::mode_tag_bits`).
 ///
 /// Keying translated blocks and pending link requests by mode keeps CPL, AC,
 /// WP, SMEP, SMAP, and NXE transitions from dropping in-JIT links (#3863).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct ModeKey(u64);
 
-type BlockKey = (u64, (usize, usize, bool), ModeKey);
+/// Translation regime key `(cr3_root_gpa, pcid)` included in [`BlockKey`] so
+/// concurrently pooled PCIDs mapping the same `rip` keep independent resident
+/// blocks and chain slots (#4038).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RegimeKey(u64, u16);
+
+impl From<SoftTlbRegimeKey> for RegimeKey {
+    fn from(key: SoftTlbRegimeKey) -> Self {
+        Self(key.root_gpa, key.pcid)
+    }
+}
+
+type BlockKey = (u64, (usize, usize, bool), ModeKey, RegimeKey);
 
 #[inline(always)]
-const fn block_key_hash(rip: u64, mode: ModeKey) -> usize {
-    block_cache_l1_hash(rip, mode.0)
+const fn block_key_hash(rip: u64, mode: ModeKey, regime: RegimeKey) -> usize {
+    block_cache_l1_hash(rip, mode.0 ^ ((regime.1 as u64) << 16))
 }
 
 /// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
@@ -133,21 +148,29 @@ impl Drop for BlockChain {
 /// Link words per soft x86 CPU: two chained exits for every resident block.
 const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 
-/// Everything a link's validity depends on (#3863): the context identity,
-/// the domain's code epoch, this CPU's TLB flush count, and the block limits
-/// (`max_block_insns`, `max_block_span`). Mode is part of [`BlockKey`], not
-/// the generation, and stepping (`limits.2`) is launch-local rather than a
-/// generation transition. CR3 counts through the TLB flush.
-type X86ChainGeneration = ChainGeneration<crate::context::ContextIdentity, (usize, usize)>;
-type X86ChainState = ChainState<crate::context::ContextIdentity, (usize, usize)>;
+/// Multi-regime chain generation (#3863, #4036, #4038): outer domain is
+/// `ContextIdentity`, pooled regime is `SoftTlbRegimeKey (cr3_root_gpa, pcid)`,
+/// global TLB generation is `SoftTlb::global_flush_generation()`, and limits
+/// are `(max_block_insns, max_block_span)`.
+type X86ChainGeneration =
+    RegimeChainGeneration<crate::context::ContextIdentity, SoftTlbRegimeKey, (usize, usize)>;
+type X86ChainState = RegimeChainState<
+    crate::context::ContextIdentity,
+    SoftTlbRegimeKey,
+    (usize, usize),
+    SOFT_TLB_REGIME_SLOTS,
+>;
 
-/// Pending direct-exit link request left by the previous launch (#3863).
-/// Bound to the launch's native SIMD class and [`ModeKey`].
+/// Pending direct-exit link request left by the previous launch (#3863, #4038).
+/// Bound to the launch's native SIMD class, [`ModeKey`], and monotonic
+/// [`RegimeHandle`] so an exit from an invalidated or switched regime can never
+/// link into another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingChainSite {
     slot: ChainSlot,
     simd: bool,
     mode: ModeKey,
+    handle: RegimeHandle,
 }
 
 impl CachedBlock {
@@ -201,10 +224,10 @@ pub struct SoftCpu {
     cflow: CflowCounters,
     last_exit_plain: bool,
     gateway_ready: bool,
-    /// In-JIT chaining (#3863): the link words, the ones linked since the
-    /// last unlink-all, and the generation state they were linked under.
+    /// In-JIT chaining (#3863, #4036, #4038): the link words, the per-regime
+    /// linked slots, and the multi-regime generation state machine.
     chain_slots: std::sync::Arc<ChainSlots>,
-    chain_linked: Vec<ChainSlot>,
+    chain_linked: [Vec<ChainSlot>; SOFT_TLB_REGIME_SLOTS],
     chain_state: X86ChainState,
     jit_chaining: bool,
     /// The link word the last launch left through, its native SIMD class,
@@ -468,8 +491,8 @@ impl SoftCpu {
             last_exit_plain: false,
             gateway_ready: false,
             chain_slots,
-            chain_linked: Vec::new(),
-            chain_state: ChainState::Unbound,
+            chain_linked: core::array::from_fn(|_| Vec::new()),
+            chain_state: RegimeChainState::new(VaMatch::Full64),
             jit_chaining: true,
             chain_site: None,
             chained_blocks: 0,
@@ -725,13 +748,14 @@ impl SoftCpu {
         self.chain_work.links_written()
     }
 
-    /// Link words that currently name a successor's entry.
+    /// Link words that currently name a successor's entry across all pooled regimes.
     #[must_use]
     pub fn chain_link_count(&self) -> usize {
         let exit = self.chain_slots.unlinked_value();
         let mut linked: Vec<_> = self
             .chain_linked
             .iter()
+            .flat_map(|slots| slots.iter())
             .filter(|&&slot| self.chain_slots.target(slot).is_some_and(|t| t != exit))
             .collect();
         linked.sort_by_key(|slot| self.chain_slots.word_address(**slot));
@@ -745,12 +769,37 @@ impl SoftCpu {
         core::mem::take(&mut self.chained_blocks)
     }
 
-    fn unlink_all_chains(&mut self, cause: Option<LinkDropCause>) {
-        if !self.chain_linked.is_empty() {
+    fn unlink_chain_slots(
+        &mut self,
+        mask: SlotMask<SOFT_TLB_REGIME_SLOTS>,
+        cause: Option<LinkDropCause>,
+    ) {
+        let mut had_links = false;
+        for slot_idx in mask.iter() {
+            if !self.chain_linked[slot_idx].is_empty() {
+                had_links = true;
+                for slot in self.chain_linked[slot_idx].drain(..) {
+                    self.chain_slots.unlink(slot);
+                }
+            }
+        }
+        if had_links {
             self.chain_work.record_link_drop(cause);
         }
-        for slot in self.chain_linked.drain(..) {
-            self.chain_slots.unlink(slot);
+    }
+
+    fn unlink_all_chains(&mut self, cause: Option<LinkDropCause>) {
+        let mut had_links = false;
+        for slots in &mut self.chain_linked {
+            if !slots.is_empty() {
+                had_links = true;
+                for slot in slots.drain(..) {
+                    self.chain_slots.unlink(slot);
+                }
+            }
+        }
+        if had_links {
+            self.chain_work.record_link_drop(cause);
         }
     }
 
@@ -882,11 +931,25 @@ impl SoftCpu {
         unsafe { self.ctx.seat.block_entry_unguarded(&mut self.ctx.tlb) }
             .map_err(|InventoryTerminal| EmitError::InventoryTerminal { va: self.ctx.rip })?;
         self.ctx.reset_bounce();
+        // Synchronize direct host `ctx.cr3` edits (outside `emulate_mov_to_cr`)
+        // against `SoftTlb`'s active regime so host CR3 mutations never alias.
+        let current_regime = self.ctx.current_regime_key();
+        match self.ctx.tlb.active_regime_key() {
+            Some(active) if active == current_regime => {}
+            None => {
+                let _ = self.ctx.tlb.select_regime(current_regime, true, false);
+            }
+            Some(_) => {
+                self.ctx.flush_tlb();
+                let _ = self.ctx.tlb.select_regime(current_regime, true, false);
+            }
+        }
         self.ctx.sync_tlb_tag_bits();
-        // Capture the launch's mode key once at dispatcher entry so every
-        // block lookup (including `last_key` after a `POPFQ` that flips AC)
-        // and pending link request uses the mode under which this launch ran.
-        let mode = ModeKey(self.ctx.tlb_tag_bits);
+        // Capture the launch's architectural mode key once at dispatcher entry
+        // so every block lookup (including `last_key` after a `POPFQ` that flips
+        // AC) and pending link request uses the mode under which this launch ran.
+        let mode = ModeKey(SoftTlb::mode_tag_bits(self.ctx.access_mode()));
+        let regime_key = RegimeKey::from(current_regime);
 
         let (rip, max_i, max_s) = (self.ctx.rip, self.max_block_insns, self.max_block_span);
         // SDM Vol. 3A §17.3.1.1 / §18.2.4: instruction-execution breakpoints (DR0..DR3 with
@@ -920,36 +983,74 @@ impl SoftCpu {
         if limits.2 {
             self.stepping_launches += 1;
         }
+        // Drain per-regime invalidations queued by `MOV CR3` with `CR4.PCIDE=1`
+        // (`NOFLUSH=0` or LRU eviction) before reconciling the active regime.
+        let (pending_regimes, pending_regime_len) = self.ctx.drain_pending_regime_invalidations();
+        for (evicted_regime, cause) in pending_regimes[..pending_regime_len].iter().flatten() {
+            let mask = self
+                .chain_state
+                .invalidate_where(|r| *r == *evicted_regime);
+            self.unlink_chain_slots(mask, Some(*cause));
+        }
+
+        // Drain narrow `INVLPG` page evictions queued on `SoftTlb` (#4036):
+        // invalidate ONLY regime slots whose `ExecPageTracker` intersects the
+        // evicted VA (dropping zero links for data-only pages, and invalidating
+        // every regime/PCID that mapped an executable page). If the queue
+        // overflowed, `global_flush_generation` already advanced fail-closed.
+        let pending_vas = self.ctx.tlb.drain_pending_va_evictions();
+        if !pending_vas.overflowed() {
+            for &va in pending_vas.pages() {
+                let mask = self.chain_state.invalidate_va(va, |_| true);
+                self.unlink_chain_slots(mask, Some(LinkDropCause::Tlb));
+            }
+        }
+
         // Re-authenticate execute permission and physical identity through the live
         // TLB. Retirement/shootdown invalidates that TLB; writes/clears bump the
         // domain's code_epoch. No guest pointer or mapping authority is cached here.
         let domain_code_epoch = self.ctx.seat.code_epoch();
-        let tlb_flush_generation = self.ctx.tlb.flush_generation();
-        // The in-JIT links' generation state machine (#3863 slice 3).
-        // Mode is in `BlockKey`, not here; `limits.2` (stepping) is
-        // launch-local and never triggers a drop, though a stepping launch
-        // still observes and executes a generation-move or chaining-off drop.
+        let tlb_global_generation = self.ctx.tlb.global_flush_generation();
+        // Multi-regime in-JIT link lifecycle state machine (#3863, #4036, #4038).
         let chaining_enabled = self.jit_chaining && domain_code_epoch != 0;
         let chainable = chaining_enabled && !limits.2;
         let generation = X86ChainGeneration {
-            identity: self.ctx.identity(),
+            domain: self.ctx.identity(),
+            regime: current_regime,
             code_epoch: domain_code_epoch,
-            tlb_generation: tlb_flush_generation,
+            tlb_generation: tlb_global_generation,
             limits: (max_i, max_s),
         };
-        let transition = self.chain_state.reconcile(chaining_enabled, generation);
-        if let ChainTransition::DropAll(cause) = transition {
-            self.unlink_all_chains(cause);
-        }
-        let same_generation = transition.keeps_previous_links();
-        // An exit taken under another generation or another mode is not
+        let (active_handle, same_generation) =
+            match self.chain_state.reconcile(chaining_enabled, generation) {
+                RegimeChainTransition::Disabled => (None, false),
+                RegimeChainTransition::DisabledDrop { unlink, cause } => {
+                    self.unlink_chain_slots(unlink, Some(cause));
+                    (None, false)
+                }
+                RegimeChainTransition::Active {
+                    handle,
+                    unlink,
+                    cause,
+                    reused_existing,
+                } => {
+                    self.unlink_chain_slots(unlink, cause);
+                    (Some(handle), reused_existing)
+                }
+            };
+        // An exit taken under another generation, regime handle, or mode is not
         // linked; a stepping launch (`!chainable`) also discards any pending
         // link request. It links the next time it is taken normally.
         let chain_site = chain_site.filter(|site| {
-            chainable && same_generation && self.chain_next_rip == rip && site.mode == mode
+            chainable
+                && same_generation
+                && active_handle == Some(site.handle)
+                && self.chain_state.is_current_handle(site.handle)
+                && self.chain_next_rip == rip
+                && site.mode == mode
         });
-        let key = (rip, limits, mode);
-        let key_hash = block_key_hash(rip, mode);
+        let key = (rip, limits, mode, regime_key);
+        let key_hash = block_key_hash(rip, mode, regime_key);
         // A predecessor that flowed here by plain control flow names its
         // successor's slot. Anything else moved RIP (an interrupt delivery,
         // the embedder): then the predecessor says nothing about this entry.
@@ -1087,17 +1188,36 @@ impl SoftCpu {
         if !was_linked && let Some(from) = self.blocks.peek_linked(pred) {
             from.record_successor(key, this_link);
         }
+        // Record every code page (and its leaf shift) of this block in the
+        // active regime's `ExecPageTracker` BEFORE publishing any link word
+        // (#4036): covers both predecessor exits (when this block leaves with
+        // a pending `chain_site`) and successor targets (when `chain_site`
+        // links into this block), including multi-page blocks and 2 MiB/1 GiB
+        // large leaves. Validate-then-mutate: refuse linking if any page fails.
+        let exec_pages_tracked = if let Some(handle) = active_handle
+            && block.chain.is_some()
+        {
+            block.plan.code_pages.iter().all(|page| {
+                self.chain_state
+                    .record_exec_page(handle, page.va, page.leaf_shift)
+                    .is_ok()
+            })
+        } else {
+            false
+        };
         // Link the exit the last launch left through to this block: it was
         // validated above under the current generation. Only a block with a
         // chained entry can be a target, and only from a launch with the
         // same native SIMD state (the gateway loads XMM once per launch).
-        if let Some(PendingChainSite { slot, simd, .. }) = chain_site
+        if exec_pages_tracked
+            && let Some(handle) = active_handle
+            && let Some(PendingChainSite { slot, simd, .. }) = chain_site
             && let Some(chain) = block.chain.as_ref()
             && block.prepared.uses_native_simd == simd
             && let Some(newly) = self.chain_slots.link(slot, chain.entry)
         {
             if newly {
-                self.chain_linked.push(slot);
+                self.chain_linked[handle.slot_index()].push(slot);
                 self.chain_work.record_link_written();
             }
             let mut incoming = chain.incoming.borrow_mut();
@@ -1144,8 +1264,8 @@ impl SoftCpu {
         let last = if chained == 0 {
             block
         } else {
-            let last_key = (engine.ctx.block_start_va, limits, mode);
-            let last_hash = block_key_hash(last_key.0, mode);
+            let last_key = (engine.ctx.block_start_va, limits, mode, regime_key);
+            let last_hash = block_key_hash(last_key.0, mode, regime_key);
             let Some((link, last)) = self.blocks.get_hashed_link(&last_key, last_hash) else {
                 return Err(EmitError::EncodeFailed {
                     va: last_key.0,
@@ -1181,13 +1301,17 @@ impl SoftCpu {
         if self.last_exit_plain {
             self.chain_pred = this_link;
             self.chain_next_rip = self.ctx.rip;
-            if raw_exit == EXIT_REASON_CONTINUE {
+            if raw_exit == EXIT_REASON_CONTINUE
+                && exec_pages_tracked
+                && let Some(handle) = active_handle
+            {
                 self.chain_site = left_through
                     .and_then(|word| self.chain_slots.slot_at(word))
                     .map(|slot| PendingChainSite {
                         slot,
                         simd: launch_simd,
                         mode,
+                        handle,
                     });
             }
         }

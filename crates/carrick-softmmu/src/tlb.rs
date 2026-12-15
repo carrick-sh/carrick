@@ -1450,9 +1450,10 @@ impl SoftTlb {
 
     /// Flush all non-global (`G == 0`) entries across all planes while keeping
     /// global (`G == 1`) entries for the active tag (`MOV CR3` with
-    /// `CR4.PCIDE == 0 && CR4.PGE == 1`). Also drops non-active pooled regimes
-    /// and advances `global_flush_generation` so non-global links drop.
-    pub fn flush_non_global(&mut self) {
+    /// `CR4.PCIDE == 0 && CR4.PGE == 1`), optionally updating the active slot's
+    /// regime key in place so surviving global entries remain reachable under
+    /// the new `CR3` root.
+    pub fn flush_non_global_for_regime(&mut self, new_regime: Option<SoftTlbRegimeKey>) {
         let keep_tag = self.active_regime_tag;
         for p in 0..3 {
             for idx in 0..SOFT_TLB_ENTRIES {
@@ -1471,11 +1472,37 @@ impl SoftTlb {
                 *slot = None;
             }
         }
+        if let Some(key) = new_regime {
+            let lru = self.next_regime_lru();
+            if let Some(slot) = self
+                .regime_slots
+                .iter_mut()
+                .find(|s| s.is_some_and(|e| e.tag == keep_tag))
+            {
+                if let Some(entry) = slot {
+                    entry.key = key;
+                    entry.last_used = lru;
+                }
+            } else {
+                self.regime_slots[0] = Some(SoftTlbRegimeSlot {
+                    key,
+                    tag: keep_tag,
+                    last_used: lru,
+                });
+            }
+            self.active_regime = Some(key);
+        }
         self.pending_va_len = 0;
         self.pending_va_overflow = false;
         self.stats.full_flushes += 1;
         self.flush_generation = self.flush_generation.wrapping_add(1);
         self.global_flush_generation = self.global_flush_generation.wrapping_add(1);
+    }
+
+    /// Flush all non-global (`G == 0`) entries across all planes while keeping
+    /// global (`G == 1`) entries for the active tag.
+    pub fn flush_non_global(&mut self) {
+        self.flush_non_global_for_regime(None);
     }
 
     /// Flush all entries in `read`, `write`, and `exec` (`mov cr3` semantics

@@ -173,18 +173,28 @@ pub fn translate_with_frame<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
 ) -> Result<(*mut u8, AuthenticatedGpa), SoftPageFault> {
-    let mut access = admit(ctx, mem, va)?;
-    walk_with_frame(&mut access, mem, va, kind)
+    translate_with_frame_and_shift(ctx, mem, va, kind).map(|(ptr, frame, _)| (ptr, frame))
 }
 
-fn walk_with_frame<M: SoftMmuMemory>(
-    access: &mut HostAccess<'_>,
+pub(crate) fn translate_with_frame_and_shift<M: SoftMmuMemory>(
+    ctx: &mut SoftCpuContext,
     mem: &mut M,
     va: u64,
     kind: SoftAccessKind,
-) -> Result<(*mut u8, AuthenticatedGpa), SoftPageFault> {
+) -> Result<(*mut u8, AuthenticatedGpa, u8), SoftPageFault> {
+    let mut access = admit(ctx, mem, va)?;
     let mode = access.access_mode();
-    walk_with_frame_mode(access, mem, va, kind, mode)
+    walk_with_frame_mode(&mut access, mem, va, kind, mode)
+}
+
+const fn leaf_shift_from_bytes(leaf_size_bytes: u64) -> u8 {
+    if leaf_size_bytes >= (1 << 30) {
+        30
+    } else if leaf_size_bytes >= (1 << 21) {
+        21
+    } else {
+        12
+    }
 }
 
 fn walk_with_frame_mode<M: SoftMmuMemory>(
@@ -193,14 +203,18 @@ fn walk_with_frame_mode<M: SoftMmuMemory>(
     va: u64,
     kind: SoftAccessKind,
     mode: CpuAccessMode,
-) -> Result<(*mut u8, AuthenticatedGpa), SoftPageFault> {
+) -> Result<(*mut u8, AuthenticatedGpa, u8), SoftPageFault> {
     let ctx = access.context_mut();
     let root = ctx.root_gpa().ok_or(SoftPageFault::new(va, 0))?;
     match ctx
         .walker
         .walk_and_fill(mem, &mut ctx.tlb, root, GuestVa::new(va), kind, mode)
     {
-        Ok(WalkOutcome::Ram(resolved)) => Ok((resolved.host_addr as *mut u8, resolved.frame_gpa)),
+        Ok(WalkOutcome::Ram(resolved)) => Ok((
+            resolved.host_addr as *mut u8,
+            resolved.frame_gpa,
+            leaf_shift_from_bytes(resolved.leaf.size),
+        )),
         Err(SoftTranslationError::CpuException(SoftCpuException::PageFault(info))) => {
             Err(SoftPageFault::from_info(info))
         }
@@ -343,7 +357,7 @@ fn probe_or_walk_mode<M: SoftMmuMemory>(
     {
         return Ok(host_addr as *mut u8);
     }
-    walk_with_frame_mode(access, mem, va, kind, mode).map(|(ptr, _)| ptr)
+    walk_with_frame_mode(access, mem, va, kind, mode).map(|(ptr, _, _)| ptr)
 }
 
 fn probe_or_walk_target_mode<M: SoftMmuMemory>(
@@ -569,7 +583,7 @@ fn walk_span_mode<M: SoftMmuMemory>(
             {
                 walk_with_frame_mode(&mut access, mem, cur, kind, mode)
                     .ok()
-                    .map(|(_, frame)| frame)
+                    .map(|(_, frame, _)| frame)
             } else {
                 None
             };
@@ -648,5 +662,5 @@ pub(crate) fn code_page_tlb_matches_running<M: SoftMmuMemory>(
         SoftAccessKind::Execute,
         mode,
     )
-    .is_ok_and(|(ptr, frame)| frame == page.frame && ptr as usize == page.host_page.raw())
+    .is_ok_and(|(ptr, frame, _)| frame == page.frame && ptr as usize == page.host_page.raw())
 }

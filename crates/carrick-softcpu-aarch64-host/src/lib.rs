@@ -151,11 +151,13 @@ pub struct HostBlockRunner {
     inline_memory: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     chain_blocks: bool,
-    /// Separate `[el1][simd]` target table banks: EL0 (`[0]`) and EL1 (`[1]`)
-    /// stay independent so `SVC`/`ERET` drops zero chain links (`link_drops{mode} == 0`),
-    /// and scalar (`[0]`) vs SIMD (`[1]`) blocks keep their distinct host stack layouts.
+    /// Lazily allocated `[regime_slot][el1][simd]` target table banks: up to 4
+    /// pooled translation regimes (ASIDs, #4038) × EL0/EL1 (`SVC`/`ERET` drops
+    /// zero links) × scalar/SIMD. Each regime slot is allocated only when used.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    links: [[SoftA64TargetTable; 2]; 2],
+    links: [Option<Box<[[SoftA64TargetTable; 2]; 2]>>; 4],
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    active_slot: usize,
     /// The engine frame region: the frame is its last element, so everything
     /// below it is headroom for host signal frames.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -191,9 +193,8 @@ impl HostBlockRunner {
                     != Some(std::ffi::OsStr::new("0")),
             chain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CHAIN").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
-            links: core::array::from_fn(|_| {
-                core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL))
-            }),
+            links: [const { None }; 4],
+            active_slot: 0,
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
         })
     }
@@ -287,12 +288,38 @@ impl ExecuteBlock for HostBlockRunner {
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn select_chain_slot(&mut self, slot: usize) {
+        if slot < self.links.len() {
+            self.active_slot = slot;
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+    fn unlink_slot(&mut self, slot: usize) -> bool {
+        let Some(el_banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        let mut removed = false;
+        for simd_banks in el_banks.iter_mut() {
+            for bank in simd_banks.iter_mut() {
+                removed |= bank.unlink_all(&SOFT_A64_TARGET_SEAL) > 0;
+            }
+        }
+        removed
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn link_block(&mut self, resident: &Arc<ResidentBlock<HostCode>>) -> bool {
         let (_, code) = resident.prepared();
         if let Some((pc, entry)) = code.linked
             && let Some(entry) = core::num::NonZeroU64::new(entry as u64)
         {
-            let bank = &mut self.links[usize::from(resident.is_el1())][usize::from(code.simd)];
+            let slot_banks = self.links[self.active_slot].get_or_insert_with(|| {
+                Box::new(core::array::from_fn(|_| {
+                    core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL))
+                }))
+            });
+            let bank = &mut slot_banks[usize::from(resident.is_el1())][usize::from(code.simd)];
             let index = frame::chain_slot(pc.0);
             if bank
                 .owner_at(&SOFT_A64_TARGET_SEAL, index)
@@ -315,15 +342,16 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
         let mut removed = false;
-        for el_banks in &mut self.links {
-            for bank in el_banks {
-                let cleared = match frame {
-                    None => bank.unlink_all(&SOFT_A64_TARGET_SEAL),
-                    Some(target) => {
-                        bank.unlink_where(&SOFT_A64_TARGET_SEAL, |owner| owner.frame() == target)
-                    }
-                };
-                removed |= cleared > 0;
+        for slot_banks in self.links.iter_mut().flatten() {
+            for el_banks in slot_banks.iter_mut() {
+                for bank in el_banks.iter_mut() {
+                    let cleared = match frame {
+                        None => bank.unlink_all(&SOFT_A64_TARGET_SEAL),
+                        Some(target) => bank
+                            .unlink_where(&SOFT_A64_TARGET_SEAL, |owner| owner.frame() == target),
+                    };
+                    removed |= cleared > 0;
+                }
             }
         }
         removed
@@ -423,10 +451,15 @@ impl HostBlockRunner {
         budget: Option<ChainBudget<'_>>,
     ) -> ChainExit<HostCode> {
         let top = self.region.len() - 1;
+        let el1 = cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El1;
+        let slot_banks = self.links[self.active_slot].get_or_insert_with(|| {
+            Box::new(core::array::from_fn(|_| {
+                core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL))
+            }))
+        });
+        let bank = &slot_banks[usize::from(el1)][usize::from(code.simd)];
         self.region[top].load_from_for(cpu, code.simd);
         let slots = &mut self.region[top].slots;
-        let el1 = cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El1;
-        let bank = &self.links[usize::from(el1)][usize::from(code.simd)];
         let mut remaining = 0;
         if let Some(budget) = &budget {
             slots[frame::CHAIN_LAST as usize / 8] = u64::MAX;

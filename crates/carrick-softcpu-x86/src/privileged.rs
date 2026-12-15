@@ -321,18 +321,21 @@ fn emulate_mov_to_cr(
                 (1u64 << max_phy) - 1
             };
             ctx.walker.set_max_phy_addr(max_phy);
-            let clean = if (ctx.cr4 & CR4_PCIDE) != 0 {
-                val & !(1 << 63)
-            } else {
-                val
-            };
+            let pcide = (ctx.cr4 & CR4_PCIDE) != 0;
+            let pge = (ctx.cr4 & CR4_PGE) != 0;
+            let no_flush = pcide && (val & (1 << 63)) != 0;
+            let clean = if pcide { val & !(1 << 63) } else { val };
             if (clean & !phy_limit) != 0 {
                 return Err(X86Exception::general_protection(va, 0));
             }
             ctx.cr3 = clean;
-            // `SoftTlb` has no PCID/ASID tag yet: flush unconditionally on every CR3 write
-            // so `CR4.PCIDE=1` + `CR3[63]` (NOFLUSH) cannot leak translations across roots.
-            ctx.flush_tlb();
+            if pcide {
+                ctx.select_tlb_regime(no_flush, pge);
+            } else if pge {
+                ctx.flush_tlb_non_global();
+            } else {
+                ctx.flush_tlb();
+            }
         }
         4 => {
             if (val & CR4_UNSUPPORTED_MASK) != 0 {

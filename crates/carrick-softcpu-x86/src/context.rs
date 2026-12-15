@@ -606,6 +606,11 @@ pub struct SoftCpuContext {
     pub(crate) lapic_mmio_size: u8,
     /// Unique, non-reusable identity of this context instance (#3863).
     identity: ContextIdentity,
+    /// Regimes invalidated or LRU-evicted by `MOV CR3` with `CR4.PCIDE == 1`
+    /// awaiting consumption by [`crate::cpu::SoftCpu`] (#4038).
+    pending_regime_invalidations:
+        [Option<(carrick_softmmu::SoftTlbRegimeKey, carrick_softmmu::slow_path::LinkDropCause)>; 8],
+    pending_regime_invalidations_len: u8,
 }
 
 const _: () = {
@@ -806,6 +811,8 @@ impl SoftCpuContext {
             lapic_mmio_offset: 0,
             lapic_mmio_size: 0,
             identity,
+            pending_regime_invalidations: [None; 8],
+            pending_regime_invalidations_len: 0,
         };
         ctx.walker
             .set_nxe((ctx.msrs.efer() & crate::msr::EFER_NXE) != 0);
@@ -834,9 +841,89 @@ impl SoftCpuContext {
         self.identity
     }
 
+    /// Active translation regime `(cr3_root_gpa, pcid)` for multi-regime
+    /// `SoftTlb` and `RegimeChainState` pooling (#4038).
+    #[must_use]
+    pub const fn current_regime_key(&self) -> carrick_softmmu::SoftTlbRegimeKey {
+        const CR4_PCIDE: u64 = 1 << 17;
+        let pcid = if (self.cr4 & CR4_PCIDE) != 0 {
+            (self.cr3 & 0xfff) as u16
+        } else {
+            0
+        };
+        carrick_softmmu::SoftTlbRegimeKey {
+            root_gpa: self.cr3 & 0x000f_ffff_ffff_f000,
+            pcid,
+        }
+    }
+
+    fn queue_regime_invalidation(
+        &mut self,
+        regime: carrick_softmmu::SoftTlbRegimeKey,
+        cause: carrick_softmmu::slow_path::LinkDropCause,
+    ) {
+        let len = usize::from(self.pending_regime_invalidations_len);
+        if len < self.pending_regime_invalidations.len() {
+            self.pending_regime_invalidations[len] = Some((regime, cause));
+            self.pending_regime_invalidations_len = (len + 1) as u8;
+        } else {
+            // Queue full: fail closed via full TLB flush so no stale chain survives.
+            self.flush_tlb();
+        }
+    }
+
+    pub(crate) fn drain_pending_regime_invalidations(
+        &mut self,
+    ) -> (
+        [Option<(
+            carrick_softmmu::SoftTlbRegimeKey,
+            carrick_softmmu::slow_path::LinkDropCause,
+        )>; 8],
+        usize,
+    ) {
+        let len = usize::from(self.pending_regime_invalidations_len);
+        let out = self.pending_regime_invalidations;
+        self.pending_regime_invalidations = [None; 8];
+        self.pending_regime_invalidations_len = 0;
+        (out, len)
+    }
+
+    /// `mov cr3` with `CR4.PCIDE == 1`: select or switch PCID inside
+    /// [`SoftTlb`], flushing only the target PCID on `no_flush == false` and
+    /// keeping up to 4 pooled PCIDs warm on `no_flush == true` (#4038).
+    pub(crate) fn select_tlb_regime(&mut self, no_flush: bool, pge: bool) {
+        let key = self.current_regime_key();
+        let outcome = self.tlb.select_regime(key, no_flush, pge);
+        self.sync_tlb_tag_bits();
+        if let Some(evicted) = outcome.evicted_regime {
+            let cause = if evicted.pcid == key.pcid {
+                carrick_softmmu::slow_path::LinkDropCause::Tlb
+            } else {
+                carrick_softmmu::slow_path::LinkDropCause::Identity
+            };
+            self.queue_regime_invalidation(evicted, cause);
+        }
+        if outcome.flushed_target {
+            self.queue_regime_invalidation(key, carrick_softmmu::slow_path::LinkDropCause::Tlb);
+        }
+    }
+
+    /// `mov cr3` with `CR4.PCIDE == 0 && CR4.PGE == 1`: flush non-global
+    /// entries while preserving global (`G == 1`) translations.
+    pub(crate) fn flush_tlb_non_global(&mut self) {
+        let key = self.current_regime_key();
+        self.tlb.flush_non_global_for_regime(Some(key));
+        self.pending_regime_invalidations = [None; 8];
+        self.pending_regime_invalidations_len = 0;
+        self.sync_tlb_tag_bits();
+    }
+
     /// `mov cr3`-style local flush of this CPU's whole TLB.
     pub fn flush_tlb(&mut self) {
         self.tlb.flush_all();
+        self.pending_regime_invalidations = [None; 8];
+        self.pending_regime_invalidations_len = 0;
+        self.sync_tlb_tag_bits();
     }
 
     /// `invlpg`-style local eviction of one 4 KiB linear page in this CPU's TLB.
@@ -1479,7 +1566,7 @@ impl SoftCpuContext {
 
     #[inline]
     pub fn sync_tlb_tag_bits(&mut self) {
-        self.tlb_tag_bits = SoftTlb::mode_tag_bits(self.access_mode());
+        self.tlb_tag_bits = self.tlb.active_tag_bits(self.access_mode());
     }
 
     #[inline]

@@ -95,6 +95,55 @@ impl Stage1Registers {
             mair: cpu.el1.mair.0,
         }
     }
+
+    /// Current architectural ASID (Arm ARM D13.2.120 / D13.2.131-132):
+    /// `TCR_EL1.A1` (bit 22) selects TTBR1 vs TTBR0, and `TCR_EL1.AS` (bit 36)
+    /// selects 16-bit vs 8-bit ASID width.
+    pub(crate) const fn asid(&self) -> u16 {
+        const TCR_A1: u64 = 1 << 22;
+        const TCR_AS: u64 = 1 << 36;
+        let ttbr = if (self.tcr & TCR_A1) != 0 {
+            self.ttbrs[1]
+        } else {
+            self.ttbrs[0]
+        };
+        let raw = (ttbr >> 48) as u16;
+        if (self.tcr & TCR_AS) != 0 {
+            raw
+        } else {
+            raw & 0xff
+        }
+    }
+}
+
+/// Convert an AArch64 4 KiB-granule translation leaf level to its shift in bits
+/// (`L1 = 30` for 1 GiB, `L2 = 21` for 2 MiB, `L3 = 12` for 4 KiB).
+pub(crate) const fn leaf_shift(level: Aarch64Level) -> u8 {
+    match level {
+        Aarch64Level::L1 => 30,
+        Aarch64Level::L2 => 21,
+        Aarch64Level::L3 | Aarch64Level::L0 => 12,
+    }
+}
+
+/// Decode the target virtual address from a single-VA `TLBI` register operand
+/// (`TLBI VAE1*`, `TLBI VAAE1*`, `TLBI VALE1*`, `TLBI VAALE1*`).
+///
+/// Arm ARM D5.10.2: bits `[43:0]` hold `VA[55:12]`. Sign-extending bit 55
+/// into `[63:56]` yields the canonical 64-bit TTBR0 (`0x0000_...`) or TTBR1
+/// (`0xffff_...`) page base.
+pub(crate) const fn decode_tlbi_va(operand: u64) -> GuestVa {
+    let va_56 = (operand & 0x0000_0fff_ffff_ffff) << 12;
+    let canonical = (((va_56 as i64) << 8) >> 8) as u64;
+    GuestVa::new(canonical)
+}
+
+/// Decode the target ASID from a `TLBI` register operand (`bits [63:48]`),
+/// masked to 8 bits when `TCR_EL1.AS == 0` (Arm ARM D5.10.2).
+pub(crate) const fn decode_tlbi_asid(operand: u64, tcr: u64) -> u16 {
+    const TCR_AS: u64 = 1 << 36;
+    let raw = (operand >> 48) as u16;
+    if (tcr & TCR_AS) != 0 { raw } else { raw & 0xff }
 }
 
 /// Permission inputs outside the stage-1 system registers.
