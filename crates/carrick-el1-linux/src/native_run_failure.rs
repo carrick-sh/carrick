@@ -67,3 +67,452 @@ fn test_terminal_failure(binding: ExecutionBinding, cause: NativeRunFailureCause
         site: cause.site(),
     })
 }
+
+#[cfg(all(not(target_os = "none"), test))]
+mod tests {
+    use super::*;
+    use crate::native_process_runtime::{
+        NativeFailure, NativeProcessError, NativeServiceQuarantine as Q,
+    };
+    use carrick_core_abi::{
+        EntryMmKey, EntryTaskKey, EntryThreadGeneration, NativeRunFailure, SnapshotGeneration,
+    };
+    use carrick_sched_core::object_wait::ObjectWaitError as ParkError;
+
+    const ALL_PARK_ERRORS: [ParkError; 5] = [
+        ParkError::Busy,
+        ParkError::Stale,
+        ParkError::Changed,
+        ParkError::Occupied,
+        ParkError::Exhausted,
+    ];
+
+    fn expected_quarantine_text(quarantine: Q) -> &'static str {
+        match quarantine {
+            Q::HandoffAuthentication => "native process quarantined: HandoffAuthentication",
+            Q::MemberWaitInstalled => "native process quarantined: MemberWaitInstalled",
+            Q::ClaimOverflow => "native process quarantined: ClaimOverflow",
+            Q::ClosedGateNoExitRow => "native process quarantined: ClosedGateNoExitRow",
+            Q::DuplicateNoticeQueue => "native process quarantined: DuplicateNoticeQueue",
+            Q::DuplicateNoticeCleanup => "native process quarantined: DuplicateNoticeCleanup",
+            Q::RetainedServiceMissing => "native process quarantined: RetainedServiceMissing",
+            Q::RetainedServiceUnexpectedResume => {
+                "native process quarantined: RetainedServiceUnexpectedResume"
+            }
+            Q::RetainedSignalWaitMissing => "native process quarantined: RetainedSignalWaitMissing",
+            Q::RetainedLifecycleMissing => "native process quarantined: RetainedLifecycleMissing",
+            Q::RetainedHostCustody => "native process quarantined: RetainedHostCustody",
+            Q::RetainedLifecycleOutcome => "native process quarantined: RetainedLifecycleOutcome",
+            Q::AdapterOperationTake => "native process quarantined: AdapterOperationTake",
+            Q::AdapterOperationRestore => "native process quarantined: AdapterOperationRestore",
+            Q::HostCompletionQueue => "native process quarantined: HostCompletionQueue",
+            Q::ServiceParkRefused(ParkError::Busy) => {
+                "native process quarantined: ServiceParkRefused(Busy)"
+            }
+            Q::ServiceParkRefused(ParkError::Stale) => {
+                "native process quarantined: ServiceParkRefused(Stale)"
+            }
+            Q::ServiceParkRefused(ParkError::Changed) => {
+                "native process quarantined: ServiceParkRefused(Changed)"
+            }
+            Q::ServiceParkRefused(ParkError::Occupied) => {
+                "native process quarantined: ServiceParkRefused(Occupied)"
+            }
+            Q::ServiceParkRefused(ParkError::Exhausted) => {
+                "native process quarantined: ServiceParkRefused(Exhausted)"
+            }
+            Q::NoticeParkRefused(ParkError::Busy) => {
+                "native process quarantined: NoticeParkRefused(Busy)"
+            }
+            Q::NoticeParkRefused(ParkError::Stale) => {
+                "native process quarantined: NoticeParkRefused(Stale)"
+            }
+            Q::NoticeParkRefused(ParkError::Changed) => {
+                "native process quarantined: NoticeParkRefused(Changed)"
+            }
+            Q::NoticeParkRefused(ParkError::Occupied) => {
+                "native process quarantined: NoticeParkRefused(Occupied)"
+            }
+            Q::NoticeParkRefused(ParkError::Exhausted) => {
+                "native process quarantined: NoticeParkRefused(Exhausted)"
+            }
+            Q::ParkResultMissing => "native process quarantined: ParkResultMissing",
+            Q::RetainOperation => "native process quarantined: RetainOperation",
+            Q::RequeueRefused => "native process quarantined: RequeueRefused",
+            Q::ReleaseRefused => "native process quarantined: ReleaseRefused",
+            Q::HandoffReceipt => "native process quarantined: HandoffReceipt",
+            Q::ExecPayloadOwnerWait => "native process quarantined: ExecPayloadOwnerWait",
+            Q::HostFileOwnerWait => "native process quarantined: HostFileOwnerWait",
+            Q::RetryExecStageOperation => "native process quarantined: RetryExecStageOperation",
+            Q::MissingOperation => "native process quarantined: MissingOperation",
+            Q::IpcOperationToken => "native process quarantined: IpcOperationToken",
+            Q::IpcOperationBinding => "native process quarantined: IpcOperationBinding",
+            Q::IpcOperationUnpin => "native process quarantined: IpcOperationUnpin",
+            Q::IpcOperationRelease => "native process quarantined: IpcOperationRelease",
+            Q::IpcProgressOverflow => "native process quarantined: IpcProgressOverflow",
+            Q::ClosingStatusMissing => "native process quarantined: ClosingStatusMissing",
+            Q::ClosingHostCustody => "native process quarantined: ClosingHostCustody",
+            Q::ClosingLifecycleOutcome => "native process quarantined: ClosingLifecycleOutcome",
+            Q::ExecAdoptServiceParked => "native exec adopt under a service park",
+            Q::TerminalServiceParked => "native terminal retire under a service park",
+            Q::ServiceBindBusy => "native process quarantined: ServiceBindBusy",
+            Q::ServiceCancelBusy => "native process quarantined: ServiceCancelBusy",
+            Q::ServiceBirthReadBusy => "native process quarantined: ServiceBirthReadBusy",
+            Q::ServiceBirthProbeBusy => "native process quarantined: ServiceBirthProbeBusy",
+            Q::OwnerWaitPublishBusy => "native process quarantined: OwnerWaitPublishBusy",
+            Q::ServicePublishBusy => "native process quarantined: ServicePublishBusy",
+            Q::NoticePublishBusy => "native process quarantined: NoticePublishBusy",
+            Q::NoticePublishDuplicate => "native process quarantined: NoticePublishDuplicate",
+            Q::SignalWaitAdapter => "native process quarantined: SignalWaitAdapter",
+            Q::RetainedServiceControl => "native process quarantined: RetainedServiceControl",
+            Q::NoticeAbortBusy => "native process quarantined: NoticeAbortBusy",
+            Q::NoticeConsumeBusy => "native process quarantined: NoticeConsumeBusy",
+            Q::ParkCancelBusy => "native process quarantined: ParkCancelBusy",
+            Q::ParkReadyBusy => "native process quarantined: ParkReadyBusy",
+            Q::ParkConsumeBusy => "native process quarantined: ParkConsumeBusy",
+            Q::OwnerWaitFinishBusy => "native process quarantined: OwnerWaitFinishBusy",
+            Q::WaitCompletionBusy => "native process quarantined: WaitCompletionBusy",
+            Q::ServiceRecordRebindBusy => "native process quarantined: ServiceRecordRebindBusy",
+            Q::ReturnWorkHandoff => "native process quarantined: ReturnWorkHandoff",
+            Q::SignalReturnWork => "native process quarantined: SignalReturnWork",
+            Q::SignalDeferralOutcome => "native process quarantined: SignalDeferralOutcome",
+            Q::AdapterOperationIdentity => "native process quarantined: AdapterOperationIdentity",
+            Q::ServiceOutcome => "native process quarantined: ServiceOutcome",
+            Q::OwnerWaitParkRefused => "native process quarantined: OwnerWaitParkRefused",
+            Q::OwedForkAbortUnnamedContention => {
+                "native process quarantined: OwedForkAbortUnnamedContention"
+            }
+            Q::ExecAdoption => "native process quarantined: ExecAdoption",
+            Q::WaitRecordMissing => "native process quarantined: WaitRecordMissing",
+            Q::WaitHandoffStart => "native process quarantined: WaitHandoffStart",
+            Q::WaitEnqueue => "native process quarantined: WaitEnqueue",
+            Q::WaitHandoffReceipt => "native process quarantined: WaitHandoffReceipt",
+            Q::AdapterResultOperationTake => {
+                "native process quarantined: AdapterResultOperationTake"
+            }
+            Q::CompletionRequestMismatch => "native process quarantined: CompletionRequestMismatch",
+            Q::FaultReplyCancellation => "native process quarantined: FaultReplyCancellation",
+            Q::ThreadStockReply => "native process quarantined: ThreadStockReply",
+            Q::RelativeFutexReply => "native process quarantined: RelativeFutexReply",
+            Q::ClockReplyDecode => "native process quarantined: ClockReplyDecode",
+            Q::ClockReplyVariant => "native process quarantined: ClockReplyVariant",
+            Q::ClockOperationResult => "native process quarantined: ClockOperationResult",
+            Q::UnexpectedWaitResult => "native process quarantined: UnexpectedWaitResult",
+            Q::CarrierContinuation => "native process quarantined: CarrierContinuation",
+            Q::CarrierWorkRefused => "native process quarantined: CarrierWorkRefused",
+            Q::EntropyReplyMissing => "native process quarantined: EntropyReplyMissing",
+            Q::UnexpectedBackingFault => "native process quarantined: UnexpectedBackingFault",
+            Q::UnexpectedFailureResult => "native process quarantined: UnexpectedFailureResult",
+            Q::CrossingSupplied => "native process quarantined: CrossingSupplied",
+            Q::HostFileReplyMissing => "native process quarantined: HostFileReplyMissing",
+            Q::ExceptionSupplied => "native process quarantined: ExceptionSupplied",
+            Q::ExecSupplied => "native process quarantined: ExecSupplied",
+            Q::ExecPreparedConsumed => "native process quarantined: ExecPreparedConsumed",
+            Q::UnexpectedExecPrepared => "native process quarantined: UnexpectedExecPrepared",
+            Q::ExecCancelled => "native process quarantined: ExecCancelled",
+            Q::CompletionLifecycleOutcome => {
+                "native process quarantined: CompletionLifecycleOutcome"
+            }
+            Q::UserWriteMmCore => "native process quarantined: UserWriteMmCore",
+            Q::BirthControlResetUnclaim => "native process quarantined: BirthControlResetUnclaim",
+            Q::BirthAffinityUnclaim => "native process quarantined: BirthAffinityUnclaim",
+            Q::BirthVisibleTidUnclaim => "native process quarantined: BirthVisibleTidUnclaim",
+            Q::BirthRecordUnclaim => "native process quarantined: BirthRecordUnclaim",
+            Q::ForkPublicationAbort => "native process quarantined: ForkPublicationAbort",
+            Q::BirthReservationRelease => "native process quarantined: BirthReservationRelease",
+            Q::BirthMmSettle => "native process quarantined: BirthMmSettle",
+            Q::ChildGraphLookup => "native process quarantined: ChildGraphLookup",
+            Q::ChildRegistryRegistration => "native process quarantined: ChildRegistryRegistration",
+            Q::ChildNativeOwnership => "native process quarantined: ChildNativeOwnership",
+            Q::ChildRequeue => "native process quarantined: ChildRequeue",
+            Q::SignalCompletionRoute => "native process quarantined: SignalCompletionRoute",
+            Q::ForkLoanScrub => "native process quarantined: ForkLoanScrub",
+            Q::ForkLoanAbort => "native process quarantined: ForkLoanAbort",
+            Q::ExecPredecessorMm => "native process quarantined: ExecPredecessorMm",
+            Q::ExecSuccessorMm => "native process quarantined: ExecSuccessorMm",
+            Q::ExecPredecessorSpace => "native process quarantined: ExecPredecessorSpace",
+            Q::ExecSuccessorSpace => "native process quarantined: ExecSuccessorSpace",
+            Q::ExecPredecessorGrant => "native process quarantined: ExecPredecessorGrant",
+            Q::ExecIdleRoot => "native process quarantined: ExecIdleRoot",
+            Q::ExecSuccessorGrant => "native process quarantined: ExecSuccessorGrant",
+            Q::ExecPortal => "native process quarantined: ExecPortal",
+            Q::ExecRetiredSpaceDrain => "native process quarantined: ExecRetiredSpaceDrain",
+            Q::ForkPublishCore => "native process quarantined: ForkPublishCore",
+            Q::ForkInvalidRootAbort => "native process quarantined: ForkInvalidRootAbort",
+            Q::ForkReserveAbort => "native process quarantined: ForkReserveAbort",
+            Q::ForkAbortScrub => "native process quarantined: ForkAbortScrub",
+            Q::ForkAbortLoan => "native process quarantined: ForkAbortLoan",
+            Q::ForkSettleCustody => "native process quarantined: ForkSettleCustody",
+        }
+    }
+
+    fn all_service_quarantines() -> std::vec::Vec<Q> {
+        let mut variants = std::vec![
+            Q::HandoffAuthentication,
+            Q::MemberWaitInstalled,
+            Q::ClaimOverflow,
+            Q::ClosedGateNoExitRow,
+            Q::DuplicateNoticeQueue,
+            Q::DuplicateNoticeCleanup,
+            Q::RetainedServiceMissing,
+            Q::RetainedServiceUnexpectedResume,
+            Q::RetainedSignalWaitMissing,
+            Q::RetainedLifecycleMissing,
+            Q::RetainedHostCustody,
+            Q::RetainedLifecycleOutcome,
+            Q::AdapterOperationTake,
+            Q::AdapterOperationRestore,
+            Q::HostCompletionQueue,
+            Q::ParkResultMissing,
+            Q::RetainOperation,
+            Q::RequeueRefused,
+            Q::ReleaseRefused,
+            Q::HandoffReceipt,
+            Q::ExecPayloadOwnerWait,
+            Q::HostFileOwnerWait,
+            Q::RetryExecStageOperation,
+            Q::MissingOperation,
+            Q::IpcOperationToken,
+            Q::IpcOperationBinding,
+            Q::IpcOperationUnpin,
+            Q::IpcOperationRelease,
+            Q::IpcProgressOverflow,
+            Q::ClosingStatusMissing,
+            Q::ClosingHostCustody,
+            Q::ClosingLifecycleOutcome,
+            Q::ExecAdoptServiceParked,
+            Q::TerminalServiceParked,
+            Q::ServiceBindBusy,
+            Q::ServiceCancelBusy,
+            Q::ServiceBirthReadBusy,
+            Q::ServiceBirthProbeBusy,
+            Q::OwnerWaitPublishBusy,
+            Q::ServicePublishBusy,
+            Q::NoticePublishBusy,
+            Q::NoticePublishDuplicate,
+            Q::SignalWaitAdapter,
+            Q::RetainedServiceControl,
+            Q::NoticeAbortBusy,
+            Q::NoticeConsumeBusy,
+            Q::ParkCancelBusy,
+            Q::ParkReadyBusy,
+            Q::ParkConsumeBusy,
+            Q::OwnerWaitFinishBusy,
+            Q::WaitCompletionBusy,
+            Q::ServiceRecordRebindBusy,
+            Q::ReturnWorkHandoff,
+            Q::SignalReturnWork,
+            Q::SignalDeferralOutcome,
+            Q::AdapterOperationIdentity,
+            Q::ServiceOutcome,
+            Q::OwnerWaitParkRefused,
+            Q::OwedForkAbortUnnamedContention,
+            Q::ExecAdoption,
+            Q::WaitRecordMissing,
+            Q::WaitHandoffStart,
+            Q::WaitEnqueue,
+            Q::WaitHandoffReceipt,
+            Q::AdapterResultOperationTake,
+            Q::CompletionRequestMismatch,
+            Q::FaultReplyCancellation,
+            Q::ThreadStockReply,
+            Q::RelativeFutexReply,
+            Q::ClockReplyDecode,
+            Q::ClockReplyVariant,
+            Q::ClockOperationResult,
+            Q::UnexpectedWaitResult,
+            Q::CarrierContinuation,
+            Q::CarrierWorkRefused,
+            Q::EntropyReplyMissing,
+            Q::UnexpectedBackingFault,
+            Q::UnexpectedFailureResult,
+            Q::CrossingSupplied,
+            Q::HostFileReplyMissing,
+            Q::ExceptionSupplied,
+            Q::ExecSupplied,
+            Q::ExecPreparedConsumed,
+            Q::UnexpectedExecPrepared,
+            Q::ExecCancelled,
+            Q::CompletionLifecycleOutcome,
+            Q::UserWriteMmCore,
+            Q::BirthControlResetUnclaim,
+            Q::BirthAffinityUnclaim,
+            Q::BirthVisibleTidUnclaim,
+            Q::BirthRecordUnclaim,
+            Q::ForkPublicationAbort,
+            Q::BirthReservationRelease,
+            Q::BirthMmSettle,
+            Q::ChildGraphLookup,
+            Q::ChildRegistryRegistration,
+            Q::ChildNativeOwnership,
+            Q::ChildRequeue,
+            Q::SignalCompletionRoute,
+            Q::ForkLoanScrub,
+            Q::ForkLoanAbort,
+            Q::ExecPredecessorMm,
+            Q::ExecSuccessorMm,
+            Q::ExecPredecessorSpace,
+            Q::ExecSuccessorSpace,
+            Q::ExecPredecessorGrant,
+            Q::ExecIdleRoot,
+            Q::ExecSuccessorGrant,
+            Q::ExecPortal,
+            Q::ExecRetiredSpaceDrain,
+            Q::ForkPublishCore,
+            Q::ForkInvalidRootAbort,
+            Q::ForkReserveAbort,
+            Q::ForkAbortScrub,
+            Q::ForkAbortLoan,
+            Q::ForkSettleCustody,
+        ];
+        for err in ALL_PARK_ERRORS {
+            variants.push(Q::ServiceParkRefused(err));
+            variants.push(Q::NoticeParkRefused(err));
+        }
+        variants
+    }
+
+    #[test]
+    fn service_quarantine_run_failure_reason_names_each_variant_and_round_trips() {
+        let binding = ExecutionBinding {
+            task: EntryTaskKey::from_raw(41),
+            generation: SnapshotGeneration::from_raw(11),
+            mm: EntryMmKey::from_raw(301),
+            thread_generation: EntryThreadGeneration::from_raw(101),
+        };
+        let mut seen_reasons = std::collections::BTreeSet::new();
+        let mut seen_texts = std::collections::BTreeSet::new();
+
+        // Bare Quarantined stays distinct from every ServiceQuarantined variant.
+        let bare = NativeFailure::Quarantined.run_failure_reason();
+        assert_eq!(bare, NativeRunFailureReason::NativeQuarantined);
+        assert_eq!(bare.as_str(), "native process quarantined");
+        assert_eq!(NativeFailure::Quarantined.errno(), -5);
+        assert_eq!(
+            native_process_error_from_run_failure(bare),
+            NativeProcessError::Quarantined
+        );
+        seen_reasons.insert(bare as u64);
+        seen_texts.insert(bare.as_str());
+
+        for quarantine in all_service_quarantines() {
+            let failure = NativeFailure::ServiceQuarantined(quarantine);
+            let reason = failure.run_failure_reason();
+            let expected = expected_quarantine_text(quarantine);
+            assert_ne!(
+                reason,
+                NativeRunFailureReason::NativeQuarantined,
+                "{quarantine:?} must not collapse into generic NativeQuarantined"
+            );
+            assert_eq!(
+                reason.as_str(),
+                expected,
+                "{quarantine:?} display text mismatch"
+            );
+            assert!(
+                seen_reasons.insert(reason as u64),
+                "duplicate NativeRunFailureReason discriminant {} for {quarantine:?}",
+                reason as u64
+            );
+            assert!(
+                seen_texts.insert(reason.as_str()),
+                "duplicate display text {:?} for {quarantine:?}",
+                reason.as_str()
+            );
+            assert_eq!(
+                failure.errno(),
+                -5,
+                "diagnostics split must not change errno for {quarantine:?}"
+            );
+            let record = NativeRunFailure::new(binding, reason.at_caller());
+            let decoded = record
+                .cause_for(binding)
+                .expect("encoded service quarantine reason must decode");
+            assert_eq!(decoded.reason, reason);
+            let rendered = std::format!("{decoded}");
+            let expected_prefix = std::format!("{expected} at ");
+            assert!(
+                rendered.starts_with(&expected_prefix),
+                "wire report {rendered:?} must start with {expected_prefix:?}"
+            );
+            assert_eq!(
+                native_process_error_from_run_failure(reason),
+                NativeProcessError::ServiceQuarantined(quarantine),
+                "reverse mapping must recover exact variant for {quarantine:?}"
+            );
+        }
+        assert_eq!(seen_reasons.len(), 1 + 126);
+        assert_eq!(seen_texts.len(), 1 + 126);
+    }
+
+    #[test]
+    fn non_quarantine_run_failure_reasons_keep_their_existing_mapping_and_text() {
+        for (failure, expected_reason, expected_text, expected_errno, expected_error) in [
+            (
+                NativeFailure::Invalid,
+                NativeRunFailureReason::NativeInvalid,
+                "native process invalid",
+                -22,
+                NativeProcessError::Invalid,
+            ),
+            (
+                NativeFailure::Stale,
+                NativeRunFailureReason::NativeStale,
+                "native process stale",
+                -22,
+                NativeProcessError::Stale,
+            ),
+            (
+                NativeFailure::Exhausted,
+                NativeRunFailureReason::NativeExhausted,
+                "native process exhausted",
+                -11,
+                NativeProcessError::Exhausted,
+            ),
+            (
+                NativeFailure::NoMemory,
+                NativeRunFailureReason::NativeNoMemory,
+                "native process out of memory",
+                -12,
+                NativeProcessError::NoMemory,
+            ),
+            (
+                NativeFailure::Fault,
+                NativeRunFailureReason::NativeFault,
+                "native process fault",
+                -14,
+                NativeProcessError::Fault,
+            ),
+            (
+                NativeFailure::Unsupported,
+                NativeRunFailureReason::NativeUnsupported,
+                "native process unsupported",
+                -38,
+                NativeProcessError::Unsupported,
+            ),
+            (
+                NativeFailure::NoChild,
+                NativeRunFailureReason::NativeNoChild,
+                "native process no child",
+                -10,
+                NativeProcessError::NoChild,
+            ),
+            (
+                NativeFailure::GroupExitCustody,
+                NativeRunFailureReason::X86GroupExitCustody,
+                "x86 group exit custody",
+                -38,
+                NativeProcessError::GroupExitCustody,
+            ),
+        ] {
+            let reason = failure.run_failure_reason();
+            assert_eq!(reason, expected_reason);
+            assert_eq!(reason.as_str(), expected_text);
+            assert_eq!(failure.errno(), expected_errno);
+            assert_eq!(
+                native_process_error_from_run_failure(reason),
+                expected_error
+            );
+        }
+    }
+}
