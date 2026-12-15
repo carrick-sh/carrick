@@ -125,6 +125,11 @@ mod host_pool_exports {
         /// Raw status received from the executor's published owned exit.
         #[cfg(feature = "carrier-pool-test-control")]
         pub published_owned_exit_status: Option<i32>,
+        /// `ExecutorPoolEvent::SettledRunnable` settlements recorded by the
+        /// production executor pool during this run (host fairness preemptions
+        /// and yields on the loaded carrier lane).
+        #[cfg(feature = "carrier-pool-test-control")]
+        pub settled_runnable_count: usize,
         pub physical: Arc<carrick_x86_cpl0_host::cpl0_boot::ProductionCpuFactory<M, Mem>>,
         pub fault_record: Option<carrick_x86::FaultDoorbellRecord>,
         /// An executor that died after the guest's exit was already the run's
@@ -1380,8 +1385,21 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
         Ok(())
     };
     drop(pump_wake);
-    let shutdown = pool
-        .shutdown()
+    let shutdown_report = pool.shutdown();
+    #[cfg(feature = "carrier-pool-test-control")]
+    let settled_runnable_count = shutdown_report.as_ref().map_or(0, |report| {
+        report
+            .events()
+            .iter()
+            .filter(|receipt| {
+                matches!(
+                    receipt.event,
+                    executor::ExecutorPoolEvent::SettledRunnable { .. }
+                )
+            })
+            .count()
+    });
+    let shutdown = shutdown_report
         .map(|_| ())
         .map_err(|error| error.to_string());
     // #2799 / #2826: `pool.shutdown()` joined every worker on every outcome,
@@ -1524,6 +1542,8 @@ fn run_prepared_cpl0_pool_with_debug<C: carrick_x86_cpl0_host::cpl0_boot::Produc
     Ok(PreparedCpl0PoolOutcome {
         #[cfg(feature = "carrier-pool-test-control")]
         published_owned_exit_status,
+        #[cfg(feature = "carrier-pool-test-control")]
+        settled_runnable_count,
         run: RunResult {
             exit_code,
             terminating_signal,
