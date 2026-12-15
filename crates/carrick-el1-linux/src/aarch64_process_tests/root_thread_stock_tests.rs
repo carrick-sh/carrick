@@ -71,6 +71,10 @@ fn arm_root_live_clones_grow_the_ring_stock_past_its_page() {
     use carrick_el1_abi::Lifecycle;
     let fixture = slot_root();
     assert!(!fixture.page.ring_stocked());
+    // The host ledger's activity, bound as a carrier binds it on a host page.
+    let activity = Box::leak(Box::new(carrick_el1_abi::ThreadLedgerActivity::new()));
+    // SAFETY: the leaked activity outlives every record naming the page.
+    unsafe { fixture.page.bind_host_activity(activity) };
     let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
     let mut service = fixture.process_service().with_words(words);
     let mut cpu = crate::sched::FakeCpu::default();
@@ -87,6 +91,11 @@ fn arm_root_live_clones_grow_the_ring_stock_past_its_page() {
         "the stock linked a segment past the page's own entries"
     );
     assert_eq!(fixture.page.live(), 1 + LIVE_CLONES as u32);
+    assert_eq!(
+        activity.pending(),
+        0,
+        "ring births announced to a host ledger that never settles them"
+    );
     let mut unique = tids.clone();
     unique.sort_unstable();
     unique.dedup();
