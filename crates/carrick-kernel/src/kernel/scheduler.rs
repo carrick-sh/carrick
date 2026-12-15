@@ -4108,7 +4108,9 @@ impl Scheduler {
         if self.queue.len() == 0 {
             let mut preemption = self.preemption.lock();
             for res in preemption.residencies.values_mut() {
-                res.reasons.remove(PreemptionReasons::FAIRNESS);
+                if zone_queued_on_cpu(res.cpu) == 0 {
+                    res.reasons.remove(PreemptionReasons::FAIRNESS);
+                }
             }
         }
         Ok(())
@@ -4657,6 +4659,10 @@ impl Scheduler {
             &self.preemption_condvar,
         );
     }
+}
+
+fn zone_queued_on_cpu(cpu: GuestCpuId) -> usize {
+    crate::el1_zone::zone().map_or(0, |zone| zone.queued_on_cpu(cpu.as_u32()))
 }
 
 pub(super) fn recompute_demand_state(
@@ -5946,6 +5952,10 @@ impl Scheduler {
         let preemption = self.preemption.lock();
         preemption.has_pending_preemptions()
             || (self.queue.len() > 0 && self.executors.has_running())
+            || preemption
+                .residencies
+                .values()
+                .any(|res| zone_queued_on_cpu(res.cpu) > 0)
     }
 
     pub fn snapshot_count(&self) -> u64 {
@@ -5961,9 +5971,10 @@ impl Scheduler {
         if !running.thread().affinity().is_allowed(running.guest_cpu()) {
             return true;
         }
+        let demand = self.queue.len() + zone_queued_on_cpu(running.guest_cpu());
         self.preemption
             .lock()
-            .should_preempt(&running.binding, self.queue.len())
+            .should_preempt(&running.binding, demand)
     }
 
     /// Snapshot the active residency of an executor for diagnostics.
@@ -6116,7 +6127,7 @@ impl Scheduler {
     }
 
     pub fn note_syscall_boundary(&self, running: &RunnableThread) {
-        if self.queue.len() == 0 {
+        if self.queue.len() == 0 && zone_queued_on_cpu(running.guest_cpu()) == 0 {
             let mut preemption = self.preemption.lock();
             if let Some(res) = preemption.residencies.get_mut(&running.binding.executor()) {
                 res.reasons.remove(PreemptionReasons::FAIRNESS);
