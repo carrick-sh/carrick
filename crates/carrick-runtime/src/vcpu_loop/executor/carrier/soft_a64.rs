@@ -665,6 +665,18 @@ struct PendingIpcOwnerPhysical {
 
 pub use super::CarrierRunMetrics;
 
+/// #4099 diagnostics only: host loads and zone-wait resumes of futex frames,
+/// in order, for the stall report.
+static FUTEX_FRAME_TRAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn trail_futex_frame(line: String) {
+    if let Ok(mut trail) = FUTEX_FRAME_TRAIL.lock()
+        && trail.len() < 48
+    {
+        trail.push(line);
+    }
+}
+
 /// One soft A64 task's binding: its ARM load identity, its Kernel thread,
 /// and the forward it keeps while parked.
 pub(crate) struct SoftA64TaskBinding {
@@ -846,6 +858,18 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
             )));
         }
         self.load.validate_state(state)?;
+        if let GuestCpuState::Aarch64V1(cpu) = &state.cpu
+            && cpu.gprs[8] == 98
+        {
+            trail_futex_frame(format!(
+                "load tid={} pc={:#x} x0={:#x} zone_parked={} continuation={}",
+                self.thread.tid.raw(),
+                cpu.pc,
+                cpu.gprs[0],
+                self.zone_parked.load(Ordering::Acquire),
+                cpu.syscall_continuation.is_some(),
+            ));
+        }
         // The slot is published under this binding's own thread: two
         // threads of one address space are two tasks to EL1's scheduler.
         let thread = Arc::clone(self.fresh_context()?.thread());
@@ -1721,6 +1745,14 @@ impl SoftA64ExitService {
                 at_syscall,
             } => {
                 self.tally_zone_wait_resume(record, value, &resumed)?;
+                trail_futex_frame(format!(
+                    "zone-resume tid={} record={} value={value:?} disposition={disposition:?} at_syscall={at_syscall} pc={:#x} x8={} x0={:#x}",
+                    binding.thread.tid.raw(),
+                    record.id.raw(),
+                    resumed.pc,
+                    resumed.gprs[8],
+                    resumed.gprs[0],
+                ));
                 // A record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is
                 // re-executing the syscall with its original `x0..x5`
                 // arguments, never taking a wake return value in `x0`.
@@ -3902,7 +3934,13 @@ fn stalled(
         root.execution_diagnostic(),
         root.control_slot().zone_record(),
         root_read_wait_evidence(root),
-        resumes,
+        format!(
+            "{resumes}\nfutex frame trail: {:#?}",
+            FUTEX_FRAME_TRAIL
+                .lock()
+                .map(|trail| trail.clone())
+                .unwrap_or_default()
+        ),
         scheduler
             .kernel()
             .degraded_snapshot(std::time::Instant::now() + std::time::Duration::from_millis(200)),
