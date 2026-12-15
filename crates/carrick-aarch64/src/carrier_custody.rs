@@ -1467,33 +1467,10 @@ fn covering_snapshot(
 /// carrier retains that mapping.
 pub unsafe trait HostBackedRecords: CarrierCustodyBrand {}
 
-impl<B: HostBackedRecords> CarrierVmLedger<B> {
-    /// The retained record, wholly inside the EL1 dynamic metadata aperture,
-    /// that covers `[address, address + len)`: its host base, IPA base and
-    /// length. Dynamic metadata is identity-mapped, so the kernel VA is the
-    /// IPA.
-    pub fn retained_dynamic_metadata(
-        &self,
-        address: carrick_guest_arch::KernelVa,
-        len: usize,
-    ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
-        use carrick_el1_abi::{EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE};
-        let snapshot = covering_snapshot(&self.state.lock(), address.raw(), len)?;
-        if snapshot.ipa < EL1_DYNAMIC_METADATA_BASE
-            || snapshot.ipa.checked_add(snapshot.len as u64)?
-                > EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE
-        {
-            return None;
-        }
-        let host = core::ptr::NonNull::new(snapshot.host_addr as *mut u8)?;
-        Some((host, snapshot.ipa, snapshot.len))
-    }
-}
-
 // SAFETY: `HostBackedRecords` promises every mapped record's host span backs
 // exactly its IPA range while the carrier retains it. `frame_host` answers
-// only a span one such record covers, and `lifecycle_window` only a whole
-// record inside the dynamic metadata aperture.
+// only a span one such record covers, and `retained_metadata` only a whole
+// record inside the dynamic metadata aperture, identity-mapped.
 unsafe impl<B: HostBackedRecords> ForkFrameVenue for CarrierVmLedger<B> {
     fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<core::ptr::NonNull<u8>> {
         let address = frame.raw();
@@ -1502,21 +1479,31 @@ unsafe impl<B: HostBackedRecords> ForkFrameVenue for CarrierVmLedger<B> {
         core::ptr::NonNull::new(snapshot.host_addr.checked_add(offset)? as *mut u8)
     }
 
-    fn lifecycle_window(
+    /// A record wholly inside the EL1 dynamic metadata aperture. Dynamic
+    /// metadata is identity-mapped, so the kernel VA is the IPA.
+    fn retained_metadata(
         &self,
-        life: carrick_el1_abi::ForkLifecycleLoan,
-    ) -> Option<carrick_hal::fork_stock::LifecycleWindow> {
-        if carrick_el1_abi::ForkLifecycleLoan::new(life.page, life.controls)? != life {
+        address: carrick_guest_arch::KernelVa,
+        len: usize,
+    ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
+        let snapshot = covering_snapshot(&self.state.lock(), address.raw(), len)?;
+        if !el1_dynamic_metadata_holds(snapshot.ipa, snapshot.len) {
             return None;
         }
-        let (host, base, len) = self.retained_dynamic_metadata(
-            life.page,
-            core::mem::size_of::<carrick_el1_abi::ThreadLifecyclePage>(),
-        )?;
-        // SAFETY: `HostBackedRecords` licenses the record's whole host span,
-        // which backs the identity-mapped kernel VAs `base..base + len`.
-        Some(unsafe { carrick_hal::fork_stock::LifecycleWindow::new(host, base, len as u64) })
+        let host = core::ptr::NonNull::new(snapshot.host_addr as *mut u8)?;
+        Some((host, snapshot.ipa, snapshot.len))
     }
+}
+
+/// Whether `[base, base + len)` lies wholly inside the EL1 dynamic metadata
+/// aperture: the one bound every ARM frame venue puts on retained metadata.
+pub fn el1_dynamic_metadata_holds(base: u64, len: usize) -> bool {
+    use carrick_el1_abi::{EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE};
+    base >= EL1_DYNAMIC_METADATA_BASE
+        && u64::try_from(len)
+            .ok()
+            .and_then(|len| base.checked_add(len))
+            .is_some_and(|end| end <= EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE)
 }
 
 /// The carrier could not prove a destroyed VM's physical grants settled.

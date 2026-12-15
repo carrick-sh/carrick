@@ -4,14 +4,14 @@
 //! host bytes back a complete guest-physical frame (to read a quarantined
 //! table, prove it cold, or clear it), and which retained window holds a
 //! lifecycle loan (to prove a record cold or clear it). [`ForkFrameVenue`] is
-//! that one port. A carrier implements only the lookup; the table hygiene
-//! built on it ([`physical_ptr`], [`clear_tables`], [`tables_clean`]) is one
-//! implementation for every carrier.
+//! that one port. A carrier implements only the two lookups; the hygiene
+//! built on them ([`physical_ptr`], [`clear_tables`], [`tables_clean`],
+//! [`lifecycle_window`]) is one implementation for every carrier.
 
 use core::ptr::NonNull;
 
 use carrick_el1_abi::ForkLifecycleLoan;
-use carrick_guest_arch::{FrameGpa, RootGpa};
+use carrick_guest_arch::{FrameGpa, KernelVa, RootGpa};
 
 use super::{ForkStockServiceError, LifecycleWindow};
 
@@ -19,23 +19,46 @@ use super::{ForkStockServiceError, LifecycleWindow};
 const TABLE_FRAME_BYTES: usize = 4096;
 
 /// A carrier memory owner's answer to the fork stock's host-memory questions.
+/// Only lookups: every policy above them (alignment, all-or-nothing clears,
+/// loan validation) is the neutral code in this module.
 ///
 /// # Safety
 ///
 /// A pointer [`Self::frame_host`] returns must be valid for reads and writes
 /// of `len` bytes for as long as the carrier retains the mapping that covers
 /// the frame, and it must back exactly guest-physical `frame..frame + len`.
-/// A window [`Self::lifecycle_window`] returns must satisfy
-/// [`LifecycleWindow::new`]'s contract for the same lifetime.
+/// A span [`Self::retained_metadata`] returns must satisfy
+/// [`LifecycleWindow::new`]'s contract for the same lifetime: its host bytes
+/// back exactly kernel VAs `base..base + len`.
 pub unsafe trait ForkFrameVenue {
     /// The host address backing guest-physical `[frame, frame + len)`, when
     /// one retained mapping covers all of it. `None` for a span that is not
     /// wholly inside one retained mapping.
     fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<NonNull<u8>>;
 
-    /// The retained window holding `life`'s lifecycle record, when the loan
-    /// is well formed and its record lies in the carrier's retained metadata.
-    fn lifecycle_window(&self, life: ForkLifecycleLoan) -> Option<LifecycleWindow>;
+    /// The whole retained metadata mapping that covers kernel
+    /// `[address, address + len)` and lies inside the carrier's dynamic
+    /// metadata aperture: its host base, kernel VA base and length.
+    fn retained_metadata(&self, address: KernelVa, len: usize)
+    -> Option<(NonNull<u8>, u64, usize)>;
+}
+
+/// The retained window holding `life`'s lifecycle record: only a well-formed
+/// loan, and only inside one retained metadata mapping.
+pub fn lifecycle_window(
+    venue: &(impl ForkFrameVenue + ?Sized),
+    life: ForkLifecycleLoan,
+) -> Option<LifecycleWindow> {
+    if ForkLifecycleLoan::new(life.page, life.controls)? != life {
+        return None;
+    }
+    let (host, base, len) = venue.retained_metadata(
+        life.page,
+        core::mem::size_of::<carrick_el1_abi::ThreadLifecyclePage>(),
+    )?;
+    // SAFETY: `ForkFrameVenue` licenses the whole retained mapping, which
+    // backs kernel VAs `base..base + len`.
+    Some(unsafe { LifecycleWindow::new(host, base, len as u64) })
 }
 
 /// Resolve a complete, aligned physical object of type `T` at `frame`. Never
