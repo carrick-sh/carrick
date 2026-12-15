@@ -11465,6 +11465,313 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4141, the EL1-wake doorbell boundary: a ring `clone` or EL1 wake on
+        /// a host-loaded slot queues a native member onto that slot (`queued_own`)
+        /// and rings the slot's `pending_host_work` doorbell without arming the
+        /// slot's virtual timer (`deliver_wake_effects`). Settling that host
+        /// boundary (`settle_el1_boundary` -> `deliver_boundary_wakes`) must
+        /// trigger a demand recompute so the running host-loaded residency gets
+        /// a fairness deadline at once.
+        #[test]
+        fn an_el1_wake_doorbell_boundary_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::OwedPasses;
+            const MM: u64 = 0x4141_2000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+
+            let (kernel, root) = bootstrap(14_143);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 43);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+
+            // EL1 queues a native member onto slot 0 and rings the slot's
+            // host-work doorbell (as `clone` / `deliver_wake_effects` does).
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_43,
+                    serial: 41_430,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            assert!(
+                zone.requeue_preempted(slot, member, &OwedPasses::new())
+                    .is_queued()
+            );
+            carrick_el1_abi::mark_pending_host_work(0);
+
+            let publisher =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    let _ = crate::el1_delegation::settle_el1_boundary(0, &kernel);
+                });
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "the EL1-queued member waits on live slot 0's zone queue"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "settling the EL1 wake doorbell must arm fairness demand on the leader's CPU"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
+        /// #4141, the stopped-slot load edge: `Scheduler::take` runs before
+        /// `publish_stopped_zone_slot` binds the slot's CPU (`drive_and_publish`)
+        /// and clears any prior EL1 slice timer (`reset_slot`). When the slot
+        /// already holds queued work (or `drive_and_publish` drains a held record
+        /// onto it), `publish_stopped_zone_slot` must raise a demand recompute so
+        /// the newly loaded residency gets a fairness deadline.
+        #[test]
+        fn a_stopped_slot_load_with_zone_queued_work_is_fairness_demand_on_its_cpu() {
+            use crate::dispatch::carrier_loop::{
+                StoppedSlotBackend, StoppedSlotLoad, ZoneSlotDriver, publish_stopped_zone_slot,
+            };
+            use carrick_sched_core::OwedPasses;
+
+            struct NoopStoppedBackend;
+            impl StoppedSlotBackend for NoopStoppedBackend {
+                type Error = &'static str;
+                fn reschedule_target(&mut self) -> Result<u64, Self::Error> {
+                    Ok(1)
+                }
+                fn prepare_driver(
+                    &mut self,
+                    _slot: carrick_el1_abi::SlotId,
+                    _driver: ZoneSlotDriver,
+                ) -> Result<(), Self::Error> {
+                    Ok(())
+                }
+            }
+
+            const MM: u64 = 0x4141_3000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            // Slot 0 holds a queued native member while unbound (`bound_cpu = None`).
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, None, 0, &OwedPasses::new());
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_44,
+                    serial: 41_440,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            assert!(
+                zone.requeue_preempted(slot, member, &OwedPasses::new())
+                    .is_queued()
+            );
+
+            let (kernel, root) = bootstrap(14_144);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 44);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            let publisher =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            let running = crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    scheduler.make_runnable(root.thread().key()).unwrap();
+                    let running = scheduler.take(&executor).unwrap();
+                    assert!(
+                        !scheduler.has_deadline(executor.id()),
+                        "before publish_stopped_zone_slot binds CPU 0, slot 0 is unbound"
+                    );
+                    publish_stopped_zone_slot(
+                        StoppedSlotLoad {
+                            slot,
+                            driver: ZoneSlotDriver::new(std::num::NonZeroU64::new(1).unwrap()),
+                            mm: crate::kernel::MmId::from_raw_u64(MM).unwrap(),
+                            serial: root.thread().key().serial,
+                            bound_cpu: Some(GuestCpuId::new(0)),
+                            affinity: carrick_sched_core::AffinitySource::UNBOUND,
+                        },
+                        &mut NoopStoppedBackend,
+                    )
+                    .unwrap();
+                    running
+                })
+            });
+            assert_eq!(zone.slot(slot).bound_cpu(), Some(0));
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "reset_slot keeps the queued member on slot 0"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "loading a host thread onto a slot with zone-queued work must arm fairness demand"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
+        /// #4141, the affinity-unhold edge: a native member held because its
+        /// affinity excluded CPU 0 becomes eligible after `sched_setaffinity`,
+        /// and `el1_zone::probe_held_completions` places it directly onto live
+        /// slot 0 without passing through `deliver_placement`. That placement
+        /// must raise a demand recompute for CPU 0's host-loaded residency.
+        #[test]
+        fn an_affinity_unhold_onto_a_live_slot_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::OwedPasses;
+            const MM: u64 = 0x4141_4000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            zone.enter_guest(slot);
+
+            // Park a native member whose affinity excludes CPU 0, expire its
+            // timer onto the host handback route, and place it: it lands Held.
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_45,
+                    serial: 41_450,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1 << 1,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            let seq = zone.next_seq(member);
+            {
+                let guard = zone
+                    .lock(
+                        carrick_sched_core::ZoneTables::bucket_of(MM, 0x4800),
+                        &crate::el1_zone::HostLockWait,
+                    )
+                    .unwrap();
+                zone.arm_timer_result(slot, member, seq, carrick_guest_arch::NativeReturnWord(0))
+                    .unwrap();
+                zone.enqueue(&guard, member, seq, MM, 0x4800, u32::MAX, 0)
+                    .unwrap();
+            }
+            zone.set_deadline(member, 100);
+            zone.publish_park(member, seq);
+            zone.leave_guest(slot, &crate::el1_zone::HostLockWait, &OwedPasses::new());
+            assert!(zone.take_foreign_timer(slot).unwrap().native);
+            assert!(zone.reset_slot(slot));
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            zone.enter_guest(slot);
+            crate::el1_zone::with_test_zone(zone, || {
+                crate::el1_zone::expire_native_timers(
+                    zone,
+                    carrick_sched_core::CounterTick::new(100),
+                );
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                0,
+                "excluded affinity keeps the member held off slot 0"
+            );
+
+            let (kernel, root) = bootstrap(14_145);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 45);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+
+            // Now allow CPU 0 and pay affinity probe debt via the production entry.
+            zone.record(member).set_affinity(1 << 0);
+            let publisher =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    crate::el1_zone::probe_held_completions();
+                });
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "probe_held_completions placed the member onto live slot 0"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "unholding a ring member onto CPU 0's live slot must arm fairness demand"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
         /// #4026 review P0-1, the zone control claim: a control wake inside
         /// the seat handoff window claims the parked record for the host and
         /// latches Ready, but the thread is not claimable until its
