@@ -18,6 +18,28 @@ use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 ///
 /// Loader and guest writes use the same `SoftStage2` mutation path. A mutable
 /// borrow for dispatch excludes all external writes and extent edits.
+///
+/// Pinned inline RAM loans borrow `SoftMemory` and are neither `Copy` nor
+/// `Clone`, so safe code cannot unmap or drop the backing while a loan exists:
+///
+/// ```compile_fail
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// let loan = mem.inline_ram_page(frame, true).unwrap();
+/// mem.unmap_frame(frame).unwrap();
+/// drop(mem);
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// let _ = lease.install_pinned_4k(va, loan);
+/// ```
 pub struct SoftMemory {
     stage2: SoftStage2,
 }

@@ -1247,4 +1247,58 @@ mod layout_pin_tests {
             SoftTlbEntry::INVALID
         );
     }
+
+    /// Leak-safety witness (#4098 Astra P0-2): forgetting a populated
+    /// `InlineReadLease` or `InlineWriteLease` (`core::mem::forget`) skips
+    /// `Drop`, so re-acquiring a fresh lease from the same storage must clear
+    /// all residual entries before returning.
+    #[test]
+    fn forgotten_inline_read_and_write_leases_clear_stale_entries_on_reacquire() {
+        let va = GuestVa::new(0x4000);
+
+        let mut read_storage = InlineReadTlbStorage::new();
+        let read_index = {
+            let buf = alloc::boxed::Box::new([0x11u8; PAGE_SIZE_4K_USIZE]);
+            let mut lease = read_storage.lease();
+            let i = lease
+                .install_read_page_4k(va, InlineReadPage::new(&buf))
+                .expect("install read page");
+            assert!(lease.view().entry(i).is_valid());
+            core::mem::forget(lease);
+            i
+        };
+        let fresh_read = read_storage.lease();
+        assert!(
+            fresh_read.is_empty(),
+            "re-acquiring InlineReadLease after mem::forget must clear occupied list"
+        );
+        assert_eq!(
+            fresh_read.view().entry(read_index),
+            SoftTlbEntry::INVALID,
+            "re-acquiring InlineReadLease after mem::forget must invalidate stale entry"
+        );
+        drop(fresh_read);
+
+        let mut write_storage = InlineWriteTlbStorage::new();
+        let write_index = {
+            let mut buf = alloc::boxed::Box::new([0x22u8; PAGE_SIZE_4K_USIZE]);
+            let mut lease = write_storage.lease();
+            let i = lease
+                .install_write_page_4k(va, InlineWritePage::new(&mut buf))
+                .expect("install write page");
+            assert!(lease.view().entry(i).is_valid());
+            core::mem::forget(lease);
+            i
+        };
+        let fresh_write = write_storage.lease();
+        assert!(
+            fresh_write.is_empty(),
+            "re-acquiring InlineWriteLease after mem::forget must clear occupied list"
+        );
+        assert_eq!(
+            fresh_write.view().entry(write_index),
+            SoftTlbEntry::INVALID,
+            "re-acquiring InlineWriteLease after mem::forget must invalidate stale entry"
+        );
+    }
 }
