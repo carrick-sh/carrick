@@ -7306,17 +7306,21 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
     let mut code = vec![0x90u8; 0xc0];
     // Phase 1
     let mut p = 0usize;
+    // +0x00: mov cr3, r9 (4B, enter PCID 1 first)
+    // +0x04: mov [rdi + 0x100], rdx (7B, pre-warm ALIAS_RW_VA in PCID 1's SoftTlb.write!)
+    // +0x0b: mov cr3, r9 (4B, loop start); call WORK_VA (5B -> next +0x14)
     let p1 = [
-        0x48u8, 0x89, 0x97, 0x00, 0x01, 0x00, 0x00, 0x41, 0x0f, 0x22, 0xd9, 0xe8,
+        0x41u8, 0x0f, 0x22, 0xd9, 0x48, 0x89, 0x97, 0x00, 0x01, 0x00, 0x00, 0x41, 0x0f, 0x22, 0xd9,
+        0xe8,
     ];
     code[p..p + p1.len()].copy_from_slice(&p1);
     p += p1.len();
-    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x10)) as u32).to_le_bytes());
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x14)) as u32).to_le_bytes());
     p += 4;
     let p1b = [0x49u8, 0x89, 0xc3, 0x41, 0x0f, 0x22, 0xda, 0xe8];
     code[p..p + p1b.len()].copy_from_slice(&p1b);
     p += p1b.len();
-    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x1c)) as u32).to_le_bytes());
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x20)) as u32).to_le_bytes());
     p += 4;
     let p1c = [
         0x49u8, 0x89, 0xc4, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
@@ -7324,7 +7328,7 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
     code[p..p + p1c.len()].copy_from_slice(&p1c);
     p += p1c.len();
     code[p..p + 4]
-        .copy_from_slice(&(((CODE_VA + 0x07).wrapping_sub(CODE_VA + 0x2b)) as u32).to_le_bytes());
+        .copy_from_slice(&(((CODE_VA + 0x0b).wrapping_sub(CODE_VA + 0x2f)) as u32).to_le_bytes());
     p += 4;
     code[p..p + 2].copy_from_slice(&[0xe6, 0x80]);
 
@@ -7452,7 +7456,7 @@ fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
     // Re-warm BOTH PCID 1 and PCID 2 at TAG_SMC so both pooled slots hold live links to WORK_VA.
     {
         let ctx = machine.context_mut();
-        ctx.rip = CODE_VA + 0x07;
+        ctx.rip = CODE_VA + 0x0b;
         ctx.gpr[reg::RCX] = 0;
         ctx.gpr[reg::R8] = 4;
     }
