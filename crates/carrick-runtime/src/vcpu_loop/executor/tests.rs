@@ -11245,7 +11245,13 @@ fn abi_born_sibling(kernel: &Arc<Kernel>, parent: &KernelContext) -> KernelConte
 /// First-entry adoption script: receives the executor's `before_publish`.
 #[cfg(test)]
 type BirthAdoptionScript = Arc<
-    dyn Fn(ThreadKey, &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> + Send + Sync,
+    dyn Fn(
+            ThreadKey,
+            &carrick_el1_abi::ThreadCtx,
+            &mut dyn FnMut() -> Result<(), String>,
+        ) -> Result<(), String>
+        + Send
+        + Sync,
 >;
 
 #[cfg(test)]
@@ -11271,11 +11277,11 @@ fn abi_born_sibling_adopting(
             &self,
             context: &KernelContext,
             _reservation: ThreadBirthAdoptionReservation,
-            _frame: &carrick_el1_abi::ThreadCtx,
+            frame: &carrick_el1_abi::ThreadCtx,
             before_publish: &mut dyn FnMut() -> Result<(), String>,
         ) -> Result<(), String> {
             match &self.1 {
-                Some(script) => script(context.thread().key(), before_publish),
+                Some(script) => script(context.thread().key(), frame, before_publish),
                 None => Err("execution lane has no born-thread adoption binding".into()),
             }
         }
@@ -11571,7 +11577,7 @@ fn first_entry_order(
     let published = Arc::new(AtomicBool::new(false));
     let script: BirthAdoptionScript = {
         let published = Arc::clone(&published);
-        Arc::new(move |key, before_publish| {
+        Arc::new(move |key, _frame, before_publish| {
             super::super::thread_adoption::publish_after_retirement(key, before_publish, || {
                 published.store(true, Ordering::SeqCst);
                 Ok(())
@@ -11656,6 +11662,130 @@ fn first_entry_order(
     );
     let verdict = observed.lock().verdict();
     (verdict, published.load(Ordering::SeqCst))
+}
+
+/// #4099: a birth EL1 ran in the ring parks in a futex wait (its saved
+/// context is after the `SVC`, `x0` still the futex word's address). The
+/// wake hands it to the host (`ZoneTables::wake`, so its claim becomes
+/// `FirstEntryHost`), and the executor's first-entry adoption
+/// (`probe_zone_runnable` → `adopt_born_record`) starts the thread. The
+/// first entry must start with the wait ended: `x0` is the wake's result,
+/// never the futex word's address the call was made with.
+#[test]
+fn serial_host_first_entry_of_a_woken_ring_birth_returns_its_wake() {
+    // An asymmetric address: a write of any other word is visible.
+    const GATE: u64 = 0x0000_7f5a_0042_4000;
+    // The `futex_waitv` index the wake returns: nonzero, so a resume that
+    // wrote a constant zero is visible too.
+    const WAKE_INDEX: u32 = 5;
+    let (kernel, root) = bootstrap(19_950);
+    root.thread().set_affinity(CpuAffinity::all(1));
+    let frames = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64, u64)>::new()));
+    let script: BirthAdoptionScript = {
+        let frames = Arc::clone(&frames);
+        Arc::new(move |key, frame, before_publish| {
+            frames.lock().push((frame.pc, frame.x[8], frame.x[0]));
+            super::super::thread_adoption::publish_after_retirement(key, before_publish, || Ok(()))
+                .map_err(|error| error.to_string())
+        })
+    };
+    let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+    let key = sibling.thread().key();
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let region =
+        carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+    // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+    let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+        &*region
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let mm = sibling.shared().mm().id().raw();
+    let id = zone
+        .alloc_record(carrick_el1_abi::ThreadIdentity {
+            tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+            serial: key.serial.raw(),
+            mm,
+            file_table: sibling.resources().files().id().raw(),
+            generation: 0,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 1,
+            control_slot: 1,
+        })
+        .unwrap();
+    // The ring ran the birth into `futex(&gate, FUTEX_WAIT_PRIVATE, 0, ..)`
+    // and parked it there, the way EL1 parks a futex wait.
+    {
+        let guard = zone.futex_bucket(mm, GATE);
+        // SAFETY: the record is unpublished; this party owns its context.
+        unsafe {
+            let ctx = zone.record(id).ctx_mut();
+            ctx.native.pc = 0x4001fc;
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = GATE;
+            ctx.native.x[1] = 128;
+        }
+        let seq = zone.next_seq(id);
+        zone.enqueue(&guard, id, seq, mm, GATE, u32::MAX, WAKE_INDEX)
+            .unwrap();
+        zone.publish_park(id, seq);
+    }
+    // The gate opens: the wake takes the parked birth's host transfer.
+    let record = {
+        let guard = zone.futex_bucket(mm, GATE);
+        let mut woken = [carrick_sched_core::WakeRecord::Empty];
+        assert_eq!(zone.wake(&guard, mm, GATE, u32::MAX, 1, &mut woken), 1);
+        drop(guard);
+        let [mut woken] = woken;
+        woken
+            .take_ready(&carrick_kernel::el1_zone::HostLockWait, &|owned| {
+                carrick_sched_core::LockWait::complete_object_wake(
+                    &carrick_kernel::el1_zone::HostLockWait,
+                    owned.zone(),
+                    owned,
+                )
+            })
+            .expect("the woken birth is published to the host")
+    };
+    assert!(
+        matches!(
+            zone.record(record.id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost { .. }
+        ),
+        "a woken unadopted birth is a host first entry: {:?}",
+        zone.record(record.id).claim()
+    );
+    assert_eq!(
+        zone.record(record.id).handback(),
+        Some(carrick_el1_abi::Handback::Woken)
+    );
+    // The executor took the woken birth off its queue: it owes its adoption.
+    crate::vcpu_loop::zone::owe_adoption(record);
+    let registration = scheduler
+        .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
+        .unwrap();
+    crate::host_globals_tests::with_test_zone(zone, || {
+        super::probe_zone_runnable(
+            &scheduler,
+            zone,
+            carrick_sched_core::SlotId::new(0),
+            &registration,
+        )
+        .unwrap_or_else(|_| panic!("the first-entry probe failed"));
+    });
+    scheduler.unregister_executor(&registration).unwrap();
+    assert!(
+        zone.live(record).is_none(),
+        "the first entry retired its record"
+    );
+    assert_eq!(
+        frames.lock().as_slice(),
+        &[(0x4001fc, 98, u64::from(WAKE_INDEX))],
+        "the first entry must start after the futex call with its wake's result in x0, \
+         not the futex word's address"
+    );
 }
 
 /// #1572: retire the stopped birth before the successor is runnable, on
