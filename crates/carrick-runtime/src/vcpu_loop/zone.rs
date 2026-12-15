@@ -818,7 +818,7 @@ pub(crate) fn requeue_served_native_forward<E: ThreadedEngine>(
             parked_context(&ctx, &state, zone.record(current).identity())?
     };
     let passes = carrick_sched_core::OwedPasses::new();
-    let requeued = zone.requeue_checkpoint_head(slot, current, &passes);
+    let requeued = zone.requeue_checkpoint_tail(slot, current, &passes);
     passes.deliver(carrick_kernel::el1_zone::resched_slot);
     if !requeued.is_queued() {
         return Err(RuntimeError::Configuration(format!(
@@ -4763,5 +4763,120 @@ mod ipc_tests {
             Some(meta_token),
         )
         .unwrap();
+    }
+
+    /// #4118 P0 (Bug D, `soft_run_two_threads_epoll_pwait_resumes_ipc_custody`):
+    /// returning a served ring-owned member's host forward onto its slot must
+    /// place it at the run-queue tail behind any already-queued peer (e.g. a
+    /// preempted leader waiting to enter `epoll_pwait`), without inflating
+    /// `el1_preemptions`, while still placing it at head when the slot is empty
+    /// and refusing host-owned records.
+    #[test]
+    fn requeue_served_native_forward_places_member_at_tail_behind_preempted_peer() {
+        let zone = Box::leak(zone());
+        let slot = SlotId::new(0);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let make_identity = |tid: u64, serial: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm: 0x4118,
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let peer = zone.alloc_record(make_identity(10, 10)).unwrap();
+        let member = zone.alloc_record(make_identity(11, 11)).unwrap();
+        assert!(zone.mark_native_owned(member));
+
+        // Preempted peer is already waiting on slot 0; member is about to be
+        // requeued onto slot 0 after its host forward completes.
+        assert!(zone.requeue_preempted(slot, peer, &passes).is_queued());
+        let preemptions_before = zone
+            .counters
+            .el1_preemptions
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let mut engine = super::super::tests::CrashCaptureTestEngine::default();
+        engine.exec_support = true;
+        engine.snapshot_cpu = Some(carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+            carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                gprs: [0; 31],
+                pc: 0x4000,
+                pstate: 0,
+                trap_pc: 0,
+                trap_pstate: 0,
+                sp_el0: 0x2000,
+                elr_el1: 0,
+                spsr_el1: 0,
+                ttbr0: 0,
+                ttbr1: 0,
+                tcr: 0,
+                sctlr_el1: 0,
+                mair_el1: 0,
+                vbar_el1: 0,
+                cpacr_el1: 0,
+                cntkctl_el1: 0,
+                tpidr_el1: 0,
+                actlr_el1: 0,
+                tpidr_el0: 0,
+                tpidrro_el0: 0,
+                contextidr_el1: 0,
+                vregs: [0; 32],
+                fpsr: 0,
+                fpcr: 0,
+                pending_resume_pc: None,
+                last_syscall_nr: Some(222),
+                last_syscall_orig_x0: 0,
+                last_fault_esr: 0,
+                last_exit_class: 0,
+                is_forked_child: false,
+                syscall_continuation: Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                    sequence: 1,
+                    state: 0,
+                    trap_kind: 0,
+                    response_action: 0,
+                    flags: 0,
+                    native_nr: 222,
+                    args: [0; 6],
+                    x8: 222,
+                    resume_pc: 0x4004,
+                    spsr: 0,
+                    fp: 0x2100,
+                    lr: 0x4010,
+                    sp: 0x2000,
+                    esr: 0,
+                    return_value: 0,
+                    resume_x16: 0,
+                    resume_x17: 0,
+                }),
+                mm_generation: 0x4118,
+                asid_generation: 0x4118,
+            },
+        ));
+        requeue_served_native_forward(&mut engine, zone, slot, member, 0x2000).unwrap();
+
+        assert_eq!(
+            zone.runnable_head(slot),
+            Some(peer),
+            "served native forward must queue behind an already-waiting peer, not cut ahead of it"
+        );
+        assert_eq!(zone.slot(slot).queued(), 2);
+        assert_eq!(
+            zone.counters
+                .el1_preemptions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            preemptions_before,
+            "a served native forward is not an EL1 preemption"
+        );
+
+        // Negative: a host-owned record must still be refused.
+        let host_rec = zone.alloc_record(make_identity(12, 12)).unwrap();
+        assert!(
+            requeue_served_native_forward(&mut engine, zone, slot, host_rec, 0).is_err(),
+            "host-owned record must be refused by requeue_served_native_forward"
+        );
     }
 }
