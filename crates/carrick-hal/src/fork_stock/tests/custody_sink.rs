@@ -2108,3 +2108,320 @@ fn stage_prepared_and_settle_backing_reply_answer_only_the_exact_child_on<T: Chi
     );
     assert_eq!(ledger.borrow().leaked, Vec::<u8>::new());
 }
+
+/// Run a two-stock row on both ISAs' tag configurations, giving both stocks
+/// the same `CARRIER` and identical address layouts.
+macro_rules! on_both_isas_pair {
+    ($row:ident) => {
+        $row(Fixture::new(UntaggedRoots), Fixture::new(UntaggedRoots));
+        $row(
+            Fixture::new(AsidAllocator::with_limit_for_tests(8)),
+            Fixture::new(AsidAllocator::with_limit_for_tests(8)),
+        );
+    };
+}
+
+/// Daybreak #4137 review P0: a `BorrowedExecCommit` minted by stock A (both
+/// `RetainedChild` and `Borrowed` forms, with or without `PREDECESSOR_RETIRED`)
+/// is refused `StaleExecution` by stock B even when both stocks share the
+/// exact same `(carrier, mm, root, incarnation)`, leaving stock B's live
+/// child unquarantined and untouched.
+#[test]
+fn foreign_stock_borrowed_exec_commit_refuses_to_retire_live_child_and_changes_nothing() {
+    on_both_isas_pair!(
+        foreign_stock_borrowed_exec_commit_refuses_to_retire_live_child_and_changes_nothing_on
+    );
+}
+
+fn foreign_stock_borrowed_exec_commit_refuses_to_retire_live_child_and_changes_nothing_on<
+    T: ChildAddressTags,
+>(
+    mut a: Fixture<T>,
+    mut b: Fixture<T>,
+) {
+    use carrick_el1_abi::{ExecCommitEffects, VforkBorrower};
+
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let kept = ExecCommitEffects::COMPLETE;
+
+    // 1. RetainedChild form: stock A and stock B hold identical (carrier, mm 302, root, inc 1).
+    let (granted_a, done_a) = admit_incarnation(&mut a, 302, 1, 1);
+    a.commit(granted_a, done_a);
+    let (granted_b, done_b) = admit_incarnation(&mut b, 302, 2, 1);
+    b.commit(granted_b, done_b);
+    let live_a = child_of(granted_a, 43);
+    let live_b = child_of(granted_b, 43);
+    assert_eq!(live_a.context.root, live_b.context.root);
+    assert_eq!(done_a.child, done_b.child);
+
+    let lease_a_succ = a.lease(3);
+    let ExecCommit::Borrowed(commit_retained_a) = a
+        .stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::RetainedChild,
+            live_a,
+            successor(310),
+            page(0x90_0000),
+            lease_a_succ,
+            Vec::new(),
+        )
+        .map_err(|(error, _)| error)
+        .unwrap()
+    else {
+        panic!("RetainedChild exec must return ExecCommit::Borrowed");
+    };
+
+    // Stock B refuses stock A's RetainedChild commit both WITH and WITHOUT PREDECESSOR_RETIRED.
+    let refusals_before = b.stock.counters().retire_refusals;
+    let foreign_retired = b.stock.settle_borrowed_exec(commit_retained_a, retired);
+    if let Ok(settlement) = foreign_retired {
+        let _ = settlement.finish_drain::<()>(|| Ok(()));
+        panic!("foreign stock commit retired live child");
+    }
+    assert_eq!(
+        foreign_retired.err(),
+        Some(ForkStockServiceError::StaleExecution)
+    );
+    assert!(
+        !b.stock.is_quarantined(mm(302)),
+        "foreign stock commit quarantined stock B's live child"
+    );
+    assert_eq!(b.stock.child_owner(mm(302)), Some(done_b.child));
+    assert_eq!(b.stock.counters().retire_refusals, refusals_before + 1);
+    let mut sink_b = b.sink();
+    assert_eq!(b.reclaim(true, &mut sink_b), Ok(0));
+    assert_eq!(b.released(), []);
+
+    let foreign_kept = b.stock.settle_borrowed_exec(commit_retained_a, kept);
+    if let Ok(settlement) = foreign_kept {
+        let _ = settlement.finish_drain::<()>(|| Ok(()));
+        panic!("foreign stock commit succeeded without PREDECESSOR_RETIRED");
+    }
+    assert_eq!(
+        foreign_kept.err(),
+        Some(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(b.stock.counters().retire_refusals, refusals_before + 2);
+
+    // 2. Borrowed (vfork-loan) form: stock A and stock B hold identical (carrier, mm 303, root, inc 1).
+    let (granted_a2, done_a2) = admit_incarnation(&mut a, 303, 4, 1);
+    a.commit(granted_a2, done_a2);
+    let (granted_b2, done_b2) = admit_incarnation(&mut b, 303, 5, 1);
+    b.commit(granted_b2, done_b2);
+    let lender_a = child_of(granted_a2, 44);
+    let borrower_id = VforkBorrower::from_wire(0x8000_0005_7fff_fff3).unwrap();
+    let borrower_a = GrantExecution::new(
+        CpuId::new(1),
+        ExecutionBinding {
+            task: EntryTaskKey::from_raw(u64::from(borrower_id.task_id())),
+            ..lender_a.binding
+        },
+        lender_a.context,
+    );
+    let grant_a = a
+        .stock
+        .lend_lifecycle(lender_a, borrower_id, |_| true)
+        .unwrap();
+    let lease_a2_succ = a.lease(6);
+    let ExecCommit::Borrowed(commit_borrowed_a) = a
+        .stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::Borrowed(grant_a.id, borrower_id),
+            borrower_a,
+            successor(311),
+            page(0x91_0000),
+            lease_a2_succ,
+            Vec::new(),
+        )
+        .map_err(|(error, _)| error)
+        .unwrap()
+    else {
+        panic!("Borrowed vfork exec must return ExecCommit::Borrowed");
+    };
+
+    let foreign_borrowed = b.stock.settle_borrowed_exec(commit_borrowed_a, retired);
+    if let Ok(settlement) = foreign_borrowed {
+        let _ = settlement.finish_drain::<()>(|| Ok(()));
+        panic!("foreign stock Borrowed-form commit retired live child");
+    }
+    assert_eq!(
+        foreign_borrowed.err(),
+        Some(ForkStockServiceError::StaleExecution)
+    );
+    assert!(
+        !b.stock.is_quarantined(mm(303)),
+        "foreign stock Borrowed-form commit quarantined stock B's live child"
+    );
+
+    // Stock B's own child 302 still retires and reclaims cleanly; both stocks drain leak-free.
+    retire(&mut b.stock, live_b).unwrap();
+    assert_eq!(b.reclaim(true, &mut sink_b), Ok(1));
+    assert_eq!(
+        b.released(),
+        [(2, done_b.child, CustodyRetirement::Reclaimed)]
+    );
+    let (drained_b, _, leaked_b) = b.teardown(&mut sink_b);
+    assert_eq!(drained_b, 1);
+    assert_eq!(leaked_b, Vec::<u8>::new());
+
+    let mut sink_a = a.sink();
+    let (drained_a, _, leaked_a) = a.teardown(&mut sink_a);
+    assert_eq!(drained_a, 4);
+    assert_eq!(leaked_a, Vec::<u8>::new());
+}
+
+/// Direct witness for `ChildIncarnation::matches` stock binding: a sealed
+/// `ChildIncarnation` minted by stock A is refused by stock B's
+/// `child_custody_entry`, `child_custody_entry_mut`, `quarantine_live_child`,
+/// and `remove_live_child`, even when both stocks hold identical
+/// `(carrier, mm, root, incarnation)`.
+#[test]
+fn foreign_stock_child_incarnation_is_refused_by_child_custody_entry() {
+    on_both_isas_pair!(foreign_stock_child_incarnation_is_refused_by_child_custody_entry_on);
+}
+
+fn foreign_stock_child_incarnation_is_refused_by_child_custody_entry_on<T: ChildAddressTags>(
+    mut a: Fixture<T>,
+    mut b: Fixture<T>,
+) {
+    let (granted_a, done_a) = admit_incarnation(&mut a, 302, 1, 1);
+    a.commit(granted_a, done_a);
+    let (granted_b, done_b) = admit_incarnation(&mut b, 302, 2, 1);
+    b.commit(granted_b, done_b);
+    let root = child_of(granted_a, 43).context.root;
+    assert_eq!(root, child_of(granted_b, 43).context.root);
+    assert_eq!(done_a.child, done_b.child);
+
+    let key_a = a
+        .stock
+        .authenticate_child_owner(done_a.child, root, ChildCustodyAccess::Live)
+        .expect("stock A mints key for its own live child");
+    assert!(
+        b.stock
+            .child_custody_entry(key_a, ChildCustodyAccess::Live)
+            .is_none(),
+        "stock B accepted stock A's ChildIncarnation in Live entry"
+    );
+    assert!(
+        b.stock
+            .child_custody_entry(key_a, ChildCustodyAccess::Committed)
+            .is_none(),
+        "stock B accepted stock A's ChildIncarnation in Committed entry"
+    );
+    assert!(
+        b.stock
+            .child_custody_entry_mut(key_a, ChildCustodyAccess::Live)
+            .is_none(),
+        "stock B accepted stock A's ChildIncarnation in mutable entry"
+    );
+    assert!(
+        !b.stock.quarantine_live_child(key_a),
+        "stock B quarantined its live child using stock A's ChildIncarnation"
+    );
+    assert!(
+        b.stock.remove_live_child(key_a).is_none(),
+        "stock B removed its live child using stock A's ChildIncarnation"
+    );
+    assert!(!b.stock.is_quarantined(mm(302)));
+    assert_eq!(b.stock.child_owner(mm(302)), Some(done_b.child));
+
+    let mut sink_a = a.sink();
+    let (drained_a, _, leaked_a) = a.teardown(&mut sink_a);
+    assert_eq!(drained_a, 1);
+    assert_eq!(leaked_a, Vec::<u8>::new());
+    let mut sink_b = b.sink();
+    let (drained_b, _, leaked_b) = b.teardown(&mut sink_b);
+    assert_eq!(drained_b, 1);
+    assert_eq!(leaked_b, Vec::<u8>::new());
+}
+
+/// An `ExecPredecessorReceipt` minted by stock A (at sequence 1 for the same
+/// `(carrier, predecessor, successor, tag)`) is refused `StaleExecution` by
+/// stock B's `settle_exec_predecessor` with nothing invoked or released,
+/// leaving stock B's own predecessor pending until stock B's own receipt
+/// settles it once.
+#[test]
+fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predecessor() {
+    on_both_isas_pair!(
+        foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predecessor_on
+    );
+}
+
+fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predecessor_on<
+    T: ChildAddressTags,
+>(
+    mut a: Fixture<T>,
+    mut b: Fixture<T>,
+) {
+    let (granted_a, done_a) = admit_incarnation(&mut a, 302, 1, 1);
+    a.commit(granted_a, done_a);
+    let (granted_b, done_b) = admit_incarnation(&mut b, 302, 2, 1);
+    b.commit(granted_b, done_b);
+
+    let lease_a_succ = a.lease(3);
+    let receipt_a = a
+        .stock
+        .replace_child_for_exec(
+            child_of(granted_a, 43),
+            successor(310),
+            page(0x90_0000),
+            lease_a_succ,
+        )
+        .map_err(|(error, _)| error)
+        .unwrap();
+    let lease_b_succ = b.lease(4);
+    let receipt_b = b
+        .stock
+        .replace_child_for_exec(
+            child_of(granted_b, 43),
+            successor(310),
+            page(0x90_0000),
+            lease_b_succ,
+        )
+        .map_err(|(error, _)| error)
+        .unwrap();
+    assert_eq!(receipt_a.predecessor(), receipt_b.predecessor());
+    assert_eq!(receipt_a.successor(), receipt_b.successor());
+    assert_eq!(receipt_a.successor_tag(), receipt_b.successor_tag());
+
+    let mut sink_b = b.sink();
+    let mut cleared = false;
+    let mut released_cb = false;
+    assert_eq!(
+        b.stock.settle_exec_predecessor(
+            &mut NoTableLedger,
+            receipt_a,
+            absent(receipt_a.predecessor()).unwrap(),
+            |_| {
+                cleared = true;
+                true
+            },
+            |_, _| {
+                released_cb = true;
+                done(true)
+            },
+            &mut sink_b,
+        ),
+        Err(ForkStockServiceError::StaleExecution),
+        "stock B settled its predecessor using stock A's receipt"
+    );
+    assert!(!cleared, "foreign receipt ran clear_tables");
+    assert!(!released_cb, "foreign receipt ran release callback");
+    assert_eq!(b.released(), [], "foreign receipt released to sink B");
+
+    // Stock B's own receipt still settles its predecessor cleanly once.
+    b.settle_predecessor(receipt_b, true, &mut sink_b).unwrap();
+    assert_eq!(
+        b.released(),
+        [(2, done_b.child, CustodyRetirement::ExecPredecessor)]
+    );
+
+    let mut sink_a = a.sink();
+    a.settle_predecessor(receipt_a, true, &mut sink_a).unwrap();
+    let (drained_a, _, leaked_a) = a.teardown(&mut sink_a);
+    assert_eq!(drained_a, 1);
+    assert_eq!(leaked_a, Vec::<u8>::new());
+    let (drained_b, _, leaked_b) = b.teardown(&mut sink_b);
+    assert_eq!(drained_b, 1);
+    assert_eq!(leaked_b, Vec::<u8>::new());
+}
