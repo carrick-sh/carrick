@@ -116,17 +116,19 @@ fn clear_tables_resolves_every_frame_before_clearing_any() {
 #[test]
 fn tables_clean_reads_every_byte_of_every_resolved_frame() {
     let mut venue = BufferVenue::new();
-    assert!(tables_clean(&venue, &[table(0), table(1)]));
+    // SAFETY (every call below): the test buffer's frames are read-write,
+    // live for the whole test, and nothing else touches them.
+    assert!(unsafe { tables_clean(&venue, &[table(0), table(1)]) });
 
     // The last byte of the last listed frame, high bit set.
     venue.set(1, TABLE_FRAME_BYTES - 1, 0x80);
-    assert!(!tables_clean(&venue, &[table(0), table(1)]));
-    assert!(tables_clean(&venue, &[table(0)]));
+    assert!(!unsafe { tables_clean(&venue, &[table(0), table(1)]) });
+    assert!(unsafe { tables_clean(&venue, &[table(0)]) });
 
     venue.set(1, TABLE_FRAME_BYTES - 1, 0);
     venue.holes.push(table(1).address().raw());
     assert!(
-        !tables_clean(&venue, &[table(0), table(1)]),
+        !unsafe { tables_clean(&venue, &[table(0), table(1)]) },
         "an unresolved frame was taken for a clean one"
     );
 }
@@ -162,7 +164,10 @@ fn lifecycle_window_answers_only_a_well_formed_loan_inside_retained_metadata() {
     let life = ForkLifecycleLoan::ARM_DEFAULT;
     assert_eq!(life.page.raw(), META);
 
-    let window = lifecycle_window(&venue, life).expect("a well-formed loan in retained metadata");
+    // SAFETY (every call below): the test buffer is read-write, outlives
+    // every window, and nothing else touches it.
+    let window =
+        unsafe { lifecycle_window(&venue, life) }.expect("a well-formed loan in retained metadata");
     assert!(window.is_zero(life));
     // A byte of the loan's page, then a byte of its first control slot.
     venue.set(0, 0x18, 0x6d);
@@ -184,13 +189,13 @@ fn lifecycle_window_answers_only_a_well_formed_loan_inside_retained_metadata() {
         controls: life.controls,
     };
     assert!(
-        lifecycle_window(&venue, skewed).is_none(),
+        unsafe { lifecycle_window(&venue, skewed) }.is_none(),
         "a malformed loan was answered"
     );
 
     venue.metadata = false;
     assert!(
-        lifecycle_window(&venue, life).is_none(),
+        unsafe { lifecycle_window(&venue, life) }.is_none(),
         "a loan outside retained metadata was answered"
     );
 }

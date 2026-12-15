@@ -1374,6 +1374,14 @@ fn ledger_venue_answers_only_a_span_one_mapped_host_backed_record_covers() {
         "a span past the record's end was answered"
     );
     assert_eq!(ledger.frame_host(FrameGpa::new(ipa - 4096), 4096), None);
+    // An empty span names no byte: not at the record's base, and not one
+    // past its end, where it would answer a pointer past the record.
+    assert_eq!(ledger.frame_host(FrameGpa::new(ipa), 0), None);
+    assert_eq!(
+        ledger.frame_host(FrameGpa::new(ipa + VENUE_BYTES as u64), 0),
+        None,
+        "an empty span one past the record was answered"
+    );
 
     // An unmapped record at another IPA answers nothing.
     let unmapped = 0x7_1000_0000;
@@ -1419,8 +1427,11 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
             backed_spec(generation, record_base, backing.host(), true),
         )
         .expect("register a dynamic metadata record");
-    let window =
-        lifecycle_window(&ledger, life).expect("a record inside the aperture holds the loan");
+    // SAFETY (every call below): the backing buffer is the record's
+    // read-write host span, outlives every window, and nothing else
+    // touches it.
+    let window = unsafe { lifecycle_window(&ledger, life) }
+        .expect("a record inside the aperture holds the loan");
     assert!(window.is_zero(life));
     // SAFETY: the backing buffer is the record's host span.
     unsafe { (backing.host() as *mut u8).add(0x10).write(0x9c) };
@@ -1435,6 +1446,11 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
             VENUE_BYTES
         ))
     );
+    assert_eq!(
+        ledger.retained_metadata(KernelVa::new(record_base + VENUE_BYTES as u64), 0),
+        None,
+        "an empty span one past the record answered the record"
+    );
 
     // A malformed loan (its page is not 16 KiB aligned) is refused even
     // though a record covers it.
@@ -1443,7 +1459,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
         controls: life.controls,
     };
     assert!(
-        lifecycle_window(&ledger, skewed).is_none(),
+        unsafe { lifecycle_window(&ledger, skewed) }.is_none(),
         "a malformed loan was answered"
     );
 
