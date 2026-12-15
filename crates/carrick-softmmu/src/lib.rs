@@ -76,11 +76,13 @@ pub use retirement::{
 };
 pub use tlb::{
     InlinePage, InlineRamPage, InlineReadLease, InlineReadPage, InlineReadTlbStorage,
-    InlineWriteLease, InlineWritePage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE, PinnedReadPage,
-    PinnedWritePage, ReadTlbView, SOFT_TLB_BITS, SOFT_TLB_ENTRIES, SOFT_TLB_INDEX_MASK, SoftTlb,
-    SoftTlbEntry, SoftTlbPlane, SoftTlbStats, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_INVALID,
-    TLB_TAG_MODE_MASK, TLB_TAG_NXE_OFF_BIT, TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT,
-    TLB_TAG_WP_OFF_BIT, WriteTlbView,
+    InlineWriteLease, InlineWritePage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE,
+    PendingVaEvictions, PinnedReadPage, PinnedWritePage, ReadTlbView, SOFT_TLB_BITS,
+    SOFT_TLB_ENTRIES, SOFT_TLB_INDEX_MASK, SOFT_TLB_PENDING_VA_CAP, SOFT_TLB_REGIME_SLOTS, SoftTlb,
+    SoftTlbEntry, SoftTlbPlane, SoftTlbRegimeKey, SoftTlbRegimeOutcome, SoftTlbStats,
+    TLB_MAX_REGIME_TAG, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_INVALID, TLB_TAG_MODE_MASK,
+    TLB_TAG_NXE_OFF_BIT, TLB_TAG_REGIME_MASK, TLB_TAG_REGIME_SHIFT, TLB_TAG_SMAP_OFF_BIT,
+    TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT, VaMatch, WriteTlbView,
 };
 pub use walker::{
     AccessOutcome, AuthenticatedDescriptorWords, ExtentCloneError, ExtentCursorError,

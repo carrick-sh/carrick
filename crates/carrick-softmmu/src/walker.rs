@@ -1650,8 +1650,17 @@ impl SoftWalker {
 
         let was_code_page = memory.is_code_page(frame_gpa);
         let mut invalidated_code_page = false;
+        // Intel SDM Vol. 3A §4.5 / Table 4-14..19: bit 8 is `G` (Global).
+        let is_global = (leaf.descriptor & (1u64 << 8)) != 0;
         let fill = |tlb: &mut SoftTlb, plane: Access| {
-            tlb.fill_plane_with_leaf_size(plane, va, effective_mode, host_page, leaf.size);
+            tlb.fill_plane_with_leaf_info(
+                plane,
+                va,
+                effective_mode,
+                host_page,
+                leaf.size,
+                is_global,
+            );
         };
         match access {
             Access::Read => {

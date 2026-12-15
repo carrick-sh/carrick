@@ -30,9 +30,12 @@
 //! every soft CPU.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
+use carrick_guest_arch::GuestVa;
+use crate::slow_path::LinkDropCause;
+use crate::tlb::VaMatch;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -1209,6 +1212,813 @@ impl<I: Copy + Eq, L: Copy + Eq> ChainState<I, L> {
     }
 }
 
+/// Default pool size for concurrently resident translation regimes
+/// (ASIDs on AArch64, PCIDs on x86-64) in [`RegimeChainState`] (#4038).
+pub const DEFAULT_REGIME_SLOTS: usize = 4;
+
+/// Maximum distinct 4 KiB executable pages tracked per regime slot before
+/// [`ExecPageTracker`] fails closed (`overflowed = true`, #4036).
+pub const MAX_TRACKED_EXEC_PAGES_4K: usize = 16_384;
+
+/// Maximum distinct large (`2 MiB` / `1 GiB`) executable leaves tracked per
+/// regime slot before [`ExecPageTracker`] fails closed (#4036).
+pub const MAX_TRACKED_EXEC_LARGE_PAGES: usize = 256;
+
+/// Opaque index of one pooled regime slot inside [`RegimeChainState`].
+///
+/// External code cannot forge a slot id:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::block_cache::RegimeSlotId;
+/// let _ = RegimeSlotId(0);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegimeSlotId(u8);
+
+impl RegimeSlotId {
+    #[must_use]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Monotonic, non-zero binding generation of one slot inside
+/// [`RegimeChainState`]. Never recycled or wrapped: a stale [`RegimeHandle`]
+/// from a previously invalidated or LRU-evicted slot is always refused.
+///
+/// External code cannot forge a generation:
+///
+/// ```compile_fail,E0451
+/// use core::num::NonZeroU64;
+/// use carrick_softmmu::block_cache::RegimeGeneration;
+/// let _ = RegimeGeneration(NonZeroU64::new(1).unwrap());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegimeGeneration(NonZeroU64);
+
+impl RegimeGeneration {
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// Generation-bound handle proving an active binding inside
+/// [`RegimeChainState`] (#4036, #4038).
+///
+/// External code cannot construct or mutate a handle:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::block_cache::RegimeHandle;
+/// fn forge(h: RegimeHandle) -> RegimeHandle {
+///     RegimeHandle { slot: h.slot(), generation: h.generation() }
+/// }
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RegimeHandle {
+    slot: RegimeSlotId,
+    generation: RegimeGeneration,
+}
+
+impl RegimeHandle {
+    #[must_use]
+    pub const fn slot(self) -> RegimeSlotId {
+        self.slot
+    }
+
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self.slot.index()
+    }
+
+    #[must_use]
+    pub const fn generation(self) -> RegimeGeneration {
+        self.generation
+    }
+}
+
+/// Why [`RegimeChainState::record_exec_page`] refused without mutating state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordExecPageError {
+    /// Handle does not match the active slot or carries a stale/recycled
+    /// generation.
+    StaleHandle,
+    /// `leaf_shift` was not one of the admitted page shifts (`12`, `21`, `30`).
+    InvalidLeafShift(u8),
+}
+
+/// Stack-resident set of regime slot indices that a caller MUST unlink in its
+/// in-JIT link table (`ChainSlots` on x86, `TargetTable` on AArch64) (#4036,
+/// #4038).
+#[must_use = "every slot in SlotMask must be unlinked in the backend link table"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotMask<const SLOTS: usize> {
+    slots: [bool; SLOTS],
+    count: usize,
+}
+
+impl<const SLOTS: usize> Default for SlotMask<SLOTS> {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const SLOTS: usize> SlotMask<SLOTS> {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            slots: [false; SLOTS],
+            count: 0,
+        }
+    }
+
+    fn insert(&mut self, slot: usize) {
+        if slot < SLOTS && !self.slots[slot] {
+            self.slots[slot] = true;
+            self.count += 1;
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn contains(&self, slot: usize) -> bool {
+        slot < SLOTS && self.slots[slot]
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &set)| set.then_some(idx))
+    }
+}
+
+/// Bounded per-regime tracker of executable virtual pages with live translated
+/// block links (#4036).
+///
+/// Retains every linked block's executable VA page (including `2 MiB` / `1 GiB`
+/// large-page leaves) until that slot's links are unlinked, so narrow
+/// `INVLPG` / `TLBI VAE1` invalidations remain sound even if the page was
+/// capacity-evicted from a direct-mapped L1 TLB. Fails closed if capacity is
+/// exceeded (`overflowed == true`): once overflowed, [`Self::intersects_va`]
+/// returns `true` for every VA until [`Self::clear`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecPageTracker {
+    match_kind: VaMatch,
+    pages_4k: BTreeSet<u64>,
+    large_pages: Vec<(u64, u8)>,
+    max_4k: usize,
+    max_large: usize,
+    overflowed: bool,
+}
+
+impl ExecPageTracker {
+    #[must_use]
+    pub const fn new(match_kind: VaMatch) -> Self {
+        Self {
+            match_kind,
+            pages_4k: BTreeSet::new(),
+            large_pages: Vec::new(),
+            max_4k: MAX_TRACKED_EXEC_PAGES_4K,
+            max_large: MAX_TRACKED_EXEC_LARGE_PAGES,
+            overflowed: false,
+        }
+    }
+
+    #[cfg(test)]
+    const fn with_limits(match_kind: VaMatch, max_4k: usize, max_large: usize) -> Self {
+        Self {
+            match_kind,
+            pages_4k: BTreeSet::new(),
+            large_pages: Vec::new(),
+            max_4k,
+            max_large,
+            overflowed: false,
+        }
+    }
+
+    const fn normalize_base(&self, va: GuestVa, leaf_shift: u8) -> u64 {
+        let span_mask = !((1u64 << leaf_shift) - 1);
+        let mask = match self.match_kind {
+            VaMatch::Full64 => span_mask,
+            VaMatch::Low56 => span_mask & 0x00ff_ffff_ffff_ffff,
+        };
+        va.raw() & mask
+    }
+
+    /// Record an executable page mapped with `leaf_shift` in `{12, 21, 30}`.
+    /// Validate-then-mutate: returns `Err(leaf_shift)` without modifying state
+    /// if `leaf_shift` is not admitted.
+    pub fn record(&mut self, va: GuestVa, leaf_shift: u8) -> Result<(), u8> {
+        if !matches!(leaf_shift, 12 | 21 | 30) {
+            return Err(leaf_shift);
+        }
+        if self.overflowed {
+            return Ok(());
+        }
+        if leaf_shift == 12 {
+            let page = self.normalize_base(va, 12);
+            if !self.pages_4k.contains(&page) {
+                if self.pages_4k.len() >= self.max_4k {
+                    self.overflowed = true;
+                } else {
+                    self.pages_4k.insert(page);
+                }
+            }
+        } else {
+            let entry = (self.normalize_base(va, leaf_shift), leaf_shift);
+            if !self.large_pages.contains(&entry) {
+                if self.large_pages.len() >= self.max_large {
+                    self.overflowed = true;
+                } else {
+                    self.large_pages.push(entry);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any tracked executable page (or large-page leaf) in this slot
+    /// intersects `va` (always `true` when fail-closed overflowed).
+    #[must_use]
+    pub fn intersects_va(&self, va: GuestVa) -> bool {
+        if self.overflowed {
+            return true;
+        }
+        let page = self.normalize_base(va, 12);
+        if self.pages_4k.contains(&page) {
+            return true;
+        }
+        self.large_pages
+            .iter()
+            .any(|&(base, shift)| self.normalize_base(va, shift) == base)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        !self.overflowed && self.pages_4k.is_empty() && self.large_pages.is_empty()
+    }
+
+    #[must_use]
+    pub fn is_overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    #[must_use]
+    pub fn tracked_4k_count(&self) -> usize {
+        self.pages_4k.len()
+    }
+
+    #[must_use]
+    pub fn tracked_large_count(&self) -> usize {
+        self.large_pages.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.pages_4k.clear();
+        self.large_pages.clear();
+        self.overflowed = false;
+    }
+}
+
+/// Generation inputs for [`RegimeChainState::reconcile`] (#4036, #4038).
+///
+/// Splits identity into an outer `domain` (whose change drops every pooled
+/// slot: e.g., x86 `ContextIdentity` or AArch64 `(ExtentTableId, inline_memory)`)
+/// and a pooled `regime` (e.g., x86 `(cr3_root_gpa, pcid)` or AArch64
+/// `Stage1Registers`), so switching among up to `SLOTS` active regimes drops
+/// zero links (`link_drops{identity} == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegimeChainGeneration<D, R, L> {
+    pub domain: D,
+    pub regime: R,
+    pub code_epoch: u64,
+    pub tlb_generation: u64,
+    pub limits: L,
+}
+
+/// Transition returned by [`RegimeChainState::reconcile`].
+#[must_use = "caller must unlink every slot in `unlink` and select `handle.slot()`"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegimeChainTransition<const SLOTS: usize> {
+    /// Chaining is disabled (or `code_epoch == 0` / generation exhausted) and
+    /// no previously bound slots needed unlinking.
+    Disabled,
+    /// Chaining became disabled; caller MUST unlink every slot in `unlink`.
+    DisabledDrop {
+        unlink: SlotMask<SLOTS>,
+        cause: LinkDropCause,
+    },
+    /// Reconciled to an active slot `handle`.
+    /// Caller MUST unlink every slot in `unlink` (empty on pure `Keep` or
+    /// fresh bind into a free slot), then select `handle.slot()` before
+    /// executing or linking translated code.
+    Active {
+        handle: RegimeHandle,
+        unlink: SlotMask<SLOTS>,
+        cause: Option<LinkDropCause>,
+        reused_existing: bool,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoundRegimeSlot<R, L> {
+    generation: RegimeGeneration,
+    regime: R,
+    code_epoch: u64,
+    tlb_generation: u64,
+    limits: L,
+    last_used: u64,
+    exec_pages: ExecPageTracker,
+}
+
+/// Shared multi-regime lifecycle state machine for a soft CPU's in-JIT chain
+/// links with per-slot executable-page tracking for narrow `INVLPG`/`TLBI`
+/// invalidation (#4036, #4038).
+///
+/// Used by both `carrick-softcpu-x86` (`ChainSlots`) and
+/// `carrick-softcpu-aarch64` (`TargetTable`).
+///
+/// # State machine
+/// - `Unbound` (`domain == None`, all `slots == None`, `active == None`): no
+///   persistent links exist.
+/// - `Pooled` (`domain == Some(d)`, `1..=SLOTS` slots bound, each with a
+///   unique monotonic `RegimeGeneration` and its own [`ExecPageTracker`]):
+///   - `reconcile(false | code_epoch == 0)` -> drops all occupied slots with
+///     `DisabledDrop { cause: Off }`, transitions to `Unbound`.
+///   - `reconcile(true)` with different `domain` -> drops all occupied slots
+///     with `Identity` (or `None` on multi-cause), binds slot 0 cleanly.
+///   - `reconcile(true)` with same `domain` -> sweeps any slot whose
+///     `(code_epoch, tlb_generation, limits)` went stale, then reuses a
+///     surviving slot matching `regime` (zero drops!) or allocates a free /
+///     LRU-evicted slot with a fresh `RegimeGeneration`.
+///   - `invalidate_va(va, pred)` -> invalidates ONLY slots matching `pred`
+///     whose [`ExecPageTracker::intersects_va`] returns `true` (zero drops for
+///     data-page invalidations; drops every regime/ASID mapping a code page).
+///   - `invalidate_where(pred)` / `invalidate_all()` -> targeted ASID/PCID or
+///     global invalidation returning the exact [`SlotMask`] to unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegimeChainState<D, R, L, const SLOTS: usize = DEFAULT_REGIME_SLOTS> {
+    match_kind: VaMatch,
+    domain: Option<D>,
+    slots: [Option<BoundRegimeSlot<R, L>>; SLOTS],
+    active: Option<RegimeHandle>,
+    next_generation: u64,
+    lru_clock: u64,
+    exhausted: bool,
+}
+
+impl<D: Copy + Eq, R: Copy + Eq, L: Copy + Eq, const SLOTS: usize> Default
+    for RegimeChainState<D, R, L, SLOTS>
+{
+    fn default() -> Self {
+        Self::new(VaMatch::Full64)
+    }
+}
+
+impl<D: Copy + Eq, R: Copy + Eq, L: Copy + Eq, const SLOTS: usize>
+    RegimeChainState<D, R, L, SLOTS>
+{
+    #[must_use]
+    pub fn new(match_kind: VaMatch) -> Self {
+        const {
+            assert!(SLOTS >= 1 && SLOTS <= 16);
+        }
+        Self {
+            match_kind,
+            domain: None,
+            slots: core::array::from_fn(|_| None),
+            active: None,
+            next_generation: 1,
+            lru_clock: 0,
+            exhausted: false,
+        }
+    }
+
+    fn next_generation(&mut self) -> Option<RegimeGeneration> {
+        let raw = NonZeroU64::new(self.next_generation)?;
+        match self.next_generation.checked_add(1) {
+            Some(next) => self.next_generation = next,
+            None => {
+                // This is the last representable generation; fail closed on any
+                // subsequent allocation so generations never wrap or collide.
+                self.next_generation = 0;
+            }
+        }
+        Some(RegimeGeneration(raw))
+    }
+
+    fn next_lru_tick(&mut self) -> u64 {
+        if let Some(next) = self.lru_clock.checked_add(1) {
+            self.lru_clock = next;
+            return next;
+        }
+        let mut order = [0usize; SLOTS];
+        let mut count = 0usize;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if slot.is_some() {
+                order[count] = idx;
+                count += 1;
+            }
+        }
+        order[..count].sort_unstable_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_used));
+        for (rank, &idx) in order[..count].iter().enumerate() {
+            if let Some(slot) = &mut self.slots[idx] {
+                slot.last_used = (rank as u64) + 1;
+            }
+        }
+        self.lru_clock = (count as u64) + 1;
+        self.lru_clock
+    }
+
+    fn clear_all_slots(&mut self) -> SlotMask<SLOTS> {
+        let mut unlink = SlotMask::empty();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if slot.take().is_some() {
+                unlink.insert(idx);
+            }
+        }
+        self.domain = None;
+        self.active = None;
+        unlink
+    }
+
+    /// Reconcile the pooled regime state with `(enabled, generation)`.
+    pub fn reconcile(
+        &mut self,
+        enabled: bool,
+        generation: RegimeChainGeneration<D, R, L>,
+    ) -> RegimeChainTransition<SLOTS> {
+        let active = enabled && generation.code_epoch != 0 && !self.exhausted;
+        if !active {
+            let unlink = self.clear_all_slots();
+            return if unlink.is_empty() {
+                RegimeChainTransition::Disabled
+            } else {
+                RegimeChainTransition::DisabledDrop {
+                    unlink,
+                    cause: LinkDropCause::Off,
+                }
+            };
+        }
+
+        // Domain changed (e.g. x86 ContextIdentity swap or AArch64 ExtentTableId/inline change):
+        // drop every pooled slot cleanly.
+        if let Some(prev_domain) = self.domain
+            && prev_domain != generation.domain
+        {
+            let prev_active = self
+                .active
+                .and_then(|h| self.slots[h.slot.index()].as_ref());
+            let code_changed =
+                prev_active.is_some_and(|s| s.code_epoch != generation.code_epoch);
+            let tlb_changed =
+                prev_active.is_some_and(|s| s.tlb_generation != generation.tlb_generation);
+            let limits_changed = prev_active.is_some_and(|s| s.limits != generation.limits);
+            let unlink = self.clear_all_slots();
+            let cause = if unlink.is_empty() {
+                None
+            } else {
+                LinkDropCause::single(&[
+                    (LinkDropCause::Identity, true),
+                    (LinkDropCause::Code, code_changed),
+                    (LinkDropCause::Tlb, tlb_changed),
+                    (LinkDropCause::Limits, limits_changed),
+                ])
+            };
+            let Some(gen_id) = self.next_generation() else {
+                self.exhausted = true;
+                return if unlink.is_empty() {
+                    RegimeChainTransition::Disabled
+                } else {
+                    RegimeChainTransition::DisabledDrop {
+                        unlink,
+                        cause: LinkDropCause::Off,
+                    }
+                };
+            };
+            let tick = self.next_lru_tick();
+            self.domain = Some(generation.domain);
+            self.slots[0] = Some(BoundRegimeSlot {
+                generation: gen_id,
+                regime: generation.regime,
+                code_epoch: generation.code_epoch,
+                tlb_generation: generation.tlb_generation,
+                limits: generation.limits,
+                last_used: tick,
+                exec_pages: ExecPageTracker::new(self.match_kind),
+            });
+            let handle = RegimeHandle {
+                slot: RegimeSlotId(0),
+                generation: gen_id,
+            };
+            self.active = Some(handle);
+            return RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing: false,
+            };
+        }
+
+        self.domain = Some(generation.domain);
+
+        // Sweep any occupied slot whose global epochs or limits went stale.
+        let mut unlink = SlotMask::empty();
+        let mut swept_code = false;
+        let mut swept_tlb = false;
+        let mut swept_limits = false;
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(bound) = slot.as_ref() {
+                let c = bound.code_epoch != generation.code_epoch;
+                let t = bound.tlb_generation != generation.tlb_generation;
+                let l = bound.limits != generation.limits;
+                if c || t || l {
+                    swept_code |= c;
+                    swept_tlb |= t;
+                    swept_limits |= l;
+                    *slot = None;
+                    unlink.insert(idx);
+                    if self.active.is_some_and(|h| h.slot.index() == idx) {
+                        self.active = None;
+                    }
+                }
+            }
+        }
+
+        // Reuse an existing surviving slot matching `generation.regime`.
+        if let Some(idx) = self
+            .slots
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|s| s.regime == generation.regime))
+        {
+            let tick = self.next_lru_tick();
+            let gen_id = if let Some(slot) = &mut self.slots[idx] {
+                slot.last_used = tick;
+                slot.generation
+            } else {
+                unreachable!()
+            };
+            let handle = RegimeHandle {
+                slot: RegimeSlotId(idx as u8),
+                generation: gen_id,
+            };
+            self.active = Some(handle);
+            let cause = if unlink.is_empty() {
+                None
+            } else {
+                LinkDropCause::single(&[
+                    (LinkDropCause::Code, swept_code),
+                    (LinkDropCause::Tlb, swept_tlb),
+                    (LinkDropCause::Limits, swept_limits),
+                ])
+            };
+            return RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing: true,
+            };
+        }
+
+        // Allocate a free slot, or LRU-evict the oldest surviving slot.
+        let mut identity_evicted = false;
+        let chosen = if let Some(free) = self.slots.iter().position(Option::is_none) {
+            free
+        } else {
+            identity_evicted = true;
+            let lru_idx = self
+                .slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, slot)| slot.as_ref().map_or(0, |s| s.last_used))
+                .map_or(0, |(idx, _)| idx);
+            self.slots[lru_idx] = None;
+            unlink.insert(lru_idx);
+            if self.active.is_some_and(|h| h.slot.index() == lru_idx) {
+                self.active = None;
+            }
+            lru_idx
+        };
+
+        let Some(gen_id) = self.next_generation() else {
+            let mut all = self.clear_all_slots();
+            for idx in unlink.iter() {
+                all.insert(idx);
+            }
+            self.exhausted = true;
+            return if all.is_empty() {
+                RegimeChainTransition::Disabled
+            } else {
+                RegimeChainTransition::DisabledDrop {
+                    unlink: all,
+                    cause: LinkDropCause::Off,
+                }
+            };
+        };
+        let tick = self.next_lru_tick();
+        self.slots[chosen] = Some(BoundRegimeSlot {
+            generation: gen_id,
+            regime: generation.regime,
+            code_epoch: generation.code_epoch,
+            tlb_generation: generation.tlb_generation,
+            limits: generation.limits,
+            last_used: tick,
+            exec_pages: ExecPageTracker::new(self.match_kind),
+        });
+        let handle = RegimeHandle {
+            slot: RegimeSlotId(chosen as u8),
+            generation: gen_id,
+        };
+        self.active = Some(handle);
+        let cause = if unlink.is_empty() {
+            None
+        } else {
+            LinkDropCause::single(&[
+                (LinkDropCause::Identity, identity_evicted),
+                (LinkDropCause::Code, swept_code),
+                (LinkDropCause::Tlb, swept_tlb),
+                (LinkDropCause::Limits, swept_limits),
+            ])
+        };
+        RegimeChainTransition::Active {
+            handle,
+            unlink,
+            cause,
+            reused_existing: false,
+        }
+    }
+
+    /// Whether `handle` still names the currently active slot and generation.
+    #[must_use]
+    pub fn is_current_handle(&self, handle: RegimeHandle) -> bool {
+        self.active == Some(handle)
+            && self
+                .slots
+                .get(handle.slot.index())
+                .and_then(|s| s.as_ref())
+                .is_some_and(|s| s.generation == handle.generation)
+    }
+
+    /// The currently active [`RegimeHandle`], if any.
+    #[must_use]
+    pub const fn active_handle(&self) -> Option<RegimeHandle> {
+        self.active
+    }
+
+    /// Record an executable guest page on the active slot BEFORE publishing
+    /// any translated block link into that slot (#4036).
+    ///
+    /// Validate-then-mutate: refuses a stale/non-active `handle` or invalid
+    /// `leaf_shift` without modifying state.
+    pub fn record_exec_page(
+        &mut self,
+        handle: RegimeHandle,
+        va: GuestVa,
+        leaf_shift: u8,
+    ) -> Result<(), RecordExecPageError> {
+        if !self.is_current_handle(handle) {
+            return Err(RecordExecPageError::StaleHandle);
+        }
+        let Some(slot) = self.slots[handle.slot.index()].as_mut() else {
+            return Err(RecordExecPageError::StaleHandle);
+        };
+        slot.exec_pages
+            .record(va, leaf_shift)
+            .map_err(RecordExecPageError::InvalidLeafShift)
+    }
+
+    /// Narrow executable-page invalidation (`INVLPG`, `TLBI VAE1*`,
+    /// `TLBI VAAE1*`, `TLBI VALE1*`, `TLBI VAALE1*`, #4036).
+    ///
+    /// Invalidates every occupied slot for which `matches_regime(&slot.regime)`
+    /// is true AND whose [`ExecPageTracker::intersects_va`] returns `true`.
+    /// Data-page invalidations hit zero trackers and return an empty
+    /// [`SlotMask`] (`link_drops{tlb} == 0`).
+    pub fn invalidate_va(
+        &mut self,
+        va: GuestVa,
+        mut matches_regime: impl FnMut(&R) -> bool,
+    ) -> SlotMask<SLOTS> {
+        let mut unlink = SlotMask::empty();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let should_drop = slot
+                .as_ref()
+                .is_some_and(|s| matches_regime(&s.regime) && s.exec_pages.intersects_va(va));
+            if should_drop {
+                *slot = None;
+                unlink.insert(idx);
+                if self.active.is_some_and(|h| h.slot.index() == idx) {
+                    self.active = None;
+                }
+            }
+        }
+        if self.slots.iter().all(Option::is_none) {
+            self.domain = None;
+        }
+        unlink
+    }
+
+    /// Invalidate every occupied slot matching `matches_regime` (`TLBI ASIDE1*`,
+    /// x86 `MOV CR3` with `NOFLUSH == 0`, or LRU regime eviction in `SoftTlb`,
+    /// #4038).
+    pub fn invalidate_where(
+        &mut self,
+        mut matches_regime: impl FnMut(&R) -> bool,
+    ) -> SlotMask<SLOTS> {
+        let mut unlink = SlotMask::empty();
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            let should_drop = slot.as_ref().is_some_and(|s| matches_regime(&s.regime));
+            if should_drop {
+                *slot = None;
+                unlink.insert(idx);
+                if self.active.is_some_and(|h| h.slot.index() == idx) {
+                    self.active = None;
+                }
+            }
+        }
+        if self.slots.iter().all(Option::is_none) {
+            self.domain = None;
+        }
+        unlink
+    }
+
+    /// Global invalidation across every pooled slot (`TLBI VMALLE1*`, global
+    /// `MOV CR3` flush).
+    pub fn invalidate_all(&mut self) -> SlotMask<SLOTS> {
+        self.clear_all_slots()
+    }
+
+    /// Advance surviving slots' `code_epoch` from `previous_epoch` to
+    /// `new_epoch` ONLY after an all-slot per-frame unlink and ONLY when no
+    /// concurrent sibling bump occurred (`new_epoch == previous_epoch + 1`).
+    ///
+    /// Validate-then-mutate: returns `false` without mutating any slot if
+    /// `previous_epoch == 0`, `new_epoch == 0`, or `new_epoch != previous_epoch + 1`,
+    /// failing closed so the next [`Self::reconcile`] drops stale slots.
+    pub fn advance_code_epoch_checked(&mut self, previous_epoch: u64, new_epoch: u64) -> bool {
+        if previous_epoch == 0 || new_epoch == 0 || new_epoch != previous_epoch.wrapping_add(1) {
+            return false;
+        }
+        let mut updated = false;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.code_epoch == previous_epoch {
+                slot.code_epoch = new_epoch;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Advance surviving slots' `tlb_generation` from `previous_gen` to
+    /// `new_gen` ONLY after a local narrow/ASID broadcast `TLBI` and ONLY when
+    /// no concurrent sibling `TLBI` occurred (`new_gen == previous_gen + 1`).
+    ///
+    /// Validate-then-mutate: returns `false` without mutating any slot if
+    /// `previous_gen == 0`, `new_gen == 0`, or `new_gen != previous_gen + 1`,
+    /// failing closed so the next [`Self::reconcile`] drops surviving slots.
+    pub fn advance_tlb_generation_checked(&mut self, previous_gen: u64, new_gen: u64) -> bool {
+        if previous_gen == 0 || new_gen == 0 || new_gen != previous_gen.wrapping_add(1) {
+            return false;
+        }
+        let mut updated = false;
+        for slot in self.slots.iter_mut().flatten() {
+            if slot.tlb_generation == previous_gen {
+                slot.tlb_generation = new_gen;
+                updated = true;
+            }
+        }
+        updated
+    }
+
+    /// Number of currently occupied regime slots.
+    #[must_use]
+    pub fn occupied_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// Inspect the regime stored in `slot`, if occupied.
+    #[must_use]
+    pub fn slot_regime(&self, slot: usize) -> Option<R> {
+        self.slots.get(slot)?.as_ref().map(|s| s.regime)
+    }
+
+    /// Discard all bound slots (preserving monotonic `next_generation` so
+    /// handles issued before `reset()` can never match handles issued after).
+    pub fn reset(&mut self) {
+        let _ = self.clear_all_slots();
+    }
+}
+
 /// Chained-block accounting for one launch (#3863).
 ///
 /// The dispatcher loads a launch's *fuel*: the number of blocks it may run.
@@ -2036,5 +2846,241 @@ mod tests {
             delta.misses()
         );
         assert_eq!(delta.misses(), 0);
+    }
+
+    #[test]
+    fn exec_page_tracker_tracks_4k_large_pages_low56_and_overflows_fail_closed() {
+        let mut tracker = ExecPageTracker::with_limits(VaMatch::Low56, 2, 1);
+        let ttbr1_code = GuestVa::new(0xffff_8000_0001_0000);
+        let tbi_code = GuestVa::new(0x5500_0000_0002_0000);
+        let data_page = GuestVa::new(0x0000_0000_0003_0000);
+        let large_2m_a = GuestVa::new(0x0000_0000_0040_1000);
+        let large_2m_b = GuestVa::new(0x0000_0000_005f_f000);
+
+        // Validate-then-mutate: invalid leaf shift must fail without mutating state.
+        assert_eq!(tracker.record(ttbr1_code, 16), Err(16));
+        assert!(tracker.is_empty());
+
+        assert_eq!(tracker.record(ttbr1_code, 12), Ok(()));
+        assert_eq!(tracker.record(tbi_code, 12), Ok(()));
+        assert_eq!(tracker.record(large_2m_a, 21), Ok(()));
+        assert!(!tracker.is_overflowed());
+
+        // Data page misses; TTBR1 canonical, untagged TBI, and 2 MiB subpage all hit.
+        assert!(!tracker.intersects_va(data_page));
+        assert!(tracker.intersects_va(GuestVa::new(0x00ff_8000_0001_0ffc)));
+        assert!(tracker.intersects_va(GuestVa::new(0x0000_0000_0002_0000)));
+        assert!(tracker.intersects_va(large_2m_b));
+        assert!(!tracker.intersects_va(GuestVa::new(0x0000_0000_0060_0000)));
+
+        // Exceeding 4 KiB capacity flips overflowed=true (fail closed for every VA).
+        assert_eq!(tracker.record(GuestVa::new(0x0000_0000_0009_0000), 12), Ok(()));
+        assert!(tracker.is_overflowed());
+        assert!(
+            tracker.intersects_va(data_page),
+            "overflowed ExecPageTracker must fail closed for every VA"
+        );
+
+        tracker.clear();
+        assert!(tracker.is_empty());
+        assert!(!tracker.intersects_va(data_page));
+    }
+
+    #[test]
+    fn regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation()
+    {
+        let mut state: RegimeChainState<u64, u16, u32, 4> =
+            RegimeChainState::new(VaMatch::Low56);
+        let gen_for = |domain, regime, code_epoch, tlb_generation, limits| RegimeChainGeneration {
+            domain,
+            regime,
+            code_epoch,
+            tlb_generation,
+            limits,
+        };
+
+        // Bind ASID 1 and ASID 2 inside the same domain -> zero drops.
+        let h1 = match state.reconcile(true, gen_for(1, 1, 10, 5, 1)) {
+            RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing,
+            } => {
+                assert!(unlink.is_empty());
+                assert_eq!(cause, None);
+                assert!(!reused_existing);
+                handle
+            }
+            other => panic!("expected Active bind for ASID 1, got {other:?}"),
+        };
+        let code_shared = GuestVa::new(0xffff_8000_0001_0000);
+        let code_asid1_only = GuestVa::new(0x0000_0000_0010_0000);
+        let data_page = GuestVa::new(0x0000_0000_0020_0000);
+        assert_eq!(state.record_exec_page(h1, code_shared, 12), Ok(()));
+        assert_eq!(state.record_exec_page(h1, code_asid1_only, 12), Ok(()));
+
+        let h2 = match state.reconcile(true, gen_for(1, 2, 10, 5, 1)) {
+            RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing,
+            } => {
+                assert!(unlink.is_empty());
+                assert_eq!(cause, None);
+                assert!(!reused_existing);
+                handle
+            }
+            other => panic!("expected Active bind for ASID 2, got {other:?}"),
+        };
+        assert_ne!(h1.slot(), h2.slot());
+        assert_ne!(h1.generation(), h2.generation());
+        assert_eq!(state.record_exec_page(h2, code_shared, 12), Ok(()));
+
+        // P0-1 & P0-3: stale/inactive handle h1 is refused without mutating state!
+        let snapshot = state.clone();
+        assert_eq!(
+            state.record_exec_page(h1, data_page, 12),
+            Err(RecordExecPageError::StaleHandle)
+        );
+        assert_eq!(
+            state.record_exec_page(h2, data_page, 17),
+            Err(RecordExecPageError::InvalidLeafShift(17))
+        );
+        assert_eq!(state, snapshot, "refused record_exec_page must leave state byte-identical");
+
+        // Switching back to ASID 1 reuses existing slot with zero drops and exact handle!
+        let h1_again = match state.reconcile(true, gen_for(1, 1, 10, 5, 1)) {
+            RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing,
+            } => {
+                assert!(unlink.is_empty());
+                assert_eq!(cause, None);
+                assert!(reused_existing);
+                handle
+            }
+            other => panic!("expected Active reuse for ASID 1, got {other:?}"),
+        };
+        assert_eq!(h1_again, h1);
+
+        // Narrow data-page invalidation drops ZERO slots.
+        let data_drop = state.invalidate_va(data_page, |_| true);
+        assert!(data_drop.is_empty());
+        assert_eq!(state.occupied_count(), 2);
+
+        // Concurrent sibling bump (5 -> 7) is refused without mutating state!
+        let before_adv = state.clone();
+        assert!(!state.advance_tlb_generation_checked(5, 7));
+        assert!(!state.advance_tlb_generation_checked(5, 0));
+        assert_eq!(state, before_adv, "refused advance must leave state byte-identical");
+        // Exact +1 bump advances both surviving slots (5 -> 6).
+        assert!(state.advance_tlb_generation_checked(5, 6));
+
+        // Narrow code-page invalidation on shared VA drops BOTH ASID 1 and ASID 2!
+        let shared_drop = state.invalidate_va(code_shared, |_| true);
+        assert_eq!(shared_drop.len(), 2);
+        assert!(shared_drop.contains(h1.slot_index()));
+        assert!(shared_drop.contains(h2.slot_index()));
+        assert_eq!(state.occupied_count(), 0);
+
+        // Re-binding slot 0 after invalidation mints a strictly newer generation,
+        // so the old handle `h1` is permanently rejected even when slot 0 is reused!
+        let h1_new = match state.reconcile(true, gen_for(1, 1, 10, 6, 1)) {
+            RegimeChainTransition::Active { handle, .. } => handle,
+            other => panic!("expected rebind, got {other:?}"),
+        };
+        assert_eq!(h1_new.slot(), h1.slot());
+        assert_ne!(
+            h1_new.generation(),
+            h1.generation(),
+            "recycled slot must mint a fresh monotonic generation"
+        );
+        assert!(!state.is_current_handle(h1));
+        assert_eq!(
+            state.record_exec_page(h1, code_asid1_only, 12),
+            Err(RecordExecPageError::StaleHandle)
+        );
+    }
+
+    #[test]
+    fn regime_chain_state_lru_evicts_and_drops_all_on_domain_or_epoch_change() {
+        let mut state: RegimeChainState<u64, u16, u32, 4> =
+            RegimeChainState::new(VaMatch::Full64);
+        let gen_for = |d, r, c, t, l| RegimeChainGeneration {
+            domain: d,
+            regime: r,
+            code_epoch: c,
+            tlb_generation: t,
+            limits: l,
+        };
+        // Fill 4 regimes: 1, 2, 3, 4 -> zero drops.
+        let mut handles = Vec::new();
+        for r in 1u16..=4 {
+            match state.reconcile(true, gen_for(1, r, 10, 1, 1)) {
+                RegimeChainTransition::Active {
+                    handle,
+                    unlink,
+                    cause,
+                    reused_existing,
+                } => {
+                    assert!(unlink.is_empty());
+                    assert_eq!(cause, None);
+                    assert!(!reused_existing);
+                    handles.push(handle);
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        // Touch 1 so 2 is LRU.
+        let _ = state.reconcile(true, gen_for(1, 1, 10, 1, 1));
+        // Regime 5 evicts ONLY regime 2 (slot 1) with LinkDropCause::Identity.
+        match state.reconcile(true, gen_for(1, 5, 10, 1, 1)) {
+            RegimeChainTransition::Active {
+                handle,
+                unlink,
+                cause,
+                reused_existing,
+            } => {
+                assert_eq!(handle.slot(), handles[1].slot());
+                assert_eq!(unlink.len(), 1);
+                assert!(unlink.contains(handles[1].slot_index()));
+                assert_eq!(cause, Some(LinkDropCause::Identity));
+                assert!(!reused_existing);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Domain swap drops all 4 slots with LinkDropCause::Identity.
+        match state.reconcile(true, gen_for(2, 1, 10, 1, 1)) {
+            RegimeChainTransition::Active { unlink, cause, .. } => {
+                assert_eq!(unlink.len(), 4);
+                assert_eq!(cause, Some(LinkDropCause::Identity));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Multi-cause drop (tlb + limits simultaneously) returns cause=None.
+        match state.reconcile(true, gen_for(2, 1, 10, 2, 99)) {
+            RegimeChainTransition::Active { unlink, cause, .. } => {
+                assert_eq!(unlink.len(), 1);
+                assert_eq!(cause, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Zero code_epoch fails closed with DisabledDrop { cause: Off }.
+        match state.reconcile(true, gen_for(2, 1, 0, 2, 99)) {
+            RegimeChainTransition::DisabledDrop { unlink, cause } => {
+                assert_eq!(unlink.len(), 1);
+                assert_eq!(cause, LinkDropCause::Off);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Already unbound -> Disabled (never double-drops).
+        assert_eq!(
+            state.reconcile(true, gen_for(2, 1, 0, 2, 99)),
+            RegimeChainTransition::Disabled
+        );
     }
 }
