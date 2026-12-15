@@ -1677,6 +1677,18 @@ pub fn probe_held_completions() {
 /// Tell the carrier's scheduler that zone-queued demand on a guest CPU
 /// changed, so the host preemption driver recomputes fairness deadlines
 /// (#4141).
+/// The one neutral read of zone demand on guest CPU `cpu` for `kernel`'s
+/// carrier: threads queued on that CPU's slots in the process-global zone
+/// (ARM EL1) or, with none, in the kernel's carrier-scoped zone (x86 CPL0).
+/// Every preemption query reads demand here, never one ISA's zone (#4142
+/// review P0-2).
+pub(crate) fn zone_demand_on_cpu(kernel: &crate::kernel::Kernel, cpu: u32) -> usize {
+    match zone() {
+        Some(zone) => zone.queued_on_cpu(cpu),
+        None => kernel.carrier_zone_queued_on_cpu(cpu),
+    }
+}
+
 pub(crate) fn notify_zone_demand_changed() {
     deliver_handback_event(HandbackEvent::ZoneDemandChanged);
 }
