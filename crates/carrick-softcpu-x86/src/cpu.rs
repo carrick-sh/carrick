@@ -3,6 +3,7 @@
 use carrick_softmmu::block_cache::{
     BlockCache, BlockCacheL1Stats, BlockLink, ChainGeneration, ChainSlot, ChainSlots, ChainState,
     ChainTransition, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    block_cache_l1_hash,
 };
 use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
@@ -69,7 +70,7 @@ type BlockKey = (u64, (usize, usize, bool), ModeKey);
 
 #[inline(always)]
 const fn block_key_hash(rip: u64, mode: ModeKey) -> usize {
-    ((rip ^ mode.0.rotate_left(17)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize
+    block_cache_l1_hash(rip, mode.0)
 }
 
 /// The x86 soft CPU's resident code budget (#2717): use-aware eviction.
@@ -1053,8 +1054,9 @@ impl SoftCpu {
                     chain.entry = entry.raw() as u64;
                 }
                 let bytes = CodeBytes::new(code.slot_bytes());
-                this_link = self.blocks.insert_link(
+                this_link = self.blocks.insert_hashed_link(
                     key,
+                    key_hash,
                     CachedBlock {
                         plan,
                         prepared,

@@ -458,11 +458,11 @@ pub mod frame {
     pub const HOST_FPSR: u32 = 0x198;
     pub const SLOTS: usize = 52;
 
-    pub const CHAIN_INDEX_BITS: u32 = 12;
+    pub const CHAIN_INDEX_BITS: u32 = 16;
     pub const CHAIN_SLOTS: usize = 1 << CHAIN_INDEX_BITS;
-    // Fold upper virtual page bits (bits 16..28) into bits 2..14 so hot blocks
-    // across Go and CPython's code space do not alias equal page offsets.
-    pub const CHAIN_PAGE_XOR_SHIFT: u32 = 14;
+    // Fold upper virtual page bits (bits 18..34) into bits 2..18 so hot blocks
+    // across Go and CPython's code space do not alias equal 256 KiB offsets.
+    pub const CHAIN_PAGE_XOR_SHIFT: u32 = 16;
 
     pub const fn chain_slot(pc: u64) -> usize {
         (((pc ^ (pc >> CHAIN_PAGE_XOR_SHIFT)) >> 2) as usize) & (CHAIN_SLOTS - 1)

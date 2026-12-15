@@ -1495,7 +1495,12 @@ fn chain_table_holds_8192_hot_blocks_without_thrashing() {
     );
     assert_eq!(x(&cpu, 0), 0);
     // 8,192 distinct hot blocks must fit in 65,536-slot TargetTable without
-    // conflict eviction: cold misses <= 8,200, steady-state hits >= 24,000.
+    // conflict eviction: pass 1 suffers cold misses (<= 8,192 + 8), and passes
+    // 2..=ITERS take a target-table hit on every edge except the fuel-quantum
+    // dispatches (`CHAIN_QUANTUM = 256`, i.e., `warm_edges.div_ceil(256)`).
+    let warm_edges = (CHAIN_BLOCKS as u64) * (ITERS - 1);
+    let quantum_exits = warm_edges.div_ceil(carrick_softcpu_aarch64::dispatch::CHAIN_QUANTUM);
+    let min_hits = warm_edges - quantum_exits - 8;
     assert!(
         report.work.chain.table_misses() <= CHAIN_BLOCKS as u64 + 8,
         "8,192-block loop must only suffer cold table misses in 64K TargetTable (got {} misses, {} hits)",
@@ -1503,8 +1508,8 @@ fn chain_table_holds_8192_hot_blocks_without_thrashing() {
         report.work.chain.table_hits()
     );
     assert!(
-        report.work.chain.table_hits() >= (CHAIN_BLOCKS as u64) * (ITERS - 1) - 16,
-        "8,192-block loop must chain natively across passes (got {} hits, {} misses)",
+        report.work.chain.table_hits() >= min_hits,
+        "8,192-block loop must chain natively across passes (got {} hits, {} misses, min {min_hits})",
         report.work.chain.table_hits(),
         report.work.chain.table_misses()
     );
