@@ -70,8 +70,8 @@ struct NativeOwedReturns<'a> {
 }
 impl NativeOwedReturns<'_> {
     fn word(&self, pa: u64) -> Option<&AtomicU64> {
-        let pointer = crate::fork_stock::ForkStockHostCustody::physical_ptr::<AtomicU64>(
-            self.custody,
+        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
+            self.custody.ledger(),
             carrick_guest_arch::FrameGpa::new(pa),
         )
         .ok()?;

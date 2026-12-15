@@ -303,6 +303,13 @@ impl carrick_aarch64::carrier_custody::CarrierCustodyBrand for HvfCustodyBrand {
     type Released = crate::fork_stock::ForkStockHostCustody;
 }
 
+// SAFETY: this carrier registers a stage-2 record only for host memory it
+// maps into the VM at the record's IPA (structural backings, frame pools,
+// retained metadata, executable and anonymous extents) and keeps that host
+// mapping until the record's terminal release.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+unsafe impl carrick_aarch64::carrier_custody::HostBackedRecords for HvfCustodyBrand {}
+
 // The seal must have no zero-argument public constructor, or a caller generic
 // over the brand could conjure one. This fails to compile (E0283, ambiguous
 // impl) if `HvfCustodySeal` ever implements `Default`.
@@ -837,6 +844,12 @@ impl CarrierVmCustody {
         custody.state = CarrierVmLedger::new_live_fixture(&HVF_CUSTODY_SEAL);
         custody.native_root_waits.reset_for_new_vm();
         custody
+    }
+
+    /// The ledger as the fork stock's frame venue (#4102): the host bytes of
+    /// a guest-physical span and the retained dynamic metadata.
+    pub(crate) fn ledger(&self) -> &CarrierVmLedger {
+        &self.state
     }
 
     /// The ledger's lock, under this carrier's seal.
