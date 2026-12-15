@@ -696,6 +696,20 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
 /// ([`handback_switched_current`] is for host-owned records); its owner
 /// stays the ring, which selects it next. The caller settled EL1's boundary
 /// while serving the call.
+#[cfg_attr(
+    not(any(
+        feature = "carrier-pool-test-control",
+        all(
+            feature = "platform-linux",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )
+    )),
+    allow(
+        dead_code,
+        reason = "the soft A64 carrier is its first caller; HVF's switched-exit reconciliation joins it (#4125)"
+    )
+)]
 pub(crate) fn requeue_served_native_forward<E: ThreadedEngine>(
     engine: &mut E,
     zone: &ZoneTables,
