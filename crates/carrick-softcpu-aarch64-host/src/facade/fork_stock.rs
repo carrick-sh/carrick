@@ -120,6 +120,9 @@ unsafe impl RetainedMetadataBacking for SoftLifecycleBacking {
 struct SoftForkStockState {
     owner: ForkStock<AsidAllocator>,
     backing: Option<NativeForkBacking<SoftTableArena>>,
+    /// The retained aperture extent the installed lifecycle records live in,
+    /// by its exact grant identity.
+    lifecycle: Option<MetadataExtent>,
 }
 
 /// One soft carrier's native fork stock and its ASID allocator.
@@ -135,6 +138,7 @@ impl SoftForkStock {
             state: Mutex::new(SoftForkStockState {
                 owner: ForkStock::new(carrier, None, asids.clone()),
                 backing: None,
+                lifecycle: None,
             }),
             asids,
         }
@@ -149,10 +153,19 @@ impl SoftForkStock {
         self.asids.clone()
     }
 
-    /// Read the stock.
+    /// Read the stock, with its lifecycle extent when the aperture still
+    /// authenticates it by its exact grant identity.
     #[cfg(test)]
-    pub(crate) fn with_owner<R>(&self, read: impl FnOnce(&ForkStock<AsidAllocator>) -> R) -> R {
-        read(&self.lock().owner)
+    pub(crate) fn with_owner<R>(
+        &self,
+        aperture: &SoftAperture,
+        read: impl FnOnce(&ForkStock<AsidAllocator>, Option<MetadataExtent>) -> R,
+    ) -> R {
+        let state = self.lock();
+        let lifecycle = state
+            .lifecycle
+            .filter(|extent| aperture.pin(*extent).is_ok());
+        read(&state.owner, lifecycle)
     }
 
     /// Edit the stock's owner directly, to stage a state no soft input
@@ -176,7 +189,11 @@ impl SoftForkStock {
         let arena_bytes = usize::try_from(AARCH64_STAGE1_TABLE_ARENA_SIZE)
             .map_err(|_| TrapError::Hypervisor("soft fork arena exceeds usize".into()))?;
         let mut state = self.lock();
-        let SoftForkStockState { owner, backing } = &mut *state;
+        let SoftForkStockState {
+            owner,
+            backing,
+            lifecycle: installed_lifecycle,
+        } = &mut *state;
         let stage2 = RefCell::new(stage2);
         let mut mapped: Vec<GpaExtent> = Vec::new();
         let mut lifecycle: Option<MetadataExtent> = None;
@@ -222,6 +239,9 @@ impl SoftForkStock {
             EL1_DYNAMIC_METADATA_BASE,
         );
         let Err(error) = installed else {
+            if let Some(extent) = lifecycle {
+                *installed_lifecycle = Some(extent);
+            }
             return Ok(());
         };
         let stage2 = stage2.into_inner();
@@ -248,15 +268,18 @@ impl SoftForkStock {
 
 #[cfg(test)]
 impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {
-    /// Read the carrier's fork stock beside its stage 2, in lock order.
+    /// Read the carrier's fork stock beside its stage 2 and its
+    /// authenticated lifecycle extent, in lock order.
     pub(crate) fn with_fork_stock<R>(
         &self,
-        read: impl FnOnce(&ForkStock<AsidAllocator>, &SoftStage2) -> R,
+        read: impl FnOnce(&ForkStock<AsidAllocator>, &SoftStage2, Option<MetadataExtent>) -> R,
     ) -> R {
         let stage2 = self.stage2.arbiter.borrow_when_released();
         self.stage2
             .fork_stock
-            .with_owner(|owner| read(owner, &stage2))
+            .with_owner(&self.stage2.aperture, |owner, lifecycle| {
+                read(owner, &stage2, lifecycle)
+            })
     }
 }
 

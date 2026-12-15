@@ -103,8 +103,9 @@ fn soft_fork_stock_install_leaves_no_window_behind_when_an_arena_slot_collides()
         (0, 0),
         "a refused install left an aperture record"
     );
-    stock.with_owner(|owner| {
+    stock.with_owner(&aperture, |owner, lifecycle| {
         assert!(owner.table_stock().is_empty() && owner.lifecycle_stock().is_empty());
+        assert_eq!(lifecycle, None);
     });
 
     stage2
@@ -117,9 +118,13 @@ fn soft_fork_stock_install_leaves_no_window_behind_when_an_arena_slot_collides()
         assert!(mapped(&stage2, arena));
     }
     assert_eq!(aperture_records(&aperture), (1, 1));
-    stock.with_owner(|owner| {
+    stock.with_owner(&aperture, |owner, lifecycle| {
         assert_eq!(owner.table_stock().len(), 3 * PAGES_PER_ARENA);
         assert!(!owner.lifecycle_stock().is_empty());
+        assert!(
+            lifecycle.is_some(),
+            "the installed lifecycle extent is not the aperture's"
+        );
     });
 }
 
