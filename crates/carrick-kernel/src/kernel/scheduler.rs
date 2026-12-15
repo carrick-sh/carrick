@@ -4689,6 +4689,19 @@ pub(super) fn recompute_demand_state(
         }
     }
 
+    // A thread the guest schedules waits on its slot's zone queue and never
+    // as a host row: the zone's own count is its demand on that CPU, for the
+    // host-loaded thread an executor runs there (#4125).
+    if let Some(zone) = crate::el1_zone::zone() {
+        for candidate in &sorted_candidates {
+            let queued = zone.queued_on_cpu(candidate.cpu.as_u32());
+            if queued > 0 {
+                matched_executors.insert(candidate.executor);
+                *candidate_backlog.entry(candidate.executor).or_insert(0) += queued;
+            }
+        }
+    }
+
     // Call policy.on_contention outside of locks
     let now = {
         let preemption = preemption_lock.lock();
