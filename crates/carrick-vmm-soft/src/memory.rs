@@ -824,4 +824,211 @@ mod tests {
         let gen_after_v1 = view1_mut.with_extents(|e| e.code_generation(auth));
         assert!(gen_after_v1 > gen_after_v0);
     }
+
+    /// #4117 red-first deterministic interleaving witness on the production
+    /// `SoftRunner::refresh_memory` entry:
+    /// 1. Pure disjoint slot additions must never depend on sibling refresh
+    ///    order and must not spuriously flush live `SoftTlb` entries.
+    /// 2. Slot retirement must flush EVERY sibling's `SoftTlb` inside
+    ///    `refresh_memory`, even when another sibling ran `refresh_memory`
+    ///    first (and even when a pure disjoint addition happened in between).
+    #[test]
+    fn soft_runner_refresh_memory_is_order_independent_across_siblings() {
+        use crate::carrier::{SoftRunner, soft_cpuid_for};
+        use carrick_softcpu_x86::{SoftAccessKind, SoftMachine, translate_va};
+
+        const EXTRA_A_GPA: u64 = 0x30_0000;
+        const EXTRA_B_GPA: u64 = 0x31_0000;
+        const EXTRA_C_GPA: u64 = 0x32_0000;
+        const CR0_PE_PG: u64 = (1 << 0) | (1 << 31);
+        const EFER_LME_LMA: u64 = (1 << 8) | (1 << 10);
+        const PTE_RW: u64 = 0b111;
+
+        let vm = SoftVm::new();
+        let mut root_host = Box::new(HostPages::<4>([[0; 4096]; 4]));
+        let mut child_host = Box::new(HostPages::<1>([[0xaa; 4096]; 1]));
+        let mut extra_a_host = Box::new(HostPages::<1>([[0xbb; 4096]; 1]));
+        let mut extra_b_host = Box::new(HostPages::<1>([[0xcc; 4096]; 1]));
+        let mut extra_c_host = Box::new(HostPages::<1>([[0xdd; 4096]; 1]));
+
+        // Identity 4-level page table inside `root_host` mapping CHILD_GPA.
+        let pml4 = ROOT_GPA;
+        let pdpt = ROOT_GPA + 0x1000;
+        let pd = ROOT_GPA + 0x2000;
+        let pt = ROOT_GPA + 0x3000;
+        let write_entry = |page: &mut [u8; 4096], idx: usize, val: u64| {
+            page[idx * 8..(idx + 1) * 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_entry(&mut root_host.0[0], 0, pdpt | PTE_RW);
+        write_entry(&mut root_host.0[1], 0, pd | PTE_RW);
+        // CHILD_GPA = 0x20_0000 => PD index 1, PT index 0.
+        write_entry(&mut root_host.0[2], 1, pt | PTE_RW);
+        write_entry(&mut root_host.0[3], 0, CHILD_GPA | PTE_RW);
+
+        let root_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(ROOT_GPA), 4 * 4096).expect("root backing"),
+        );
+        let child_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(CHILD_GPA), 4096).expect("child backing"),
+        );
+        let extra_a_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(EXTRA_A_GPA), 4096).expect("extra_a backing"),
+        );
+        let extra_b_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(EXTRA_B_GPA), 4096).expect("extra_b backing"),
+        );
+        let extra_c_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(EXTRA_C_GPA), 4096).expect("extra_c backing"),
+        );
+
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (1, slot(1, CHILD_GPA, &mut child_host, &child_backing)),
+            ],
+        );
+
+        let make_runner = |apic_id: u8| {
+            use carrick_x86::{X86Reg, X86Vcpu as _};
+            let view = SoftCarrierMemory::new(&vm, pml4).expect("soft view");
+            let cpuid = soft_cpuid_for(apic_id);
+            let mut machine =
+                SoftMachine::new(view, Box::new(cpuid.clone())).expect("soft machine");
+            {
+                let mut boot = crate::cpu::SoftBootVcpu::new(machine.context_mut(), &cpuid);
+                boot.set_gpr(X86Reg::Cr3, pml4).expect("cr3");
+                boot.set_gpr(X86Reg::Efer, EFER_LME_LMA).expect("efer");
+                boot.set_gpr(X86Reg::Cr0, CR0_PE_PG).expect("cr0");
+            }
+            SoftRunner::new(machine, 1_000)
+        };
+
+        let mut runner0 = make_runner(0);
+        let mut runner1 = make_runner(1);
+
+        // Warm both vCPUs' SoftTlb on CHILD_GPA.
+        for runner in [&mut runner0, &mut runner1] {
+            let (cpu, mem) = runner.machine_mut().parts_mut();
+            let ptr = translate_va(cpu.context_mut(), mem, CHILD_GPA, SoftAccessKind::Read)
+                .expect("initial translate CHILD_GPA");
+            assert_eq!(ptr as usize, child_host.0[0].as_ptr() as usize);
+        }
+
+        // 1. Pure disjoint addition — Order 1: runner0 refreshes first, then runner1.
+        let gen0_before = runner0.machine().context().tlb_flush_generation();
+        let gen1_before = runner1.machine().context().tlb_flush_generation();
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (1, slot(1, CHILD_GPA, &mut child_host, &child_backing)),
+                (2, slot(2, EXTRA_A_GPA, &mut extra_a_host, &extra_a_backing)),
+            ],
+        );
+        runner0.refresh_memory().expect("runner0 refresh add A");
+        runner1.refresh_memory().expect("runner1 refresh add A");
+        let delta0_first = runner0.machine().context().tlb_flush_generation() - gen0_before;
+        let delta1_first = runner1.machine().context().tlb_flush_generation() - gen1_before;
+
+        // 2. Pure disjoint addition — Order 2: sibling runner1 refreshes first, then runner0.
+        let gen0_mid = runner0.machine().context().tlb_flush_generation();
+        let gen1_mid = runner1.machine().context().tlb_flush_generation();
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (1, slot(1, CHILD_GPA, &mut child_host, &child_backing)),
+                (2, slot(2, EXTRA_A_GPA, &mut extra_a_host, &extra_a_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+            ],
+        );
+        runner1.refresh_memory().expect("runner1 refresh add B");
+        runner0.refresh_memory().expect("runner0 refresh add B");
+        let delta0_second = runner0.machine().context().tlb_flush_generation() - gen0_mid;
+        let delta1_second = runner1.machine().context().tlb_flush_generation() - gen1_mid;
+
+        assert_eq!(
+            delta0_first, delta0_second,
+            "vCPU 0 TLB flush count must not depend on whether sibling vCPU 1 refreshed first"
+        );
+        assert_eq!(
+            delta1_first, delta1_second,
+            "vCPU 1 TLB flush count must not depend on whether sibling vCPU 0 refreshed first"
+        );
+        assert_eq!(
+            delta0_first, 0,
+            "pure disjoint slot addition must not spuriously flush vCPU 0 SoftTlb"
+        );
+        assert_eq!(
+            delta1_second, 0,
+            "pure disjoint slot addition must not spuriously flush vCPU 1 SoftTlb"
+        );
+        // Existing live translation for CHILD_GPA must still hit in runner0's SoftTlb.
+        {
+            let (cpu, mem) = runner0.machine_mut().parts_mut();
+            let hits_before = cpu.context().tlb_stats().hits;
+            let misses_before = cpu.context().tlb_stats().misses;
+            let ptr = translate_va(cpu.context_mut(), mem, CHILD_GPA, SoftAccessKind::Read)
+                .expect("CHILD_GPA stays cached after pure disjoint add");
+            assert_eq!(ptr as usize, child_host.0[0].as_ptr() as usize);
+            assert_eq!(
+                cpu.context().tlb_stats().hits,
+                hits_before + 1,
+                "pure disjoint add must preserve cached SoftTlb hit"
+            );
+            assert_eq!(cpu.context().tlb_stats().misses, misses_before);
+        }
+
+        // 3. Slot retirement — sibling runner1 refreshes FIRST, then runner0 refreshes SECOND.
+        // Both siblings must flush their local SoftTlb on retirement.
+        let gen0_retire = runner0.machine().context().tlb_flush_generation();
+        let gen1_retire = runner1.machine().context().tlb_flush_generation();
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (2, slot(2, EXTRA_A_GPA, &mut extra_a_host, &extra_a_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+            ],
+        );
+        runner1.refresh_memory().expect("runner1 refresh retire");
+        runner0.refresh_memory().expect("runner0 refresh retire");
+        assert!(
+            runner1.machine().context().tlb_flush_generation() > gen1_retire,
+            "runner1 must flush SoftTlb when retiring CHILD_GPA"
+        );
+        assert!(
+            runner0.machine().context().tlb_flush_generation() > gen0_retire,
+            "runner0 must ALSO flush SoftTlb on retirement even after sibling runner1 refreshed first"
+        );
+
+        // 4. Retirement followed by a pure disjoint addition before runner0 refreshes:
+        // the later addition must NOT mask the unseen retirement from runner0.
+        let gen0_masked = runner0.machine().context().tlb_flush_generation();
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+            ],
+        );
+        runner1.refresh_memory().expect("runner1 retires EXTRA_A");
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+                (4, slot(4, EXTRA_C_GPA, &mut extra_c_host, &extra_c_backing)),
+            ],
+        );
+        runner1.refresh_memory().expect("runner1 adds EXTRA_C");
+        runner0
+            .refresh_memory()
+            .expect("runner0 sees earlier retirement across later add");
+        assert!(
+            runner0.machine().context().tlb_flush_generation() > gen0_masked,
+            "later disjoint addition must not mask an unseen earlier retirement from runner0"
+        );
+    }
 }
