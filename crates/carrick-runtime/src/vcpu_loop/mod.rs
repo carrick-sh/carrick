@@ -64,7 +64,8 @@ use carrick_kernel::dispatch::{
     DispatchError, DispatchOutcome, PreparedDispatch, PreparedSyscall, SyscallCompletionToken,
     SyscallDispatcher, SyscallRequest, ThreadCtx,
 };
-use carrick_kernel::kernel::CarrierProcess;
+use carrick_kernel::kernel::continuation::{BlockingDispatchSplit, NonBlockingDispatchOutcome};
+use carrick_kernel::kernel::{CarrierProcess, KernelContext};
 use carrick_kernel::run_result::{RunResult, RuntimeError};
 
 pub mod continuation;
@@ -2139,23 +2140,27 @@ where
         // The first dispatch runs inside the host service and is counted
         // there; only a continuation resumption counts as a redispatch.
         if !crate::el1_census::enabled() || CENSUS_IN_SERVICE.with(std::cell::Cell::get) {
-            return self.redispatch_threaded_syscall_for_executor_inner(
+            return self
+                .redispatch_threaded_syscall_for_executor_inner(
+                    kernel,
+                    engine,
+                    syscall,
+                    mm_executor,
+                    host_wait,
+                )
+                .map(BlockingDispatchSplit::into_outcome);
+        }
+        let nr = syscall.request.number.raw();
+        let start = crate::el1_census::thread_cpu_ns();
+        let result = self
+            .redispatch_threaded_syscall_for_executor_inner(
                 kernel,
                 engine,
                 syscall,
                 mm_executor,
                 host_wait,
-            );
-        }
-        let nr = syscall.request.number.raw();
-        let start = crate::el1_census::thread_cpu_ns();
-        let result = self.redispatch_threaded_syscall_for_executor_inner(
-            kernel,
-            engine,
-            syscall,
-            mm_executor,
-            host_wait,
-        );
+            )
+            .map(BlockingDispatchSplit::into_outcome);
         crate::el1_census::record_redispatch(nr, start);
         result
     }
@@ -2167,7 +2172,7 @@ where
         syscall: PreparedSyscall,
         mm_executor: &mut carrick_kernel::dispatch::MmExecutorParticipation,
         host_wait: Option<carrick_kernel::dispatch::HostWaitContext<'_>>,
-    ) -> Result<DispatchOutcome, RuntimeError> {
+    ) -> Result<BlockingDispatchSplit, RuntimeError> {
         let kernel_context = self
             .service_kernel_context
             .as_ref()
@@ -2242,7 +2247,11 @@ where
             let guard = match carrick_kernel::dispatch::mm_mutation::from_executor(mm_executor) {
                 Ok(guard) => guard,
                 Err(carrick_kernel::dispatch::mm_quiesce::PtPauseError::TimedOut) => {
-                    return Ok(DispatchOutcome::errno(crate::linux_abi::LINUX_ENOMEM));
+                    return Ok(
+                        carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+                            DispatchOutcome::errno(crate::linux_abi::LINUX_ENOMEM),
+                        ),
+                    );
                 }
             };
             SyscallMmPhase::Mutation(guard)
@@ -2253,10 +2262,14 @@ where
             match signal::reconcile_guest_frame_commits(&kernel.dispatcher, engine, guard) {
                 Ok(()) => {}
                 Err(DispatchError::ReservationBusy(busy)) => {
-                    return Ok(DispatchOutcome::OwnerMemoryWait {
-                        wait: busy.wait,
-                        committed: 0,
-                    });
+                    return Ok(
+                        carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+                            DispatchOutcome::OwnerMemoryWait {
+                                wait: busy.wait,
+                                committed: 0,
+                            },
+                        ),
+                    );
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -2353,232 +2366,240 @@ where
                             )
                     }
                 })?;
-            if carrick_kernel::kernel::continuation::is_blocking_dispatch_outcome(&outcome) {
-                // The persistent executor converts this exact owned outcome into
-                // a continuation at its quantum boundary. This is the ONLY exit
-                // for a blocking outcome; the arm below only fails closed.
-                return Ok(outcome);
-            }
-            match outcome {
-                // Every blocking outcome escaped above, into the executor's
-                // continuation. Reaching this arm would mean the escape and
-                // `is_blocking_dispatch_outcome` had drifted apart, so it fails
-                // closed rather than re-entering a host wait: the retired lanes
-                // parked a host thread here through `CompatibilityThreadWaiter`,
-                // which is exactly the authority HVPatch must not take.
-                blocking @ (DispatchOutcome::BlockingWrite(_)
-                | DispatchOutcome::BlockingRecordLock(_)
-                | DispatchOutcome::WaitOnFds { .. }
-                | DispatchOutcome::WaitOnHvpatchChild { .. }
-                | DispatchOutcome::WaitOnPtraceStopSettle { .. }
-                | DispatchOutcome::WaitOnSignals { .. }
-                | DispatchOutcome::WaitOnSleep { .. }
-                | DispatchOutcome::WaitOnSharedWord { .. }) => {
-                    break 'service Err(RuntimeError::Configuration(format!(
-                        "blocking dispatch outcome reached the syscall service tail: {blocking:?}"
-                    )));
+            let non_blocking: NonBlockingDispatchOutcome =
+                match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(outcome)
+                {
+                    blocking @ BlockingDispatchSplit::Blocking(_) => {
+                        // The persistent executor converts this exact owned
+                        // outcome into a continuation at its quantum boundary.
+                        // This is the ONLY exit for a blocking outcome: the
+                        // tail below accepts only `NonBlockingDispatchOutcome`,
+                        // whose inner value is sealed to `continuation`.
+                        return Ok(blocking);
+                    }
+                    BlockingDispatchSplit::NonBlocking(non_blocking) => non_blocking,
+                };
+            let Some(process) = kernel.hvpatch_process.as_ref() else {
+                break 'service Ok(BlockingDispatchSplit::NonBlocking(non_blocking));
+            };
+            let alias = match executor::carrier::forward::HostAliasForward::split_outcome(
+                non_blocking.into_outcome(),
+            ) {
+                executor::carrier::forward::HostAliasSplit::HostAlias(alias) => alias,
+                executor::carrier::forward::HostAliasSplit::Other(other) => {
+                    break 'service require_non_blocking_split(
+                        other,
+                        "blocking dispatch outcome reached the syscall service tail",
+                    );
                 }
-                DispatchOutcome::MapHostAlias {
-                    success_retval,
-                    transaction,
-                    va,
-                    ipa,
-                    len,
-                    payload,
-                    backing,
-                    prot,
-                    prot_none,
-                } if kernel.hvpatch_process.is_some() => {
-                    let shared = backing.is_shared();
-                    let install_alias =
-                        |permit: &carrick_kernel::dispatch::mm_mutation::HostAliasPermit<'_>| {
-                            let Some(install) = transaction.claim(permit) else {
-                                drop(backing);
-                                return Ok(DispatchOutcome::Returned {
-                                    value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
-                                });
-                            };
-
-                            // The dispatch transaction is exclusively claimed, but no
-                            // backend mutation has started. Allocate every ID and event
-                            // slot before arming the backend's topology-locked staging.
-                            let capacity = carrick_hal::FrameEventCapacity::for_event_count(2)
-                                .map_err(
-                                    carrick_kernel::kernel::FrameInventoryReserveError::from,
-                                )?;
-                            let reservation = kernel_context
-                                .kernel()
-                                .reserve_frame_inventory(1, 1, capacity)?;
-                            let inventory_transaction = reservation.transaction();
-                            let process = kernel.hvpatch_process.as_ref().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "HVPatch alias inventory has no process context".to_owned(),
-                                )
-                            })?;
-                            let registry = crate::fork_quiesce::FrameRegistryGuard::acquire(
-                                carrick_observability::probes::HvpatchTopologyOperation::AliasMap,
-                                process.pid(),
-                                kernel_context.task().key().id.raw(),
-                            );
-                            // The lane decides who applies the staged alias
-                            // inventory: this arm on the host lane; the backend,
-                            // before its EL1 `MapAlias`, on the guest-owned lane
-                            // (the leaf carries the applied inventory revision).
-                            // The lane is fixed per MM and never demoted.
-                            let guest_lane = engine.live_descriptor_owner()
-                                == carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest;
-                            if let Err(error) = engine.begin_alias_inventory(reservation) {
-                                let abandoned = kernel_context
-                                    .kernel()
-                                    .frame_inventory()
-                                    .abandon(inventory_transaction);
-                                debug_assert!(abandoned);
-                                return Err(error.into());
-                            }
-
-                            let leaf_access = match engine
-                                .map_host_alias(va, ipa, len, &payload, backing)
-                            {
-                                Ok(leaf_access) => leaf_access,
-                                Err(error) => {
-                                    // A failed alias install is guest-argument-reachable
-                                    // (an oversized/awkwardly-placed mmap can exhaust the
-                                    // global frame IPA arena or fail hv_vm_map), so it must
-                                    // lower to a guest errno, never abort the VM carrier —
-                                    // one Linux process's bad mmap would otherwise kill
-                                    // EVERY process multiplexed into this carrier.
-                                    //
-                                    // Stage-1/stage-2 unwind is the backend's own (RAII host
-                                    // mappings and global-frame IPA leases); this arm rolls
-                                    // back the two publications it armed itself: the
-                                    // backend's alias staging — without which the NEXT guest
-                                    // mmap fails as an "overlapping HVPatch alias inventory
-                                    // transaction" — and the kernel's frame-inventory
-                                    // transaction. `install` is dropped unclaimed, which
-                                    // aborts the dispatcher's pending VMA commit and wakes
-                                    // blocked sibling mapping syscalls.
-                                    engine.abandon_alias_inventory();
-                                    let abandoned = kernel_context
-                                        .kernel()
-                                        .frame_inventory()
-                                        .abandon(inventory_transaction);
-                                    // A guest-lane backend that had applied the batch
-                                    // rolled it back itself; its reservation is spent.
-                                    debug_assert!(abandoned || guest_lane);
-                                    drop(registry);
-                                    drop(install);
-                                    tracing::error!(
-                                        va = format_args!("{:#x}", va.raw()),
-                                        len = format_args!("{len:#x}"),
-                                        shared,
-                                        %error,
-                                        "HVPatch alias install failed; guest mmap lowered to ENOMEM"
-                                    );
-                                    return Ok(DispatchOutcome::Returned {
-                                        value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
-                                    });
-                                }
-                            };
-                            use carrick_kernel::kernel::debug::HvpatchAliasInstallSite as Site;
-                            let guest_pid = process.pid();
-                            let guest_tid = self.this_tid.raw();
-                            let refuse = |site: Site, error: String, frame| {
-                                refuse_alias_install(
-                                    kernel,
-                                    &kernel_context,
-                                    RefuseAliasInstallSpec {
-                                        site,
-                                        guest_pid,
-                                        guest_tid,
-                                        va: va.raw(),
-                                        len,
-                                        prot,
-                                        shared,
-                                        prot_none,
-                                        error,
-                                        frame,
-                                    },
-                                )
-                            };
-                            let commit = match (engine.take_alias_inventory(), guest_lane) {
-                                (Some(commit), false) => Some(commit),
-                                // Applied by the backend before publication.
-                                (None, true) => None,
-                                (None, false) => {
-                                    return Err(refuse(
-                                        Site::InventoryCommitMissing,
-                                        "backend staged no alias inventory commit".to_owned(),
-                                        None,
-                                    ));
-                                }
-                                (Some(_), true) => {
-                                    return Err(refuse(
-                                        Site::InventoryPublish,
-                                        "guest-lane backend published an alias without applying its inventory"
-                                            .to_owned(),
-                                        None,
-                                    ));
-                                }
-                            };
-                            // Publish to the kernel frame-inventory authority BEFORE
-                            // releasing the registry guard. Staging above made a fresh
-                            // shared-file frame visible to every later installer of the
-                            // same file through the backend's shared-frame registry
-                            // (`stage_mapping_in`: `frames.shared.entry(backing)`), and
-                            // a reuser's batch names that frame WITHOUT reserving it —
-                            // the authority accepts it only if the frame is already
-                            // live. Publishing after the release (d913972c2) let a
-                            // sibling stage its reuse and publish first, and its apply
-                            // was refused with `UnreservedFrame`: the silent rc=134
-                            // carrier abort of 2026-09-08 (go-build reducer, and the
-                            // MAP_SHARED two-process reducer 4/4). Holding the
-                            // guard across the apply makes publication order equal to
-                            // staging order, as the registry reuse relies on. Lock order
-                            // is unchanged: the authority mutex is a leaf
-                            // (`frame_inventory.rs` never calls out while holding it).
-                            let published = commit.map_or(Ok(()), |commit| {
-                                apply_alias_frame_inventory(&kernel_context, commit)
-                            });
-                            drop(registry);
-                            if let Err(error) = published {
-                                return Err(refuse(
-                                    Site::InventoryPublish,
-                                    error.to_string(),
-                                    error.frame(),
-                                ));
-                            }
-
-                            carrick_kernel::dispatch::carrier_loop::finish_host_alias_stage1_install(
-                                engine,
-                                &kernel.dispatcher,
-                                install,
-                                leaf_access,
-                                va,
-                                len,
-                                prot,
-                                prot_none,
-                                shared,
-                                success_retval,
-                            )
-                            .map_err(|failure| refuse(failure.site, failure.message, None))
-                        };
-                    let mutation = match &mut mm_phase {
-                        SyscallMmPhase::Mutation(guard) => guard,
-                        SyscallMmPhase::Ordinary(_) => {
-                            tracing::error!("host-alias install lacks outer stage-1 authority");
-                            carrick_fatal!(
-                                "vcpu_loop::mm_stage1_authority",
-                                "host-alias install lacks outer stage-1 authority"
-                            )
-                        }
-                    };
-                    let permit = mutation.host_alias_permit();
-                    let installed = install_alias(&permit);
-                    break 'service installed;
+            };
+            let mutation = match &mut mm_phase {
+                SyscallMmPhase::Mutation(guard) => guard,
+                SyscallMmPhase::Ordinary(_) => {
+                    tracing::error!("host-alias install lacks outer stage-1 authority");
+                    carrick_fatal!(
+                        "vcpu_loop::mm_stage1_authority",
+                        "host-alias install lacks outer stage-1 authority"
+                    )
                 }
-                other => break 'service Ok(other),
-            }
+            };
+            let permit = mutation.host_alias_permit();
+            let installed = self.install_hvpatch_host_alias(
+                kernel,
+                &kernel_context,
+                process,
+                engine,
+                &permit,
+                alias,
+            )?;
+            break 'service require_non_blocking_split(
+                installed,
+                "host-alias install produced a blocking outcome",
+            );
         }
+    }
+
+    fn install_hvpatch_host_alias(
+        &mut self,
+        kernel: &Kernel,
+        kernel_context: &KernelContext,
+        process: &crate::hvpatch::ProcessContext,
+        engine: &mut E,
+        permit: &carrick_kernel::dispatch::mm_mutation::HostAliasPermit<'_>,
+        alias: executor::carrier::forward::HostAliasForward,
+    ) -> Result<DispatchOutcome, RuntimeError> {
+        let executor::carrier::forward::HostAliasForward {
+            transaction,
+            va,
+            ipa,
+            len,
+            success_retval,
+            payload,
+            backing,
+            prot,
+            prot_none,
+        } = alias;
+        let shared = backing.is_shared();
+        let Some(install) = transaction.claim(permit) else {
+            drop(backing);
+            return Ok(DispatchOutcome::Returned {
+                value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
+            });
+        };
+
+        // The dispatch transaction is exclusively claimed, but no
+        // backend mutation has started. Allocate every ID and event
+        // slot before arming the backend's topology-locked staging.
+        let capacity = carrick_hal::FrameEventCapacity::for_event_count(2)
+            .map_err(carrick_kernel::kernel::FrameInventoryReserveError::from)?;
+        let reservation = kernel_context
+            .kernel()
+            .reserve_frame_inventory(1, 1, capacity)?;
+        let inventory_transaction = reservation.transaction();
+        let registry = crate::fork_quiesce::FrameRegistryGuard::acquire(
+            carrick_observability::probes::HvpatchTopologyOperation::AliasMap,
+            process.pid(),
+            kernel_context.task().key().id.raw(),
+        );
+        // The lane decides who applies the staged alias
+        // inventory: this arm on the host lane; the backend,
+        // before its EL1 `MapAlias`, on the guest-owned lane
+        // (the leaf carries the applied inventory revision).
+        // The lane is fixed per MM and never demoted.
+        let guest_lane =
+            engine.live_descriptor_owner() == carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest;
+        if let Err(error) = engine.begin_alias_inventory(reservation) {
+            let abandoned = kernel_context
+                .kernel()
+                .frame_inventory()
+                .abandon(inventory_transaction);
+            debug_assert!(abandoned);
+            return Err(error.into());
+        }
+
+        let leaf_access = match engine.map_host_alias(va, ipa, len, &payload, backing) {
+            Ok(leaf_access) => leaf_access,
+            Err(error) => {
+                // A failed alias install is guest-argument-reachable
+                // (an oversized/awkwardly-placed mmap can exhaust the
+                // global frame IPA arena or fail hv_vm_map), so it must
+                // lower to a guest errno, never abort the VM carrier —
+                // one Linux process's bad mmap would otherwise kill
+                // EVERY process multiplexed into this carrier.
+                //
+                // Stage-1/stage-2 unwind is the backend's own (RAII host
+                // mappings and global-frame IPA leases); this arm rolls
+                // back the two publications it armed itself: the
+                // backend's alias staging — without which the NEXT guest
+                // mmap fails as an "overlapping HVPatch alias inventory
+                // transaction" — and the kernel's frame-inventory
+                // transaction. `install` is dropped unclaimed, which
+                // aborts the dispatcher's pending VMA commit and wakes
+                // blocked sibling mapping syscalls.
+                engine.abandon_alias_inventory();
+                let abandoned = kernel_context
+                    .kernel()
+                    .frame_inventory()
+                    .abandon(inventory_transaction);
+                // A guest-lane backend that had applied the batch
+                // rolled it back itself; its reservation is spent.
+                debug_assert!(abandoned || guest_lane);
+                drop(registry);
+                drop(install);
+                tracing::error!(
+                    va = format_args!("{:#x}", va.raw()),
+                    len = format_args!("{len:#x}"),
+                    shared,
+                    %error,
+                    "HVPatch alias install failed; guest mmap lowered to ENOMEM"
+                );
+                return Ok(DispatchOutcome::Returned {
+                    value: crate::linux_abi::LINUX_ENOMEM.guest_retval(),
+                });
+            }
+        };
+        use carrick_kernel::kernel::debug::HvpatchAliasInstallSite as Site;
+        let guest_pid = process.pid();
+        let guest_tid = self.this_tid.raw();
+        let refuse = |site: Site, error: String, frame| {
+            refuse_alias_install(
+                kernel,
+                kernel_context,
+                RefuseAliasInstallSpec {
+                    site,
+                    guest_pid,
+                    guest_tid,
+                    va: va.raw(),
+                    len,
+                    prot,
+                    shared,
+                    prot_none,
+                    error,
+                    frame,
+                },
+            )
+        };
+        let commit = match (engine.take_alias_inventory(), guest_lane) {
+            (Some(commit), false) => Some(commit),
+            // Applied by the backend before publication.
+            (None, true) => None,
+            (None, false) => {
+                return Err(refuse(
+                    Site::InventoryCommitMissing,
+                    "backend staged no alias inventory commit".to_owned(),
+                    None,
+                ));
+            }
+            (Some(_), true) => {
+                return Err(refuse(
+                    Site::InventoryPublish,
+                    "guest-lane backend published an alias without applying its inventory"
+                        .to_owned(),
+                    None,
+                ));
+            }
+        };
+        // Publish to the kernel frame-inventory authority BEFORE
+        // releasing the registry guard. Staging above made a fresh
+        // shared-file frame visible to every later installer of the
+        // same file through the backend's shared-frame registry
+        // (`stage_mapping_in`: `frames.shared.entry(backing)`), and
+        // a reuser's batch names that frame WITHOUT reserving it —
+        // the authority accepts it only if the frame is already
+        // live. Publishing after the release (d913972c2) let a
+        // sibling stage its reuse and publish first, and its apply
+        // was refused with `UnreservedFrame`: the silent rc=134
+        // carrier abort of 2026-09-08 (go-build reducer, and the
+        // MAP_SHARED two-process reducer 4/4). Holding the
+        // guard across the apply makes publication order equal to
+        // staging order, as the registry reuse relies on. Lock order
+        // is unchanged: the authority mutex is a leaf
+        // (`frame_inventory.rs` never calls out while holding it).
+        let published = commit.map_or(Ok(()), |commit| {
+            apply_alias_frame_inventory(kernel_context, commit)
+        });
+        drop(registry);
+        if let Err(error) = published {
+            return Err(refuse(
+                Site::InventoryPublish,
+                error.to_string(),
+                error.frame(),
+            ));
+        }
+
+        carrick_kernel::dispatch::carrier_loop::finish_host_alias_stage1_install(
+            engine,
+            &kernel.dispatcher,
+            install,
+            leaf_access,
+            va,
+            len,
+            prot,
+            prot_none,
+            shared,
+            success_retval,
+        )
+        .map_err(|failure| refuse(failure.site, failure.message, None))
     }
 
     pub(super) fn complete_returned(
@@ -2713,6 +2734,18 @@ where
         };
         completion.publish_return(reporter, value);
         Ok(())
+    }
+}
+
+fn require_non_blocking_split(
+    outcome: DispatchOutcome,
+    context: &str,
+) -> Result<BlockingDispatchSplit, RuntimeError> {
+    match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(outcome) {
+        non_blocking @ BlockingDispatchSplit::NonBlocking(_) => Ok(non_blocking),
+        BlockingDispatchSplit::Blocking(blocking) => Err(RuntimeError::Configuration(format!(
+            "{context}: {blocking:?}"
+        ))),
     }
 }
 
@@ -3739,6 +3772,15 @@ pub(crate) mod tests {
             carrick_hal::FrameInventoryReservation,
         )>,
         pub(crate) exec_support: bool,
+        pub(crate) alias_support: bool,
+        pub(crate) alias_guest_lane: bool,
+        pub(crate) alias_drop_commit: bool,
+        pub(crate) alias_fail_map: Option<String>,
+        pub(crate) alias_inventory: Option<carrick_hal::FrameInventoryReservation>,
+        pub(crate) alias_inventory_arms: usize,
+        pub(crate) alias_inventory_abandons: usize,
+        pub(crate) alias_map_calls: Vec<(carrick_guest_mem::GuestVa, u64, bool)>,
+        pub(crate) alias_guest_lane_context: Option<carrick_kernel::kernel::KernelContext>,
         pub(crate) snapshot_cpu: Option<carrick_hal::threaded::GuestCpuState>,
         pub(crate) frame_cow_owner_inventory: Option<Arc<dyn carrick_hal::FrameCowOwnerInventory>>,
         pub(crate) installed_table_arena_sources: usize,
@@ -4162,6 +4204,120 @@ pub(crate) mod tests {
             Ok(())
         }
 
+        fn begin_alias_inventory(
+            &mut self,
+            reservation: carrick_hal::FrameInventoryReservation,
+        ) -> Result<(), TrapError> {
+            if !self.alias_support {
+                drop(reservation);
+                return Err(TrapError::Hypervisor(
+                    "backend does not expose alias frame inventory".to_owned(),
+                ));
+            }
+            self.alias_inventory_arms += 1;
+            if self.alias_inventory.replace(reservation).is_some() {
+                return Err(TrapError::Hypervisor(
+                    "overlapping test alias inventory transaction".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+
+        fn take_alias_inventory(&mut self) -> Option<carrick_hal::FrameInventoryCommit<()>> {
+            let mut reservation = self.alias_inventory.take()?;
+            if self.alias_drop_commit {
+                if self.alias_guest_lane
+                    && let Some(context) = &self.alias_guest_lane_context
+                {
+                    let transaction = reservation.transaction();
+                    let frame = reservation.claim_frame().expect("test alias frame");
+                    let mapping = reservation.claim_mapping().expect("test alias mapping");
+                    let generation = carrick_hal::MappingGeneration::from_backend_counter(
+                        std::num::NonZeroU64::new(1).unwrap(),
+                    );
+                    reservation
+                        .push(carrick_hal::FrameInventoryEvent::PrepareMapping {
+                            transaction,
+                            frame,
+                            mapping,
+                            generation,
+                            gpa: carrick_guest_mem::Gpa::new(0x8000),
+                            length: carrick_hal::FrameLength::from_mapping_extent(
+                                std::num::NonZeroU64::new(0x4000).unwrap(),
+                            ),
+                            permissions: carrick_hal::MemPerms {
+                                read: true,
+                                write: true,
+                                exec: false,
+                            },
+                        })
+                        .expect("test alias prepare");
+                    reservation
+                        .push(carrick_hal::FrameInventoryEvent::PublishMapping {
+                            transaction,
+                            mapping,
+                            generation,
+                        })
+                        .expect("test alias publish");
+                    let commit = reservation.commit(());
+                    apply_alias_frame_inventory(context, commit)
+                        .expect("guest-lane backend applies alias inventory");
+                }
+                return None;
+            }
+            let transaction = reservation.transaction();
+            let frame = reservation.claim_frame().expect("test alias frame");
+            let mapping = reservation.claim_mapping().expect("test alias mapping");
+            let generation = carrick_hal::MappingGeneration::from_backend_counter(
+                std::num::NonZeroU64::new(1).unwrap(),
+            );
+            reservation
+                .push(carrick_hal::FrameInventoryEvent::PrepareMapping {
+                    transaction,
+                    frame,
+                    mapping,
+                    generation,
+                    gpa: carrick_guest_mem::Gpa::new(0x8000),
+                    length: carrick_hal::FrameLength::from_mapping_extent(
+                        std::num::NonZeroU64::new(0x4000).unwrap(),
+                    ),
+                    permissions: carrick_hal::MemPerms {
+                        read: true,
+                        write: true,
+                        exec: false,
+                    },
+                })
+                .expect("test alias prepare");
+            reservation
+                .push(carrick_hal::FrameInventoryEvent::PublishMapping {
+                    transaction,
+                    mapping,
+                    generation,
+                })
+                .expect("test alias publish");
+            Some(reservation.commit(()))
+        }
+
+        fn abandon_alias_inventory(&mut self) -> bool {
+            self.alias_inventory_abandons += 1;
+            self.alias_inventory.take().is_some()
+        }
+
+        fn map_host_alias(
+            &mut self,
+            va: carrick_guest_mem::GuestVa,
+            _ipa: carrick_guest_mem::Gpa,
+            len: u64,
+            _payload: &[u8],
+            backing: carrick_hal::HostAliasBacking,
+        ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
+            self.alias_map_calls.push((va, len, backing.is_shared()));
+            if let Some(reason) = self.alias_fail_map.take() {
+                return Err(TrapError::Hypervisor(reason));
+            }
+            Ok(carrick_hal::HostAliasLeafAccess::new(true, false))
+        }
+
         fn begin_exec_inventory(
             &mut self,
             retired: Option<carrick_hal::FrameInventoryReservation>,
@@ -4278,6 +4434,14 @@ pub(crate) mod tests {
         ) -> Result<(), TrapError> {
             self.installed_table_arena_sources += 1;
             Ok(())
+        }
+
+        fn live_descriptor_owner(&self) -> carrick_mmu_core::aarch64::LiveDescriptorOwner {
+            if self.alias_guest_lane {
+                carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest
+            } else {
+                carrick_mmu_core::aarch64::LiveDescriptorOwner::Host
+            }
         }
 
         fn supports_in_process_fork(&self) -> bool {
@@ -6683,6 +6847,409 @@ pub(crate) mod tests {
 
         // Unclassified (e.g. SVC) → None.
         assert_eq!(lower_el0_fault(esr(0x15), elr, far), None);
+    }
+
+    /// Production-entry witness for `ThreadRuntimeState::redispatch_threaded_syscall_for_executor_inner`:
+    /// - blocking syscall (`nanosleep`) escapes via `BlockingDispatchSplit::Blocking`, never
+    ///   entering `HostAliasForward` lowering or `install_hvpatch_host_alias`;
+    /// - plain non-blocking syscall (`getpid`) passes through `BlockingDispatchSplit::NonBlocking`;
+    /// - `MapHostAlias` (`mmap` high VA) with `hvpatch_process.is_some()` routes through
+    ///   `forward::HostAliasForward` (`SeatForward::HostAlias`) -> `install_hvpatch_host_alias`,
+    ///   publishing frame inventory on host lane, accepting backend-applied commits on guest lane,
+    ///   refusing host-lane missing commits (`InventoryCommitMissing`) and guest-lane unapplied
+    ///   commits (`InventoryPublish`), and lowering `map_host_alias` failure to `ENOMEM` while
+    ///   rolling back alias + frame inventory staging;
+    /// - `MapHostAlias` with `hvpatch_process.is_none()` passes through untouched as `NonBlocking`.
+    #[test]
+    fn redispatch_threaded_syscall_splits_blocking_and_routes_host_alias_through_forward() {
+        use carrick_kernel::kernel::continuation::BlockingDispatchSplit;
+        use carrick_kernel::kernel::debug::{AbortReason, HvpatchAliasInstallSite as Site};
+
+        let make_state_and_kernel = |pid: i32, with_hvpatch_process: bool| {
+            let dispatcher = SyscallDispatcher::new();
+            let (process, root) = crate::hvpatch::process_context_for_tests_with_clock(pid, None);
+            if with_hvpatch_process {
+                dispatcher.bind_hvpatch_process(Arc::new(process.clone()));
+            }
+            let kernel = Arc::new(KernelState::new(
+                dispatcher,
+                Arc::new(EndpointTestSignalPump),
+                Arc::new(EndpointTestSignalArrival),
+                with_hvpatch_process.then_some(process.clone()),
+                None,
+            ));
+            let tid = root.thread().registry_id();
+            let registry = Arc::new(ThreadRegistry::new(tid));
+            let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                registry,
+                Arc::new(FutexTable::new()),
+                Arc::new(NoopPlatformFutex),
+                Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                kernel.process_fork_barrier.clone(),
+                kernel.crash_capture.clone(),
+                Some(Arc::clone(root.thread())),
+                with_hvpatch_process.then_some(process.pid()),
+                root.thread().key().tid,
+                kernel.fatal_signal.current_generation(),
+                tid,
+                Arc::new(Mutex::new(Vec::new())),
+                Arc::new(carrick_hal::GenericVcpuRegistry::new()),
+                carrick_hal::InGuestFlag::for_guest_thread(),
+                1_000,
+            );
+            state.service_kernel_context = Some(root.retain_exact());
+            let mm_executor = kernel.dispatcher.enter_mm_executor().unwrap();
+            (kernel, root, state, mm_executor)
+        };
+
+        let prepare = |kernel: &KernelState,
+                       root: &carrick_kernel::kernel::KernelContext,
+                       nr: u64,
+                       args: [u64; 6]| {
+            let request = SyscallRequest::new(nr, carrick_kernel::compat::SyscallArgs::new(args));
+            match kernel
+                .dispatcher
+                .prepare_syscall(root, request, &kernel.reporter)
+                .expect("prepare syscall")
+            {
+                PreparedDispatch::Invoke(prepared) => prepared,
+                PreparedDispatch::Complete { outcome, .. } => {
+                    panic!("expected invoke for nr={nr}, got complete {outcome:?}")
+                }
+            }
+        };
+
+        // 1. Blocking (`nanosleep`), non-blocking (`getpid`), and Host-lane `MapHostAlias`
+        //    success + failure rollback all run through the production entry.
+        let (kernel, root, mut state, mut mm_executor) = make_state_and_kernel(67_401, true);
+        let mut engine = CrashCaptureTestEngine {
+            alias_support: true,
+            ..CrashCaptureTestEngine::default()
+        };
+        let mut ts = vec![0u8; 16];
+        ts[0..8].copy_from_slice(&0_i64.to_ne_bytes());
+        ts[8..16].copy_from_slice(&5_000_000_i64.to_ne_bytes());
+        engine.guest_memory.insert(0x4000, ts);
+
+        let sleep_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::NANOSLEEP.raw(),
+            [0x4000, 0, 0, 0, 0, 0],
+        );
+        let sleep_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                sleep_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect("nanosleep dispatches");
+        let BlockingDispatchSplit::Blocking(blocking) = sleep_split else {
+            panic!("blocking nanosleep must escape via BlockingDispatchSplit::Blocking");
+        };
+        assert!(matches!(
+            blocking.as_outcome(),
+            DispatchOutcome::WaitOnSleep { .. }
+        ));
+        assert!(engine.alias_map_calls.is_empty());
+        assert_eq!(engine.alias_inventory_arms, 0);
+
+        let getpid_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::GETPID.raw(),
+            [0; 6],
+        );
+        let getpid_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                getpid_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect("getpid dispatches");
+        let BlockingDispatchSplit::NonBlocking(getpid_nb) = getpid_split else {
+            panic!("getpid must route through BlockingDispatchSplit::NonBlocking");
+        };
+        assert_eq!(
+            getpid_nb.into_outcome(),
+            DispatchOutcome::Returned { value: 67_401 }
+        );
+        assert!(engine.alias_map_calls.is_empty());
+
+        // Host-lane MapHostAlias success via high-VA mmap.
+        let alias_va: u64 = 0x0000_0100_0000_0000;
+        let mmap_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                alias_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_PRIVATE
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let mmap_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                mmap_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect("host-lane MapHostAlias installs");
+        let BlockingDispatchSplit::NonBlocking(mmap_nb) = mmap_split else {
+            panic!("installed MapHostAlias must return BlockingDispatchSplit::NonBlocking");
+        };
+        assert_eq!(
+            mmap_nb.into_outcome(),
+            DispatchOutcome::Returned {
+                value: alias_va as i64
+            }
+        );
+        assert_eq!(
+            engine.alias_map_calls,
+            vec![(carrick_guest_mem::GuestVa::new(alias_va), 0x4000, false)]
+        );
+        assert_eq!(engine.alias_inventory_arms, 1);
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .snapshot_for_mm(root.shared().mm().id())
+                .mappings
+                .len(),
+            1,
+            "host-lane alias install must publish frame inventory to the exact MM"
+        );
+
+        // Failed engine.map_host_alias lowers to ENOMEM and abandons both backend
+        // staging and kernel frame-inventory reservation so a subsequent mmap succeeds.
+        let fail_va: u64 = 0x0000_0100_0001_0000;
+        engine.alias_fail_map = Some("injected stage-2 map exhaustion".to_owned());
+        let fail_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                fail_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_SHARED
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let fail_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                fail_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect("failed map_host_alias lowers to ENOMEM, never aborts carrier");
+        let BlockingDispatchSplit::NonBlocking(fail_nb) = fail_split else {
+            panic!("failed map_host_alias must return BlockingDispatchSplit::NonBlocking");
+        };
+        assert_eq!(
+            fail_nb.into_outcome(),
+            DispatchOutcome::Returned {
+                value: carrick_abi::LINUX_ENOMEM.guest_retval()
+            }
+        );
+        assert_eq!(engine.alias_inventory_abandons, 1);
+        assert!(engine.alias_inventory.is_none());
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .snapshot_for_mm(root.shared().mm().id())
+                .mappings
+                .len(),
+            1,
+            "failed alias install must leave frame inventory unchanged"
+        );
+
+        // Host-lane missing commit (None, false) refuses with InventoryCommitMissing.
+        engine.alias_drop_commit = true;
+        let missing_va: u64 = 0x0000_0100_0002_0000;
+        let missing_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                missing_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_PRIVATE
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let err = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                missing_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect_err("host-lane missing commit must refuse");
+        assert!(
+            matches!(
+                &err,
+                RuntimeError::KernelAborted { post_mortem, .. }
+                    if matches!(
+                        post_mortem.reason,
+                        AbortReason::HvpatchAliasInstall {
+                            site: Site::InventoryCommitMissing,
+                            ..
+                        }
+                    )
+            ),
+            "expected InventoryCommitMissing refusal, got {err:?}"
+        );
+
+        // 2. Guest-lane: backend-applied commit (None, true) succeeds; unapplied
+        //    commit (Some(_), true) refuses with InventoryPublish.
+        let (kernel_g, root_g, mut state_g, mut mm_executor_g) =
+            make_state_and_kernel(67_402, true);
+        let mut engine_g = CrashCaptureTestEngine {
+            alias_support: true,
+            alias_guest_lane: true,
+            alias_drop_commit: true,
+            alias_guest_lane_context: Some(root_g.retain_exact()),
+            ..CrashCaptureTestEngine::default()
+        };
+        let guest_ok_va: u64 = 0x0000_0100_0003_0000;
+        let guest_ok_prepared = prepare(
+            &kernel_g,
+            &root_g,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                guest_ok_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_PRIVATE
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let guest_ok_split = state_g
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel_g,
+                &mut engine_g,
+                guest_ok_prepared,
+                &mut mm_executor_g,
+                None,
+            )
+            .expect("guest-lane backend-applied alias install succeeds");
+        assert_eq!(
+            guest_ok_split.into_outcome(),
+            DispatchOutcome::Returned {
+                value: guest_ok_va as i64
+            }
+        );
+
+        engine_g.alias_drop_commit = false;
+        let guest_bad_va: u64 = 0x0000_0100_0004_0000;
+        let guest_bad_prepared = prepare(
+            &kernel_g,
+            &root_g,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                guest_bad_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_PRIVATE
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let guest_err = state_g
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel_g,
+                &mut engine_g,
+                guest_bad_prepared,
+                &mut mm_executor_g,
+                None,
+            )
+            .expect_err("guest-lane unapplied commit must refuse");
+        assert!(
+            matches!(
+                &guest_err,
+                RuntimeError::KernelAborted { post_mortem, .. }
+                    if matches!(
+                        post_mortem.reason,
+                        AbortReason::HvpatchAliasInstall {
+                            site: Site::InventoryPublish,
+                            ..
+                        }
+                    )
+            ),
+            "expected InventoryPublish refusal on guest lane, got {guest_err:?}"
+        );
+
+        // 3. Without hvpatch_process, MapHostAlias passes through untouched as NonBlocking.
+        let (kernel_plain, root_plain, mut state_plain, mut mm_executor_plain) =
+            make_state_and_kernel(67_403, false);
+        let mut engine_plain = CrashCaptureTestEngine {
+            alias_support: true,
+            ..CrashCaptureTestEngine::default()
+        };
+        let passthrough_va: u64 = 0x0000_0100_0005_0000;
+        let passthrough_prepared = prepare(
+            &kernel_plain,
+            &root_plain,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                passthrough_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_PRIVATE
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let passthrough_split = state_plain
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel_plain,
+                &mut engine_plain,
+                passthrough_prepared,
+                &mut mm_executor_plain,
+                None,
+            )
+            .expect("MapHostAlias without hvpatch_process passes through");
+        let BlockingDispatchSplit::NonBlocking(passthrough_nb) = passthrough_split else {
+            panic!("MapHostAlias without hvpatch_process must be NonBlocking");
+        };
+        assert!(
+            matches!(
+                passthrough_nb.as_outcome(),
+                DispatchOutcome::MapHostAlias { va, len: 0x4000, .. } if va.raw() == passthrough_va
+            ),
+            "expected raw MapHostAlias passthrough, got {:?}",
+            passthrough_nb.as_outcome()
+        );
+        assert!(engine_plain.alias_map_calls.is_empty());
+        assert_eq!(engine_plain.alias_inventory_arms, 0);
     }
 }
 
