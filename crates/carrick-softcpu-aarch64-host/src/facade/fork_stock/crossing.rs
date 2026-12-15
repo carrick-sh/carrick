@@ -1,8 +1,7 @@
 //! The soft carrier's fork-stock crossing, op 3 (#4102 L6a-2 PR 3).
 //!
 //! The order, the authentication and the settlement's release are the
-//! shared protocol's
-//! ([`serve_fork_stock_crossing`](carrick_hal::fork_stock::crossing::serve_fork_stock_crossing));
+//! shared protocol's ([`serve_fork_stock_crossing`]);
 //! the stopped CPU's records are the AArch64 half every ARM carrier shares
 //! ([`StoppedForkCrossing`]); the loan, reserve and settle custody steps are
 //! the neutral `serve_loan`, `serve_reserve` and `serve_settle` HVF also
