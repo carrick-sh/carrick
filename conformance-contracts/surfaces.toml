@@ -38,6 +38,8 @@ surfaces = [
   { path = "crates/carrick-aarch64/src/foreign_mm.rs", contract = "kernel.mm.native-code-content" },
   { path = "crates/carrick-aarch64/src/foreign_mm.rs", contract = "kernel.mm.native-code-drain" },
   { path = "crates/carrick-aarch64/src/foreign_mm/el1_publication.rs", contract = "kernel.el1.stage1-publication" },
+  { path = "crates/carrick-aarch64/src/fork_crossing.rs", contract = "kernel.el1.fork-cow" },
+  { path = "crates/carrick-aarch64/src/fork_crossing_tests.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-aarch64/src/frame_inventory.rs", contract = "kernel.el1.anonymous-reservations" },
   { path = "crates/carrick-aarch64/src/frame_inventory.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-aarch64/src/frame_inventory.rs", contract = "kernel.mm.backing-maintenance-lookup" },
