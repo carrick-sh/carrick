@@ -23,6 +23,8 @@ mod native_signal_resume_tests;
 mod native_signal_work_return_tests;
 #[cfg(all(test, not(target_os = "macos")))]
 mod pipe_metadata_tests;
+#[cfg(test)]
+mod root_thread_stock_tests;
 
 use super::aarch64_process::{Aarch64NativeProcessService, ForkStockCrossing};
 #[cfg(test)]
