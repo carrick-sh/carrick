@@ -1368,6 +1368,7 @@ fn a_child_an_exec_predecessor_or_descriptor_tables_alone_refuse_a_new_carrier_o
 ///   child recycled its MM and root, and
 /// - a replay of an already-settled `Copy` commit (while quarantined or after
 ///   reclaim + recycle)
+///
 /// are refused `StaleExecution` with nothing changed (#4137 round 2 P0-1).
 #[test]
 fn a_stale_borrowed_exec_commit_from_vfork_loan_and_replay_cannot_retire_a_newer_child() {

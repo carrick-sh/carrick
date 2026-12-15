@@ -35,7 +35,8 @@ use carrick_el1_abi::{
 use carrick_guest_arch::{AddressContext, RootGpa};
 
 use super::{
-    ChildAddressTags, ForkControlCapacity, ForkStock, ForkStockServiceError, GrantExecution, MmKey,
+    ChildAddressTags, ChildCustodyAccess, ExecutionIdentity, ForkControlCapacity, ForkStock,
+    ForkStockServiceError, GrantExecution, MmKey,
 };
 
 /// One lifecycle-only loan's identity. Only [`ForkStock::lend_lifecycle`]
@@ -73,15 +74,6 @@ pub(super) struct LentLifecycle {
     borrower: VforkBorrower,
     lifecycle: ForkLifecycleLoan,
     pub(super) control: ForkControlCapacity,
-}
-
-/// The MM key of an execution whose binding is issued for the MM its
-/// address context runs on; `None` for an unissued or mismatched binding.
-fn bound_mm(execution: GrantExecution) -> Option<MmKey> {
-    let mm = execution.context.mm.raw().get();
-    (execution.binding.issued() && execution.binding.mm.raw() == mm)
-        .then(|| ReservationMm::new(mm).and_then(MmKey::of))
-        .flatten()
 }
 
 impl<T: ChildAddressTags, C> ForkStock<T, C> {
@@ -188,7 +180,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         borrower: VforkBorrower,
         clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
     ) -> Result<(), ForkStockServiceError> {
-        let on = bound_mm(execution);
+        let on = ExecutionIdentity::of(execution).map(|id| id.key);
         let lent = self
             .lent_lifecycles
             .get(&id)
@@ -252,7 +244,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     ) -> Option<(LifecycleLoanId, VforkBorrower)> {
         // An execution whose binding is unissued or names another MM has
         // no loan, whatever its context says.
-        bound_mm(execution)?;
+        ExecutionIdentity::of(execution)?;
         let task = execution.binding.task.raw();
         // The binding's task key is the task id alone. A borrower's serial
         // draws from the same small integers, so matching it too would
@@ -295,19 +287,19 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// successor root's; the carrier's boot-built root has none), and an MM
     /// that is neither retired nor an exec's pending predecessor.
     fn exact_lender(&self, execution: GrantExecution) -> Option<MmKey> {
-        let lender = super::ChildIncarnation::of_execution(execution)?;
-        let (key, mm) = (lender.key, lender.mm);
-        let row_exact = match (self.children.contains_key(&key), self.roots.get(&key)) {
-            (true, _) => self.committed_child(lender).is_some(),
-            (false, Some((owner, root))) => lender.names(self.carrier, *owner, *root),
-            (false, None) => true,
+        let id = ExecutionIdentity::of(execution)?;
+        let live_owner = if self.children.contains_key(&id.key) {
+            self.authenticate_child_execution(execution, ChildCustodyAccess::Live)
+                .is_some()
+        } else {
+            !self.quarantine.contains_key(&id.key)
+                && self.matches_root_or_unregistered_execution(id)
         };
-        let retiring = self.quarantine.contains_key(&key)
-            || self
-                .exec_predecessors
-                .values()
-                .any(|pending| pending.predecessor == mm);
-        (row_exact && !retiring).then_some(key)
+        let exec_pending = self
+            .exec_predecessors
+            .values()
+            .any(|pending| pending.predecessor == id.mm);
+        (live_owner && !exec_pending).then_some(id.key)
     }
 
     /// A borrowing vfork child's exec commit (#3799): loan `id`'s record and
@@ -336,7 +328,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             let released = tags.release_unpublished(successor_tag);
             Err((released.err().unwrap_or(error), physical))
         };
-        let on = bound_mm(execution);
+        let on = ExecutionIdentity::of(execution).map(|id| id.key);
         let lender = MmKey::of(lender_mm);
         let Some(lent) = self.lent_lifecycles.get(&id) else {
             return refuse(
@@ -376,6 +368,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         }
+        // Mint the exact live lender child identity through the one custody
+        // entry before mutating anything: only that incarnation may be
+        // retired by a later `PREDECESSOR_RETIRED` settlement.
+        let retained_child = self.authenticate_child_execution(execution, ChildCustodyAccess::Live);
         // All validation completed; the removal is exact by the lookup above.
         let Some(lent) = self.lent_lifecycles.remove(&id) else {
             return refuse(
@@ -400,12 +396,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             self.committed_tables
                 .insert(successor_key, successor_tables);
         }
-        // The lender row the borrowed MM was at this commit, by its whole
-        // identity: its settlement may retire only that incarnation.
-        let retained_child = self
-            .children
-            .get(&lent.lender_key)
-            .and_then(|row| super::ChildIncarnation::of_owner(row.owner, row.root));
         self.counters.lifecycle_loan_exec_commits =
             self.counters.lifecycle_loan_exec_commits.saturating_add(1);
         Ok(super::ExecCommit::Borrowed(super::BorrowedExecCommit {
@@ -433,7 +423,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 ///     lender: mm,
 ///     successor: mm,
 ///     successor_tag: (),
-///     retained_child: true,
+///     retained_child: None,
 /// };
 /// ```
 #[derive(Debug)]
