@@ -170,6 +170,12 @@ fn deliver_boundary_wakes(
             // `Transferring` while every vCPU idles (#641).
             crate::el1_zone::hand_back_completions_in(zone);
             owned_recall::notify(zone, carrick_sched_core::Waker::Host);
+            // An EL1 wake or thread birth on a host-loaded slot (`queued_own`)
+            // rings the host-work doorbell without arming the slot's virtual
+            // timer: recompute fairness demand at this boundary (#4141).
+            if zone.has_queued() {
+                crate::el1_zone::notify_zone_demand_changed();
+            }
         }
     }
     if let Some(doorbell) = doorbell {
