@@ -1,3 +1,10 @@
+# #4085 (#3948, L4c): introduces typed OwnerMemoryAction in
+# carrick-kernel::dispatch::copyout and shared resolve_owner_memory_action in
+# carrick-runtime::vcpu_loop::owner_wait, retiring 4 dispatch_outcome_match
+# sites across vcpu_loop/{threads,binding}.rs (14 -> 10; hvf 13 -> 9).
+# Behaviour-preserving refactor; this contract's semantics, bindings and
+# budgets are unchanged (new witnesses bound under kernel.memory.owner-wait
+# and kernel.copyout.owner-refusal).
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The classifier selects the exec caller by
 # its record. Non-owner lanes use the existing member retirement and receipt

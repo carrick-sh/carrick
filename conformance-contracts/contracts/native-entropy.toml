@@ -1,3 +1,10 @@
+# #4085 (#3948, L4c): introduces typed OwnerMemoryAction in
+# carrick-kernel::dispatch::copyout and shared resolve_owner_memory_action in
+# carrick-runtime::vcpu_loop::owner_wait, retiring 4 dispatch_outcome_match
+# sites across vcpu_loop/{threads,binding}.rs (14 -> 10; hvf 13 -> 9).
+# Behaviour-preserving refactor; this contract's semantics, bindings and
+# budgets are unchanged (new witnesses bound under kernel.memory.owner-wait
+# and kernel.copyout.owner-refusal).
 # #3389 (PR #3473): x86 CarrierCpu::run_loaded admits NATIVE_RUN_FAILURE_PORT
 # on maintenance_root, and Cpl0HostCustody::service_run_failure walks
 # maintenance_root to decode the NativeRunFailure report instead of refusing

@@ -1,3 +1,9 @@
+# #4085 (#3948, L4c): introduces typed OwnerMemoryAction in
+# carrick-kernel::dispatch::copyout and shared resolve_owner_memory_action in
+# carrick-runtime::vcpu_loop::owner_wait, retiring 4 dispatch_outcome_match
+# sites across vcpu_loop/{threads,binding}.rs (14 -> 10; hvf 13 -> 9).
+# Behaviour-preserving refactor; semantics and budgets are unchanged, and the
+# clone-TID owner-action witnesses are bound below.
 # #4082 (#4081, L4c layer 4): deletes the HVF single-threaded fixture loop
 # (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop and
 # SplitView, the run_syscall_loop entries) with the helpers only it reached
@@ -74,6 +80,7 @@ rationale = "An admitted EL1 owner may refuse a host copyout or length read tran
 
 [bindings]
 vm_free = [
+  "carrick-runtime::vcpu_loop::threads::clone_tid_output_tests::{owner_suspension_in_tid_capture_or_publish_preserves_wait_outcome_without_efault,clone_tid_publish_prepared_pair_distinguishes_owner_action_from_fault} (#4085/#3948: prepared-pair and fallback clone-TID capture/publish lower every retryable MemoryPrepareError/MemoryError through OwnerMemoryAction while faults still lower to Fault/EFAULT)",
   "carrick-kernel::dispatch::fs::rw::iovec_owner_wait_tests::readv_iovec_intake_preserves_direct_owner_refusal",
   "carrick-el1-linux::native_process_signals::tests::duplicate_member_projection_must_preserve_pending",
   "carrick-kernel::dispatch::copyout::tests",
