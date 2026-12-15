@@ -19,8 +19,8 @@ use alloc::{sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 use carrick_softmmu::block_cache::{
-    BlockCache, ChainGeneration, ChainState, ChainTransition, CodeBytes, CodeFootprint,
-    ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    BlockCache, BlockCacheL1Stats, ChainGeneration, ChainState, ChainTransition, CodeBytes,
+    CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
 use carrick_softmmu::slow_path::{
@@ -1235,6 +1235,13 @@ impl<C> DispatchCache<C> {
     /// Resident code now, and its high-water mark.
     pub fn census(&self) -> ResidencyCensus {
         self.state.blocks.census()
+    }
+
+    /// Direct-mapped L1 slot index hit/miss counters on this cache's
+    /// [`BlockCache`].
+    #[must_use]
+    pub fn block_cache_l1_stats(&self) -> BlockCacheL1Stats {
+        self.state.blocks.l1_stats()
     }
 
     /// Memory-exit breakdown accumulated across runs sharing this cache.
@@ -3536,6 +3543,119 @@ mod tests {
             AARCH64_RESIDENCY.blocks.get() >= 64 * 1024,
             "AARCH64_RESIDENCY must hold at least 64K blocks (got {})",
             AARCH64_RESIDENCY.blocks.get()
+        );
+    }
+
+    /// #4078 Factor #1 AArch64 dispatcher witness: a 1,024-block working set
+    /// executed through `run_controlled` with `retain_blocks = true` must hit
+    /// the shared 4,096-entry `BlockCache` L1 index at >=75% in steady state
+    /// (proves both 4K L1 capacity and full 12-bit hashing without `>> 56`
+    /// truncation).
+    #[test]
+    fn dispatch_cache_l1_holds_1024_hot_blocks_without_thrashing() {
+        struct DomainFlat {
+            flat: Flat,
+            domain: ExtentTableId,
+        }
+        impl GuestMemory for DomainFlat {
+            fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+                self.flat.read(a, bytes)
+            }
+            fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+                self.flat.write(a, bytes)
+            }
+            fn code_cache_domain(&self) -> Option<ExtentTableId> {
+                Some(self.domain)
+            }
+            fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
+                Some(CodeGeneration(1))
+            }
+            fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
+                Some(CodeGeneration(1))
+            }
+        }
+
+        const BLOCKS: usize = 1024;
+        const PASSES: u64 = 4;
+        let table = carrick_softmmu::ExtentTable::new().expect("extent table");
+        let mut mem = DomainFlat {
+            flat: Flat::default(),
+            domain: table.identity(),
+        };
+        // 1,023 `b .+4` blocks, then `subs x1, x1, #1; b.ne ENTRY`, then `hvc #2`.
+        let mut words = alloc::vec![0x1400_0001u32; BLOCKS - 1];
+        words.push(0xf100_0421); // subs x1, x1, #1
+        let back = -(BLOCKS as i32);
+        words.push(0x5400_0001u32 | (((back as u32) & 0x7_ffff) << 5)); // b.ne ENTRY
+        words.push(0xd400_0042); // hvc #2
+        mem.flat.code(ENTRY, &words);
+
+        let mut cpu = el1();
+        cpu.write_operand(
+            crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
+            crate::state::RegisterValue(1),
+        );
+        let mut monitor = ExclusiveMonitor::default();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        // Warm pass (1 iteration).
+        let warm = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut GuestSemantics,
+            BlockLimits::default(),
+            (BLOCKS as u64) * 4,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            warm.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        let after_warm = cache.block_cache_l1_stats();
+
+        // Steady-state passes (4 iterations).
+        cpu.pc = ProgramCounter(ENTRY);
+        cpu.write_operand(
+            crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
+            crate::state::RegisterValue(PASSES),
+        );
+        let steady_run = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut GuestSemantics,
+            BlockLimits::default(),
+            (BLOCKS as u64) * (PASSES + 2),
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            steady_run.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        let steady = cache.block_cache_l1_stats().since(after_warm);
+        let total = steady.hits() + steady.misses();
+        assert!(total >= (BLOCKS as u64) * PASSES);
+        assert!(
+            steady.hits() * 100 >= total * 75,
+            "soft-a64 DispatchCache L1 must hit >=75% on 1,024 hot blocks (hits={} misses={})",
+            steady.hits(),
+            steady.misses()
         );
     }
 }

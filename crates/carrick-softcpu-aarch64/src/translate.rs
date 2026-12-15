@@ -1929,6 +1929,68 @@ mod inline_pair_tests {
         );
     }
 
+    /// #4078 Factor #1: soft-a64's direct-mapped chain `TargetTable` must hold
+    /// 65,536 slots (`CHAIN_INDEX_BITS == 16`, matching `AARCH64_RESIDENCY`)
+    /// with 16-bit page folding (`CHAIN_PAGE_XOR_SHIFT == 16`) so CPython and
+    /// Go's ~80k-block working sets stop thrashing 4K direct-mapped slots, and
+    /// emitted `chain_tail` code must encode those exact shift/width constants.
+    #[test]
+    fn chain_table_holds_65536_slots_and_folds_16bit_pages() {
+        let bits = core::hint::black_box(frame::CHAIN_INDEX_BITS);
+        let slots = core::hint::black_box(frame::CHAIN_SLOTS);
+        let xor_shift = core::hint::black_box(frame::CHAIN_PAGE_XOR_SHIFT);
+        assert!(
+            bits >= 16 && slots >= 65_536,
+            "chain target table must hold at least 65536 slots (got {bits} bits / {slots} slots)",
+        );
+        assert_eq!(
+            xor_shift, 16,
+            "chain target table must fold bits [18..34) into [2..18) via CHAIN_PAGE_XOR_SHIFT == 16 (got {xor_shift})"
+        );
+        // 8,192 sequential 4-byte blocks across 8 contiguous pages must be
+        // 100% collision-free in 65,536 slots (4,096 slots cap at <= 4,096).
+        let mut seq_seen = std::collections::BTreeSet::new();
+        for i in 0..8192u64 {
+            seq_seen.insert(frame::chain_slot(0x0002_0000 + i * 4));
+        }
+        assert_eq!(
+            seq_seen.len(),
+            8192,
+            "8,192 sequential blocks must occupy 8,192 distinct TargetTable slots (got {})",
+            seq_seen.len()
+        );
+        // Same offset (+0x100) across 256 pages spaced by 256 KiB (bit 18+)
+        // must fold into 256 distinct slots via `pc >> CHAIN_PAGE_XOR_SHIFT`.
+        let mut page_seen = std::collections::BTreeSet::new();
+        for page in 0..256u64 {
+            page_seen.insert(frame::chain_slot(0x0010_0100 + (page << 18)));
+        }
+        assert_eq!(
+            page_seen.len(),
+            256,
+            "256 distinct 256 KiB code regions at equal page offset must fold to 256 distinct slots (got {})",
+            page_seen.len()
+        );
+        // Pin emitted `chain_tail` instructions to the 16-bit shift/width.
+        let guest = split_block_for_run(
+            ProgramCounter(0x1_0000),
+            BlockLimits::default(),
+            ExceptionLevel::El1,
+            false,
+            |pc| (pc.0 == 0x1_0000).then_some(0x1400_0001u32), // b .+4
+        );
+        let block = emit_block_for_run(&guest, true).expect("emit chained block");
+        let words = block.words();
+        assert!(
+            words.contains(&encode::eor_lsr(1, 0, 0, 16)),
+            "emitted chain_tail must fold upper PC bits with EOR X1, X0, X0, LSR #16"
+        );
+        assert!(
+            words.contains(&encode::ubfx(1, 1, 2, 16)),
+            "emitted chain_tail must extract 16-bit slot index with UBFX X1, X1, #2, #16"
+        );
+    }
+
     #[test]
     fn block_frame_scalar_transfer_skips_vectors_while_simd_transfers_them() {
         let mut cpu = CpuState::default();

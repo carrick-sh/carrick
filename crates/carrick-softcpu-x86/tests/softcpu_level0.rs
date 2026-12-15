@@ -6362,6 +6362,92 @@ fn working_set_of_4096_blocks_stays_resident_across_passes() {
     );
 }
 
+/// #4078 Factor #1 x86 production-entry witness: a 1,024-target indirect-jump
+/// dispatch loop (`jmp rax` cycling through 1,024 distinct targets under
+/// default `SoftCpu` settings) exercises `BlockCache::get_hashed_link` on every
+/// indirect target (exceeding the 2-entry per-block successor predictor) and
+/// must hit the shared 4,096-entry L1 index at >=70% in steady state.
+#[test]
+fn indirect_dispatch_of_1024_targets_hits_4k_block_cache_l1() {
+    const TARGETS: usize = 1024;
+    const PASSES: usize = 4;
+    const DISPATCH_VA: u64 = 0x0040_0000;
+    const TARGET_BASE: u64 = 0x0041_0000;
+    const TARGET_STRIDE: u64 = 16;
+    const TABLE_VA: u64 = 0x0060_0000;
+    const STACK_VA: u64 = 0x0080_0000;
+
+    // Dispatcher at DISPATCH_VA:
+    //   mov rax, [rsi + rcx*8]  (48 8b 04 ce)
+    //   inc rcx                 (48 ff c1)
+    //   and rcx, 0x3ff          (48 81 e1 ff 03 00 00)
+    //   jmp rax                 (ff e0)
+    let dispatch_code: [u8; 16] = [
+        0x48, 0x8b, 0x04, 0xce, 0x48, 0xff, 0xc1, 0x48, 0x81, 0xe1, 0xff, 0x03, 0x00, 0x00, 0xff,
+        0xe0,
+    ];
+    let mut mem = TestSoftMmuMemory::new();
+    mem.map_range(DISPATCH_VA, 4096, PagePerms::USER_RX);
+    assert!(mem.write_direct(DISPATCH_VA, &dispatch_code));
+
+    let targets_len = (TARGETS as u64 * TARGET_STRIDE).next_multiple_of(4096) as usize;
+    mem.map_range(TARGET_BASE, targets_len, PagePerms::USER_RX);
+    let table_len = (TARGETS * 8).next_multiple_of(4096);
+    mem.map_range(TABLE_VA, table_len, PagePerms::USER_RW);
+    mem.map_range(STACK_VA, 8192, PagePerms::USER_RW);
+
+    let mut target_code = vec![0x90u8; targets_len];
+    let mut table_bytes = Vec::with_capacity(TARGETS * 8);
+    for i in 0..TARGETS {
+        let va = TARGET_BASE + (i as u64) * TARGET_STRIDE;
+        let off = i * (TARGET_STRIDE as usize);
+        let rel = (DISPATCH_VA as i64 - (va as i64 + 5)) as i32;
+        target_code[off] = 0xe9;
+        target_code[off + 1..off + 5].copy_from_slice(&rel.to_le_bytes());
+        table_bytes.extend_from_slice(&va.to_le_bytes());
+    }
+    assert!(mem.write_direct(TARGET_BASE, &target_code));
+    assert!(mem.write_direct(TABLE_VA, &table_bytes));
+
+    let mut cpu = SoftCpu::new(mem.extents()).expect("SoftCpu");
+    cpu.context_mut().rip = DISPATCH_VA;
+    cpu.context_mut().gpr[reg::RSP] = STACK_VA + 4096;
+    cpu.context_mut().gpr[reg::RSI] = TABLE_VA;
+    cpu.context_mut().gpr[reg::RCX] = 0;
+
+    // Warm pass: execute all 1,024 dispatch -> target -> dispatch cycles.
+    for _ in 0..(TARGETS * 2) {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+    }
+    assert_eq!(cpu.context().rip, DISPATCH_VA);
+    assert_eq!(cpu.context().gpr[reg::RCX], 0);
+    let after_warm = cpu.block_cache_l1_stats();
+
+    // Steady-state passes.
+    for _ in 0..(PASSES * TARGETS * 2) {
+        assert!(matches!(
+            cpu.step_block(&mut mem).unwrap(),
+            SoftCpuExit::Continue { .. }
+        ));
+    }
+    assert_eq!(cpu.context().rip, DISPATCH_VA);
+    let steady = cpu.block_cache_l1_stats().since(after_warm);
+    let total = steady.hits() + steady.misses();
+    assert!(
+        total >= (PASSES * TARGETS) as u64,
+        "1,024-target indirect jump loop must exercise get_hashed_link (total={total})"
+    );
+    assert!(
+        steady.hits() * 100 >= total * 70,
+        "soft-x86 BlockCache L1 must hit >=70% on 1,024 indirect targets (hits={} misses={})",
+        steady.hits(),
+        steady.misses()
+    );
+}
+
 /// The code-arena cost contract (#3710): publishing a translated block edits
 /// no host mapping. Blocks go into large shared regions, so the mapping
 /// calls a run makes are bounded by a constant at 1,024, 4,096 and 1.5x the

@@ -1389,3 +1389,123 @@ fn persistent_el_banked_chains_and_tlb_survive_svc_eret_and_clean_reentry_but_dr
         "host code write between run_controlled calls must drop persistent chains with LinkDropCause::Code"
     );
 }
+
+/// #4078 Factor #1 arm64 native JIT counter-budget witness: an 8,192-block hot
+/// loop across 8 contiguous code pages (`32 KiB`) must stay chained in
+/// soft-a64's 65,536-slot `TargetTable` (`CHAIN_INDEX_BITS = 16`) with only
+/// cold table misses (`<= 8,200`) and `>= 24,000` native chain table hits
+/// across 4 passes. The old 4,096-slot table collides modulo 4,096 and thrashes
+/// every single pass (`table_misses == 32,768`, `table_hits == 0`).
+#[test]
+fn chain_table_holds_8192_hot_blocks_without_thrashing() {
+    const CHAIN_BLOCKS: usize = 8192;
+    const ITERS: u64 = 4;
+    const LOOP_CODE: u64 = 0x2_0000;
+    const CODE_PAGES: usize = 8; // 8,192 * 4B = 32 KiB = 8 x 4 KiB pages (+1 page for tail)
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        VBAR,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    for p in 0..=CODE_PAGES {
+        memory
+            .map_zero(FrameGpa::new(LOOP_CODE + (p as u64) * PAGE))
+            .expect("loop code frame");
+    }
+    let table = |next: u64| next | 0b11;
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    let l3 = TABLES + 3 * PAGE;
+    put(
+        &mut memory,
+        l3 + 8 * (VBAR / PAGE),
+        &leaf(VBAR).to_le_bytes(),
+    );
+    for p in 0..=CODE_PAGES {
+        let va = LOOP_CODE + (p as u64) * PAGE;
+        put(&mut memory, l3 + 8 * (va / PAGE), &leaf(va).to_le_bytes());
+    }
+
+    // 8,191 one-instruction `b .+4` blocks, then `subs x0, x0, #1; b.ne LOOP_CODE`, then `hvc #2`.
+    let mut words = vec![0x1400_0001u32; CHAIN_BLOCKS - 1];
+    words.push(0xf100_0400); // subs x0, x0, #1
+    let back_words = -(CHAIN_BLOCKS as i32);
+    let b_ne_back = 0x5400_0001u32 | (((back_words as u32) & 0x7_ffff) << 5);
+    words.push(b_ne_back);
+    words.push(HVC_DONE);
+    for (index, word) in words.into_iter().enumerate() {
+        put(
+            &mut memory,
+            LOOP_CODE + 4 * index as u64,
+            &word.to_le_bytes(),
+        );
+    }
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(LOOP_CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 0, ITERS);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.chain_blocks() && runner.retain_stage1());
+    let mut cache = DispatchCache::default();
+    let mut monitor = ExclusiveMonitor::default();
+    let control = RunControl::default();
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    let report = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        (CHAIN_BLOCKS as u64) * (ITERS + 2),
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        provider_exit(&report),
+        (LOOP_CODE + 4 * (CHAIN_BLOCKS as u64 + 1), 2),
+        "{report}"
+    );
+    assert_eq!(x(&cpu, 0), 0);
+    // 8,192 distinct hot blocks must fit in 65,536-slot TargetTable without
+    // conflict eviction: cold misses <= 8,200, steady-state hits >= 24,000.
+    assert!(
+        report.work.chain.table_misses() <= CHAIN_BLOCKS as u64 + 8,
+        "8,192-block loop must only suffer cold table misses in 64K TargetTable (got {} misses, {} hits)",
+        report.work.chain.table_misses(),
+        report.work.chain.table_hits()
+    );
+    assert!(
+        report.work.chain.table_hits() >= (CHAIN_BLOCKS as u64) * (ITERS - 1) - 16,
+        "8,192-block loop must chain natively across passes (got {} hits, {} misses)",
+        report.work.chain.table_hits(),
+        report.work.chain.table_misses()
+    );
+}

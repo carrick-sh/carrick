@@ -1,8 +1,8 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_softmmu::block_cache::{
-    BlockCache, BlockLink, ChainGeneration, ChainSlot, ChainSlots, ChainState, ChainTransition,
-    CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    BlockCache, BlockCacheL1Stats, BlockLink, ChainGeneration, ChainSlot, ChainSlots, ChainState,
+    ChainTransition, CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
@@ -791,6 +791,12 @@ impl SoftCpu {
     /// Resident translated code now, and its high-water mark.
     pub fn code_residency(&self) -> ResidencyCensus {
         self.blocks.census()
+    }
+
+    /// Shared [`BlockCache`] L1 slot index hit/miss counters.
+    #[must_use]
+    pub fn block_cache_l1_stats(&self) -> BlockCacheL1Stats {
+        self.blocks.l1_stats()
     }
 
     fn engine(&mut self) -> Engine<'_> {
