@@ -2102,6 +2102,15 @@ impl<'a> FsView<'a> {
         self.io.stdio_readiness(fd)
     }
 
+    pub(super) fn stdin_readiness_source(&self) -> crate::host_readiness::HostReadinessSource {
+        self.io.stdin_readiness_source()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_stdin_host_fd_for_test(&self, fd: std::os::fd::OwnedFd) {
+        self.io.set_stdin_host_fd_for_test(fd);
+    }
+
     /// Write ALL of `bytes` to an inherited stdio host fd (`StdioSink::Inherit`: the user's tty/pipe),
     /// looping until the whole buffer is queued. The dup2'd stdio pty slave can
     /// be O_NONBLOCK — a line editor that sets stdin non-blocking flips the

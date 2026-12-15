@@ -286,19 +286,11 @@ impl HostRootResources {
     /// Capture the current resource generation, including credential COW
     /// replacements, while rejecting a reused numeric thread identity.
     pub fn snapshot(&self) -> Result<HostRootResourceSnapshot, crate::kernel::KernelError> {
-        let context = self.binding.capture(self.thread.tid)?;
-        if context.thread().key() != self.thread {
-            return Err(crate::kernel::KernelError::StaleTaskBinding(
-                self.binding.task_id(),
-            ));
-        }
+        let (task, resources) = self.binding.capture_root_resources(self.thread)?;
         Ok(HostRootResourceSnapshot {
-            filesystem: NativeFsAuthority::new(
-                context.resources().credentials(),
-                context.resources().fs_context(),
-            ),
-            limits: Arc::clone(context.task()),
-            files: context.resources().files(),
+            filesystem: NativeFsAuthority::new(resources.credentials(), resources.fs_context()),
+            limits: task,
+            files: resources.files(),
         })
     }
 }
