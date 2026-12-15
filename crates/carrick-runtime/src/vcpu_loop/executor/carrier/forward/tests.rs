@@ -731,3 +731,43 @@ mod deferred_sink {
         assert!(seen.lock().unwrap().is_empty());
     }
 }
+
+/// #4125: a ring-owned member's plain forward is served under the bound
+/// process's host context only when its address context is that process's
+/// (x86's member authentication, #2832). A stopped task on any other MM is an
+/// in-zone task with no host context: its forward is the typed
+/// `HostTaskContext` refusal before EL1's boundary is taken or anything is
+/// dispatched, never a call served under another process's fd table. Red if
+/// the authentication is removed: the foreign `write(1, ..)` reaches the
+/// dispatcher and returns a guest result instead of the refusal.
+#[test]
+fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
+    let (_kernel, context) = bootstrap(4125);
+    let bound_mm = context.shared().mm().id().raw();
+    let foreign_mm = bound_mm ^ 0x8000_0000_0000_0001;
+    let mut dispatcher = SyscallDispatcher::new();
+    let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x4000, vec![0x5a; 16]);
+    let write = carrick_hal::RawSyscall {
+        current_guest_sp: None,
+        number: carrick_abi::CanonicalNr(64),
+        args: [1, 0x4000, 4, 0, 0, 0],
+        guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        native_number: carrick_abi::NativeNr(64),
+    };
+    let served = serve_member_forward(
+        &mut dispatcher,
+        None,
+        &context,
+        &mut memory,
+        &CompatReporter::default(),
+        0,
+        foreign_mm,
+        write,
+    )
+    .expect("an authentication refusal breaks no invariant");
+    assert_eq!(
+        served,
+        Err(ForwardAuthorityRefusal::HostTaskContext { native: 64 }),
+        "a member on a foreign address context was served under the bound process's context"
+    );
+}
