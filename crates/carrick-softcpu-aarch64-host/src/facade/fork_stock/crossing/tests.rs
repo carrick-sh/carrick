@@ -481,3 +481,414 @@ fn soft_op3_settle_publishes_the_parents_pending_edit_release_once() {
         "a refused settle published the parent's PendingEdit release"
     );
 }
+
+struct RecordingInventory {
+    retired: std::sync::Mutex<Vec<u64>>,
+}
+
+impl RecordingInventory {
+    fn new() -> Self {
+        Self {
+            retired: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn retired(&self) -> Vec<u64> {
+        self.retired
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl carrick_hal::PhysicalFrameInventory for RecordingInventory {
+    fn bind(
+        &self,
+        _owner: carrick_hal::GuestFrameOwner,
+    ) -> Arc<dyn carrick_hal::FrameCowAuthority> {
+        panic!("reclaim witness did not bind a frame owner")
+    }
+
+    fn allocate_backing_ids(
+        &self,
+    ) -> Result<
+        (carrick_hal::FrameId, carrick_hal::MappingId),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        Err("reclaim witness did not allocate backing ids".into())
+    }
+
+    fn retire_mm(
+        &self,
+        mm: carrick_guest_arch::MmGeneration,
+    ) -> Result<usize, carrick_hal::MmRetireBroken> {
+        self.retired
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(mm.raw().get());
+        Ok(1)
+    }
+
+    fn frame_is_mapped(&self, _frame: carrick_hal::FrameId) -> bool {
+        panic!("reclaim witness did not ask for a frame's mappings")
+    }
+}
+
+struct SoftCrossingReservationGeometry;
+
+impl carrick_core::mm::reservation::ReservationGeometry for SoftCrossingReservationGeometry {
+    const RESERVATIONS_OFFSET: usize = carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize;
+    const ZONE_OFFSET: usize = carrick_el1_abi::EL1_ZONE_OFFSET as usize;
+    const BOOTSTRAP_BASE: u64 = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE;
+    const BOOTSTRAP_SIZE: u64 = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE;
+    const USER_VA_END: u64 = carrick_guest_arch::AARCH64_USER_VA_END;
+    const ROOT_HINT_VENUE: carrick_el1_abi::AnonymousHintVenue =
+        carrick_el1_abi::AnonymousHintVenue::Host;
+
+    fn authorizes_identity_write(address: u64, len: u64) -> bool {
+        carrick_el1_abi::CarrickIdentityWriteRange::authorizes(address, len)
+    }
+
+    fn authorizes_internal_read(address: u64, len: u64) -> bool {
+        carrick_el1_abi::CarrickInternalReadRange::authorizes(address, len)
+    }
+}
+
+type TestSharedReservations = carrick_core::mm::reservation::SharedReservations<
+    carrick_personality_linux::mm::LinuxReservationPolicy,
+    SoftCrossingReservationGeometry,
+>;
+
+const CHILD_MM_2: u64 = 8;
+
+/// Quarantine reclaim on soft op-3 `Loan`: a quarantined child holding a
+/// pinned parent frame, dirty table bytes and an owed return in the EL1
+/// reservation table stays untouched while its address space is still
+/// published in `zone.spaces` OR installed on any vCPU slot. Once unpublished
+/// and absent from every slot, the next op-3 `Loan` on `service_soft_fork_stock`
+/// reclaims the child through the shared ARM reclaim path, settling its owed
+/// return in `RetiredReservationTable`, calling `PhysicalFrameInventory::retire_mm`,
+/// clearing its table frame, returning its frame pin to `stage2.core`, and
+/// granting the new loan.
+#[test]
+fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owed_returns() {
+    use carrick_core::mm::reservation::{Decision, Placement, RetiredReservationTable};
+    use carrick_el1_abi::{
+        EL1_FRAME_GRANT_RESIDENCY_OFFSET, EL1_RESERVATIONS_OFFSET, FrameGrantResidencyTable,
+        NativeChildRetire, ReservationBackingReceipt, ReservationCompletion, ReservationProtection,
+        ReservationRange,
+    };
+    use carrick_guest_arch::{
+        AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa, SlotId,
+    };
+    use carrick_personality_linux::mm::LinuxReservationLayout;
+    use carrick_sched_core::ExecutionSlot;
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+
+    let inventory = Arc::new(RecordingInventory::new());
+    let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+    let aperture = SoftAperture::new().expect("allocate the aperture");
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let len = carrick_el1_abi::EL1_REGION_SIZE;
+    stage2
+        .map_owned_anonymous(EL1_REGION_BASE, len, rw, false)
+        .expect("map the EL1 region");
+    let region = stage2
+        .host_ptr(EL1_REGION_BASE, len as usize)
+        .expect("the EL1 region's host bytes");
+    // SAFETY: the zeroed EL1 region this test's stage 2 owns.
+    unsafe { test_lane::stopped_lane(region, CPU, PARENT_MM, TTBR0) };
+    // Initialize the residency table inside the EL1 region (`publish` below
+    // initializes `TestSharedReservations` on first publish).
+    // SAFETY: aligned fixed record inside the mapped EL1 region.
+    unsafe {
+        FrameGrantResidencyTable::init_in_place(
+            region
+                .add(EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+                .cast::<FrameGrantResidencyTable>(),
+        );
+    }
+    let stock = SoftForkStock::new(stage2.core.carrier().raw());
+    let inv_trait: Arc<dyn carrick_hal::PhysicalFrameInventory> = Arc::clone(&inventory) as _;
+    let tables = SoftForkTables::first_pool_slots(1).expect("one pool slot");
+    stock
+        .install(&mut stage2, &aperture, resources(&tables, &inv_trait))
+        .expect("the boot install");
+    stage2
+        .map_owned_anonymous(FRAME, GUEST_PAGE_BYTES, rw, false)
+        .expect("map the parent frame");
+    stage2
+        .write_gpa_bytes(FRAME, &FRAME_BYTES)
+        .expect("tag the parent frame");
+    let mut carrier = Carrier {
+        stage2,
+        _aperture: aperture,
+        stock,
+        region,
+    };
+
+    // Commit a child holding a pinned parent frame.
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+    assert_eq!(carrier.pins(FRAME), 1);
+
+    // Dirty the child's root table page so we witness reclaim zeroing it.
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let table_sentinel = 0xdead_beef_cafe_babe_u64.to_le_bytes();
+    carrier
+        .stage2
+        .write_gpa_bytes(child_root.address().raw(), &table_sentinel)
+        .expect("tag child root table page");
+
+    // Publish CHILD_MM in zone.spaces first so its SpaceIndex backs the
+    // reservation root we journal an owed return into.
+    let child_ttbr0 = (u64::from(loan.asid.expect("loan granted an ASID").raw()) << 48)
+        | child_root.address().raw();
+    let child_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(CHILD_MM, child_ttbr0, child_ttbr0)
+        .unwrap();
+    carrier.zone().spaces.open(child_space);
+    let child_slot_idx = child_space.index();
+
+    // Journal an owed return for CHILD_MM in the EL1 reservation table and
+    // retire its reservation root (leaving the deferred slot unsettled).
+    let child_mm = ReservationMm::new(CHILD_MM).unwrap();
+    // SAFETY: zeroed reservation table at EL1_RESERVATIONS_OFFSET.
+    let res_table = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<TestSharedReservations>()
+    };
+    let retired_view: &RetiredReservationTable = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<RetiredReservationTable>()
+    };
+    let layout = LinuxReservationLayout {
+        heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
+        arena: ReservationRange::new(0x10_0000, 0x100_0000).unwrap(),
+        brk: 0x1000,
+        address_limit: u64::MAX,
+        data_limit: u64::MAX,
+        external_address_bytes: 0,
+        external_data_bytes: 0,
+    };
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let space_access = || {
+        SpaceAccess::notified(SpaceReleaseVenue {
+            zone: carrier.zone(),
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver),
+        })
+    };
+    res_table.publish(child_slot_idx, child_mm, layout).unwrap();
+    res_table
+        .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+        .unwrap()
+        .finish_import()
+        .unwrap();
+    {
+        let mut root = res_table
+            .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+            .unwrap();
+        let Decision::Work(map_req) = root
+            .mmap(
+                Placement::Fixed(0x20_0000),
+                0x4000,
+                ReservationProtection::READ_WRITE,
+            )
+            .unwrap()
+        else {
+            panic!("expected mapped reservation transaction");
+        };
+        // SAFETY: test models completed mapping commit for this fixture root.
+        let map_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                map_req,
+                ReservationBackingReceipt {
+                    receipt: map_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete(map_receipt).unwrap();
+        let owed_range = ReservationRange::new(0x20_0000, 0x20_2000).unwrap();
+        let Decision::Work(unmap_req) = root.munmap(owed_range).unwrap() else {
+            panic!("expected munmap reservation transaction");
+        };
+        let slot = root.reserve_return(unmap_req.range).unwrap();
+        // SAFETY: test models completed descriptor retirement for this fixture root.
+        let unmap_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                unmap_req,
+                ReservationBackingReceipt {
+                    receipt: unmap_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete_deferring_return(unmap_receipt, slot).unwrap();
+        // Close the child's space gate (as EL1 does on terminal retirement
+        // before retiring the reservation root); `zone.spaces.find(CHILD_MM)`
+        // remains `Some(child_space)` until `free(child_space)`.
+        carrier.zone().spaces.close(child_space);
+        root.retire_final().unwrap();
+    }
+    assert!(
+        retired_view.mm_has_owed_returns(child_mm),
+        "fixture must leave an unsettled owed return for CHILD_MM"
+    );
+
+    // Quarantine CHILD_MM in ForkStock.
+    let mut child_binding = carrier.execution().binding;
+    child_binding.mm = carrick_el1_abi::EntryMmKey::from_raw(CHILD_MM);
+    let child_exec = GrantExecution::new(
+        CpuId::new(CPU),
+        child_binding,
+        AddressContext {
+            root: child_root,
+            mm: MmGeneration::new(NonZeroU64::new(CHILD_MM).unwrap()),
+            generation: ContextGeneration::new(NonZeroU64::MIN),
+        },
+    );
+    let mut retire = NativeChildRetire::new(child_exec.binding, child_exec.context).unwrap();
+    carrier.stock.with_owner_mut(|owner| {
+        owner
+            .retire_child(child_exec, &mut retire)
+            .expect("quarantine committed child");
+    });
+
+    let mut request2 = carrier.request();
+    request2.operation.sequence = NonZeroU64::new(3).unwrap();
+    request2.child_mm = ReservationMm::new(CHILD_MM_2).unwrap();
+
+    // Negative row 1: CHILD_MM is still published in zone.spaces -> op-3 Loan
+    // must route (not INVALID), grant for CHILD_MM_2, and NOT reclaim CHILD_MM.
+    let (word, mut ex1) = carrier.cross(ForkStockExchange::new(request2).unwrap());
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "loan with a still-published quarantined child must route through reclaim and not return INVALID"
+    );
+    let loan2 = ex1.take(request2).unwrap().unwrap();
+    assert_eq!(
+        carrier.pins(FRAME),
+        1,
+        "reclaim released a still-published child's frame pin"
+    );
+    assert!(
+        retired_view.mm_has_owed_returns(child_mm),
+        "reclaim settled a still-published child's owed return"
+    );
+    assert!(
+        inventory.retired().is_empty(),
+        "reclaim retired a still-published child's inventory"
+    );
+    let (abort_word, _) = carrier.cross(ForkStockSettlement::abort(loan2));
+    assert_eq!(abort_word, METADATA_GRANT_SUCCESS);
+
+    // Negative row 2: CHILD_MM unpublished from zone.spaces, STILL installed on slot 1.
+    let slot1 = SlotId::from_index(1).unwrap();
+    assert!(
+        carrier
+            .zone()
+            .occupancy
+            .replace(ExecutionSlot::zone(slot1), 0, CHILD_MM)
+    );
+    carrier.zone().spaces.free(child_space);
+    request2.operation.sequence = NonZeroU64::new(4).unwrap();
+    let (word, mut ex2) = carrier.cross(ForkStockExchange::new(request2).unwrap());
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "loan with a slot-installed quarantined child must still serve"
+    );
+    let loan3 = ex2.take(request2).unwrap().unwrap();
+    assert_eq!(
+        carrier.pins(FRAME),
+        1,
+        "reclaim released a child still installed on slot 1"
+    );
+    assert!(
+        retired_view.mm_has_owed_returns(child_mm),
+        "reclaim settled a child still installed on slot 1"
+    );
+    assert!(
+        inventory.retired().is_empty(),
+        "reclaim retired inventory of a child still installed on slot 1"
+    );
+    let (abort_word, _) = carrier.cross(ForkStockSettlement::abort(loan3));
+    assert_eq!(abort_word, METADATA_GRANT_SUCCESS);
+
+    // Positive row: clear slot 1 -> CHILD_MM is unpublished and absent from
+    // every slot. The next op-3 Loan MUST reclaim CHILD_MM completely.
+    assert!(
+        carrier
+            .zone()
+            .occupancy
+            .replace(ExecutionSlot::zone(slot1), CHILD_MM, 0)
+    );
+    request2.operation.sequence = NonZeroU64::new(5).unwrap();
+    let (word, mut ex3) = carrier.cross(ForkStockExchange::new(request2).unwrap());
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "loan after child unpublish and slot absence must succeed"
+    );
+    let loan4 = ex3.take(request2).unwrap().unwrap();
+    assert_eq!(
+        carrier.pins(FRAME),
+        0,
+        "quarantine reclaim did not return the child's frame pin to stage2.core"
+    );
+    assert_eq!(
+        inventory.retired(),
+        vec![CHILD_MM],
+        "quarantine reclaim did not retire CHILD_MM from PhysicalFrameInventory"
+    );
+    assert!(
+        !retired_view.mm_has_owed_returns(child_mm),
+        "quarantine reclaim did not settle CHILD_MM's owed returns in RetiredReservationTable"
+    );
+    let mut cleared = [0u8; 8];
+    carrier
+        .stage2
+        .read_gpa_bytes(child_root.address().raw(), &mut cleared)
+        .unwrap();
+    assert_eq!(
+        cleared, [0u8; 8],
+        "quarantine reclaim did not clear the child's quarantined root table page"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier._aperture, |owner, _| !owner.has_quarantine()),
+        "quarantine remained non-empty after reclaim"
+    );
+    let (abort_word, _) = carrier.cross(ForkStockSettlement::abort(loan4));
+    assert_eq!(abort_word, METADATA_GRANT_SUCCESS);
+}
