@@ -232,6 +232,37 @@ mod test_support {
     /// `complete_native_run_failure` port from wherever its CPU stands: a
     /// fork child's member crosses it on the child's root (#3249 P0-2).
     pub const INJECT_RUN_FAILURE: u64 = 0xffff_ffff_ffff_fe78;
+    /// The calling member's next syscall entry finds host work owed on its
+    /// task, published at that entry before its dispatch, as a sibling's
+    /// completion publishes it while the member runs in user mode (#2941).
+    /// The entry must be `exit` (60) or `exit_group` (231), the member's
+    /// next call; any other entry leaves the arming in place.
+    pub const INJECT_OWED_WORK_AT_NEXT_EXIT: u64 = 0xffff_ffff_ffff_fe79;
+    /// How many armed `INJECT_OWED_WORK_AT_NEXT_EXIT` publications an exit
+    /// entry has consumed.
+    pub const INJECT_OWED_WORK_AT_EXIT_CENSUS: u64 = 0xffff_ffff_ffff_fe7a;
+    static OWED_WORK_EXIT_CONTROL: core::sync::atomic::AtomicUsize =
+        core::sync::atomic::AtomicUsize::new(0);
+    static OWED_WORK_EXIT_FIRED: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+
+    /// Publish an armed member's owed work at its exit entry (#2941).
+    fn owed_work_at_exit_entry(
+        native: u64,
+        binding: &carrick_el1::isa::x86::context::native::CpuBinding,
+    ) {
+        if !matches!(native, 60 | 231) || OWED_WORK_EXIT_CONTROL.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        // SAFETY: dispatch runs on the CPU that owns this task binding.
+        let task = unsafe { &*(binding.task_address as *const carrick_el1_abi::CurrentTask) };
+        if let Some((_, control)) = task.lifecycle_refs()
+            && take_for(&OWED_WORK_EXIT_CONTROL, control)
+        {
+            task.linux.mark_pending_host_work();
+            OWED_WORK_EXIT_FIRED.fetch_add(1, Ordering::AcqRel);
+        }
+    }
     const RETIRE_HOLD_ARMED: u8 = 1;
     const RETIRE_HOLD_HELD: u8 = 2;
     const RETIRE_HOLD_RELEASED: u8 = 3;
@@ -2673,7 +2704,12 @@ mod test_support {
                     None
                 }
             }
-            _ => None,
+            INJECT_OWED_WORK_AT_NEXT_EXIT => arm_for(&OWED_WORK_EXIT_CONTROL, binding).map(|_| 0),
+            INJECT_OWED_WORK_AT_EXIT_CENSUS => Some(OWED_WORK_EXIT_FIRED.load(Ordering::Acquire)),
+            _ => {
+                owed_work_at_exit_entry(native, binding);
+                None
+            }
         }
     }
 }

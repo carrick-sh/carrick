@@ -3904,6 +3904,105 @@ fn arm_rt_sigreturn_with_pending_host_work_rewinds_and_restores_in_ring() {
     assert_eq!(counters.forwarded[134].load(Ordering::Relaxed), 0);
 }
 
+/// #2941 on the ARM EL1 production entry: a ring member's raw `exit` (93)
+/// or `exit_group` (94) entered while its task owes host work is declined
+/// before its lifecycle owner runs. The decline rewinds the unchanged call
+/// onto `svc #0` and publishes `Completed`, so the venue settles the work
+/// and the exit reruns in ring; it never takes the host replay
+/// (`ForwardOriginal`) a host cannot serve for a member's terminal.
+#[test]
+fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
+    const SVC_PC: u64 = 0x0000_0055_0002_9410;
+    const EXIT_STATUS: u64 = 0x8000_0000_0000_0029;
+    for nr in [93_u64, 94] {
+        let env = new_live_position_fixture();
+        let task_slice = core::slice::from_ref(&env.fixture.task);
+        let mut env = env;
+        let mut cpu = crate::sched::FakeCpu {
+            ttbr: (env.ttbr0, env.ttbr0),
+            ..Default::default()
+        };
+        let counters = carrick_el1_abi::Counters::new();
+        let cache = carrick_el1_abi::InotifyNameCache::new();
+        env.fixture.task.linux.mark_pending_host_work();
+        let mut frame = carrick_el1_abi::TrapFrame {
+            esr: 0x5600_0000,
+            elr: SVC_PC + 4,
+            slot: u64::from(env.fixture.slot.raw()),
+            syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+                carrick_sched_core::SavedSyscallPc::AfterSyscall,
+            ),
+            ..Default::default()
+        };
+        frame.x[0] = EXIT_STATUS;
+        frame.x[8] = nr;
+        let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+        crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+        let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+            &mut frame,
+            &counters,
+            task_slice,
+            &[],
+            &[],
+            &[],
+            &[],
+            &cache,
+            Some(crate::dispatch::Zone {
+                tables: env.fixture.zone,
+                cpu: &mut cpu,
+                user: &crate::sched::HardwareUserWord,
+            }),
+            None,
+            Some(env.fixture),
+            env.fixture.page,
+            env.fixture.control,
+            Aarch64EntryContext::saved(&saved),
+            env.ttbr0,
+            &mut env.service,
+            |_| core::ptr::null_mut(),
+        )
+        .unwrap();
+        let action = crate::dispatch::resolve_arm_process_route(
+            route,
+            &mut frame,
+            &counters,
+            task_slice,
+            || false,
+        );
+        assert_eq!(action, carrick_el1_abi::Action::ServedWithWork, "nr={nr}");
+        assert_eq!(
+            frame.elr, SVC_PC,
+            "nr={nr}: owed host work rewinds the exit onto svc #0"
+        );
+        assert_eq!(
+            frame.syscall_position.get(),
+            Some(carrick_sched_core::SavedSyscallPc::AtSyscall),
+            "nr={nr}"
+        );
+        assert_eq!(
+            frame.x[0], EXIT_STATUS,
+            "nr={nr}: the declined exit keeps its status operand for the rerun"
+        );
+        assert_eq!(
+            env.fixture.task.linux.take_served_boundary(),
+            Some(carrick_el1_abi::ServedBoundary::Completed),
+            "nr={nr}: Completed, never a ForwardOriginal host replay of a terminal"
+        );
+        // `ExitDispatchHostWork` censuses raw `exit` declines only
+        // (`LifecycleWorkCounters::declined`); `exit_group` has no bucket.
+        assert_eq!(
+            counters.lifecycle_declines
+                [carrick_el1_abi::LifecycleDecline::ExitDispatchHostWork as usize]
+                .load(Ordering::Relaxed),
+            u64::from(nr == 93),
+            "nr={nr}: a raw exit was declined for owed work exactly once"
+        );
+        assert_eq!(counters.forwarded[nr as usize].load(Ordering::Relaxed), 0);
+        assert_eq!(counters.refused[nr as usize].load(Ordering::Relaxed), 0);
+        assert_eq!(counters.served[nr as usize].load(Ordering::Relaxed), 0);
+    }
+}
+
 /// #4078 C1 (review P1-1): enabling `TrapFrame::rerun_after_owed_work` also
 /// lets ARM `Family::Unported` declines (`io_setup`, nr 0, not in the ARM
 /// ring-first allowlist) rewind onto `svc #0` with `refused == 0` while
