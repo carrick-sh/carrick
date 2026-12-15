@@ -523,20 +523,12 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
         carrick_sched_core::Waker::Host => None,
     };
     assert!(own.is_some() || (!effects.queued_own && !effects.owes_host_boundary()));
-    let mut queued = false;
     for slot in effects
         .sgi_slots()
         .chain(own.filter(|_| effects.queued_own))
     {
         zone.owe_resched(slot);
         resched_slot(slot);
-        queued = true;
-    }
-    // The wake queued a native thread on a slot's zone run queue: demand on
-    // that slot's CPU, which a host-loaded thread there must yield to within
-    // a slice (#4141). The scheduler recomputes after the slots were kicked.
-    if queued {
-        deliver_handback_event(HandbackEvent::ZoneDemandChanged);
     }
     if effects.owes_host_boundary()
         && let Some(slot) = own
@@ -1524,10 +1516,11 @@ pub enum HandbackEvent<'a> {
     /// A native queue retained work without a live driver. Wake execution
     /// capacity through the scheduler control epoch, without a host task row.
     NativeQueued,
-    /// A native placement queued work on a live slot's zone run queue. The
-    /// zone demand on that slot's guest CPU changed: the host preemption
-    /// driver recomputes its fairness deadlines, so a host-loaded thread the
-    /// slot's executor runs yields to it within a slice (#4141).
+    /// The host placed a thread on a slot's zone run queue
+    /// (`deliver_placement`, the funnel of every host placement). The zone
+    /// demand on that slot's guest CPU changed: the host preemption driver
+    /// recomputes its fairness deadlines, so a host-loaded thread the slot's
+    /// executor runs yields to it within a slice (#4141).
     ZoneDemandChanged,
     /// Deadline serving custody moved to the carrier's lifetime driver.
     NativeDeadlineChanged,
