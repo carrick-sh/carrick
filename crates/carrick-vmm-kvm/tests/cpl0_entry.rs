@@ -5769,8 +5769,11 @@ fn member_exit_under_owed_host_work_reruns_in_ring() {
 }
 
 /// #2941: as [`member_exit_under_owed_host_work_reruns_in_ring`], with the
-/// member ending the group: its `exit_group(7)` (x86 231) declined for owed
-/// work reruns in ring and closes the group with the member's status.
+/// member ending the group: its `exit_group(43)` (x86 231) declined for owed
+/// work reruns in ring and closes the group with the member's status while
+/// the root is still blocked on its join. Only the member's group exit can
+/// end the run with 43: had the member's call only ended its own thread,
+/// the root's join would return and it would exit 3.
 #[test]
 fn member_exit_group_under_owed_host_work_reruns_in_ring() {
     let elf = compile_static_gas_witness(&member_exit_under_owed_work_witness(true));
@@ -5779,24 +5782,28 @@ fn member_exit_group_under_owed_host_work_reruns_in_ring() {
     });
     assert_eq!(
         (outcome.run.exit_code, outcome.run.terminating_signal),
-        (7, None),
-        "member exit_group under owed work: {:?}",
+        (43, None),
+        "member exit_group under owed work must end the group with the member's status: {:?}",
         outcome.run
     );
 }
 
-/// The #2941 member-exit fixture. The root clones one member and joins it
-/// on its CLONE_CHILD_CLEARTID word. The member arms the test image's
-/// owed-work publication for its next exit entry, then raw-exits (or ends
-/// the group with 7). After the join the root checks that exactly one exit
-/// entry consumed the publication (exit 3 otherwise) and exits 7. Exit 91:
-/// the image refused the arming.
+/// The #2941 member-exit fixture. The root clones one member and blocks
+/// joining it on its CLONE_CHILD_CLEARTID word. The member arms the test
+/// image's owed-work publication for its next exit entry, then raw-exits,
+/// or (`group`) ends the group with 43, which ends the root inside its
+/// join. After a join returns the root checks that exactly one exit entry
+/// consumed the publication (exit 3 otherwise) and exits 7; in the `group`
+/// variant a returning join is itself the failure (exit 3). Exit 91: the
+/// image refused the arming.
 fn member_exit_under_owed_work_witness(group: bool) -> String {
     let member_exit = if group {
-        "    mov $7, %edi\n    mov $231, %eax\n    syscall\n"
+        "    mov $43, %edi\n    mov $231, %eax\n    syscall\n"
     } else {
         "    xor %edi, %edi\n    mov $60, %eax\n    syscall\n"
     };
+    // In the group variant only the member's exit_group may end the run.
+    let after_join = if group { "    jmp 2f\n" } else { "" };
     format!(
         r#"
 #define INJECT_OWED_WORK_AT_NEXT_EXIT 0xfffffffffffffe79
@@ -5836,11 +5843,11 @@ join:
     syscall
     jmp join
 joined:
-    movabs $INJECT_OWED_WORK_AT_EXIT_CENSUS, %rax
+{after_join}    movabs $INJECT_OWED_WORK_AT_EXIT_CENSUS, %rax
     syscall
     cmp $1, %rax
     je 1f
-    mov $3, %edi
+2:  mov $3, %edi
     mov $231, %eax
     syscall
 1:  mov $7, %edi
