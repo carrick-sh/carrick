@@ -951,6 +951,14 @@ fn release_mm_memory(
     )
 }
 
+/// A teardown drain [`ForkStock::drain_custody`] refused: the stock, whole,
+/// and why.
+#[derive(Debug)]
+pub struct RefusedDrain<T: ChildAddressTags, C> {
+    pub stock: ForkStock<T, C>,
+    pub error: ForkStockServiceError,
+}
+
 /// Insert a custody record under a key its caller proved vacant before it
 /// moved anything. A live record, and the custody it holds, is never
 /// overwritten: an occupied key is a broken invariant that ends the carrier.
@@ -4469,17 +4477,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     }
 
     /// The carrier is ending: hand every custody the stock still holds to
-    /// `sink` ([`CustodyRetirement::Teardown`]), each exactly once. Pending
-    /// admissions, committed and quarantined children and owed exec
-    /// predecessors all release; nothing else in the stock changes, and the
-    /// stock must not serve a crossing again. A backend whose custody holds
-    /// linear pins calls this before its memory is destroyed. Returns how
-    /// many custodies it released.
+    /// `sink` ([`CustodyRetirement::Teardown`]), each exactly once, and end
+    /// the stock. Pending admissions, committed and quarantined children and
+    /// owed exec predecessors all release. The stock is consumed, so it
+    /// serves no crossing after its custody is gone. A backend whose custody
+    /// holds linear pins calls this before its memory is destroyed. Returns
+    /// how many custodies it released; another carrier's sink is refused and
+    /// the stock handed back whole.
     pub fn drain_custody(
-        &mut self,
+        mut self,
         sink: &mut impl ForkCustodySink<C>,
-    ) -> Result<usize, ForkStockServiceError> {
-        self.admit_sink(sink)?;
+    ) -> Result<usize, Box<RefusedDrain<T, C>>> {
+        if let Err(error) = self.admit_sink(sink) {
+            return Err(Box::new(RefusedDrain { stock: self, error }));
+        }
         let mut released = 0;
         for pending in &mut self.pending {
             if let Some(admitted) = pending.admitted.take() {

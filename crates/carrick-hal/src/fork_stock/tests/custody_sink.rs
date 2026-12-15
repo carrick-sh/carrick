@@ -119,6 +119,19 @@ impl<T: ChildAddressTags> Fixture<T> {
         ledger.borrow().leaked.clone()
     }
 
+    /// End the carrier: drain the stock into `sink`. Returns how many
+    /// custodies it released, every release recorded, and every custody
+    /// dropped instead of released.
+    fn teardown(self, sink: &mut Recorder) -> (usize, Vec<Row>, Vec<u8>) {
+        let Self { stock, ledger } = self;
+        let drained = stock
+            .drain_custody(sink)
+            .map_err(|refused| refused.error)
+            .expect("teardown drains the stock");
+        let ledger = ledger.borrow();
+        (drained, ledger.released.clone(), ledger.leaked.clone())
+    }
+
     /// Loan `child_mm` to the parent and reserve its custody `id`.
     fn admit(&mut self, child_mm: u64, id: u8) -> (ForkStockLoan, PortalForkCompletion) {
         let granted = loan(&mut self.stock, parent(), child_mm, 1, 1).unwrap();
@@ -243,8 +256,9 @@ fn an_abort_hands_the_admitted_custody_to_the_sink_once_on<T: ChildAddressTags>(
         [(1, completion.child, CustodyRetirement::Aborted)],
         "an abort releases the admitted custody through the sink, keyed by its owner"
     );
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(0));
-    assert_eq!(f.finish(), Vec::<u8>::new(), "an abort dropped a custody");
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new(), "an abort dropped a custody");
 }
 
 #[test]
@@ -272,8 +286,9 @@ fn a_reclaim_hands_the_child_custody_to_the_sink_once_on<T: ChildAddressTags>(mu
         1,
         "a reclaim released one custody twice"
     );
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(0));
-    assert_eq!(f.finish(), Vec::<u8>::new(), "a reclaim dropped a custody");
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new(), "a reclaim dropped a custody");
 }
 
 #[test]
@@ -309,19 +324,16 @@ fn a_settled_exec_predecessor_hands_its_custody_to_the_sink_once_on<T: ChildAddr
         Err(ForkStockServiceError::StaleExecution)
     );
     // The successor's custody stays with the stock until its own retirement.
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(1));
+    let (drained, released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
     assert_eq!(
-        f.released(),
+        released,
         [
             (1, completion.child, CustodyRetirement::ExecPredecessor),
             (2, successor, CustodyRetirement::Teardown),
         ]
     );
-    assert_eq!(
-        f.finish(),
-        Vec::<u8>::new(),
-        "an exec settle dropped a custody"
-    );
+    assert_eq!(leaked, Vec::<u8>::new(), "an exec settle dropped a custody");
 }
 
 #[test]
@@ -347,8 +359,8 @@ fn teardown_drains_every_held_custody_to_the_sink_once_on<T: ChildAddressTags>(m
     assert_eq!(f.released(), []);
 
     let mut sink = f.sink();
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(4));
-    let mut released = f.released();
+    let (drained, mut released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 4);
     released.sort_by_key(|row| row.0);
     assert_eq!(
         released,
@@ -359,8 +371,7 @@ fn teardown_drains_every_held_custody_to_the_sink_once_on<T: ChildAddressTags>(m
             (4, pending_done.child, CustodyRetirement::Teardown),
         ]
     );
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(0), "drained twice");
-    assert_eq!(f.finish(), Vec::<u8>::new(), "teardown dropped a custody");
+    assert_eq!(leaked, Vec::<u8>::new(), "teardown dropped a custody");
 }
 
 #[test]
@@ -462,15 +473,21 @@ fn a_foreign_carriers_sink_is_refused_before_anything_moves_on<T: ChildAddressTa
         (3, completion.child, CustodyRetirement::ExecPredecessor)
     );
 
-    // Teardown: refused with every custody still held.
-    assert_eq!(
-        f.stock.drain_custody(&mut foreign),
-        Err(ForkStockServiceError::ForeignCustodySink)
-    );
+    // Teardown: refused, and the stock handed back with every custody held.
+    let Fixture { stock, ledger } = f;
+    let refused = stock
+        .drain_custody(&mut foreign)
+        .expect_err("a foreign sink drained the stock");
+    assert_eq!(refused.error, ForkStockServiceError::ForeignCustodySink);
+    let f = Fixture {
+        stock: refused.stock,
+        ledger,
+    };
     assert_eq!(f.stock.live_children(), 1);
     assert_eq!(f.released().len(), 3);
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(1));
-    assert_eq!(f.finish(), Vec::<u8>::new());
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
+    assert_eq!(leaked, Vec::<u8>::new());
 }
 
 #[test]
@@ -586,13 +603,14 @@ fn a_commit_never_overwrites_a_live_childs_custody_on<T: ChildAddressTags>(mut f
             &mut sink,
         )
         .unwrap();
-    assert_eq!(f.stock.drain_custody(&mut sink), Ok(1));
+    let (drained, released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
     assert_eq!(
-        f.released(),
+        released,
         [
             (2, second_done.child, CustodyRetirement::Aborted),
             (1, first_done.child, CustodyRetirement::Teardown),
         ]
     );
-    assert_eq!(f.finish(), Vec::<u8>::new());
+    assert_eq!(leaked, Vec::<u8>::new());
 }
