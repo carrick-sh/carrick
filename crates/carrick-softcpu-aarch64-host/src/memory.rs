@@ -108,6 +108,70 @@ use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 ///     let _ = lease.install_pinned_4k(va, loan);
 /// });
 /// ```
+///
+/// The rank-2 run view passed to [`GuestMemory::enter_inline_run`] exposes no
+/// `mark_code_page` transition, so a writable loan can never outlive its frame
+/// becoming code-tracked inside a run:
+///
+/// ```compile_fail,E0599
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// mem.enter_inline_run(|view| {
+///     let loan = view.inline_ram_page_for_run(frame, true).unwrap();
+///     let _ = view.mark_code_page(frame);
+///     let mut storage = InlineWriteTlbStorage::new();
+///     let mut lease = storage.lease();
+///     let _ = lease.install_pinned_4k(va, loan);
+/// });
+/// ```
+///
+/// Calling `mark_code_page` on the outer `SoftMemory` inside `enter_inline_run`
+/// is also rejected by the exclusive borrow:
+///
+/// ```compile_fail,E0499
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// mem.enter_inline_run(|view| {
+///     let _loan = view.inline_ram_page_for_run(frame, true).unwrap();
+///     let _ = mem.mark_code_page(frame);
+/// });
+/// ```
+///
+/// Outside `enter_inline_run`, holding a writable loan or a lease populated from
+/// it borrows `SoftMemory`, rejecting `mark_code_page` at compile time:
+///
+/// ```compile_fail,E0502
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// let loan = mem.inline_ram_page(frame, true).unwrap();
+/// let _ = lease.install_pinned_4k(va, loan);
+/// let _ = mem.mark_code_page(frame);
+/// let _ = lease.view();
+/// ```
 pub struct SoftMemory {
     stage2: SoftStage2,
 }
