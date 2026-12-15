@@ -5,17 +5,19 @@
 
 use std::sync::Arc;
 
+use carrick_aarch64::Aarch64Vmm;
 use carrick_aarch64::fork::ForkCustody;
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_core::mm::own::Refusal;
 use carrick_el1_abi::{PortalForkCustody, PortalForkRequest, PortalForkTableArena};
 use carrick_guest_arch::FrameGpa;
-use carrick_hal::MemPerms;
+use carrick_hal::{HostAliasSharing, MemPerms};
 
 use super::{
     SOFT_OWNER_FORK_SEAL, SoftFramePin, SoftNativeOwner, SoftOwnerForkBackend, SoftOwnerForkBrand,
     SoftWindowView,
 };
+use crate::facade::tests::{make_test_vmm, vmm_add_anon_alias_with};
 use crate::facade::{GUEST_PAGE_BYTES, SoftStage2};
 use crate::memory::SoftMemory;
 
@@ -352,4 +354,234 @@ fn soft_fork_retention_refuses_a_window_whose_bytes_another_owner_frees() {
         fork_custody(&mut stage2, UNPINNED).is_none(),
         "a read-only shared alias was pinned"
     );
+}
+
+/// The parent's private anonymous mapping, at a high VA the soft carrier
+/// backs through its alias arena (`Aarch64Vmm::add_alias` / `on_unmap`).
+const PARENT_VA: u64 = 0x4000_0000_0000;
+
+/// A child's custody over the parent's private frame mapped at `va`, at
+/// `ipa`, retained through the neutral owner-fork custody over the soft
+/// backend, as op 3's reserve retains it.
+fn child_custody_at(stage2: &mut SoftStage2, va: u64, ipa: u64) -> SoftChildPhysical {
+    let request = request(stage2);
+    let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
+        &SOFT_OWNER_FORK_SEAL,
+        SoftOwnerForkBackend::new(stage2),
+        Arc::new(|_, _| None),
+    );
+    let row = custody
+        .retain(
+            request,
+            PortalForkCustody::Frame {
+                va,
+                ipa,
+                len: GUEST_PAGE_BYTES,
+                shared: false,
+            },
+        )
+        .expect("retain the parent's frame")
+        .expect("a live private frame is retained");
+    NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, vec![row])
+}
+
+/// Ruling on #4102 (director, 2026-12-15), condition 1: a parent that
+/// munmaps and then mmaps the same VA while its child's custody pins the
+/// old frame gets a fresh frame at that VA; only the old GPA stays
+/// reserved, holding the bytes the child inherited. Both edits go through
+/// the production `Aarch64Vmm::on_unmap` and `Aarch64Vmm::add_alias`.
+#[test]
+fn soft_parent_remap_while_its_child_pins_the_old_frame_gets_a_fresh_frame() {
+    let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+    let old = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    assert_eq!(vmm.resolve_alias_gpa(PARENT_VA, PARENT_VA, 8), Some(old));
+    let (child, inherited) = {
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        stage2
+            .write_gpa_bytes(old + 0xff8, &PINNED_BYTES)
+            .expect("the parent writes its frame");
+        let inherited = stage2
+            .host_ptr(old, GUEST_PAGE_BYTES as usize)
+            .expect("the parent frame's host bytes");
+        (child_custody_at(&mut stage2, PARENT_VA, old), inherited)
+    };
+
+    // The parent unmaps the VA while the child still holds the frame.
+    vmm.on_unmap(PARENT_VA, GUEST_PAGE_BYTES as usize)
+        .expect("the parent unmaps a frame its child pins");
+    assert_eq!(vmm.resolve_alias_gpa(PARENT_VA, PARENT_VA, 8), None);
+
+    // The parent maps the same VA again: a fresh, zeroed frame at a new GPA.
+    let fresh = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    assert_ne!(fresh, old, "the parent's remap took the pinned frame's GPA");
+    assert_eq!(
+        vmm.resolve_alias_gpa(PARENT_VA, PARENT_VA, 8),
+        Some(fresh),
+        "the parent's VA does not reach its fresh frame"
+    );
+    {
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        assert_eq!(
+            read8(&stage2, fresh + 0xff8),
+            [0; 8],
+            "the parent's fresh frame is not zeroed"
+        );
+        stage2
+            .write_gpa_bytes(fresh + 0xff8, &UNPINNED_BYTES)
+            .expect("the parent writes its fresh frame");
+        assert!(!free(&stage2, old), "the pinned frame's GPA was freed");
+        assert_eq!(
+            stage2.host_ptr(old, 8),
+            None,
+            "the stage 2 still reaches the parent's retired frame"
+        );
+    }
+    // SAFETY: the child's pin keeps the retired window's backing mapped.
+    let kept = unsafe { core::ptr::read_unaligned(inherited.add(0xff8).cast::<[u8; 8]>()) };
+    assert_eq!(
+        kept, PINNED_BYTES,
+        "the child's inherited frame lost its bytes, or took the parent's new ones"
+    );
+
+    // The child exits: its custody's release frees the old GPA, and the
+    // parent's fresh frame is untouched.
+    child.release(
+        &SOFT_OWNER_FORK_SEAL,
+        &mut *vmm.stage2.arbiter.borrow_when_released(),
+    );
+    let stage2 = vmm.stage2.arbiter.borrow_when_released();
+    assert!(
+        free(&stage2, old),
+        "the child's exit left the old GPA reserved"
+    );
+    assert_eq!(read8(&stage2, fresh + 0xff8), UNPINNED_BYTES);
+    stage2.core.check_invariants().expect("core invariants");
+}
+
+/// Ruling on #4102 (director, 2026-12-15), condition 2: a frame a child's
+/// custody pins after its parent let go is the child's: its custody names
+/// it, the parent's frame inventory no longer holds it, and the carrier's
+/// pressure views (the alias arena's occupancy and the host bytes backing
+/// its windows) still count it. It is released exactly once, when the
+/// last custody pinning it retires; two children pin it here, so an early
+/// release on the first child's exit, or a second one, shows.
+#[test]
+fn soft_reserved_frame_is_the_childs_custody_and_is_released_once_by_its_last_holder() {
+    let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+    let old = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    let granule = vmm
+        .stage2
+        .arbiter
+        .borrow_when_released()
+        .geometry()
+        .host_backing_granule as usize;
+    let host_before = vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes();
+    let (first, second) = {
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        (
+            child_custody_at(&mut stage2, PARENT_VA, old),
+            child_custody_at(&mut stage2, PARENT_VA, old),
+        )
+    };
+    vmm.on_unmap(PARENT_VA, GUEST_PAGE_BYTES as usize)
+        .expect("the parent unmaps a frame its children pin");
+    let fresh = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+
+    // The parent no longer holds the old frame; each child's custody does.
+    let parent = kernel.frame_inventory().snapshot();
+    assert_eq!(
+        parent
+            .mappings
+            .iter()
+            .map(|mapping| mapping.gpa.raw())
+            .collect::<Vec<_>>(),
+        vec![fresh],
+        "the parent's frame inventory still holds the frame it let go"
+    );
+    for child in [&first, &second] {
+        assert_eq!(
+            child.inherited_frame(carrick_guest_arch::UserVa::new(PARENT_VA)),
+            Some(PortalForkCustody::Frame {
+                va: PARENT_VA,
+                ipa: old,
+                len: GUEST_PAGE_BYTES,
+                shared: false,
+            }),
+            "a child's custody does not name the frame it pins"
+        );
+    }
+    // The carrier's pressure views still count it.
+    assert_eq!(
+        vmm.alias_arena_occupied_bytes(),
+        2 * GUEST_PAGE_BYTES,
+        "the alias arena forgot the frame the children pin"
+    );
+    assert_eq!(
+        vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes(),
+        host_before + granule,
+        "the host bytes backing the pinned frame went uncounted"
+    );
+
+    // The first child exits: the second still pins the frame.
+    first.release(
+        &SOFT_OWNER_FORK_SEAL,
+        &mut *vmm.stage2.arbiter.borrow_when_released(),
+    );
+    assert!(
+        !free(&vmm.stage2.arbiter.borrow_when_released(), old),
+        "the first child's exit released a frame the second still pins"
+    );
+    assert_eq!(vmm.alias_arena_occupied_bytes(), 2 * GUEST_PAGE_BYTES);
+    assert_eq!(
+        vmm.stage2.arbiter.borrow_when_released().host_mmap_bytes(),
+        host_before + granule
+    );
+
+    // The last holder exits: the frame is released, once.
+    second.release(
+        &SOFT_OWNER_FORK_SEAL,
+        &mut *vmm.stage2.arbiter.borrow_when_released(),
+    );
+    assert_eq!(
+        vmm.alias_arena_occupied_bytes(),
+        GUEST_PAGE_BYTES,
+        "the last child's exit did not release the frame"
+    );
+    let stage2 = vmm.stage2.arbiter.borrow_when_released();
+    assert!(free(&stage2, old));
+    assert_eq!(
+        stage2.host_mmap_bytes(),
+        host_before,
+        "the frame's host bytes were not released exactly once"
+    );
+    stage2.core.check_invariants().expect("core invariants");
+    assert_eq!(stage2.core.extent_count(), stage2.core.mapping_count());
 }

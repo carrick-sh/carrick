@@ -6116,7 +6116,7 @@ mod tests {
         );
     }
 
-    struct DummyExecutor;
+    pub(in crate::facade) struct DummyExecutor;
 
     impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for DummyExecutor {
         type Error = String;
@@ -6149,7 +6149,7 @@ mod tests {
         }
     }
 
-    fn make_test_vmm() -> (
+    pub(in crate::facade) fn make_test_vmm() -> (
         SoftAarch64Vmm<DummyExecutor>,
         carrick_kernel::dispatch::SyscallDispatcher,
         Arc<Kernel>,
@@ -6186,12 +6186,25 @@ mod tests {
         (vmm, dispatcher, kernel, mm)
     }
 
-    fn vmm_add_anon_alias(
+    pub(in crate::facade) fn vmm_add_anon_alias(
         vmm: &mut SoftAarch64Vmm<DummyExecutor>,
         kernel: &Arc<Kernel>,
         mm: MmId,
         va: u64,
         len: u64,
+    ) -> u64 {
+        vmm_add_anon_alias_with(vmm, kernel, mm, va, len, HostAliasSharing::Shared)
+    }
+
+    /// Map an anonymous alias of `sharing` at `va` through the production
+    /// `Aarch64Vmm::add_alias`, with its kernel frame-inventory record.
+    pub(in crate::facade) fn vmm_add_anon_alias_with(
+        vmm: &mut SoftAarch64Vmm<DummyExecutor>,
+        kernel: &Arc<Kernel>,
+        mm: MmId,
+        va: u64,
+        len: u64,
+        sharing: HostAliasSharing,
     ) -> u64 {
         let reservation = kernel
             .reserve_frame_inventory(1, 1, FrameEventCapacity::for_event_count(2).expect("cap 2"))
@@ -6199,15 +6212,7 @@ mod tests {
         vmm.begin_alias_inventory(reservation)
             .expect("begin_alias_inventory");
         let (gpa, writable) = vmm
-            .add_alias(
-                va,
-                0,
-                len,
-                &[],
-                HostAliasBacking::Anonymous {
-                    sharing: HostAliasSharing::Shared,
-                },
-            )
+            .add_alias(va, 0, len, &[], HostAliasBacking::Anonymous { sharing })
             .expect("add_alias");
         assert!(writable);
         let commit = vmm.take_alias_inventory().expect("staged alias inventory");
