@@ -1,0 +1,142 @@
+   Compiling unicode-ident v1.0.24
+   Compiling quote v1.0.45
+   Compiling proc-macro2 v1.0.106
+   Compiling serde_core v1.0.228
+   Compiling serde v1.0.228
+   Compiling zerocopy v0.8.48
+   Compiling libc v0.2.186
+   Compiling foldhash v0.1.5
+   Compiling hashbrown v0.15.5
+   Compiling bitflags v2.11.1
+   Compiling syn v2.0.117
+   Compiling syn v3.0.3
+   Compiling thiserror v2.0.20
+   Compiling memchr v2.8.0
+   Compiling ucd-trie v0.1.7
+   Compiling zmij v1.0.21
+   Compiling pest v2.8.6
+   Compiling serde_json v1.0.149
+   Compiling carrick-inotify-core v0.1.0 (/var/tmp/review4148/crates/carrick-inotify-core)
+   Compiling cfg-if v1.0.4
+   Compiling carrick-el1-control-abi v0.1.0 (/var/tmp/review4148/crates/carrick-el1-control-abi)
+   Compiling carrick-pipe-core v0.1.0 (/var/tmp/review4148/crates/carrick-pipe-core)
+   Compiling itoa v1.0.18
+   Compiling pest_meta v2.8.6
+   Compiling pest_generator v2.8.6
+   Compiling version_check v0.9.5
+   Compiling generic-array v0.14.7
+   Compiling parking_lot_core v0.9.12
+   Compiling thread-id v5.1.0
+   Compiling plain v0.2.3
+   Compiling scopeguard v1.2.0
+   Compiling byteorder v1.5.0
+   Compiling smallvec v1.15.1
+   Compiling usdt-impl v0.6.0
+   Compiling typenum v1.20.0
+   Compiling log v0.4.29
+   Compiling lock_api v0.4.14
+   Compiling carrick-fatal v0.1.0 (/var/tmp/review4148/crates/carrick-fatal)
+   Compiling rustix v1.1.4
+   Compiling getrandom v0.4.2
+   Compiling parking_lot v0.12.5
+   Compiling linux-raw-sys v0.12.1
+   Compiling pretty-hex v0.4.2
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling once_cell v1.21.4
+   Compiling fastrand v2.4.1
+   Compiling tempfile v3.27.0
+   Compiling digest v0.10.7
+   Compiling memmap2 v0.9.10
+   Compiling carrick-observability v0.1.0 (/var/tmp/review4148/crates/carrick-observability)
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling carrick-kernel-arena v0.1.0 (/var/tmp/review4148/crates/carrick-kernel-arena)
+   Compiling hashbrown v0.17.1
+   Compiling thiserror-impl v2.0.20
+   Compiling equivalent v1.0.2
+   Compiling indexmap v2.14.0
+   Compiling winnow v0.7.15
+   Compiling carrick-timer-core v0.1.0 (/var/tmp/review4148/crates/carrick-timer-core)
+   Compiling toml_write v0.1.2
+   Compiling lazy_static v1.5.0
+   Compiling iced-x86 v1.21.0
+   Compiling carrick-host-jit v0.1.0 (/var/tmp/review4148/crates/carrick-host-jit)
+   Compiling serde_derive v1.0.228
+   Compiling zerocopy-derive v0.8.48
+   Compiling pest_derive v2.8.6
+   Compiling scroll_derive v0.13.1
+   Compiling carrick-guest-arch v0.1.0 (/var/tmp/review4148/crates/carrick-guest-arch)
+   Compiling dtrace-parser v0.3.0
+   Compiling dof v0.4.0
+   Compiling carrick-sched-core v0.1.0 (/var/tmp/review4148/crates/carrick-sched-core)
+   Compiling carrick-mmu-core v0.1.0 (/var/tmp/review4148/crates/carrick-mmu-core)
+   Compiling carrick-signal-core v0.1.0 (/var/tmp/review4148/crates/carrick-signal-core)
+   Compiling carrick-syscall-abi v0.1.0 (/var/tmp/review4148/crates/carrick-syscall-abi)
+   Compiling scroll v0.13.0
+   Compiling goblin v0.10.5
+   Compiling carrick-core-abi v0.1.0 (/var/tmp/review4148/crates/carrick-core-abi)
+   Compiling carrick-abi v0.1.0 (/var/tmp/review4148/crates/carrick-abi)
+   Compiling carrick-fd-core v0.1.0 (/var/tmp/review4148/crates/carrick-fd-core)
+   Compiling carrick-core v0.1.0 (/var/tmp/review4148/crates/carrick-core)
+   Compiling serde_tokenstream v0.2.3
+   Compiling carrick-personality-api v0.1.0 (/var/tmp/review4148/crates/carrick-personality-api)
+   Compiling carrick-el1-abi v0.1.0 (/var/tmp/review4148/crates/carrick-el1-abi)
+   Compiling usdt-macro v0.6.0
+   Compiling usdt-attr-macro v0.6.0
+   Compiling carrick-signal-linux v0.1.0 (/var/tmp/review4148/crates/carrick-signal-linux)
+   Compiling usdt v0.6.0
+   Compiling toml_datetime v0.6.11
+   Compiling serde_spanned v0.6.9
+   Compiling toml_edit v0.22.27
+   Compiling carrick-guest-mem v0.1.0 (/var/tmp/review4148/crates/carrick-guest-mem)
+   Compiling carrick-el1-image v0.1.0 (/var/tmp/review4148/crates/carrick-el1-image)
+   Compiling carrick-host v0.1.0 (/var/tmp/review4148/crates/carrick-host)
+   Compiling carrick-personality-linux v0.1.0 (/var/tmp/review4148/crates/carrick-personality-linux)
+   Compiling toml v0.8.23
+   Compiling carrick-softmmu v0.1.0 (/var/tmp/review4148/crates/carrick-softmmu)
+   Compiling carrick-conformance-contract v0.1.0 (/var/tmp/review4148/crates/carrick-conformance-contract)
+warning: carrick-el1-image@0.1.0: EL1 stack unregistered native retirement: 4503 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring vector input: 6215 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native admission: 9175 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork publication: 8166 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork descriptors: 8678 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd inheritance: 5047 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd retirement: 9207 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork context: 3639 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork settlement: 3958 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service admission: 5846 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack host-owned return work: 8326 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service continuation: 6086 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service refusal: 6391 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native backing reply: 8966 / 11311 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring completed copyout: 10711 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring poll readiness: 8263 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe copyout: 10103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe backing preparation: 6790 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native wait copy: 12103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack declined fault signal: 11271 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal delivery copy: 11703 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service signal delivery: 11127 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack resumed signal delivery copy: 11575 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal supply admission: 11637 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal terminal exit: 8087 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal return: 6967 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack anonymous munmap: 4856 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack metadata grant: 5464 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack backing retirement: 7944 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack descriptor drain: 5736 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 image budget: 1652768 bytes loaded / 2097152 bytes; 444384 bytes headroom (margin 16384)
+warning: carrick-el1-image@0.1.0: EL1 image census: 1573730 B (3026 syms); btree 83864 B (128), drop_in_place 42232 B (102), fmt/Debug 19384 B (102)
+   Compiling carrick-mem v0.1.0 (/var/tmp/review4148/crates/carrick-mem)
+   Compiling carrick-hal v0.1.0 (/var/tmp/review4148/crates/carrick-hal)
+   Compiling carrick-x86 v0.1.0 (/var/tmp/review4148/crates/carrick-x86)
+   Compiling carrick-softcpu-x86 v0.1.0 (/var/tmp/review4148/crates/carrick-softcpu-x86)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 08s
+     Running tests/softcpu_apic_timer.rs (target/debug/deps/softcpu_apic_timer-c2dfda816c9dcd2f)
+
+running 1 test
+test cr3_load_with_pcide0_pge1_flushes_non_global_while_preserving_global ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 90 filtered out; finished in 0.01s
+
