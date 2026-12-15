@@ -13570,3 +13570,160 @@ fn serial_host_zone_pool_wakes_when_futex_work_is_published_between_arm_and_wait
 fn serial_host_zone_pool_post_arm_probe_claims_futex_work_without_guest_wait() {
     run_pool_futex_idle_witness(true, false, 19_961);
 }
+
+/// #4118 P0 (Bug C, `terminal_owner_exit_group` & `terminal_owner_sigkill`):
+/// when a host-owned root is blocked in `HostWait` and an idle seat returns
+/// from `wait_in_guest` after a ring-owned sibling entered `Closing`
+/// (`page.exit_wait().is_some()` + `control.request_host_exit()`), the shared
+/// `next_runnable` idle exit wakes the blocked host member once so it can
+/// publish its retirement receipt; a non-closing task is untouched, and a
+/// second idle exit for the same closing page does not re-dispatch.
+#[test]
+fn serial_host_idle_exit_wakes_host_blocked_terminal_member_once() {
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let (kernel, root) = bootstrap(41_186);
+    publish(&root, 41_186);
+    let scheduler = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+    let kick = Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default())));
+    let reg = scheduler
+        .register_executor(kick.clone() as Arc<dyn ExecutorKick>)
+        .expect("register executor");
+
+    // Park `root` in Blocked(HostWait) as a blocked pipe reader is.
+    scheduler.make_runnable(root.thread().key()).unwrap();
+    let running = scheduler.take(&reg).unwrap();
+    scheduler
+        .settle_blocked(running, BlockedReason::HostWait)
+        .unwrap();
+    assert!(matches!(
+        root.thread().execution_state(),
+        ThreadExecutionState::Blocked {
+            reason: BlockedReason::HostWait,
+            ..
+        }
+    ));
+
+    let kick_once_armed = |idle_kick: FakeIdleKick| {
+        thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !idle_kick.snapshot().0 && std::time::Instant::now() < deadline {
+                thread::yield_now();
+            }
+            carrick_hal::VcpuKick::kick(&idle_kick);
+        })
+    };
+
+    // Negative: an idle exit while the task is still Open (`exit_wait().is_none()`)
+    // must NOT wake the blocked host member.
+    let phys_kick = FakeIdleKick::default();
+    let kicker = kick_once_armed(phys_kick.clone());
+    let phys_factory = FakeFactory {
+        armed_idle: Some((None, phys_kick)),
+        ..FakeFactory::default()
+    };
+    let mut physical_backend = phys_factory.create(&reg).unwrap();
+    let taken_open = super::next_runnable(&scheduler, &mut physical_backend, &reg, &kick)
+        .ok()
+        .expect("physical idle exit while open");
+    kicker.join().unwrap();
+    assert!(taken_open.is_none());
+    assert!(
+        scheduler.try_take(&reg).unwrap().is_none(),
+        "non-closing task must stay blocked across idle exit"
+    );
+
+    // Now the ring-owned sibling enters Closing on the shared lifecycle page.
+    root.thread().control_slot().request_host_exit();
+    root.lifecycle_page().publish_exit_wait(
+        carrick_core_abi::EntryMmKey::from_raw(root.shared().mm().id().raw()),
+        0x4200,
+    );
+
+    // Zone-lane idle exit (Soft A64 / HVF path) wakes the host-blocked member.
+    // SAFETY: all-zero is the valid empty zone.
+    let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+        &*std::alloc::alloc_zeroed(std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>())
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let slot = carrick_el1_abi::SlotId::new(0);
+    let zone_kick = FakeIdleKick::default();
+    let zone_factory = FakeFactory {
+        armed_idle: Some((Some(slot), zone_kick.clone())),
+        ..FakeFactory::default()
+    };
+    let mut zone_backend = zone_factory.create(&reg).unwrap();
+    zone_backend.idle_slot = Some(slot);
+    let kicker = kick_once_armed(zone_kick.clone());
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let res = super::next_runnable(&scheduler, &mut zone_backend, &reg, &kick)
+            .ok()
+            .expect("zone idle exit");
+        assert!(res.is_none());
+    });
+    kicker.join().unwrap();
+    let woken = scheduler
+        .try_take(&reg)
+        .unwrap()
+        .expect("idle exit on Closing page must wake host-blocked root member");
+    assert_eq!(woken.thread().key(), root.thread().key());
+
+    // Re-block root and verify a second idle exit for the same page does not
+    // double-dispatch Closing wakes (the per-task latch already claimed it).
+    scheduler
+        .settle_blocked(woken, BlockedReason::HostWait)
+        .unwrap();
+    let kicker = kick_once_armed(zone_kick.clone());
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let res = super::next_runnable(&scheduler, &mut zone_backend, &reg, &kick)
+            .ok()
+            .expect("second zone idle exit");
+        assert!(res.is_none());
+    });
+    kicker.join().unwrap();
+    assert!(
+        scheduler.try_take(&reg).unwrap().is_none(),
+        "second idle exit for the same Closing page must not re-dispatch"
+    );
+
+    // Also verify the physical idle lane (x86 CPL0 path) wakes a fresh closing
+    // task through the exact same shared hook.
+    let (phys_kernel, phys_root) = bootstrap(41_187);
+    publish(&phys_root, 41_187);
+    let phys_scheduler = Arc::new(Scheduler::new(Arc::clone(&phys_kernel)));
+    let phys_reg = phys_scheduler
+        .register_executor(kick.clone() as Arc<dyn ExecutorKick>)
+        .expect("register physical executor");
+    phys_scheduler
+        .make_runnable(phys_root.thread().key())
+        .unwrap();
+    let phys_running = phys_scheduler.take(&phys_reg).unwrap();
+    phys_scheduler
+        .settle_blocked(phys_running, BlockedReason::HostWait)
+        .unwrap();
+    phys_root.thread().control_slot().request_host_exit();
+    phys_root.lifecycle_page().publish_exit_wait(
+        carrick_core_abi::EntryMmKey::from_raw(phys_root.shared().mm().id().raw()),
+        0x5200,
+    );
+    let phys_kick2 = FakeIdleKick::default();
+    let kicker = kick_once_armed(phys_kick2.clone());
+    let phys_factory2 = FakeFactory {
+        armed_idle: Some((None, phys_kick2)),
+        ..FakeFactory::default()
+    };
+    let mut phys_backend2 = phys_factory2.create(&phys_reg).unwrap();
+    let _ = super::next_runnable(&phys_scheduler, &mut phys_backend2, &phys_reg, &kick)
+        .ok()
+        .expect("physical idle exit");
+    kicker.join().unwrap();
+    let phys_woken = phys_scheduler
+        .try_take(&phys_reg)
+        .unwrap()
+        .expect("physical idle exit on Closing page must wake host-blocked member");
+    assert_eq!(phys_woken.thread().key(), phys_root.thread().key());
+
+    scheduler.unregister_executor(&reg).unwrap();
+    scheduler.close();
+    phys_scheduler.unregister_executor(&phys_reg).unwrap();
+    phys_scheduler.close();
+}

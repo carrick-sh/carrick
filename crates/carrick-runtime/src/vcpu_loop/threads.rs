@@ -1725,45 +1725,62 @@ impl KernelState {
             RuntimeError::Configuration("native terminal wake lost its scheduler".into())
         })?;
         let scheduler = directory.continuation_services(context.kernel()).0;
-        wake_native_terminal_members(context, &scheduler, &self.native_terminal_wakes)
+        wake_native_terminal_members(context, &scheduler)
     }
 }
 
 /// Apply the native owner's exact cancellation requests at the first host
-/// boundary of Closing (`page.exit_wait().is_some()`). Shared between HVF
-/// (`KernelState::wake_native_terminal_members`) and Soft A64
-/// (`SoftA64ExitService`).
+/// boundary of Closing (`page.exit_wait().is_some()`). Shared across HVF
+/// (`KernelState::wake_native_terminal_members`), Soft A64
+/// (`SoftA64ExitService`), and idle-seat exits (`executor::next_runnable`)
+/// through one per-task `TaskShared::claim_native_closing_wakes` latch (#4118).
 pub(crate) fn wake_native_terminal_members(
     context: &carrick_kernel::kernel::KernelContext,
     scheduler: &carrick_kernel::kernel::Scheduler,
-    dispatched_guard: &parking_lot::Mutex<
-        Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>,
-    >,
 ) -> Result<usize, RuntimeError> {
-    let page = context.lifecycle_page();
-    if page.exit_wait().is_none() {
+    wake_native_terminal_members_for_task(
+        context.kernel(),
+        context.task(),
+        scheduler,
+        Some(context),
+    )
+}
+
+/// Wake host-blocked members of every live task whose lifecycle page has
+/// entered `Closing` (`exit_wait().is_some()`), called after an idle-seat
+/// `wait_in_guest` returns across any backend (Soft A64, HVF, x86 CPL0, #4118).
+pub(crate) fn wake_closing_tasks_on_idle_exit(
+    scheduler: &carrick_kernel::kernel::Scheduler,
+) -> Result<usize, RuntimeError> {
+    let kernel = scheduler.kernel();
+    let mut woken = 0;
+    for task in kernel.live_closing_tasks() {
+        woken += wake_native_terminal_members_for_task(kernel, &task, scheduler, None)?;
+    }
+    Ok(woken)
+}
+
+fn wake_native_terminal_members_for_task(
+    kernel: &std::sync::Arc<carrick_kernel::kernel::Kernel>,
+    task: &carrick_kernel::kernel::TaskRef,
+    scheduler: &carrick_kernel::kernel::Scheduler,
+    #[allow(unused_variables)] closing_context: Option<&carrick_kernel::kernel::KernelContext>,
+) -> Result<usize, RuntimeError> {
+    let Some(page) = task.shared().claim_native_closing_wakes() else {
         return Ok(0);
-    }
-    {
-        let mut dispatched = dispatched_guard.lock();
-        if dispatched
-            .as_ref()
-            .is_some_and(|owned| owned.page_address() == page.page_address())
-        {
-            return Ok(0);
-        }
-        *dispatched = Some(page.clone());
-    }
+    };
     // An EL1 birth already committed before Closing may still owe its
     // host graph publication. Resolve those exact members before waking.
-    context.kernel().settle_thread_ledger();
+    kernel.settle_thread_ledger();
     #[cfg(any(test, feature = "test-support"))]
-    carrick_kernel::el1_zone::first_entry_test_control::closing_entered(
-        context,
-        super::executor::backend::driven_zone_slot().map(|(slot, _)| slot),
-    );
+    if let Some(context) = closing_context {
+        carrick_kernel::el1_zone::first_entry_test_control::closing_entered(
+            context,
+            super::executor::backend::driven_zone_slot().map(|(slot, _)| slot),
+        );
+    }
     let mut woken = 0;
-    for thread in context.task().threads() {
+    for thread in task.threads() {
         let control = thread.control_slot();
         if !control.terminal_requested(&page) {
             continue;
