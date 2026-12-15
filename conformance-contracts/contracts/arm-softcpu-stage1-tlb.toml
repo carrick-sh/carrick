@@ -45,6 +45,7 @@ vm_free = [
   "carrick-softcpu-aarch64::translate::inline_pair_tests::inline_access_policy_controls_alignment_and_span_guards_per_instruction_class (#4078: InlineAccessPolicy SCTLR_EL1.A, span_miss for span>1, and unconditional LDAR/STLR alignment)",
   "carrick-softcpu-aarch64::translate::inline_pair_tests::inline_dc_zva_honours_dze_policy_and_emits_dczid_block_zero (#4078: inline DC ZVA DZP/DZE gating and DCZID_EL0.BS 64-byte zeroing)",
   "carrick-softcpu-aarch64-host::inline_pair_span::unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split (#4078: arm64 HostBlockRunner production witness for inline unaligned Normal RAM, SCTLR_EL1.A, Device/MAIR, atomics/exclusives, and cross-page atomicity)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::unaligned_cross_page_write_into_ro_page_faults_without_partial_write (#4078: arm64 HostBlockRunner production witness for cross-page RW->RO L3 Permission fault with zero partial write and zero writeback)",
   "carrick-softcpu-aarch64-host::inline_pair_span::inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code (#4078: arm64 HostBlockRunner production witness for inline DC ZVA BS/DZP and self-modifying code invalidation)",
 ]
 

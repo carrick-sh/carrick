@@ -236,7 +236,7 @@ expect_killed M5b_second_page_read_perm_stage1 \
 if [[ $IS_ARM64 -eq 1 ]]; then
     expect_killed M5b_second_page_read_perm_arm64 \
         "RO page 2 write must fault with Permission" \
-        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_cross_page_write_into_ro_page_faults_without_partial_write
 fi
 restore
 
@@ -251,7 +251,7 @@ expect_killed M5c_pair_no_precheck_stage1 \
 if [[ $IS_ARM64 -eq 1 ]]; then
     expect_killed M5c_pair_no_precheck_arm64 \
         "RO: page 1 must have zero partial write" \
-        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_cross_page_write_into_ro_page_faults_without_partial_write
 fi
 restore
 
