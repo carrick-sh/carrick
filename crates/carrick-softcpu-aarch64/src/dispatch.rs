@@ -882,29 +882,207 @@ struct DispatchState<C> {
     chain_state: A64ChainState,
 }
 
-/// Opaque request emitted by [`InlineRunSession::run_controlled`] when a cold
-/// block hits an untracked code frame.
+/// Opaque, linear, session-bound request emitted by
+/// [`InlineRunSession::run_controlled`] when a cold block hits an untracked
+/// code frame.
 ///
-/// The field is private so external code cannot forge a request outside the
-/// dispatcher:
+/// The type is non-`Copy`, non-`Clone`, keeps its payload private, and is
+/// invariant in the active rank-2 `'run` lifetime of
+/// [`DispatchCache::with_inline_session`], so a request minted by one memory
+/// owner's inline session can never be forged, copied, escaped, or replayed
+/// against another memory owner or session.
 ///
-/// ```compile_fail,E0423
+/// External code cannot construct a request directly:
+///
+/// ```compile_fail,E0451
 /// use carrick_guest_arch::FrameGpa;
 /// use carrick_softcpu_aarch64::dispatch::MarkCodePageRequest;
-/// let _ = MarkCodePageRequest(FrameGpa::new(0x1000));
+/// let _ = MarkCodePageRequest {
+///     frame: FrameGpa::new(0x1000),
+///     _brand: core::marker::PhantomData,
+/// };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MarkCodePageRequest(FrameGpa);
+///
+/// A legitimately returned request cannot be replayed against another memory
+/// owner (Daybreak #4105 P0 probe verbatim with `bool`, rejected for both
+/// non-`Copy` move out of `FnMut` and invariant `'run` mismatch):
+///
+/// ```compile_fail,E0507
+/// #![forbid(unsafe_code)]
+/// use carrick_softcpu_aarch64::dispatch::{
+///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
+/// };
+/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
+/// use carrick_softcpu_aarch64::state::VirtualAddress;
+///
+/// struct OtherMemory;
+/// impl GuestMemory for OtherMemory {
+///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
+///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
+/// }
+///
+/// fn replay(request: MarkCodePageRequest<'_>) {
+///     let mut cache = DispatchCache::<()>::default();
+///     let mut other_memory = OtherMemory;
+///     let mut first = true;
+///     cache.with_inline_session(&mut other_memory, |_| {
+///         if first {
+///             first = false;
+///             InlineSessionStep::MarkCodePage(request)
+///         } else {
+///             InlineSessionStep::Done(())
+///         }
+///     });
+/// }
+/// ```
+///
+/// Even taking the request once via `Option::take` is rejected because `'run`
+/// is invariant and universally quantified over the target session:
+///
+/// ```compile_fail
+/// #![forbid(unsafe_code)]
+/// use carrick_softcpu_aarch64::dispatch::{
+///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
+/// };
+/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
+/// use carrick_softcpu_aarch64::state::VirtualAddress;
+///
+/// struct OtherMemory;
+/// impl GuestMemory for OtherMemory {
+///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
+///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
+/// }
+///
+/// fn replay(request: MarkCodePageRequest<'_>) {
+///     let mut cache = DispatchCache::<()>::default();
+///     let mut other_memory = OtherMemory;
+///     let mut pending = Some(request);
+///     cache.with_inline_session(&mut other_memory, |_| {
+///         if let Some(req) = pending.take() {
+///             InlineSessionStep::MarkCodePage(req)
+///         } else {
+///             InlineSessionStep::Done(())
+///         }
+///     });
+/// }
+/// ```
+///
+/// A request emitted by [`InlineRunSession::run_controlled`] cannot escape the
+/// originating [`DispatchCache::with_inline_session`] closure either via
+/// [`InlineSessionStep::Done`] or via an outer `Option`:
+///
+/// ```compile_fail,E0521
+/// #![forbid(unsafe_code)]
+/// use carrick_softcpu_aarch64::dispatch::{
+///     Controls, DispatchCache, ExecuteBlock, InlineSessionStep, MarkCodePageRequest,
+///     SessionRun,
+/// };
+/// use carrick_softcpu_aarch64::handler::{ExclusiveMonitor, GuestMemory, MemoryFault};
+/// use carrick_softcpu_aarch64::state::{CpuState, VirtualAddress};
+/// use carrick_softcpu_aarch64::translate::BlockLimits;
+///
+/// struct OtherMemory;
+/// impl GuestMemory for OtherMemory {
+///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
+///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
+/// }
+///
+/// fn escape_request<X: ExecuteBlock<Code = ()>>(
+///     cache: &mut DispatchCache<()>,
+///     mem: &mut OtherMemory,
+///     cpu: &mut CpuState,
+///     monitor: &mut ExclusiveMonitor,
+///     exec: &mut X,
+///     controls: Controls<'_>,
+/// ) {
+///     let mut escaped: Option<MarkCodePageRequest<'_>> = None;
+///     cache.with_inline_session(mem, |session| {
+///         let ctl = Controls {
+///             control: controls.control,
+///             tenure: &mut *controls.tenure,
+///         };
+///         match session.run_controlled(cpu, monitor, exec, BlockLimits::default(), 1, ctl) {
+///             SessionRun::MarkCodePage { request, .. } => {
+///                 escaped = Some(request);
+///                 InlineSessionStep::Done(())
+///             }
+///             SessionRun::Finished(_) => InlineSessionStep::Done(()),
+///         }
+///     });
+///     let _ = escaped;
+/// }
+/// ```
+///
+/// Nor can a request minted inside one live session be replayed into a nested
+/// session over another memory owner, or copied for reuse:
+///
+/// ```compile_fail,E0382
+/// #![forbid(unsafe_code)]
+/// use carrick_softcpu_aarch64::dispatch::MarkCodePageRequest;
+///
+/// fn duplicate<'r>(req: MarkCodePageRequest<'r>) -> (MarkCodePageRequest<'r>, MarkCodePageRequest<'r>) {
+///     (req, req)
+/// }
+/// ```
+///
+/// ```compile_fail,E0521
+/// #![forbid(unsafe_code)]
+/// use carrick_softcpu_aarch64::dispatch::{
+///     DispatchCache, InlineSessionStep, MarkCodePageRequest,
+/// };
+/// use carrick_softcpu_aarch64::handler::{GuestMemory, MemoryFault};
+/// use carrick_softcpu_aarch64::state::VirtualAddress;
+///
+/// struct OtherMemory;
+/// impl GuestMemory for OtherMemory {
+///     fn read(&mut self, _: VirtualAddress, _: &mut [u8]) -> Result<(), MemoryFault> { Ok(()) }
+///     fn write(&mut self, _: VirtualAddress, _: &[u8]) -> Result<(), MemoryFault> { Ok(()) }
+/// }
+///
+/// fn escape_and_replay_nested<'outer>(
+///     cache1: &mut DispatchCache<()>,
+///     mem1: &mut OtherMemory,
+///     cache2: &mut DispatchCache<()>,
+///     mem2: &mut OtherMemory,
+///     make_req: impl FnOnce() -> MarkCodePageRequest<'outer>,
+/// ) {
+///     let mut pending = Some(make_req());
+///     cache1.with_inline_session(mem1, |_| {
+///         cache2.with_inline_session(mem2, |_| {
+///             if let Some(req) = pending.take() {
+///                 InlineSessionStep::MarkCodePage(req)
+///             } else {
+///                 InlineSessionStep::Done(())
+///             }
+///         });
+///         InlineSessionStep::Done(())
+///     });
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct MarkCodePageRequest<'run> {
+    frame: FrameGpa,
+    _brand: core::marker::PhantomData<fn(&'run ()) -> &'run ()>,
+}
+
+impl<'run> MarkCodePageRequest<'run> {
+    const fn new(frame: FrameGpa) -> Self {
+        Self {
+            frame,
+            _brand: core::marker::PhantomData,
+        }
+    }
+}
 
 /// Outcome of one [`InlineRunSession::run_controlled`] call inside
 /// [`DispatchCache::with_inline_session`].
-pub enum SessionRun<E> {
+pub enum SessionRun<'run, E> {
     /// Execution paused before a cold block on an untracked code page; return
     /// [`InlineSessionStep::MarkCodePage`] so [`DispatchCache::with_inline_session`]
     /// exits `enter_inline_run` (dropping and flushing all inline TLB leases),
     /// calls `GuestMemory::mark_code_page`, and re-enters the closure.
     MarkCodePage {
-        request: MarkCodePageRequest,
+        request: MarkCodePageRequest<'run>,
         blocks: u64,
         work: RunWork,
     },
@@ -914,10 +1092,10 @@ pub enum SessionRun<E> {
 
 /// Control decision returned by the closure passed to
 /// [`DispatchCache::with_inline_session`].
-pub enum InlineSessionStep<R> {
+pub enum InlineSessionStep<'run, R> {
     /// Exit the rank-2 inline-memory lease, mark the requested code page after
     /// all inline TLB leases drop and flush, then re-enter the closure.
-    MarkCodePage(MarkCodePageRequest),
+    MarkCodePage(MarkCodePageRequest<'run>),
     /// End the inline-memory session, dropping and flushing all inline TLB
     /// leases, and return `R`.
     Done(R),
@@ -1089,11 +1267,16 @@ impl<C> DispatchCache<C> {
         memory: &mut M,
         mut f: impl for<'s, 'a, 'run> FnMut(
             &'s mut InlineRunSession<'_, 'a, 'run, C>,
-        ) -> InlineSessionStep<R>,
+        ) -> InlineSessionStep<'run, R>,
     ) -> R
     where
         M: GuestMemory,
     {
+        enum ResolvedStep<R> {
+            MarkCodePage(FrameGpa),
+            Done(R),
+        }
+
         let mut tried_mark_frame: Option<FrameGpa> = None;
         let mut read_code_reload = [false; 2];
         let mut write_code_reload = [false; 2];
@@ -1110,7 +1293,12 @@ impl<C> DispatchCache<C> {
                     memory: run_mem,
                     tried_mark_frame,
                 };
-                let step = f(&mut session);
+                let step = match f(&mut session) {
+                    InlineSessionStep::Done(value) => ResolvedStep::Done(value),
+                    InlineSessionStep::MarkCodePage(request) => {
+                        ResolvedStep::MarkCodePage(request.frame)
+                    }
+                };
                 let r_occ = [
                     !session.inline_banks[0].read.is_empty()
                         || *session.inline_banks[0].read_flushed_by_code_page,
@@ -1127,8 +1315,8 @@ impl<C> DispatchCache<C> {
                 (step, r_occ, w_occ)
             });
             match step {
-                InlineSessionStep::Done(value) => return value,
-                InlineSessionStep::MarkCodePage(MarkCodePageRequest(frame)) => {
+                ResolvedStep::Done(value) => return value,
+                ResolvedStep::MarkCodePage(frame) => {
                     // All EL0/EL1 read and write inline TLB leases dropped and
                     // flushed when `enter_inline_run` returned; `memory` is
                     // mutably owned again. Always record `tried_mark_frame` so
@@ -1422,7 +1610,7 @@ fn run_with_cache<X: ExecuteBlock>(
     })
 }
 
-impl<C: CodeFootprint> InlineRunSession<'_, '_, '_, C> {
+impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
     /// Run at most `budget` blocks inside this rank-2 inline-memory session,
     /// preserving EL0/EL1 inline TLB leases across `Stop::Budget` and
     /// `Stop::SgiSent` quanta.
@@ -1435,7 +1623,7 @@ impl<C: CodeFootprint> InlineRunSession<'_, '_, '_, C> {
         limits: BlockLimits,
         budget: u64,
         mut controls: Controls<'_>,
-    ) -> SessionRun<X::Error> {
+    ) -> SessionRun<'run, X::Error> {
         self.run_inner(
             cpu,
             monitor,
@@ -1457,7 +1645,7 @@ impl<C: CodeFootprint> InlineRunSession<'_, '_, '_, C> {
         budget: u64,
         controls: Option<&mut Controls<'_>>,
         resuming_mark_code: bool,
-    ) -> SessionRun<X::Error> {
+    ) -> SessionRun<'run, X::Error> {
         let (control, mut tenure) = match controls {
             Some(Controls { control, tenure }) => (Some(*control), Some(&mut **tenure)),
             None => (None, None),
@@ -1941,7 +2129,7 @@ impl<C: CodeFootprint> InlineRunSession<'_, '_, '_, C> {
 
         match step {
             RunStep::MarkCodePage(frame) => SessionRun::MarkCodePage {
-                request: MarkCodePageRequest(frame),
+                request: MarkCodePageRequest::new(frame),
                 blocks,
                 work,
             },
@@ -3158,7 +3346,7 @@ mod tests {
                 // to verify carry-forward across consecutive MarkCodePage exits.
                 *mm.inline_banks[0].write_flushed_by_code_page = true;
                 phase = 1;
-                InlineSessionStep::MarkCodePage(MarkCodePageRequest(vbar_frame))
+                InlineSessionStep::MarkCodePage(MarkCodePageRequest::new(vbar_frame))
             } else {
                 assert!(
                     mm.inline_banks[0].read.is_empty(),

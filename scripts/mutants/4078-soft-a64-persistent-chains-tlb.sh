@@ -141,6 +141,17 @@ expect_killed P3b_session_drop_write_flush \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::inline_lease_drop_flushes_populated_read_and_write_planes
 restore
 
+# P3c: re-derive Copy/Clone on MarkCodePageRequest (allows duplication/FnMut replay).
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "#[derive(Debug, PartialEq, Eq)]
+pub struct MarkCodePageRequest<'run> {" \
+    "#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkCodePageRequest<'run> {"
+expect_killed P3c_mark_code_page_request_copy \
+    "MarkCodePageRequest" \
+    cargo test --locked -p carrick-softcpu-aarch64 --doc
+restore
+
 # P4: skip code_epoch == 0 fail-closed check in shared ChainState::reconcile.
 replace_once crates/carrick-softmmu/src/block_cache.rs \
     "        let active = enabled && generation.code_epoch != 0;" \
