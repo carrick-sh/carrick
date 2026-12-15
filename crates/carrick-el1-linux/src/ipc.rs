@@ -54,7 +54,7 @@ use carrick_el1_abi::ipc::{
     IpcTaskKey, IpcUserVa, OfdPin, RawOfdPin, RawTableId, WriteProgress,
 };
 use carrick_el1_abi::ipc_tables::IpcTableMap;
-use carrick_el1_abi::{CurrentTask, EL1_GUEST_LOCK_SPINS, IpcLeave};
+use carrick_el1_abi::{CurrentTask, EL1_GUEST_LOCK_SPINS, IpcLeave, IpcWait};
 use carrick_personality_linux::dispatch::SyscallFrame;
 use carrick_sched_core::object_wait::{ObjectStateSnapshot, ObjectWaitError, OperationToken};
 use carrick_sched_core::{LockWait, ShortLockSpin, WakeEffects};
@@ -2020,6 +2020,7 @@ fn begin_readiness_operation<E: IpcExecution, M: UserCopy>(
         Some(&mut || user.interrupt_pending_wait()),
     ) {
         Ok(served) => {
+            count_wait(sched, IpcWait::Parked, 1);
             *keep_sigmask = true;
             Begun::Served(served)
         }
@@ -2996,6 +2997,8 @@ fn notify<E: IpcExecution>(
         loop {
             match sched.notify_object(key) {
                 Ok((report, effects)) => {
+                    count_wait(sched, IpcWait::WokeInRing, report.queued);
+                    count_wait(sched, IpcWait::WokeDeferred, report.deferred);
                     if report.deferred != 0 {
                         sched.task().linux.mark_pending_host_work();
                     }
@@ -3095,7 +3098,11 @@ fn park_key<E: IpcExecution>(
         Ok(t) => t,
         Err(token) => return Parked::Refused(token),
     };
-    park_result(sched.park(frame, key, snap, sched_token, deadline, interrupt))
+    let parked = sched.park(frame, key, snap, sched_token, deadline, interrupt);
+    if parked.is_ok() {
+        count_wait(sched, IpcWait::Parked, 1);
+    }
+    park_result(parked)
 }
 
 fn park_result(parked: Result<IpcServed, (ObjectWaitError, OperationToken)>) -> Parked {
@@ -3219,6 +3226,13 @@ pub fn retire_native_operation<C: carrick_el1_abi::EntryContext>(
     usize::try_from(op.progress.written).map_err(|_| {
         NativeProcessError::ServiceQuarantined(NativeServiceQuarantine::IpcProgressOverflow)
     })
+}
+
+/// Count `n` of one ring wait cause (`Counters::ipc_waits`, #4118).
+fn count_wait<E: IpcExecution>(sched: &E, cause: IpcWait, n: u32) {
+    if n != 0 {
+        sched.counters().ipc_waits[cause as usize].fetch_add(u64::from(n), Ordering::Relaxed);
+    }
 }
 
 /// Count why a call leaves for the host (`Counters::ipc_leaves`).
@@ -9402,6 +9416,58 @@ mod tests {
             "the host still sees its work"
         );
         assert_eq!(task.linux.served_word(), 0);
+        assert_eq!(w.counters.forwarded[SYS_READ].load(Ordering::Relaxed), 0);
+        assert_eq!(host_calls(&w), 0);
+    }
+
+    /// #4118: the ring wait census counts each cause where it happens. A
+    /// read on an empty pipe enrols on the pipe's wait queue and parks
+    /// (`IpcWait::Parked`); the peer's write wakes it in the ring
+    /// (`IpcWait::WokeInRing`). Nothing is deferred to the host, and no call
+    /// leaves the ring (`ipc_leaves`, the host-pipe counter, stays zero).
+    #[test]
+    fn el1_ipc_ring_wait_census_counts_the_park_and_the_in_ring_wake() {
+        let mut w = world();
+        let a = w.table(w.a_tid);
+        let (r, wfd, _) = w.pipe(a, BLOCK);
+        w.fork_table(a, 202);
+        let buf = carrick_test_support::GuestUserBuffer::zeroed(1);
+        let a_buf = buf.arg();
+        w.mem.map(MM, a_buf, 1);
+        w.mem.write(OTHER_MM, 0x10000, b"z");
+        let b_write = syscall(SYS_WRITE, wfd, 0x10000, 1, B_SVC);
+        w.queue(202, OTHER_MM, &b_write, B_SVC);
+        let counters = w.counters;
+        let waits = |cause: carrick_el1_abi::IpcWait| {
+            counters.ipc_waits[cause as usize].load(Ordering::Relaxed)
+        };
+        let leaves = || {
+            counters
+                .ipc_leaves
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .sum::<u64>()
+        };
+        let mut f = syscall(SYS_READ, r, a_buf, 1, A_SVC);
+        assert_eq!(w.call(&mut f), SWITCHED, "A reads nothing and parks");
+        assert_eq!(
+            (
+                waits(carrick_el1_abi::IpcWait::Parked),
+                waits(carrick_el1_abi::IpcWait::WokeInRing)
+            ),
+            (1, 0),
+            "A enrolled and parked; nobody woke it yet"
+        );
+        f = b_write;
+        assert_eq!((w.call(&mut f), f.x[0]), (RETURNED, 1), "B writes, A woken");
+        assert_eq!(
+            waits(carrick_el1_abi::IpcWait::WokeInRing),
+            1,
+            "B's write queued A in the ring"
+        );
+        assert_eq!(waits(carrick_el1_abi::IpcWait::WokeDeferred), 0);
+        assert_eq!(waits(carrick_el1_abi::IpcWait::Parked), 1);
+        assert_eq!(leaves(), 0, "no call left the ring");
         assert_eq!(w.counters.forwarded[SYS_READ].load(Ordering::Relaxed), 0);
         assert_eq!(host_calls(&w), 0);
     }
