@@ -797,3 +797,106 @@ fn el0_structure_crossing_a_second_page_fault_preserves_state() {
         assert_eq!(r.memory.get(UDATA_PA + PAGE - 8), initial_bytes);
     }
 }
+
+#[test]
+fn el0_unaligned_scalar_and_pair_to_device_memory_raise_alignment_with_a_clear() {
+    // DDI0487G.a B2.5.2: unaligned data accesses to Device memory ALWAYS raise
+    // an Alignment fault even when SCTLR_EL1.A == 0, leaving memory, transfer
+    // registers, and writeback base unchanged.
+    const SENTINEL: u64 = 0xdead_beef_cafe_babe;
+    const WRITE_VAL: u64 = 0x8123_4567_89ab_cdef;
+    let unaligned = UDATA + 3;
+
+    // 1. Single-page Device memory (MAIR[0] = 0x00, SCTLR_EL1.A = 0):
+    //    LDR X1, [X0]; STR X1, [X0]; LDRH W1, [X0]; STRH W1, [X0];
+    //    LDP X1, X2, [X0]; STP X1, X2, [X0]; STR X1, [X0, #8]! (pre-index);
+    //    STR Q31, [X0].
+    for (word, write, far_delta, name) in [
+        (0xf940_0001u32, false, 0u64, "ldr x1, [x0]"),
+        (0xf900_0001u32, true, 0u64, "str x1, [x0]"),
+        (0x7940_0001u32, false, 0u64, "ldrh w1, [x0]"),
+        (0x7900_0001u32, true, 0u64, "strh w1, [x0]"),
+        (0xa940_0801u32, false, 0u64, "ldp x1, x2, [x0]"),
+        (0xa900_0801u32, true, 0u64, "stp x1, x2, [x0]"),
+        (0xf800_8c01u32, true, 8u64, "str x1, [x0, #8]!"),
+        (0x3d80_001fu32, true, 0u64, "str q31, [x0]"),
+    ] {
+        let mut r = Rig::el0();
+        r.cpu.el1.sctlr = Sctlr(1); // M=1, A=0
+        r.cpu.el1.mair = SystemValue(0); // AttrIndx=0 -> Device-nGnRnE
+        r.memory.put(UDATA_PA, SENTINEL);
+        r.memory.put(UDATA_PA + 8, SENTINEL);
+        r.memory.put(UDATA_PA + 16, SENTINEL);
+        r.set(0, unaligned);
+        r.set(1, WRITE_VAL);
+        r.set(2, WRITE_VAL ^ 0x5555_5555_5555_5555);
+        r.cpu.vectors[31] = u128::MAX;
+        assert_eq!(
+            r.run(word),
+            Outcome::Fault,
+            "{name}: unaligned Device access with A=0 must fault"
+        );
+        r.assert_abort(
+            0x400,
+            0x9200_0021 | (u64::from(write) << 6),
+            unaligned + far_delta,
+        );
+        assert_eq!(
+            r.get(0),
+            unaligned,
+            "{name}: base/writeback must not change"
+        );
+        assert_eq!(r.get(1), WRITE_VAL, "{name}: X1 must not change");
+        assert_eq!(
+            r.get(2),
+            WRITE_VAL ^ 0x5555_5555_5555_5555,
+            "{name}: X2 must not change"
+        );
+        assert_eq!(r.memory.get(UDATA_PA), SENTINEL, "{name}: RAM[0] changed");
+        assert_eq!(
+            r.memory.get(UDATA_PA + 8),
+            SENTINEL,
+            "{name}: RAM[8] changed"
+        );
+        assert_eq!(
+            r.memory.get(UDATA_PA + 16),
+            SENTINEL,
+            "{name}: RAM[16] changed"
+        );
+    }
+
+    // 2. Cross-page Normal (UDATA, AttrIndx=0 -> 0xff) into Device (HOLE, AttrIndx=1 -> 0x00):
+    //    unaligned 8-byte store straddling the page boundary must raise Alignment
+    //    before modifying either page.
+    let mut r = Rig::el0();
+    r.cpu.el1.sctlr = Sctlr(1); // M=1, A=0
+    r.cpu.el1.mair = SystemValue(0x00_ff); // AttrIndx 0 = Normal WB, AttrIndx 1 = Device
+    let dev_pa = 0x80_d000;
+    r.memory.back(dev_pa);
+    let l3 = ROOT_A + 3 * PAGE;
+    r.memory.put(
+        l3 + ((HOLE >> 12) & 511) * 8,
+        dev_pa | LEAF_PAGE | AF | AP_ALL_RW | (1 << 2) | PXN,
+    );
+    r.memory.put(UDATA_PA + PAGE - 8, SENTINEL);
+    r.memory.put(dev_pa, SENTINEL);
+    let cross = HOLE - 4; // 4-byte aligned, NOT 8-byte aligned -> straddles Normal..Device
+    r.set(0, cross);
+    r.set(1, WRITE_VAL);
+    assert_eq!(
+        r.run(0xf900_0001), // str x1, [x0]
+        Outcome::Fault,
+        "unaligned 8-byte store crossing from Normal into Device page must fault with Alignment"
+    );
+    r.assert_abort(0x400, 0x9200_0061, cross);
+    assert_eq!(
+        r.memory.get(UDATA_PA + PAGE - 8),
+        SENTINEL,
+        "page 1 must remain unmodified on second-page Device alignment fault"
+    );
+    assert_eq!(
+        r.memory.get(dev_pa),
+        SENTINEL,
+        "page 2 must remain unmodified on second-page Device alignment fault"
+    );
+}
