@@ -14424,15 +14424,23 @@ mod tests {
 
     #[test]
     fn serial_host_service_outcome_routes_owner_memory_actions_and_refuses_progress_overflow() {
-        use carrick_el1_abi::PortalGrantWindow;
-        use carrick_el1_linux::mm_portal::{
-            MmPortal,
-            test_support::{ROOT, Region, admit_notified, nodes},
+        use carrick_el1_abi::{
+            Aarch64ParkedContext, EL1_MM_PORTAL_OFFSET, El1MmHandle, MmPortalSlots,
+            PortalGrantWindow, PortalOwnerWait, PortalWaitCause, ReservationMm,
         };
         use carrick_guest_mem::{
             MemoryError, MemorySupplyRequest, OwnedMemoryWait, PhysicalMemoryWait,
         };
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct NoWait;
+
+        impl carrick_sched_core::LockWait<Aarch64ParkedContext> for NoWait {
+            fn wait(&self, _attempt: u32) -> bool {
+                false
+            }
+        }
 
         #[derive(Debug)]
         struct PendingPhysical;
@@ -14482,24 +14490,40 @@ mod tests {
             let registration = scheduler
                 .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
                 .unwrap();
-            let region = Box::leak(Box::new(Region::new()));
-            let zone = region.zone();
-            let mm = admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
-            let carrier = NonZeroU64::MIN;
-            assert!(region.portal_slots().bind_carrier(carrier));
-            let view = nodes(region);
-            let portal = MmPortal::new(carrier, region.table(), &zone.spaces, &view)
-                .with_zone(zone)
-                .unwrap();
-            let handle = portal.admitted_handle(mm, 0).unwrap();
-            assert!(zone.spaces.bind_selection(mm.raw()));
-            let wait = portal
-                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Selection)
-                .unwrap()
-                .unwrap();
-
+            let region = carrick_test_support::TestEl1Region::zeroed();
             let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            // SAFETY: `region` is a complete zeroed TestEl1Region published for this scope.
+            let slots = unsafe {
+                &*((region.as_ptr() as usize + EL1_MM_PORTAL_OFFSET as usize)
+                    as *const MmPortalSlots)
+            };
+            let carrier = NonZeroU64::MIN;
+            assert!(slots.bind_carrier(carrier));
+            let mm_raw = root.shared().mm().id().raw();
+            let space_index = zone.spaces.publish_closed(mm_raw, 0x1000, 0x2000).unwrap();
+            zone.spaces.open(space_index);
+            let incarnation = NonZeroU64::MIN;
+            let entry = zone.space_entry(NonZeroU64::new(mm_raw).unwrap()).unwrap();
+            entry
+                .admit_notifications(incarnation, &NoWait, &|_| {})
+                .unwrap();
+            assert!(zone.spaces.bind_selection(mm_raw));
+            let revision = entry
+                .notifications(incarnation)
+                .unwrap()
+                .observe(SpaceWaitCause::Selection)
+                .revision();
+            let mm = ReservationMm::new(mm_raw).unwrap();
+            // SAFETY: `carrier`, `mm`, `incarnation`, and `revision` were just admitted above.
+            let wait = unsafe {
+                PortalOwnerWait::from_owner(
+                    El1MmHandle::from_admitted_owner(carrier, mm, incarnation),
+                    PortalWaitCause::Selection,
+                    revision,
+                )
+            };
             crate::host_globals_tests::with_test_zone(zone, || {
                 let tid = root.thread().registry_id();
                 let registry = Arc::new(ThreadRegistry::new(tid));
