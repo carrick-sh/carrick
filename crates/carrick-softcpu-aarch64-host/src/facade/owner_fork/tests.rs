@@ -963,3 +963,77 @@ fn soft_parent_partial_munmap_of_a_mapping_its_child_pins_succeeds_and_the_child
     stage2.core.check_invariants().expect("core invariants");
     assert_eq!(stage2.core.extent_count(), stage2.core.mapping_count());
 }
+
+/// #4131 review P1, through the production `Aarch64Vmm::on_unmap`: a
+/// parent's unmap that would cut part of a span one pin names (a
+/// structural copy's) is refused before anything changes. The parent's
+/// aliases, the kernel's frame inventory and stage 2 are as they were, so
+/// once the pin ends the same unmap succeeds and frees exactly that page.
+#[test]
+fn soft_parent_unmap_refused_by_a_pinned_span_changes_nothing() {
+    let pages = 4u64;
+    let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+    let old = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        pages * GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    let page = |n: u64| old + n * GUEST_PAGE_BYTES;
+    let va = |n: u64| PARENT_VA + n * GUEST_PAGE_BYTES;
+    let span = {
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        for n in 0..pages {
+            stage2
+                .write_gpa_bytes(page(n) + 0xff8, &page_tag(n))
+                .expect("the parent writes its page");
+        }
+        stage2
+            .pin_frame(page(1), 2 * GUEST_PAGE_BYTES)
+            .expect("pin two pages of the mapping")
+            .expect("a live private span")
+    };
+    let inventory = kernel.frame_inventory().snapshot();
+    let occupied = vmm.alias_arena_occupied_bytes();
+
+    assert!(
+        vmm.on_unmap(va(1), GUEST_PAGE_BYTES as usize).is_err(),
+        "part of a pinned span was cut"
+    );
+    for n in 0..pages {
+        assert_eq!(
+            vmm.resolve_alias_gpa(va(n), va(n), 8),
+            Some(page(n)),
+            "a refused unmap dropped the parent's alias of page {n}"
+        );
+        assert_eq!(
+            read8(&vmm.stage2.arbiter.borrow_when_released(), page(n) + 0xff8),
+            page_tag(n),
+            "a refused unmap changed the parent's page {n}"
+        );
+    }
+    assert_eq!(
+        kernel.frame_inventory().snapshot(),
+        inventory,
+        "a refused unmap edited the kernel's frame inventory"
+    );
+    assert_eq!(vmm.alias_arena_occupied_bytes(), occupied);
+
+    // The pin ends: the same unmap succeeds and frees exactly page 1.
+    vmm.stage2
+        .arbiter
+        .borrow_when_released()
+        .release_frame_pin(span.pin)
+        .expect("release the span's pin");
+    vmm.on_unmap(va(1), GUEST_PAGE_BYTES as usize)
+        .expect("an unpinned span is cut");
+    assert_eq!(vmm.resolve_alias_gpa(va(1), va(1), 8), None);
+    for n in [0, 2, 3] {
+        assert_eq!(vmm.resolve_alias_gpa(va(n), va(n), 8), Some(page(n)));
+    }
+    let stage2 = vmm.stage2.arbiter.borrow_when_released();
+    assert!(free(&stage2, page(1)), "the unmapped page's GPA was kept");
+    stage2.core.check_invariants().expect("core invariants");
+}
