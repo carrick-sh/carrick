@@ -1600,6 +1600,44 @@ mod tests {
         assert_eq!(page.live(), 1, "the ring member is the last live member");
     }
 
+    /// #4125 (P3, `last_sibling_raw_exit`): a ring-owned member of the root
+    /// is served under the process's host context, whose fd table is the host
+    /// leader's. The leader's raw exit beside a live ring member retires the
+    /// leader's thread, not the process's fd table: Linux keeps a thread
+    /// group's table while any member lives. Red on #4118's head: the exit
+    /// drained it, and the member's next `write(1)` aborted the soft A64 run
+    /// (`captured operation reached a draining FileTable generation`). Once
+    /// the page holds no member, the table retires as before.
+    #[test]
+    fn host_leader_exit_beside_a_ring_birth_keeps_the_process_fd_table() {
+        let (kernel, root) = bootstrap(9_880);
+        // A host sibling stocks the leader's page, then leaves.
+        let host_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_881),
+                None,
+            )
+            .unwrap();
+        kernel.exit_thread(&host_sibling, None).unwrap();
+        let page = root.thread().control_lease().lifecycle();
+        page.admit_ring_stock();
+        let (_entry, _tid, record_birth) = staged_abi_birth(&kernel, &root);
+        record_birth();
+        assert_eq!(page.live(), 2, "the leader and its ring birth are live");
+        let files = root.thread().resources().files();
+        assert!(files.acquire_functional_lease().is_some());
+
+        kernel.exit_thread(&root, None).unwrap();
+        assert!(kernel.task_is_live(root.task().key().id));
+        assert_eq!(page.live(), 1, "the ring member is the last live member");
+        assert!(
+            files.acquire_functional_lease().is_some(),
+            "the ring member's host context keeps the process's fd table"
+        );
+    }
+
     /// The refusal the page keeps: a host leader whose page holds no other
     /// live member is the process's last thread, and its routed exit is
     /// refused unchanged.
