@@ -418,7 +418,10 @@ impl WindowBacking {
 
     /// Split or trim this backing by removing guest byte slice `[cut_start, cut_end)`
     /// out of `[0, guest_len)`, immediately `munmap`ping any whole host pages that
-    /// no surviving slice needs.
+    /// no surviving slice needs. An empty cut (`cut_start == cut_end`, strictly
+    /// inside) drops nothing: both sides survive with every byte in place, and a
+    /// host page the cut point straddles is `Shared` between them
+    /// (`split_at`, #4128).
     fn split_and_drop(
         self,
         host_ptr: NonNull<u8>,
@@ -427,7 +430,8 @@ impl WindowBacking {
         cut_end: usize,
         host_granule: usize,
     ) -> SplitBacking {
-        debug_assert!(cut_start < cut_end && cut_end <= guest_len);
+        debug_assert!(cut_start <= cut_end && cut_end <= guest_len);
+        debug_assert!(cut_start < cut_end || (cut_start > 0 && cut_end < guest_len));
         debug_assert!(host_granule.is_power_of_two());
         if cut_start == 0 && cut_end == guest_len {
             drop(self);
@@ -632,6 +636,34 @@ impl HostAccess {
             Self::ReadWrite
         } else {
             Self::Opaque
+        }
+    }
+}
+
+/// What every piece of a split window keeps from the window: all of
+/// `WindowHost` but its backing.
+#[derive(Clone, Copy)]
+struct WindowTemplate {
+    default_perms: MemPerms,
+    shared: bool,
+    access: HostAccess,
+}
+
+impl WindowTemplate {
+    fn of(host: &WindowHost) -> Self {
+        Self {
+            default_perms: host.default_perms,
+            shared: host.shared,
+            access: host.access,
+        }
+    }
+
+    fn host(self, backing: WindowBacking) -> WindowHost {
+        WindowHost {
+            default_perms: self.default_perms,
+            shared: self.shared,
+            access: self.access,
+            _backing: backing,
         }
     }
 }
@@ -1599,17 +1631,7 @@ impl SoftStage2 {
                 window.start, window.end
             )));
         }
-        if let Some(retirement) = self
-            .extents
-            .remove(FrameGpa::new(gpa), None)
-            .map_err(|e| TrapError::Hypervisor(format!("extent remove {gpa:#x}: {e:?}")))?
-        {
-            let completion = retirement
-                .pending
-                .try_complete()
-                .map_err(|e| TrapError::Hypervisor(format!("extent complete {gpa:#x}: {e:?}")))?;
-            self.extents.reclaim(&completion);
-        }
+        self.retire_code_record(gpa)?;
         let stale_keys: Vec<u64> = self
             .page_perms
             .range(gpa..expected_end)
@@ -1651,7 +1673,10 @@ impl SoftStage2 {
         // A window already retired under a fork pin is not reachable and has
         // nothing left to retire. A pinned live window retires whole or not
         // at all: its backing cannot be split under the pin, so a partial
-        // cut is refused before anything changes.
+        // cut is refused before anything changes. A pin isolates its span
+        // into a window of its own first (`SoftStage2::pin_frame`, #4128),
+        // so a page pin never meets a partial cut; only a cut through a
+        // multi-page span one pin names (a structural copy's) is refused.
         let mut live = Vec::with_capacity(overlapping.len());
         for extent in overlapping {
             let Some(pins) = self
@@ -1691,18 +1716,7 @@ impl SoftStage2 {
             let cut_end_off = usize::try_from(cut_end - win_start).map_err(|_| {
                 TrapError::Hypervisor("stage-2 cut end exceeds host usize".to_owned())
             })?;
-            if let Some(retirement) = self
-                .extents
-                .remove(FrameGpa::new(win_start), None)
-                .map_err(|e| {
-                    TrapError::Hypervisor(format!("extent remove {win_start:#x}: {e:?}"))
-                })?
-            {
-                let completion = retirement.pending.try_complete().map_err(|e| {
-                    TrapError::Hypervisor(format!("extent complete {win_start:#x}: {e:?}"))
-                })?;
-                self.extents.reclaim(&completion);
-            }
+            self.retire_code_record(win_start)?;
             let stale_keys: Vec<u64> = self
                 .page_perms
                 .range(cut_start..cut_end)
@@ -1720,9 +1734,7 @@ impl SoftStage2 {
                 // nothing survives to reinstall.
                 continue;
             };
-            let default_perms = old_host.default_perms;
-            let shared = old_host.shared;
-            let access = old_host.access;
+            let template = WindowTemplate::of(&old_host);
             let SplitBacking { left, right } = old_host._backing.split_and_drop(
                 old_ptr,
                 guest_len,
@@ -1730,56 +1742,56 @@ impl SoftStage2 {
                 cut_end_off,
                 host_granule,
             );
-            if let Some(BackingSlice {
-                host_ptr: left_ptr,
-                backing: left_backing,
-            }) = left
-            {
+            if let Some(left) = left {
                 let left_extent = Self::checked_window_extent(win_start, cut_start)?;
-                if let Err(err) = self
-                    .install_window(
-                        left_extent,
-                        left_ptr,
-                        WindowHost {
-                            default_perms,
-                            shared,
-                            access,
-                            _backing: left_backing,
-                        },
-                    )
-                    .and_then(|()| self.install_code_record(left_extent))
-                {
-                    soft_carrier_broken(format_args!(
-                        "reinstalling left survivor {win_start:#x}..{cut_start:#x} after split failed: {err}"
-                    ));
-                }
+                self.reinstall_survivor(left_extent, left, template);
             }
-            if let Some(BackingSlice {
-                host_ptr: right_ptr,
-                backing: right_backing,
-            }) = right
-            {
+            if let Some(right) = right {
                 let right_extent = Self::checked_window_extent(cut_end, win_end)?;
-                if let Err(err) = self
-                    .install_window(
-                        right_extent,
-                        right_ptr,
-                        WindowHost {
-                            default_perms,
-                            shared,
-                            access,
-                            _backing: right_backing,
-                        },
-                    )
-                    .and_then(|()| self.install_code_record(right_extent))
-                {
-                    soft_carrier_broken(format_args!(
-                        "reinstalling right survivor {cut_end:#x}..{win_end:#x} after split failed: {err}"
-                    ));
-                }
+                self.reinstall_survivor(right_extent, right, template);
             }
         }
         Ok(())
+    }
+
+    /// Remove the code-generation record of the window starting at
+    /// `win_start`, completing its retirement at once (the soft carrier has
+    /// no translated block in flight across a stage-2 edit).
+    fn retire_code_record(&mut self, win_start: u64) -> Result<(), TrapError> {
+        if let Some(retirement) = self
+            .extents
+            .remove(FrameGpa::new(win_start), None)
+            .map_err(|e| TrapError::Hypervisor(format!("extent remove {win_start:#x}: {e:?}")))?
+        {
+            let completion = retirement.pending.try_complete().map_err(|e| {
+                TrapError::Hypervisor(format!("extent complete {win_start:#x}: {e:?}"))
+            })?;
+            self.extents.reclaim(&completion);
+        }
+        Ok(())
+    }
+
+    /// Reinstall one survivor of a window this carrier just took out of the
+    /// core, with the window's own permissions, sharing and host access.
+    /// The range was the window's a moment ago, so a refusal is a broken
+    /// invariant.
+    fn reinstall_survivor(
+        &mut self,
+        extent: GpaExtent,
+        slice: BackingSlice,
+        template: WindowTemplate,
+    ) {
+        let BackingSlice { host_ptr, backing } = slice;
+        if let Err(err) = self
+            .install_window(extent, host_ptr, template.host(backing))
+            .and_then(|()| self.install_code_record(extent))
+        {
+            soft_carrier_broken(format_args!(
+                "reinstalling survivor {:#x}..{:#x} after a split failed: {err}",
+                extent.ipa(),
+                extent.end()
+            ));
+        }
     }
 
     #[cfg(test)]
