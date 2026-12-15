@@ -1243,6 +1243,13 @@
       "target_kind": "lib"
     },
     {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock/crossing.rs",
+      "backend": "soft_a64",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
       "path": "crates/carrick-softcpu-aarch64-host/src/facade/owner_fork.rs",
       "backend": "soft_a64",
       "role": "r4_owner_memory",

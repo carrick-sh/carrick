@@ -9,8 +9,9 @@ workspace = true
 
 [features]
 # Witness hooks (`SoftKickHandle::untaken_sgis`,
-# `SoftAarch64Vcpu::set_block_bound`): the crate's own tests turn it on.
-test-support = []
+# `SoftAarch64Vcpu::set_block_bound`) and the shared stopped-lane fixture
+# (`carrick_aarch64::stopped_abi::test_lane`): the crate's own tests turn it on.
+test-support = ["carrick-aarch64/test-support"]
 
 [dependencies]
 carrick-aarch64 = { path = "../carrick-aarch64" }
@@ -33,7 +34,6 @@ carrick-vfs = { path = "../carrick-vfs" }
 libc.workspace = true
 
 [dev-dependencies]
-carrick-aarch64 = { path = "../carrick-aarch64", features = ["test-support"] }
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-softcpu-aarch64-host = { path = ".", features = ["test-support"] }
 carrick-personality-linux = { path = "../carrick-personality-linux", features = ["host-test"] }
