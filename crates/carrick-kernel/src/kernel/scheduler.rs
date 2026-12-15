@@ -11253,6 +11253,117 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4141, the native-placement edge (the static Go stall): a ring
+        /// member's `nanosleep` is a native timed park whose deadline custody
+        /// moved to the carrier's deadline driver when its slot left EL1 to
+        /// load the host leader. The driver's production expiry
+        /// (`expire_native_timers`) places the member on the live slot's zone
+        /// queue. That placement is demand on the slot's CPU: the carrier's
+        /// one handback publisher has the scheduler recompute, so the leader's
+        /// residency gets a preemption deadline at once, not at the next host
+        /// event. On main the placement on a live slot told the host nothing.
+        #[test]
+        fn a_native_timer_expiry_onto_a_live_slot_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::OwedPasses;
+            const MM: u64 = 0x4141_0000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            // The ring member parks natively in `nanosleep` on slot 0.
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_41,
+                    serial: 41_410,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            let seq = zone.next_seq(member);
+            {
+                let guard = zone
+                    .lock(
+                        carrick_sched_core::ZoneTables::bucket_of(MM, 0x4400),
+                        &crate::el1_zone::HostLockWait,
+                    )
+                    .unwrap();
+                zone.arm_timer_result(slot, member, seq, carrick_guest_arch::NativeReturnWord(0))
+                    .unwrap();
+                zone.enqueue(&guard, member, seq, MM, 0x4400, u32::MAX, 0)
+                    .unwrap();
+            }
+            zone.set_deadline(member, 100);
+            zone.publish_park(member, seq);
+            // Slot 0 leaves EL1 to load the host leader: the member's timer
+            // moves to the carrier's deadline driver, and the executor keeps
+            // driving the slot.
+            zone.leave_guest(slot, &crate::el1_zone::HostLockWait, &OwedPasses::new());
+            assert!(zone.take_foreign_timer(slot).unwrap().native);
+            assert!(zone.reset_slot(slot));
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            assert!(zone.slot(slot).is_live());
+
+            let (kernel, root) = bootstrap(14_141);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 41);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            let publisher =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    // Before its deadline the member is not runnable: no demand.
+                    crate::el1_zone::expire_native_timers(
+                        zone,
+                        carrick_sched_core::CounterTick::new(99),
+                    );
+                    assert_eq!(zone.slot(slot).queued(), 0);
+                    assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+                    // The deadline driver's production expiry.
+                    crate::el1_zone::expire_native_timers(
+                        zone,
+                        carrick_sched_core::CounterTick::new(100),
+                    );
+                });
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "the expired member waits on live slot 0's zone queue"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "the member's placement on the leader's live slot is demand on its CPU"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
         /// #4026 review P0-1, the zone control claim: a control wake inside
         /// the seat handoff window claims the parked record for the host and
         /// latches Ready, but the thread is not claimable until its
