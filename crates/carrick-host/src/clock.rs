@@ -39,6 +39,20 @@ pub fn host_clock_uptime_ns() -> u64 {
     (ts.tv_sec as u64).wrapping_mul(1_000_000_000) + ts.tv_nsec as u64
 }
 
+/// Initial `CLOCK_REALTIME - CLOCK_MONOTONIC` offset in nanoseconds against
+/// [`host_clock_uptime_ns`], shared across carriers when stamping
+/// `ZoneTables::publish_initial_realtime_offset` and guest vvar pages so ring
+/// `CLOCK_REALTIME` reads and absolute realtime futexes agree with host wall
+/// time.
+pub fn host_realtime_offset_ns() -> u64 {
+    let mono_ns = host_clock_uptime_ns();
+    let unix_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0);
+    unix_ns.wrapping_sub(mono_ns)
+}
+
 /// Raw host monotonic tick counter for interval timing (the DSR profiler's
 /// phase clock). Darwin: `mach_absolute_time` (ticks; scale via
 /// [`tick_scale`]). Elsewhere: [`host_clock_uptime_ns`] (already nanoseconds;
@@ -113,5 +127,25 @@ mod tests {
         let a = monotonic_ticks();
         let b = monotonic_ticks();
         assert!(b >= a, "ticks must not run backwards: {a} then {b}");
+    }
+
+    #[test]
+    fn host_realtime_offset_matches_wall_clock_minus_uptime() {
+        let before_wall = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("wall clock after UNIX_EPOCH")
+                .as_nanos(),
+        )
+        .expect("unix nanos fit u64");
+        let off = host_realtime_offset_ns();
+        let after_uptime = host_clock_uptime_ns();
+        assert_ne!(off, 0, "realtime offset must be non-zero");
+        let reconstructed = off.wrapping_add(after_uptime);
+        let skew = reconstructed.abs_diff(before_wall);
+        assert!(
+            skew < 2_000_000_000,
+            "realtime offset {off} + uptime {after_uptime} drifted {skew} ns from wall {before_wall}"
+        );
     }
 }
