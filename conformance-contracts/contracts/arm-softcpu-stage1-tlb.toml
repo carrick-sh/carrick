@@ -55,6 +55,8 @@ vm_free = [
   "carrick-softcpu-aarch64::dispatch::tests::narrow_data_tlbi_vae1_drops_zero_links_while_code_tlbi_invalidates (#4036: AArch64 production run_controlled witness for narrow data vs code TLBI VAE1)",
   "carrick-softcpu-aarch64::dispatch::tests::asid_ttbr0_switches_drop_zero_identity_links_and_isolate_same_va (#4038: AArch64 production run_controlled witness for pooled ASID TTBR0 switches)",
   "carrick-softcpu-aarch64::dispatch::tests::smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf (#4036/#4038: AArch64 production run_controlled witness for aliased RW SMC across ASIDs, global nG=0 code TLBI VAE1, TTBR1 sign-extension, 2 MiB subpage TLBI VAE1, TLBI ASIDE1 isolation, TLBI VMALLE1 global clear, and 5-ASID LRU eviction)",
+  "carrick-softcpu-aarch64::dispatch::tests::tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation (#4036/#4038: AArch64 production run_controlled witness for VALE1, VAAE1, VAALE1, all 10 *IS/*OS broadcast variants, sibling vCPU tlb_generation shootdown, and concurrent-TLBI fail-closed)",
+  "carrick-softcpu-aarch64::dispatch::tests::narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage (#4036: AArch64 production run_controlled witness for 1 GiB L1 block leaf invalidation via distant +4 MiB subpage TLBI VAE1)",
   "carrick-softcpu-aarch64-host::inline_pair_span::native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids (#4036/#4038: native ARM64 HostBlockRunner witness for narrow TLBI VAE1/ASIDE1/VMALLE1, pooled ASIDs across Stop::Budget quanta, and aliased RW SMC across ASIDs)",
 ]
 

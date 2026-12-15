@@ -922,6 +922,35 @@ fn unlink_executor_slots<X: ExecuteBlock>(
     removed
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_broadcast_tlbi<X: ExecuteBlock>(
+    memory: &mut MeasuredMemory<'_, '_, '_>,
+    executor: &mut X,
+    chain_state: &mut A64ChainState,
+    tlb_epoch: &mut Option<(ExtentTableId, u64)>,
+    persist_domain: Option<ExtentTableId>,
+    chaining: bool,
+    work: &mut RunWork,
+) {
+    let prev_tlb_gen = memory.inner.tlb_generation();
+    memory.inner.record_tlbi();
+    let new_tlb_gen = memory.inner.tlb_generation();
+    let sole_bump = prev_tlb_gen != 0 && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
+    if sole_bump {
+        let _ = chain_state.advance_tlb_generation_checked(prev_tlb_gen, new_tlb_gen);
+        *tlb_epoch = persist_domain.map(|d| (d, new_tlb_gen));
+    } else {
+        // Concurrent sibling TLBI or exhaustion: fail closed.
+        memory.tlb.invalidate();
+        memory.flush_inline();
+        let mask = chain_state.invalidate_all();
+        if chaining && unlink_executor_slots(executor, mask) {
+            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+        }
+        *tlb_epoch = persist_domain.and_then(|d| (new_tlb_gen != 0).then_some((d, new_tlb_gen)));
+    }
+}
+
 enum TlbiScope {
     /// Single VA + ASID (`VAE1*`, `VALE1*`).
     VaAsid {
@@ -1648,15 +1677,9 @@ impl MeasuredMemory<'_, '_, '_> {
                 let pa = Gpa::from_frame_gpa(leaf.output());
                 let mem_type = Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index());
                 let shift = mmu::leaf_shift(leaf.level());
-                let _ = self.tlb.fill_with_leaf(
-                    va,
-                    access,
-                    mode,
-                    pa,
-                    mem_type,
-                    shift,
-                    leaf.global(),
-                );
+                let _ =
+                    self.tlb
+                        .fill_with_leaf(va, access, mode, pa, mem_type, shift, leaf.global());
                 (pa, mem_type, shift)
             }
         } else {
@@ -2387,36 +2410,15 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                 }
                                             }
                                             if broadcast {
-                                                let prev_tlb_gen = memory.inner.tlb_generation();
-                                                memory.inner.record_tlbi();
-                                                let new_tlb_gen = memory.inner.tlb_generation();
-                                                let sole_bump = prev_tlb_gen != 0
-                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
-                                                if sole_bump {
-                                                    let _ = chain_state
-                                                        .advance_tlb_generation_checked(
-                                                            prev_tlb_gen,
-                                                            new_tlb_gen,
-                                                        );
-                                                    *tlb_epoch =
-                                                        persist_domain.map(|d| (d, new_tlb_gen));
-                                                } else {
-                                                    // Concurrent sibling TLBI or exhaustion: fail closed.
-                                                    memory.tlb.invalidate();
-                                                    memory.flush_inline();
-                                                    let mask = chain_state.invalidate_all();
-                                                    if chaining
-                                                        && unlink_executor_slots(executor, mask)
-                                                    {
-                                                        work.chain.record_link_drop(Some(
-                                                            LinkDropCause::Tlb,
-                                                        ));
-                                                    }
-                                                    *tlb_epoch = persist_domain.and_then(|d| {
-                                                        (new_tlb_gen != 0)
-                                                            .then_some((d, new_tlb_gen))
-                                                    });
-                                                }
+                                                record_broadcast_tlbi(
+                                                    memory,
+                                                    executor,
+                                                    chain_state,
+                                                    tlb_epoch,
+                                                    persist_domain,
+                                                    chaining,
+                                                    &mut work,
+                                                );
                                             }
                                         }
                                         TlbiScope::VaAllAsid { va, broadcast } => {
@@ -2431,35 +2433,15 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                 }
                                             }
                                             if broadcast {
-                                                let prev_tlb_gen = memory.inner.tlb_generation();
-                                                memory.inner.record_tlbi();
-                                                let new_tlb_gen = memory.inner.tlb_generation();
-                                                let sole_bump = prev_tlb_gen != 0
-                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
-                                                if sole_bump {
-                                                    let _ = chain_state
-                                                        .advance_tlb_generation_checked(
-                                                            prev_tlb_gen,
-                                                            new_tlb_gen,
-                                                        );
-                                                    *tlb_epoch =
-                                                        persist_domain.map(|d| (d, new_tlb_gen));
-                                                } else {
-                                                    memory.tlb.invalidate();
-                                                    memory.flush_inline();
-                                                    let mask = chain_state.invalidate_all();
-                                                    if chaining
-                                                        && unlink_executor_slots(executor, mask)
-                                                    {
-                                                        work.chain.record_link_drop(Some(
-                                                            LinkDropCause::Tlb,
-                                                        ));
-                                                    }
-                                                    *tlb_epoch = persist_domain.and_then(|d| {
-                                                        (new_tlb_gen != 0)
-                                                            .then_some((d, new_tlb_gen))
-                                                    });
-                                                }
+                                                record_broadcast_tlbi(
+                                                    memory,
+                                                    executor,
+                                                    chain_state,
+                                                    tlb_epoch,
+                                                    persist_domain,
+                                                    chaining,
+                                                    &mut work,
+                                                );
                                             }
                                         }
                                         TlbiScope::Asid { asid, broadcast } => {
@@ -2476,35 +2458,15 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                 }
                                             }
                                             if broadcast {
-                                                let prev_tlb_gen = memory.inner.tlb_generation();
-                                                memory.inner.record_tlbi();
-                                                let new_tlb_gen = memory.inner.tlb_generation();
-                                                let sole_bump = prev_tlb_gen != 0
-                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
-                                                if sole_bump {
-                                                    let _ = chain_state
-                                                        .advance_tlb_generation_checked(
-                                                            prev_tlb_gen,
-                                                            new_tlb_gen,
-                                                        );
-                                                    *tlb_epoch =
-                                                        persist_domain.map(|d| (d, new_tlb_gen));
-                                                } else {
-                                                    memory.tlb.invalidate();
-                                                    memory.flush_inline();
-                                                    let mask = chain_state.invalidate_all();
-                                                    if chaining
-                                                        && unlink_executor_slots(executor, mask)
-                                                    {
-                                                        work.chain.record_link_drop(Some(
-                                                            LinkDropCause::Tlb,
-                                                        ));
-                                                    }
-                                                    *tlb_epoch = persist_domain.and_then(|d| {
-                                                        (new_tlb_gen != 0)
-                                                            .then_some((d, new_tlb_gen))
-                                                    });
-                                                }
+                                                record_broadcast_tlbi(
+                                                    memory,
+                                                    executor,
+                                                    chain_state,
+                                                    tlb_epoch,
+                                                    persist_domain,
+                                                    chaining,
+                                                    &mut work,
+                                                );
                                             }
                                         }
                                         TlbiScope::Global => {
@@ -4226,15 +4188,21 @@ mod tests {
 
         let ro_buf = [0x11u8; PAGE as usize];
         let mut rw_buf = [0x22u8; PAGE as usize];
-        let mut bank_storages = [InlineBankStorage::new(), InlineBankStorage::new()];
-        let [el0_bank, el1_bank] = &mut bank_storages;
+        let mut bank_storages: [[InlineBankStorage; 2]; A64_REGIME_SLOTS] =
+            core::array::from_fn(|_| [InlineBankStorage::new(), InlineBankStorage::new()]);
+        let mut inline_pool = InlineBankPoolState::default();
         let mut tlb = PhysicalTlb::default();
         let monitor = ExclusiveMonitor::default();
         {
-            let mut bank_leases = [el0_bank.lease(false, false), el1_bank.lease(false, false)];
+            let mut bank_leases: [[InlineBankLease<'_, '_>; 2]; A64_REGIME_SLOTS] =
+                bank_storages.each_mut().map(|pair| {
+                    let [el0, el1] = pair;
+                    [el0.lease(false, false), el1.lease(false, false)]
+                });
             let mut view = SpyRunView(&mut backing);
             let mut mm = MeasuredMemory {
                 inline_banks: &mut bank_leases,
+                inline_pool: &mut inline_pool,
                 inner: &mut view,
                 walks: 0,
                 retain_stage1: true,
@@ -4270,11 +4238,12 @@ mod tests {
                 (Gpa::new(NORMAL_PA + 5), Stage1MemoryType::Normal)
             );
             // Populate safe inline read/write entries under the active Normal regime.
-            mm.inline_banks[1]
+            let active_slot = mm.inline_pool.active_slot;
+            mm.inline_banks[active_slot][1]
                 .read
                 .install_read_page_4k(GuestVa::new(NORMAL_VA), InlineReadPage::new(&ro_buf))
                 .expect("install normal read");
-            mm.inline_banks[1]
+            mm.inline_banks[active_slot][1]
                 .write
                 .install_write_page_4k(GuestVa::new(NORMAL_VA), InlineWritePage::new(&mut rw_buf))
                 .expect("install normal write");
@@ -4386,6 +4355,7 @@ mod tests {
         domain: ExtentTableId,
         code_epoch: u64,
         tlb_generation: u64,
+        tlbi_step: u64,
         code_gens: std::collections::BTreeMap<FrameGpa, u64>,
     }
 
@@ -4397,6 +4367,7 @@ mod tests {
                 domain: table.identity(),
                 code_epoch: 1,
                 tlb_generation: 1,
+                tlbi_step: 1,
                 code_gens: std::collections::BTreeMap::new(),
             }
         }
@@ -4449,7 +4420,7 @@ mod tests {
             self.tlb_generation
         }
         fn record_tlbi(&mut self) {
-            self.tlb_generation += 1;
+            self.tlb_generation += self.tlbi_step;
         }
         fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
             let entry = self.code_gens.entry(frame).or_insert(1);
@@ -5553,5 +5524,711 @@ mod tests {
             &mut tenure,
         );
         assert_eq!(get_x(&cpu, 2), tag11);
+    }
+
+    /// Production-entry AArch64 witness covering every non-`VAE1`/`ASIDE1` arm
+    /// of `classify_tlbi` (`VALE1`, `VAAE1`, `VAALE1`, and all 10 `*IS`/`*OS`
+    /// broadcast variants) plus the broadcast `record_broadcast_tlbi` shootdown
+    /// path against a sibling vCPU sharing one `Stage1PersistentMem`:
+    ///
+    /// - Local `VALE1` invalidates only the targeted `(VA, ASID)` without
+    ///   touching other VAs, other ASIDs, or `tlb_generation`.
+    /// - Local `VAAE1` and `VAALE1` (with operand ASID=0) invalidate `VA`
+    ///   across BOTH ASID 1 and ASID 2 while keeping `KEEP_VA` warm (0 walks)
+    ///   and leaving `tlb_generation` unchanged.
+    /// - Every broadcast arm (`VAE1IS/OS`, `VALE1IS/OS`, `VAAE1IS/OS`,
+    ///   `VAALE1IS/OS`, `ASIDE1IS/OS`) bumps `tlb_generation` by +1, preserves
+    ///   unaffected warm pages on the issuing vCPU (proving neither fallback to
+    ///   `Global` nor self-flush), and forces sibling vCPU #2 (which issued no
+    ///   local `TLBI`) to drop stale caches/links and execute remapped code.
+    /// - A concurrent sibling `TLBI` (`tlbi_step == 2`, `sole_bump == false`)
+    ///   fails closed and flushes local vCPU #1.
+    #[test]
+    fn tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation() {
+        use crate::state::{RegisterValue, Sctlr, SystemValue};
+        use crate::{Gpr, OperandRegister};
+
+        const ROOT_A: u64 = 0x1_0000;
+        const ROOT_B: u64 = 0x1_8000;
+        const TRAMP_VA: u64 = 0x2_0000;
+        const WORK_VA: u64 = 0x2_1000;
+        const KEEP_VA: u64 = 0x2_2000;
+        const DATA_VA: u64 = 0x2_3000;
+        const WORK_A_OLD: u64 = 0x3_0000;
+        const WORK_A_NEW: u64 = 0x3_1000;
+        const WORK_B_OLD: u64 = 0x3_2000;
+        const WORK_B_NEW: u64 = 0x3_3000;
+        const KEEP_A_OLD: u64 = 0x3_4000;
+        const KEEP_A_NEW: u64 = 0x3_5000;
+        const KEEP_B_OLD: u64 = 0x3_6000;
+        const DATA_PA: u64 = 0x3_7000;
+        const TCR_4K: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36);
+
+        let global_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11; // nG=0
+        let ng_leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11; // nG=1
+        let b_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x1400_0000 | ((words as u32) & 0x03ff_ffff)
+        };
+        let b_ne_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x5400_0001 | (((words as u32) & 0x7_ffff) << 5)
+        };
+        let movz_x2 = |imm16: u16| -> u32 { 0xd280_0000 | (u32::from(imm16) << 5) | 2 };
+        let tlbi_sys_x15 =
+            |crm: u32, op2: u32| -> u32 { 0xd508_800f | ((crm & 0xf) << 8) | ((op2 & 0x7) << 5) };
+
+        let mut mem = Stage1PersistentMem::new();
+        mem.install_l3_root(
+            ROOT_A,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, ng_leaf(WORK_A_OLD)),
+                (KEEP_VA, ng_leaf(KEEP_A_OLD)),
+                (DATA_VA, ng_leaf(DATA_PA)),
+            ],
+        );
+        mem.install_l3_root(
+            ROOT_B,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, ng_leaf(WORK_B_OLD)),
+                (KEEP_VA, ng_leaf(KEEP_B_OLD)),
+                (DATA_VA, ng_leaf(DATA_PA)),
+            ],
+        );
+
+        // TRAMP_VA + 0x00: switch TTBR0=x10; isb; b WORK_VA; subs x1, x1, #1; b.ne +0x08; hvc #2
+        mem.flat.code(
+            TRAMP_VA,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                b_rel(TRAMP_VA + 0x08, WORK_VA),
+                0xf100_0421,
+                b_ne_rel(TRAMP_VA + 0x10, TRAMP_VA + 0x08),
+                0xd400_0042,
+            ],
+        );
+        // TRAMP_VA + 0x20: switch TTBR0=x10; isb; b KEEP_VA; subs x1, x1, #1; b.ne +0x28; hvc #2
+        mem.flat.code(
+            TRAMP_VA + 0x20,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                b_rel(TRAMP_VA + 0x28, KEEP_VA),
+                0xf100_0421,
+                b_ne_rel(TRAMP_VA + 0x30, TRAMP_VA + 0x28),
+                0xd400_0042,
+            ],
+        );
+        // Install one 8-byte stub (`tlbi <op>, x15; hvc #2`) for every TLBI variant.
+        let stub_slot = |idx: u64| TRAMP_VA + 0x100 + idx * 8;
+        let ops: [(&str, u32, u32, bool, bool, bool); 13] = [
+            // (name, crm, op2, all_asid, asid_wide, broadcast)
+            ("vale1", 7, 5, false, false, false),
+            ("vaae1", 7, 3, true, false, false),
+            ("vaale1", 7, 7, true, false, false),
+            ("vae1is", 3, 1, false, false, true),
+            ("vae1os", 1, 1, false, false, true),
+            ("vale1is", 3, 5, false, false, true),
+            ("vale1os", 1, 5, false, false, true),
+            ("vaae1is", 3, 3, true, false, true),
+            ("vaae1os", 1, 3, true, false, true),
+            ("vaale1is", 3, 7, true, false, true),
+            ("vaale1os", 1, 7, true, false, true),
+            ("aside1is", 3, 2, false, true, true),
+            ("aside1os", 1, 2, false, true, true),
+        ];
+        for (idx, &(_, crm, op2, _, _, _)) in ops.iter().enumerate() {
+            mem.flat.code(
+                stub_slot(idx as u64),
+                &[tlbi_sys_x15(crm, op2), 0xd400_0042],
+            );
+        }
+        // Global VMALLE1 reset helper at TRAMP_VA + 0x80.
+        mem.flat.code(TRAMP_VA + 0x80, &[0xd508_871f, 0xd400_0042]);
+
+        for &(pa, imm, ret_off) in &[
+            (WORK_A_OLD, 0x111u16, 0x0cu64),
+            (WORK_A_NEW, 0x112, 0x0c),
+            (WORK_B_OLD, 0x221, 0x0c),
+            (WORK_B_NEW, 0x222, 0x0c),
+            (KEEP_A_OLD, 0x331, 0x2c),
+            (KEEP_A_NEW, 0x332, 0x2c),
+            (KEEP_B_OLD, 0x441, 0x2c),
+        ] {
+            let va = if ret_off == 0x0c { WORK_VA } else { KEEP_VA };
+            mem.flat
+                .code(pa, &[movz_x2(imm), b_rel(va + 4, TRAMP_VA + ret_off)]);
+        }
+
+        let make_cpu = || {
+            let mut c = el1();
+            c.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+            c.el1.tcr = SystemValue(TCR_4K);
+            c.el1.mair = SystemValue(0xff);
+            c.el1.sctlr = Sctlr(1);
+            c
+        };
+        let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(reg).unwrap()),
+                RegisterValue(val),
+            );
+        };
+        let get_x = |cpu: &CpuState, reg: u8| -> u64 {
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(reg).unwrap()))
+                .0
+        };
+        let control = RunControl::default();
+        let run_vcpu = |cpu: &mut CpuState,
+                        monitor: &mut ExclusiveMonitor,
+                        mem: &mut Stage1PersistentMem,
+                        exec: &mut SlotChainExecutor,
+                        cache: &mut DispatchCache<()>,
+                        tenure: &mut Tenure| {
+            let r = run_controlled(
+                cpu,
+                monitor,
+                mem,
+                exec,
+                BlockLimits::default(),
+                2000,
+                Controls {
+                    control: &control,
+                    tenure,
+                },
+                cache,
+            );
+            assert!(
+                matches!(
+                    r.stop,
+                    Stop::Event {
+                        event: Event::ProviderExit(_),
+                        ..
+                    }
+                ),
+                "unexpected stop={:?} pc={:#x}",
+                r.stop,
+                cpu.pc.0
+            );
+            r
+        };
+
+        let mut cpu1 = make_cpu();
+        let mut mon1 = ExclusiveMonitor::default();
+        let mut exec1 = SlotChainExecutor::new();
+        let mut cache1 = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut tenure1 = Tenure::new(HandoffRule::DEFAULT);
+
+        let mut cpu2 = make_cpu();
+        let mut mon2 = ExclusiveMonitor::default();
+        let mut exec2 = SlotChainExecutor::new();
+        let mut cache2 = DispatchCache::new(AARCH64_RESIDENCY);
+        let mut tenure2 = Tenure::new(HandoffRule::DEFAULT);
+
+        for (idx, &(name, _, _, all_asid, asid_wide, broadcast)) in ops.iter().enumerate() {
+            // Reset roots to OLD and clear both vCPUs cleanly before each variant.
+            mem.set_l3_leaf(ROOT_A, WORK_VA, ng_leaf(WORK_A_OLD));
+            mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_B_OLD));
+            mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_OLD));
+            mem.set_l3_leaf(ROOT_B, KEEP_VA, ng_leaf(KEEP_B_OLD));
+            cpu1.pc = ProgramCounter(TRAMP_VA + 0x80);
+            let _ = run_vcpu(
+                &mut cpu1,
+                &mut mon1,
+                &mut mem,
+                &mut exec1,
+                &mut cache1,
+                &mut tenure1,
+            );
+            cpu2.pc = ProgramCounter(TRAMP_VA + 0x80);
+            let _ = run_vcpu(
+                &mut cpu2,
+                &mut mon2,
+                &mut mem,
+                &mut exec2,
+                &mut cache2,
+                &mut tenure2,
+            );
+
+            // Warm vCPU #1 on ASID 1 (WORK_VA + KEEP_VA) and ASID 2 (WORK_VA + KEEP_VA),
+            // and warm sibling vCPU #2 on ASID 1 WORK_VA.
+            for (pc, ttbr0, want) in [
+                (TRAMP_VA, (1u64 << 48) | ROOT_A, 0x111u64),
+                (TRAMP_VA + 0x20, (1u64 << 48) | ROOT_A, 0x331),
+                (TRAMP_VA, (2u64 << 48) | ROOT_B, 0x221),
+                (TRAMP_VA + 0x20, (2u64 << 48) | ROOT_B, 0x441),
+            ] {
+                cpu1.pc = ProgramCounter(pc);
+                set_x(&mut cpu1, 10, ttbr0);
+                set_x(&mut cpu1, 1, 3);
+                let _ = run_vcpu(
+                    &mut cpu1,
+                    &mut mon1,
+                    &mut mem,
+                    &mut exec1,
+                    &mut cache1,
+                    &mut tenure1,
+                );
+                assert_eq!(get_x(&cpu1, 2), want, "{name}: warm vcpu1 failed");
+            }
+            cpu2.pc = ProgramCounter(TRAMP_VA);
+            set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
+            set_x(&mut cpu2, 1, 3);
+            let _ = run_vcpu(
+                &mut cpu2,
+                &mut mon2,
+                &mut mem,
+                &mut exec2,
+                &mut cache2,
+                &mut tenure2,
+            );
+            assert_eq!(get_x(&cpu2, 2), 0x111, "{name}: warm sibling vcpu2 failed");
+
+            // For VA-narrow ops, first prove targeting DATA_VA drops ZERO links on vCPU #1.
+            if !asid_wide {
+                let gen_before_data = mem.tlb_generation;
+                cpu1.pc = ProgramCounter(stub_slot(idx as u64));
+                let data_op = if all_asid {
+                    DATA_VA >> 12
+                } else {
+                    (1u64 << 48) | (DATA_VA >> 12)
+                };
+                set_x(&mut cpu1, 15, data_op);
+                let r_data = run_vcpu(
+                    &mut cpu1,
+                    &mut mon1,
+                    &mut mem,
+                    &mut exec1,
+                    &mut cache1,
+                    &mut tenure1,
+                );
+                assert_eq!(
+                    r_data.work.chain.link_drops(),
+                    0,
+                    "{name}: data-page TLBI must drop 0 chain links"
+                );
+                let expected_gen = gen_before_data + u64::from(broadcast);
+                assert_eq!(
+                    mem.tlb_generation, expected_gen,
+                    "{name}: data-page TLBI tlb_generation delta mismatch"
+                );
+                // Re-warm sibling vCPU #2 if broadcast bumped generation during the data-page probe.
+                if broadcast {
+                    cpu2.pc = ProgramCounter(TRAMP_VA);
+                    set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
+                    set_x(&mut cpu2, 1, 3);
+                    let _ = run_vcpu(
+                        &mut cpu2,
+                        &mut mon2,
+                        &mut mem,
+                        &mut exec2,
+                        &mut cache2,
+                        &mut tenure2,
+                    );
+                    assert_eq!(get_x(&cpu2, 2), 0x111);
+                }
+            }
+
+            // Remap WORK_VA in BOTH ASID 1 and ASID 2 (without bumping code_epoch).
+            let code_epoch_before = mem.code_epoch;
+            mem.set_l3_leaf(ROOT_A, WORK_VA, ng_leaf(WORK_A_NEW));
+            mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_B_NEW));
+            assert_eq!(mem.code_epoch, code_epoch_before);
+
+            // Execute the TLBI variant on vCPU #1 ONLY.
+            let gen_before = mem.tlb_generation;
+            cpu1.pc = ProgramCounter(stub_slot(idx as u64));
+            let operand = if asid_wide {
+                1u64 << 48 // ASID 1 only
+            } else if all_asid {
+                WORK_VA >> 12 // ASID field intentionally 0; must still hit ASID 1 & ASID 2!
+            } else {
+                (1u64 << 48) | (WORK_VA >> 12) // ASID 1 + WORK_VA
+            };
+            set_x(&mut cpu1, 15, operand);
+            let r_tlbi = run_vcpu(
+                &mut cpu1,
+                &mut mon1,
+                &mut mem,
+                &mut exec1,
+                &mut cache1,
+                &mut tenure1,
+            );
+            assert!(
+                r_tlbi.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+                "{name}: code-target TLBI must drop links with LinkDropCause::Tlb"
+            );
+            assert_eq!(
+                mem.tlb_generation,
+                gen_before + u64::from(broadcast),
+                "{name}: broadcast={broadcast} tlb_generation delta mismatch"
+            );
+
+            // 1. vCPU #1 ASID 1 WORK_VA must execute remapped 0x112.
+            cpu1.pc = ProgramCounter(TRAMP_VA);
+            set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
+            set_x(&mut cpu1, 1, 1);
+            let _ = run_vcpu(
+                &mut cpu1,
+                &mut mon1,
+                &mut mem,
+                &mut exec1,
+                &mut cache1,
+                &mut tenure1,
+            );
+            assert_eq!(
+                get_x(&cpu1, 2),
+                0x112,
+                "{name}: ASID 1 WORK_VA must see remapped code"
+            );
+
+            // 2. vCPU #1 ASID 2 WORK_VA: all_asid invalidates it (0x222); ASID-1-scoped keeps it warm (0x221, 0 walks)!
+            cpu1.pc = ProgramCounter(TRAMP_VA);
+            set_x(&mut cpu1, 10, (2u64 << 48) | ROOT_B);
+            set_x(&mut cpu1, 1, 1);
+            let r_asid2 = run_vcpu(
+                &mut cpu1,
+                &mut mon1,
+                &mut mem,
+                &mut exec1,
+                &mut cache1,
+                &mut tenure1,
+            );
+            if all_asid {
+                assert_eq!(
+                    get_x(&cpu1, 2),
+                    0x222,
+                    "{name}: VaAllAsid with operand ASID=0 must invalidate ASID 2 WORK_VA"
+                );
+            } else {
+                assert_eq!(
+                    get_x(&cpu1, 2),
+                    0x221,
+                    "{name}: ASID-1-scoped TLBI must preserve ASID 2 WORK_VA"
+                );
+                assert_eq!(
+                    r_asid2.work.stage1_walks, 0,
+                    "{name}: ASID 2 must suffer 0 stage-1 walks on ASID-1-scoped TLBI"
+                );
+            }
+
+            // 3. Unaffected KEEP_VA stays warm with 0 stage-1 walks on vCPU #1 (proves NOT Global flush!).
+            let (keep_ttbr0, keep_tag) = if asid_wide {
+                ((2u64 << 48) | ROOT_B, 0x441u64)
+            } else {
+                ((1u64 << 48) | ROOT_A, 0x331u64)
+            };
+            cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
+            set_x(&mut cpu1, 10, keep_ttbr0);
+            set_x(&mut cpu1, 1, 1);
+            let r_keep = run_vcpu(
+                &mut cpu1,
+                &mut mon1,
+                &mut mem,
+                &mut exec1,
+                &mut cache1,
+                &mut tenure1,
+            );
+            assert_eq!(get_x(&cpu1, 2), keep_tag, "{name}: KEEP_VA tag mismatch");
+            assert_eq!(
+                r_keep.work.stage1_walks, 0,
+                "{name}: unaffected KEEP_VA must suffer 0 stage-1 walks (not a global flush)"
+            );
+
+            // 4. Sibling vCPU #2 (which ran NO local TLBI!):
+            //    - For broadcast ops (*IS/*OS): MUST observe bumped tlb_generation and execute remapped 0x112!
+            //    - For local-only ops: stays isolated at cached 0x111 with 0 stage-1 walks!
+            cpu2.pc = ProgramCounter(TRAMP_VA);
+            set_x(&mut cpu2, 10, (1u64 << 48) | ROOT_A);
+            set_x(&mut cpu2, 1, 1);
+            let r_sib = run_vcpu(
+                &mut cpu2,
+                &mut mon2,
+                &mut mem,
+                &mut exec2,
+                &mut cache2,
+                &mut tenure2,
+            );
+            if broadcast {
+                assert_eq!(
+                    get_x(&cpu2, 2),
+                    0x112,
+                    "{name}: broadcast TLBI must shoot down sibling vCPU #2 to remapped 0x112"
+                );
+                assert!(
+                    r_sib.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+                    "{name}: sibling vCPU #2 must record LinkDropCause::Tlb on broadcast generation bump"
+                );
+            } else {
+                assert_eq!(
+                    get_x(&cpu2, 2),
+                    0x111,
+                    "{name}: non-broadcast TLBI must not disturb sibling vCPU #2"
+                );
+                assert_eq!(r_sib.work.stage1_walks, 0);
+            }
+        }
+
+        // 5. Concurrent sibling TLBI (`tlbi_step == 2`, `sole_bump == false`) must fail closed
+        //    and flush vCPU #1's local KEEP_VA even when vCPU #1 only targeted DATA_VA.
+        mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_OLD));
+        cpu1.pc = ProgramCounter(TRAMP_VA + 0x80);
+        let _ = run_vcpu(
+            &mut cpu1,
+            &mut mon1,
+            &mut mem,
+            &mut exec1,
+            &mut cache1,
+            &mut tenure1,
+        );
+        cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
+        set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu1, 1, 3);
+        let _ = run_vcpu(
+            &mut cpu1,
+            &mut mon1,
+            &mut mem,
+            &mut exec1,
+            &mut cache1,
+            &mut tenure1,
+        );
+        assert_eq!(get_x(&cpu1, 2), 0x331);
+
+        mem.set_l3_leaf(ROOT_A, KEEP_VA, ng_leaf(KEEP_A_NEW));
+        mem.tlbi_step = 2; // simulate concurrent sibling TLBI bump
+        cpu1.pc = ProgramCounter(stub_slot(3)); // vae1is on DATA_VA
+        set_x(&mut cpu1, 15, (1u64 << 48) | (DATA_VA >> 12));
+        let r_conc = run_vcpu(
+            &mut cpu1,
+            &mut mon1,
+            &mut mem,
+            &mut exec1,
+            &mut cache1,
+            &mut tenure1,
+        );
+        mem.tlbi_step = 1;
+        assert!(
+            r_conc.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "concurrent sibling TLBI bump (sole_bump=false) must fail closed and drop local links"
+        );
+        cpu1.pc = ProgramCounter(TRAMP_VA + 0x20);
+        set_x(&mut cpu1, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu1, 1, 1);
+        let _ = run_vcpu(
+            &mut cpu1,
+            &mut mon1,
+            &mut mem,
+            &mut exec1,
+            &mut cache1,
+            &mut tenure1,
+        );
+        assert_eq!(
+            get_x(&cpu1, 2),
+            0x332,
+            "fail-closed broadcast TLBI must flush local KEEP_VA so remapped 0x332 executes"
+        );
+    }
+
+    /// Production-entry AArch64 witness for 1 GiB L1 block leaf invalidation
+    /// (`mmu::leaf_shift(Aarch64Level::L1) == 30`):
+    /// warms chained code at `0x4000_1000` inside L1 1 GiB block `[0x4000_0000,
+    /// 0x8000_0000)`, remaps the L1 descriptor to a new 1 GiB physical frame,
+    /// and executes `TLBI VAE1` on a distant subpage `+0x40_5000` (> 2 MiB away)
+    /// so even a wrong 2 MiB (`21`) shift fails to invalidate.
+    #[test]
+    fn narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage() {
+        use crate::state::{RegisterValue, Sctlr, SystemValue};
+        use crate::{Gpr, OperandRegister};
+
+        const ROOT_A: u64 = 0x1_0000;
+        const TRAMP_VA: u64 = 0x2_0000;
+        const KEEP_VA: u64 = 0x2_2000;
+        const KEEP_PA: u64 = 0x2_2000;
+        const L1_BASE_VA: u64 = 0x4000_0000; // L1 entry 1 (1 GiB)
+        const L1_CODE_VA: u64 = L1_BASE_VA + 0x1000;
+        // +4 MiB + 20 KiB from L1_CODE_VA: same 1 GiB leaf, DIFFERENT 2 MiB block!
+        const L1_DISTANT_SUBPAGE_VA: u64 = L1_BASE_VA + 0x40_5000;
+        const L1_OLD_PA: u64 = 0x4000_0000;
+        const L1_NEW_PA: u64 = 0x8000_0000;
+        const TCR_4K: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36);
+
+        let global_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let ng_leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11;
+        let l1_block = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b01; // L1 1 GiB block
+        let b_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x1400_0000 | ((words as u32) & 0x03ff_ffff)
+        };
+        let b_ne_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x5400_0001 | (((words as u32) & 0x7_ffff) << 5)
+        };
+        let movz_x2 = |imm16: u16| -> u32 { 0xd280_0000 | (u32::from(imm16) << 5) | 2 };
+
+        let mut mem = Stage1PersistentMem::new();
+        mem.install_l3_root(
+            ROOT_A,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (KEEP_VA, ng_leaf(KEEP_PA)),
+            ],
+        );
+        // L1 entry 1 (`ROOT_A + 0x1000 + 8`) -> 1 GiB block leaf covering `0x4000_0000..0x8000_0000`.
+        mem.write_u64(ROOT_A + 0x1000 + 8, l1_block(L1_OLD_PA));
+
+        // TRAMP_VA: `tlbi vae1, x15; hvc #2`
+        mem.flat.code(TRAMP_VA, &[0xd508_872f, 0xd400_0042]);
+        // KEEP_VA (outside 1 GiB leaf): `movz x2, #0x505; hvc #2`
+        mem.flat.code(KEEP_PA, &[movz_x2(0x505), 0xd400_0042]);
+        // Chained 2-block loop inside the 1 GiB leaf (old: 0xa11, new: 0xa22):
+        for &(pa, imm) in &[(L1_OLD_PA, 0xa11u16), (L1_NEW_PA, 0xa22)] {
+            mem.flat.code(
+                pa + 0x1000,
+                &[movz_x2(imm), b_rel(L1_CODE_VA + 4, L1_CODE_VA + 0x10)],
+            );
+            mem.flat.code(
+                pa + 0x1010,
+                &[
+                    0xf100_0421, // subs x1, x1, #1
+                    b_ne_rel(L1_CODE_VA + 0x14, L1_CODE_VA),
+                    0xd400_0042, // hvc #2
+                ],
+            );
+        }
+
+        let mut cpu = el1();
+        cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+        cpu.el1.tcr = SystemValue(TCR_4K);
+        cpu.el1.mair = SystemValue(0xff);
+        cpu.el1.sctlr = Sctlr(1);
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = SlotChainExecutor::new();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+        let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(reg).unwrap()),
+                RegisterValue(val),
+            );
+        };
+        let get_x = |cpu: &CpuState, reg: u8| -> u64 {
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(reg).unwrap()))
+                .0
+        };
+        let run_step = |cpu: &mut CpuState,
+                        monitor: &mut ExclusiveMonitor,
+                        mem: &mut Stage1PersistentMem,
+                        exec: &mut SlotChainExecutor,
+                        cache: &mut DispatchCache<()>,
+                        tenure: &mut Tenure| {
+            let r = run_controlled(
+                cpu,
+                monitor,
+                mem,
+                exec,
+                BlockLimits::default(),
+                2000,
+                Controls {
+                    control: &control,
+                    tenure,
+                },
+                cache,
+            );
+            assert!(
+                matches!(
+                    r.stop,
+                    Stop::Event {
+                        event: Event::ProviderExit(_),
+                        ..
+                    }
+                ),
+                "unexpected stop={:?} pc={:#x}",
+                r.stop,
+                cpu.pc.0
+            );
+            r
+        };
+
+        // 1. Warm KEEP_VA and chained 1 GiB leaf at L1_CODE_VA (0xa11).
+        cpu.pc = ProgramCounter(KEEP_VA);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x505);
+
+        cpu.pc = ProgramCounter(L1_CODE_VA);
+        set_x(&mut cpu, 1, 4);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0xa11);
+
+        // 2. Remap L1 1 GiB block -> L1_NEW_PA without bumping code_epoch, then execute
+        //    narrow TLBI VAE1 on distant subpage +0x40_5000 (> 2 MiB away!).
+        let code_epoch_before = mem.code_epoch;
+        mem.write_u64(ROOT_A + 0x1000 + 8, l1_block(L1_NEW_PA));
+        assert_eq!(mem.code_epoch, code_epoch_before);
+
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 15, (1u64 << 48) | (L1_DISTANT_SUBPAGE_VA >> 12));
+        let r_tlbi = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert!(
+            r_tlbi.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "narrow TLBI VAE1 on distant (+4 MiB) subpage of 1 GiB L1 block must drop links"
+        );
+
+        // 3. L1_CODE_VA must now execute remapped 0xa22, while KEEP_VA stays warm with 0 walks!
+        cpu.pc = ProgramCounter(L1_CODE_VA);
+        set_x(&mut cpu, 1, 2);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0xa22,
+            "1 GiB L1 block distant-subpage TLBI VAE1 must invalidate and execute remapped 0xa22"
+        );
+
+        cpu.pc = ProgramCounter(KEEP_VA);
+        let r_keep = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x505);
+        assert_eq!(
+            r_keep.work.stage1_walks, 0,
+            "unrelated KEEP_VA outside 1 GiB leaf must stay warm with 0 stage-1 walks"
+        );
     }
 }
