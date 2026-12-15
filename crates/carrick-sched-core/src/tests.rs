@@ -628,7 +628,66 @@ fn closing_request_preempts_admitted_first_entry_placement() {
         zone.record(record.id).claim(),
         Claim::FirstEntryHost { .. }
     ));
-    assert_eq!(zone.record(record.id).handback(), Some(Handback::Control));
+    // The request is consumed, and settles the handback the way every host
+    // claim does (`settle_claimed_handback`): a host-runnable birth keeps its
+    // settled `Service`, so a request never becomes the return of a call
+    // the thread is not parked in (#4099).
+    assert!(!zone.record(record.id).host_wanted());
+    assert_eq!(zone.record(record.id).handback(), Some(Handback::Service));
+    let activation = zone.claim_current_first_entry_activation(record).unwrap();
+    assert!(zone.free_first_entry_activation(activation));
+    assert!(zone.live(record).is_none());
+}
+
+/// #4099: the same closing request on a birth parked in a wait, whose
+/// handback is not settled (a host claim ended its park with `Control`),
+/// takes the request's kind when its placement is released.
+#[test]
+fn closing_request_ends_an_unsettled_first_entry_park_with_its_kind() {
+    let zone = zone();
+    let uaddr = 0x7100;
+    let id = zone
+        .alloc_record(ThreadIdentity {
+            generation: 0,
+            lifecycle_page: 1,
+            control_slot: 1,
+            ..identity(904)
+        })
+        .unwrap();
+    let seq = {
+        let guard = zone
+            .lock(ZoneTables::bucket_of(MM, uaddr), &HostWait)
+            .unwrap();
+        let seq = zone.next_seq(id);
+        zone.enqueue(&guard, id, seq, MM, uaddr, u32::MAX, 0)
+            .unwrap();
+        zone.publish_park(id, seq);
+        seq
+    };
+    let record = zone.record_ref(id);
+    let claim = |seq, kind| {
+        zone.claim_for_host(
+            record,
+            seq,
+            kind,
+            &HostWait,
+            &|owned| {
+                let _ = owned.into_parts();
+            },
+            &OwedPasses::new(),
+        )
+    };
+    assert_eq!(claim(Some(seq), Handback::Control), HostClaim::Claimed);
+    assert!(matches!(
+        zone.record(id).claim(),
+        Claim::FirstEntryHost { .. }
+    ));
+    assert_eq!(zone.record(id).handback(), Some(Handback::Control));
+    let placement = zone.claim_first_entry_placement(record).unwrap();
+    assert_eq!(claim(None, Handback::Signal), HostClaim::Deferred);
+    assert!(zone.release_first_entry_placement(placement));
+    assert!(!zone.record(id).host_wanted());
+    assert_eq!(zone.record(id).handback(), Some(Handback::Signal));
     let activation = zone.claim_current_first_entry_activation(record).unwrap();
     assert!(zone.free_first_entry_activation(activation));
     assert!(zone.live(record).is_none());
