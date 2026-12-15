@@ -591,3 +591,106 @@ fn soft_reserved_frame_is_the_childs_custody_and_is_released_once_by_its_last_ho
     stage2.core.check_invariants().expect("core invariants");
     assert_eq!(stage2.core.extent_count(), stage2.core.mapping_count());
 }
+
+/// Pins outstanding on the frame extent holding `ipa`.
+fn pins_at(stage2: &SoftStage2, ipa: u64) -> u64 {
+    stage2.core.live_extent_at(ipa).map_or(0, |live| live.pins)
+}
+
+/// #4120 review P0, the reviewer's first probe through the production
+/// `ForkPhysicalCustody::retain` over the soft backend: a two-page `Frame`
+/// row whose second page has no window pins the first and is then
+/// refused. The refused retention hands that pin back, so the parent's
+/// unmap frees the frame at once and the stage 2 drops clean.
+#[test]
+fn soft_refused_frame_row_hands_back_the_pins_it_took() {
+    let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    stage2
+        .map_owned_anonymous(PINNED, GUEST_PAGE_BYTES, rw, false)
+        .unwrap();
+    let request = request(&stage2);
+    {
+        let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
+            &SOFT_OWNER_FORK_SEAL,
+            SoftOwnerForkBackend::new(&mut stage2),
+            Arc::new(|_, _| None),
+        );
+        let row = PortalForkCustody::Frame {
+            va: 0x7f00_0000_0000,
+            ipa: PINNED,
+            len: 2 * GUEST_PAGE_BYTES,
+            shared: false,
+        };
+        assert!(
+            custody.retain(request, row).expect("retain").is_none(),
+            "a row with an unmapped page was retained"
+        );
+        assert!(
+            custody
+                .retain_published_exec_mapping(
+                    &SOFT_OWNER_FORK_SEAL,
+                    0x7f00_0000_0000,
+                    PINNED,
+                    2 * GUEST_PAGE_BYTES
+                )
+                .expect("retain")
+                .is_none(),
+            "an exec mapping with an unmapped page was retained"
+        );
+    }
+    assert_eq!(pins_at(&stage2, PINNED), 0, "a refused row kept its pin");
+    stage2
+        .unmap_stage2_range(PINNED, GUEST_PAGE_BYTES)
+        .expect("unmap the frame");
+    assert!(
+        free(&stage2, PINNED),
+        "the refused row's frame stayed reserved"
+    );
+    stage2.core.check_invariants().expect("core invariants");
+}
+
+/// #4120 review P0, the reviewer's second probe: a structural copy whose
+/// source and destination name one record pins it twice and is then
+/// refused. Both pins come back.
+#[test]
+fn soft_refused_structural_copy_hands_back_both_pins() {
+    let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    stage2
+        .map_owned_anonymous(PINNED, GUEST_PAGE_BYTES, rw, false)
+        .unwrap();
+    let mut request = request(&stage2);
+    request.kernel_control_ipa = PINNED;
+    {
+        let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
+            &SOFT_OWNER_FORK_SEAL,
+            SoftOwnerForkBackend::new(&mut stage2),
+            Arc::new(|_, _| None),
+        );
+        let copy = PortalForkCustody::StructuralCopy {
+            source_ipa: PINNED,
+            destination_ipa: PINNED,
+            len: GUEST_PAGE_BYTES,
+            executable: false,
+        };
+        assert!(
+            custody.retain(request, copy).expect("retain").is_none(),
+            "a copy onto its own record was retained"
+        );
+    }
+    assert_eq!(pins_at(&stage2, PINNED), 0, "a refused copy kept a pin");
+    stage2
+        .unmap_stage2_range(PINNED, GUEST_PAGE_BYTES)
+        .expect("unmap the frame");
+    assert!(free(&stage2, PINNED));
+    stage2.core.check_invariants().expect("core invariants");
+}
