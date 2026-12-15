@@ -1672,9 +1672,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
         }
         // Only the exclusive first-entry owner writes the untagged payload.
         // A delayed requester can publish an old tagged intent after reuse,
-        // but cannot change the replacement's return reason.
+        // but cannot change the replacement's return reason. The request
+        // settles the handback as every other host claim does: a birth EL1
+        // preempted at any instruction (`Resumed`), a woken wait (`Woken`)
+        // or a host-runnable birth (`Service`) keeps it, so a request never
+        // becomes the return of a call the thread is not parked in (#4099).
         if let Some(kind) = self.host_wanted.take(incarnation) {
-            let _ = self.store_owner_wake(kind, None);
+            self.settle_claimed_handback(kind);
         }
     }
 

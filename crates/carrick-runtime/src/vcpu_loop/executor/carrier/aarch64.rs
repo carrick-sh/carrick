@@ -39,10 +39,11 @@ pub(crate) fn zone_wait_return(
 }
 
 /// How the call a handed-back record parked in ends when its thread
-/// resumes on a host executor (#4099). One rule for every host resume of a
-/// record's saved context: an ARM carrier's zone-wait resume (the HVF job
-/// and the soft A64 seat) and a born thread's first host entry
-/// ([`FirstEntryContext`]).
+/// resumes on a host executor (#4099). One rule, decided once from the
+/// record ([`Self::of_parked`]), for every host resume of a record's saved
+/// context: the zone materializer every ARM carrier loads a zone-parked task
+/// through (`residency::materialize_zone_at`: the HVF job and the soft A64
+/// seat) and a born thread's first host entry ([`FirstEntryContext`]).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SyscallEnding {
     /// The wait ended with this value: it is the call's return, and the
@@ -57,26 +58,71 @@ pub(crate) enum SyscallEnding {
 
 impl SyscallEnding {
     /// The ending of a finished plain wait whose record handed back
-    /// `handback` with `result`, saved with `disposition` and at
-    /// `at_syscall`. A refused handback ([`zone_wait_return`]) is returned.
+    /// `handback` with `result`, saved with `disposition` at `position`. A
+    /// refused handback ([`zone_wait_return`]) is returned.
     pub(crate) fn of_wait(
         handback: Option<carrick_el1_abi::Handback>,
         result: u64,
         disposition: carrick_sched_core::object_wait::ResumeDisposition,
-        at_syscall: bool,
+        position: carrick_sched_core::SavedSyscallPc,
     ) -> Result<Self, Option<carrick_el1_abi::Handback>> {
         let value = zone_wait_return(handback, result)?;
-        Ok(match value {
-            Some(value)
-                if disposition
-                    == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
-                    && !at_syscall =>
-            {
-                Self::Return(value)
-            }
+        Ok(match (value, disposition, position) {
+            (
+                Some(value),
+                carrick_sched_core::object_wait::ResumeDisposition::UserReturn,
+                carrick_sched_core::SavedSyscallPc::AfterSyscall,
+            ) => Self::Return(value),
             _ => Self::AsSaved,
         })
     }
+}
+
+impl SyscallEnding {
+    /// How the call `parked`'s thread stopped in ends, from the record's own
+    /// state: its handback, result, resume disposition and the position
+    /// saved with `ctx` (its saved context). An object operation or service
+    /// park in custody settles the call itself, and a handback that is not a
+    /// wait's ending (`Service`, `Cancelled`, none) ends nothing: both resume
+    /// as saved. A corrupt saved position is refused.
+    pub(crate) fn of_parked(
+        parked: &carrick_el1_abi::ZoneRecord,
+        ctx: &carrick_el1_abi::Aarch64ParkedContext,
+        record: carrick_el1_abi::RecordRef,
+    ) -> Result<Self, String> {
+        if parked.holds_custody() {
+            return Ok(Self::AsSaved);
+        }
+        Ok(Self::of_wait(
+            parked.handback(),
+            parked.result(),
+            parked.resume_disposition(),
+            saved_position(ctx, record)?,
+        )
+        .unwrap_or(Self::AsSaved))
+    }
+
+    /// Write this ending into the `x0` the thread resumes with.
+    pub(crate) fn apply(self, x0: &mut u64) {
+        if let Self::Return(value) = self {
+            *x0 = value as u64;
+        }
+    }
+}
+
+/// The syscall position saved with `ctx`, refusing a corrupt word the way
+/// EL1's switch-in and the x86 CPL0 resume do: an ending is never decided
+/// for a context whose position cannot be read.
+fn saved_position(
+    ctx: &carrick_el1_abi::Aarch64ParkedContext,
+    record: carrick_el1_abi::RecordRef,
+) -> Result<carrick_sched_core::SavedSyscallPc, String> {
+    ctx.saved_syscall_pc().ok_or_else(|| {
+        format!(
+            "record {record:?} saved a corrupt syscall position {:?}",
+            ctx.saved_syscall_pc_word()
+        )
+    })
 }
 
 /// A born thread's first host entry context (#4099): the saved context of
@@ -84,29 +130,48 @@ impl SyscallEnding {
 /// ([`SyscallEnding`]). A birth EL1 ran in the ring may have parked in a
 /// wait (a timed futex) and been handed to the host by its wake: its saved
 /// `x0` is then still the call's first argument. The only way to the
-/// context is [`Self::of_record`], so a first entry never starts from a
-/// record context whose call has not ended.
+/// context is [`Self::of_activation`], under the record's exclusive
+/// first-entry activation custody, so a first entry never starts from a
+/// record context whose call has not ended, and nothing reads a context
+/// another executor or EL1 may be writing.
 pub(crate) struct FirstEntryContext(carrick_el1_abi::ThreadCtx);
 
 impl FirstEntryContext {
-    /// The context `parked`'s thread starts from. A record holding custody,
-    /// or one whose handback is not a finished wait (a fresh birth's
-    /// `Resumed`, a `Service` or `Cancelled` handback, none), starts as saved.
-    pub(crate) fn of_record(parked: &carrick_el1_abi::ZoneRecord) -> Self {
-        // SAFETY: the caller holds the record's first-entry activation
-        // custody, so no other executor touches its saved context.
-        let mut ctx = unsafe { *parked.ctx_mut() };
-        if !parked.holds_custody()
-            && let Ok(SyscallEnding::Return(value)) = SyscallEnding::of_wait(
-                parked.handback(),
-                parked.result(),
-                parked.resume_disposition(),
-                ctx.saved_syscall_pc() == Some(carrick_sched_core::SavedSyscallPc::AtSyscall),
-            )
+    /// The context the thread of `custody`'s record starts from. The
+    /// record's handback says how the thread stopped: `Resumed` (a fresh
+    /// birth, or one EL1 preempted at any instruction) starts as saved; a
+    /// finished wait (`Woken`, `Timeout`, `Signal`, `Control`, `GroupStop`)
+    /// starts with its call ended, unless it is saved at its `SVC`, under an
+    /// owner continuation, or with an object operation in custody. A host
+    /// request never replaces a settled handback
+    /// (`ZoneRecord::apply_first_entry_request`), so the handback is the
+    /// thread's own state. A custody whose record is gone or not activating
+    /// is a broken invariant, refused.
+    pub(crate) fn of_activation(
+        zone: &carrick_el1_abi::ZoneTables,
+        custody: &carrick_el1_abi::FirstEntryActivation,
+    ) -> Result<Self, String> {
+        let record = custody.record();
+        let parked = zone
+            .live(record)
+            .ok_or_else(|| format!("first-entry activation of {record:?}: record is gone"))?;
+        let claim = parked.claim();
+        if claim
+            != (carrick_el1_abi::Claim::Activating {
+                incarnation: record.incarnation,
+            })
         {
-            ctx.set_syscall_return(value as u64);
+            return Err(format!(
+                "first-entry activation of {record:?}: record is {claim:?}, not activating"
+            ));
         }
-        Self(ctx.native)
+        // SAFETY: `custody` is this record's exclusive first-entry
+        // activation (its claim is `Activating` for this incarnation, checked
+        // above), so no other executor and not EL1 touches its saved context.
+        let ctx = unsafe { *parked.ctx_mut() };
+        let mut native = ctx.native;
+        SyscallEnding::of_parked(parked, &ctx, record)?.apply(&mut native.x[0]);
+        Ok(Self(native))
     }
 
     /// The EL0 registers the first entry loads.
@@ -120,11 +185,10 @@ pub(crate) enum ZoneWaitEnding<'a> {
     /// An object operation or a native service park is in custody with the
     /// thread: its owner settles it, and a wake value decides nothing.
     Custody(&'a carrick_el1_abi::ZoneRecord),
-    /// A finished plain wait: how its call ends ([`SyscallEnding`]: the
-    /// value the resume writes, or the saved context as it is) and how the
-    /// record resumes.
+    /// A finished plain wait and how the record resumes. Its call's ending
+    /// ([`SyscallEnding`]) is already in the registers the zone materializer
+    /// loaded from the record.
     Finished {
-        ending: SyscallEnding,
         disposition: carrick_sched_core::object_wait::ResumeDisposition,
     },
     /// The wait ended under `terminal_requested`: any custody token was taken
@@ -180,19 +244,11 @@ pub(crate) fn zone_wait_ending(
     if parked.holds_custody() {
         return Ok(ZoneWaitEnding::Custody(parked));
     }
-    // SAFETY: `parked` is host-owned here (`zone.live(record)` authenticated
-    // its host claim) and no other executor touches its saved context.
-    let at_syscall = unsafe { parked.ctx_mut() }.saved_syscall_pc()
-        == Some(carrick_sched_core::SavedSyscallPc::AtSyscall);
-    let disposition = parked.resume_disposition();
-    let ending =
-        SyscallEnding::of_wait(parked.handback(), parked.result(), disposition, at_syscall)
-            .map_err(|handback| {
-                format!("zone resume of record {record:?} with handback {handback:?}")
-            })?;
+    zone_wait_return(parked.handback(), parked.result()).map_err(|handback| {
+        format!("zone resume of record {record:?} with handback {handback:?}")
+    })?;
     Ok(ZoneWaitEnding::Finished {
-        ending,
-        disposition,
+        disposition: parked.resume_disposition(),
     })
 }
 
@@ -456,36 +512,51 @@ mod zone_wait_return_tests {
     /// itself, and a `Resumed` record already holds its return.
     #[test]
     fn a_wait_ending_is_written_only_after_its_svc_on_a_user_return() {
+        use carrick_sched_core::SavedSyscallPc::{AfterSyscall, AtSyscall};
         use carrick_sched_core::object_wait::{OwnerEntry, ResumeDisposition};
 
         use super::SyscallEnding;
         let result = 0x8000_0000_0000_0005_u64;
         let user = ResumeDisposition::UserReturn;
         let owner = ResumeDisposition::OwnerContinuation(OwnerEntry::Syscall);
+        // Each finished wait's own return, after its `SVC` on a user return.
+        for (handback, value) in [
+            (Handback::Woken, result as i64),
+            (
+                Handback::Timeout,
+                carrick_abi::LINUX_ETIMEDOUT.guest_retval(),
+            ),
+            (Handback::Signal, carrick_abi::LINUX_EINTR.guest_retval()),
+            (Handback::Control, 0),
+            (Handback::GroupStop, 0),
+        ] {
+            assert_eq!(
+                SyscallEnding::of_wait(Some(handback), result, user, AfterSyscall),
+                Ok(SyscallEnding::Return(value)),
+                "{handback:?}"
+            );
+            // Saved at its `SVC`, or finished by an owner continuation: as saved.
+            assert_eq!(
+                SyscallEnding::of_wait(Some(handback), result, user, AtSyscall),
+                Ok(SyscallEnding::AsSaved),
+                "{handback:?} at its SVC"
+            );
+            assert_eq!(
+                SyscallEnding::of_wait(Some(handback), result, owner, AfterSyscall),
+                Ok(SyscallEnding::AsSaved),
+                "{handback:?} under an owner continuation"
+            );
+        }
         assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Woken), result, user, false),
-            Ok(SyscallEnding::Return(result as i64))
-        );
-        assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Timeout), result, user, false),
-            Ok(SyscallEnding::Return(-110))
-        );
-        assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Woken), result, user, true),
+            SyscallEnding::of_wait(Some(Handback::Resumed), result, user, AfterSyscall),
             Ok(SyscallEnding::AsSaved)
         );
-        assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Woken), result, owner, false),
-            Ok(SyscallEnding::AsSaved)
-        );
-        assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Resumed), result, user, false),
-            Ok(SyscallEnding::AsSaved)
-        );
-        assert_eq!(
-            SyscallEnding::of_wait(Some(Handback::Service), result, user, false),
-            Err(Some(Handback::Service))
-        );
+        for refused in [Some(Handback::Service), Some(Handback::Cancelled), None] {
+            assert_eq!(
+                SyscallEnding::of_wait(refused, result, user, AfterSyscall),
+                Err(refused)
+            );
+        }
     }
 
     /// A record the host made runnable as a service, a cancelled one and

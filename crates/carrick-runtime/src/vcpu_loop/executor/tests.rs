@@ -11664,21 +11664,40 @@ fn first_entry_order(
     (verdict, published.load(Ordering::SeqCst))
 }
 
-/// #4099: a birth EL1 ran in the ring parks in a futex wait (its saved
-/// context is after the `SVC`, `x0` still the futex word's address). The
-/// wake hands it to the host (`ZoneTables::wake`, so its claim becomes
-/// `FirstEntryHost`), and the executor's first-entry adoption
-/// (`probe_zone_runnable` → `adopt_born_record`) starts the thread. The
-/// first entry must start with the wait ended: `x0` is the wake's result,
-/// never the futex word's address the call was made with.
-#[test]
-fn serial_host_first_entry_of_a_woken_ring_birth_returns_its_wake() {
-    // An asymmetric address: a write of any other word is visible.
-    const GATE: u64 = 0x0000_7f5a_0042_4000;
-    // The `futex_waitv` index the wake returns: nonzero, so a resume that
-    // wrote a constant zero is visible too.
-    const WAKE_INDEX: u32 = 5;
-    let (kernel, root) = bootstrap(19_950);
+/// #4099: the futex word a ring birth's first-entry witnesses park on. An
+/// asymmetric address: a write of any other word is visible.
+#[cfg(test)]
+const FIRST_ENTRY_GATE: u64 = 0x0000_7f5a_0042_4000;
+/// The `futex_waitv` index a first-entry witness's wake returns: nonzero, so
+/// a resume that wrote a constant zero is visible too.
+#[cfg(test)]
+const FIRST_ENTRY_WAKE_INDEX: u32 = 5;
+/// A live user `x0` a preempted birth holds at an arbitrary instruction:
+/// high bits set, so neither a zero, an errno nor a truncation survives.
+#[cfg(test)]
+const FIRST_ENTRY_LIVE_X0: u64 = 0x8000_dead_beef_cafe;
+/// The instruction a preempted birth was stopped at (no `SVC` near it).
+#[cfg(test)]
+const FIRST_ENTRY_PREEMPTED_PC: u64 = 0x400500;
+/// The instruction after a parked birth's futex `SVC`.
+#[cfg(test)]
+const FIRST_ENTRY_PARKED_PC: u64 = 0x4001fc;
+
+/// #4099: start one ring birth's first host entry through the production
+/// executor (`probe_zone_runnable` → `adopt_born_record`) and return the
+/// frames its adoption loaded, as (pc, x8, x0). `ready` takes the birth's
+/// unpublished record and makes it the host's first entry the way the ring
+/// and the host do, inside the test zone; it returns the record.
+#[cfg(test)]
+fn first_entry_frames(
+    pid: i32,
+    ready: impl FnOnce(
+        &'static carrick_el1_abi::ZoneTables,
+        carrick_el1_abi::RecordId,
+        u64,
+    ) -> carrick_el1_abi::RecordRef,
+) -> Vec<(u64, u64, u64)> {
+    let (kernel, root) = bootstrap(pid);
     root.thread().set_affinity(CpuAffinity::all(1));
     let frames = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64, u64)>::new()));
     let script: BirthAdoptionScript = {
@@ -11715,58 +11734,21 @@ fn serial_host_first_entry_of_a_woken_ring_birth_returns_its_wake() {
             control_slot: 1,
         })
         .unwrap();
-    // The ring ran the birth into `futex(&gate, FUTEX_WAIT_PRIVATE, 0, ..)`
-    // and parked it there, the way EL1 parks a futex wait.
-    {
-        let guard = zone.futex_bucket(mm, GATE);
-        // SAFETY: the record is unpublished; this party owns its context.
-        unsafe {
-            let ctx = zone.record(id).ctx_mut();
-            ctx.native.pc = 0x4001fc;
-            ctx.native.x[8] = 98;
-            ctx.native.x[0] = GATE;
-            ctx.native.x[1] = 128;
-        }
-        let seq = zone.next_seq(id);
-        zone.enqueue(&guard, id, seq, mm, GATE, u32::MAX, WAKE_INDEX)
-            .unwrap();
-        zone.publish_park(id, seq);
-    }
-    // The gate opens: the wake takes the parked birth's host transfer.
-    let record = {
-        let guard = zone.futex_bucket(mm, GATE);
-        let mut woken = [carrick_sched_core::WakeRecord::Empty];
-        assert_eq!(zone.wake(&guard, mm, GATE, u32::MAX, 1, &mut woken), 1);
-        drop(guard);
-        let [mut woken] = woken;
-        woken
-            .take_ready(&carrick_kernel::el1_zone::HostLockWait, &|owned| {
-                carrick_sched_core::LockWait::complete_object_wake(
-                    &carrick_kernel::el1_zone::HostLockWait,
-                    owned.zone(),
-                    owned,
-                )
-            })
-            .expect("the woken birth is published to the host")
-    };
-    assert!(
-        matches!(
-            zone.record(record.id).claim(),
-            carrick_el1_abi::Claim::FirstEntryHost { .. }
-        ),
-        "a woken unadopted birth is a host first entry: {:?}",
-        zone.record(record.id).claim()
-    );
-    assert_eq!(
-        zone.record(record.id).handback(),
-        Some(carrick_el1_abi::Handback::Woken)
-    );
-    // The executor took the woken birth off its queue: it owes its adoption.
-    crate::vcpu_loop::zone::owe_adoption(record);
     let registration = scheduler
         .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
         .unwrap();
-    crate::host_globals_tests::with_test_zone(zone, || {
+    let record = crate::host_globals_tests::with_test_zone(zone, || {
+        let record = ready(zone, id, mm);
+        assert!(
+            matches!(
+                zone.record(record.id).claim(),
+                carrick_el1_abi::Claim::FirstEntryHost { .. }
+            ),
+            "the readied birth is a host first entry: {:?}",
+            zone.record(record.id).claim()
+        );
+        // The executor took the birth off its queue: it owes its adoption.
+        crate::vcpu_loop::zone::owe_adoption(record);
         super::probe_zone_runnable(
             &scheduler,
             zone,
@@ -11774,17 +11756,350 @@ fn serial_host_first_entry_of_a_woken_ring_birth_returns_its_wake() {
             &registration,
         )
         .unwrap_or_else(|_| panic!("the first-entry probe failed"));
+        record
     });
     scheduler.unregister_executor(&registration).unwrap();
+    let frames = frames.lock().clone();
+    // The adoption retired the record; one whose object operation is still
+    // in custody stays `Retiring` for that operation's owner to finish.
+    let rec = zone.record(record.id);
     assert!(
-        zone.live(record).is_none(),
-        "the first entry retired its record"
+        if rec.has_object_operation() {
+            matches!(rec.claim(), carrick_el1_abi::Claim::Retiring { .. })
+        } else {
+            zone.live(record).is_none()
+        },
+        "the first entry retired its record: claim {:?}, handback {:?}, loaded {frames:x?}",
+        rec.claim(),
+        rec.handback(),
     );
+    frames
+}
+
+/// The ring ran the birth into `futex(&gate, FUTEX_WAIT_PRIVATE, 0, ..)`
+/// and parked it there, the way EL1 parks a futex wait: its saved context
+/// sits after the `SVC` (or at it, for `position`), `x0` still the futex
+/// word's address. Returns the park's sequence.
+#[cfg(test)]
+fn park_first_entry_birth_on_gate(
+    zone: &carrick_el1_abi::ZoneTables,
+    id: carrick_el1_abi::RecordId,
+    mm: u64,
+    position: carrick_sched_core::SavedSyscallPc,
+) -> u32 {
+    let guard = zone.futex_bucket(mm, FIRST_ENTRY_GATE);
+    // SAFETY: the record is unpublished; this party owns its context.
+    unsafe {
+        let ctx = zone.record(id).ctx_mut();
+        ctx.replace_saved_pc(FIRST_ENTRY_PARKED_PC, position);
+        ctx.native.x[8] = 98;
+        ctx.native.x[0] = FIRST_ENTRY_GATE;
+        ctx.native.x[1] = 128;
+    }
+    let seq = zone.next_seq(id);
+    zone.enqueue(
+        &guard,
+        id,
+        seq,
+        mm,
+        FIRST_ENTRY_GATE,
+        u32::MAX,
+        FIRST_ENTRY_WAKE_INDEX,
+    )
+    .unwrap();
+    zone.publish_park(id, seq);
+    seq
+}
+
+/// The gate opens: the wake takes the parked birth's host transfer, which
+/// makes it a host first entry.
+#[cfg(test)]
+fn wake_first_entry_birth(
+    zone: &carrick_el1_abi::ZoneTables,
+    mm: u64,
+) -> carrick_el1_abi::RecordRef {
+    let guard = zone.futex_bucket(mm, FIRST_ENTRY_GATE);
+    let mut woken = [carrick_sched_core::WakeRecord::Empty];
     assert_eq!(
-        frames.lock().as_slice(),
-        &[(0x4001fc, 98, u64::from(WAKE_INDEX))],
+        zone.wake(&guard, mm, FIRST_ENTRY_GATE, u32::MAX, 1, &mut woken),
+        1
+    );
+    drop(guard);
+    let [mut woken] = woken;
+    let record = woken
+        .take_ready(&carrick_kernel::el1_zone::HostLockWait, &|owned| {
+            carrick_sched_core::LockWait::complete_object_wake(
+                &carrick_kernel::el1_zone::HostLockWait,
+                owned.zone(),
+                owned,
+            )
+        })
+        .expect("the woken birth is published to the host");
+    assert_eq!(
+        zone.record(record.id).handback(),
+        Some(carrick_el1_abi::Handback::Woken)
+    );
+    record
+}
+
+/// EL1 preempted the birth at an arbitrary user instruction (an IRQ frame:
+/// no call in flight, a live `x0`) and queued it `Resumed`; the host then
+/// takes it for a control action, making it a host first entry that keeps
+/// its `Resumed` handback.
+#[cfg(test)]
+fn preempt_first_entry_birth(
+    zone: &carrick_el1_abi::ZoneTables,
+    id: carrick_el1_abi::RecordId,
+) -> carrick_el1_abi::RecordRef {
+    let record = preempt_first_entry_birth_for(zone, id, carrick_el1_abi::Handback::Control);
+    assert_eq!(
+        zone.record(id).handback(),
+        Some(carrick_el1_abi::Handback::Resumed),
+        "a host claim keeps a preempted birth's Resumed handback"
+    );
+    record
+}
+
+/// [`preempt_first_entry_birth`] with the host's claim for `kind`.
+#[cfg(test)]
+fn preempt_first_entry_birth_for(
+    zone: &carrick_el1_abi::ZoneTables,
+    id: carrick_el1_abi::RecordId,
+    kind: carrick_el1_abi::Handback,
+) -> carrick_el1_abi::RecordRef {
+    // SAFETY: the record is unpublished; this party owns its context.
+    unsafe {
+        let ctx = zone.record(id).ctx_mut();
+        ctx.replace_saved_pc(
+            FIRST_ENTRY_PREEMPTED_PC,
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        );
+        ctx.native.x[8] = 64;
+        ctx.native.x[0] = FIRST_ENTRY_LIVE_X0;
+    }
+    assert!(matches!(
+        zone.requeue_preempted(
+            carrick_sched_core::SlotId::new(0),
+            id,
+            &carrick_sched_core::OwedPasses::new(),
+        ),
+        carrick_sched_core::Requeue::Queued { .. }
+    ));
+    let record = zone.record_ref(id);
+    assert_eq!(
+        carrick_kernel::el1_zone::claim(record, None, kind),
+        carrick_el1_abi::HostClaim::Claimed
+    );
+    record
+}
+
+/// #4099: a birth EL1 ran in the ring parks in a futex wait (its saved
+/// context is after the `SVC`, `x0` still the futex word's address). The
+/// wake hands it to the host (`ZoneTables::wake`, so its claim becomes
+/// `FirstEntryHost`), and the executor's first-entry adoption
+/// (`probe_zone_runnable` → `adopt_born_record`) starts the thread. The
+/// first entry must start with the wait ended: `x0` is the wake's result,
+/// never the futex word's address the call was made with.
+#[test]
+fn serial_host_first_entry_of_a_woken_ring_birth_returns_its_wake() {
+    let frames = first_entry_frames(19_950, |zone, id, mm| {
+        park_first_entry_birth_on_gate(
+            zone,
+            id,
+            mm,
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        );
+        wake_first_entry_birth(zone, mm)
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PARKED_PC, 98, u64::from(FIRST_ENTRY_WAKE_INDEX))],
         "the first entry must start after the futex call with its wake's result in x0, \
          not the futex word's address"
+    );
+}
+
+/// #4099 review P0-1 case 3: a group stop requested of a woken birth while
+/// the host holds its first entry never replaces the wake: the first entry
+/// still returns the `futex_waitv` index, not a spurious `0`.
+#[test]
+fn serial_host_first_entry_keeps_a_woken_births_wake_under_a_group_stop() {
+    let frames = first_entry_frames(19_951, |zone, id, mm| {
+        park_first_entry_birth_on_gate(
+            zone,
+            id,
+            mm,
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        );
+        let record = wake_first_entry_birth(zone, mm);
+        assert_eq!(
+            carrick_kernel::el1_zone::claim(record, None, carrick_el1_abi::Handback::GroupStop),
+            carrick_el1_abi::HostClaim::AlreadyHost
+        );
+        record
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PARKED_PC, 98, u64::from(FIRST_ENTRY_WAKE_INDEX))],
+        "a group stop must not replace a woken first entry's wake result"
+    );
+}
+
+/// #4099 review P0-1 case 1: a birth EL1 preempted at an arbitrary user
+/// instruction is parked in no call. A group stop requested while the host
+/// holds its first entry never writes a call's return over its live `x0`.
+#[test]
+fn serial_host_first_entry_keeps_a_preempted_births_x0_under_a_group_stop() {
+    let frames = first_entry_frames(19_952, |zone, id, _mm| {
+        let record = preempt_first_entry_birth(zone, id);
+        assert_eq!(
+            carrick_kernel::el1_zone::claim(record, None, carrick_el1_abi::Handback::GroupStop),
+            carrick_el1_abi::HostClaim::AlreadyHost
+        );
+        record
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PREEMPTED_PC, 64, FIRST_ENTRY_LIVE_X0)],
+        "a preempted first entry must start with its own live x0"
+    );
+}
+
+/// #4099 review P0-1 case 2: a signal claimed of a preempted birth while a
+/// producer holds its first-entry placement is published to the record and
+/// applied when the placement is released. It never becomes `-EINTR` in a
+/// thread that is in no call.
+#[test]
+fn serial_host_first_entry_keeps_a_preempted_births_x0_under_a_placing_signal() {
+    let frames = first_entry_frames(19_953, |zone, id, _mm| {
+        let record = preempt_first_entry_birth(zone, id);
+        let placement = zone
+            .claim_first_entry_placement(record)
+            .expect("the producer takes the birth's placement");
+        assert_eq!(
+            carrick_kernel::el1_zone::claim(record, None, carrick_el1_abi::Handback::Signal),
+            carrick_el1_abi::HostClaim::Deferred
+        );
+        assert!(zone.release_first_entry_placement(placement));
+        record
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PREEMPTED_PC, 64, FIRST_ENTRY_LIVE_X0)],
+        "a signal must not become a preempted first entry's call return"
+    );
+}
+
+/// #4099: a host claim that ends a birth's genuine futex park (a timer's
+/// `Timeout`, a signal, a control action: `hand_back_foreign_timer` claims a
+/// timed wait with `Control`) makes the first entry start with that wait
+/// ended: `-ETIMEDOUT`, `-EINTR` or a spurious `0`, never the futex word.
+#[test]
+fn serial_host_first_entry_ends_a_claimed_park_with_its_claims_return() {
+    for (pid, kind, value) in [
+        (
+            19_954,
+            carrick_el1_abi::Handback::Timeout,
+            carrick_abi::LINUX_ETIMEDOUT.guest_retval(),
+        ),
+        (
+            19_955,
+            carrick_el1_abi::Handback::Signal,
+            carrick_abi::LINUX_EINTR.guest_retval(),
+        ),
+        (19_956, carrick_el1_abi::Handback::Control, 0),
+    ] {
+        let frames = first_entry_frames(pid, |zone, id, mm| {
+            let seq = park_first_entry_birth_on_gate(
+                zone,
+                id,
+                mm,
+                carrick_sched_core::SavedSyscallPc::AfterSyscall,
+            );
+            let record = zone.record_ref(id);
+            assert_eq!(
+                carrick_kernel::el1_zone::claim(record, Some(seq), kind),
+                carrick_el1_abi::HostClaim::Claimed
+            );
+            record
+        });
+        assert_eq!(
+            frames,
+            [(FIRST_ENTRY_PARKED_PC, 98, value as u64)],
+            "a {kind:?}-claimed park must start with its wait ended"
+        );
+    }
+}
+
+/// #4099: a birth parked with its saved PC at its `SVC` replays the call
+/// with its original arguments: its first entry keeps `x0`, the futex word.
+#[test]
+fn serial_host_first_entry_replays_a_park_saved_at_its_svc() {
+    let frames = first_entry_frames(19_957, |zone, id, mm| {
+        park_first_entry_birth_on_gate(zone, id, mm, carrick_sched_core::SavedSyscallPc::AtSyscall);
+        wake_first_entry_birth(zone, mm)
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PARKED_PC, 98, FIRST_ENTRY_GATE)],
+        "a call saved at its SVC must replay with its original x0"
+    );
+}
+
+/// #4099: a birth whose park an owner continuation finishes keeps its
+/// saved context: the owner, not the first entry, ends the call.
+#[test]
+fn serial_host_first_entry_leaves_an_owner_continuation_as_saved() {
+    let frames = first_entry_frames(19_958, |zone, id, mm| {
+        // SAFETY: the record is unpublished; this party owns it, and its
+        // owner continuation is published before the park.
+        unsafe {
+            zone.record(id)
+                .publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
+        }
+        park_first_entry_birth_on_gate(
+            zone,
+            id,
+            mm,
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        );
+        wake_first_entry_birth(zone, mm)
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PARKED_PC, 98, FIRST_ENTRY_GATE)],
+        "an owner continuation's first entry must start as saved"
+    );
+}
+
+/// #4099: a birth with an object operation in custody: its operation's
+/// owner settles the call, so a signal claimed of it never becomes the
+/// first entry's `x0`.
+#[test]
+fn serial_host_first_entry_leaves_an_object_operation_in_custody_as_saved() {
+    let frames = first_entry_frames(19_959, |zone, id, _mm| {
+        // SAFETY: the record is unpublished; this party owns it and installs
+        // an operation before it is ever queued.
+        unsafe {
+            zone.record(id)
+                .restore_object_operation(
+                    carrick_sched_core::object_wait::OperationToken::new(7, 1)
+                        .expect("a plain operation token"),
+                )
+                .expect("an empty record takes the operation");
+        }
+        let record = preempt_first_entry_birth_for(zone, id, carrick_el1_abi::Handback::Signal);
+        assert_eq!(
+            zone.record(id).handback(),
+            Some(carrick_el1_abi::Handback::Signal),
+            "a claim of a record in custody settles its operation's handback"
+        );
+        record
+    });
+    assert_eq!(
+        frames,
+        [(FIRST_ENTRY_PREEMPTED_PC, 64, FIRST_ENTRY_LIVE_X0)],
+        "an object operation's first entry must start as saved"
     );
 }
 
