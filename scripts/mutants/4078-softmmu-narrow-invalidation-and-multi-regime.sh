@@ -103,6 +103,21 @@ expect_red M9b_soft_tlb_boot_tag0_isolation \
     'let tag = if self.active_regime.is_none() && no_flush { self.active_regime_tag } else { self.alloc_regime_tag(Some(slot_idx)) };' \
     cargo test --locked -p carrick-softmmu --lib soft_tlb_multi_regime_pcid_tagging_never_collides_and_repacks_on_wraparound
 
+expect_red M9c_soft_tlb_wraparound_flush_planes \
+    crates/carrick-softmmu/src/tlb.rs \
+    'if self.next_regime_tag <= TLB_MAX_REGIME_TAG {
+            let tag = self.next_regime_tag;
+            self.next_regime_tag += 1;
+            return tag;
+        }
+        self.flush_planes_only();' \
+    'if self.next_regime_tag <= TLB_MAX_REGIME_TAG {
+            let tag = self.next_regime_tag;
+            self.next_regime_tag += 1;
+            return tag;
+        }' \
+    cargo test --locked -p carrick-softmmu --lib soft_tlb_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing
+
 expect_red M10_stale_handle_and_validate_then_mutate \
     crates/carrick-softmmu/src/block_cache.rs \
     'if !self.is_current_handle(handle) {
@@ -148,6 +163,83 @@ expect_red M7b_a64_2mib_leaf_shift \
     'Aarch64Level::L2 => 21,' \
     'Aarch64Level::L2 => 12,' \
     cargo test --locked -p carrick-softcpu-aarch64 --lib smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf
+
+expect_red M7c_a64_1gib_leaf_shift \
+    crates/carrick-softcpu-aarch64/src/mmu.rs \
+    'Aarch64Level::L1 => 30,' \
+    'Aarch64Level::L1 => 21,' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib narrow_tlbi_vae1_invalidates_1gib_l1_block_code_leaf_from_distant_subpage
+
+expect_red M6b_a64_classify_tlbi_vale1 \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Vae1 | Op::Vale1 => TlbiScope::VaAsid {' \
+    'Op::Vae1 => TlbiScope::VaAsid {' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6c_a64_classify_tlbi_vaae1 \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Vaae1 | Op::Vaale1 => TlbiScope::VaAllAsid {' \
+    'Op::Vaale1 => TlbiScope::VaAllAsid {' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6c2_a64_classify_tlbi_vaale1 \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Vaae1 | Op::Vaale1 => TlbiScope::VaAllAsid {' \
+    'Op::Vaae1 => TlbiScope::VaAllAsid {' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6d_a64_classify_tlbi_broadcast_va_asid \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => TlbiScope::VaAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: true,
+        },' \
+    'Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => TlbiScope::VaAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: false,
+        },' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6e_a64_classify_tlbi_broadcast_va_all_asid \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => TlbiScope::VaAllAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            broadcast: true,
+        },' \
+    'Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => TlbiScope::VaAllAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            broadcast: false,
+        },' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6f_a64_classify_tlbi_broadcast_aside1 \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'Op::Aside1is | Op::Aside1os => TlbiScope::Asid {
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: true,
+        },' \
+    'Op::Aside1is | Op::Aside1os => TlbiScope::Asid {
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: false,
+        },' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6g_a64_record_broadcast_tlbi_generation \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'let prev_tlb_gen = memory.inner.tlb_generation();
+    memory.inner.record_tlbi();
+    let new_tlb_gen = memory.inner.tlb_generation();' \
+    'let prev_tlb_gen = memory.inner.tlb_generation();
+    let new_tlb_gen = memory.inner.tlb_generation();' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
+
+expect_red M6h_a64_record_broadcast_tlbi_fail_closed \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'let sole_bump = prev_tlb_gen != 0 && new_tlb_gen == prev_tlb_gen.wrapping_add(1);' \
+    'let sole_bump = prev_tlb_gen != 0 && new_tlb_gen != 0;' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib tlbi_last_level_all_asid_and_broadcast_variants_invalidate_and_bump_sibling_generation
 
 expect_red M8_a64_narrow_tlbi_chain_invalidate \
     crates/carrick-softcpu-aarch64/src/dispatch.rs \
@@ -195,11 +287,46 @@ if [[ "$arch" == "x86_64" ]]; then
         '12,' \
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction
 
+    expect_red M3b_x86_1gib_leaf_shift \
+        crates/carrick-softcpu-x86/src/mmu.rs \
+        'if leaf_size_bytes >= (1 << 30) {
+        30
+    } else if leaf_size_bytes >= (1 << 21) {' \
+        'if leaf_size_bytes >= (1 << 30) {
+        21
+    } else if leaf_size_bytes >= (1 << 21) {' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer narrow_invlpg_invalidates_1gib_pdpt_code_leaf_from_distant_subpage
+
     expect_red M4_x86_pcid_noflush_zero_flush \
         crates/carrick-softcpu-x86/src/privileged.rs \
         'let no_flush = pcide && (val & (1 << 63)) != 0;' \
         'let no_flush = pcide;' \
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va
+
+    expect_red M4b_x86_cr3_pcide0_pge1_preserve_global \
+        crates/carrick-softcpu-x86/src/privileged.rs \
+        '} else if pge {
+                ctx.flush_tlb_non_global();
+            } else {' \
+        '} else if false && pge {
+                ctx.flush_tlb_non_global();
+            } else {' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer cr3_load_with_pcide0_pge1_flushes_non_global_while_preserving_global
+
+    expect_red M9d_x86_soft_tlb_wraparound_flush_planes \
+        crates/carrick-softmmu/src/tlb.rs \
+        'if self.next_regime_tag <= TLB_MAX_REGIME_TAG {
+            let tag = self.next_regime_tag;
+            self.next_regime_tag += 1;
+            return tag;
+        }
+        self.flush_planes_only();' \
+        'if self.next_regime_tag <= TLB_MAX_REGIME_TAG {
+            let tag = self.next_regime_tag;
+            self.next_regime_tag += 1;
+            return tag;
+        }' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer pcid_6bit_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing
 
     expect_red M5_x86_aliased_smc_code_epoch_sweep \
         crates/carrick-softmmu/src/block_cache.rs \

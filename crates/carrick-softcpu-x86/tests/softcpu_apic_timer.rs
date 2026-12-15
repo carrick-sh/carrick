@@ -68,8 +68,31 @@ impl Perms {
     };
 }
 
+enum Backing {
+    Vec(#[allow(dead_code)] Vec<std::sync::atomic::AtomicU64>),
+    Mmap { ptr: *mut libc::c_void, len: usize },
+}
+
+// SAFETY: `Backing::Mmap` owns an exclusive anonymous mapping whose memory is
+// only accessed via `AtomicU64` words or under `&mut ApicTestMemory`.
+unsafe impl Send for Backing {}
+// SAFETY: shared references only read through `LinearPlacement` / `AtomicU64`.
+unsafe impl Sync for Backing {}
+
+impl Drop for Backing {
+    fn drop(&mut self) {
+        if let Self::Mmap { ptr, len } = *self {
+            // SAFETY: `ptr` and `len` were returned by a successful `libc::mmap`
+            // call in `ApicTestMemory::with_sparse_len`.
+            unsafe {
+                let _ = libc::munmap(ptr, len);
+            }
+        }
+    }
+}
+
 struct ApicTestMemory {
-    _backing: Vec<std::sync::atomic::AtomicU64>,
+    _backing: Backing,
     placement: LinearPlacement,
     extents: ExtentTable,
     code_frames: Vec<carrick_softcpu_x86::AuthenticatedGpa>,
@@ -90,15 +113,54 @@ impl ApicTestMemory {
         Self::with_extent_table_and_len(ExtentTable::new().unwrap(), len)
     }
 
-    fn with_extent_table_and_len(mut extents: ExtentTable, len: usize) -> Self {
+    fn with_sparse_len(len: usize) -> Self {
+        let extents = ExtentTable::new().unwrap();
+        let flags = {
+            #[cfg(target_os = "linux")]
+            {
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS
+            }
+        };
+        // SAFETY: anonymous private mapping for sparse multi-GiB guest physical
+        // test fixtures; released by `Backing::drop`.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                flags,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED, "sparse mmap failed for len={len}");
+        let base = ptr as usize;
+        assert_eq!(base & 4095, 0, "mmap base must be 4 KiB aligned");
+        Self::init_with_backing(extents, Backing::Mmap { ptr, len }, base, len)
+    }
+
+    fn with_extent_table_and_len(extents: ExtentTable, len: usize) -> Self {
         let backing: Vec<std::sync::atomic::AtomicU64> = (0..(len + 4096) / 8)
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect();
         let base = (backing.as_ptr() as usize + 4095) & !4095;
+        Self::init_with_backing(extents, Backing::Vec(backing), base, len)
+    }
+
+    fn init_with_backing(
+        mut extents: ExtentTable,
+        backing: Backing,
+        base: usize,
+        len: usize,
+    ) -> Self {
         assert!(extents.install(ExtentRecord::new(FrameGpa::new(0), len as u64, GEN)));
         extents.set_root_generation(RootGpa::page_aligned(FrameGpa::new(PML4_GPA)).unwrap(), GEN);
         let mmio = MmioHoles::x86_default();
-        // SAFETY: aligned, initialized AtomicU64 allocation remains owned by this fixture.
+        // SAFETY: aligned, initialized backing allocation remains owned by this fixture.
         let placement = unsafe { LinearPlacement::new(base, len as u64, mmio) }.unwrap();
         let mut mem = Self {
             _backing: backing,
@@ -7814,4 +7876,425 @@ fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() 
         run_until_out(&mut machine);
         assert_eq!(machine.context().gpr[reg::R11], expected_tag);
     }
+}
+
+/// Production-entry x86 soft-CPU witness for 1 GiB PDPT leaf invalidation
+/// (`mmu::leaf_shift_from_bytes(1 << 30) == 30`):
+/// warms chained code at `0x4000_1000` inside a 1 GiB PDPT leaf covering
+/// `[0x4000_0000, 0x8000_0000)`, remaps the PDPT entry to `0x8000_0000`, and
+/// executes `INVLPG` on a distant subpage `+0x40_5000` (> 2 MiB away!) so even
+/// a wrong 2 MiB (`21`) shift fails to invalidate.
+#[test]
+fn narrow_invlpg_invalidates_1gib_pdpt_code_leaf_from_distant_subpage() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    const PTE_PS: u64 = 1 << 7;
+    const LOW_CODE_VA: u64 = 0x0000_0000_0001_0000;
+    const LOW_STACK_VA: u64 = 0x0000_0000_0002_0000;
+    const GIB_VA: u64 = 0x0000_0000_4000_0000; // PDPT_LOW entry 1 (1 GiB)
+    const GIB_CODE_VA: u64 = GIB_VA + 0x1000;
+    // +4 MiB + 20 KiB from GIB_CODE_VA: same 1 GiB leaf, DIFFERENT 2 MiB block!
+    const GIB_DISTANT_SUBPAGE_VA: u64 = GIB_VA + 0x40_5000;
+    const GIB_PA_OLD: u64 = 0x4000_0000;
+    const GIB_PA_NEW: u64 = 0x8000_0000;
+    const TAG_1G_OLD: u64 = 0x1600_0000_0000_0001;
+    const TAG_1G_NEW: u64 = 0x1600_0000_0000_0002;
+
+    let make_work = |tag: u64| {
+        let mut w = vec![0x48, 0xb8];
+        w.extend_from_slice(&tag.to_le_bytes());
+        w.extend_from_slice(&[0xeb, 0x00, 0xc3]);
+        w
+    };
+
+    let mut code = vec![0x90u8; 0x40];
+    // +0x00: call GIB_CODE_VA; mov r11, rax; inc rcx; cmp rcx, r8; jne +0x00; out 0x80, al
+    code[0x00] = 0xe8;
+    code[0x01..0x05]
+        .copy_from_slice(&((GIB_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x05)) as u32).to_le_bytes());
+    code[0x05..0x10].copy_from_slice(&[
+        0x49, 0x89, 0xc3, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ]);
+    code[0x10..0x14]
+        .copy_from_slice(&((LOW_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x14)) as u32).to_le_bytes());
+    code[0x14..0x16].copy_from_slice(&[0xe6, 0x80]);
+
+    // +0x20: invlpg [rdi]; call GIB_CODE_VA; mov r12, rax; out 0x80, al
+    code[0x20..0x24].copy_from_slice(&[0x0f, 0x01, 0x3f, 0xe8]);
+    code[0x24..0x28]
+        .copy_from_slice(&((GIB_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x28)) as u32).to_le_bytes());
+    code[0x28..0x2d].copy_from_slice(&[0x49, 0x89, 0xc4, 0xe6, 0x80]);
+
+    let mut mem = ApicTestMemory::with_sparse_len(3 * 1024 * 1024 * 1024);
+    let low_code_frame = mem.map_page(LOW_CODE_VA, Perms::KERNEL_RX);
+    let _low_stack = mem.map_page(LOW_STACK_VA, Perms::KERNEL_RW);
+    mem.write_gpa(low_code_frame.raw(), &code);
+    mem.write_gpa(GIB_PA_OLD + 0x1000, &make_work(TAG_1G_OLD));
+    mem.write_gpa(GIB_PA_NEW + 0x1000, &make_work(TAG_1G_NEW));
+    // PDPT_LOW entry 1 (`0x4000_0000..0x8000_0000`) -> 1 GiB executable leaf.
+    mem.write_u64(PDPT_LOW_GPA + 8, GIB_PA_OLD | PTE_P | PTE_PS);
+
+    let mut machine = SoftMachine::new(mem, Box::new(GuestCpuidView::default())).unwrap();
+    let run_until_out = |machine: &mut SoftMachine<ApicTestMemory>| {
+        for _ in 0..128 {
+            let step = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if matches!(step.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+                return;
+            }
+            if let Some(exit) = step.exit {
+                panic!(
+                    "unexpected exit={exit:?} rip={:#x} cr2={:#x} cr3={:#x}",
+                    machine.context().rip,
+                    machine.context().cr2,
+                    machine.context().cr3
+                );
+            }
+        }
+        panic!("guest did not reach out 0x80 sentinel");
+    };
+
+    // 1. Warm and chain GIB_CODE_VA (TAG_1G_OLD).
+    {
+        let ctx = machine.context_mut();
+        ctx.cr3 = PML4_GPA;
+        enter_cpl0(ctx, LOW_CODE_VA);
+        ctx.gpr[reg::RSP] = LOW_STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 4;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], TAG_1G_OLD);
+    assert!(machine.cpu().chained_block_count() > 0);
+
+    // 2. Remap PDPT 1 GiB leaf -> GIB_PA_NEW without bumping code_epoch, and
+    //    execute INVLPG on distant subpage +0x40_5000 (> 2 MiB away!).
+    let code_epoch_before = machine.context().code_epoch();
+    let tlb_drops_before = machine
+        .cpu()
+        .chain_work()
+        .link_drops_for(LinkDropCause::Tlb);
+    machine
+        .mem_mut()
+        .write_u64(PDPT_LOW_GPA + 8, GIB_PA_NEW | PTE_P | PTE_PS);
+    assert_eq!(machine.context().code_epoch(), code_epoch_before);
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = LOW_CODE_VA + 0x20;
+        ctx.gpr[reg::RDI] = GIB_DISTANT_SUBPAGE_VA;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        TAG_1G_NEW,
+        "narrow INVLPG on distant (+4 MiB) subpage of 1 GiB PDPT leaf must invalidate and execute new code"
+    );
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Tlb)
+            > tlb_drops_before,
+        "1 GiB PDPT leaf distant-subpage INVLPG must record LinkDropCause::Tlb"
+    );
+}
+
+/// Production-entry x86 soft-CPU witness for `MOV CR3` with `CR4.PCIDE == 0 &&
+/// CR4.PGE == 1` (`privileged.rs`): flushes non-global data and code entries
+/// while preserving global (`PTE_G == 1`) translations until explicit `INVLPG`.
+#[test]
+fn cr3_load_with_pcide0_pge1_flushes_non_global_while_preserving_global() {
+    const CR4_PGE: u64 = 1 << 7;
+    const CR4_PCIDE: u64 = 1 << 17;
+    const PTE_G: u64 = 1 << 8;
+    const NG_WORK_VA: u64 = CODE_VA + 0x1000;
+    const GLOBAL_DATA_VA: u64 = CODE_VA + 0x5000;
+    const NG_DATA_VA: u64 = CODE_VA + 0x6000;
+    const GLOBAL_OLD: u64 = 0x1111_2222_3333_4444;
+    const GLOBAL_NEW: u64 = 0x9999_8888_7777_6666;
+    const NG_OLD: u64 = 0xaaaa_0000_0000_0001;
+    const NG_NEW: u64 = 0xbbbb_0000_0000_0002;
+    const WORK_OLD: u64 = 0xcccc_0000_0000_0001;
+    const WORK_NEW: u64 = 0xdddd_0000_0000_0002;
+
+    let make_work = |tag: u64| {
+        let mut w = vec![0x48, 0xb8];
+        w.extend_from_slice(&tag.to_le_bytes());
+        w.extend_from_slice(&[0xeb, 0x00, 0xc3]);
+        w
+    };
+
+    let mut code = vec![0x90u8; 0xa0];
+    // +0x00: mov r11, [rsi]; mov r12, [rdx]; call NG_WORK_VA; mov r13, rax; inc rcx; cmp rcx, r8; jne +0x00; out 0x80, al
+    code[0x00..0x07].copy_from_slice(&[0x4c, 0x8b, 0x1e, 0x4c, 0x8b, 0x22, 0xe8]);
+    code[0x07..0x0b]
+        .copy_from_slice(&((NG_WORK_VA.wrapping_sub(CODE_VA + 0x0b)) as u32).to_le_bytes());
+    code[0x0b..0x16].copy_from_slice(&[
+        0x49, 0x89, 0xc5, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ]);
+    code[0x16..0x1a]
+        .copy_from_slice(&((CODE_VA.wrapping_sub(CODE_VA + 0x1a)) as u32).to_le_bytes());
+    code[0x1a..0x1c].copy_from_slice(&[0xe6, 0x80]);
+
+    // +0x40: mov cr3, r9; mov r11, [rsi]; mov r12, [rdx]; call NG_WORK_VA; mov r13, rax; out 0x80, al
+    code[0x40..0x4b].copy_from_slice(&[
+        0x41, 0x0f, 0x22, 0xd9, 0x4c, 0x8b, 0x1e, 0x4c, 0x8b, 0x22, 0xe8,
+    ]);
+    code[0x4b..0x4f]
+        .copy_from_slice(&((NG_WORK_VA.wrapping_sub(CODE_VA + 0x4f)) as u32).to_le_bytes());
+    code[0x4f..0x54].copy_from_slice(&[0x49, 0x89, 0xc5, 0xe6, 0x80]);
+
+    // +0x80: invlpg [rsi]; mov r11, [rsi]; out 0x80, al
+    code[0x80..0x88].copy_from_slice(&[0x0f, 0x01, 0x3e, 0x4c, 0x8b, 0x1e, 0xe6, 0x80]);
+
+    let mut mem = ApicTestMemory::new();
+    let code_frame = mem.map_page(CODE_VA, Perms::KERNEL_RX);
+    let _stack = mem.map_page(STACK_VA, Perms::KERNEL_RW);
+    let ng_work_old = mem.map_page(NG_WORK_VA, Perms::KERNEL_RX);
+    let ng_work_new = mem.alloc_frame();
+    let global_old = mem.alloc_frame();
+    let global_new = mem.alloc_frame();
+    let ng_data_old = mem.map_page(NG_DATA_VA, Perms::KERNEL_RW);
+    let ng_data_new = mem.alloc_frame();
+
+    // Map GLOBAL_DATA_VA with PTE_G (bit 8) set!
+    let global_idx = ((GLOBAL_DATA_VA >> 12) & 0x1ff) * 8;
+    mem.write_u64(
+        PT_HIGH_GPA + global_idx,
+        global_old.raw() | PTE_P | PTE_W | PTE_NX | PTE_G,
+    );
+    mem.write_gpa(code_frame.raw(), &code);
+    mem.write_gpa(ng_work_old.raw(), &make_work(WORK_OLD));
+    mem.write_gpa(ng_work_new.raw(), &make_work(WORK_NEW));
+    mem.write_u64(global_old.raw(), GLOBAL_OLD);
+    mem.write_u64(global_new.raw(), GLOBAL_NEW);
+    mem.write_u64(ng_data_old.raw(), NG_OLD);
+    mem.write_u64(ng_data_new.raw(), NG_NEW);
+
+    let mut machine = SoftMachine::new(mem, Box::new(GuestCpuidView::default())).unwrap();
+    let run_until_out = |machine: &mut SoftMachine<ApicTestMemory>| {
+        for _ in 0..128 {
+            let step = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if matches!(step.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+                return;
+            }
+            if let Some(exit) = step.exit {
+                panic!("unexpected exit={exit:?} rip={:#x}", machine.context().rip);
+            }
+        }
+        panic!("guest did not reach out 0x80 sentinel");
+    };
+
+    // 1. Warm GLOBAL_DATA_VA, NG_DATA_VA, and NG_WORK_VA under CR4.PCIDE=0, CR4.PGE=1.
+    {
+        let ctx = machine.context_mut();
+        ctx.cr3 = PML4_GPA;
+        ctx.cr4 = (ctx.cr4 & !CR4_PCIDE) | CR4_PGE;
+        enter_cpl0(ctx, CODE_VA);
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RSI] = GLOBAL_DATA_VA;
+        ctx.gpr[reg::RDX] = NG_DATA_VA;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 4;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], GLOBAL_OLD);
+    assert_eq!(machine.context().gpr[reg::R12], NG_OLD);
+    assert_eq!(machine.context().gpr[reg::R13], WORK_OLD);
+
+    // 2. Remap ALL THREE PTEs (global data, non-global data, non-global code) without
+    //    bumping code_epoch, then execute guest `MOV CR3, r9` (PCIDE=0, PGE=1).
+    let code_epoch_before = machine.context().code_epoch();
+    machine.mem_mut().write_u64(
+        PT_HIGH_GPA + global_idx,
+        global_new.raw() | PTE_P | PTE_W | PTE_NX | PTE_G,
+    );
+    machine
+        .mem_mut()
+        .map_va_to_frame(NG_DATA_VA, ng_data_new, Perms::KERNEL_RW);
+    machine
+        .mem_mut()
+        .map_va_to_frame(NG_WORK_VA, ng_work_new, Perms::KERNEL_RX);
+    assert_eq!(machine.context().code_epoch(), code_epoch_before);
+
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x40;
+        ctx.gpr[reg::R9] = PML4_GPA;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        GLOBAL_OLD,
+        "MOV CR3 with PCIDE=0, PGE=1 must preserve global (PTE_G=1) translations in SoftTlb"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        NG_NEW,
+        "MOV CR3 with PCIDE=0, PGE=1 must flush non-global data translations"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R13],
+        WORK_NEW,
+        "MOV CR3 with PCIDE=0, PGE=1 must flush non-global code translations and links"
+    );
+
+    // 3. Explicit `INVLPG [GLOBAL_DATA_VA]` evicts the preserved global entry.
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x80;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        GLOBAL_NEW,
+        "INVLPG must evict the previously preserved global translation"
+    );
+}
+
+/// Production-entry x86 soft-CPU witness for `SoftTlb::alloc_regime_tag` 6-bit
+/// tag wraparound (`flush_planes_only()`): populates distinct direct-mapped
+/// data slots under boot tag 0 and PCIDs 1..=3, cycles guest `MOV CR3`
+/// (`PCIDE=1, NOFLUSH=1`) across PCIDs 4..=62, and verifies that PCID 63
+/// (assigned recycled tag 3 after wraparound) reads its own fresh mapping
+/// rather than aliasing PCID 3's stale TLB entry.
+#[test]
+fn pcid_6bit_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing() {
+    struct PcidCpuid(GuestCpuidView);
+    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+            let mut out = self.0.cpuid(leaf, subleaf);
+            if leaf == 1 {
+                out.ecx |= 1 << 17; // PCID
+            }
+            out
+        }
+        fn max_phy_addr(&self) -> u8 {
+            self.0.max_phy_addr()
+        }
+        fn tsc_hz(&self) -> u64 {
+            self.0.tsc_hz()
+        }
+        fn apic_id(&self) -> u8 {
+            self.0.apic_id()
+        }
+    }
+
+    const CR4_PCIDE: u64 = 1 << 17;
+    const CR3_NOFLUSH: u64 = 1 << 63;
+    const VAS: [u64; 4] = [
+        0xffff_8000_0005_0000,
+        0xffff_8000_0006_0000,
+        0xffff_8000_0007_0000,
+        0xffff_8000_0008_0000,
+    ];
+    const STALE_VALS: [u64; 4] = [
+        0x1000_0000_dead_0000,
+        0x2000_0000_dead_0001,
+        0x3000_0000_dead_0002,
+        0x4000_0000_dead_0003,
+    ];
+    const FRESH_63_VAL: u64 = 0x6363_6363_cafe_babe;
+
+    let mut code = vec![0x90u8; 0x30];
+    // +0x00: mov r11, [rsi]; out 0x80, al
+    code[0x00..0x05].copy_from_slice(&[0x4c, 0x8b, 0x1e, 0xe6, 0x80]);
+    // +0x10: mov cr3, r9; mov r11, [rsi]; out 0x80, al
+    code[0x10..0x19].copy_from_slice(&[0x41, 0x0f, 0x22, 0xd9, 0x4c, 0x8b, 0x1e, 0xe6, 0x80]);
+    // +0x20: mov cr3, r9; out 0x80, al
+    code[0x20..0x26].copy_from_slice(&[0x41, 0x0f, 0x22, 0xd9, 0xe6, 0x80]);
+
+    let mut mem = ApicTestMemory::new();
+    let code_frame = mem.map_page(CODE_VA, Perms::KERNEL_RX);
+    let _stack = mem.map_page(STACK_VA, Perms::KERNEL_RW);
+    mem.write_gpa(code_frame.raw(), &code);
+    for (i, &va) in VAS.iter().enumerate() {
+        let f = mem.map_page(va, Perms::KERNEL_RW);
+        mem.write_u64(f.raw(), STALE_VALS[i]);
+    }
+    let fresh_frame_63 = mem.alloc_frame();
+    mem.write_u64(fresh_frame_63.raw(), FRESH_63_VAL);
+
+    // Alternate root for PCID 63 sharing CODE_VA but mapping VAS[3] -> fresh_frame_63.
+    let dummy_work = mem.alloc_frame();
+    let pml4_63 = install_alt_root_sharing_code_va(&mut mem, code_frame, dummy_work);
+    let pdpt_63 = mem.read_u64(pml4_63.raw() + 256 * 8) & SOFT_TLB_PAGE_MASK;
+    let pd_63 = mem.read_u64(pdpt_63) & SOFT_TLB_PAGE_MASK;
+    let pt_63 = mem.read_u64(pd_63) & SOFT_TLB_PAGE_MASK;
+    let va3_idx = ((VAS[3] >> 12) & 0x1ff) * 8;
+    mem.write_u64(
+        pt_63 + va3_idx,
+        fresh_frame_63.raw() | PTE_P | PTE_W | PTE_NX,
+    );
+
+    let mut machine =
+        SoftMachine::new(mem, Box::new(PcidCpuid(GuestCpuidView::default()))).unwrap();
+    let run_until_out = |machine: &mut SoftMachine<ApicTestMemory>| {
+        for _ in 0..64 {
+            let step = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if matches!(step.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+                return;
+            }
+            if let Some(exit) = step.exit {
+                panic!("unexpected exit={exit:?} rip={:#x}", machine.context().rip);
+            }
+        }
+        panic!("guest did not reach out 0x80 sentinel");
+    };
+
+    // 1. Populate boot tag 0 (VAS[0]) and tags 1..=3 (VAS[1..=3]).
+    {
+        let ctx = machine.context_mut();
+        ctx.cr3 = PML4_GPA;
+        ctx.cr4 |= CR4_PCIDE;
+        enter_cpl0(ctx, CODE_VA);
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RSI] = VAS[0];
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], STALE_VALS[0]);
+
+    for pcid in 1usize..=3 {
+        {
+            let ctx = machine.context_mut();
+            ctx.rip = CODE_VA + 0x10;
+            ctx.gpr[reg::R9] = CR3_NOFLUSH | PML4_GPA | (pcid as u64);
+            ctx.gpr[reg::RSI] = VAS[pcid];
+        }
+        run_until_out(&mut machine);
+        assert_eq!(machine.context().gpr[reg::R11], STALE_VALS[pcid]);
+    }
+
+    // 2. Cycle guest MOV CR3 (NOFLUSH=1) through PCIDs 4..=62 without touching VAS[0..=3].
+    for pcid in 4u64..=62 {
+        {
+            let ctx = machine.context_mut();
+            ctx.rip = CODE_VA + 0x20;
+            ctx.gpr[reg::R9] = CR3_NOFLUSH | PML4_GPA | pcid;
+        }
+        run_until_out(&mut machine);
+    }
+
+    // 3. Switch to PCID 63 (triggers 6-bit tag wraparound, repacks PCIDs 60..=62 to
+    //    tags 0..=2, assigns recycled tag 3 to PCID 63) and read VAS[3].
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x10;
+        ctx.gpr[reg::R9] = CR3_NOFLUSH | pml4_63.raw() | 63;
+        ctx.gpr[reg::RSI] = VAS[3];
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        FRESH_63_VAL,
+        "PCID 63 (recycled tag 3 after 6-bit wraparound) must read fresh mapping, never alias stale PCID 3 entry"
+    );
 }

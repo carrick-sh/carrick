@@ -2078,6 +2078,103 @@ mod layout_pin_tests {
     }
 
     #[test]
+    fn soft_tlb_tag_wraparound_flushes_planes_and_prevents_recycled_tag_aliasing() {
+        let mut tlb = SoftTlb::new();
+        let mode = CpuAccessMode::ring3();
+        // Distinct direct-mapped VA slots so entries tagged 0..=3 survive in
+        // the planes untouched until 6-bit regime tag wraparound at PCID 63.
+        let vas = [
+            GuestVa::new(0x0000_0000_0010_0000),
+            GuestVa::new(0x0000_0000_0011_0000),
+            GuestVa::new(0x0000_0000_0012_0000),
+            GuestVa::new(0x0000_0000_0013_0000),
+        ];
+        let stale_hosts = [
+            HostVa::from_ptr(0x1100_0000usize as *const u8),
+            HostVa::from_ptr(0x2200_0000usize as *const u8),
+            HostVa::from_ptr(0x3300_0000usize as *const u8),
+            HostVa::from_ptr(0x4400_0000usize as *const u8),
+        ];
+        let key_for = |pcid: u16| SoftTlbRegimeKey {
+            root_gpa: (u64::from(pcid) + 1) * 0x1000,
+            pcid,
+        };
+
+        // Populate boot tag 0 (va[0]) and tags 1..=3 (va[1..=3]) across all 3 planes.
+        for access in [Access::Read, Access::Write, Access::Execute] {
+            tlb.fill_plane_with_leaf_info(
+                access,
+                vas[0],
+                mode,
+                stale_hosts[0],
+                PAGE_SIZE_4K,
+                false,
+            );
+        }
+        for tag in 1usize..=3 {
+            let out = tlb.select_regime(key_for(tag as u16), true, false);
+            assert_eq!(out.tag, tag as u8);
+            for access in [Access::Read, Access::Write, Access::Execute] {
+                tlb.fill_plane_with_leaf_info(
+                    access,
+                    vas[tag],
+                    mode,
+                    stale_hosts[tag],
+                    PAGE_SIZE_4K,
+                    false,
+                );
+            }
+        }
+
+        // Advance regime tags 4..=62 without touching vas[0..=3] so stale tags
+        // 0..=3 remain resident in the direct-mapped planes up to wraparound.
+        for pcid in 4u16..=62 {
+            let out = tlb.select_regime(key_for(pcid), true, false);
+            assert_eq!(out.tag, pcid as u8);
+        }
+
+        // PCID 63 exhausts 6-bit tags (> 62): `alloc_regime_tag` must call
+        // `flush_planes_only()`, repack surviving PCIDs 60..=62 to tags 0..=2,
+        // and assign recycled tag 3 to PCID 63 without aliasing `stale_hosts[3]`.
+        let out63 = tlb.select_regime(key_for(63), true, false);
+        assert_eq!(out63.tag, 3);
+        for access in [Access::Read, Access::Write, Access::Execute] {
+            assert_eq!(
+                tlb.probe_readonly(vas[3], 8, access, mode),
+                None,
+                "PCID 63 (recycled tag 3) must not alias stale PCID 3 entry on {access:?}"
+            );
+        }
+
+        // Surviving pooled PCIDs 60..=62 (repacked to tags 0..=2) must likewise
+        // never alias stale entries that previously carried tags 0..=2!
+        for pcid in 60u16..=62 {
+            let out = tlb.select_regime(key_for(pcid), true, false);
+            assert!(out.hit, "PCID {pcid} must still be pooled after wraparound");
+            let recycled = usize::from(out.tag);
+            assert!(recycled < 3);
+            for access in [Access::Read, Access::Write, Access::Execute] {
+                assert_eq!(
+                    tlb.probe_readonly(vas[recycled], 8, access, mode),
+                    None,
+                    "repacked PCID {pcid} (recycled tag {recycled}) must not alias stale entry on {access:?}"
+                );
+            }
+        }
+
+        // Post-wraparound fills under recycled tag 3 work normally.
+        let fresh_host = HostVa::from_ptr(0x9900_0000usize as *const u8);
+        let back63 = tlb.select_regime(key_for(63), true, false);
+        assert!(back63.hit);
+        assert_eq!(back63.tag, 3);
+        tlb.fill_plane_with_leaf_info(Access::Read, vas[3], mode, fresh_host, PAGE_SIZE_4K, false);
+        assert_eq!(
+            tlb.probe_readonly(vas[3], 8, Access::Read, mode),
+            Some(fresh_host.raw())
+        );
+    }
+
+    #[test]
     fn soft_tlb_narrow_evict_va_queues_pages_and_overflows_fail_closed() {
         let mut tlb = SoftTlb::new();
         let g0 = tlb.global_flush_generation();
