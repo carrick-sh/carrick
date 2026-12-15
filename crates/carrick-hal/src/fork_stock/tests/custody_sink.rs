@@ -1135,3 +1135,137 @@ fn owner_keyed_paths_answer_only_the_exact_child_on<T: ChildAddressTags>(mut f: 
     assert_eq!(released, [(1, owner, CustodyRetirement::Teardown)]);
     assert_eq!(leaked, Vec::<u8>::new());
 }
+
+/// Whether `set_carrier` refuses while only `keep` of the stock's
+/// carrier-keyed maps holds anything: every other one is set aside for the
+/// call and put back after it, with the carrier, so the stock ends as it
+/// began.
+fn refuses_with_only<T: ChildAddressTags, C>(stock: &mut ForkStock<T, C>, keep: &str) -> bool {
+    let carrier = stock.carrier;
+    let pending = (keep != "pending").then(|| core::mem::take(&mut stock.pending));
+    let lent = (keep != "lent").then(|| core::mem::take(&mut stock.lent_lifecycles));
+    let children = (keep != "children").then(|| core::mem::take(&mut stock.children));
+    let roots = (keep != "roots").then(|| core::mem::take(&mut stock.roots));
+    let execs = (keep != "exec").then(|| core::mem::take(&mut stock.exec_predecessors));
+    let tables = (keep != "tables").then(|| core::mem::take(&mut stock.committed_tables));
+    let descriptors =
+        (keep != "descriptors").then(|| core::mem::take(&mut stock.pending_descriptor_tables));
+    let cows = (keep != "cows").then(|| core::mem::take(&mut stock.pending_cow_tables));
+    let quarantine = (keep != "quarantine").then(|| core::mem::take(&mut stock.quarantine));
+    let successors =
+        (keep != "successors").then(|| core::mem::take(&mut stock.reserved_successor_tables));
+    let refused = stock.set_carrier(OTHER_CARRIER) == Err(ForkStockServiceError::CustodyHeld)
+        && stock.carrier == carrier;
+    stock.carrier = carrier;
+    if let Some(v) = pending {
+        stock.pending = v;
+    }
+    if let Some(v) = lent {
+        stock.lent_lifecycles = v;
+    }
+    if let Some(v) = children {
+        stock.children = v;
+    }
+    if let Some(v) = roots {
+        stock.roots = v;
+    }
+    if let Some(v) = execs {
+        stock.exec_predecessors = v;
+    }
+    if let Some(v) = tables {
+        stock.committed_tables = v;
+    }
+    if let Some(v) = descriptors {
+        stock.pending_descriptor_tables = v;
+    }
+    if let Some(v) = cows {
+        stock.pending_cow_tables = v;
+    }
+    if let Some(v) = quarantine {
+        stock.quarantine = v;
+    }
+    if let Some(v) = successors {
+        stock.reserved_successor_tables = v;
+    }
+    refused
+}
+
+/// The three carrier-keyed maps that only ever exist beside another one,
+/// each built through the production entries and then left alone for the
+/// call: a committed child's row, an owed exec predecessor, and a child's
+/// pending descriptor tables. Each alone refuses a new carrier (#4137
+/// round 2, one witness per `set_carrier` arm).
+#[test]
+fn a_child_an_exec_predecessor_or_descriptor_tables_alone_refuse_a_new_carrier() {
+    on_both_isas!(a_child_an_exec_predecessor_or_descriptor_tables_alone_refuse_a_new_carrier_on);
+}
+
+fn a_child_an_exec_predecessor_or_descriptor_tables_alone_refuse_a_new_carrier_on<
+    T: ChildAddressTags,
+>(
+    mut f: Fixture<T>,
+) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+    let live = child_of(granted, 43);
+    assert!(!f.stock.children.is_empty(), "the commit left no child row");
+    assert!(
+        refuses_with_only(&mut f.stock, "children"),
+        "a committed child alone let the stock take a new carrier"
+    );
+
+    let reservation = f
+        .stock
+        .reserve_native_descriptor_tables(
+            &mut NoTableLedger,
+            completion.child,
+            live.context.root,
+            1,
+        )
+        .unwrap();
+    let txn = backing_txn(
+        completion.child,
+        live.context.root,
+        1,
+        reservation.descriptor_tables(),
+    );
+    f.stock
+        .track_native_descriptor_tables(&mut NoTableLedger, reservation, txn)
+        .unwrap();
+    assert!(
+        !f.stock.pending_descriptor_tables.is_empty(),
+        "the tracked submission left no pending descriptor tables"
+    );
+    assert!(
+        refuses_with_only(&mut f.stock, "descriptors"),
+        "pending descriptor tables alone let the stock take a new carrier"
+    );
+    f.stock
+        .cancel_submitted_native_descriptor_tables(
+            &mut NoTableLedger,
+            completion.child,
+            live.context.root,
+            NonZeroU64::MIN,
+        )
+        .unwrap();
+
+    let lease = f.lease(2);
+    let receipt = f
+        .stock
+        .replace_child_for_exec(live, successor(310), page(0x90_0000), lease)
+        .map_err(|(error, _)| error)
+        .unwrap();
+    assert!(
+        !f.stock.exec_predecessors.is_empty(),
+        "the exec left no predecessor owed"
+    );
+    assert!(
+        refuses_with_only(&mut f.stock, "exec"),
+        "an owed exec predecessor alone let the stock take a new carrier"
+    );
+    let mut sink = f.sink();
+    f.settle_predecessor(receipt, true, &mut sink).unwrap();
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
