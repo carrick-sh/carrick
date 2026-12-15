@@ -286,6 +286,21 @@ fn soft_unmap_refuses_to_cut_part_of_a_pinned_multi_page_span_and_changes_nothin
         retained.mapping.host.as_ptr() as usize
     );
 
+    // A pin inside a window another pin holds takes that window whole:
+    // a pinned window is never split.
+    let inner = stage2
+        .pin_frame(PINNED + 0x2000, 1)
+        .unwrap()
+        .expect("pin a page inside the pinned span");
+    assert_eq!(
+        (inner.record.ipa, inner.record.len),
+        (PINNED + 0x1000, 2 * GUEST_PAGE_BYTES as usize),
+        "a pinned span was split by a second pin"
+    );
+    stage2
+        .release_frame_pin(inner.pin)
+        .expect("release the inner pin");
+
     assert!(
         stage2
             .unmap_stage2_range(PINNED + 0x1000, GUEST_PAGE_BYTES)
