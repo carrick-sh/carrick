@@ -301,8 +301,6 @@ impl Drop for El1ApertureScope {
 const SOFT_ZONE_SLOT: SlotId = SlotId::new(0);
 /// The zone driver identity of the soft carrier's only executor.
 const SOFT_ZONE_DRIVER: ZoneSlotDriver = ZoneSlotDriver::new(NonZeroU64::MIN);
-/// The root's process ASID (ASID 0 is the carrier maintenance root's).
-const SOFT_ROOT_ASID: u16 = 1;
 
 /// The soft carrier's in-guest zone for one run, set up the way an HVF
 /// executor sets up its first load: the guest scheduler on, the slot kicker
@@ -317,7 +315,7 @@ pub struct SoftZone {
     registry: Arc<dyn VcpuRegistry>,
     tid: carrick_hal::ThreadId,
     mm: carrick_kernel::kernel::MmId,
-    /// The root address space's `TTBR0_EL1` (stage-1 root GPA + `SOFT_ROOT_ASID`),
+    /// The root address space's `TTBR0_EL1` (stage-1 root GPA + the root's ASID),
     /// retained so host first-touch fault supply can edit the root page tables
     /// even when EL1 left the idle vCPU on the maintenance root.
     lease_ttbr0: u64,
@@ -372,7 +370,7 @@ impl SoftZone {
         SOFT_ZONE_SLOT
     }
 
-    /// The root process's `TTBR0_EL1` value (stage-1 base GPA + `SOFT_ROOT_ASID`).
+    /// The root process's `TTBR0_EL1` value (stage-1 base GPA + the root's ASID).
     pub const fn root_ttbr0(&self) -> u64 {
         self.lease_ttbr0
     }
@@ -388,9 +386,20 @@ impl SoftZone {
         X::Error: core::fmt::Debug,
     {
         // The root runs under its own ASID, so EL1 can switch this vCPU
-        // between the root's space and the maintenance root.
+        // between the root's space and the maintenance root (ASID 0). It
+        // comes from the carrier's one allocator, which the fork stock hands
+        // every child's ASID from, so no child ever shares the root's.
+        let root_asid = {
+            use carrick_aarch64::Aarch64Vmm as _;
+            engine
+                .vm()
+                .carrier_asid_allocator()
+                .ok_or_else(|| "the soft carrier has no ASID allocator".to_owned())?
+                .allocate()
+                .map_err(|e| format!("allocate the soft root's ASID: {e:?}"))?
+        };
         engine
-            .configure_process_asid(SOFT_ROOT_ASID)
+            .configure_process_asid(root_asid.raw())
             .map_err(|e| format!("configure the soft root's ASID: {e}"))?;
         let lease_ttbr0 = engine
             .vcpu()
@@ -2026,6 +2035,23 @@ where
     engine
         .vm_mut()
         .set_frame_cow_authority(dispatcher.single_carrier_first_touch_authority());
+    // The carrier's native fork stock, installed once before the guest runs
+    // through the same hook HVF's runtime drives (#4102 L6a-2): its table
+    // arenas are the first stage-1 table pool slots, and its frames are
+    // accounted in this carrier kernel's physical inventory.
+    {
+        use carrick_aarch64::Aarch64Vmm as _;
+        let tables =
+            crate::facade::SoftForkTables::first_pool_slots(engine.vm().native_fork_table_arenas())
+                .map_err(|e| carrier_failed(format!("soft fork-stock tables: {e}")))?;
+        engine
+            .vm()
+            .install_native_fork_stock(carrick_hal::fork_stock::NativeForkStockResources {
+                tables,
+                inventory: root_ctx.kernel().physical_frame_inventory(),
+            })
+            .map_err(|e| carrier_failed(format!("install the soft fork stock: {e}")))?;
+    }
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)
         .map_err(|e| carrier_failed(format!("stamp identity page: {e}")))?;
@@ -2809,6 +2835,163 @@ mod tests {
         fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
             Ok(Self)
         }
+    }
+
+    /// Boot one soft root through the production entry, serialized with
+    /// every other soft root boot in this binary (one carrier lease).
+    fn boot_fork_stock_witness(
+        path: &str,
+    ) -> (
+        std::sync::MutexGuard<'static, ()>,
+        SoftSeatCarrier<BootOnlySoftExecutor>,
+    ) {
+        let guard = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elf = minimal_soft_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, path);
+        let carrier = boot_soft_root(&config, BootOnlySoftExecutor)
+            .expect("boot soft root")
+            .into_carrier();
+        (guard, carrier)
+    }
+
+    fn fork_pool_slot(index: u64) -> carrick_guest_arch::RootGpa {
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+                + index * carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE,
+        ))
+        .expect("a pool slot is page aligned")
+    }
+
+    /// #4102 L6a-2 PR 2 part 2a: the production soft boot installs the
+    /// carrier's one native fork stock before the guest runs. Every stocked
+    /// table page lies in the first stage-1 pool slots and resolves, clean,
+    /// through the soft frame venue; every lifecycle record resolves to a
+    /// retained window inside the EL1 dynamic metadata aperture.
+    #[test]
+    fn soft_boot_installs_one_native_fork_stock_that_its_frame_venue_resolves() {
+        use carrick_hal::fork_stock::frame_venue::{lifecycle_window, tables_clean};
+        let (_guard, carrier) = boot_fork_stock_witness("/soft-fork-stock");
+        let engine = carrier.engine.as_ref().expect("booted engine");
+        let arenas = carrick_aarch64::Aarch64Vmm::native_fork_table_arenas(engine.vm());
+        assert_eq!(arenas, 8);
+        let pool = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let arena = carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE;
+        engine.vm().with_fork_stock(|stock, stage2| {
+            let tables = stock.table_stock();
+            assert_eq!(
+                tables.len(),
+                arenas * (arena / 4096) as usize,
+                "the booted carrier stocked no table, or not every arena's"
+            );
+            assert!(
+                tables.iter().all(|page| {
+                    let raw = page.address().raw();
+                    raw >= pool && raw < pool + arenas as u64 * arena
+                }),
+                "a stocked table page lies outside the first pool slots"
+            );
+            // SAFETY: the stock's own table frames, in arena windows the
+            // stage 2 (borrowed for this read) keeps installed read-write;
+            // no guest runs on this booted carrier, so nothing writes them.
+            assert!(
+                unsafe { tables_clean(stage2, tables) },
+                "a stocked table page does not resolve through the soft venue, or is dirty"
+            );
+            let lifecycles = stock.lifecycle_stock();
+            assert_eq!(
+                lifecycles.len(),
+                carrick_el1_abi::EL1_DYNAMIC_METADATA_EXTENT_SIZE
+                    / carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE as usize,
+                "the booted carrier stocked no lifecycle record, or not one extent's"
+            );
+            assert!(
+                lifecycles
+                    .iter()
+                    // SAFETY: the stock's own lifecycle records in its
+                    // retained read-write extent; the window is dropped at
+                    // once, unread.
+                    .all(|life| unsafe { lifecycle_window(stage2, *life) }.is_some()),
+                "a stocked lifecycle record has no retained window in the aperture"
+            );
+        });
+    }
+
+    /// The root's ASID is the carrier allocator's, the allocator the fork
+    /// stock hands every child's ASID from: the next ASID it hands out is
+    /// not the root's.
+    #[test]
+    fn soft_root_asid_comes_from_the_allocator_that_hands_out_child_asids() {
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-root-asid");
+        carrier.start_zone().expect("start the root's zone");
+        let root_asid = carrier.zone.as_ref().expect("the root's zone").root_ttbr0() >> 48;
+        assert_ne!(root_asid, 0, "the root runs on the maintenance root's ASID");
+        let engine = carrier.engine.as_ref().expect("booted engine");
+        let child = carrick_aarch64::Aarch64Vmm::carrier_asid_allocator(engine.vm())
+            .expect("the soft carrier's ASID allocator")
+            .allocate()
+            .expect("a child's ASID");
+        assert_ne!(
+            u64::from(child.raw()),
+            root_asid,
+            "the carrier allocator handed a child the root's ASID"
+        );
+    }
+
+    /// The install hook on the booted carrier: an identical install is a
+    /// no-op, and an install of other arenas is refused with the stock and
+    /// the stage 2 unchanged.
+    #[test]
+    fn soft_fork_stock_hook_keeps_an_identical_install_and_refuses_another() {
+        use carrick_aarch64::Aarch64Vmm as _;
+        use carrick_hal::fork_stock::NativeForkStockResources;
+        let (_guard, carrier) = boot_fork_stock_witness("/soft-fork-stock-hook");
+        let engine = carrier.engine.as_ref().expect("booted engine");
+        let inventory = carrier
+            .kernel
+            .as_ref()
+            .expect("booted kernel")
+            .physical_frame_inventory();
+        let stocked = || {
+            engine
+                .vm()
+                .with_fork_stock(|stock, _| stock.table_stock().to_vec())
+        };
+        let before = stocked();
+
+        engine
+            .vm()
+            .install_native_fork_stock(NativeForkStockResources {
+                tables: crate::facade::SoftForkTables::first_pool_slots(
+                    engine.vm().native_fork_table_arenas(),
+                )
+                .expect("the boot's arenas"),
+                inventory: Arc::clone(&inventory),
+            })
+            .expect("an identical install is a no-op");
+        assert_eq!(stocked(), before, "an identical install changed the stock");
+
+        let foreign = fork_pool_slot(100);
+        let refused = engine
+            .vm()
+            .install_native_fork_stock(NativeForkStockResources {
+                tables: crate::facade::SoftForkTables::from_arenas(vec![foreign]),
+                inventory,
+            });
+        let Err(carrick_hal::TrapError::Hypervisor(message)) = refused else {
+            panic!("an install of other arenas answered {refused:?}");
+        };
+        assert!(
+            message.contains("already installed"),
+            "the refusal was not the installed stock's: {message}"
+        );
+        assert_eq!(stocked(), before, "a refused install changed the stock");
+        assert!(
+            carrick_hal::GuestVmBackend::host_ptr(engine.backend(), foreign.address().raw(), 4096)
+                .is_none(),
+            "a refused install mapped its arena"
+        );
     }
 
     /// #3833: the production soft A64 carrier (`boot_soft_root` ->
