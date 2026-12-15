@@ -8,12 +8,14 @@ use crate::handler::{
     self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRunMemory, MemoryFault,
     Outcome,
 };
-use crate::mmu::{self, AccessClass, PermissionMode, Stage1Error, Stage1Registers};
+use crate::mmu::{
+    self, AccessClass, PermissionMode, Stage1Error, Stage1MemoryType, Stage1Registers,
+};
 use crate::state::{CpuState, ExceptionLevel, ProgramCounter, VirtualAddress};
 use crate::translate::{
-    BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InstructionClass,
-    Terminator, TranslateError, TranslatedBlock, emit_block_for_run, is_inline_memory_op,
-    split_block_for_run,
+    BlockExit, BlockLimits, CODE_PAGE_BYTES, ExitReason, GuestInstruction, InlineAccessPolicy,
+    InstructionClass, Terminator, TranslateError, TranslatedBlock, emit_block_for_run,
+    is_inline_memory_op, split_block_for_run,
 };
 use alloc::{sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
@@ -875,7 +877,7 @@ struct DispatchState<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
     memory_exits: MemoryExitCensus,
-    tlb: PhysicalTlb<Stage1Registers, PermissionMode>,
+    tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType>,
     tlb_epoch: Option<(ExtentTableId, u64)>,
     /// Shared chain-lifecycle state machine (`carrick-softmmu`) governing
     /// persistent `TargetTable` links across quanta and clean provider exits.
@@ -1358,7 +1360,7 @@ struct MeasuredMemory<'a, 'b, 'run> {
     walks: u64,
     retain_stage1: bool,
     inline_memory: bool,
-    tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode>,
+    tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType>,
     code_writes: Option<Vec<FrameGpa>>,
     code_write_failed: bool,
 }
@@ -1457,31 +1459,38 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         result
     }
 
-    fn translate_stage1(
+    fn translate_stage1_with_type(
         &mut self,
         cpu: &CpuState,
         va: GuestVa,
         access: LeafAccess,
         class: AccessClass,
-    ) -> Result<Gpa, Stage1Error> {
+    ) -> Result<(Gpa, Stage1MemoryType), Stage1Error> {
         let mode = PermissionMode::for_access(cpu, access, class);
-        let pa = if self.retain_stage1 {
-            if let Some(pa) = self
-                .tlb
-                .probe(Stage1Registers::for_cpu(cpu), va, access, mode)
+        let (pa, mem_type) = if self.retain_stage1 {
+            if let Some(hit) =
+                self.tlb
+                    .probe_with_attr(Stage1Registers::for_cpu(cpu), va, access, mode)
             {
-                pa
+                hit
             } else {
                 let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
                 let pa = Gpa::from_frame_gpa(leaf.output());
-                self.tlb.fill(va, access, mode, pa);
-                pa
+                let mem_type = Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index());
+                self.tlb.fill_with_attr(va, access, mode, pa, mem_type);
+                (pa, mem_type)
             }
         } else {
             let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
-            Gpa::from_frame_gpa(leaf.output())
+            (
+                Gpa::from_frame_gpa(leaf.output()),
+                Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
+            )
         };
-        if self.inline_memory && class == AccessClass::Ordinary {
+        // Normal-only invariant: Device pages (`MAIR` `attr & 0xf0 == 0`) NEVER
+        // enter `SoftTlbPlane`, so every Device access (including unaligned
+        // loads/stores and `DC ZVA`) takes `handler.rs` and enforces Alignment.
+        if self.inline_memory && class == AccessClass::Ordinary && mem_type.is_normal() {
             let idx = self.sync_inline_regime(cpu);
             let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
             let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));
@@ -1509,7 +1518,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
                 LeafAccess::Execute => {}
             }
         }
-        Ok(pa)
+        Ok((pa, mem_type))
     }
 
     fn record_stage1_walk(&mut self) {
@@ -1871,12 +1880,9 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                         break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0)));
                     };
                     let mut fetched_whole_block = true;
-                    let guest = split_block_for_run(
-                        cpu.pc,
-                        limits,
-                        cpu.pstate.el,
-                        inline_memory && mmu::enabled(cpu),
-                        |pc| {
+                    let inline_policy = InlineAccessPolicy::for_cpu(cpu, inline_memory);
+                    let guest =
+                        split_block_for_run(cpu.pc, limits, cpu.pstate.el, inline_policy, |pc| {
                             let word = if pc == cpu.pc {
                                 Some(first)
                             } else {
@@ -1886,8 +1892,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                             };
                             fetched_whole_block &= word.is_some();
                             word
-                        },
-                    );
+                        });
                     if retain_blocks
                         && fetched_whole_block
                         && memory.inner.code_generation(frame).is_none()
@@ -3659,6 +3664,253 @@ mod tests {
             "soft-a64 DispatchCache L1 must hit >=75% on 1,024 hot blocks (hits={} misses={})",
             steady.hits(),
             steady.misses()
+        );
+    }
+
+    /// #4078 Rank #1a dispatcher/MMU witness:
+    /// - `MeasuredMemory::translate_stage1_with_type` installs ONLY `Normal`
+    ///   pages into `INLINE_READ_TLB` / `INLINE_WRITE_TLB`; `Device` pages
+    ///   (`MAIR` `attr & 0xf0 == 0`) NEVER enter `SoftTlbPlane` even when the
+    ///   stage-2 backing is writable RAM and `PhysicalTlb` caches the walk.
+    /// - Changing `MAIR_EL1` (`Stage1Registers.mair`) immediately invalidates
+    ///   `PhysicalTlb` and flushes both `INLINE_READ_TLB` and `INLINE_WRITE_TLB`.
+    #[test]
+    fn measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change() {
+        use carrick_softmmu::{
+            InlineRamPage, InlineReadPage, InlineWritePage, SoftTlb, SoftTlbEntry,
+        };
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        const PAGE: u64 = CODE_PAGE_BYTES;
+        const TABLES: u64 = 0x10_0000;
+        const NORMAL_VA: u64 = 0x1_0000;
+        const DEVICE_VA: u64 = 0x1_1000;
+        const NORMAL_PA: u64 = 0x6_0000;
+        const DEVICE_PA: u64 = 0x7_0000;
+        const TCR: u64 = 16 | (16 << 16) | (0b10 << 30) | (0b010 << 32) | (1 << 37) | (1 << 38);
+
+        struct SpyStage1Mem {
+            flat: Flat,
+            normal_loan_requests: AtomicU64,
+            device_loan_requests: AtomicU64,
+        }
+
+        struct SpyRunView<'run>(&'run mut SpyStage1Mem);
+
+        impl<'run> InlineRunMemory<'run> for SpyRunView<'run> {
+            fn read(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.flat.read(a, b)
+            }
+            fn write(&mut self, a: VirtualAddress, b: &[u8]) -> Result<(), MemoryFault> {
+                self.0.flat.write(a, b)
+            }
+            fn inline_ram_page_for_run(
+                &self,
+                frame: FrameGpa,
+                _writable: bool,
+            ) -> Option<InlineRamPage<'run>> {
+                match frame.raw() {
+                    NORMAL_PA => {
+                        self.0.normal_loan_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    DEVICE_PA => {
+                        self.0.device_loan_requests.fetch_add(1, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                None
+            }
+        }
+
+        let mut backing = SpyStage1Mem {
+            flat: Flat::default(),
+            normal_loan_requests: AtomicU64::new(0),
+            device_loan_requests: AtomicU64::new(0),
+        };
+        let put_u64 = |flat: &mut Flat, pa: u64, v: u64| {
+            flat.write(VirtualAddress(pa), &v.to_le_bytes()).unwrap();
+        };
+        for t in 0..4 {
+            backing
+                .flat
+                .write(VirtualAddress(TABLES + t * PAGE), &[0u8; PAGE as usize])
+                .unwrap();
+        }
+        put_u64(&mut backing.flat, TABLES, (TABLES + PAGE) | 0b11);
+        put_u64(&mut backing.flat, TABLES + PAGE, (TABLES + 2 * PAGE) | 0b11);
+        put_u64(
+            &mut backing.flat,
+            TABLES + 2 * PAGE,
+            (TABLES + 3 * PAGE) | 0b11,
+        );
+        let l3 = TABLES + 3 * PAGE;
+        // Normal leaf: AttrIndx = 0 (bits 4:2 = 0); Device leaf: AttrIndx = 1 (bits 4:2 = 1).
+        put_u64(
+            &mut backing.flat,
+            l3 + 8 * (NORMAL_VA / PAGE),
+            NORMAL_PA | (1 << 10) | (0b11 << 8) | 0b11,
+        );
+        put_u64(
+            &mut backing.flat,
+            l3 + 8 * (DEVICE_VA / PAGE),
+            DEVICE_PA | (1 << 10) | (1 << 2) | 0b11,
+        );
+
+        let mut cpu = el1();
+        cpu.el1.sctlr = crate::state::Sctlr(1); // M=1, A=0
+        cpu.el1.tcr = crate::state::SystemValue(TCR);
+        cpu.named.ttbr0 = crate::state::SystemValue(TABLES);
+        cpu.el1.mair = crate::state::SystemValue(0x00_ff); // slot 0 = Normal WB, slot 1 = Device
+
+        let ro_buf = [0x11u8; PAGE as usize];
+        let mut rw_buf = [0x22u8; PAGE as usize];
+        let mut bank_storages = [InlineBankStorage::new(), InlineBankStorage::new()];
+        let [el0_bank, el1_bank] = &mut bank_storages;
+        let mut tlb = PhysicalTlb::default();
+        let monitor = ExclusiveMonitor::default();
+        {
+            let mut bank_leases = [el0_bank.lease(false, false), el1_bank.lease(false, false)];
+            let mut view = SpyRunView(&mut backing);
+            let mut mm = MeasuredMemory {
+                inline_banks: &mut bank_leases,
+                inner: &mut view,
+                walks: 0,
+                retain_stage1: true,
+                inline_memory: true,
+                tlb: &mut tlb,
+                code_writes: None,
+                code_write_failed: false,
+            };
+
+            // 1. Normal page requests inline loans for Read and Write.
+            let (pa_r, ty_r) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(NORMAL_VA + 3),
+                    LeafAccess::Read,
+                    AccessClass::Ordinary,
+                )
+                .expect("normal read walk");
+            assert_eq!(
+                (pa_r, ty_r),
+                (Gpa::new(NORMAL_PA + 3), Stage1MemoryType::Normal)
+            );
+            let (pa_w, ty_w) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(NORMAL_VA + 5),
+                    LeafAccess::Write,
+                    AccessClass::Ordinary,
+                )
+                .expect("normal write walk");
+            assert_eq!(
+                (pa_w, ty_w),
+                (Gpa::new(NORMAL_PA + 5), Stage1MemoryType::Normal)
+            );
+            // Populate safe inline read/write entries under the active Normal regime.
+            mm.inline_banks[1]
+                .read
+                .install_read_page_4k(GuestVa::new(NORMAL_VA), InlineReadPage::new(&ro_buf))
+                .expect("install normal read");
+            mm.inline_banks[1]
+                .write
+                .install_write_page_4k(GuestVa::new(NORMAL_VA), InlineWritePage::new(&mut rw_buf))
+                .expect("install normal write");
+
+            // 2. Device page NEVER requests an inline loan on cold walk OR cached PhysicalTlb hit.
+            let walks_before_dev = mm.walks;
+            let (dpa_r, dty_r) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(DEVICE_VA + 3),
+                    LeafAccess::Read,
+                    AccessClass::Ordinary,
+                )
+                .expect("device read walk");
+            assert_eq!(
+                (dpa_r, dty_r),
+                (Gpa::new(DEVICE_PA + 3), Stage1MemoryType::Device)
+            );
+            let (dpa_w, dty_w) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(DEVICE_VA + 5),
+                    LeafAccess::Write,
+                    AccessClass::Ordinary,
+                )
+                .expect("device write walk");
+            assert_eq!(
+                (dpa_w, dty_w),
+                (Gpa::new(DEVICE_PA + 5), Stage1MemoryType::Device)
+            );
+            assert_eq!(mm.walks, walks_before_dev + 2);
+            // Second probe hits PhysicalTlb (zero new walks) and preserves Stage1MemoryType::Device!
+            let (dpa_hit, dty_hit) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(DEVICE_VA + 9),
+                    LeafAccess::Write,
+                    AccessClass::Ordinary,
+                )
+                .expect("device cached hit");
+            assert_eq!(
+                (dpa_hit, dty_hit),
+                (Gpa::new(DEVICE_PA + 9), Stage1MemoryType::Device),
+                "cached PhysicalTlb hit must preserve Stage1MemoryType::Device"
+            );
+            assert_eq!(
+                mm.walks,
+                walks_before_dev + 2,
+                "second Device probe must hit PhysicalTlb while preserving Device attr"
+            );
+
+            // 3. MSR MAIR_EL1 Normal -> Device invalidates PhysicalTlb AND flushes SoftTlbPlane.
+            cpu.el1.mair = crate::state::SystemValue(0x00_00);
+            {
+                let bm = mm.inline_ram(&cpu, true, &monitor);
+                assert_eq!(
+                    bm.read_tlb()
+                        .unwrap()
+                        .entry(SoftTlb::index_for(GuestVa::new(NORMAL_VA))),
+                    SoftTlbEntry::INVALID,
+                    "MSR MAIR_EL1 change must flush stale Normal INLINE_READ_TLB loan"
+                );
+                assert_eq!(
+                    bm.write_tlb()
+                        .unwrap()
+                        .entry(SoftTlb::index_for(GuestVa::new(NORMAL_VA))),
+                    SoftTlbEntry::INVALID,
+                    "MSR MAIR_EL1 change must flush stale Normal INLINE_WRITE_TLB loan"
+                );
+            }
+            let walks_before_remap = mm.walks;
+            let (remap_pa, remap_ty) = mm
+                .translate_stage1_with_type(
+                    &cpu,
+                    GuestVa::new(NORMAL_VA + 3),
+                    LeafAccess::Write,
+                    AccessClass::Ordinary,
+                )
+                .expect("remapped normal->device walk");
+            assert_eq!(
+                (remap_pa, remap_ty),
+                (Gpa::new(NORMAL_PA + 3), Stage1MemoryType::Device)
+            );
+            assert_eq!(
+                mm.walks,
+                walks_before_remap + 1,
+                "MSR MAIR_EL1 must invalidate PhysicalTlb and re-walk"
+            );
+        }
+        assert_eq!(
+            backing.device_loan_requests.load(Ordering::Relaxed),
+            0,
+            "Device page must NEVER request a SoftTlbPlane inline loan"
+        );
+        assert_eq!(
+            backing.normal_loan_requests.load(Ordering::Relaxed),
+            2,
+            "Normal page should request inline loans only while MAIR maps it Normal (2 before remap, 0 after)"
         );
     }
 }

@@ -36,6 +36,13 @@ vm_free = [
   "carrick-softmmu::tlb::layout_pin_tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs (#4078: shared SoftTlbPlane 4 KiB install and refusal bounds)",
   "carrick-softmmu::tlb::layout_pin_tests::inline_leases_enforce_read_write_separation_and_flush_on_drop (#4098: permission-typed InlineReadLease/InlineWriteLease refusal and RAII drop flush)",
   "carrick-softmmu::tlb::layout_pin_tests::forgotten_inline_read_and_write_leases_clear_stale_entries_on_reacquire (#4098: leak-safe acquire flush after core::mem::forget on both read and write planes)",
+  "carrick-softmmu::physical_tlb::tests::physical_tlb_preserves_typed_attr_per_plane_and_invalidates_on_regime_or_mode_change (#4078: shared PhysicalTlb typed stage-1 memory attribute preservation and regime invalidation)",
+  "carrick-softcpu-aarch64::stage1::el0_unaligned_scalar_and_pair_to_device_memory_raise_alignment_with_a_clear (#4078: slow-path Device alignment enforcement on single-page Device and cross-page Normal->Device with SCTLR_EL1.A == 0)",
+  "carrick-softcpu-aarch64::dispatch::tests::measured_memory_refuses_device_inline_loans_and_flushes_on_mair_change (#4078: Normal-only SoftTlbPlane loan gate and MSR MAIR_EL1 flush/invalidation)",
+  "carrick-softcpu-aarch64::translate::inline_pair_tests::inline_access_policy_controls_alignment_and_span_guards_per_instruction_class (#4078: InlineAccessPolicy SCTLR_EL1.A, span_miss for span>1, and unconditional LDAR/STLR alignment)",
+  "carrick-softcpu-aarch64::translate::inline_pair_tests::inline_dc_zva_honours_dze_policy_and_emits_dczid_block_zero (#4078: inline DC ZVA DZP/DZE gating and DCZID_EL0.BS 64-byte zeroing)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split (#4078: arm64 HostBlockRunner production witness for inline unaligned Normal RAM, SCTLR_EL1.A, Device/MAIR, atomics/exclusives, and cross-page atomicity)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code (#4078: arm64 HostBlockRunner production witness for inline DC ZVA BS/DZP and self-modifying code invalidation)",
 ]
 
 [bindings.unresolved]

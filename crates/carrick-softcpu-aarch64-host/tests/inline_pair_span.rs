@@ -2363,8 +2363,11 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
     // --- Part C: Self-modifying code invalidation via DC ZVA ---
     // Sub-case C1 (initially code-tracked) and C2 (warmed in INLINE_WRITE_TLB first,
     // then executed via MarkCodePage, then zeroed by DC ZVA).
+    // Include a same-page data store (`str x1, [x16]`) after MarkCodePage and
+    // before re-chaining `target_fn` so allowing code-tracked pages into
+    // INLINE_WRITE_TLB would cause DC ZVA to silently bypass code invalidation.
     for (target_page, pre_warm_as_data, label) in [
-        (SMC_VA, false, "SMC initially code-tracked"),
+        (SMC_VA, false, "SMC code-tracked with write-warm attempt"),
         (
             SMC2_VA,
             true,
@@ -2372,7 +2375,8 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         ),
     ] {
         let mut memory = make_mem();
-        let target_fn = target_page + 0x40;
+        let target_fn = target_page + 0x80;
+        let scratch_slot = target_page + 0x100;
         // Function at target_fn: `add x4, x4, #1; ret`
         let fn_word0 = 0x9100_0484u32; // add x4, x4, #1
         let fn_word1 = 0xd65f_03c0u32; // ret
@@ -2382,13 +2386,15 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         }
         // Main driver at CODE:
         // If pre_warm_as_data:
-        //   dc zva, x3           (warms target_page into INLINE_WRITE_TLB!)
+        //   dc zva, x3           (warms target_page into INLINE_WRITE_TLB as data!)
         //   str x15, [x14]       (writes `add x4, x4, #1; ret` into target_fn)
         // Common:
         //   blr x14              (call 1 -> MarkCodePage + execute -> x4 == 1)
-        //   blr x14              (call 2 -> chained execution -> x4 == 2)
+        //   str x1, [x16]        (same-page data write attempting to warm INLINE_WRITE_TLB)
+        //   blr x14              (call 2 -> re-compile & link target_fn -> x4 == 2)
+        //   blr x14              (call 3 -> chained hit -> x4 == 3)
         //   dc zva, x3           (zeroes [target_fn..target_fn+64) -> MUST invalidate!)
-        //   blr x14              (call 3 -> MUST fetch 0x0000_0000 -> Undefined!)
+        //   blr x14              (call 4 -> MUST fetch 0x0000_0000 -> Undefined!)
         //   hvc #2
         let mut driver = Vec::new();
         if pre_warm_as_data {
@@ -2396,10 +2402,12 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             driver.push(0xf900_01cf); // str x15, [x14]
         }
         driver.extend([
-            0xd63f_01c0, // blr x14
-            0xd63f_01c0, // blr x14
+            0xd63f_01c0, // blr x14 (call 1)
+            0xf900_0201, // str x1, [x16]
+            0xd63f_01c0, // blr x14 (call 2)
+            0xd63f_01c0, // blr x14 (call 3, chained)
             DC_ZVA_X3,   // dc zva, x3
-            0xd63f_01c0, // blr x14
+            0xd63f_01c0, // blr x14 (call 4 -> must fault Undefined)
             HVC_DONE,
         ]);
         for (idx, w) in driver.into_iter().enumerate() {
@@ -2414,7 +2422,9 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
         cpu.named.ttbr0 = SystemValue(TABLES);
         cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP & !(1 << 1));
+        set_x(&mut cpu, 1, X1);
         set_x(&mut cpu, 14, target_fn);
+        set_x(&mut cpu, 16, scratch_slot);
         set_x(&mut cpu, 3, target_fn + 7); // unaligned inside target_fn's 64B line
         set_x(&mut cpu, 4, 0);
         set_x(
@@ -2458,11 +2468,11 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         );
         assert_eq!(
             x(&cpu, 4),
-            2,
-            "{label}: third call must NOT execute stale cached `add x4, x4, #1`"
+            3,
+            "{label}: fourth call must NOT execute stale cached `add x4, x4, #1`"
         );
         assert_eq!(
-            page_bytes(&memory, target_page, 0x40, 64),
+            page_bytes(&memory, target_page, 0x80, 64),
             vec![0u8; 64],
             "{label}: zeroed code line must be all zeroes"
         );

@@ -136,6 +136,7 @@ impl Rig {
         cpu.pstate.el = ExceptionLevel::El1;
         cpu.pstate.sp = StackSelect::El1;
         cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(0xff); // AttrIndx=0 = Normal WB RAM (matching MAIR_EL1_BOOTSTRAP)
         cpu.el1.tcr = SystemValue(TCR);
         cpu.named.ttbr0 = SystemValue(ROOT_A);
         cpu.el1.sctlr = Sctlr(1);

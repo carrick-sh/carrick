@@ -8,7 +8,8 @@
 //! ADD immediate C6.2.4, MOVZ/MOVK C6.2.193/C6.2.191, B C6.2.26, RET C6.2.219,
 //! MRS/MSR C6.2.194/C6.2.196, B.cond C6.2.25, CBZ C6.2.45, TBZ C6.2.331).
 use crate::state::{
-    CpuState, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, StackPointer, SystemValue,
+    CpuState, DC_ZVA_BYTES, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, StackPointer,
+    SystemValue,
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
@@ -217,6 +218,37 @@ impl Default for BlockLimits {
 /// code invalidation.
 pub const CODE_PAGE_BYTES: u64 = 4096;
 
+/// Architectural policy governing inline memory emission for a translated
+/// block. Every field is derived from state already keyed into `BlockKey` and
+/// `A64ChainIdentity` (`SCTLR_EL1.{M,A,DZE}`, `ExceptionLevel`, `inline_memory`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InlineAccessPolicy {
+    /// Whether inline memory fast-path emission is enabled (`inline_memory && mmu::enabled`).
+    pub(crate) enabled: bool,
+    /// `SCTLR_EL1.A`: when `true`, ordinary `Scalar`/`Pair` accesses check
+    /// natural element alignment before executing inline.
+    pub(crate) align_check: bool,
+    /// `DCZID_EL0.DZP == 0` (`el == El1 || sctlr.dze()`): whether `DC ZVA` is
+    /// permitted to run inline rather than trapping `EC=0x18`.
+    pub(crate) dze_allowed: bool,
+}
+
+impl InlineAccessPolicy {
+    pub(crate) const DISABLED: Self = Self {
+        enabled: false,
+        align_check: true,
+        dze_allowed: false,
+    };
+
+    pub(crate) fn for_cpu(cpu: &CpuState, inline_memory: bool) -> Self {
+        Self {
+            enabled: inline_memory && crate::mmu::enabled(cpu),
+            align_check: cpu.el1.sctlr.alignment_check(),
+            dze_allowed: cpu.pstate.el == ExceptionLevel::El1 || cpu.el1.sctlr.dze(),
+        }
+    }
+}
+
 /// A straight-line guest block. If the last instruction terminates, it is the
 /// block's terminator; otherwise the block was cut by a limit, a page
 /// boundary or an unfetchable word, and falls through to `next_pc`.
@@ -229,7 +261,7 @@ pub const CODE_PAGE_BYTES: u64 = 4096;
 pub struct GuestBlock {
     start: ProgramCounter,
     instructions: Vec<GuestInstruction>,
-    inline_memory: bool,
+    inline_policy: InlineAccessPolicy,
 }
 
 impl GuestBlock {
@@ -247,7 +279,10 @@ impl GuestBlock {
             .filter(|i| i.class.terminates() && self.inline_op(i).is_none())
     }
     fn inline_op(&self, i: &GuestInstruction) -> Option<InlineMemory> {
-        self.inline_memory.then(|| inline_op(i)).flatten()
+        self.inline_policy
+            .enabled
+            .then(|| inline_op(i, self.inline_policy))
+            .flatten()
     }
 
     /// The PC after the last instruction of the block.
@@ -269,14 +304,20 @@ pub fn split_block(
     limits: BlockLimits,
     fetch: impl FnMut(ProgramCounter) -> Option<u32>,
 ) -> GuestBlock {
-    split_block_for_run(start, limits, ExceptionLevel::El1, false, fetch)
+    split_block_for_run(
+        start,
+        limits,
+        ExceptionLevel::El1,
+        InlineAccessPolicy::DISABLED,
+        fetch,
+    )
 }
 
 pub(crate) fn split_block_for_run(
     start: ProgramCounter,
     limits: BlockLimits,
     el: ExceptionLevel,
-    inline_memory: bool,
+    inline_policy: InlineAccessPolicy,
     mut fetch: impl FnMut(ProgramCounter) -> Option<u32>,
 ) -> GuestBlock {
     let mut instructions = Vec::new();
@@ -284,7 +325,7 @@ pub(crate) fn split_block_for_run(
         return GuestBlock {
             start,
             instructions,
-            inline_memory,
+            inline_policy,
         };
     }
     let mut pc = start;
@@ -293,7 +334,9 @@ pub(crate) fn split_block_for_run(
         let Some(word) = fetch(pc) else { break };
         let instruction = GuestInstruction::decode_at_level(pc, word, el);
         instructions.push(instruction);
-        if instruction.class.terminates() && !(inline_memory && inline_op(&instruction).is_some()) {
+        if instruction.class.terminates()
+            && !(inline_policy.enabled && inline_op(&instruction, inline_policy).is_some())
+        {
             break;
         }
         pc = ProgramCounter(pc.0.wrapping_add(4));
@@ -301,7 +344,7 @@ pub(crate) fn split_block_for_run(
     GuestBlock {
         start,
         instructions,
-        inline_memory,
+        inline_policy,
     }
 }
 
@@ -313,8 +356,13 @@ enum InlineMemory {
     Pair(PairMemory),
     /// Non-exclusive load-acquire / store-release (`LDAR`/`LDARB`/`LDARH`,
     /// `STLR`/`STLRB`/`STLRH`): no exclusive monitor interaction, natural
-    /// alignment checked inline, emitted directly as the host ordered access.
+    /// alignment ALWAYS checked inline even when `SCTLR_EL1.A == 0`, emitted
+    /// directly as the host ordered access.
     AcquireRelease(AtomicTransfer),
+    /// `DC ZVA, Xt`: zeroes one `DC_ZVA_BYTES`-aligned block on writable Normal
+    /// non-code RAM via `INLINE_WRITE_TLB`. Admitted ONLY when
+    /// `policy.dze_allowed` (`el == El1 || sctlr.dze()`).
+    DataCacheZero(OperandRegister),
 }
 
 // Admit integer loads and stores (sign-extending loads included) at an
@@ -324,11 +372,12 @@ enum InlineMemory {
 // writeback: the frame saves, restores and struct moves that dominate
 // compiled code. Go's every prologue and epilogue (`str x30, [sp, #-n]!`,
 // `stur x29, [sp, #-8]`, `ldr x30, [sp], #n`) and its indexed loads were
-// handler exits, one per seven retired instructions (#3897). Keep atomics,
-// SIMD, signed pairs (LDPSW), non-temporal pairs, the unprivileged forms
-// (their own `Instruction::UnprivilegedMemory`), and the CONSTRAINED UNPREDICTABLE writebacks (a load into one register
-// twice, or writeback into a transfer register) on the handler.
-fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
+// handler exits, one per seven retired instructions (#3897). Keep exclusives,
+// LSE atomics, SIMD, signed pairs (LDPSW), non-temporal pairs, the unprivileged
+// forms (their own `Instruction::UnprivilegedMemory`), and the CONSTRAINED
+// UNPREDICTABLE writebacks (a load into one register twice, or writeback into a
+// transfer register) on the handler. Admit `DC ZVA` only when `policy.dze_allowed`.
+fn inline_op(i: &GuestInstruction, policy: InlineAccessPolicy) -> Option<InlineMemory> {
     match i.instruction {
         Instruction::ScalarMemory(
             op @ ScalarMemory {
@@ -384,27 +433,43 @@ fn inline_op(i: &GuestInstruction) -> Option<InlineMemory> {
                 ..
             },
         ) => Some(InlineMemory::AcquireRelease(op)),
+        Instruction::DataCacheZero(rt) if policy.dze_allowed => {
+            Some(InlineMemory::DataCacheZero(rt))
+        }
         _ => None,
     }
 }
 
-/// Whether `i` is admitted to the inline-memory path, and if so whether it is
-/// a store (`Some(true)`) or a load (`Some(false)`).
+/// Whether `i` is admitted to the inline scalar/pair/acquire-release path, and
+/// if so whether it is a store (`Some(true)`) or a load (`Some(false)`).
+/// `DataCacheZero` returns `None` here so slow-path `DC ZVA` exits stay
+/// classified under `MemoryExitCause::DataCacheZero` (`dc_zva`).
 pub(crate) fn is_inline_memory_op(i: &GuestInstruction) -> Option<bool> {
-    inline_op(i).map(|op| {
-        matches!(
-            op,
-            InlineMemory::Scalar(ScalarMemory {
-                operation: MemoryOperation::Store,
-                ..
-            }) | InlineMemory::Pair(PairMemory {
-                operation: MemoryOperation::Store,
-                ..
-            }) | InlineMemory::AcquireRelease(AtomicTransfer {
-                kind: AtomicTransferKind::StoreRelease,
-                ..
-            })
-        )
+    inline_op(
+        i,
+        InlineAccessPolicy {
+            enabled: true,
+            align_check: false,
+            dze_allowed: false,
+        },
+    )
+    .and_then(|op| match op {
+        InlineMemory::Scalar(ScalarMemory {
+            operation: MemoryOperation::Store,
+            ..
+        })
+        | InlineMemory::Pair(PairMemory {
+            operation: MemoryOperation::Store,
+            ..
+        })
+        | InlineMemory::AcquireRelease(AtomicTransfer {
+            kind: AtomicTransferKind::StoreRelease,
+            ..
+        }) => Some(true),
+        InlineMemory::Scalar(_) | InlineMemory::Pair(_) | InlineMemory::AcquireRelease(_) => {
+            Some(false)
+        }
+        InlineMemory::DataCacheZero(_) => None,
     })
 }
 
@@ -709,6 +774,10 @@ pub mod encode {
     }
     pub(super) const fn add(rd: u32, rn: u32, rm: u32) -> u32 {
         0x8b00_0000 | (rm << 16) | (rn << 5) | rd
+    }
+    /// SUB Xd, Xn, Xm (64-bit shifted register, shift = 0, preserves NZCV).
+    pub(super) const fn sub(rd: u32, rn: u32, rm: u32) -> u32 {
+        0xcb00_0000 | (rm << 16) | (rn << 5) | rd
     }
     pub(super) const fn ubfx(rd: u32, rn: u32, lsb: u32, width: u32) -> u32 {
         0xd340_0000 | (lsb << 16) | ((lsb + width - 1) << 10) | (rn << 5) | rd
@@ -1104,7 +1173,18 @@ impl Emitter {
         &mut self,
         i: &GuestInstruction,
         op: InlineMemory,
+        policy: InlineAccessPolicy,
     ) -> Result<(), TranslateError> {
+        // Compile-time invariants tying inline DC ZVA directly to `DCZID_EL0.BS`
+        // (`DC_ZVA_BYTES`) and host `STP XZR, XZR, [Xn, #imm7*8]` encoding bounds.
+        const _: () = {
+            assert!(DC_ZVA_BYTES.is_power_of_two());
+            assert!(DC_ZVA_BYTES >= 16);
+            assert!(DC_ZVA_BYTES <= 512);
+            assert!(DC_ZVA_BYTES <= CODE_PAGE_BYTES as usize);
+            assert!(DC_ZVA_BYTES.is_multiple_of(16));
+        };
+
         // Base, byte offset from it, element size, and the registers the
         // guest word names besides the base (never a scratch).
         // An extended register offset is `index`: `(Rm, option, amount)`.
@@ -1176,6 +1256,7 @@ impl Emitter {
                 let bytes = op.size.bytes() as i64;
                 (op.base, 0, bytes, bytes, None, None, None)
             }
+            InlineMemory::DataCacheZero(rt_op) => (rt_op, 0, 1, 1, None, None, None),
         };
         let rn = gpr_number(base).unwrap_or(SP);
         let rt = i.word & 31;
@@ -1199,27 +1280,13 @@ impl Emitter {
             }) | InlineMemory::AcquireRelease(AtomicTransfer {
                 kind: AtomicTransferKind::StoreRelease,
                 ..
-            })
+            }) | InlineMemory::DataCacheZero(_)
         );
         let tlb_slot = if store {
             frame::INLINE_WRITE_TLB
         } else {
             frame::INLINE_READ_TLB
         };
-        let w = &mut self.words;
-        w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
-        w.push(encode::str(entry_ptr, SP, frame::SCRATCH_2));
-        let base_reg = if rn == SP {
-            w.push(encode::ldr(address, SP, frame::GUEST_SP));
-            address
-        } else {
-            rn
-        };
-        let magnitude = offset.unsigned_abs();
-        if magnitude >= 1 << 24 {
-            return Err(TranslateError::Encoding(i.word));
-        }
-        let magnitude = magnitude as u32;
         let step_by = |negative: bool, rd, rn, imm12| {
             if negative {
                 encode::sub_imm(rd, rn, imm12)
@@ -1227,30 +1294,68 @@ impl Emitter {
                 encode::add_imm(rd, rn, imm12)
             }
         };
-        let step = |rd, rn, imm12| step_by(offset < 0, rd, rn, imm12);
-        let base_reg = if magnitude >= 4096 {
-            w.push(step(address, base_reg, magnitude >> 12) | (1 << 22));
-            address
+        let w = &mut self.words;
+        w.push(encode::stp(address, temp, SP, frame::SCRATCH as i32));
+        w.push(encode::str(entry_ptr, SP, frame::SCRATCH_2));
+        if let InlineMemory::DataCacheZero(rt_op) = op {
+            // Align `Xt` down to `DC_ZVA_BYTES` without modifying `Xt` or NZCV.
+            // Because `DC_ZVA_BYTES` divides 4096, the aligned block stays on
+            // the same 4 KiB page as `Xt` and cannot straddle a page boundary.
+            if let Some(rt_reg) = gpr_number(rt_op) {
+                w.push(encode::ubfx(temp, rt_reg, 0, DC_ZVA_BYTES.trailing_zeros()));
+                w.push(encode::sub(address, rt_reg, temp));
+            } else {
+                w.push(encode::movz(address, 0, 0));
+            }
         } else {
-            base_reg
-        };
-        w.push(match index {
-            Some((rm, option, amount)) => encode::add_ext(address, base_reg, rm, option, amount),
-            None => step(address, base_reg, magnitude & 4095),
-        });
-        // Natural element alignment; for a single element it also proves the
-        // access fits in the borrowed page. Checked before the inline TLB
-        // lookup so `temp` is free for the slot index and tag compare.
-        let alignment_miss = if element > 1 {
-            w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
-            let site = w.len();
-            w.push(0);
-            Some(site)
-        } else {
-            None
-        };
-        // A pair spans two elements: its last byte must stay on the page.
-        let span_miss = if span > element {
+            let base_reg = if rn == SP {
+                w.push(encode::ldr(address, SP, frame::GUEST_SP));
+                address
+            } else {
+                rn
+            };
+            let magnitude = offset.unsigned_abs();
+            if magnitude >= 1 << 24 {
+                return Err(TranslateError::Encoding(i.word));
+            }
+            let magnitude = magnitude as u32;
+            let step = |rd, rn, imm12| step_by(offset < 0, rd, rn, imm12);
+            let base_reg = if magnitude >= 4096 {
+                w.push(step(address, base_reg, magnitude >> 12) | (1 << 22));
+                address
+            } else {
+                base_reg
+            };
+            w.push(match index {
+                Some((rm, option, amount)) => {
+                    encode::add_ext(address, base_reg, rm, option, amount)
+                }
+                None => step(address, base_reg, magnitude & 4095),
+            });
+        }
+        // `AcquireRelease` (`LDAR`/`STLR`) ALWAYS checks natural alignment even
+        // when `SCTLR_EL1.A == 0`. Ordinary `Scalar`/`Pair` checks alignment
+        // only when `SCTLR_EL1.A == 1`; when `A == 0` they rely on the
+        // Normal-only `SoftTlbPlane` invariant plus `span_miss` below so
+        // same-page unaligned Normal RAM accesses execute inline while
+        // page-crossing accesses always exit atomically to `handler.rs`.
+        let needs_align_check = matches!(op, InlineMemory::AcquireRelease(_)) || policy.align_check;
+        let alignment_miss =
+            if !matches!(op, InlineMemory::DataCacheZero(_)) && needs_align_check && element > 1 {
+                w.push(encode::ubfx(temp, address, 0, element.trailing_zeros()));
+                let site = w.len();
+                w.push(0);
+                Some(site)
+            } else {
+                None
+            };
+        // Every multi-byte inline access that is not guaranteed aligned to its
+        // own power-of-two span must prove its last byte stays on the borrowed
+        // 4 KiB page before executing or applying writeback.
+        let span_miss = if !matches!(op, InlineMemory::DataCacheZero(_))
+            && span > 1
+            && (!needs_align_check || span > element)
+        {
             w.push(encode::ubfx(temp, address, 0, 12));
             w.push(encode::add_imm(temp, temp, (span - 1) as u32));
             w.push(encode::ubfx(temp, temp, 12, 1));
@@ -1295,19 +1400,27 @@ impl Emitter {
         // zero. Width, Rt and Rt2 (including ZR) remain unchanged.
         // A pair's writeback forms keep their opcode in bits 24:23; the host
         // runs the signed-offset form (`0b10`) and writes the base back below.
-        w.push(match op {
+        // `DC ZVA` zeroes `DC_ZVA_BYTES` via aligned `STP XZR, XZR` stores.
+        match op {
             // Every scalar form becomes the immediate-zero form of its own
             // class: an unscaled or indexed word LDUR/STUR #0, a register
             // offset (bit 24 set) the unsigned-offset LDR/STR #0.
             InlineMemory::Scalar(ScalarMemory {
                 address: MemoryAddress::Register { .. },
                 ..
-            }) => (i.word & !0x003f_ffe0) | (1 << 24) | (address << 5),
-            InlineMemory::Scalar(_) => (i.word & !0x003f_ffe0) | (address << 5),
-            InlineMemory::Pair(_) => (i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5),
+            }) => w.push((i.word & !0x003f_ffe0) | (1 << 24) | (address << 5)),
+            InlineMemory::Scalar(_) => w.push((i.word & !0x003f_ffe0) | (address << 5)),
+            InlineMemory::Pair(_) => {
+                w.push((i.word & !0x01bf_83e0) | (0b10 << 23) | (address << 5))
+            }
             // LDAR/STLR have no immediate offset; replace only Rn (bits 9:5).
-            InlineMemory::AcquireRelease(_) => (i.word & !(0x1f << 5)) | (address << 5),
-        });
+            InlineMemory::AcquireRelease(_) => w.push((i.word & !(0x1f << 5)) | (address << 5)),
+            InlineMemory::DataCacheZero(_) => {
+                for off in (0..DC_ZVA_BYTES).step_by(16) {
+                    w.push(encode::stp(31, 31, address, off as i32));
+                }
+            }
+        }
         // Writeback happens only once the access completed: the base is the
         // guest's own register (never a scratch or a transfer register), or
         // the guest SP in the frame.
@@ -1374,7 +1487,7 @@ pub(crate) fn emit_block_for_run(
     let mut inline_memory = false;
     for i in &guest.instructions {
         if let Some(op) = guest.inline_op(i) {
-            e.inline_memory(i, op)?;
+            e.inline_memory(i, op, guest.inline_policy)?;
             inline_memory = true;
             continue;
         }
@@ -1473,12 +1586,23 @@ mod inline_pair_tests {
     //! stays on the pair handler, which implements every architectural case.
     use super::*;
 
+    const POLICY_UNALIGNED_DZE: InlineAccessPolicy = InlineAccessPolicy {
+        enabled: true,
+        align_check: false,
+        dze_allowed: true,
+    };
+
+    const POLICY_ALIGNED: InlineAccessPolicy = InlineAccessPolicy {
+        enabled: true,
+        align_check: true,
+        dze_allowed: true,
+    };
+
     fn admitted(word: u32) -> bool {
-        inline_op(&GuestInstruction::decode_at_level(
-            ProgramCounter(0x1000),
-            word,
-            ExceptionLevel::El1,
-        ))
+        inline_op(
+            &GuestInstruction::decode_at_level(ProgramCounter(0x1000), word, ExceptionLevel::El1),
+            POLICY_UNALIGNED_DZE,
+        )
         .is_some()
     }
 
@@ -1536,7 +1660,7 @@ mod inline_pair_tests {
             ProgramCounter(0x1000),
             BlockLimits::default(),
             ExceptionLevel::El1,
-            true,
+            POLICY_UNALIGNED_DZE,
             |pc| (pc.0 == 0x1000).then_some(0xa9bf_7bfd),
         );
         assert_eq!(block.instructions().len(), 1);
@@ -1571,15 +1695,19 @@ mod inline_pair_tests {
         );
     }
 
-    fn emitted(word: u32) -> Vec<u32> {
+    fn emitted_with(word: u32, policy: InlineAccessPolicy) -> Vec<u32> {
         let block = split_block_for_run(
             ProgramCounter(0x1000),
             BlockLimits::default(),
             ExceptionLevel::El1,
-            true,
+            policy,
             |pc| (pc.0 == 0x1000).then_some(word),
         );
         emit_block_for_run(&block, false).unwrap().words().to_vec()
+    }
+
+    fn emitted(word: u32) -> Vec<u32> {
+        emitted_with(word, POLICY_UNALIGNED_DZE)
     }
 
     /// A post-index pair on a general base advances that register by the
@@ -1818,7 +1946,7 @@ mod inline_pair_tests {
                 ProgramCounter(0x1000),
                 BlockLimits::default(),
                 ExceptionLevel::El1,
-                true,
+                POLICY_UNALIGNED_DZE,
                 |pc| (pc.0 == 0x1000).then_some(word),
             );
             emit_block_for_run(&b, false).expect("emit inline memory block")
@@ -1976,7 +2104,7 @@ mod inline_pair_tests {
             ProgramCounter(0x1_0000),
             BlockLimits::default(),
             ExceptionLevel::El1,
-            false,
+            InlineAccessPolicy::DISABLED,
             |pc| (pc.0 == 0x1_0000).then_some(0x1400_0001u32), // b .+4
         );
         let block = emit_block_for_run(&guest, true).expect("emit chained block");
@@ -2026,5 +2154,149 @@ mod inline_pair_tests {
             cpu.vectors[0], 0x1111_2222_3333_4444_5555_6666_7777_8888,
             "simd store_to_for(true) must write back updated vectors"
         );
+    }
+
+    /// #4078 Rank #1a translator unit witness:
+    /// - With `align_check = false` (`SCTLR_EL1.A == 0`), ordinary `Scalar`
+    ///   (2/4/8B) and `Pair` (8/16B) omit `alignment_miss` and emit `span_miss`
+    ///   (`ubfx temp, address, #0, #12; add temp, temp, #(span-1); ubfx temp, temp, #12, #1; cbnz`),
+    ///   while `AcquireRelease` (`LDAR`/`STLR`) STILL emits `alignment_miss`.
+    /// - With `align_check = true` (`SCTLR_EL1.A == 1`), `Scalar` and `Pair`
+    ///   both emit `alignment_miss`.
+    #[test]
+    fn inline_access_policy_controls_alignment_and_span_guards_per_instruction_class() {
+        let (address, temp) = (9u32, 10u32);
+        // Scalar 2B, 4B, 8B and Pair 8B, 16B: base x0, transfer x1/x2 -> scratches x9, x10.
+        for (word, element_bits, span, label) in [
+            (0x7940_0001u32, 1u32, 2u32, "ldrh w1, [x0]"),
+            (0xb900_0001u32, 2u32, 4u32, "str w1, [x0]"),
+            (0xf940_0001u32, 3u32, 8u32, "ldr x1, [x0]"),
+            (0x2940_0801u32, 2u32, 8u32, "ldp w1, w2, [x0]"),
+            (0xa900_0801u32, 3u32, 16u32, "stp x1, x2, [x0]"),
+        ] {
+            let align_ubfx = encode::ubfx(temp, address, 0, element_bits);
+            let span_ubfx = encode::ubfx(temp, address, 0, 12);
+            let span_add = encode::add_imm(temp, temp, span - 1);
+
+            let unaligned = emitted_with(word, POLICY_UNALIGNED_DZE);
+            assert!(
+                !unaligned.contains(&align_ubfx),
+                "{label} with align_check=false must omit alignment_miss ubfx"
+            );
+            assert!(
+                unaligned.contains(&span_ubfx) && unaligned.contains(&span_add),
+                "{label} with align_check=false must emit span_miss for span={span}"
+            );
+
+            let aligned = emitted_with(word, POLICY_ALIGNED);
+            assert!(
+                aligned.contains(&align_ubfx),
+                "{label} with align_check=true must emit alignment_miss ubfx"
+            );
+        }
+
+        // LDAR/STLR ALWAYS keep alignment_miss even when align_check=false!
+        for (word, element_bits, label) in [
+            (0x48df_fc01u32, 1u32, "ldarh w1, [x0]"),
+            (0x889f_fc01u32, 2u32, "stlr w1, [x0]"),
+            (0xc8df_fc01u32, 3u32, "ldar x1, [x0]"),
+            (0xc89f_fc01u32, 3u32, "stlr x1, [x0]"),
+        ] {
+            let align_ubfx = encode::ubfx(temp, address, 0, element_bits);
+            let words = emitted_with(word, POLICY_UNALIGNED_DZE);
+            assert!(
+                words.contains(&align_ubfx),
+                "{label} must ALWAYS emit alignment_miss even when SCTLR_EL1.A == 0"
+            );
+        }
+    }
+
+    /// #4078 Rank #1a translator unit witness for inline `DC ZVA`:
+    /// - Admitted iff `policy.dze_allowed`, keeping `DC ZVA` inside a block
+    ///   (non-terminating), masking `Xt` down to `DC_ZVA_BYTES` (64B), probing
+    ///   `INLINE_WRITE_TLB`, and emitting `DC_ZVA_BYTES / 16` (4) `STP XZR, XZR`
+    ///   stores.
+    /// - Refused when `dze_allowed = false` (`EL0 && !DZE`), staying a
+    ///   block-terminating `BlockExit::Handler`.
+    /// - `is_inline_memory_op` returns `None` so slow-path exits remain
+    ///   classified as `MemoryExitCause::DataCacheZero`.
+    #[test]
+    fn inline_dc_zva_honours_dze_policy_and_emits_dczid_block_zero() {
+        const DC_ZVA_X3: u32 = 0xd50b_7423;
+        const DC_ZVA_XZR: u32 = 0xd50b_743f;
+        const ADD_X3_64: u32 = 0x9101_0063; // add x3, x3, #64
+
+        let policy_no_dze = InlineAccessPolicy {
+            enabled: true,
+            align_check: false,
+            dze_allowed: false,
+        };
+        let decoded = GuestInstruction::decode_at_level(
+            ProgramCounter(0x1000),
+            DC_ZVA_X3,
+            ExceptionLevel::El0,
+        );
+        assert!(
+            is_inline_memory_op(&decoded).is_none(),
+            "DC ZVA must stay classified as DataCacheZero rather than InlineWrite*"
+        );
+        assert!(
+            inline_op(&decoded, policy_no_dze).is_none(),
+            "DC ZVA must be refused inline when DZP=1 (dze_allowed=false)"
+        );
+        assert!(
+            inline_op(&decoded, POLICY_UNALIGNED_DZE).is_some(),
+            "DC ZVA must be admitted inline when DZP=0 (dze_allowed=true)"
+        );
+
+        // With dze_allowed=false, DC ZVA terminates the block after 1 instruction.
+        let trapped_block = split_block_for_run(
+            ProgramCounter(0x1000),
+            BlockLimits::default(),
+            ExceptionLevel::El0,
+            policy_no_dze,
+            |pc| match pc.0 {
+                0x1000 => Some(DC_ZVA_X3),
+                0x1004 => Some(ADD_X3_64),
+                _ => None,
+            },
+        );
+        assert_eq!(trapped_block.instructions().len(), 1);
+        assert!(trapped_block.terminator().is_some());
+
+        // With dze_allowed=true, DC ZVA continues into the next instruction and emits
+        // ubfx/sub masking 64B + INLINE_WRITE_TLB probe + 4 STP XZR, XZR stores.
+        let inline_block = split_block_for_run(
+            ProgramCounter(0x1000),
+            BlockLimits::default(),
+            ExceptionLevel::El0,
+            POLICY_UNALIGNED_DZE,
+            |pc| match pc.0 {
+                0x1000 => Some(DC_ZVA_X3),
+                0x1004 => Some(ADD_X3_64),
+                _ => None,
+            },
+        );
+        assert_eq!(inline_block.instructions().len(), 2);
+        assert!(inline_block.terminator().is_none());
+        let translated = emit_block_for_run(&inline_block, false).expect("emit inline DC ZVA");
+        assert!(translated.has_inline_memory());
+        let words = translated.words();
+        assert!(words.contains(&encode::ubfx(10, 3, 0, DC_ZVA_BYTES.trailing_zeros())));
+        assert!(words.contains(&encode::sub(9, 3, 10)));
+        assert!(words.contains(&encode::ldr(11, SP, frame::INLINE_WRITE_TLB)));
+        for off in (0..DC_ZVA_BYTES).step_by(16) {
+            assert!(
+                words.contains(&encode::stp(31, 31, 9, off as i32)),
+                "missing STP XZR, XZR, [x9, #{off}] for DC_ZVA_BYTES={DC_ZVA_BYTES}"
+            );
+        }
+
+        // DC ZVA, XZR uses movz(address, 0, 0) instead of reading register 31 as SP.
+        let xzr_words = emitted_with(DC_ZVA_XZR, POLICY_UNALIGNED_DZE);
+        assert!(xzr_words.contains(&encode::movz(9, 0, 0)));
+        for off in (0..DC_ZVA_BYTES).step_by(16) {
+            assert!(xzr_words.contains(&encode::stp(31, 31, 9, off as i32)));
+        }
     }
 }
