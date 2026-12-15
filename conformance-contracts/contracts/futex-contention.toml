@@ -1,3 +1,12 @@
+# #4082 (#4081, L4c layer 4): deletes the HVF single-threaded fixture loop
+# (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop and
+# SplitView, the run_syscall_loop entries) with the helpers only it reached
+# (vcpu_loop/signal.rs signal_wait_slice, signal_wait_expired,
+# partial_write_interrupt_outcome and their vcpu_loop/mod.rs re-exports,
+# runtime/exec.rs stop_after_traced_exec) and a trap.rs doc line. No product
+# run reached that loop: every HVF run takes run_threaded_hvf_loop ->
+# launch_persistent_hvpatch_job, which this contract's bindings witness.
+# Semantics, bindings and budgets are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The new classification reads the exec
 # request under the existing graph lock. Futex owner admission retains its
