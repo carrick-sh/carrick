@@ -1036,3 +1036,102 @@ fn each_held_custody_alone_refuses_a_new_carrier_on<T: ChildAddressTags>(tags: i
     assert_eq!(empty.stock.set_carrier(OTHER_CARRIER), Ok(()));
     assert_eq!(empty.stock.carrier(), OTHER_CARRIER);
 }
+
+/// Every owner-keyed path to a live child (inherited custody for a birth, a
+/// stopped lane's settlement match, the descriptor table reservation and the
+/// native-supply quarantine) answers only the child's exact identity: its
+/// carrier, MM, root and owner incarnation. A stale incarnation, a foreign
+/// carrier or another root is refused with nothing changed; the exact owner
+/// is served (#4137 round 2 inventory rows 8–11).
+#[test]
+fn owner_keyed_paths_answer_only_the_exact_child() {
+    on_both_isas!(owner_keyed_paths_answer_only_the_exact_child_on);
+}
+
+fn owner_keyed_paths_answer_only_the_exact_child_on<T: ChildAddressTags>(mut f: Fixture<T>) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+    let live = child_of(granted, 43);
+    let owner = completion.child;
+    let root = live.context.root;
+    let other_root = page(0x7f_0000);
+    let stale = NonZeroU64::new(2).unwrap();
+    let operation = |carrier, incarnation| PortalOperation {
+        carrier,
+        mm: mm(302),
+        incarnation,
+        sequence: NonZeroU64::MIN,
+    };
+    // SAFETY: test handles naming the child's MM under another identity.
+    let (stale_owner, foreign_owner) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(CARRIER, mm(302), stale),
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(302), NonZeroU64::MIN),
+        )
+    };
+
+    for (why, named, at) in [
+        ("a stale incarnation", operation(CARRIER, stale), root),
+        (
+            "a foreign carrier",
+            operation(OTHER_CARRIER, NonZeroU64::MIN),
+            root,
+        ),
+        (
+            "another root",
+            operation(CARRIER, NonZeroU64::MIN),
+            other_root,
+        ),
+    ] {
+        assert!(
+            f.stock.child_custody(named, at).is_none(),
+            "{why} borrowed the child's custody"
+        );
+    }
+    assert_eq!(
+        f.stock
+            .child_custody(operation(CARRIER, NonZeroU64::MIN), root)
+            .map(|lease| lease.id),
+        Some(1)
+    );
+
+    for (why, lane, named) in [
+        ("a stale lane", incarnation_of(live, 2), owner),
+        ("a stale owner", live, stale_owner),
+        ("a foreign carrier's owner", live, foreign_owner),
+        ("an unissued lane", unissued(live), owner),
+    ] {
+        assert!(
+            !f.stock.child_execution_matches(lane, named),
+            "{why} matched the live child"
+        );
+    }
+    assert!(f.stock.child_execution_matches(live, owner));
+
+    for (why, named, at) in [
+        ("a stale incarnation", stale_owner, root),
+        ("a foreign carrier", foreign_owner, root),
+        ("another root", owner, other_root),
+    ] {
+        assert_eq!(
+            f.stock
+                .reserve_native_descriptor_tables(&mut NoTableLedger, named, at, 0)
+                .err(),
+            Some(ForkStockServiceError::StaleExecution),
+            "{why} reserved the child's descriptor tables"
+        );
+        assert_eq!(
+            f.stock.quarantine_native_supply(named, at),
+            Err(ForkStockServiceError::StaleExecution),
+            "{why} quarantined the child's supply"
+        );
+        assert!(!f.stock.is_quarantined(mm(302)), "{why} quarantined it");
+    }
+    assert_eq!(f.stock.quarantine_native_supply(owner, root), Ok(()));
+    assert!(f.stock.is_quarantined(mm(302)));
+    let mut sink = f.sink();
+    let (drained, released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
+    assert_eq!(released, [(1, owner, CustodyRetirement::Teardown)]);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
