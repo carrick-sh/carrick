@@ -1090,6 +1090,97 @@ fn zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner() {
     }
 }
 
+/// #4123 (P1): the run's terminal is published once. After the lane applied
+/// one idle root exit, a second ring verdict that would cross on the same
+/// idle seat (a second root-exit crossing, or a worker's exit racing behind
+/// the publication) never reaches the guest: the lane's post-publication
+/// guard (`run_idle_lane`'s `completion_sent`) leaves the idle wait
+/// unsupported before entry, so the seat keeps the second verdict unrun and
+/// the receiver sees no second terminal. Red when that guard is removed: the
+/// second crossing settles the re-installed space and publishes a second,
+/// different status.
+#[test]
+fn zone_seat_idle_root_exit_publishes_one_terminal_after_a_second_verdict() {
+    const MEMBER_TID: u64 = 23_640;
+    const MEMBER_SERIAL: u64 = 0x79;
+    test_zone!(zone, slot);
+    let (kernel, root) = bootstrap(23_639);
+    root.thread().set_affinity(CpuAffinity::all(1));
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let idle = scheduler.register_executor(kick.clone()).unwrap();
+    let _root_authority = enqueue_root(&scheduler, &root, publish(&root, 0x7213));
+    scheduler
+        .settle_blocked(
+            scheduler.take(&idle).unwrap(),
+            carrick_kernel::kernel::objects::BlockedReason::HostWait,
+        )
+        .unwrap();
+    let ring_member = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(MEMBER_TID),
+        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+        mm: root.shared().mm().id().entry_key(),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(MEMBER_SERIAL),
+    };
+    let space = root.shared().mm().id().address_space();
+    let first = carrick_sched_core::process::TerminationStatus::exited(61);
+    let second = carrick_sched_core::process::TerminationStatus::signaled(9, false);
+    assert_ne!(first, second, "the two verdicts must be told apart");
+    zone.occupancy
+        .install(carrick_sched_core::ExecutionSlot::zone(slot), space)
+        .unwrap();
+    let log = Log::default();
+    let (mut executor, completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::RootExit(first, ring_member)),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        assert!(matches!(
+            next_runnable(&scheduler, &mut executor, &idle, &kick),
+            Ok(None)
+        ));
+    });
+    assert_eq!(completed.try_recv(), Ok(Ok(first)));
+    let entries = taken(&log)
+        .iter()
+        .filter(|event| **event == Event::IdleEntered)
+        .count();
+    assert_eq!(entries, 1, "the first verdict crossed on one idle entry");
+
+    // A second verdict is ready to cross on the same seat, with the exiting
+    // space installed again, as EL1 would leave it.
+    zone.occupancy
+        .install(carrick_sched_core::ExecutionSlot::zone(slot), space)
+        .unwrap();
+    executor.lane.seat.idle = Some(ProbeIdle::RootExit(second, ring_member));
+    executor.arm_guest_idle().unwrap();
+    let again = crate::host_globals_tests::with_test_zone(zone, || executor.wait_in_guest());
+    executor.disarm_guest_idle();
+    assert!(
+        matches!(again, Ok(super::super::backend::GuestIdleExit::Unsupported)),
+        "the idle wait after the run's terminal is unsupported: {:?}",
+        again.as_ref().err()
+    );
+    assert!(
+        completed.try_recv().is_err(),
+        "a second root-exit verdict published a second terminal"
+    );
+    assert!(
+        matches!(
+            executor.lane.seat.idle,
+            Some(ProbeIdle::RootExit(status, _)) if status == second
+        ),
+        "the seat entered the guest again after the run's terminal"
+    );
+    assert!(
+        !taken(&log).contains(&Event::IdleEntered),
+        "no idle entry after the run's terminal"
+    );
+    executor.destroy().unwrap();
+}
+
 /// With the EL1 zone disabled (`el1_zone::zone() == None`), a zone seat does
 /// not have a physical idle lane: it must not enter `GuestIdleTarget::Physical`
 /// or `run_idle_peer`, and must park on and take from the host run queue
