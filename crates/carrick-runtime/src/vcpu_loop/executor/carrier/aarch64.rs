@@ -89,23 +89,14 @@ impl SyscallEnding {
 pub(crate) struct FirstEntryContext(carrick_el1_abi::ThreadCtx);
 
 impl FirstEntryContext {
-    /// The context `parked`'s thread starts from. Only a `Woken` or
-    /// `Timeout` handback names a parked call's ending here: both come only
-    /// from the end of a wait. A first entry's `Control`, `GroupStop` or
-    /// `Signal` handback may instead be a host request applied to a birth
-    /// EL1 stopped at any instruction (`apply_first_entry_request`), whose
-    /// saved `x0` is live: it starts as saved, as does a fresh birth's
-    /// `Resumed`, a `Service` or `Cancelled` handback, none, and a record
-    /// holding custody.
+    /// The context `parked`'s thread starts from. A record holding custody,
+    /// or one whose handback is not a finished wait (a fresh birth's
+    /// `Resumed`, a `Service` or `Cancelled` handback, none), starts as saved.
     pub(crate) fn of_record(parked: &carrick_el1_abi::ZoneRecord) -> Self {
         // SAFETY: the caller holds the record's first-entry activation
         // custody, so no other executor touches its saved context.
         let mut ctx = unsafe { *parked.ctx_mut() };
         if !parked.holds_custody()
-            && matches!(
-                parked.handback(),
-                Some(carrick_el1_abi::Handback::Woken | carrick_el1_abi::Handback::Timeout)
-            )
             && let Ok(SyscallEnding::Return(value)) = SyscallEnding::of_wait(
                 parked.handback(),
                 parked.result(),
