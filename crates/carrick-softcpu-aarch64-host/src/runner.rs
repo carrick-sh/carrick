@@ -3106,6 +3106,86 @@ mod tests {
         );
     }
 
+    /// #4141: `ZoneTables::queued_on_cpu(cpu)` sums only the slots bound to
+    /// `cpu`. The soft A64 carrier runs guest CPU 0 on `SOFT_ZONE_SLOT`, so
+    /// starting its zone, vacating for idle, and reloading a task must publish
+    /// `bound_cpu` (`Some(0)` by default) instead of `None`.
+    #[test]
+    fn soft_zone_publishes_bound_cpu_across_start_vacate_and_reload() {
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-zone-bound-cpu");
+        carrier.start_zone().expect("start the root's zone");
+        let zone = carrick_el1_abi::zone_tables().expect("soft zone tables published");
+        assert_eq!(
+            zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
+            Some(0),
+            "start_zone must publish slot 0's bound guest CPU"
+        );
+
+        let passes = carrick_el1_abi::OwedPasses::new();
+        let member = zone
+            .alloc_record(carrick_el1_abi::ThreadIdentity {
+                tid: 41_410,
+                serial: 41_410,
+                mm: carrier.zone.as_ref().expect("soft zone").mm.raw(),
+                file_table: 0,
+                generation: 1,
+                affinity_source: carrier
+                    .root
+                    .as_ref()
+                    .expect("root thread")
+                    .control_slot()
+                    .affinity_source(),
+                affinity: 1 << 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .expect("allocate member record");
+        assert!(
+            zone.requeue_preempted(SOFT_ZONE_SLOT, member, &passes)
+                .is_queued()
+        );
+        assert_eq!(
+            zone.queued_on_cpu(0),
+            1,
+            "a ring member queued on soft slot 0 must register as CPU 0 demand"
+        );
+        assert_eq!(zone.queued_on_cpu(1), 0);
+
+        carrier
+            .zone
+            .as_mut()
+            .expect("soft zone")
+            .vacate_task_slot();
+        assert_eq!(
+            zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
+            Some(0),
+            "vacating slot 0 for idle must keep its bound guest CPU"
+        );
+        assert_eq!(zone.queued_on_cpu(0), 1);
+
+        let root = Arc::clone(carrier.root.as_ref().expect("root thread"));
+        carrier
+            .zone
+            .as_mut()
+            .expect("soft zone")
+            .occupy_task_slot(&root)
+            .expect("reoccupy slot 0");
+        assert_eq!(
+            zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
+            Some(0),
+            "reloading slot 0 must keep its bound guest CPU"
+        );
+        assert_eq!(zone.queued_on_cpu(0), 1);
+
+        // Drain the synthetic queued record before carrier retirement.
+        let _ = zone.drain_slot(
+            SOFT_ZONE_SLOT,
+            &mut |record, _| zone.free_record(record.id),
+            &passes,
+        );
+        carrier.retire().expect("retire carrier");
+    }
+
     /// The install hook on the booted carrier: an identical install is a
     /// no-op, and an install of other arenas is refused with the stock and
     /// the stage 2 unchanged.
