@@ -1,0 +1,300 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.13s
+     Running `target/debug/carrick-xtask worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' test --locked --no-fail-fast -p carrick-cli --test a64_soft_run --no-default-features --features syscall-shim,platform-linux -- soft_run_clock_nanosleep_wakes_with_every_other_thread_parked`
+   Compiling serde_core v1.0.228
+   Compiling syn v2.0.117
+   Compiling portable-atomic v1.13.1
+   Compiling smallvec v1.15.1
+   Compiling memchr v2.8.0
+   Compiling critical-section v1.2.0
+   Compiling once_cell v1.21.4
+   Compiling pin-project-lite v0.2.17
+   Compiling subtle v2.6.1
+   Compiling log v0.4.29
+   Compiling stable_deref_trait v1.2.1
+   Compiling parking_lot_core v0.9.12
+   Compiling bytes v1.11.1
+   Compiling serde_json v1.0.149
+   Compiling digest v0.10.7
+   Compiling getrandom v0.4.2
+   Compiling futures-core v0.3.32
+   Compiling scopeguard v1.2.0
+   Compiling rand_core v0.10.1
+   Compiling lock_api v0.4.14
+   Compiling sha2 v0.10.9
+   Compiling parking_lot v0.12.5
+   Compiling tracing-core v0.1.36
+   Compiling mio v1.2.0
+   Compiling synstructure v0.13.2
+   Compiling socket2 v0.6.3
+   Compiling writeable v0.6.3
+   Compiling litemap v0.8.2
+   Compiling bitflags v2.11.1
+   Compiling utf8_iter v1.0.4
+   Compiling percent-encoding v2.3.2
+   Compiling find-msvc-tools v0.1.9
+   Compiling icu_normalizer_data v2.2.0
+   Compiling shlex v1.3.0
+   Compiling icu_properties_data v2.2.0
+   Compiling cc v1.2.62
+   Compiling http v1.4.0
+   Compiling aho-corasick v1.1.4
+   Compiling tempfile v3.27.0
+   Compiling ring v0.17.14
+   Compiling regex-automata v0.4.14
+   Compiling http-body v1.0.1
+   Compiling httparse v1.10.1
+   Compiling slab v0.4.12
+   Compiling futures-task v0.3.32
+   Compiling ident_case v1.0.1
+   Compiling fnv v1.0.7
+   Compiling try-lock v0.2.5
+   Compiling zeroize v1.8.2
+   Compiling autocfg v1.5.0
+   Compiling tower-service v0.3.3
+   Compiling num-traits v0.2.19
+   Compiling rustls-pki-types v1.14.1
+   Compiling want v0.3.1
+   Compiling darling_core v0.20.11
+   Compiling form_urlencoded v1.2.2
+   Compiling futures-channel v0.3.32
+   Compiling getrandom v0.2.17
+   Compiling carrick-observability v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-observability)
+   Compiling atomic-waker v1.1.2
+   Compiling ipnet v2.12.0
+   Compiling untrusted v0.9.0
+   Compiling httpdate v1.0.3
+   Compiling carrick-kernel-arena v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-kernel-arena)
+   Compiling base64 v0.22.1
+   Compiling plain v0.2.3
+   Compiling rustls v0.23.46
+   Compiling regex v1.12.3
+   Compiling tinyvec_macros v0.1.1
+   Compiling tinyvec v1.11.0
+   Compiling http-body-util v0.1.3
+   Compiling sync_wrapper v1.0.2
+   Compiling proc-macro-error-attr2 v2.0.0
+   Compiling futures-sink v0.3.32
+   Compiling unicode-xid v0.2.6
+   Compiling ryu v1.0.23
+   Compiling tower-layer v0.3.3
+   Compiling konst_macro_rules v0.2.19
+   Compiling carrick-timer-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-timer-core)
+   Compiling konst v0.2.20
+   Compiling proc-macro-error2 v2.0.1
+   Compiling const_format_proc_macros v0.2.34
+   Compiling webpki-roots v1.0.7
+   Compiling hashbrown v0.17.1
+   Compiling lazy_static v1.5.0
+   Compiling indexmap v2.14.0
+   Compiling const_format v0.2.36
+   Compiling unicode-normalization v0.1.25
+   Compiling hmac v0.12.1
+   Compiling camino v1.2.2
+   Compiling base64 v0.13.1
+   Compiling strum v0.27.2
+   Compiling iana-time-zone v0.1.65
+   Compiling http-auth v0.1.10
+   Compiling unicase v2.9.0
+   Compiling getrandom v0.3.4
+   Compiling carrick-el1-linux v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-el1-linux)
+   Compiling rustversion v1.0.22
+   Compiling anyhow v1.0.102
+   Compiling chacha20 v0.10.1
+   Compiling bitflags v1.3.2
+   Compiling vmm-sys-util v0.14.0
+   Compiling rand v0.10.1
+   Compiling rustls-webpki v0.103.16
+   Compiling fd-lock v4.0.4
+   Compiling data-encoding v2.11.0
+   Compiling kvm-ioctls v0.22.1
+   Compiling carrick-kernel v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-kernel)
+   Compiling arc-swap v1.9.2
+   Compiling kvm-bindings v0.12.1
+   Compiling static_assertions v1.1.0
+   Compiling sharded-slab v0.1.7
+   Compiling matchers v0.2.0
+   Compiling tracing-log v0.2.0
+   Compiling thread_local v1.1.9
+   Compiling carrick-host-jit v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-host-jit)
+   Compiling nu-ansi-term v0.50.3
+   Compiling predicates-core v1.0.10
+   Compiling float-cmp v0.10.0
+   Compiling serde_with v3.22.0
+   Compiling normalize-line-endings v0.3.0
+   Compiling hex v0.4.3
+   Compiling assert_cmd v2.2.2
+   Compiling carrick-cli v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-cli)
+   Compiling difflib v0.4.0
+   Compiling termtree v0.5.1
+   Compiling predicates-tree v1.0.13
+   Compiling predicates v3.1.4
+   Compiling bstr v1.12.1
+   Compiling carrick-zeroed-pages v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-zeroed-pages)
+   Compiling wait-timeout v0.2.1
+   Compiling gimli v0.32.3
+   Compiling rustc-demangle v0.1.28
+   Compiling serde_derive v1.0.228
+   Compiling zerocopy-derive v0.8.48
+   Compiling zerofrom-derive v0.1.7
+   Compiling yoke-derive v0.8.2
+   Compiling zerovec-derive v0.11.3
+   Compiling zerofrom v0.1.8
+   Compiling yoke v0.8.2
+   Compiling displaydoc v0.2.5
+   Compiling zerocopy v0.8.48
+   Compiling tokio-macros v2.7.0
+   Compiling zerovec v0.11.6
+   Compiling tinystr v0.8.3
+   Compiling serde v1.0.228
+   Compiling tokio v1.52.3
+   Compiling icu_locale_core v2.2.0
+   Compiling potential_utf v0.1.5
+   Compiling zerotrie v0.2.4
+   Compiling tracing-attributes v0.1.31
+   Compiling icu_provider v2.2.0
+   Compiling icu_collections v2.2.0
+   Compiling carrick-guest-arch v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-guest-arch)
+   Compiling carrick-mmu-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-mmu-core)
+   Compiling carrick-sched-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-sched-core)
+   Compiling carrick-syscall-abi v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-syscall-abi)
+   Compiling carrick-core-abi v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-core-abi)
+   Compiling carrick-signal-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-signal-core)
+   Compiling carrick-abi v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-abi)
+   Compiling carrick-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-core)
+   Compiling carrick-fd-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-fd-core)
+   Compiling tracing v0.1.44
+   Compiling carrick-personality-api v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-personality-api)
+   Compiling carrick-el1-abi v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-el1-abi)
+   Compiling futures-macro v0.3.32
+   Compiling icu_normalizer v2.2.0
+   Compiling futures-util v0.3.32
+   Compiling carrick-guest-mem v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-guest-mem)
+   Compiling icu_properties v2.2.0
+   Compiling scroll_derive v0.13.1
+   Compiling carrick-personality-linux v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-personality-linux)
+   Compiling idna_adapter v1.2.2
+   Compiling idna v1.1.0
+   Compiling scroll v0.13.0
+   Compiling hyper v1.9.0
+   Compiling darling_macro v0.20.11
+   Compiling hyper-util v0.1.20
+   Compiling darling v0.20.11
+   Compiling goblin v0.10.5
+   Compiling url v2.5.8
+   Compiling derive_builder_core v0.20.2
+   Compiling carrick-el1-image v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-el1-image)
+   Compiling carrick-host v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-host)
+   Compiling carrick-signal-linux v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-signal-linux)
+   Compiling derive_builder_macro v0.20.2
+   Compiling tower v0.5.3
+   Compiling tokio-util v0.7.18
+   Compiling tokio-rustls v0.26.4
+   Compiling serde_urlencoded v0.7.1
+   Compiling hyper-rustls v0.27.9
+   Compiling tower-http v0.6.10
+   Compiling derive_builder v0.20.2
+   Compiling serde_spanned v0.6.9
+   Compiling toml_datetime v0.6.11
+   Compiling strum_macros v0.27.2
+   Compiling clap_derive v4.6.1
+   Compiling getset v0.1.6
+   Compiling toml_edit v0.22.27
+   Compiling clap v4.6.1
+   Compiling reqwest v0.12.28
+   Compiling oci-spec v0.8.4
+   Compiling olpc-cjson v0.1.4
+   Compiling jwt v0.16.0
+   Compiling chrono v0.4.44
+   Compiling toml v0.8.23
+   Compiling oci-client v0.15.0
+   Compiling carrick-cpl0-build-inputs v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-cpl0-build-inputs)
+   Compiling carrick-el1 v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-el1)
+   Compiling carrick-spec v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-spec)
+   Compiling carrick-vmm-kvm v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-vmm-kvm)
+   Compiling hickory-proto v0.26.1
+   Compiling carrick-softmmu v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-softmmu)
+   Compiling carrick-time-core v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-time-core)
+   Compiling carrick-softcpu-aarch64 v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-softcpu-aarch64)
+   Compiling tracing-subscriber v0.3.23
+   Compiling carrick-image v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-image)
+   Compiling carrick-conformance-contract v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-conformance-contract)
+   Compiling serde_repr v0.1.20
+   Compiling bollard-stubs v1.47.1-rc.27.3.1
+   Compiling hyperlocal v0.9.1
+   Compiling carrick-coordinator v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-coordinator)
+   Compiling carrick-conformance v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-conformance)
+   Compiling carrick-xtask v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-xtask)
+   Compiling bollard v0.18.1
+   Compiling carrick-test-support v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-test-support)
+warning: carrick-el1-image@0.1.0: EL1 stack unregistered native retirement: 4503 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring vector input: 6215 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native admission: 9175 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork publication: 8166 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork descriptors: 8678 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd inheritance: 5047 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd retirement: 9207 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork context: 3639 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork settlement: 3958 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service admission: 5846 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack host-owned return work: 8326 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service continuation: 6086 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service refusal: 6391 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native backing reply: 8966 / 11311 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring completed copyout: 10711 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring poll readiness: 8263 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe copyout: 10103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe backing preparation: 6790 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native wait copy: 12103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack declined fault signal: 11271 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal delivery copy: 11703 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service signal delivery: 11127 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack resumed signal delivery copy: 11575 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal supply admission: 11637 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal terminal exit: 8087 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal return: 6967 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack anonymous munmap: 4856 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack metadata grant: 5464 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack backing retirement: 7944 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack descriptor drain: 5736 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 image budget: 1652768 bytes loaded / 2097152 bytes; 444384 bytes headroom (margin 16384)
+warning: carrick-el1-image@0.1.0: EL1 image census: 1573730 B (3026 syms); btree 83864 B (128), drop_in_place 42232 B (102), fmt/Debug 19384 B (102)
+   Compiling carrick-mem v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-mem)
+   Compiling carrick-hal v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-hal)
+   Compiling carrick-thread v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-thread)
+   Compiling carrick-host-linux v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-host-linux)
+   Compiling carrick-aarch64 v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-aarch64)
+   Compiling carrick-vfs v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-vfs)
+   Compiling carrick-x86 v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-x86)
+   Compiling carrick-x86-cpl0-host v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-x86-cpl0-host)
+warning: associated function `new` is never used
+   --> crates/carrick-vmm-kvm/src/kvm.rs:312:19
+    |
+311 | impl CarrierKernelStats {
+    | ----------------------- associated function in this implementation
+312 |     pub(crate) fn new(cpus: Vec<VcpuKernelStats>) -> Self {
+    |                   ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `run_map` is never used
+   --> crates/carrick-vmm-kvm/src/kvm.rs:835:19
+    |
+802 | impl KvmVcpu {
+    | ------------ method in this implementation
+...
+835 |     pub(crate) fn run_map(&self) -> &KvmRunMap {
+    |                   ^^^^^^^
+
+warning: `carrick-vmm-kvm` (lib) generated 2 warnings
+   Compiling carrick-softcpu-aarch64-host v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-softcpu-aarch64-host)
+   Compiling carrick-runtime v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-runtime)
+   Compiling carrick-engine v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-engine)
+   Compiling carrick-embed v0.1.0 (/home/runner/work/carrick/carrick/crates/carrick-embed)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 46s
+     Running tests/a64_soft_run.rs (target/debug/deps/a64_soft_run-937f4505860bf1e3)
+
+running 1 test
+test soft_run_clock_nanosleep_wakes_with_every_other_thread_parked ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 0.95s
+

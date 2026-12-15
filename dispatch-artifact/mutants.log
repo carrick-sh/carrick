@@ -1,0 +1,7 @@
+=== Baseline (host=Linux/aarch64, logs=/home/runner/work/carrick/carrick/soft-aarch64-logs/mutants) ===
+baseline host_clock + soft_wake: ok
+baseline soft-a64 CLI witness: ok
+loaded soft-a64 CLI witness: 10/10
+baseline CPython _xxinterpchannels thread sleep: ok
+M1-private-counter-epoch (soft_wake): red exit=101 assertion=SoftVirtualClock::now()
+M1-private-counter-epoch (a64_soft_run): expected red stall/failure, got exit 0

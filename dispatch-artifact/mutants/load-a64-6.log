@@ -1,0 +1,70 @@
+build-cache: sccache unavailable; building without compiler cache
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.24s
+     Running `target/debug/carrick-xtask worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' run --locked -p carrick-xtask -- test-lanes args --lane soft-a64 --platform-features '--no-default-features --features syscall-shim,platform-linux'`
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running `target/debug/carrick-xtask test-lanes args --lane soft-a64 --platform-features '--no-default-features --features syscall-shim,platform-linux'`
+test-soft-a64-runtime: CARRICK_A64_ELF=/home/runner/work/carrick/carrick/target/debug/build/carrick-el1-image-a479aea4d6cd0e1c/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1
+test-soft-a64-runtime: -p carrick-cli --test a64_soft_run --no-default-features --features syscall-shim,platform-linux
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.28s
+     Running `target/debug/carrick-xtask worktree-run -- cargo --locked --config 'build.rustc-wrapper=""' test --locked --no-fail-fast -p carrick-cli --test a64_soft_run --no-default-features --features syscall-shim,platform-linux -- soft_run_clock_nanosleep_wakes_with_every_other_thread_parked`
+warning: carrick-el1-image@0.1.0: EL1 stack unregistered native retirement: 4503 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring vector input: 6215 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native admission: 9175 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork publication: 8166 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork descriptors: 8678 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd inheritance: 5047 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fd retirement: 9207 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork context: 3639 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native fork settlement: 3958 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service admission: 5846 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack host-owned return work: 8326 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service continuation: 6086 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service refusal: 6391 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native backing reply: 8966 / 11311 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring completed copyout: 10711 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring poll readiness: 8263 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe copyout: 10103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack ring pipe backing preparation: 6790 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native wait copy: 12103 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack declined fault signal: 11271 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal delivery copy: 11703 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack native service signal delivery: 11127 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack resumed signal delivery copy: 11575 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal supply admission: 11637 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal terminal exit: 8087 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack signal return: 6967 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack anonymous munmap: 4856 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack metadata grant: 5464 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack backing retirement: 7944 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 stack descriptor drain: 5736 / 12288 bytes (stack 16384, vector included)
+warning: carrick-el1-image@0.1.0: EL1 image budget: 1652768 bytes loaded / 2097152 bytes; 444384 bytes headroom (margin 16384)
+warning: carrick-el1-image@0.1.0: EL1 image census: 1573730 B (3026 syms); btree 83864 B (128), drop_in_place 42232 B (102), fmt/Debug 19384 B (102)
+warning: associated function `new` is never used
+   --> crates/carrick-vmm-kvm/src/kvm.rs:312:19
+    |
+311 | impl CarrierKernelStats {
+    | ----------------------- associated function in this implementation
+312 |     pub(crate) fn new(cpus: Vec<VcpuKernelStats>) -> Self {
+    |                   ^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: method `run_map` is never used
+   --> crates/carrick-vmm-kvm/src/kvm.rs:835:19
+    |
+802 | impl KvmVcpu {
+    | ------------ method in this implementation
+...
+835 |     pub(crate) fn run_map(&self) -> &KvmRunMap {
+    |                   ^^^^^^^
+
+warning: `carrick-vmm-kvm` (lib) generated 2 warnings
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.47s
+     Running tests/a64_soft_run.rs (target/debug/deps/a64_soft_run-937f4505860bf1e3)
+
+running 1 test
+test soft_run_clock_nanosleep_wakes_with_every_other_thread_parked ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 38 filtered out; finished in 1.45s
+
+test-soft-a64-runtime: 1 test(s) passed for filter 'soft_run_clock_nanosleep_wakes_with_every_other_thread_parked'
