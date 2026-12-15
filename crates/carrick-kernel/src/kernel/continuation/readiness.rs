@@ -1184,6 +1184,33 @@ pub enum IdleRootExitRefusal {
     UnissuedBinding,
     #[error("root exit owner {owner} is not a live host thread")]
     OwnerGone { owner: ThreadKey },
+    /// A ring-owned exiting member whose process has no live host member
+    /// the zone's records name (#4123). The census fields are the real
+    /// values the lookup saw, for the stuck row's read-only pass.
+    #[error(
+        "root exit owner {owner} is not a live host thread, and no host member of its process was found: \
+         exiting record {exiting_found} on page {page:#x}; {page_records} record(s) on that page \
+         (first tid {first_tid} serial {first_serial}); {mm_records} record(s) on its MM \
+         (first tid {mm_first_tid} serial {mm_first_serial} page {mm_first_page:#x}); \
+         any-MM record with its tid: serial {tid_serial} mm {tid_mm:#x} page {tid_page:#x}; \
+         crossing mm {crossing_mm:#x}"
+    )]
+    NoHostMember {
+        owner: ThreadKey,
+        exiting_found: bool,
+        page: u64,
+        page_records: u32,
+        first_tid: u64,
+        first_serial: u64,
+        mm_records: u32,
+        mm_first_tid: u64,
+        mm_first_serial: u64,
+        mm_first_page: u64,
+        tid_serial: u64,
+        tid_mm: u64,
+        tid_page: u64,
+        crossing_mm: u64,
+    },
     #[error("root exit owner {owner} runs mm {task_mm:?}, the crossing named {crossing_mm:?}")]
     MmMismatch {
         owner: ThreadKey,
@@ -1216,10 +1243,10 @@ impl Kernel {
         // A ring-owned member (#4114, #4123) has no host thread: the ring's
         // owner already decided the process's exit, and a host member of the
         // same process applies it.
-        let thread = self
-            .exact_thread_for_scheduler(exiting)
-            .or_else(|| self.ring_member_terminal_host(binding))
-            .ok_or(IdleRootExitRefusal::OwnerGone { owner: exiting })?;
+        let thread = match self.exact_thread_for_scheduler(exiting) {
+            Some(thread) => thread,
+            None => self.ring_member_terminal_host(binding, exiting)?,
+        };
         let owner = thread.key();
         let task = thread
             .task()
@@ -1246,8 +1273,11 @@ impl Kernel {
     fn ring_member_terminal_host(
         &self,
         binding: carrick_core_abi::ExecutionBinding,
-    ) -> Option<Arc<crate::kernel::objects::Thread>> {
-        let zone = crate::el1_zone::zone()?;
+        owner: ThreadKey,
+    ) -> Result<Arc<crate::kernel::objects::Thread>, IdleRootExitRefusal> {
+        let Some(zone) = crate::el1_zone::zone() else {
+            return Err(IdleRootExitRefusal::OwnerGone { owner });
+        };
         let records = || {
             (1..carrick_sched_core::ZONE_RECORDS).filter_map(|raw| {
                 let id = carrick_sched_core::RecordId::from_raw(raw as u32)?;
@@ -1255,24 +1285,53 @@ impl Kernel {
                 (identity.tid != 0 && identity.mm == binding.mm.raw()).then_some(identity)
             })
         };
-        let page = records()
-            .find(|identity| {
-                identity.tid == binding.task.raw()
-                    && identity.serial == binding.thread_generation.raw()
-            })?
-            .lifecycle_page;
-        if page == 0 {
-            return None;
+        let exiting = records().find(|identity| {
+            identity.tid == binding.task.raw() && identity.serial == binding.thread_generation.raw()
+        });
+        let page = exiting.map_or(0, |identity| identity.lifecycle_page);
+        if page != 0
+            && let Some(thread) = records()
+                .filter(|identity| identity.lifecycle_page == page)
+                .find_map(|identity| {
+                    let key = ThreadKey::from_zone_identity(
+                        i32::try_from(identity.tid).ok()?,
+                        std::num::NonZeroU64::new(identity.serial)?,
+                    )?;
+                    self.exact_thread_for_scheduler(key)
+                })
+        {
+            return Ok(thread);
         }
-        records()
-            .filter(|identity| identity.lifecycle_page == page)
-            .find_map(|identity| {
-                let key = ThreadKey::from_zone_identity(
-                    i32::try_from(identity.tid).ok()?,
-                    std::num::NonZeroU64::new(identity.serial)?,
-                )?;
-                self.exact_thread_for_scheduler(key)
+        let any_tid = (1..carrick_sched_core::ZONE_RECORDS).find_map(|raw| {
+            let id = carrick_sched_core::RecordId::from_raw(raw as u32)?;
+            let identity = zone.record(id).identity();
+            (identity.tid == binding.task.raw()).then_some(identity)
+        });
+        let on_page: Vec<_> = records()
+            .filter(|identity| page != 0 && identity.lifecycle_page == page)
+            .collect();
+        let on_mm: Vec<_> = records()
+            .filter(|identity| {
+                identity.tid != binding.task.raw()
+                    || identity.serial != binding.thread_generation.raw()
             })
+            .collect();
+        Err(IdleRootExitRefusal::NoHostMember {
+            owner,
+            exiting_found: exiting.is_some(),
+            page,
+            page_records: on_page.len() as u32,
+            first_tid: on_page.first().map_or(0, |identity| identity.tid),
+            first_serial: on_page.first().map_or(0, |identity| identity.serial),
+            mm_records: on_mm.len() as u32,
+            mm_first_tid: on_mm.first().map_or(0, |identity| identity.tid),
+            mm_first_serial: on_mm.first().map_or(0, |identity| identity.serial),
+            mm_first_page: on_mm.first().map_or(0, |identity| identity.lifecycle_page),
+            tid_serial: any_tid.map_or(0, |identity| identity.serial),
+            tid_mm: any_tid.map_or(0, |identity| identity.mm),
+            tid_page: any_tid.map_or(0, |identity| identity.lifecycle_page),
+            crossing_mm: binding.mm.raw(),
+        })
     }
 
     /// Deliver only the released member's record interests. Record reuse and a
