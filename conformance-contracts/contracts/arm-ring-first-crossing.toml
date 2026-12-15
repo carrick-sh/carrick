@@ -1,3 +1,14 @@
+# #4125 (P3 of #4114): a ring-owned member of the ARM root (its process holds
+# a host task context: owner Root or Unowned) leaves an allowlisted crossing
+# no ring stage served as the plain forward, the exit x86 CPL0's Forward arm
+# takes for the same unclaimed_native_syscall decision, and its carrier
+# serves it under ForwardAuthority::TaskMember (shared forward::
+# serve_member_forward). It is no longer a ServiceOperation::Crossing service
+# the carrier refuses as a counted ENOSYS. The crossing allowlist, a fork
+# child's in-ring counted ENOSYS and this contract's budgets are unchanged.
+# Witnesses: carrick-el1-linux dispatch::tests::
+# native_fork_child_unclaimed_syscall_is_refused_before_any_crossing and
+# native_fork_child_futex_wake_forward_is_an_invariant_break.
 # #1028: type physical custody diagnostic reasons; no change to this
 # contract's semantics or work budgets. The host dispatch test
 # physical_custody_reasons_preserve_fatal_codes_and_debug_text checks
