@@ -3238,6 +3238,59 @@ fn mounted_static_x86_root_and_its_thread_sleep_in_ring() {
     );
 }
 
+/// #4151 (x86 ISA witness): a ring-owned worker thread calling `clock_nanosleep`
+/// (relative `CLOCK_MONOTONIC`, relative `CLOCK_REALTIME`, and `TIMER_ABSTIME`
+/// `CLOCK_MONOTONIC`) while the root thread is parked on an untimed futex wakes
+/// at its deadline and joins cleanly (exit 42). Absolute `CLOCK_REALTIME` keeps
+/// the tracked x86 ring-first `-ENOSYS` refusal (`#1981`), reported explicitly.
+#[test]
+fn mounted_static_x86_clock_nanosleep_wakes_with_every_other_thread_parked() {
+    if skip_without_kvm() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let elf = dir.path().join("x86-clock-nanosleep-parked");
+    compile_assembly_with_flags(
+        "x86_clock_nanosleep_parked.c",
+        &elf,
+        &[
+            "-fno-stack-protector",
+            "-fno-asynchronous-unwind-tables",
+            "-O1",
+        ],
+    );
+    let native = clean_command(&elf)
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("run native x86-clock-nanosleep-parked oracle");
+    assert_eq!(
+        (native.status.code(), native.stdout.as_slice()),
+        (Some(42), b"T:R=0\n".as_slice()),
+        "native oracle failed: stderr={}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+
+    let started = Instant::now();
+    let guest = run_mounted_binary(&elf, "x86-clock-nanosleep-parked", false);
+    let elapsed = started.elapsed();
+    assert_eq!(
+        guest.status.code(),
+        Some(42),
+        "x86 ring clock_nanosleep with root parked failed (91..98 name the step): stdout={} stderr={}",
+        String::from_utf8_lossy(&guest.stdout),
+        String::from_utf8_lossy(&guest.stderr)
+    );
+    assert!(
+        guest.stdout == b"T:R=-38\n" || guest.stdout == b"T:R=0\n",
+        "unexpected x86 clock_nanosleep output: {:?}",
+        String::from_utf8_lossy(&guest.stdout)
+    );
+    assert!(
+        elapsed >= Duration::from_millis(60),
+        "three 20 ms ring clock_nanosleep cases finished too early: {elapsed:?}"
+    );
+}
+
 /// Run `command` with its stdin a pipe the harness writes one byte to only
 /// after the guest printed `lines` `S` lines, each one a timed park's
 /// expiry. When they have not all come by `give_up` the harness closes
