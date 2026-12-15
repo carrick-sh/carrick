@@ -306,34 +306,12 @@ fn resolve_custody_residency(
     custody: &crate::trap::CarrierVmCustody,
     region: RetainedAbiRegion<'_>,
 ) -> Option<Box<carrick_el1_abi::ResolvedResidencyTable<HostMetadataExtentPin>>> {
-    let pointer = region.record_ptr::<carrick_el1_abi::FrameGrantResidencyTable>(
-        carrick_el1_abi::EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize,
-    )?;
-    let bootstrap_host =
-        region.record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)?;
-    let bootstrap_host = core::ptr::NonNull::new(bootstrap_host)?;
     let generation = custody.live_generation()?;
     let resolver = HostMetadataExtentResolver {
         custody,
         generation,
     };
-    let mut resolved = Box::new(carrick_el1_abi::ResolvedResidencyTable::new());
-    // SAFETY: `pointer` and `bootstrap_host` belong to this retained carrier
-    // region, and `resolver` pins any dynamic extents for the live generation.
-    unsafe {
-        resolved
-            .refresh(
-                &*pointer,
-                &resolver,
-                Some((
-                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE,
-                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
-                    bootstrap_host,
-                )),
-            )
-            .ok()?;
-    }
-    Some(resolved)
+    carrick_aarch64::fork_crossing::resolve_custody_residency(region, &resolver)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -365,7 +343,7 @@ fn settle_native_exec_predecessor(
     let Some(residency) = resolved_residency.view() else {
         return false;
     };
-    let Some(returns) = retained_reservations(region) else {
+    let Some(returns) = region.retired_reservations() else {
         return false;
     };
     let settled = {
@@ -1670,8 +1648,8 @@ fn retain_fork_custody_rows(
 }
 
 /// Apply the neutral stock owner's verdicts in a live loan, an authenticated
-/// terminal maintenance-root, or a settlement-exclusion venue. This supplies mechanics;
-/// release-once, hygiene, tag retirement and pin disposal stay with ForkStock.
+/// terminal maintenance-root, or a settlement-exclusion venue, through the
+/// shared AArch64 quarantine reclaim in `carrick_aarch64::fork_crossing`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn reclaim_fork_stock(
     custody: &crate::trap::CarrierVmCustody,
@@ -1681,61 +1659,35 @@ fn reclaim_fork_stock(
     zone: &carrick_el1_abi::ZoneTables,
     execution: carrick_hal::fork_stock::ReclaimExecution,
 ) -> Result<usize, carrick_hal::fork_stock::ForkStockServiceError> {
-    use carrick_hal::fork_stock::{ForkStockServiceError, SlotAbsence};
+    use carrick_hal::fork_stock::ForkStockServiceError;
     if !stock.owner.has_quarantine() {
         return Ok(0);
     }
-    let inventory = stock
-        .inventory()
-        .ok_or(ForkStockServiceError::OccupancyUnavailable)?;
-    let resolved_residency =
-        resolve_custody_residency(custody, region).ok_or(ForkStockServiceError::InvalidRecord)?;
-    let residency = resolved_residency
-        .view()
+    let generation = custody
+        .live_generation()
         .ok_or(ForkStockServiceError::InvalidRecord)?;
-    let returns = retained_reservations(region).ok_or(ForkStockServiceError::InvalidRecord)?;
+    let resolver = HostMetadataExtentResolver {
+        custody,
+        generation,
+    };
+    let inventory = stock.inventory();
     let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-    let reclaimed = stock.owner.reclaim(
-        ledger,
-        execution,
-        |mm| {
-            // The shared guest owner frees this entry only after root retirement.
-            if zone.spaces.find(mm.raw()).is_some() {
-                return None;
-            }
-            SlotAbsence::scan(
-                mm,
-                (0..carrick_sched_core::ZONE_SLOTS)
-                    .filter_map(carrick_guest_arch::SlotId::from_index)
-                    .map(|slot| zone.installed_space(slot)),
-            )
-        },
-        |pages| {
-            // SAFETY: the stock owner issues only quarantined tables of a
-            // retired MM after every slot published its absence.
-            unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages) }
-        },
-        |life| {
-            // SAFETY: the stock's lifecycle extent is the read-write extent
-            // `install_fork_lifecycle` mapped, which `custody` retains for
-            // the carrier's life; this crossing holds the stock's exclusion
-            // over the loan's record for as long as it uses the window.
-            unsafe {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-            }
-            .is_some_and(|window| window.clear(life))
-        },
-        |absence| {
-            carrick_hal::fork_stock::release_unpublished_child_mm(
-                &zone.spaces,
-                &*inventory,
-                &residency,
-                returns,
-                absence,
-            )
-        },
-        &mut sink,
-    );
+    // SAFETY: `custody`'s ledger retains the stock's lifecycle extent and
+    // table arenas read-write for the carrier's life, and this caller holds
+    // the stock's exclusion.
+    let reclaimed = unsafe {
+        carrick_aarch64::fork_crossing::reclaim_fork_stock(
+            &mut stock.owner,
+            ledger,
+            custody.ledger(),
+            &resolver,
+            inventory.as_deref(),
+            region,
+            zone,
+            execution,
+            &mut sink,
+        )
+    };
     // A broken invariant ends the run here, once for every caller, never a
     // refusal the guest sees or a deferral the next drain retries (#3132).
     if let Err(ForkStockServiceError::BrokenRelease(broken)) = reclaimed {

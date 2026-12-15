@@ -170,6 +170,154 @@ pub fn retain_custody_rows<F: crate::fork::ForkCustody>(
     Ok(retained)
 }
 
+/// Resolve the retained EL1 frame-grant residency table in `region`, pinning
+/// any dynamic metadata extents through `resolver`. Every AArch64 carrier
+/// (HVF, soft) resolves its residency table here before releasing a retired
+/// child MM or exec predecessor.
+pub fn resolve_custody_residency<R: carrick_core_abi::MetadataExtentResolver>(
+    region: RetainedAbiRegion<'_>,
+    resolver: &R,
+) -> Option<Box<carrick_el1_abi::ResolvedResidencyTable<R::Pin>>> {
+    let pointer = region.record_ptr::<carrick_el1_abi::FrameGrantResidencyTable>(
+        carrick_el1_abi::EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize,
+    )?;
+    let bootstrap_host =
+        region.record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)?;
+    let bootstrap_host = core::ptr::NonNull::new(bootstrap_host)?;
+    let mut resolved = Box::new(carrick_el1_abi::ResolvedResidencyTable::new());
+    // SAFETY: `pointer` and `bootstrap_host` belong to the retained EL1
+    // region for `'region`, and `resolver` pins any dynamic extents for the
+    // carrier's live generation.
+    unsafe {
+        resolved
+            .refresh(
+                &*pointer,
+                resolver,
+                Some((
+                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE,
+                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
+                    bootstrap_host,
+                )),
+            )
+            .ok()?;
+    }
+    Some(resolved)
+}
+
+/// Reclaim quarantined children from `stock` on AArch64: once a quarantined
+/// child MM is no longer published in `zone.spaces` and absent from every
+/// zone slot, clear its quarantined table frames and lifecycle record, retire
+/// its inventory and residency rows, settle its owed returns in `region`'s
+/// [`carrick_core::mm::reservation::RetiredReservationTable`], and pass its
+/// physical custody to `sink`.
+///
+/// Every AArch64 carrier (HVF, soft) drives quarantine reclaim here; until
+/// this slice HVF kept its own copy in `metadata_grant.rs`. Callers treat
+/// [`carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease`] as a
+/// carrier-ending invariant breach (#3132), never a guest refusal or deferred
+/// retry.
+///
+/// Safe code cannot call this directly because it zeroes table frames and
+/// lifecycle records through `venue`'s raw host pointers:
+///
+/// ```compile_fail,E0133
+/// use carrick_aarch64::fork_crossing::reclaim_fork_stock;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_core_abi::MetadataExtentResolver;
+/// use carrick_el1_abi::ZoneTables;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::fork_stock::{
+///     ChildAddressTags, ForkCustodySink, ForkStock, ForkTableLedger, ReclaimExecution,
+/// };
+/// fn probe<T: ChildAddressTags, C, S: ForkCustodySink<C>>(
+///     stock: &mut ForkStock<T, C>,
+///     ledger: &mut impl ForkTableLedger,
+///     venue: &impl ForkFrameVenue,
+///     resolver: &impl MetadataExtentResolver,
+///     region: RetainedAbiRegion<'_>,
+///     zone: &ZoneTables,
+///     execution: ReclaimExecution,
+///     sink: &mut S,
+/// ) {
+///     let _ = reclaim_fork_stock(
+///         stock, ledger, venue, resolver, None, region, zone, execution, sink,
+///     );
+/// }
+/// ```
+///
+/// # Safety
+///
+/// `venue` must retain `stock`'s read-write table arenas and lifecycle extent
+/// for the whole call, and the caller must hold `stock`'s exclusion over
+/// those frames and lifecycle records while `reclaim_fork_stock` clears them.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn reclaim_fork_stock<
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C,
+    S: carrick_hal::fork_stock::ForkCustodySink<C>,
+>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    resolver: &impl carrick_core_abi::MetadataExtentResolver,
+    inventory: Option<&dyn carrick_hal::PhysicalFrameInventory>,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    execution: carrick_hal::fork_stock::ReclaimExecution,
+    sink: &mut S,
+) -> Result<usize, carrick_hal::fork_stock::ForkStockServiceError> {
+    use carrick_hal::fork_stock::{ForkStockServiceError, SlotAbsence};
+    if !stock.has_quarantine() {
+        return Ok(0);
+    }
+    let inventory = inventory.ok_or(ForkStockServiceError::OccupancyUnavailable)?;
+    let resolved_residency =
+        resolve_custody_residency(region, resolver).ok_or(ForkStockServiceError::InvalidRecord)?;
+    let residency = resolved_residency
+        .view()
+        .ok_or(ForkStockServiceError::InvalidRecord)?;
+    let returns = region
+        .retired_reservations()
+        .ok_or(ForkStockServiceError::InvalidRecord)?;
+    stock.reclaim(
+        ledger,
+        execution,
+        |mm| {
+            // The shared guest owner frees this entry only after root retirement.
+            if zone.spaces.find(mm.raw()).is_some() {
+                return None;
+            }
+            SlotAbsence::scan(
+                mm,
+                (0..carrick_sched_core::ZONE_SLOTS)
+                    .filter_map(carrick_guest_arch::SlotId::from_index)
+                    .map(|slot| zone.installed_space(slot)),
+            )
+        },
+        |pages| {
+            // SAFETY: `stock` issues only quarantined tables of a retired MM
+            // after every slot published its absence; caller retains `venue`.
+            unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(venue, pages) }
+        },
+        |life| {
+            // SAFETY: `stock`'s read-write lifecycle extent is retained by
+            // `venue` under the caller's stock exclusion.
+            unsafe { carrick_hal::fork_stock::frame_venue::lifecycle_window(venue, life) }
+                .is_some_and(|window| window.clear(life))
+        },
+        |absence| {
+            carrick_hal::fork_stock::release_unpublished_child_mm(
+                &zone.spaces,
+                inventory,
+                &residency,
+                returns,
+                absence,
+            )
+        },
+        sink,
+    )
+}
+
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
 /// of words every bit pattern of which is valid, so a view of guest bytes
 /// as one is sound. Sealed: no other type is read off a stopped stack here.

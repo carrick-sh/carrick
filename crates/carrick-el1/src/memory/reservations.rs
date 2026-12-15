@@ -28,6 +28,16 @@ impl owner::ReservationGeometry for NativeReservationGeometry {
 }
 pub type SharedReservations =
     owner::SharedReservations<LinuxReservationPolicy, NativeReservationGeometry>;
+const _: () = assert!(
+    core::mem::size_of::<SharedReservations>()
+        == core::mem::size_of::<owner::RetiredReservationTable>()
+);
+const _: () = assert!(
+    core::mem::align_of::<SharedReservations>()
+        == core::mem::align_of::<owner::RetiredReservationTable>()
+);
+const _: () =
+    assert!(SharedReservations::LAYOUT_HASH == owner::RetiredReservationTable::LAYOUT_HASH);
 /// The same reservation owner in CPL0's compact supervisor metadata geometry.
 pub struct X86Cpl0ReservationGeometry;
 impl owner::ReservationGeometry for X86Cpl0ReservationGeometry {
@@ -48,6 +58,16 @@ impl owner::ReservationGeometry for X86Cpl0ReservationGeometry {
 }
 pub type X86Cpl0Reservations =
     owner::SharedReservations<LinuxReservationPolicy, X86Cpl0ReservationGeometry>;
+const _: () = assert!(
+    core::mem::size_of::<X86Cpl0Reservations>()
+        == core::mem::size_of::<owner::RetiredReservationTable>()
+);
+const _: () = assert!(
+    core::mem::align_of::<X86Cpl0Reservations>()
+        == core::mem::align_of::<owner::RetiredReservationTable>()
+);
+const _: () =
+    assert!(X86Cpl0Reservations::LAYOUT_HASH == owner::RetiredReservationTable::LAYOUT_HASH);
 pub type X86Cpl0Zone = carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>;
 /// The x86 host's view of the CPL0 table's node banks. CPL0's allocator
 /// carves every bank from its bootstrap arena (it has no dynamic grants), so

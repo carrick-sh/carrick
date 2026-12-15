@@ -39,6 +39,27 @@ impl<'a> RetainedAbiRegion<'a> {
             .is_multiple_of(core::mem::align_of::<T>())
             .then_some(pointer.cast())
     }
+
+    /// The guest's shared reservation table in the retained carrier region,
+    /// where a retired MM's root leaves its owed returns for the MM's release
+    /// receipt ([`carrick_hal::fork_stock::release_unpublished_child_mm`]).
+    ///
+    /// Returns the policy- and geometry-neutral
+    /// [`carrick_core::mm::reservation::RetiredReservationTable`] view, whose
+    /// layout and `LAYOUT_HASH` are identical to the EL1 reservation table and
+    /// which exposes only whole-MM retired-return settlement and lock-free
+    /// inspection.
+    pub fn retired_reservations(
+        self,
+    ) -> Option<&'a carrick_core::mm::reservation::RetiredReservationTable> {
+        let pointer = self.record_ptr::<carrick_core::mm::reservation::RetiredReservationTable>(
+            carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+        )?;
+        // SAFETY: the zero-valid reservation table in the retained EL1 region;
+        // every field is atomic or guarded by its owner's root lock, and
+        // whole-MM settlement touches only retired MMs' deferred-return slots.
+        Some(unsafe { &*pointer })
+    }
 }
 
 /// Read only a complete aligned terminal record on the stopped CPU's ABI stack.
