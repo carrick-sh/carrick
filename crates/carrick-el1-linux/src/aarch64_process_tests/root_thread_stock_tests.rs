@@ -127,3 +127,35 @@ fn slot_controls_are_only_a_slot_pages_own() {
         carrick_el1_abi::LIFECYCLE_CONTROLS_OFFSET
     );
 }
+
+/// A root that reaches its first process entry with a host-born member
+/// already on its page keeps the host ledger's stock: the member's entry has
+/// that owner, so the ring's stock would be its second. The entry admits
+/// (the member is imported) and the page is not marked ring-stocked.
+#[test]
+fn arm_root_with_host_born_members_keeps_the_host_stock() {
+    let arena = Box::leak(Box::new(
+        carrick_kernel::kernel::objects::TestThreadControlArena::try_new().unwrap(),
+    ));
+    assert!(
+        arena.lifecycle().slot_controls().is_some(),
+        "a host page heads a slot"
+    );
+    let fixture = Box::leak(Box::new(Fixture::with_page(
+        0x10000,
+        asid(1),
+        5,
+        arena.lifecycle(),
+    )));
+    let _sibling = imported_thread(fixture);
+    let mut service = fixture.process_service();
+    fixture
+        .enter(
+            fixture.control,
+            fixture_ttbr0(fixture),
+            &mut service,
+            |_| (),
+        )
+        .expect("a root with a host-born member admits");
+    assert!(!fixture.page.ring_stocked());
+}
