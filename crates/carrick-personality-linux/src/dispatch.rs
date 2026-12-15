@@ -2128,11 +2128,7 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 returned: None,
                 forward_reason: if family == Family::Unported {
                     ForwardReason::Unported
-                } else if matches!(
-                    family,
-                    Family::Signal(_)
-                        | Family::Lifecycle(LifecycleCall::Exit | LifecycleCall::ExitGroup)
-                ) {
+                } else if matches!(family, Family::Signal(_)) {
                     // A ring-owned terminal is never a host crossing: the
                     // carrier refuses a member's exit or group exit (#2941).
                     ForwardReason::RingOwedWorkRerun
