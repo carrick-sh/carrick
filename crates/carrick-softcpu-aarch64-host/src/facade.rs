@@ -1209,6 +1209,28 @@ impl SoftStage2 {
     }
 }
 
+// SAFETY: an installed window's `WindowHost` keeps its host backing mapped
+// over exactly the window's GPA range until the window is unmapped or the
+// carrier drops. `frame_host` answers only a span one installed window
+// covers; `retained_metadata` answers only a whole window inside the EL1
+// dynamic metadata aperture, which EL1 maps identity (kernel VA = GPA).
+unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for SoftStage2 {
+    fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<NonNull<u8>> {
+        NonNull::new(self.host_ptr(frame.raw(), len)?)
+    }
+
+    fn retained_metadata(
+        &self,
+        address: carrick_guest_arch::KernelVa,
+        len: usize,
+    ) -> Option<(NonNull<u8>, u64, usize)> {
+        let window = self.window_for_range(address.raw(), len)?;
+        let span = usize::try_from(window.end.checked_sub(window.start)?).ok()?;
+        carrick_aarch64::carrier_custody::el1_dynamic_metadata_holds(window.start, span)
+            .then_some((window.host, window.start, span))
+    }
+}
+
 /// Host file backing parameters for [`SoftStage2::map_file_alias`].
 #[derive(Debug, Clone, Copy)]
 pub struct FileAliasSpec {
@@ -5267,6 +5289,103 @@ mod tests {
             write: true,
             exec: false,
         }
+    }
+
+    /// The soft carrier as the fork stock's frame venue (#4102 L6a-2): the
+    /// shared hygiene in `carrick_hal::fork_stock::frame_venue` reads and
+    /// clears through the soft windows `map_owned_anonymous` installs.
+    #[test]
+    fn soft_frame_venue_answers_only_a_span_one_installed_window_covers() {
+        use carrick_hal::fork_stock::frame_venue::{
+            ForkFrameVenue, clear_tables, physical_ptr, tables_clean,
+        };
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let gpa = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let len = 4 * GUEST_PAGE_BYTES;
+        let host = stage2
+            .map_owned_anonymous(gpa, len, rw_perms(), false)
+            .expect("map a table arena window");
+
+        let frame = FrameGpa::new(gpa + 0x3000);
+        assert_eq!(
+            stage2.frame_host(frame, 4096),
+            NonNull::new(host.as_ptr().wrapping_add(0x3000))
+        );
+        assert_eq!(
+            physical_ptr::<[u8; 4096]>(&stage2, frame).map(|ptr| ptr as usize),
+            Ok(host.as_ptr() as usize + 0x3000)
+        );
+        assert_eq!(
+            stage2.frame_host(FrameGpa::new(gpa + len - 4095), 4096),
+            None,
+            "a span past the window's end was answered"
+        );
+        assert_eq!(stage2.frame_host(FrameGpa::new(gpa - 4096), 4096), None);
+
+        // Two table frames, dirtied at their last byte, cleared all or
+        // nothing through the shared hygiene.
+        let tables = [
+            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(gpa + 0x1000)).unwrap(),
+            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(gpa + 0x2000)).unwrap(),
+        ];
+        stage2.write_gpa_bytes(gpa + 0x1fff, &[0x81]).unwrap();
+        stage2.write_gpa_bytes(gpa + 0x2fff, &[0x18]).unwrap();
+        assert!(!tables_clean(&stage2, &tables));
+        let unmapped = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(gpa + len)).unwrap();
+        // SAFETY: test frames nothing else uses.
+        assert!(!unsafe { clear_tables(&stage2, &[tables[0], unmapped]) });
+        let mut byte = [0u8; 1];
+        stage2.read_gpa_bytes(gpa + 0x1fff, &mut byte).unwrap();
+        assert_eq!(byte, [0x81], "a frame was cleared beside an unmapped one");
+        // SAFETY: as above.
+        assert!(unsafe { clear_tables(&stage2, &tables) });
+        assert!(tables_clean(&stage2, &tables));
+    }
+
+    #[test]
+    fn soft_frame_venue_answers_retained_metadata_only_inside_the_el1_aperture() {
+        use carrick_el1_abi::{
+            EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE, ForkLifecycleLoan,
+        };
+        use carrick_guest_arch::KernelVa;
+        use carrick_hal::fork_stock::frame_venue::{ForkFrameVenue, lifecycle_window};
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let life = ForkLifecycleLoan::ARM_DEFAULT;
+        let len = 16 * GUEST_PAGE_BYTES;
+        let host = stage2
+            .map_owned_anonymous(life.page.raw(), len, rw_perms(), false)
+            .expect("map a lifecycle window");
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(life.page.raw() + 0x80), 64),
+            Some((host, life.page.raw(), len as usize))
+        );
+        let window = lifecycle_window(&stage2, life).expect("the loan's record is retained");
+        stage2
+            .write_gpa_bytes(life.page.raw() + 0x28, &[0x5e])
+            .unwrap();
+        assert!(!window.is_zero(life));
+        assert!(window.clear(life));
+        assert!(window.is_zero(life));
+
+        // A window straddling the aperture's end, and one below it.
+        let straddle = EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE - 0x8000;
+        stage2
+            .map_owned_anonymous(straddle, 0x10000, rw_perms(), false)
+            .expect("map a straddling window");
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(straddle), 64),
+            None,
+            "a window straddling the aperture's end was answered"
+        );
+        let below = EL1_DYNAMIC_METADATA_BASE - 0x10_0000;
+        stage2
+            .map_owned_anonymous(below, 0x10000, rw_perms(), false)
+            .expect("map a window below the aperture");
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(below), 64),
+            None,
+            "a window below the aperture was answered"
+        );
     }
 
     fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {
