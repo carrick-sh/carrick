@@ -1,0 +1,4 @@
+test = "carrick_runtime::vcpu_loop::executor::carrier::tests::zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread"
+reason = "#4123 (P1 of #4114): a carrier lane no longer hands an idle root exit to the exiting thread's host job; it publishes the ring's verdict as the run's terminal itself, so a ring-owned exiting member (no host thread) ends the run. The replacement keeps every assertion that still holds (executor survives, slot settled, vfork child not woken or owed) and adds the lane's exact once-only publication for a ring-owned member, the host leader and a process with no host member."
+replaced_by = "carrick_runtime::vcpu_loop::executor::carrier::tests::zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner"
+pr = 4126
