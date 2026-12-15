@@ -3,12 +3,13 @@
  * soft-run`), where the process's threads run in the ring on the idle seat.
  * Each leaf parks in a timed FUTEX_WAIT in the ring; the gate's wake hands
  * a leaf to the host, whose first entry must start it with the wait ended.
- * Built with -DLEAVES=4 the births stay within the initial host stock.
+ * Built with -DLEAVES=4 the births stay within the page's own entries.
  *
  * The root clones LEAVES threads that all stay alive: each parks on `gate`
- * in a futex wait until the root opens it. Live births keep the host-stocked
- * birth pool from refilling by reuse, so a birth finds it empty and asks the
- * carrier for thread stock (`CarrierWork { ThreadStock }`). The root then
+ * in a futex wait until the root opens it. Live births keep the root's
+ * birth pool from refilling by reuse, so past the lifecycle page's 8
+ * entries (and past each 16-entry segment) a birth needs the ring's thread
+ * stock to link another segment (#4114). The root then
  * opens the gate, joins every leaf on its cleared tid word and writes "S\n".
  * Expected stdout "S\n", exit 42 (as on Linux). 91 a clone failed, 92 a
  * leaf's gate wait failed (its errno on stdout as "Ennn"), 93 a join
