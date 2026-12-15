@@ -7564,6 +7564,13 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         queued
     }
 
+    /// Whether any slot's zone run queue holds a runnable thread (#4141).
+    pub fn has_queued(&self) -> bool {
+        self.queued_map
+            .iter()
+            .any(|word| word.load(Ordering::Acquire) != 0)
+    }
+
     /// EL1 on idle `thief`: take a queued thread it may run from another
     /// slot's run queue (never a home record, which must run on its home) and
     /// switch it in. Takes the victim's lock only (never two slot locks).
@@ -7812,12 +7819,15 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Pay affinity probe debt only after releasing the process graph lock.
     /// Each held record is taken by clearing its hint; claim CAS is authority.
-    pub fn probe_held(&self, effects: &mut WakeEffects) {
+    /// Returns how many held records were placed onto a slot's run queue.
+    pub fn probe_held(&self, effects: &mut WakeEffects) -> usize {
         fence(Ordering::SeqCst);
         let passes = OwedPasses::new();
+        let mut placed = 0;
         self.probe_held_inner(
             None,
             &mut |id, placement| {
+                placed += 1;
                 if placement.resched {
                     effects.request_reschedule(placement.slot);
                 }
@@ -7826,6 +7836,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             &passes,
         );
         passes.fold_into(effects);
+        placed
     }
 
     /// Native handbacks never borrow an unchecked default slot. Host-backed

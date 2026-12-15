@@ -1381,7 +1381,7 @@ fn deliver_placement(placed: Option<carrick_el1_abi::HostPlacement>) -> bool {
             // there yields to within a slice. The one funnel of every host
             // placement (a host futex wake, a native handback, a first
             // entry); the scheduler recomputes its deadlines (#4141).
-            deliver_handback_event(HandbackEvent::ZoneDemandChanged);
+            notify_zone_demand_changed();
             true
         }
         None => false,
@@ -1516,11 +1516,13 @@ pub enum HandbackEvent<'a> {
     /// A native queue retained work without a live driver. Wake execution
     /// capacity through the scheduler control epoch, without a host task row.
     NativeQueued,
-    /// The host placed a thread on a slot's zone run queue
-    /// (`deliver_placement`, the funnel of every host placement). The zone
-    /// demand on that slot's guest CPU changed: the host preemption driver
-    /// recomputes its fairness deadlines, so a host-loaded thread the slot's
-    /// executor runs yields to it within a slice (#4141).
+    /// A slot's zone run queue gained or revealed runnable work on a guest CPU
+    /// (`deliver_placement`, `probe_held_completions`,
+    /// `el1_delegation::deliver_boundary_wakes`, or
+    /// `carrier_loop::publish_stopped_zone_slot`). The zone demand on that
+    /// guest CPU changed: the host preemption driver recomputes its fairness
+    /// deadlines, so a host-loaded thread the slot's executor runs yields to
+    /// it within a slice (#4141).
     ZoneDemandChanged,
     /// Deadline serving custody moved to the carrier's lifetime driver.
     NativeDeadlineChanged,
@@ -1628,12 +1630,22 @@ pub(crate) fn route_native_handback(record: RecordRef) -> bool {
 pub fn probe_held_completions() {
     if let Some(zone) = zone_tables() {
         let mut effects = carrick_sched_core::WakeEffects::default();
-        zone.probe_held(&mut effects);
+        let placed = zone.probe_held(&mut effects);
         for slot in effects.sgi_slots() {
             zone.owe_resched(slot);
             resched_slot(slot);
         }
+        if placed > 0 {
+            notify_zone_demand_changed();
+        }
     }
+}
+
+/// Tell the carrier's scheduler that zone-queued demand on a guest CPU
+/// changed, so the host preemption driver recomputes fairness deadlines
+/// (#4141).
+pub(crate) fn notify_zone_demand_changed() {
+    deliver_handback_event(HandbackEvent::ZoneDemandChanged);
 }
 
 fn route_native_handback_in_zone(zone: &ZoneTables, record: RecordRef) -> bool {

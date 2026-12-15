@@ -1221,6 +1221,13 @@ pub fn publish_stopped_zone_slot<B: StoppedSlotBackend>(
     zone.drive_and_publish(slot, driver.raw(), mm.raw(), bound_cpu, affinity, &passes);
     passes.deliver(crate::el1_zone::resched_slot);
     carrick_el1_abi::publish_zone_identity(slot.index(), mm.raw(), serial.raw());
+    // `Scheduler::take` ran before this publication bound `slot`'s CPU and
+    // before `reset_slot` cleared any prior EL1 slice timer (and
+    // `drive_and_publish` may have drained held records onto `slot`): tell the
+    // host preemption driver when runnable work waits here (#4141).
+    if zone.slot(slot).queued() != 0 {
+        crate::el1_zone::notify_zone_demand_changed();
+    }
     Ok(())
 }
 
