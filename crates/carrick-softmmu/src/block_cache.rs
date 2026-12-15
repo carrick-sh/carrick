@@ -183,6 +183,25 @@ pub struct ResidencyCensus {
     pub evictions: u64,
 }
 
+/// Log2 size of [`BlockCache`]'s direct-mapped L1 slot index (`1 << 12 = 4,096`
+/// entries, #4078). Shared across both soft x86 and soft AArch64 dispatchers.
+pub const BLOCK_CACHE_L1_BITS: u32 = 12;
+/// Number of entries in [`BlockCache`]'s direct-mapped L1 slot index.
+pub const BLOCK_CACHE_L1_SLOTS: usize = 1usize << BLOCK_CACHE_L1_BITS;
+/// Mask for a [`BlockCache`] L1 slot index (`BLOCK_CACHE_L1_SLOTS - 1`).
+pub const BLOCK_CACHE_L1_MASK: usize = BLOCK_CACHE_L1_SLOTS - 1;
+
+/// Shared multiplicative Fibonacci hash mixing a guest PC and optional mode
+/// salt into a full [`BLOCK_CACHE_L1_BITS`]-bit L1 index for
+/// [`BlockCache::get_hashed`] / [`BlockCache::get_hashed_link`] (#4078).
+#[inline(always)]
+#[must_use]
+pub const fn block_cache_l1_hash(pc: u64, salt: u64) -> usize {
+    const FIB_64: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mixed = (pc >> 2) ^ ((pc & 3) << 12) ^ salt.rotate_left(17);
+    (mixed.wrapping_mul(FIB_64) >> (64 - BLOCK_CACHE_L1_BITS)) as usize
+}
+
 /// Read-only hit/miss telemetry for [`BlockCache`]'s direct-mapped L1 slot
 /// index (#4078).
 ///
@@ -248,7 +267,7 @@ pub struct BlockCache<K, V> {
     vacant: Vec<usize>,
     hand: usize,
     census: ResidencyCensus,
-    l1: [Cell<usize>; 256],
+    l1: Box<[Cell<usize>]>,
     l1_hits: Cell<u64>,
     l1_misses: Cell<u64>,
 }
@@ -262,7 +281,7 @@ impl<K, V> BlockCache<K, V> {
             vacant: Vec::new(),
             hand: 0,
             census: ResidencyCensus::default(),
-            l1: [const { Cell::new(usize::MAX) }; 256],
+            l1: vec![Cell::new(usize::MAX); BLOCK_CACHE_L1_SLOTS].into_boxed_slice(),
             l1_hits: Cell::new(0),
             l1_misses: Cell::new(0),
         }
@@ -297,10 +316,10 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         Some(&slot.value)
     }
 
-    /// Like [`Self::get`], probing a 256-entry direct-mapped L1 slot index
-    /// keyed by `hash` before falling back to the `BTreeMap`. Exact key
-    /// equality is always checked against the slot, so evicted or replaced
-    /// entries can never alias.
+    /// Like [`Self::get`], probing a [`BLOCK_CACHE_L1_SLOTS`]-entry
+    /// direct-mapped L1 slot index keyed by `hash` before falling back to the
+    /// `BTreeMap`. Exact key equality is always checked against the slot, so
+    /// evicted or replaced entries can never alias.
     #[inline]
     pub fn get_hashed(&self, key: &K, hash: usize) -> Option<&V> {
         self.get_hashed_link(key, hash).map(|(_, value)| value)
@@ -309,7 +328,7 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     /// [`Self::get_hashed`], also returning the entry's [`BlockLink`].
     #[inline]
     pub fn get_hashed_link(&self, key: &K, hash: usize) -> Option<(BlockLink, &V)> {
-        let bucket = hash & 255;
+        let bucket = hash & BLOCK_CACHE_L1_MASK;
         let hint = self.l1[bucket].get();
         if let Some(Some(slot)) = self.slots.get(hint)
             && slot.key == *key
@@ -353,6 +372,33 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
     #[inline]
     pub fn peek_linked(&self, link: BlockLink) -> Option<&V> {
         self.slots.get(link.0)?.as_ref().map(|slot| &slot.value)
+    }
+
+    /// Insert or replace `key`, seeding the direct-mapped L1 slot index for
+    /// `hash` and returning the entry's [`BlockLink`].
+    pub fn insert_hashed_link(
+        &mut self,
+        key: K,
+        hash: usize,
+        value: V,
+        bytes: CodeBytes,
+    ) -> BlockLink {
+        let link = self.insert_link(key, value, bytes);
+        if link != BlockLink::NONE {
+            self.l1[hash & BLOCK_CACHE_L1_MASK].set(link.0);
+        }
+        link
+    }
+
+    /// Insert or replace `key` and seed the direct-mapped L1 slot index for
+    /// `hash` so the next lookup hits L1 immediately without a second `BTreeMap`
+    /// probe.
+    pub fn insert_hashed(&mut self, key: K, hash: usize, value: V, bytes: CodeBytes) -> &V {
+        let link = self.insert_hashed_link(key, hash, value, bytes);
+        let Some(slot) = self.slots.get(link.0).and_then(Option::as_ref) else {
+            unreachable!("the inserted slot is occupied");
+        };
+        &slot.value
     }
 
     /// Insert or replace `key`, returning the entry's [`BlockLink`].
@@ -724,7 +770,9 @@ pub unsafe trait TargetTableBrand {
     type Seal;
 }
 
-const NO_OCCUPIED_POS: u32 = u32::MAX;
+// Zero-initialized sentinel (`0` = not in `occupied`, `1 + pos` = at `occupied[pos]`)
+// so `vec![0u32; 1 << BITS]` stays demand-paged zero memory until slots are linked.
+const NO_OCCUPIED_POS: u32 = 0;
 
 /// Tagged, direct-mapped per-vCPU branch target table shared by soft AArch64
 /// and soft x86 (#3863, seam C2).
@@ -940,7 +988,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
             entry: entry.get(),
         };
         if self.occupied_pos[index] == NO_OCCUPIED_POS {
-            self.occupied_pos[index] = self.occupied.len() as u32;
+            self.occupied_pos[index] = (self.occupied.len() + 1) as u32;
             self.occupied.push(index);
         }
         true
@@ -985,7 +1033,7 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
                 self.occupied_pos[index] = NO_OCCUPIED_POS;
                 self.occupied.swap_remove(pos);
                 if let Some(&moved) = self.occupied.get(pos) {
-                    self.occupied_pos[moved] = pos as u32;
+                    self.occupied_pos[moved] = (pos + 1) as u32;
                 }
                 cleared += 1;
             } else {
@@ -1014,11 +1062,11 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
         self.owners[index] = None;
         let pos = self.occupied_pos[index];
         if pos != NO_OCCUPIED_POS {
-            let pos = pos as usize;
+            let pos = (pos - 1) as usize;
             self.occupied_pos[index] = NO_OCCUPIED_POS;
             self.occupied.swap_remove(pos);
             if let Some(&moved) = self.occupied.get(pos) {
-                self.occupied_pos[moved] = pos as u32;
+                self.occupied_pos[moved] = (pos + 1) as u32;
             }
         }
     }
@@ -1891,10 +1939,10 @@ mod tests {
         let keys: Vec<u64> = (0..WORKING_SET)
             .map(|i| 0x0000_ffff_8000_0000u64 + ((i as u64 / 32) << 12) + ((i as u64 % 32) * 16))
             .collect();
+        let hash_12bit = |pc: u64| block_cache_l1_hash(pc, 0);
         for &k in &keys {
             cache.insert(k, k ^ 0x55aa, CodeBytes::ZERO);
         }
-        let hash_12bit = |pc: u64| ((pc.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 52) as usize;
         // Cold warm-up pass.
         for &k in &keys {
             assert_eq!(cache.get_hashed(&k, hash_12bit(k)), Some(&(k ^ 0x55aa)));
@@ -1915,5 +1963,78 @@ mod tests {
             steady.hits(),
             steady.misses()
         );
+    }
+
+    /// #4078 Factor #1: 64K `TargetTable` (`BITS = 16`) with zero-sentinel
+    /// `occupied_pos` preserves exact O(occupied) `unlink_where` swap-remove,
+    /// `unlink_if`, re-linking without duplicates, and `unlink_all`.
+    #[test]
+    fn target_table_64k_unlink_all_and_swap_remove_unlink_where() {
+        enum Brand64k {}
+        struct Seal64k(());
+        // SAFETY: test-local private seal with no Default or public constructor.
+        unsafe impl TargetTableBrand for Brand64k {
+            type Seal = Seal64k;
+        }
+        let seal = Seal64k(());
+        let mut table: TargetTable<Brand64k, u64, 16> = TargetTable::new(&seal);
+        assert_eq!(TargetTable::<Brand64k, u64, 16>::SLOTS, 65_536);
+        let e = |v: u64| NonZeroU64::new(v).unwrap();
+        for &(idx, owner) in &[
+            (0usize, 10u64),
+            (1, 20),
+            (4095, 10),
+            (4096, 30),
+            (65_535, 20),
+        ] {
+            assert!(table.link(&seal, idx, idx as u64 * 4, e(0x1000 + idx as u64), owner));
+        }
+        assert_eq!(table.occupied_len(&seal), 5);
+        // Remove owner==10 (indices 0 and 4095, forcing swap-remove updates of moved elements).
+        assert_eq!(table.unlink_where(&seal, |&o| o == 10), 2);
+        assert_eq!(table.occupied_len(&seal), 3);
+        assert_eq!(table.owner_at(&seal, 0), None);
+        assert_eq!(table.owner_at(&seal, 4095), None);
+        // `unlink_if` on a slot that was moved during swap-remove (`65_535`) must use
+        // its updated `occupied_pos` cleanly without panicking or corrupting `occupied`.
+        assert!(table.unlink_if(&seal, 65_535, 65_535 * 4, e(0x1000 + 65_535)));
+        assert_eq!(table.occupied_len(&seal), 2);
+        assert_eq!(table.owner_at(&seal, 65_535), None);
+        // Re-linking `65_535` must re-add it cleanly and `unlink_all` must clear exactly 3.
+        assert!(table.link(&seal, 65_535, 65_535 * 4, e(0x2000), 99));
+        assert_eq!(table.occupied_len(&seal), 3);
+        assert_eq!(table.unlink_all(&seal), 3);
+        assert_eq!(table.occupied_len(&seal), 0);
+        assert_eq!(table.owner_at(&seal, 1), None);
+        assert_eq!(table.owner_at(&seal, 4096), None);
+        assert_eq!(table.owner_at(&seal, 65_535), None);
+    }
+
+    /// #4078 Factor #1: `insert_hashed` seeds the direct-mapped L1 slot on
+    /// cold insert so the very first `get_hashed` lookup hits L1 immediately
+    /// without a second `BTreeMap` probe.
+    #[test]
+    fn insert_hashed_seeds_l1_on_first_lookup() {
+        let mut cache = BlockCache::new(budget(64, usize::MAX));
+        let keys: Vec<u64> = (0..16).map(|i| 0x40_0000 + i * 16).collect();
+        for &k in &keys {
+            cache.insert_hashed(k, block_cache_l1_hash(k, 0), k + 1, CodeBytes::ZERO);
+        }
+        let before = cache.l1_stats();
+        for &k in &keys {
+            assert_eq!(
+                cache.get_hashed(&k, block_cache_l1_hash(k, 0)),
+                Some(&(k + 1))
+            );
+        }
+        let delta = cache.l1_stats().since(before);
+        assert_eq!(
+            delta.hits(),
+            keys.len() as u64,
+            "insert_hashed must seed L1 slots for immediate first-pass hits (hits={} misses={})",
+            delta.hits(),
+            delta.misses()
+        );
+        assert_eq!(delta.misses(), 0);
     }
 }

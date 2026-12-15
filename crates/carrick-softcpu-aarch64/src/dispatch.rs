@@ -20,7 +20,7 @@ use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 use carrick_softmmu::block_cache::{
     BlockCache, BlockCacheL1Stats, ChainGeneration, ChainState, ChainTransition, CodeBytes,
-    CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks,
+    CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks, block_cache_l1_hash,
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
 use carrick_softmmu::slow_path::{
@@ -1854,7 +1854,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 None
             };
             let uncached;
-            let key_hash = ((cpu.pc.0.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 56) as usize;
+            let key_hash = block_cache_l1_hash(cpu.pc.0, u64::from(key.el1));
             let cached = cache.get_hashed(&key, key_hash);
             let (resident, (block, executable)) =
                 if let Some(resident) = cached.filter(|r| Some(r.identity) == code) {
@@ -1919,8 +1919,9 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     };
                     if let Some(identity) = identity {
                         let bytes = prepared.1.code_bytes();
-                        let resident = cache.insert(
+                        let resident = cache.insert_hashed(
                             key,
+                            key_hash,
                             Arc::new(ResidentBlock {
                                 identity,
                                 el1: key.el1,
@@ -3591,6 +3592,8 @@ mod tests {
         mem.flat.code(ENTRY, &words);
 
         let mut cpu = el1();
+        // Single warm pass: `insert_hashed` seeds the L1 slot index on cold
+        // insert so steady-state lookups hit L1 immediately on the next pass.
         cpu.write_operand(
             crate::OperandRegister::Gpr(crate::Gpr::new(1).unwrap()),
             crate::state::RegisterValue(1),

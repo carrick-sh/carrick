@@ -800,18 +800,18 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
     }
 
     // 2. Colliding tags on distinct frames: `COLLIDE_A` and `COLLIDE_B` share
-    // the same 12-bit `TargetTable` slot (`frame::chain_slot == 0x400`). Toggling
+    // the same 16-bit `TargetTable` slot (`frame::chain_slot == 0x1400`). Toggling
     // between them forces full-width tag checks on every edge; omitting the
     // tag compare would run the wrong block and corrupt `x5`.
     {
         const DISPATCH: u64 = 0x4000;
         const COLLIDE_A: u64 = 0x5000;
-        const COLLIDE_B: u64 = 0x1_5004;
+        const COLLIDE_B: u64 = 0x4_5004;
         const ITERATIONS: u64 = 20;
         assert_eq!(
             frame::chain_slot(COLLIDE_A),
             frame::chain_slot(COLLIDE_B),
-            "targets must collide in the same 12-bit target-table slot"
+            "targets must collide in the same 16-bit target-table slot"
         );
         assert_ne!(COLLIDE_A & !(PAGE - 1), COLLIDE_B & !(PAGE - 1));
 
