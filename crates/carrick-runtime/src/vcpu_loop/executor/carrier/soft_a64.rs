@@ -3006,11 +3006,6 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
                 )
                 .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
             }
-            let dispatcher = self
-                .host
-                .dispatcher
-                .lock()
-                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
             let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
             // EL1 installed the switched thread's space onto slot 0 during
             // `run_idle` with no host occupancy port, and the host crossing
