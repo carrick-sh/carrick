@@ -1760,8 +1760,10 @@ fn retain_exec_payload(
     }
 
     let address = carrick_guest_arch::KernelVa::new(address);
-    let (_, base, extent_len) =
-        retained_dynamic_metadata(custody, address, len).ok_or_else(|| stale())?;
+    let (_, base, extent_len) = custody
+        .ledger()
+        .retained_dynamic_metadata(address, len)
+        .ok_or_else(|| stale())?;
     let generation = custody.live_generation().ok_or_else(|| stale())?;
     let pin = {
         let aperture = metadata_aperture(custody).lock();
@@ -1800,8 +1802,8 @@ fn native_output(
     va: u64,
 ) -> Option<u64> {
     native_output_from(root, va, |address| {
-        let pointer = crate::fork_stock::ForkStockHostCustody::physical_ptr::<AtomicU64>(
-            custody,
+        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
+            custody.ledger(),
             carrick_guest_arch::FrameGpa::new(address),
         )
         .ok()?;
@@ -1890,8 +1892,8 @@ fn native_cow_fault_split(
     };
     let mut table = root.address().raw();
     for (level, shift) in [39u64, 30, 21, 12].into_iter().enumerate() {
-        let pointer = crate::fork_stock::ForkStockHostCustody::physical_ptr::<AtomicU64>(
-            custody,
+        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
+            custody.ledger(),
             carrick_guest_arch::FrameGpa::new(table + ((va >> shift) & 511) * 8),
         )
         .ok()?;
@@ -2077,8 +2079,10 @@ pub(super) fn retain_ring_record<T>(
             None,
         ));
     }
-    let (_, base, len) =
-        retained_dynamic_metadata(custody, address, size).ok_or(RingRecordMiss::Absent)?;
+    let (_, base, len) = custody
+        .ledger()
+        .retained_dynamic_metadata(address, size)
+        .ok_or(RingRecordMiss::Absent)?;
     let offset = usize::try_from(
         address
             .raw()
@@ -2549,7 +2553,9 @@ mod intake_tests {
         );
         assert!(address.raw() >= carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE);
         assert!(
-            retained_dynamic_metadata(&custody, address, core::mem::size_of::<ThreadControlSlot>())
+            custody
+                .ledger()
+                .retained_dynamic_metadata(address, core::mem::size_of::<ThreadControlSlot>())
                 .is_none(),
             "a bootstrap-arena control is in no granted extent: the old intake's miss"
         );

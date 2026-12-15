@@ -1290,3 +1290,192 @@ fn dropping_a_ledger_with_parked_custody_leaks_it_instead_of_freeing() {
     );
     let _ = generation;
 }
+
+/// The ledger as the fork stock's frame venue (#4102 L6a-2 step 1), moved
+/// from HVF's `ForkStockHostCustody::physical_ptr` and `lifecycle_window`.
+/// A brand that promises host-backed records; these tests register records
+/// only over [`Backing`] buffers that outlive the ledger's use.
+struct BackedBrand;
+impl CarrierCustodyBrand for BackedBrand {
+    type Seal = TestSeal;
+    type Released = ();
+}
+// SAFETY: the venue tests register records only over live `Backing` buffers.
+unsafe impl HostBackedRecords for BackedBrand {}
+
+const VENUE_BYTES: usize = 0x1_0000;
+
+#[repr(C, align(16384))]
+struct Backing(core::cell::UnsafeCell<[u8; VENUE_BYTES]>);
+
+impl Backing {
+    fn new() -> Box<Self> {
+        Box::new(Self(core::cell::UnsafeCell::new([0; VENUE_BYTES])))
+    }
+    fn host(&self) -> usize {
+        self.0.get() as usize
+    }
+}
+
+fn backed_ledger() -> (CarrierVmLedger<BackedBrand>, CarrierVmGeneration) {
+    let ledger = CarrierVmLedger::<BackedBrand>::new(&SEAL);
+    let generation = ledger.begin_create(&SEAL).expect("begin VM create");
+    ledger
+        .commit_create(&SEAL, generation, || {})
+        .expect("publish VM generation");
+    (ledger, generation)
+}
+
+fn backed_spec(
+    vm_generation: CarrierVmGeneration,
+    ipa: u64,
+    host_addr: usize,
+    mapped: bool,
+) -> CarrierStage2RecordSpec {
+    CarrierStage2RecordSpec {
+        ipa,
+        len: VENUE_BYTES,
+        host_addr,
+        mapped,
+        ..stage2_spec(vm_generation, 91)
+    }
+}
+
+#[test]
+fn ledger_venue_answers_only_a_span_one_mapped_host_backed_record_covers() {
+    use carrick_hal::fork_stock::frame_venue::{ForkFrameVenue, physical_ptr};
+    let backing = Backing::new();
+    let (ledger, generation) = backed_ledger();
+    let ipa = 0x7_0000_0000;
+    ledger
+        .register_stage2_record(&SEAL, backed_spec(generation, ipa, backing.host(), true))
+        .expect("register a host-backed record");
+
+    let frame = FrameGpa::new(ipa + 0x3000);
+    assert_eq!(
+        ledger
+            .frame_host(frame, 4096)
+            .map(|host| host.as_ptr() as usize),
+        Some(backing.host() + 0x3000)
+    );
+    assert_eq!(
+        physical_ptr::<[u8; 4096]>(&ledger, frame).map(|ptr| ptr as usize),
+        Ok(backing.host() + 0x3000)
+    );
+    // The last whole frame, and one that runs a byte past the record.
+    assert!(
+        ledger
+            .frame_host(FrameGpa::new(ipa + VENUE_BYTES as u64 - 4096), 4096)
+            .is_some()
+    );
+    assert_eq!(
+        ledger.frame_host(FrameGpa::new(ipa + VENUE_BYTES as u64 - 4095), 4096),
+        None,
+        "a span past the record's end was answered"
+    );
+    assert_eq!(ledger.frame_host(FrameGpa::new(ipa - 4096), 4096), None);
+
+    // An unmapped record at another IPA answers nothing.
+    let unmapped = 0x7_1000_0000;
+    ledger
+        .register_stage2_record(
+            &SEAL,
+            backed_spec(generation, unmapped, backing.host(), false),
+        )
+        .expect("register an unmapped record");
+    assert_eq!(
+        ledger.frame_host(FrameGpa::new(unmapped), 4096),
+        None,
+        "an unmapped record was answered"
+    );
+
+    // The venue never meets a mapped record without host backing: the
+    // ledger refuses to admit one.
+    assert_eq!(
+        ledger.register_stage2_record(&SEAL, backed_spec(generation, 0x7_2000_0000, 0, true)),
+        Err(CarrierStage2RecordError::InvalidExtent)
+    );
+}
+
+#[test]
+fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_aperture() {
+    use carrick_el1_abi::{
+        EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE, ForkLifecycleLoan,
+    };
+    use carrick_guest_arch::KernelVa;
+    use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+
+    let life = ForkLifecycleLoan::ARM_DEFAULT;
+    let record_base = life.page.raw();
+    assert!(record_base >= EL1_DYNAMIC_METADATA_BASE);
+
+    // Inside the aperture: the window is the whole record, and it clears
+    // the loan's record in place.
+    let backing = Backing::new();
+    let (ledger, generation) = backed_ledger();
+    ledger
+        .register_stage2_record(
+            &SEAL,
+            backed_spec(generation, record_base, backing.host(), true),
+        )
+        .expect("register a dynamic metadata record");
+    let window = ledger
+        .lifecycle_window(life)
+        .expect("a record inside the aperture holds the loan");
+    assert!(window.is_zero(life));
+    // SAFETY: the backing buffer is the record's host span.
+    unsafe { (backing.host() as *mut u8).add(0x10).write(0x9c) };
+    assert!(!window.is_zero(life));
+    assert!(window.clear(life));
+    assert!(window.is_zero(life));
+    assert_eq!(
+        ledger.retained_dynamic_metadata(life.page, 64),
+        Some((
+            core::ptr::NonNull::new(backing.host() as *mut u8).unwrap(),
+            record_base,
+            VENUE_BYTES
+        ))
+    );
+
+    // A malformed loan (its page is not 16 KiB aligned) is refused even
+    // though a record covers it.
+    let skewed = ForkLifecycleLoan {
+        page: KernelVa::new(life.page.raw() + 0x1000),
+        controls: life.controls,
+    };
+    assert!(
+        ledger.lifecycle_window(skewed).is_none(),
+        "a malformed loan was answered"
+    );
+
+    // The same record shape straddling the aperture's end is refused.
+    let straddle = EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE - 0x8000;
+    let straddle_backing = Backing::new();
+    let (straddling, generation) = backed_ledger();
+    straddling
+        .register_stage2_record(
+            &SEAL,
+            backed_spec(generation, straddle, straddle_backing.host(), true),
+        )
+        .expect("register a straddling record");
+    assert_eq!(
+        straddling.retained_dynamic_metadata(KernelVa::new(straddle), 64),
+        None,
+        "a record straddling the aperture's end was answered"
+    );
+
+    // A record below the aperture holding a loan-shaped range is refused.
+    let below = EL1_DYNAMIC_METADATA_BASE - 0x10_0000;
+    let below_backing = Backing::new();
+    let (low, generation) = backed_ledger();
+    low.register_stage2_record(
+        &SEAL,
+        backed_spec(generation, below, below_backing.host(), true),
+    )
+    .expect("register a record below the aperture");
+    assert_eq!(
+        low.retained_dynamic_metadata(KernelVa::new(below), 64),
+        None,
+        "a record below the aperture was answered"
+    );
+}

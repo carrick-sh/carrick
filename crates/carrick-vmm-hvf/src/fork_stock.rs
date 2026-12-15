@@ -394,58 +394,6 @@ impl ForkStockHostCustody {
         self.root_executables.retire_mm(mm);
         self.owner.retire_exited_root(mm);
     }
-    /// Resolve a complete physical object, never a kernel virtual wire record.
-    pub(crate) fn physical_ptr<T>(
-        custody: &CarrierVmCustody,
-        frame: FrameGpa,
-    ) -> Result<*mut T, ForkStockServiceError> {
-        let address = frame.raw();
-        let identity = custody
-            .stage2_record_covering(address, core::mem::size_of::<T>())
-            .ok_or(ForkStockServiceError::MemoryAccessFailed)?;
-        let state = custody.ledger_state();
-        let record = state
-            .record(identity.record_id)
-            .ok_or(ForkStockServiceError::MemoryAccessFailed)?;
-        let offset = usize::try_from(
-            address
-                .checked_sub(record.snapshot.ipa)
-                .ok_or(ForkStockServiceError::MemoryAccessFailed)?,
-        )
-        .map_err(|_| ForkStockServiceError::MemoryAccessFailed)?;
-        let host = record
-            .snapshot
-            .host_addr
-            .checked_add(offset)
-            .filter(|host| *host != 0 && host.is_multiple_of(core::mem::align_of::<T>()))
-            .ok_or(ForkStockServiceError::MemoryAccessFailed)?;
-        Ok(host as *mut T)
-    }
-    pub(crate) fn clear_tables(custody: &CarrierVmCustody, pages: &[RootGpa]) -> bool {
-        // Resolve every complete frame before clearing any of them.
-        let Some(pointers) = pages
-            .iter()
-            .map(|page| Self::physical_ptr::<[u8; 4096]>(custody, page.address()).ok())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        for pointer in pointers {
-            // SAFETY: the HAL owner issued these quarantined frames only after
-            // the neutral MM owner retired and every slot published absence.
-            unsafe {
-                pointer.write([0; 4096]);
-            }
-        }
-        true
-    }
-
-    pub(crate) fn tables_clean(custody: &CarrierVmCustody, pages: &[RootGpa]) -> bool {
-        pages.iter().all(|page| {
-            Self::physical_ptr::<[u8; 4096]>(custody, page.address())
-                .is_ok_and(|ptr| unsafe { &*ptr }.iter().all(|byte| *byte == 0))
-        })
-    }
 }
 /// Accounting venue used by every native fork-stock crossing. Its opaque
 /// return type has no lock, Deref, or callback API: only leaf accounting.

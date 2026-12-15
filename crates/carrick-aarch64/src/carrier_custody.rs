@@ -176,6 +176,9 @@ use carrick_core::mm::retirement::{
     CarrierStage2RetireOutcome, CarrierVmGeneration, RecordPin, RecordPinRelease, RecordPinVenue,
 };
 
+use carrick_guest_arch::FrameGpa;
+use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+
 use crate::stage2::Stage2Status;
 
 /// A carrier's custody owner key. The carrier keeps the implementing type
@@ -1286,25 +1289,11 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         ipa: u64,
         len: usize,
     ) -> Option<CarrierStage2RecordIdentity> {
-        let state = self.state.lock();
-        let (&(base, length), ids) = state
-            .stage2_extent_index
-            .range(..=(ipa, u64::MAX))
-            .next_back()?;
-        let end = ipa.checked_add(len as u64)?;
-        if end > base.checked_add(length)? {
-            return None;
-        }
-        ids.iter().rev().find_map(|id| {
-            let record = state.stage2_records.get(id)?;
-            let snapshot = record.snapshot;
-            (snapshot.mapped && !snapshot.terminalized_by_vm_destroy).then_some(
-                CarrierStage2RecordIdentity {
-                    record_id: *id,
-                    vm_generation: snapshot.vm_generation,
-                    logical_owner: snapshot.logical_owner,
-                },
-            )
+        let snapshot = covering_snapshot(&self.state.lock(), ipa, len)?;
+        Some(CarrierStage2RecordIdentity {
+            record_id: snapshot.record_id,
+            vm_generation: snapshot.vm_generation,
+            logical_owner: snapshot.logical_owner,
         })
     }
 
@@ -1426,6 +1415,107 @@ impl<B: CarrierCustodyBrand> CarrierVmLedger<B> {
         slot.epoch = slot.epoch.wrapping_add(1);
         self.release_changed.notify_all();
         Ok(())
+    }
+}
+
+/// The snapshot of the newest mapped, non-terminal record whose indexed
+/// extent covers `[ipa, ipa + len)`, read under the caller's one lock.
+fn covering_snapshot(
+    state: &CarrierVmLedgerState,
+    ipa: u64,
+    len: usize,
+) -> Option<CarrierStage2RecordSnapshot> {
+    let (&(base, length), ids) = state
+        .stage2_extent_index
+        .range(..=(ipa, u64::MAX))
+        .next_back()?;
+    let end = ipa.checked_add(len as u64)?;
+    if end > base.checked_add(length)? {
+        return None;
+    }
+    ids.iter().rev().find_map(|id| {
+        let snapshot = state.stage2_records.get(id)?.snapshot;
+        (snapshot.mapped && !snapshot.terminalized_by_vm_destroy).then_some(snapshot)
+    })
+}
+
+/// A carrier brand whose records name real, retained host backing (#4102).
+///
+/// Only a brand that implements this lets its ledger answer the fork
+/// stock's host-memory questions ([`ForkFrameVenue`]). The ledger records
+/// what its carrier registers and cannot check a host address itself, so a
+/// brand that merely builds a ledger (a test double, a decoy) gets no venue:
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::carrier_custody::{CarrierCustodyBrand, CarrierVmLedger};
+/// use carrick_hal::fork_stock::frame_venue::tables_clean;
+/// struct Brand;
+/// struct Seal(());
+/// impl CarrierCustodyBrand for Brand {
+///     type Seal = Seal;
+///     type Released = ();
+/// }
+/// let ledger = CarrierVmLedger::<Brand>::new(&Seal(()));
+/// let _ = tables_clean(&ledger, &[]);
+/// ```
+///
+/// # Safety
+///
+/// Every record registered or published under this brand must name, at its
+/// `host_addr`, host memory valid for reads and writes of its `len` bytes
+/// that backs exactly guest-physical `ipa..ipa + len`, for as long as the
+/// carrier retains that mapping.
+pub unsafe trait HostBackedRecords: CarrierCustodyBrand {}
+
+impl<B: HostBackedRecords> CarrierVmLedger<B> {
+    /// The retained record, wholly inside the EL1 dynamic metadata aperture,
+    /// that covers `[address, address + len)`: its host base, IPA base and
+    /// length. Dynamic metadata is identity-mapped, so the kernel VA is the
+    /// IPA.
+    pub fn retained_dynamic_metadata(
+        &self,
+        address: carrick_guest_arch::KernelVa,
+        len: usize,
+    ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
+        use carrick_el1_abi::{EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE};
+        let snapshot = covering_snapshot(&self.state.lock(), address.raw(), len)?;
+        if snapshot.ipa < EL1_DYNAMIC_METADATA_BASE
+            || snapshot.ipa.checked_add(snapshot.len as u64)?
+                > EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE
+        {
+            return None;
+        }
+        let host = core::ptr::NonNull::new(snapshot.host_addr as *mut u8)?;
+        Some((host, snapshot.ipa, snapshot.len))
+    }
+}
+
+// SAFETY: `HostBackedRecords` promises every mapped record's host span backs
+// exactly its IPA range while the carrier retains it. `frame_host` answers
+// only a span one such record covers, and `lifecycle_window` only a whole
+// record inside the dynamic metadata aperture.
+unsafe impl<B: HostBackedRecords> ForkFrameVenue for CarrierVmLedger<B> {
+    fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<core::ptr::NonNull<u8>> {
+        let address = frame.raw();
+        let snapshot = covering_snapshot(&self.state.lock(), address, len)?;
+        let offset = usize::try_from(address.checked_sub(snapshot.ipa)?).ok()?;
+        core::ptr::NonNull::new(snapshot.host_addr.checked_add(offset)? as *mut u8)
+    }
+
+    fn lifecycle_window(
+        &self,
+        life: carrick_el1_abi::ForkLifecycleLoan,
+    ) -> Option<carrick_hal::fork_stock::LifecycleWindow> {
+        if carrick_el1_abi::ForkLifecycleLoan::new(life.page, life.controls)? != life {
+            return None;
+        }
+        let (host, base, len) = self.retained_dynamic_metadata(
+            life.page,
+            core::mem::size_of::<carrick_el1_abi::ThreadLifecyclePage>(),
+        )?;
+        // SAFETY: `HostBackedRecords` licenses the record's whole host span,
+        // which backs the identity-mapped kernel VAs `base..base + len`.
+        Some(unsafe { carrick_hal::fork_stock::LifecycleWindow::new(host, base, len as u64) })
     }
 }
 

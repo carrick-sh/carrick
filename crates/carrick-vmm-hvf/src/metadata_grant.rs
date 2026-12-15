@@ -377,7 +377,13 @@ fn settle_native_exec_predecessor(
             &mut ledger,
             receipt,
             absence,
-            |pages| crate::fork_stock::ForkStockHostCustody::clear_tables(custody, pages),
+            |pages| {
+                // SAFETY: the stock owner issues only quarantined tables of a
+                // retired MM after every slot published its absence.
+                unsafe {
+                    carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages)
+                }
+            },
             |_, absence| {
                 carrick_hal::fork_stock::release_unpublished_child_mm(
                     &zone.spaces,
@@ -1635,8 +1641,10 @@ fn retain_fork_custody_rows(
         return Err(ForkStockRefusal::Invalid);
     }
     let rows = if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
-        let (host, base, _) =
-            retained_dynamic_metadata(custody, address, bytes).ok_or(ForkStockRefusal::Invalid)?;
+        let (host, base, _) = custody
+            .ledger()
+            .retained_dynamic_metadata(address, bytes)
+            .ok_or(ForkStockRefusal::Invalid)?;
         let offset =
             usize::try_from(address.raw() - base).map_err(|_| ForkStockRefusal::Invalid)?;
         // SAFETY: the common metadata venue checked the entire custody array.
@@ -1751,8 +1759,18 @@ fn reclaim_fork_stock(
                     .map(|slot| zone.installed_space(slot)),
             )
         },
-        |pages| crate::fork_stock::ForkStockHostCustody::clear_tables(custody, pages),
-        |life| lifecycle_window(custody, life).is_some_and(|window| window.clear(life)),
+        |pages| {
+            // SAFETY: the stock owner issues only quarantined tables of a
+            // retired MM after every slot published its absence.
+            unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages) }
+        },
+        |life| {
+            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
+                custody.ledger(),
+                life,
+            )
+            .is_some_and(|window| window.clear(life))
+        },
         |absence| {
             carrick_hal::fork_stock::release_unpublished_child_mm(
                 &zone.spaces,
@@ -1909,7 +1927,10 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             return Ok(ForkStockReply::DENIED);
         }
         let result = stock.loan(&mut ledger, execution, exchange, |life| {
-            lifecycle_window(custody, life)
+            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
+                custody.ledger(),
+                life,
+            )
         });
         if let Err(refusal) = result {
             report_stock_refusal(
@@ -1978,11 +1999,14 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             settlement,
             |pages| {
                 pages.iter().all(|page| {
-                    ForkStockHostCustody::physical_ptr::<[u8; 4096]>(custody, page.address())
-                        .is_ok()
+                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
+                        custody.ledger(),
+                        page.address(),
+                    )
+                    .is_ok()
                 })
             },
-            |pages| ForkStockHostCustody::tables_clean(custody, pages),
+            |pages| carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages),
             |request, address, count| {
                 retain_fork_custody_rows(
                     custody,
@@ -2039,12 +2063,21 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             settlement,
             |pages| {
                 pages.iter().all(|page| {
-                    ForkStockHostCustody::physical_ptr::<[u8; 4096]>(custody, page.address())
-                        .is_ok()
+                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
+                        custody.ledger(),
+                        page.address(),
+                    )
+                    .is_ok()
                 })
             },
-            |pages| ForkStockHostCustody::tables_clean(custody, pages),
-            |life| lifecycle_window(custody, life).is_some_and(|window| window.clear(life)),
+            |pages| carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages),
+            |life| {
+                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
+                    custody.ledger(),
+                    life,
+                )
+                .is_some_and(|window| window.clear(life))
+            },
         ) {
             Ok(()) => {
                 stock.take_root_executable(execution);
@@ -2130,7 +2163,12 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
             ));
         }
         self.stock
-            .lend_lifecycle(execution, borrower, |life| lifecycle_window(custody, life))
+            .lend_lifecycle(execution, borrower, |life| {
+                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
+                    custody.ledger(),
+                    life,
+                )
+            })
             .inspect_err(|refusal| {
                 report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
             })
@@ -2146,50 +2184,13 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         self.stock
             .owner
             .return_lent_lifecycle_named(raw, execution, borrower, |life| {
-                lifecycle_window(custody, life).is_some_and(|window| window.clear(life))
+                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
+                    custody.ledger(),
+                    life,
+                )
+                .is_some_and(|window| window.clear(life))
             })
     }
-}
-
-/// Dynamic metadata is explicitly identity-mapped by this module's extent
-/// owner. Validate that venue before projecting its KernelVa into that mapping.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn lifecycle_window(
-    custody: &crate::trap::CarrierVmCustody,
-    life: carrick_el1_abi::ForkLifecycleLoan,
-) -> Option<carrick_hal::fork_stock::LifecycleWindow> {
-    if carrick_el1_abi::ForkLifecycleLoan::new(life.page, life.controls)? != life {
-        return None;
-    }
-    let (host, base, len) = retained_dynamic_metadata(
-        custody,
-        life.page,
-        core::mem::size_of::<carrick_el1_abi::ThreadLifecyclePage>(),
-    )?;
-    // SAFETY: the common metadata venue retains this identity-mapped range.
-    Some(unsafe { carrick_hal::fork_stock::LifecycleWindow::new(host, base, len as u64) })
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn retained_dynamic_metadata(
-    custody: &crate::trap::CarrierVmCustody,
-    address: carrick_guest_arch::KernelVa,
-    len: usize,
-) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
-    let identity = custody.stage2_record_covering(address.raw(), len)?;
-    let state = custody.ledger_state();
-    let record = state.record(identity.record_id)?;
-    if record.snapshot.ipa < EL1_DYNAMIC_METADATA_BASE
-        || record
-            .snapshot
-            .ipa
-            .checked_add(record.snapshot.len as u64)?
-            > EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE
-    {
-        return None;
-    }
-    let host = core::ptr::NonNull::new(record.snapshot.host_addr as *mut u8)?;
-    Some((host, record.snapshot.ipa, record.snapshot.len))
 }
 
 /// Physical process crossings use HVC #6. Metadata allocation uses its mailbox.

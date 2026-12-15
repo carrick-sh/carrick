@@ -4401,6 +4401,7 @@ impl RootExecutableSeeds {
 }
 
 pub mod crossing;
+pub mod frame_venue;
 mod lifecycle_loan;
 pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
 
