@@ -162,10 +162,10 @@ restore
 
 # M9: omit !monitor.is_open() guard on write_tlb in MeasuredMemory::inline_ram.
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
-    "            write_tlb: (allow_write && !monitor.is_open()).then_some(&self.inline_write.plane)," \
-    "            write_tlb: allow_write.then_some(&self.inline_write.plane),"
+    "            (allow_write && !monitor.is_open()).then(|| self.inline_write.view())," \
+    "            allow_write.then(|| self.inline_write.view()),"
 expect_killed M9_monitor_open_write_tlb \
-    "assertion failed: bm_open.write_tlb.is_none()" \
+    "assertion failed: bm_open.write_tlb().is_none()" \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
 restore
 
@@ -178,37 +178,153 @@ expect_killed M10_tbnz_invalid_check_unit \
     cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane
 restore
 
-# M11: bound x86 SoftCarrier::boot_production_with_topology to 1 block.
-replace_once crates/carrick-vmm-soft/src/carrier.rs \
-    "            carrick_softmmu::SoftBlockBudget::Unbounded," \
-    "            carrick_softmmu::SoftBlockBudget::bounded(1),"
-expect_killed M11_x86_production_budget_bounded \
-    "production SoftCarrier must run unbounded past boot" \
-    cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
+# M10b: test bit 1 instead of bit 0 in TBNZ invalid-tag check (proves bit-0 selector is pinned).
+replace_once crates/carrick-softcpu-aarch64/src/translate.rs \
+    "        w[invalid_miss] = encode::tbnz(temp, 0, slow - invalid_miss);" \
+    "        w[invalid_miss] = encode::tbnz(temp, 1, slow - invalid_miss);"
+expect_killed M10b_tbnz_wrong_bit_selector \
+    "bit-0 selector pinned" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact translate::inline_pair_tests::direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane
 restore
 
-# M12: make x86 SoftCarrier::boot ignore its explicit max_blocks bound.
-replace_once crates/carrick-vmm-soft/src/carrier.rs \
-    "            carrick_softmmu::SoftBlockBudget::bounded(max_blocks),
+# M11 / M12: x86-only SoftCarrier budget tests (gated by uname -m so arm64 runs through M13-M18).
+if [[ $(uname -m) == x86_64 ]]; then
+    # M11: bound x86 SoftCarrier::boot_production_with_topology to 1 block.
+    replace_once crates/carrick-vmm-soft/src/carrier.rs \
+        "            carrick_softmmu::SoftBlockBudget::Unbounded," \
+        "            carrick_softmmu::SoftBlockBudget::bounded(1),"
+    expect_killed M11_x86_production_budget_bounded \
+        "production SoftCarrier must run unbounded past boot" \
+        cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
+    restore
+
+    # M12: make x86 SoftCarrier::boot ignore its explicit max_blocks bound.
+    replace_once crates/carrick-vmm-soft/src/carrier.rs \
+        "            carrick_softmmu::SoftBlockBudget::bounded(max_blocks),
             topology," \
-    "            carrick_softmmu::SoftBlockBudget::Unbounded,
+        "            carrick_softmmu::SoftBlockBudget::Unbounded,
             topology,"
-expect_killed M12_x86_runner_ignore_budget \
-    "bounded SoftCarrier::boot must stop at StepBudget" \
-    cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
-restore
+    expect_killed M12_x86_runner_ignore_budget \
+        "bounded SoftCarrier::boot must stop at StepBudget" \
+        cargo test --locked -p carrick-vmm-soft --lib -- --exact clock_tests::production_boot_uses_unbounded_budget_while_bounded_boot_stops_at_limit
+    restore
+fi
 
 # M13: omit 4 KiB page masking on pa when installing into SoftTlbPlane.
 replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
     "            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));" \
     "            let frame = pa.to_frame_gpa();"
 expect_killed M13_unaligned_frame_pa_unit \
-    "non-zero page offset read must install page-aligned frame into inline_read" \
-    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark
+    "non-zero page offset read/write must install page-aligned frame into inline_read and inline_write" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
 if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
     expect_killed M13_unaligned_frame_pa_arm64 \
         "6-page loop must hit direct-mapped SoftTlbPlane after cold fills" \
         cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
+fi
+restore
+
+# M14: let InlineRamPage::into_write accept read-only loans (consumer-side P0-1 invariant).
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "            InlineRamPageInner::Read(_) => None," \
+    "            InlineRamPageInner::Read(page) => Some(PinnedWritePage(page.0)),"
+expect_killed M14_write_plane_accepts_read_loan_softmmu \
+    "read-only InlineRamPage::into_write must return None" \
+    cargo test --locked -p carrick-softmmu --lib -- --exact tlb::layout_pin_tests::inline_leases_enforce_read_write_separation_and_flush_on_drop
+expect_killed M14_write_plane_accepts_read_loan_run_controlled \
+    "read-only InlineRamPage must NEVER populate write_tlb even from a buggy provider" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_refuses_read_only_inline_ram_page_from_buggy_provider
+restore
+
+# M15: omit read-plane flush in InlineReadLease::drop (P0-2 drop-read).
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "impl Drop for InlineReadLease<'_, '_> {
+    fn drop(&mut self) {
+        self.storage.flush();
+    }
+}" \
+    "impl Drop for InlineReadLease<'_, '_> {
+    fn drop(&mut self) {
+        // mutated: omit read lease drop flush
+    }
+}"
+expect_killed M15_drop_read_flush_unit \
+    "Drop of MeasuredMemory/InlineReadLease must flush populated read plane" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::inline_lease_drop_flushes_populated_read_and_write_planes
+expect_killed M15_drop_read_flush_run_controlled \
+    "run_controlled must flush inline_read before returning (drop-read flush)" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M15_drop_read_flush_arm64 \
+        "run_controlled must flush inline_read before returning (drop-read flush)" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change
+fi
+restore
+
+# M16: omit write-plane flush in InlineWriteLease::drop (P0-2 drop-write).
+replace_once crates/carrick-softmmu/src/tlb.rs \
+    "impl Drop for InlineWriteLease<'_, '_> {
+    fn drop(&mut self) {
+        self.storage.flush();
+    }
+}" \
+    "impl Drop for InlineWriteLease<'_, '_> {
+    fn drop(&mut self) {
+        // mutated: omit write lease drop flush
+    }
+}"
+expect_killed M16_drop_write_flush_unit \
+    "Drop of MeasuredMemory/InlineWriteLease must flush populated write plane" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::inline_lease_drop_flushes_populated_read_and_write_planes
+expect_killed M16_drop_write_flush_run_controlled \
+    "drop-write flush" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M16_drop_write_flush_arm64 \
+        "drop-write flush" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change
+fi
+restore
+
+# M17: omit inline_read.flush() in sync_inline_regime (P0-2 regime-read).
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "        if self.inline_regime != Some(key) {
+            self.inline_read.flush();
+            self.inline_write.flush();" \
+    "        if self.inline_regime != Some(key) {
+            // mutated: omit regime inline_read.flush()
+            self.inline_write.flush();"
+expect_killed M17_regime_read_flush_unit \
+    "regime switch must flush inline read plane" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::inline_regime_switch_flushes_both_populated_read_and_write_planes
+expect_killed M17_regime_read_flush_run_controlled \
+    "post-TTBR0 load must observe TABLES_B (regime-read flush)" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M17_regime_read_flush_arm64 \
+        "post-TTBR0 load must observe TABLES_B (regime-read flush)" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change
+fi
+restore
+
+# M18: omit inline_write.flush() in sync_inline_regime (P0-2 regime-write).
+replace_once crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    "        if self.inline_regime != Some(key) {
+            self.inline_read.flush();
+            self.inline_write.flush();" \
+    "        if self.inline_regime != Some(key) {
+            self.inline_read.flush();
+            // mutated: omit regime inline_write.flush()"
+expect_killed M18_regime_write_flush_unit \
+    "regime switch must flush inline write plane" \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib -- --exact dispatch::tests::inline_regime_switch_flushes_both_populated_read_and_write_planes
+expect_killed M18_regime_write_flush_run_controlled \
+    "regime-write flush" \
+    cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch
+if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
+    expect_killed M18_regime_write_flush_arm64 \
+        "regime-write flush" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change
 fi
 restore
 

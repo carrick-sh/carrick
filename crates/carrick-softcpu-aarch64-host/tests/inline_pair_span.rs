@@ -19,7 +19,10 @@
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
-use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Report, Stop, run};
+use carrick_softcpu_aarch64::dispatch::{
+    Controls, DispatchCache, ExecuteBlock, HandoffRule, Report, RunControl, Stop, Tenure, run,
+    run_controlled,
+};
 use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
 use carrick_softcpu_aarch64::state::{
     CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackPointer, StackSelect,
@@ -671,5 +674,264 @@ fn chain_table_holds_128_hot_blocks_without_thrashing() {
         report.work.chain.table_hits() >= (CHAIN_BLOCKS as u64) * (ITERS - 2),
         "128-block loop must chain natively across hot iterations (got {} hits)",
         report.work.chain.table_hits()
+    );
+}
+
+/// #4098 P0-2 native ARM64 JIT witness: `HostBlockRunner` + `SoftMemory`
+/// driven through production `run_controlled` must flush BOTH inline read and
+/// write `SoftTlbPlane`s on (1) a guest `MSR TTBR0_EL1` + `ISB` switch inside
+/// one run (`regime-read` + `regime-write`), and (2) lease drop between two
+/// `run_controlled` calls sharing one `DispatchCache` across a backing remap
+/// and stage-2 RO permission downgrade (`drop-read` + `drop-write`).
+#[test]
+fn inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change() {
+    const TABLES_B: u64 = TABLES + 4 * PAGE;
+    const DATA_VA: u64 = 0x2_0000;
+    const DATA_OFF: u64 = 0x128;
+    const DATA_A: u64 = 0x6_0000;
+    const DATA_B: u64 = 0x7_0000;
+    const DATA_C: u64 = 0x8_0000;
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        TABLES_B,
+        TABLES_B + PAGE,
+        TABLES_B + 2 * PAGE,
+        TABLES_B + 3 * PAGE,
+        CODE,
+        VBAR,
+        DATA_A,
+        DATA_B,
+        DATA_C,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+
+    let table = |next: u64| next | 0b11;
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    for (root, data_pa) in [(TABLES, DATA_A), (TABLES_B, DATA_B)] {
+        put(&mut memory, root, &table(root + PAGE).to_le_bytes());
+        put(
+            &mut memory,
+            root + PAGE,
+            &table(root + 2 * PAGE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            root + 2 * PAGE,
+            &table(root + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = root + 3 * PAGE;
+        put(
+            &mut memory,
+            l3 + 8 * (CODE / PAGE),
+            &leaf(CODE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            l3 + 8 * (VBAR / PAGE),
+            &leaf(VBAR).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            l3 + 8 * (DATA_VA / PAGE),
+            &leaf(data_pa).to_le_bytes(),
+        );
+    }
+
+    // Program 1 (TTBR0 regime switch inside one `run_controlled` call):
+    //   ldr x4, [x10]; str x5, [x10]; msr ttbr0_el1, x2; isb;
+    //   ldr x6, [x10]; str x7, [x10]; hvc #2
+    let prog1: [u32; 7] = [
+        0xf940_0144, // ldr x4, [x10]
+        0xf900_0145, // str x5, [x10]
+        0xd518_2002, // msr ttbr0_el1, x2
+        0xd503_3fdf, // isb
+        0xf940_0146, // ldr x6, [x10]
+        0xf900_0147, // str x7, [x10]
+        HVC_DONE,
+    ];
+    for (idx, word) in prog1.into_iter().enumerate() {
+        put(&mut memory, CODE + 4 * idx as u64, &word.to_le_bytes());
+    }
+    // Program 2 (run-end drop across backing remap + RO downgrade):
+    //   ldr x4, [x10]; str x5, [x10]; hvc #2
+    let prog2: [u32; 3] = [
+        0xf940_0144, // ldr x4, [x10]
+        0xf900_0145, // str x5, [x10]
+        HVC_DONE,
+    ];
+    for (idx, word) in prog2.into_iter().enumerate() {
+        put(
+            &mut memory,
+            CODE + 0x100 + 4 * idx as u64,
+            &word.to_le_bytes(),
+        );
+    }
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    let get_u64 = |mem: &SoftMemory, pa: u64| -> u64 {
+        u64::from_le_bytes(get(mem, pa, 8).try_into().unwrap())
+    };
+    put(
+        &mut memory,
+        DATA_A + DATA_OFF,
+        &0xaaaa_1111_2222_3333u64.to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        DATA_B + DATA_OFF,
+        &0xbbbb_4444_5555_6666u64.to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        DATA_C + DATA_OFF,
+        &0xfeed_face_cafe_beefu64.to_le_bytes(),
+    );
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 2, TABLES_B);
+    set_x(&mut cpu, 5, 0x5555_aaaa_0000_0001);
+    set_x(&mut cpu, 7, 0x7777_bbbb_0000_0002);
+    set_x(&mut cpu, 10, DATA_VA + DATA_OFF);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.inline_memory() && runner.retain_stage1());
+    let mut cache = DispatchCache::default();
+    let mut monitor = ExclusiveMonitor::default();
+    let control = RunControl::default();
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+    let r1 = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        64,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert_eq!(provider_exit(&r1), (CODE + 4 * 6, 2), "{r1}");
+    assert_eq!(x(&cpu, 4), 0xaaaa_1111_2222_3333);
+    assert_eq!(
+        x(&cpu, 6),
+        0xbbbb_4444_5555_6666,
+        "post-TTBR0 load must observe TABLES_B (regime-read flush)"
+    );
+    assert_eq!(
+        get_u64(&memory, DATA_A + DATA_OFF),
+        0x5555_aaaa_0000_0001,
+        "post-TTBR0 store must NOT clobber DATA_A (regime-write flush)"
+    );
+    assert_eq!(
+        get_u64(&memory, DATA_B + DATA_OFF),
+        0x7777_bbbb_0000_0002,
+        "post-TTBR0 store must update DATA_B (regime-write flush)"
+    );
+
+    // Part 2a: populate BOTH read and write planes for DATA_VA -> DATA_A under TABLES.
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.pc = ProgramCounter(CODE + 0x100);
+    set_x(&mut cpu, 5, 0x1234_5678_9abc_def0);
+    let r2a = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        64,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert_eq!(provider_exit(&r2a), (CODE + 0x100 + 8, 2), "{r2a}");
+    assert!(
+        cache.inline_read_is_empty(),
+        "run_controlled must flush inline_read before returning (drop-read flush)"
+    );
+    assert!(
+        cache.inline_write_is_empty(),
+        "run_controlled must flush inline_write before returning (drop-write flush)"
+    );
+    assert_eq!(get_u64(&memory, DATA_A + DATA_OFF), 0x1234_5678_9abc_def0);
+
+    // Between runs (same DispatchCache, same TTBR0): remap DATA_VA -> DATA_C and
+    // downgrade DATA_C stage-2 permissions to read-only.
+    put(
+        &mut memory,
+        TABLES + 3 * PAGE + 8 * (DATA_VA / PAGE),
+        &leaf(DATA_C).to_le_bytes(),
+    );
+    memory
+        .stage2_mut()
+        .protect_stage2(
+            DATA_C,
+            PAGE,
+            MemPerms {
+                read: true,
+                write: false,
+                exec: false,
+            },
+        )
+        .expect("protect DATA_C RO");
+
+    cpu.pc = ProgramCounter(CODE + 0x100);
+    set_x(&mut cpu, 4, 0);
+    set_x(&mut cpu, 5, 0xbad0_0bad_0bad_0bad);
+    let r2b = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        64,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert!(
+        matches!(
+            r2b.stop,
+            Stop::Event {
+                event: Event::MemoryFault(_),
+                ..
+            }
+        ),
+        "RO write after run-end remap/protect must fault through handler (drop-write flush), got {r2b}"
+    );
+    assert_eq!(
+        x(&cpu, 4),
+        0xfeed_face_cafe_beef,
+        "load after run-end remap must observe DATA_C (drop-read flush)"
+    );
+    assert_eq!(
+        get_u64(&memory, DATA_A + DATA_OFF),
+        0x1234_5678_9abc_def0,
+        "stale inline write must NOT mutate DATA_A (drop-write flush)"
+    );
+    assert_eq!(
+        get_u64(&memory, DATA_C + DATA_OFF),
+        0xfeed_face_cafe_beef,
+        "RO DATA_C must remain unchanged"
     );
 }

@@ -434,26 +434,32 @@ impl HostBlockRunner {
             slots[frame::CHAIN_POLL_MASK as usize / 8] = u64::from(budget.poll_mask);
         }
         slots[frame::INLINE_READ_TLB as usize / 8] = memory
-            .read_tlb
+            .read_tlb()
             .map_or(0, |plane| plane.entries_ptr() as u64);
         slots[frame::INLINE_WRITE_TLB as usize / 8] = memory
-            .write_tlb
+            .write_tlb()
             .map_or(0, |plane| plane.entries_ptr() as u64);
         // Derived from the whole region: host signal frames land below `top`.
         let slot = self.region.as_mut_ptr().wrapping_add(top);
         // SAFETY: `code.entry` is the RX start of an emitted AAPCS64
         // function (translate::entry_stub/common_exit) that takes the frame
         // in x0, restores x19..x30 and host SP before returning the exit
-        // index in x0. Inline accesses probe the live direct-mapped
-        // `SoftTlbPlane`s lent for this launch after checking natural alignment
-        // and page span; invalid slots (`TLB_TAG_INVALID`, bit 0 set) or a null
-        // plane exit before transferring bytes. `slot` is the 16-byte aligned
-        // last frame of the live region. Code and all backing allocations
-        // outlive the call. A linked entry inherits this same frame, inline TLB
-        // pointers and ABI prologue. The immutable bank can only name published
-        // entries of the same SIMD mode and pins each mapping for the entire
-        // call. The pending byte is loaded with LDARB while the AtomicU8 borrow
-        // is live.
+        // index in x0. `memory` is a sealed `BlockMemory<'_>` that only
+        // `carrick-softcpu-aarch64::dispatch` can construct from live
+        // `InlineReadLease` (`ReadTlbView`) and `InlineWriteLease`
+        // (`WriteTlbView`) guards tied to the active `&mut GuestMemory` run;
+        // every installed entry comes from an audited `unsafe` `InlineRamPage`
+        // whose 4 KiB backing remains mapped and permission-valid for the
+        // entire run, and read-only loans can never enter `WriteTlbView`.
+        // Inline accesses probe those direct-mapped `SoftTlbPlane`s after
+        // checking natural alignment and page span; invalid slots
+        // (`TLB_TAG_INVALID`, bit 0 set) or a null plane exit before
+        // transferring bytes. `slot` is the 16-byte aligned last frame of the
+        // live region. Code and all backing allocations outlive the call. A
+        // linked entry inherits this same frame, inline TLB pointers and ABI
+        // prologue. The immutable bank can only name published entries of the
+        // same SIMD mode and pins each mapping for the entire call. The
+        // pending byte is loaded with LDARB while the AtomicU8 borrow is live.
         let index = unsafe {
             let block_fn =
                 core::mem::transmute::<usize, extern "C" fn(*mut BlockFrame) -> u64>(code.entry);
