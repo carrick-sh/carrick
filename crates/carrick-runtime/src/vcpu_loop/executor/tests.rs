@@ -11883,7 +11883,7 @@ fn preempt_first_entry_birth_for(
             id,
             &carrick_sched_core::OwedPasses::new(),
         ),
-        carrick_sched_core::Requeue::Queued { .. }
+        carrick_sched_core::Requeue::Queued
     ));
     let record = zone.record_ref(id);
     assert_eq!(
