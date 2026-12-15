@@ -34,7 +34,8 @@ use carrick_hal::fork_stock::{
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
 
-use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap};
+use super::owner_fork::{SoftChildPhysical, SoftCustodySink};
+use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap, soft_carrier_broken};
 
 /// Table arenas a soft carrier stocks for native forks: the bound HVF uses.
 pub(crate) const SOFT_FORK_TABLE_ARENAS: usize = 8;
@@ -119,7 +120,7 @@ unsafe impl RetainedMetadataBacking for SoftLifecycleBacking {
 }
 
 struct SoftForkStockState {
-    owner: ForkStock<AsidAllocator>,
+    owner: ForkStock<AsidAllocator, SoftChildPhysical>,
     backing: Option<NativeForkBacking<SoftTableArena>>,
     /// The retained aperture extent the installed lifecycle records live in,
     /// by its exact grant identity, and the host base of the backing this
@@ -162,7 +163,7 @@ impl SoftForkStock {
     pub(crate) fn with_owner<R>(
         &self,
         aperture: &SoftAperture,
-        read: impl FnOnce(&ForkStock<AsidAllocator>, Option<MetadataExtent>) -> R,
+        read: impl FnOnce(&ForkStock<AsidAllocator, SoftChildPhysical>, Option<MetadataExtent>) -> R,
     ) -> R {
         let state = self.lock();
         let lifecycle = state
@@ -179,8 +180,38 @@ impl SoftForkStock {
     /// Edit the stock's owner directly, to stage a state no soft input
     /// reaches.
     #[cfg(test)]
-    fn with_owner_mut<R>(&self, edit: impl FnOnce(&mut ForkStock<AsidAllocator>) -> R) -> R {
+    fn with_owner_mut<R>(
+        &self,
+        edit: impl FnOnce(&mut ForkStock<AsidAllocator, SoftChildPhysical>) -> R,
+    ) -> R {
         edit(&mut self.lock().owner)
+    }
+
+    /// End the stock at the carrier's teardown: every child custody it still
+    /// holds (admitted, published or an exec predecessor's) goes to the soft
+    /// sink over `stage2`, so each frame pin is back in the core before the
+    /// stage 2 ends its generation (V6). Only [`ExclusiveStage2`]'s drop
+    /// calls it, with the stock about to drop; the empty stock left in its
+    /// place is never served.
+    ///
+    /// [`ExclusiveStage2`]: super::ExclusiveStage2
+    pub(crate) fn drain_at_teardown(&mut self, stage2: &mut SoftStage2) -> usize {
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        let carrier = state.owner.carrier();
+        let stock = core::mem::replace(
+            &mut state.owner,
+            ForkStock::new(carrier, None, self.asids.clone()),
+        );
+        let mut sink = SoftCustodySink::new(stage2);
+        match stock.drain_custody(&mut sink) {
+            Ok(released) => released,
+            // The sink is the stage 2's own carrier's, which the stock was
+            // made for: a refusal is a broken invariant.
+            Err(refused) => soft_carrier_broken(format_args!(
+                "soft fork stock refused its own teardown sink: {:?}",
+                refused.error
+            )),
+        }
     }
 
     /// Install the stock from `resources` through the neutral install. Soft
@@ -278,7 +309,11 @@ impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<
     /// authenticated lifecycle extent, in lock order.
     pub(crate) fn with_fork_stock<R>(
         &self,
-        read: impl FnOnce(&ForkStock<AsidAllocator>, &SoftStage2, Option<MetadataExtent>) -> R,
+        read: impl FnOnce(
+            &ForkStock<AsidAllocator, SoftChildPhysical>,
+            &SoftStage2,
+            Option<MetadataExtent>,
+        ) -> R,
     ) -> R {
         let stage2 = self.stage2.arbiter.borrow_when_released();
         self.stage2

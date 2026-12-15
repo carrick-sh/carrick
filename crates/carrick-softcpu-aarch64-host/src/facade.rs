@@ -2314,6 +2314,17 @@ impl ExclusiveStage2 {
     }
 }
 
+impl Drop for ExclusiveStage2 {
+    /// The stock's child custodies hold linear frame pins on this stage 2's
+    /// windows. They go back to the core here, under the last borrow, before
+    /// the fields drop and the stage 2 ends its generation: a pin still out
+    /// then would be V6, a broken invariant (#4102 L6a-2 PR 3).
+    fn drop(&mut self) {
+        let mut stage2 = self.arbiter.borrow_when_released();
+        self.fork_stock.drain_at_teardown(&mut stage2);
+    }
+}
+
 /// One soft carrier's authority to map retained ABI storage into its EL1
 /// dynamic metadata aperture ([`RetainedMetadataMapper`]). It retains its
 /// carrier's stage 2, so the EL1 region it names (and every reference the

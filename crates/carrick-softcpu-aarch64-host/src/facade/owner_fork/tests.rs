@@ -19,16 +19,10 @@ use carrick_el1_abi::{PortalForkCustody, PortalForkRequest, PortalForkTableArena
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::{HostAliasSharing, MemPerms};
 
-use super::{
-    SOFT_OWNER_FORK_SEAL, SoftFramePin, SoftNativeOwner, SoftOwnerForkBackend, SoftOwnerForkBrand,
-    SoftWindowView,
-};
+use super::{SOFT_OWNER_FORK_SEAL, SoftChildPhysical, SoftOwnerForkBackend, SoftOwnerForkBrand};
 use crate::facade::tests::{make_test_vmm, vmm_add_anon_alias_with};
 use crate::facade::{GUEST_PAGE_BYTES, SoftStage2};
 use crate::memory::SoftMemory;
-
-type SoftChildPhysical =
-    NativeChildPhysical<SoftOwnerForkBrand, SoftFramePin, SoftWindowView, SoftNativeOwner>;
 
 /// Two parent frames, far apart, with distinct high-bit contents.
 const PINNED: u64 = 0x4_8000_3000;

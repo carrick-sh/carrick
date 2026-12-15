@@ -50,12 +50,13 @@ use core::num::NonZeroU64;
 use std::ptr::NonNull;
 
 use carrick_aarch64::owner_fork::{
-    OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend, OwnerForkPinRelease,
-    OwnerForkRecordSnapshot, RetainedOwnerForkExtent,
+    NativeChildPhysical, OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend,
+    OwnerForkPinRelease, OwnerForkRecordSnapshot, RetainedOwnerForkExtent,
 };
 use carrick_core::mm::own::{CarrierId, GpaExtent, Pin, PinRefusal, Refused};
 use carrick_core::mm::retirement::CarrierStage2RecordId;
 use carrick_hal::TrapError;
+use carrick_hal::fork_stock::{ForkCustodySink, RetiredCustody};
 use carrick_mmu_core::aarch64::PageTableError;
 
 use super::{
@@ -385,6 +386,52 @@ impl WindowBacking {
     }
 }
 
+/// One soft fork child's physical custody: the parent frames its fork
+/// pinned, each a [`SoftFramePin`] beside a view of its window. The soft
+/// stock holds one per child MM (#4102 L6a-2 PR 3), and only the soft sink
+/// ends one.
+pub(crate) type SoftChildPhysical =
+    NativeChildPhysical<SoftOwnerForkBrand, SoftFramePin, SoftWindowView, SoftNativeOwner>;
+
+/// The soft carrier's application of the custody releases its neutral stock
+/// decides (`carrick_hal::fork_stock::ForkCustodySink`). It borrows the stage
+/// 2 the retiring crossing (or the carrier's teardown) already holds, so each
+/// pin a retired custody holds goes back to the core under that borrow,
+/// through the sealed [`NativeChildPhysical::release`]. A soft custody holds
+/// linear pins, so it never names `DropReleases`: this is its only sink.
+pub(crate) struct SoftCustodySink<'s> {
+    stage2: &'s mut SoftStage2,
+    released: usize,
+}
+
+impl<'s> SoftCustodySink<'s> {
+    pub(crate) fn new(stage2: &'s mut SoftStage2) -> Self {
+        Self {
+            stage2,
+            released: 0,
+        }
+    }
+
+    /// The custodies this sink has released.
+    pub(crate) fn released(&self) -> usize {
+        self.released
+    }
+}
+
+impl ForkCustodySink<SoftChildPhysical> for SoftCustodySink<'_> {
+    /// The stage 2's own carrier: the identity its stock was made for
+    /// (`SoftForkStock::new`) and its owner-fork backend transfers under.
+    fn carrier(&self) -> NonZeroU64 {
+        self.stage2.core.carrier().raw()
+    }
+
+    fn release(&mut self, retired: RetiredCustody<SoftChildPhysical>) {
+        retired
+            .into_custody()
+            .release(&SOFT_OWNER_FORK_SEAL, &mut *self.stage2);
+        self.released += 1;
+    }
+}
 /// The neutral custody hands each pin it ends to the stage 2 its caller
 /// holds. A pin the core refuses here was not this carrier's, which no
 /// custody under the soft seal can hold: a broken invariant.
