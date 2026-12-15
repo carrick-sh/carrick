@@ -227,7 +227,8 @@ impl<X: PoolExecutor> CarrierSeatFactory for SoftA64SeatFactory<X> {
             carrick_kernel::el1_zone::register_handback_publisher(
                 carrick_kernel::el1_zone::carrier_handback_publisher(
                     scheduler.unwrap_or_default(),
-                    deadline_notifier,
+                    deadline_notifier
+                        .map(carrick_kernel::el1_zone::CarrierDeadlineNotice::AndPokeExecutors),
                     Some(Arc::clone(&wake_slot)),
                 ),
             );

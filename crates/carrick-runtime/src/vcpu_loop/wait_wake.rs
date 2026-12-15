@@ -874,7 +874,11 @@ impl HvpatchRuntimeDirectory {
         carrick_kernel::el1_zone::register_handback_publisher(
             carrick_kernel::el1_zone::carrier_handback_publisher(
                 Arc::downgrade(&services.scheduler),
-                Some(deadline_changed),
+                Some(
+                    carrick_kernel::el1_zone::CarrierDeadlineNotice::WhileSchedulerLive(
+                        deadline_changed,
+                    ),
+                ),
                 None,
             ),
         );
