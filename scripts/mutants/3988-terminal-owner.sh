@@ -42,7 +42,12 @@ cli_witness=soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9
 run_witness lib baseline "$witness"
 run_witness a64_soft_run baseline-cli "$cli_witness"
 grep -Eq "^test ${cli_witness} \.\.\. ok$" "$log_dir/baseline-cli/lane-1.log"
-if (( $# == 0 && repeat > 0 )); then
+# The load population runs after the mutants, so a bounded job that runs
+# out of time still records every kill.
+run_load() {
+    # Every terminal-owner row in the CLI lane, counted from its source.
+    local cli_rows
+    cli_rows=$(grep -Ec '^fn soft_run_terminal_owner_' crates/carrick-cli/tests/a64_soft_run.rs)
     export CARRICK_ALLOW_LOAD=1
     for _ in $(seq "$(nproc)"); do
         sh -c 'while :; do :; done' &
@@ -52,10 +57,10 @@ if (( $# == 0 && repeat > 0 )); then
     for run in $(seq "$repeat"); do
         if run_witness lib,a64_soft_run "load-$run" terminal_owner &&
             grep -Eq "^test .*::${witness} \.\.\. ok$" "$log_dir/load-$run/runtime-lib.log" &&
-            [[ $(grep -Ec '^test soft_run_terminal_owner_.* \.\.\. ok$' "$log_dir/load-$run/lane-1.log") == 3 ]]; then
+            [[ $(grep -Ec '^test soft_run_terminal_owner_.* \.\.\. ok$' "$log_dir/load-$run/lane-1.log") == "$cli_rows" ]]; then
             ok=$((ok + 1))
         else
-            echo "load-$run: expected the idle receipt and all three CLI controls"
+            echo "load-$run: expected the idle receipt and all $cli_rows CLI controls"
         fi
     done
     kill "${hogs[@]}"
@@ -64,7 +69,7 @@ if (( $# == 0 && repeat > 0 )); then
     unset CARRICK_ALLOW_LOAD
     echo "load: $ok/$repeat (every CPU busy, CARRICK_ALLOW_LOAD=1)"
     [[ "$ok" == "$repeat" ]]
-fi
+}
 
 mutate() {
     python3 -I - "$runtime" "$carrier" "$cli_summary" "$1" <<'PY'
@@ -128,6 +133,8 @@ path.write_text(result)
 PY
 }
 
+load=0
+(( $# == 0 && repeat > 0 )) && load=1
 if (( $# == 0 )); then
     set -- M-bypass-idle-settle M-no-lane-verdict M-no-maintenance-root \
         M-no-owner-report M-no-run-projection M-no-cli-projection
@@ -185,4 +192,8 @@ for mutant in "$@"; do
         status=1
     fi
 done
+restore
+if (( load )); then
+    run_load || status=1
+fi
 exit "$status"
