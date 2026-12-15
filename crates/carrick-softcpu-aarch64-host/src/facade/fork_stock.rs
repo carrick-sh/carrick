@@ -121,8 +121,9 @@ struct SoftForkStockState {
     owner: ForkStock<AsidAllocator>,
     backing: Option<NativeForkBacking<SoftTableArena>>,
     /// The retained aperture extent the installed lifecycle records live in,
-    /// by its exact grant identity.
-    lifecycle: Option<MetadataExtent>,
+    /// by its exact grant identity, and the host base of the backing this
+    /// stock gave it.
+    lifecycle: Option<(MetadataExtent, HostVa)>,
 }
 
 /// One soft carrier's native fork stock and its ASID allocator.
@@ -154,7 +155,8 @@ impl SoftForkStock {
     }
 
     /// Read the stock, with its lifecycle extent when the aperture still
-    /// authenticates it by its exact grant identity.
+    /// authenticates it by its exact grant identity and it still maps the
+    /// backing this stock gave it.
     #[cfg(test)]
     pub(crate) fn with_owner<R>(
         &self,
@@ -164,7 +166,12 @@ impl SoftForkStock {
         let state = self.lock();
         let lifecycle = state
             .lifecycle
-            .filter(|extent| aperture.pin(*extent).is_ok());
+            .filter(|(extent, host)| {
+                aperture
+                    .pin(*extent)
+                    .is_ok_and(|pin| pin.host.as_ptr() as usize == host.raw())
+            })
+            .map(|(extent, _)| extent);
         read(&state.owner, lifecycle)
     }
 
@@ -196,7 +203,7 @@ impl SoftForkStock {
         } = &mut *state;
         let stage2 = RefCell::new(stage2);
         let mut mapped: Vec<GpaExtent> = Vec::new();
-        let mut lifecycle: Option<MetadataExtent> = None;
+        let mut lifecycle: Option<(MetadataExtent, HostVa)> = None;
         let installed = carrick_hal::fork_stock::install_native_fork_stock(
             owner,
             backing,
@@ -227,13 +234,14 @@ impl SoftForkStock {
                     SOFT_FORK_LIFECYCLE_BYTES,
                     true,
                 )?));
+                let host = backing.host_base();
                 let extent = stage2
                     .borrow_mut()
                     .map_retained_metadata(aperture, backing)
                     .map_err(|error| {
                         TrapError::Hypervisor(format!("soft fork lifecycle extent: {error:?}"))
                     })?;
-                lifecycle = Some(extent);
+                lifecycle = Some((extent, host));
                 Ok((extent.base(), extent.len()))
             },
             EL1_DYNAMIC_METADATA_BASE,
@@ -245,7 +253,7 @@ impl SoftForkStock {
             return Ok(());
         };
         let stage2 = stage2.into_inner();
-        if let Some(extent) = lifecycle {
+        if let Some((extent, _)) = lifecycle {
             stage2.retire_retained_metadata(aperture, extent)?;
         }
         for window in mapped {
