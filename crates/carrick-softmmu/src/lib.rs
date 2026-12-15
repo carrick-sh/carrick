@@ -83,10 +83,11 @@ pub use tlb::{
     TLB_TAG_WP_OFF_BIT, WriteTlbView,
 };
 pub use walker::{
-    AccessOutcome, AuthenticatedDescriptorWords, ExtentCloneError, ExtentEditError, ExtentRecord,
-    ExtentTable, ExtentTableId, HostWriteError, LeafResolveError, Reclaimed, ResolvedAccess,
-    ResolvedLeaf, ResolvedSpan, RetiredIdentity, Retirement, SoftMmuMemory, SoftWalker,
-    SoftWalkerStats, WalkOutcome, resolve_leaf,
+    AccessOutcome, AuthenticatedDescriptorWords, ExtentCloneError, ExtentCursorError,
+    ExtentEditError, ExtentEpoch, ExtentRecord, ExtentRefresh, ExtentTable, ExtentTableId,
+    ExtentViewCursor, HostWriteError, LeafResolveError, Reclaimed, ResolvedAccess, ResolvedLeaf,
+    ResolvedSpan, RetiredIdentity, Retirement, SoftMmuMemory, SoftWalker, SoftWalkerStats,
+    WalkOutcome, resolve_leaf,
 };
 
 /// Execution budget for a soft-CPU run, shared by the x86 and AArch64 soft

@@ -127,6 +127,165 @@ pub struct Reclaimed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExtentTableId(core::num::NonZeroU64);
 
+/// Monotonic layout and invalidation epochs of one [`ExtentTable`], bound to
+/// its [`ExtentTableId`].
+///
+/// External code cannot forge or mutate an epoch snapshot:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::{ExtentEpoch, ExtentTable};
+/// let table = ExtentTable::new().unwrap();
+/// let _ = ExtentEpoch {
+///     table: table.identity(),
+///     placement: 1,
+///     retirement: 0,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtentEpoch {
+    table: ExtentTableId,
+    placement: u64,
+    retirement: u64,
+}
+
+impl ExtentEpoch {
+    /// Inventory identity that minted this epoch snapshot.
+    #[must_use]
+    pub const fn table_id(self) -> ExtentTableId {
+        self.table
+    }
+
+    /// Monotonic count of extent additions, removals, and replacements.
+    #[must_use]
+    pub const fn placement_epoch(self) -> u64 {
+        self.placement
+    }
+
+    /// Monotonic count of removals and replacements that may invalidate
+    /// previously cached translations.
+    #[must_use]
+    pub const fn retirement_epoch(self) -> u64 {
+        self.retirement
+    }
+}
+
+/// Outcome of advancing an [`ExtentViewCursor`] to a newer [`ExtentEpoch`].
+///
+/// External code cannot forge a refresh verdict:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::ExtentRefresh;
+/// let _ = ExtentRefresh {
+///     placement_changed: true,
+///     invalidated_existing: false,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtentRefresh {
+    placement_changed: bool,
+    invalidated_existing: bool,
+}
+
+impl ExtentRefresh {
+    /// Whether any extent addition, removal, or replacement occurred since the
+    /// cursor's previous observation.
+    #[must_use]
+    pub const fn placement_changed(self) -> bool {
+        self.placement_changed
+    }
+
+    /// Whether any removal or replacement occurred since the cursor's previous
+    /// observation that could invalidate previously cached translations.
+    #[must_use]
+    pub const fn invalidated_existing(self) -> bool {
+        self.invalidated_existing
+    }
+}
+
+/// Why [`ExtentViewCursor::observe`] refused an [`ExtentEpoch`] without
+/// modifying the cursor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtentCursorError {
+    /// The observed epoch was minted by a different [`ExtentTable`].
+    ForeignTable {
+        expected: ExtentTableId,
+        observed: ExtentTableId,
+    },
+    /// The observed epoch is older than what this cursor already saw.
+    StaleEpoch,
+}
+
+/// Per-vCPU cursor over an [`ExtentTable`]'s [`ExtentEpoch`].
+///
+/// Each vCPU view owns its own non-`Copy`, non-`Clone` cursor so one vCPU
+/// observing an extent publication can never consume or hide additions or
+/// retirements from a sibling vCPU (#4117).
+///
+/// External code cannot forge a cursor:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::{ExtentTable, ExtentViewCursor};
+/// let table = ExtentTable::new().unwrap();
+/// let _ = ExtentViewCursor { seen: table.epoch() };
+/// ```
+///
+/// Cursors are non-`Copy` so two views cannot accidentally alias one cursor:
+///
+/// ```compile_fail,E0382
+/// use carrick_softmmu::ExtentTable;
+/// let table = ExtentTable::new().unwrap();
+/// let cursor = table.view_cursor();
+/// let _pair = (cursor, cursor);
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExtentViewCursor {
+    seen: ExtentEpoch,
+}
+
+impl ExtentViewCursor {
+    /// Initialize a per-view cursor at a snapshot returned by
+    /// [`ExtentTable::epoch`].
+    #[must_use]
+    pub const fn at(epoch: ExtentEpoch) -> Self {
+        Self { seen: epoch }
+    }
+
+    /// The last [`ExtentEpoch`] observed by this cursor.
+    #[must_use]
+    pub const fn seen(&self) -> ExtentEpoch {
+        self.seen
+    }
+
+    /// Advance this cursor to `current`, reporting whether placement changed
+    /// and whether any existing extent or root generation was retired since
+    /// this cursor's last observation.
+    ///
+    /// Refuses epochs from a different [`ExtentTable`] or older than
+    /// [`Self::seen`] without modifying cursor state.
+    pub fn observe(&mut self, current: ExtentEpoch) -> Result<ExtentRefresh, ExtentCursorError> {
+        if current.table != self.seen.table {
+            return Err(ExtentCursorError::ForeignTable {
+                expected: self.seen.table,
+                observed: current.table,
+            });
+        }
+        if current.placement < self.seen.placement || current.retirement < self.seen.retirement {
+            return Err(ExtentCursorError::StaleEpoch);
+        }
+        let refresh = ExtentRefresh {
+            placement_changed: current.placement > self.seen.placement,
+            invalidated_existing: current.retirement > self.seen.retirement,
+        };
+        self.seen = current;
+        Ok(refresh)
+    }
+
+    /// Observe `table`'s current [`ExtentEpoch`].
+    pub fn sync_with(&mut self, table: &ExtentTable) -> Result<ExtentRefresh, ExtentCursorError> {
+        self.observe(table.epoch())
+    }
+}
+
 /// Physical extent inventory and frame-keyed code-page tracker
 /// authenticating `(Stage1Gpa, len, OwnerGeneration) -> AuthenticatedGpa`.
 ///
@@ -142,6 +301,8 @@ pub struct ExtentTable {
     extents_visited: AtomicU64,
     domain: SoftDomainHandle,
     reclaim: ReclaimQueue<ReclaimItem>,
+    placement_epoch: u64,
+    retirement_epoch: u64,
     terminal: bool,
 }
 
@@ -208,6 +369,8 @@ impl ExtentTable {
             extents_visited: AtomicU64::new(0),
             domain: SoftDomainHandle::new()?,
             reclaim: ReclaimQueue::new(),
+            placement_epoch: 0,
+            retirement_epoch: 0,
             terminal: false,
         })
     }
@@ -227,6 +390,8 @@ impl ExtentTable {
             extents_visited: AtomicU64::new(0),
             domain: SoftDomainHandle::with_initial_code_epoch(u64::MAX - 1)?,
             reclaim: ReclaimQueue::new(),
+            placement_epoch: 0,
+            retirement_epoch: 0,
             terminal: false,
         })
     }
@@ -244,6 +409,46 @@ impl ExtentTable {
         } else {
             self.domain.code_epoch()
         }
+    }
+
+    /// Snapshot this inventory's current monotonic placement and retirement
+    /// epochs, bound to [`Self::identity`].
+    #[must_use]
+    pub fn epoch(&self) -> ExtentEpoch {
+        ExtentEpoch {
+            table: self.identity(),
+            placement: self.placement_epoch,
+            retirement: self.retirement_epoch,
+        }
+    }
+
+    /// Create a per-vCPU cursor initialized to this inventory's current
+    /// [`ExtentEpoch`].
+    #[must_use]
+    pub fn view_cursor(&self) -> ExtentViewCursor {
+        ExtentViewCursor::at(self.epoch())
+    }
+
+    fn bump_placement_epoch(&mut self) -> bool {
+        let Some(next) = self.placement_epoch.checked_add(1) else {
+            self.make_terminal();
+            return false;
+        };
+        self.placement_epoch = next;
+        true
+    }
+
+    fn bump_retirement_epoch(&mut self) -> bool {
+        let (Some(next_placement), Some(next_retirement)) = (
+            self.placement_epoch.checked_add(1),
+            self.retirement_epoch.checked_add(1),
+        ) else {
+            self.make_terminal();
+            return false;
+        };
+        self.placement_epoch = next_placement;
+        self.retirement_epoch = next_retirement;
+        true
     }
 
     /// An independent copy of the records in a fresh invalidation domain
@@ -267,6 +472,8 @@ impl ExtentTable {
             domain: SoftDomainHandle::new()
                 .map_err(|GenerationExhausted| ExtentCloneError::Exhausted)?,
             reclaim: ReclaimQueue::new(),
+            placement_epoch: 0,
+            retirement_epoch: 0,
             terminal: false,
         })
     }
@@ -346,6 +553,9 @@ impl ExtentTable {
                     match deferred {
                         Deferred::Extent(record) => {
                             // Its span stayed reserved, so nothing can overlap it.
+                            if !self.bump_placement_epoch() {
+                                continue;
+                            }
                             self.by_base.insert(record.base.raw(), record);
                             reclaimed.published += 1;
                         }
@@ -468,6 +678,12 @@ impl ExtentTable {
         self.make_terminal();
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_epochs_for_test(&mut self, placement: u64, retirement: u64) {
+        self.placement_epoch = placement;
+        self.retirement_epoch = retirement;
+    }
+
     /// Register the expected [`OwnerGeneration`] for walks under an
     /// unregistered `root` (`false` if already registered, terminal, or if
     /// the root or generation is still held by a pending retirement).
@@ -502,6 +718,9 @@ impl ExtentTable {
                 .insert(root.address().raw(), generation);
             return Ok(None);
         };
+        if !self.bump_retirement_epoch() {
+            return Err(ExtentEditError::Exhausted);
+        }
         let pending = self.publish(
             &[
                 ReclaimItem::Retired(RetiredIdentity::Root(root)),
@@ -532,6 +751,9 @@ impl ExtentTable {
         let Some(removed) = self.root_generations.remove(&root.address().raw()) else {
             return Ok(None);
         };
+        if !self.bump_retirement_epoch() {
+            return Err(ExtentEditError::Exhausted);
+        }
         let pending = self.publish(
             &[
                 ReclaimItem::Retired(RetiredIdentity::Root(root)),
@@ -611,6 +833,9 @@ impl ExtentTable {
         {
             return false;
         }
+        if !self.bump_placement_epoch() {
+            return false;
+        }
         self.by_base.insert(record.base.raw(), record);
         true
     }
@@ -630,10 +855,16 @@ impl ExtentTable {
             return Err(ExtentEditError::Refused);
         }
         let Some(old) = self.by_base.remove(&record.base.raw()) else {
+            if !self.bump_placement_epoch() {
+                return Err(ExtentEditError::Exhausted);
+            }
             self.by_base.insert(record.base.raw(), record);
             return Ok(None);
         };
         self.clear_code_pages_in_span(old.base.raw(), old.end_gpa());
+        if !self.bump_retirement_epoch() {
+            return Err(ExtentEditError::Exhausted);
+        }
         let pending = self.publish(
             &[
                 ReclaimItem::Retired(RetiredIdentity::Extent(old)),
@@ -663,6 +894,9 @@ impl ExtentTable {
             return Ok(None);
         };
         self.clear_code_pages_in_span(old.base.raw(), old.end_gpa());
+        if !self.bump_retirement_epoch() {
+            return Err(ExtentEditError::Exhausted);
+        }
         let pending = self.publish(
             &[ReclaimItem::Retired(RetiredIdentity::Extent(old))],
             requester,

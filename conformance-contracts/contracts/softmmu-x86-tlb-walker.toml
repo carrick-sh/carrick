@@ -97,6 +97,21 @@ touched by CarrierMemory writes before executing another block. Only active
 code generations on those authenticated pages change. The stopped carrier
 witness executes one cached block twice with a single-byte write between
 exits. It returns 7 instead of 9 when the notification is removed.
+
+#4117 per-view extent epochs: `ExtentTable` owns two strictly monotonic
+epochs (`placement_epoch` on any install, removal, replacement or deferred
+extent publication; `retirement_epoch` on any extent or root-generation
+removal/replacement), exposed as an opaque `ExtentEpoch` bound to
+`ExtentTableId` and observed through non-`Copy` per-vCPU `ExtentViewCursor`s.
+`SoftVm::sync_extents` returns the published `ExtentEpoch` instead of a
+VM-global one-shot bool, so no sibling vCPU can steal or mask another vCPU's
+placement or retirement observation. `SoftRunner::refresh_memory` flushes the
+local `SoftTlb` iff `ExtentRefresh::invalidated_existing()` is true: every
+removal or in-place slot replacement flushes every sibling deterministically,
+while pure disjoint slot additions leave live `SoftTlb` entries and block
+chains intact (since `SoftTlb` never caches unmapped entries and
+`LinearPlacement::with_segments` keeps every existing segment's host base
+unchanged).
 """
 
 [bindings]
@@ -113,6 +128,10 @@ vm_free = [
   "carrick-softmmu::softmmu_contract::permission_classes_not_present_write_cow_nx_and_upper_half_va",
   "carrick-softmmu::softmmu_contract::red_first_non_present_precedence_ignored_nonleaf_bits_and_reserved_bits",
   "carrick-softmmu::softmmu_contract::two_thread_invlpg_eviction_and_cr3_root_switch_flush_match_hardware",
+  "carrick-softmmu::softmmu_contract::aarch64_seam::aarch64_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs",
+  "carrick-softmmu::softmmu_contract::x86_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs",
+  "carrick-softmmu::retirement::tests::extent_epoch_exhaustion_makes_table_terminal_instead_of_wrapping",
+  "carrick-vmm-soft::memory::tests::soft_runner_refresh_memory_is_order_independent_across_siblings",
   "carrick-vmm-soft::soft_hello::production_ring_resumes_after_retiring_a_child_slot",
 ]
 
