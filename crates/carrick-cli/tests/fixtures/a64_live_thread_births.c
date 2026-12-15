@@ -12,7 +12,8 @@
  * opens the gate, joins every leaf on its cleared tid word and writes "S\n".
  * Expected stdout "S\n", exit 42 (as on Linux). 91 a clone failed, 92 a
  * leaf's gate wait failed (its errno on stdout as "Ennn"), 93 a join
- * failed, 94 the write failed.
+ * failed, 94 the write failed. A failed clone names its leaf index and
+ * errno on stdout first ("Cnnn", "Ennn").
  *
  * The leaf and join bounds (60 s) outlast the witness's 30 s run bound, so a
  * stalled birth is reported as the stall itself, not as a leaf's timeout.
@@ -77,11 +78,13 @@ static volatile u32 gate;
 
 /* Name a failed call on stdout before its exit: "E" and its errno in
  * three digits. */
-static void report_errno(i64 r) {
-    u64 e = (u64)(-r);
-    char line[5] = { 'E', (char)('0' + (e / 100) % 10), (char)('0' + (e / 10) % 10),
-                     (char)('0' + e % 10), '\n' };
+static void report(char tag, u64 value) {
+    char line[5] = { tag, (char)('0' + (value / 100) % 10), (char)('0' + (value / 10) % 10),
+                     (char)('0' + value % 10), '\n' };
     sys3(64, 1, (u64)line, sizeof(line));
+}
+static void report_errno(i64 r) {
+    report('E', (u64)(-r));
 }
 
 static __attribute__((noreturn, used)) void leaf_entry(void) {
@@ -136,7 +139,12 @@ static int join_tid(volatile u32 *tidword) {
 
 void _start(void) {
     for (int i = 0; i < LEAVES; i++) {
-        if (spawn_leaf(i) < 0) {
+        i64 r = spawn_leaf(i);
+        if (r < 0) {
+            /* Name the failed clone on stdout: "C" and its leaf index,
+             * then its errno, so the run pins the capacity edge. */
+            report('C', (u64)i);
+            report_errno(r);
             exit_group(91);
         }
     }
