@@ -523,12 +523,20 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
         carrick_sched_core::Waker::Host => None,
     };
     assert!(own.is_some() || (!effects.queued_own && !effects.owes_host_boundary()));
+    let mut queued = false;
     for slot in effects
         .sgi_slots()
         .chain(own.filter(|_| effects.queued_own))
     {
         zone.owe_resched(slot);
         resched_slot(slot);
+        queued = true;
+    }
+    // The wake queued a native thread on a slot's zone run queue: demand on
+    // that slot's CPU, which a host-loaded thread there must yield to within
+    // a slice (#4141). The scheduler recomputes after the slots were kicked.
+    if queued {
+        deliver_handback_event(HandbackEvent::ZoneDemandChanged);
     }
     if effects.owes_host_boundary()
         && let Some(slot) = own
@@ -1376,6 +1384,12 @@ fn deliver_placement(placed: Option<carrick_el1_abi::HostPlacement>) -> bool {
             if placement.resched {
                 resched_slot(placement.slot);
             }
+            // The host queued a thread on the slot's zone run queue: demand on
+            // the slot's CPU, which a host-loaded thread an executor runs
+            // there yields to within a slice. The one funnel of every host
+            // placement (a host futex wake, a native handback, a first
+            // entry); the scheduler recomputes its deadlines (#4141).
+            deliver_handback_event(HandbackEvent::ZoneDemandChanged);
             true
         }
         None => false,
