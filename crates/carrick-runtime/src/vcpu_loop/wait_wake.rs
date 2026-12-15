@@ -871,28 +871,13 @@ impl HvpatchRuntimeDirectory {
         let deadlines = crate::deadline_driver::DeadlineDriver::start(Arc::new(target))
             .map_err(|error| RuntimeError::Configuration(error.to_string()))?;
         let deadline_changed = deadlines.notifier();
-        let scheduler = Arc::downgrade(&services.scheduler);
-        carrick_kernel::el1_zone::register_handback_publisher(Arc::new(move |event| {
-            if let Some(scheduler) = scheduler.upgrade() {
-                match event {
-                    carrick_kernel::el1_zone::HandbackEvent::DeferredCaptured(records) => {
-                        let _ = scheduler
-                            .kernel()
-                            .auditors()
-                            .zone_handbacks_captured(records);
-                    }
-                    carrick_kernel::el1_zone::HandbackEvent::Ready(record) => {
-                        scheduler.publish_zone_handback(record);
-                    }
-                    carrick_kernel::el1_zone::HandbackEvent::NativeQueued => {
-                        scheduler.poke_executor_control();
-                    }
-                    carrick_kernel::el1_zone::HandbackEvent::NativeDeadlineChanged => {
-                        deadline_changed();
-                    }
-                }
-            }
-        }));
+        carrick_kernel::el1_zone::register_handback_publisher(
+            carrick_kernel::el1_zone::carrier_handback_publisher(
+                Arc::downgrade(&services.scheduler),
+                Some(deadline_changed),
+                None,
+            ),
+        );
         // One `M` per `P` (guest CPU): see `ExecutorPoolConfig`.
         let bound_workers = executor::configured_bound_executors(services.scheduler.cpu_count());
         let spare_executors = executor::configured_spare_executors(services.scheduler.cpu_count());
