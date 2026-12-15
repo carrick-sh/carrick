@@ -336,3 +336,42 @@ fn fork_custody_accepts_retained_bootstrap_metadata_and_rejects_abi_stacks() {
     assert!(!fork_custody_in_retained_region(limit - 16, 32));
     assert!(!fork_custody_in_retained_region(usize::MAX, 32));
 }
+
+/// An unauthenticated crossing whose record is misaligned is `INVALID` and
+/// leaves the record untouched on every route, not only the loan's: the
+/// record views refuse it before any `Stale` refusal is written. (On an
+/// authenticated lane the carrier's own custody step reads the record.)
+#[test]
+fn a_misaligned_record_is_invalid_and_untouched_on_every_route() {
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = stopped_lane(&mut storage);
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: the test owns the whole region for its lifetime.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (own, own_offset) = stack_record(CPU);
+    let address = carrick_guest_arch::KernelVa::new(own.raw() + 8);
+    for (route, pending, _) in routed_records() {
+        // SAFETY: an aligned-for-words stack range exclusive to this test.
+        unsafe { ptr.add(own_offset + 8).cast::<[u64; 24]>().write(pending) };
+        for (requested_cpu, ttbr0, why) in [
+            (2, TTBR0, "the guest named another CPU"),
+            (u64::from(CPU), 0, "another root is installed"),
+        ] {
+            let mut carrier = Recorder {
+                stopped: {
+                    // SAFETY: the test's stack stands stopped; no view of the
+                    // record outlives the crossing step that takes it.
+                    unsafe { StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0) }
+                },
+                steps: Vec::new(),
+            };
+            let reply = serve_fork_stock_crossing(&mut carrier).unwrap();
+            assert_eq!(reply, ForkStockReply::INVALID, "{route:?}, {why}");
+            assert!(carrier.steps.is_empty(), "{route:?}, {why}");
+            // SAFETY: as above.
+            let after = unsafe { ptr.add(own_offset + 8).cast::<[u64; 24]>().read() };
+            assert_eq!(after, pending, "{route:?}, {why}: the record is untouched");
+        }
+    }
+}
