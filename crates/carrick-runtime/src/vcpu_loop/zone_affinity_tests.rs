@@ -134,7 +134,7 @@ fn ring_call_route(
     frame.x[2] = operand.arg();
     carrick_test_support::assert_guest_args(&frame.x[..3]);
     let counters = carrick_el1_abi::Counters::default();
-    let mut cpu = carrick_el1_linux::sched::FakeCpu::default();
+    let mut cpu = carrick_el1::substrate::sched::FakeCpu::default();
     let route = carrick_el1_linux::dispatch::dispatch_syscall_with_native(
         &mut frame,
         &counters,
@@ -147,7 +147,7 @@ fn ring_call_route(
         Some(carrick_el1_linux::dispatch::Zone {
             tables: zone,
             cpu: &mut cpu,
-            user: &carrick_el1_linux::sched::HardwareUserWord,
+            user: &carrick_el1::substrate::sched::HardwareUserWord,
         }),
         None,
         None,
@@ -648,16 +648,16 @@ fn remote_affinity_migration(host_route: bool) {
                             "host kick must carry owed return work"
                         );
                     } else {
-                        let mut cpu = carrick_el1_linux::sched::FakeCpu::default();
+                        let mut cpu = carrick_el1::substrate::sched::FakeCpu::default();
                         let before = cpu.now;
                         cpu.pending.push_back(carrick_el1_abi::GIC_RESCHED_INTID);
                         let counters = carrick_el1_abi::Counters::default();
-                        let mut sched = carrick_el1_linux::sched::Sched {
+                        let mut sched = carrick_el1::substrate::sched::Sched {
                             zone,
                             slot: SlotId::new(1),
                             task,
                             cpu: &mut cpu,
-                            user: &carrick_el1_linux::sched::HardwareUserWord,
+                            user: &carrick_el1::substrate::sched::HardwareUserWord,
                             counters: &counters,
                             handoff: None,
                         };
@@ -714,8 +714,8 @@ fn remote_affinity_migration(host_route: bool) {
                 service.effects[0],
                 false,
                 |slot, target| {
-                    use carrick_el1_linux::sched::ThreadCpu;
-                    let mut sender = carrick_el1_linux::sched::FakeCpu::default();
+                    use carrick_el1::substrate::sched::ThreadCpu;
+                    let mut sender = carrick_el1::substrate::sched::FakeCpu::default();
                     sender.send_resched(slot, target);
                     if host_route {
                         assert_eq!(sender.sgis, [carrick_sched_core::HOST_RESCHEDULE_TARGET]);
@@ -755,7 +755,7 @@ fn production_venue_switched_self_exclusion_migrates_before_return_without_irq()
 }
 
 fn switched_self_affinity(exclude: bool) {
-    use carrick_el1_linux::sched::{FakeCpu, HardwareUserWord, Sched, ThreadCpu};
+    use carrick_el1::substrate::sched::{FakeCpu, HardwareUserWord, Sched, ThreadCpu};
     use std::sync::atomic::Ordering;
 
     with_pair(|p| {
