@@ -3616,6 +3616,50 @@ where
         self.service_outcome(engine, control, frame, outcome, resume)
     }
 
+    fn service_owner_memory_action(
+        &mut self,
+        engine: &mut E,
+        control: &mut executor::HvpatchQuantumControl<'_, '_>,
+        frame: carrick_hal::RawSyscall,
+        action: carrick_kernel::dispatch::OwnerMemoryAction,
+        resume: OwnedSyscallResume,
+    ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
+        let mut progress = self.state.owner_read_progress;
+        let resolution =
+            super::owner_wait::resolve_owner_memory_action(&mut progress, action, |request| {
+                self.supply_owner_memory(engine, request)
+                    .map_err(ProductionHvpatchPollError::from)
+            })?;
+        self.state.owner_read_progress = progress;
+        match resolution {
+            super::owner_wait::OwnerMemoryResolution::Ready => {
+                self.resume_owner_ready(engine, control, frame, resume)
+            }
+            super::owner_wait::OwnerMemoryResolution::ParkOwner(wait) => {
+                self.owner_memory_park(engine, control, frame, wait, resume)
+            }
+            super::owner_wait::OwnerMemoryResolution::ParkPhysical(wait) => {
+                let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
+                    RuntimeError::Configuration("physical owner wait lost context".to_owned())
+                })?;
+                let runtime = self.kernel.hvpatch_runtime.as_ref().ok_or_else(|| {
+                    RuntimeError::Configuration("physical owner wait lost scheduler".to_owned())
+                })?;
+                let scheduler = runtime.continuation_services(context.kernel()).0;
+                let (wait, ready) =
+                    super::zone::enroll_owner_physical_wait(context, scheduler, wait, resume);
+                // Both immediate readiness and a later scheduler wake must pass
+                // the same cancellation-first gate before the syscall can retry.
+                self.resume_owner_physical(
+                    engine,
+                    control,
+                    OwnerPhysicalResume::new(self.state.owner_wait_origin()?, frame, wait),
+                    ready,
+                )
+            }
+        }
+    }
+
     fn service_outcome(
         &mut self,
         engine: &mut E,
@@ -3633,79 +3677,18 @@ where
             }
             return self.ipc_lock_park(engine, control, frame, pending);
         }
-        if let DispatchOutcome::OwnerMemorySupply { request, committed } = outcome {
-            self.state.owner_read_progress = self
-                .state
-                .owner_read_progress
-                .checked_add(committed)
-                .ok_or_else(|| {
-                    RuntimeError::Configuration("owner read progress overflow".to_owned())
-                })?;
-            let result = self.supply_owner_memory(engine, request);
-            if let Some(wait) = result? {
-                let outcome = match wait {
-                    OwnerSupplyWait::Owner(wait) => {
-                        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
-                    }
-                    OwnerSupplyWait::Physical(wait) => {
-                        DispatchOutcome::OwnerPhysicalWait { wait, committed: 0 }
-                    }
-                };
-                return self.service_outcome(engine, control, frame, outcome, resume);
+        let outcome = match outcome.into_owner_memory_action() {
+            Ok(action) => {
+                return self.service_owner_memory_action(
+                    engine,
+                    control,
+                    frame,
+                    action,
+                    resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
+                );
             }
-            return self.resume_owner_ready(
-                engine,
-                control,
-                frame,
-                resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
-            );
-        }
-        if let DispatchOutcome::OwnerMemoryWait { wait, committed } = outcome {
-            self.state.owner_read_progress = self
-                .state
-                .owner_read_progress
-                .checked_add(committed)
-                .ok_or_else(|| {
-                    RuntimeError::Configuration("owner read progress overflow".to_owned())
-                })?;
-            return self.owner_memory_park(
-                engine,
-                control,
-                frame,
-                wait,
-                resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
-            );
-        }
-        if let DispatchOutcome::OwnerPhysicalWait { wait, committed } = outcome {
-            self.state.owner_read_progress = self
-                .state
-                .owner_read_progress
-                .checked_add(committed)
-                .ok_or_else(|| {
-                    RuntimeError::Configuration("owner read progress overflow".to_owned())
-                })?;
-            let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
-                RuntimeError::Configuration("physical owner wait lost context".to_owned())
-            })?;
-            let runtime = self.kernel.hvpatch_runtime.as_ref().ok_or_else(|| {
-                RuntimeError::Configuration("physical owner wait lost scheduler".to_owned())
-            })?;
-            let scheduler = runtime.continuation_services(context.kernel()).0;
-            let (wait, ready) = super::zone::enroll_owner_physical_wait(
-                context,
-                scheduler,
-                wait,
-                resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
-            );
-            // Both immediate readiness and a later scheduler wake must pass
-            // the same cancellation-first gate before the syscall can retry.
-            return self.resume_owner_physical(
-                engine,
-                control,
-                OwnerPhysicalResume::new(self.state.owner_wait_origin()?, frame, wait),
-                ready,
-            );
-        }
+            Err(outcome) => outcome,
+        };
 
         if carrick_kernel::kernel::continuation::is_blocking_dispatch_outcome(&outcome) {
             let _ = self.state.stash_parked_registers(engine);
@@ -4072,13 +4055,13 @@ where
                         &mut ProductionHvpatchCloneBackendOps,
                     )? {
                         PersistentHvpatchCloneAttempt::Complete(spawned) => spawned,
-                        PersistentHvpatchCloneAttempt::OwnerMemory(outcome) => {
-                            return self.service_outcome(
+                        PersistentHvpatchCloneAttempt::OwnerMemory(action) => {
+                            return self.service_owner_memory_action(
                                 engine,
                                 control,
                                 frame,
-                                *outcome,
-                                Some(OwnedSyscallResume::CopyoutRedispatch),
+                                *action,
+                                OwnedSyscallResume::CopyoutRedispatch,
                             );
                         }
                         PersistentHvpatchCloneAttempt::Wait {
@@ -5037,13 +5020,13 @@ where
                         PersistentHvpatchCloneAttempt::Complete(spawned) => {
                             Ok(self.complete_persistent_hvpatch_clone(engine, spawned)?)
                         }
-                        PersistentHvpatchCloneAttempt::OwnerMemory(outcome) => self
-                            .service_outcome(
+                        PersistentHvpatchCloneAttempt::OwnerMemory(action) => self
+                            .service_owner_memory_action(
                                 engine,
                                 control,
                                 frame,
-                                *outcome,
-                                Some(OwnedSyscallResume::CopyoutRedispatch),
+                                *action,
+                                OwnedSyscallResume::CopyoutRedispatch,
                             ),
                         PersistentHvpatchCloneAttempt::Wait {
                             prepared,

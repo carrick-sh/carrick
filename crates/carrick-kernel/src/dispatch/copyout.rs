@@ -101,12 +101,128 @@ impl UserSlot {
 /// supply or a retained writer to drain. Nothing was written; the handler
 /// returns this outcome before its first side effect and the runtime parks,
 /// serves the dependency and redispatches the saved syscall.
+/// Typed owner-memory action extracted from a [`DispatchOutcome`],
+/// [`carrick_guest_mem::MemoryError`], or [`carrick_guest_mem::MemoryPrepareError`].
+///
+/// This is the single canonical representation of the three retryable
+/// owner-memory dependencies (`Supply`, `Wait`, `PhysicalWait`) plus the
+/// byte progress already committed before the dependency stopped the call
+/// (#3948). Carriers service all three through one shared owner-memory driver
+/// rather than matching `DispatchOutcome::*` variants per backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerMemoryAction {
+    Supply {
+        request: carrick_guest_mem::MemorySupplyRequest,
+        committed: u64,
+    },
+    Wait {
+        wait: carrick_el1_abi::PortalOwnerWait,
+        committed: u64,
+    },
+    PhysicalWait {
+        wait: carrick_guest_mem::OwnedMemoryWait,
+        committed: u64,
+    },
+}
+
+impl OwnerMemoryAction {
+    /// Bytes already committed before this dependency stopped the operation.
+    pub const fn committed(&self) -> u64 {
+        match self {
+            Self::Supply { committed, .. }
+            | Self::Wait { committed, .. }
+            | Self::PhysicalWait { committed, .. } => *committed,
+        }
+    }
+
+    /// Lower a typed read dependency into its canonical owner-memory action.
+    /// Metadata supply requests always normalize to an owner metadata wait.
+    pub fn from_read_wait(wait: carrick_guest_mem::MemoryReadWait) -> Self {
+        use carrick_guest_mem::{MemoryReadWait, MemorySupplyRequest};
+        match wait {
+            MemoryReadWait::Owner(wait) => Self::Wait { wait, committed: 0 },
+            MemoryReadWait::Physical(wait) => Self::PhysicalWait { wait, committed: 0 },
+            MemoryReadWait::Supply(MemorySupplyRequest::Metadata { observed, .. }) => Self::Wait {
+                wait: observed,
+                committed: 0,
+            },
+            MemoryReadWait::Supply(request) => Self::Supply {
+                request,
+                committed: 0,
+            },
+        }
+    }
+
+    /// Lower a retryable memory error into its canonical owner-memory action;
+    /// non-retryable errors (`OutOfBounds`, `HostMap`, `Unsupported`, etc.)
+    /// return `None`.
+    pub fn from_memory_error(error: carrick_guest_mem::MemoryError) -> Option<Self> {
+        use carrick_guest_mem::{MemoryError, MemorySupplyRequest};
+        let action = match error {
+            MemoryError::ReadSuspended(suspension) => Self::from_read_wait(suspension.wait),
+            MemoryError::OwnerWait(wait) => Self::Wait { wait, committed: 0 },
+            MemoryError::Physical(wait) => Self::PhysicalWait { wait, committed: 0 },
+            MemoryError::Supply(request) => match *request {
+                MemorySupplyRequest::Metadata { observed, .. } => Self::Wait {
+                    wait: observed,
+                    committed: 0,
+                },
+                request => Self::Supply {
+                    request,
+                    committed: 0,
+                },
+            },
+            _ => return None,
+        };
+        Some(action)
+    }
+
+    /// Lower a prepared-write refusal into its canonical owner-memory action.
+    /// Returns `None` for a guest write fault (after firing the internal write
+    /// fault probe); panics via `carrick_fatal!` on permit-limit violations.
+    pub fn from_prepare_error(error: carrick_guest_mem::MemoryPrepareError) -> Option<Self> {
+        crate::el1_delegation::owner_prepare_action_after(error, 0)
+    }
+
+    /// Convert back into the corresponding [`DispatchOutcome`] variant.
+    pub fn into_dispatch_outcome(self) -> DispatchOutcome {
+        match self {
+            Self::Supply { request, committed } => {
+                DispatchOutcome::OwnerMemorySupply { request, committed }
+            }
+            Self::Wait { wait, committed } => DispatchOutcome::OwnerMemoryWait { wait, committed },
+            Self::PhysicalWait { wait, committed } => {
+                DispatchOutcome::OwnerPhysicalWait { wait, committed }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "a refused copyout must be returned before any side effect"]
 /// Boxed: a refusal is the rare path, and the outcome is large.
 pub(crate) struct CopyoutRefusal(Box<DispatchOutcome>);
 
 impl DispatchOutcome {
+    /// Extract an owner-memory dependency action (`OwnerMemorySupply`,
+    /// `OwnerMemoryWait`, or `OwnerPhysicalWait`) from this outcome, leaving
+    /// every other outcome untouched in `Err(self)`.
+    #[allow(clippy::result_large_err)]
+    pub fn into_owner_memory_action(self) -> Result<OwnerMemoryAction, Self> {
+        match self {
+            Self::OwnerMemorySupply { request, committed } => {
+                Ok(OwnerMemoryAction::Supply { request, committed })
+            }
+            Self::OwnerMemoryWait { wait, committed } => {
+                Ok(OwnerMemoryAction::Wait { wait, committed })
+            }
+            Self::OwnerPhysicalWait { wait, committed } => {
+                Ok(OwnerMemoryAction::PhysicalWait { wait, committed })
+            }
+            other => Err(other),
+        }
+    }
+
     /// Preserve the owner preparation verdict across runtime copyout boundaries.
     pub fn from_owner_memory_prepare_error(error: carrick_guest_mem::MemoryPrepareError) -> Self {
         crate::el1_delegation::owner_prepare_refusal(error)
@@ -114,46 +230,13 @@ impl DispatchOutcome {
 
     /// A typed read dependency always has a canonical suspension outcome.
     pub fn from_owner_memory_read_wait(wait: carrick_guest_mem::MemoryReadWait) -> Self {
-        use carrick_guest_mem::{MemoryReadWait, MemorySupplyRequest};
-        match wait {
-            MemoryReadWait::Owner(wait) => Self::OwnerMemoryWait { wait, committed: 0 },
-            MemoryReadWait::Physical(wait) => Self::OwnerPhysicalWait { wait, committed: 0 },
-            MemoryReadWait::Supply(MemorySupplyRequest::Metadata { observed, .. }) => {
-                Self::OwnerMemoryWait {
-                    wait: observed,
-                    committed: 0,
-                }
-            }
-            MemoryReadWait::Supply(request) => Self::OwnerMemorySupply {
-                request,
-                committed: 0,
-            },
-        }
+        OwnerMemoryAction::from_read_wait(wait).into_dispatch_outcome()
     }
 
     /// Convert a retryable owner memory refusal into the canonical dispatch
     /// outcome that parks or supplies the dependency before redispatching.
     pub fn from_owner_memory_error(error: carrick_guest_mem::MemoryError) -> Option<Self> {
-        use carrick_guest_mem::{MemoryError, MemorySupplyRequest};
-        let outcome = match error {
-            MemoryError::ReadSuspended(suspension) => {
-                Self::from_owner_memory_read_wait(suspension.wait)
-            }
-            MemoryError::OwnerWait(wait) => Self::OwnerMemoryWait { wait, committed: 0 },
-            MemoryError::Physical(wait) => Self::OwnerPhysicalWait { wait, committed: 0 },
-            MemoryError::Supply(request) => match *request {
-                MemorySupplyRequest::Metadata { observed, .. } => Self::OwnerMemoryWait {
-                    wait: observed,
-                    committed: 0,
-                },
-                request => Self::OwnerMemorySupply {
-                    request,
-                    committed: 0,
-                },
-            },
-            _ => return None,
-        };
-        Some(outcome)
+        OwnerMemoryAction::from_memory_error(error).map(OwnerMemoryAction::into_dispatch_outcome)
     }
 }
 
@@ -163,11 +246,11 @@ impl CopyoutRefusal {
         operation: crate::kernel::continuation::output::RetainedOutputCompletion,
     ) -> DispatchOutcome {
         use carrick_guest_mem::MemoryReadWait;
-        let wait = match self.into_outcome() {
-            DispatchOutcome::OwnerMemoryWait { wait, .. } => MemoryReadWait::Owner(wait),
-            DispatchOutcome::OwnerMemorySupply { request, .. } => MemoryReadWait::Supply(request),
-            DispatchOutcome::OwnerPhysicalWait { wait, .. } => MemoryReadWait::Physical(wait),
-            other => return other,
+        let wait = match self.into_outcome().into_owner_memory_action() {
+            Ok(OwnerMemoryAction::Wait { wait, .. }) => MemoryReadWait::Owner(wait),
+            Ok(OwnerMemoryAction::Supply { request, .. }) => MemoryReadWait::Supply(request),
+            Ok(OwnerMemoryAction::PhysicalWait { wait, .. }) => MemoryReadWait::Physical(wait),
+            Err(other) => return other,
         };
         operation.suspend(wait)
     }
@@ -1389,3 +1472,130 @@ impl<M: CurrentMmMemory> PreparedValueResult<'_, M> {
     }
 }
 // END S2 value-result output admission.
+
+#[cfg(test)]
+mod owner_memory_action_tests {
+    use super::{DispatchOutcome, OwnerMemoryAction, owner_fixture};
+    use carrick_el1_abi::PortalGrantWindow;
+    use carrick_guest_mem::{
+        MemoryError, MemoryPrepareError, MemoryReadWait, MemorySupplyRequest, OwnedMemoryWait,
+        PhysicalMemoryWait,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct DummyPhysicalWait;
+
+    impl PhysicalMemoryWait for DummyPhysicalWait {
+        fn is_ready(&self) -> bool {
+            false
+        }
+
+        fn enroll(
+            &self,
+            _wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+            (Box::new(()), false)
+        }
+    }
+
+    fn grant_window() -> PortalGrantWindow {
+        PortalGrantWindow::decode([1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0])
+            .expect("valid test portal grant window")
+    }
+
+    fn grant_request() -> MemorySupplyRequest {
+        MemorySupplyRequest::Grant(grant_window())
+    }
+
+    #[test]
+    fn owner_memory_action_round_trips_with_dispatch_outcome_and_refuses_non_owner_outcomes() {
+        let wait = owner_fixture::editor_wait();
+        let request = grant_request();
+        let physical = OwnedMemoryWait(Arc::new(DummyPhysicalWait));
+        let committed = 0x1000_0000_0000_002a_u64;
+
+        for action in [
+            OwnerMemoryAction::Supply { request, committed },
+            OwnerMemoryAction::Wait { wait, committed },
+            OwnerMemoryAction::PhysicalWait {
+                wait: physical.clone(),
+                committed,
+            },
+        ] {
+            assert_eq!(action.committed(), committed);
+            let outcome = action.clone().into_dispatch_outcome();
+            assert_eq!(outcome.into_owner_memory_action(), Ok(action));
+        }
+
+        for non_owner in [
+            DispatchOutcome::Returned { value: 42 },
+            DispatchOutcome::errno(carrick_abi::LINUX_EFAULT),
+            DispatchOutcome::SchedulerYield,
+        ] {
+            let expected = format!("{non_owner:?}");
+            let returned = non_owner
+                .into_owner_memory_action()
+                .expect_err("non-owner dispatch outcome must not lower to OwnerMemoryAction");
+            assert_eq!(format!("{returned:?}"), expected);
+        }
+    }
+
+    #[test]
+    fn owner_memory_action_normalizes_metadata_supply_and_refuses_faults() {
+        let wait = owner_fixture::editor_wait();
+        let request = grant_request();
+        let physical = OwnedMemoryWait(Arc::new(DummyPhysicalWait));
+        let metadata = MemorySupplyRequest::Metadata {
+            operation: grant_window().operation,
+            observed: wait,
+        };
+
+        assert_eq!(
+            OwnerMemoryAction::from_read_wait(MemoryReadWait::Supply(metadata)),
+            OwnerMemoryAction::Wait { wait, committed: 0 }
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_memory_error(MemoryError::Supply(Box::new(metadata))),
+            Some(OwnerMemoryAction::Wait { wait, committed: 0 })
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_prepare_error(MemoryPrepareError::Supply(metadata)),
+            Some(OwnerMemoryAction::Wait { wait, committed: 0 })
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_prepare_error(MemoryPrepareError::Supply(request)),
+            Some(OwnerMemoryAction::Supply {
+                request,
+                committed: 0
+            })
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_prepare_error(MemoryPrepareError::OwnerWait(wait)),
+            Some(OwnerMemoryAction::Wait { wait, committed: 0 })
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_prepare_error(MemoryPrepareError::Physical(physical.clone())),
+            Some(OwnerMemoryAction::PhysicalWait {
+                wait: physical,
+                committed: 0
+            })
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_memory_error(MemoryError::OutOfBounds {
+                address: 0xdead_beef,
+                length: 4,
+            }),
+            None
+        );
+        assert_eq!(
+            OwnerMemoryAction::from_prepare_error(MemoryPrepareError::Fault(
+                MemoryError::OutOfBounds {
+                    address: 0xdead_beef,
+                    length: 4,
+                },
+            )),
+            None
+        );
+    }
+}

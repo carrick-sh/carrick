@@ -261,14 +261,14 @@ impl<E: ThreadedEngine> CloneTidMemory for E {
 
 pub(super) enum CloneTidCaptureError {
     Errno(crate::linux_abi::LinuxErrno),
-    Owner(Box<carrick_kernel::dispatch::DispatchOutcome>),
+    Owner(Box<carrick_kernel::dispatch::OwnerMemoryAction>),
 }
 
 impl std::fmt::Debug for CloneTidCaptureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Errno(errno) => f.debug_tuple("Errno").field(errno).finish(),
-            Self::Owner(outcome) => f.debug_tuple("Owner").field(outcome).finish(),
+            Self::Owner(action) => f.debug_tuple("Owner").field(action).finish(),
         }
     }
 }
@@ -276,7 +276,7 @@ impl std::fmt::Debug for CloneTidCaptureError {
 pub(super) enum CloneTidPublishOutcome {
     Published,
     Fault,
-    Owner(Box<carrick_kernel::dispatch::DispatchOutcome>),
+    Owner(Box<carrick_kernel::dispatch::OwnerMemoryAction>),
 }
 
 impl CloneTidOutputTransaction {
@@ -293,10 +293,10 @@ impl CloneTidOutputTransaction {
                     .read_clone_tid_bytes(address, std::mem::size_of::<i32>())
                     .map(Some)
                     .map_err(|error| {
-                        carrick_kernel::dispatch::DispatchOutcome::from_owner_memory_error(error)
+                        carrick_kernel::dispatch::OwnerMemoryAction::from_memory_error(error)
                             .map_or(
                                 CloneTidCaptureError::Errno(crate::linux_abi::LINUX_EFAULT),
-                                |outcome| CloneTidCaptureError::Owner(Box::new(outcome)),
+                                |action| CloneTidCaptureError::Owner(Box::new(action)),
                             )
                     })
             }
@@ -363,17 +363,9 @@ impl CloneTidOutputTransaction {
                     // turn an owned wait into a fatal rollback error.
                     self.parent_preimage = None;
                     self.child_preimage = None;
-                    let outcome =
-                        carrick_kernel::dispatch::DispatchOutcome::from_owner_memory_prepare_error(
-                            error,
-                        );
-                    if matches!(
-                        outcome,
-                        carrick_kernel::dispatch::DispatchOutcome::Errno { .. }
-                    ) {
-                        CloneTidPublishOutcome::Fault
-                    } else {
-                        CloneTidPublishOutcome::Owner(Box::new(outcome))
+                    match carrick_kernel::dispatch::OwnerMemoryAction::from_prepare_error(error) {
+                        Some(action) => CloneTidPublishOutcome::Owner(Box::new(action)),
+                        None => CloneTidPublishOutcome::Fault,
                     }
                 }
             };
@@ -491,9 +483,9 @@ impl CloneTidOutputTransaction {
         crate::probes::mn_clone_tid_output(backend_tid.raw(), output, address, result_kind);
         match result {
             Ok(()) => CloneTidPublishOutcome::Published,
-            Err(error) => carrick_kernel::dispatch::DispatchOutcome::from_owner_memory_error(error)
-                .map_or(CloneTidPublishOutcome::Fault, |outcome| {
-                    CloneTidPublishOutcome::Owner(Box::new(outcome))
+            Err(error) => carrick_kernel::dispatch::OwnerMemoryAction::from_memory_error(error)
+                .map_or(CloneTidPublishOutcome::Fault, |action| {
+                    CloneTidPublishOutcome::Owner(Box::new(action))
                 }),
         }
     }
@@ -926,14 +918,14 @@ mod clone_tid_output_tests {
             writes: Vec::new(),
         };
 
-        let Err(CloneTidCaptureError::Owner(outcome)) =
+        let Err(CloneTidCaptureError::Owner(action)) =
             CloneTidOutputTransaction::capture(&memory, parent, child)
         else {
             panic!("expected owner memory wait from suspended TID capture");
         };
         assert_eq!(
-            *outcome,
-            carrick_kernel::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+            *action,
+            carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 },
         );
 
         memory.suspend_read = None;
@@ -941,14 +933,14 @@ mod clone_tid_output_tests {
             panic!("uncontended TID capture must succeed");
         };
         memory.suspend_write = Some((child, wait));
-        let CloneTidPublishOutcome::Owner(outcome) =
+        let CloneTidPublishOutcome::Owner(action) =
             transaction.publish_outcome(&mut memory, 9, ThreadId::synthetic_for_tests(99))
         else {
             panic!("expected owner memory wait from suspended TID publish");
         };
         assert_eq!(
-            *outcome,
-            carrick_kernel::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
+            *action,
+            carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 },
         );
         assert_eq!(memory.bytes[&parent], 9_i32.to_le_bytes());
         assert_eq!(memory.bytes[&child], 22_i32.to_le_bytes());
@@ -959,6 +951,85 @@ mod clone_tid_output_tests {
         assert_eq!(memory.bytes[&parent], 11_i32.to_le_bytes());
         assert_eq!(memory.bytes[&child], 22_i32.to_le_bytes());
         assert_eq!(memory.writes, vec![parent, parent]);
+    }
+
+    #[test]
+    fn clone_tid_publish_prepared_pair_distinguishes_owner_action_from_fault() {
+        struct PreparedPairMemory {
+            prepared: Option<Result<(), carrick_guest_mem::MemoryPrepareError>>,
+        }
+
+        impl CloneTidMemory for PreparedPairMemory {
+            fn read_clone_tid_bytes(
+                &self,
+                _address: u64,
+                length: usize,
+            ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+                Ok(vec![0; length])
+            }
+
+            fn write_clone_tid_bytes(
+                &mut self,
+                _address: u64,
+                _bytes: &[u8],
+            ) -> Result<(), carrick_guest_mem::MemoryError> {
+                panic!("prepared pair path must not fall back to raw writes")
+            }
+
+            fn write_prepared_clone_tid_pair(
+                &mut self,
+                _outputs: &[(u64, &[u8])],
+            ) -> Option<Result<(), carrick_guest_mem::MemoryPrepareError>> {
+                self.prepared.take()
+            }
+        }
+
+        let wait = unsafe {
+            carrick_el1_abi::PortalOwnerWait::from_owner(
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    std::num::NonZeroU64::new(1).expect("non-zero"),
+                    carrick_el1_abi::ReservationMm::new(2).expect("non-zero"),
+                    std::num::NonZeroU64::new(3).expect("non-zero"),
+                ),
+                carrick_el1_abi::PortalWaitCause::Gate,
+                17,
+            )
+        };
+        let parent = 0x5000_u64;
+        let child = 0x6000_u64;
+
+        let mut memory = PreparedPairMemory {
+            prepared: Some(Err(carrick_guest_mem::MemoryPrepareError::OwnerWait(wait))),
+        };
+        let mut tx = CloneTidOutputTransaction::capture(&memory, parent, child)
+            .expect("capture must succeed");
+        let CloneTidPublishOutcome::Owner(action) =
+            tx.publish_outcome(&mut memory, 41, ThreadId::synthetic_for_tests(101))
+        else {
+            panic!("OwnerWait prepare refusal must return Owner(OwnerMemoryAction::Wait)");
+        };
+        assert_eq!(
+            *action,
+            carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 }
+        );
+
+        let mut memory = PreparedPairMemory {
+            prepared: Some(Err(carrick_guest_mem::MemoryPrepareError::Fault(
+                carrick_guest_mem::MemoryError::OutOfBounds {
+                    address: child,
+                    length: 4,
+                },
+            ))),
+        };
+        let mut tx = CloneTidOutputTransaction::capture(&memory, parent, child)
+            .expect("capture must succeed");
+        assert!(
+            matches!(
+                tx.publish_outcome(&mut memory, 41, ThreadId::synthetic_for_tests(102)),
+                CloneTidPublishOutcome::Fault
+            ),
+            "Fault prepare refusal must lower to CloneTidPublishOutcome::Fault"
+        );
     }
 
     /// The exec-from-thread teardown class (execfromthread, forkexecstorm,

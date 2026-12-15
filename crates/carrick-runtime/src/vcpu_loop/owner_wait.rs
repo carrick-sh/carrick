@@ -54,6 +54,63 @@ impl<D, R> OwnerWait<D, R> {
     }
 }
 
+/// The single next step after resolving a typed
+/// [`carrick_kernel::dispatch::OwnerMemoryAction`] through progress accounting
+/// and optional host supply (#3948).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum OwnerMemoryResolution {
+    Ready,
+    ParkOwner(carrick_el1_abi::PortalOwnerWait),
+    ParkPhysical(carrick_guest_mem::OwnedMemoryWait),
+}
+
+/// Advance a typed [`carrick_kernel::dispatch::OwnerMemoryAction`] through
+/// progress accounting and optional host supply, producing the single next
+/// step (`Ready`, `ParkOwner`, or `ParkPhysical`) (#3948).
+///
+/// Validates `owner_read_progress` overflow before calling `supply` or
+/// mutating `*owner_read_progress`, so a refused overflow leaves both progress
+/// and backing memory untouched.
+pub(super) fn resolve_owner_memory_action<E>(
+    owner_read_progress: &mut u64,
+    action: carrick_kernel::dispatch::OwnerMemoryAction,
+    supply: impl FnOnce(
+        carrick_guest_mem::MemorySupplyRequest,
+    ) -> Result<Option<super::binding::OwnerSupplyWait>, E>,
+) -> Result<OwnerMemoryResolution, E>
+where
+    E: From<carrick_kernel::run_result::RuntimeError>,
+{
+    let next_progress = owner_read_progress
+        .checked_add(action.committed())
+        .ok_or_else(|| {
+            carrick_kernel::run_result::RuntimeError::Configuration(
+                "owner read progress overflow".to_owned(),
+            )
+        })?;
+    let resolution = match action {
+        carrick_kernel::dispatch::OwnerMemoryAction::Supply { request, .. } => {
+            match supply(request)? {
+                None => OwnerMemoryResolution::Ready,
+                Some(super::binding::OwnerSupplyWait::Owner(wait)) => {
+                    OwnerMemoryResolution::ParkOwner(wait)
+                }
+                Some(super::binding::OwnerSupplyWait::Physical(wait)) => {
+                    OwnerMemoryResolution::ParkPhysical(wait)
+                }
+            }
+        }
+        carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, .. } => {
+            OwnerMemoryResolution::ParkOwner(wait)
+        }
+        carrick_kernel::dispatch::OwnerMemoryAction::PhysicalWait { wait, .. } => {
+            OwnerMemoryResolution::ParkPhysical(wait)
+        }
+    };
+    *owner_read_progress = next_progress;
+    Ok(resolution)
+}
+
 /// Transfer a proven `NativeFatal` owner-wait obligation to native signal
 /// custody, the one shared step every carrier takes (#3918): publish the
 /// loaded task's host-signal ingress first, so native ingress owns the kill,
@@ -159,5 +216,149 @@ mod tests {
         assert!(matches!(result, Settlement::Resume(0x8abc_def2)));
         assert_eq!(samples, 2);
         assert_eq!(released.load(Ordering::Acquire), 1);
+    }
+
+    #[derive(Debug)]
+    struct TestPhysicalWait;
+
+    impl carrick_guest_mem::PhysicalMemoryWait for TestPhysicalWait {
+        fn is_ready(&self) -> bool {
+            false
+        }
+
+        fn enroll(
+            &self,
+            _wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+            (Box::new(()), false)
+        }
+    }
+
+    fn test_owner_wait() -> carrick_el1_abi::PortalOwnerWait {
+        // SAFETY: synthetic admitted owner handle for unit tests only.
+        unsafe {
+            carrick_el1_abi::PortalOwnerWait::from_owner(
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    std::num::NonZeroU64::new(1).expect("non-zero"),
+                    carrick_el1_abi::ReservationMm::new(2).expect("non-zero"),
+                    std::num::NonZeroU64::new(3).expect("non-zero"),
+                ),
+                carrick_el1_abi::PortalWaitCause::Editor,
+                9,
+            )
+        }
+    }
+
+    fn test_supply_request() -> carrick_guest_mem::MemorySupplyRequest {
+        carrick_guest_mem::MemorySupplyRequest::Grant(
+            carrick_el1_abi::PortalGrantWindow::decode([
+                1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
+            ])
+            .expect("valid grant window"),
+        )
+    }
+
+    #[test]
+    fn resolve_owner_memory_action_handles_supply_wait_and_physical_wait() {
+        use super::{OwnerMemoryResolution, resolve_owner_memory_action};
+        use crate::vcpu_loop::binding::OwnerSupplyWait;
+        use carrick_kernel::dispatch::OwnerMemoryAction;
+        use carrick_kernel::run_result::RuntimeError;
+
+        let request = test_supply_request();
+        let owner = test_owner_wait();
+        let physical = carrick_guest_mem::OwnedMemoryWait(Arc::new(TestPhysicalWait));
+
+        let mut progress = 10_u64;
+        let res = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::Supply {
+                request,
+                committed: 5,
+            },
+            |seen| {
+                assert_eq!(seen, request);
+                Ok(None)
+            },
+        )
+        .expect("supply ready must succeed");
+        assert_eq!(res, OwnerMemoryResolution::Ready);
+        assert_eq!(progress, 15);
+
+        let res = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::Supply {
+                request,
+                committed: 7,
+            },
+            |_| Ok(Some(OwnerSupplyWait::Owner(owner))),
+        )
+        .expect("supply returning owner wait must park on owner");
+        assert_eq!(res, OwnerMemoryResolution::ParkOwner(owner));
+        assert_eq!(progress, 22);
+
+        let res = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::Supply {
+                request,
+                committed: 3,
+            },
+            |_| Ok(Some(OwnerSupplyWait::Physical(physical.clone()))),
+        )
+        .expect("supply returning physical wait must park on physical");
+        assert_eq!(res, OwnerMemoryResolution::ParkPhysical(physical.clone()));
+        assert_eq!(progress, 25);
+
+        let res = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::Wait {
+                wait: owner,
+                committed: 4,
+            },
+            |_| panic!("Wait action must not invoke supply"),
+        )
+        .expect("Wait action must park on owner");
+        assert_eq!(res, OwnerMemoryResolution::ParkOwner(owner));
+        assert_eq!(progress, 29);
+
+        let res = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::PhysicalWait {
+                wait: physical.clone(),
+                committed: 6,
+            },
+            |_| panic!("PhysicalWait action must not invoke supply"),
+        )
+        .expect("PhysicalWait action must park on physical");
+        assert_eq!(res, OwnerMemoryResolution::ParkPhysical(physical));
+        assert_eq!(progress, 35);
+    }
+
+    #[test]
+    fn resolve_owner_memory_action_refuses_overflow_before_calling_supply_or_mutating_progress() {
+        use super::resolve_owner_memory_action;
+        use carrick_kernel::dispatch::OwnerMemoryAction;
+        use carrick_kernel::run_result::RuntimeError;
+
+        let request = test_supply_request();
+        let initial = u64::MAX - 3;
+        let mut progress = initial;
+        let err = resolve_owner_memory_action::<RuntimeError>(
+            &mut progress,
+            OwnerMemoryAction::Supply {
+                request,
+                committed: 10,
+            },
+            |_| panic!("overflow must be rejected before invoking supply"),
+        )
+        .expect_err("progress overflow must fail closed");
+        assert!(
+            matches!(err, RuntimeError::Configuration(ref msg) if msg == "owner read progress overflow"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            progress, initial,
+            "refused overflow must leave owner_read_progress byte-identical"
+        );
     }
 }

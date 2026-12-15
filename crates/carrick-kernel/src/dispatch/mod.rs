@@ -651,6 +651,7 @@ pub mod archive;
 pub mod carrier_lifecycle;
 pub mod carrier_loop;
 pub(crate) mod copyout;
+pub use copyout::OwnerMemoryAction;
 #[cfg(test)]
 mod copyout_contention_tests;
 #[cfg(test)]
