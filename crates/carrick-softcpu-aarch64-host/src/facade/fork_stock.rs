@@ -1,0 +1,264 @@
+//! The soft carrier's native fork stock (#4102 L6a-2 PR 2, part 2a).
+//!
+//! Soft A64 owns one [`ForkStock`] per carrier, installed once at boot through
+//! the same [`Aarch64Vmm::install_native_fork_stock`] hook HVF implements. The
+//! install itself is the neutral
+//! [`carrick_hal::fork_stock::install_native_fork_stock`]; soft supplies only
+//! its mechanics: an arena is backed by mapping its stage-1 table pool slot as
+//! one stage-2 window, and the lifecycle records live in one retained extent of
+//! the EL1 dynamic metadata aperture. The stock's [`AsidAllocator`] is the
+//! carrier's one allocator, so the root's ASID and every child's come from it.
+//!
+//! Lock order: the stage-2 borrow, then this stock's leaf lock, then the
+//! aperture's leaf lock. Nothing is awaited under the stock lock.
+//!
+//! [`Aarch64Vmm::install_native_fork_stock`]: carrick_aarch64::Aarch64Vmm::install_native_fork_stock
+
+use std::cell::RefCell;
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use carrick_core::mm::own::GpaExtent;
+use carrick_el1_abi::{
+    AARCH64_STAGE1_TABLE_ARENA_SIZE, AARCH64_STAGE1_TABLE_POOL_BASE,
+    AARCH64_STAGE1_TABLE_POOL_SIZE, EL1_DYNAMIC_METADATA_BASE, MetadataExtent,
+};
+use carrick_guest_arch::{FrameGpa, RootGpa};
+use carrick_guest_mem::HostVa;
+use carrick_hal::asid::AsidAllocator;
+use carrick_hal::fork_stock::{
+    ForkStock, NativeForkBacking, NativeForkInstallError, NativeForkStockResources,
+    NativeForkTableReservation,
+};
+use carrick_hal::retained_metadata::RetainedMetadataBacking;
+use carrick_hal::{MemPerms, TrapError};
+
+use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap};
+
+/// Table arenas a soft carrier stocks for native forks: the bound HVF uses.
+pub(crate) const SOFT_FORK_TABLE_ARENAS: usize = 8;
+
+/// Bytes of the lifecycle extent the stock lays its lifecycle records in:
+/// one dynamic metadata extent, as HVF's `install_fork_lifecycle` maps.
+const SOFT_FORK_LIFECYCLE_BYTES: usize = carrick_el1_abi::EL1_DYNAMIC_METADATA_EXTENT_SIZE;
+
+/// The soft carrier's fork-table arenas: the first stage-1 table pool slots.
+/// Soft's own root tables live at `LINUX_PAGE_TABLES_BASE`, outside the pool,
+/// so the pool is free at boot; a slot another window already holds is
+/// refused when the install maps it, so exclusivity is the core's.
+#[derive(Debug)]
+pub(crate) struct SoftForkTables {
+    arenas: Vec<RootGpa>,
+}
+
+impl SoftForkTables {
+    /// The first `count` arenas of the stage-1 table pool.
+    pub(crate) fn first_pool_slots(count: usize) -> Result<Arc<Self>, TrapError> {
+        let refuse = || TrapError::Hypervisor(format!("soft fork stock: {count} arenas"));
+        let slots = AARCH64_STAGE1_TABLE_POOL_SIZE / AARCH64_STAGE1_TABLE_ARENA_SIZE;
+        if count == 0 || u64::try_from(count).map_err(|_| refuse())? > slots {
+            return Err(refuse());
+        }
+        let arenas = (0..count as u64)
+            .map(|slot| {
+                RootGpa::page_aligned(FrameGpa::new(
+                    AARCH64_STAGE1_TABLE_POOL_BASE + slot * AARCH64_STAGE1_TABLE_ARENA_SIZE,
+                ))
+                .ok_or_else(refuse)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Arc::new(Self { arenas }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_arenas(arenas: Vec<RootGpa>) -> Arc<Self> {
+        Arc::new(Self { arenas })
+    }
+}
+
+impl NativeForkTableReservation for SoftForkTables {
+    fn arenas(&self) -> &[RootGpa] {
+        &self.arenas
+    }
+}
+
+/// One table arena the installed stock retains. Its bytes are the arena's
+/// stage-2 window, which lives until the carrier's stage 2 drops: nothing
+/// else unmaps a pool slot on soft.
+#[derive(Debug)]
+pub(crate) struct SoftTableArena {
+    _arena: RootGpa,
+}
+
+/// The lifecycle extent's backing: an owned shared anonymous mapping, held by
+/// the aperture record for as long as the extent is mapped.
+struct SoftLifecycleBacking(OwnedMmapAlloc);
+
+impl core::fmt::Debug for SoftLifecycleBacking {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter
+            .debug_struct("SoftLifecycleBacking")
+            .field("base", &self.0.base)
+            .field("len", &self.0.mapped_len)
+            .finish()
+    }
+}
+
+// SAFETY: the owned MAP_SHARED mapping stays at its address until this owner
+// drops, holds only the zeroed lifecycle ABI records, and is a whole number
+// of host pages (the extent size is a multiple of the 16 KiB granule).
+unsafe impl RetainedMetadataBacking for SoftLifecycleBacking {
+    fn host_base(&self) -> HostVa {
+        HostVa::new(self.0.base.as_ptr() as usize)
+    }
+
+    fn mapped_len(&self) -> usize {
+        self.0.mapped_len
+    }
+}
+
+struct SoftForkStockState {
+    owner: ForkStock<AsidAllocator>,
+    backing: Option<NativeForkBacking<SoftTableArena>>,
+}
+
+/// One soft carrier's native fork stock and its ASID allocator.
+pub(crate) struct SoftForkStock {
+    state: Mutex<SoftForkStockState>,
+    asids: AsidAllocator,
+}
+
+impl SoftForkStock {
+    pub(crate) fn new(carrier: NonZeroU64) -> Self {
+        let asids = AsidAllocator::new();
+        Self {
+            state: Mutex::new(SoftForkStockState {
+                owner: ForkStock::new(carrier, None, asids.clone()),
+                backing: None,
+            }),
+            asids,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, SoftForkStockState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The carrier's one ASID allocator, shared with the stock.
+    pub(crate) fn asids(&self) -> AsidAllocator {
+        self.asids.clone()
+    }
+
+    /// Read the stock.
+    #[cfg(test)]
+    pub(crate) fn with_owner<R>(&self, read: impl FnOnce(&ForkStock<AsidAllocator>) -> R) -> R {
+        read(&self.lock().owner)
+    }
+
+    /// Edit the stock's owner directly, to stage a state no soft input
+    /// reaches.
+    #[cfg(test)]
+    fn with_owner_mut<R>(&self, edit: impl FnOnce(&mut ForkStock<AsidAllocator>) -> R) -> R {
+        edit(&mut self.lock().owner)
+    }
+
+    /// Install the stock from `resources` through the neutral install. Soft
+    /// backs each arena by mapping its pool slot, and maps one lifecycle
+    /// extent in the aperture. All or nothing: when any step fails, every
+    /// window and extent this call mapped is unmapped again before the error
+    /// returns.
+    pub(crate) fn install(
+        &self,
+        stage2: &mut SoftStage2,
+        aperture: &SoftAperture,
+        resources: NativeForkStockResources,
+    ) -> Result<(), TrapError> {
+        let arena_bytes = usize::try_from(AARCH64_STAGE1_TABLE_ARENA_SIZE)
+            .map_err(|_| TrapError::Hypervisor("soft fork arena exceeds usize".into()))?;
+        let mut state = self.lock();
+        let SoftForkStockState { owner, backing } = &mut *state;
+        let stage2 = RefCell::new(stage2);
+        let mut mapped: Vec<GpaExtent> = Vec::new();
+        let mut lifecycle: Option<MetadataExtent> = None;
+        let installed = carrick_hal::fork_stock::install_native_fork_stock(
+            owner,
+            backing,
+            resources,
+            arena_bytes,
+            |arena: RootGpa| {
+                let base = arena.address().raw();
+                let window = GpaExtent::new(base, AARCH64_STAGE1_TABLE_ARENA_SIZE)
+                    .ok_or_else(|| TrapError::Hypervisor("soft fork arena extent".into()))?;
+                // EL1 writes these tables and the soft walker reads them;
+                // nothing executes from them.
+                let rw = MemPerms {
+                    read: true,
+                    write: true,
+                    exec: false,
+                };
+                stage2.borrow_mut().map_owned_anonymous(
+                    base,
+                    AARCH64_STAGE1_TABLE_ARENA_SIZE,
+                    rw,
+                    true,
+                )?;
+                mapped.push(window);
+                Ok(SoftTableArena { _arena: arena })
+            },
+            || {
+                let backing = Arc::new(SoftLifecycleBacking(anonymous_host_mmap(
+                    SOFT_FORK_LIFECYCLE_BYTES,
+                    true,
+                )?));
+                let extent = stage2
+                    .borrow_mut()
+                    .map_retained_metadata(aperture, backing)
+                    .map_err(|error| {
+                        TrapError::Hypervisor(format!("soft fork lifecycle extent: {error:?}"))
+                    })?;
+                lifecycle = Some(extent);
+                Ok((extent.base(), extent.len()))
+            },
+            EL1_DYNAMIC_METADATA_BASE,
+        );
+        let Err(error) = installed else {
+            return Ok(());
+        };
+        let stage2 = stage2.into_inner();
+        if let Some(extent) = lifecycle {
+            stage2.retire_retained_metadata(aperture, extent)?;
+        }
+        for window in mapped {
+            stage2.unmap_stage2(window.ipa(), window.len().get())?;
+        }
+        Err(match error {
+            NativeForkInstallError::AlreadyInstalled => {
+                TrapError::Hypervisor("soft native fork stock already installed".into())
+            }
+            NativeForkInstallError::Malformed => {
+                TrapError::Hypervisor("soft native fork stock layout".into())
+            }
+            NativeForkInstallError::Backend(error) => error,
+            NativeForkInstallError::Stock(error) => {
+                TrapError::Hypervisor(format!("soft native fork stock install: {error:?}"))
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {
+    /// Read the carrier's fork stock beside its stage 2, in lock order.
+    pub(crate) fn with_fork_stock<R>(
+        &self,
+        read: impl FnOnce(&ForkStock<AsidAllocator>, &SoftStage2) -> R,
+    ) -> R {
+        let stage2 = self.stage2.arbiter.borrow_when_released();
+        self.stage2
+            .fork_stock
+            .with_owner(|owner| read(owner, &stage2))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -308,6 +308,33 @@ impl Drop for OwnedMmapAlloc {
 unsafe impl Send for OwnedMmapAlloc {}
 unsafe impl Sync for OwnedMmapAlloc {}
 
+/// A fresh demand-paged anonymous host mapping of `mapped_len` bytes, read
+/// and write, shared or private, owned by the returned allocation.
+fn anonymous_host_mmap(mapped_len: usize, shared: bool) -> Result<OwnedMmapAlloc, TrapError> {
+    let map_flags = if shared {
+        libc::MAP_SHARED | libc::MAP_ANON | MAP_NORESERVE_OPT
+    } else {
+        libc::MAP_PRIVATE | libc::MAP_ANON | MAP_NORESERVE_OPT
+    };
+    // SAFETY: anonymous `mmap` with `addr = null` creates a fresh host mapping.
+    let raw = unsafe {
+        libc::mmap(
+            core::ptr::null_mut(),
+            mapped_len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            map_flags,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        return Err(OsError::last("soft stage-2 anonymous mmap").into());
+    }
+    let base = NonNull::new(raw.cast::<u8>())
+        .ok_or_else(|| TrapError::Hypervisor("mmap returned null".to_owned()))?;
+    Ok(OwnedMmapAlloc { base, mapped_len })
+}
+
 /// One host-page-aligned segment backing a stage-2 window: either exclusively
 /// owned, or a single straddling host page shared with an adjacent survivor on
 /// hosts where `host_backing_granule > GUEST_PAGE_BYTES`.
@@ -374,9 +401,9 @@ fn checked_host_munmap(base: NonNull<u8>, len: usize) {
 }
 
 impl WindowBacking {
-    fn from_owned_mmap(base: NonNull<u8>, mapped_len: usize) -> Self {
+    fn from_owned_mmap(alloc: OwnedMmapAlloc) -> Self {
         Self::Mmap {
-            segments: vec![HostSegment::Owned(OwnedMmapAlloc { base, mapped_len })],
+            segments: vec![HostSegment::Owned(alloc)],
             host_offset: 0,
         }
     }
@@ -631,6 +658,9 @@ struct Stage2Window {
 fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
     carrick_fatal::carrick_fatal!("softcpu::carrier_core", "{what}")
 }
+
+mod fork_stock;
+pub(crate) use fork_stock::SoftForkTables;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
 /// invariant, and ends the carrier.
@@ -1150,28 +1180,9 @@ impl SoftStage2 {
             .ok_or_else(|| TrapError::Hypervisor("host backing length overflow".to_owned()))?;
         let mapped_len = usize::try_from(host_len_u64)
             .map_err(|_| TrapError::Hypervisor("stage-2 window exceeds host usize".to_owned()))?;
-        let map_flags = if shared {
-            libc::MAP_SHARED | libc::MAP_ANON | MAP_NORESERVE_OPT
-        } else {
-            libc::MAP_PRIVATE | libc::MAP_ANON | MAP_NORESERVE_OPT
-        };
-        // SAFETY: anonymous `mmap` with `addr = null` creates a fresh host mapping.
-        let raw = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
-                mapped_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                map_flags,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            return Err(OsError::last("soft stage-2 anonymous mmap").into());
-        }
-        let base = NonNull::new(raw.cast::<u8>())
-            .ok_or_else(|| TrapError::Hypervisor("mmap returned null".to_owned()))?;
-        let backing = WindowBacking::from_owned_mmap(base, mapped_len);
+        let alloc = anonymous_host_mmap(mapped_len, shared)?;
+        let base = alloc.base;
+        let backing = WindowBacking::from_owned_mmap(alloc);
         self.install_window(
             extent,
             base,
@@ -1380,7 +1391,7 @@ impl SoftStage2 {
         }
         let base = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| TrapError::Hypervisor("file mmap returned null".to_owned()))?;
-        let backing = WindowBacking::from_owned_mmap(base, mapped_len);
+        let backing = WindowBacking::from_owned_mmap(OwnedMmapAlloc { base, mapped_len });
         let access = match sharing {
             HostAliasSharing::Shared => HostAccess::of_shared_alias(host_prot),
             HostAliasSharing::Private => HostAccess::ReadWrite,
@@ -2139,6 +2150,9 @@ struct ExclusiveStage2 {
     /// Dropped after `arbiter`, so the stage 2's external windows over these
     /// backings are gone before they are.
     aperture: SoftAperture,
+    /// The carrier's native fork stock and its one ASID allocator, under its
+    /// own leaf lock: taken after the stage-2 borrow, before the aperture's.
+    fork_stock: fork_stock::SoftForkStock,
 }
 
 impl ExclusiveStage2 {
@@ -2148,6 +2162,7 @@ impl ExclusiveStage2 {
             arbiter: SeatArbiter::new(stage2),
             carrier,
             aperture: SoftAperture::new()?,
+            fork_stock: fork_stock::SoftForkStock::new(carrier.raw()),
         })
     }
 }
@@ -4734,6 +4749,31 @@ where
         Ok(CarrierMaintenanceRoot::new(Gpa::new(
             LINUX_CARRIER_MAINT_ROOT_BASE,
         )))
+    }
+
+    /// The soft carrier stocks the same bounded number of fork-table arenas
+    /// as HVF.
+    fn native_fork_table_arenas(&self) -> usize {
+        fork_stock::SOFT_FORK_TABLE_ARENAS
+    }
+
+    /// Install the soft carrier's fork stock once, through the neutral
+    /// install: each arena's pool slot becomes a stage-2 window, and the
+    /// lifecycle records live in one retained aperture extent.
+    fn install_native_fork_stock(
+        &self,
+        resources: carrick_hal::fork_stock::NativeForkStockResources,
+    ) -> Result<(), TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        self.stage2
+            .fork_stock
+            .install(&mut stage2, &self.stage2.aperture, resources)
+    }
+
+    /// The carrier's one ASID allocator: the root's ASID and every forked
+    /// child's come from it, so no two live address spaces share one.
+    fn carrier_asid_allocator(&self) -> Option<carrick_hal::asid::AsidAllocator> {
+        Some(self.stage2.fork_stock.asids())
     }
 
     fn map_stage2(
