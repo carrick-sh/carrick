@@ -1517,6 +1517,7 @@ impl SoftA64ExitService {
         })?;
         if let Ok(Some(raw)) = &next
             && zone.record(current).is_native_owned()
+            && false
         {
             // A ring-owned member has no host thread to adopt it: its
             // forward is served here and it stays the ring's (#4125).
@@ -2986,6 +2987,7 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             })?;
             if let Ok(Some(raw)) = &stopped.next
                 && zone_tables.record(current).is_native_owned()
+                && false
             {
                 // A ring-owned member has no host thread to adopt it: its
                 // forward is served here and it stays the ring's (#4125).
