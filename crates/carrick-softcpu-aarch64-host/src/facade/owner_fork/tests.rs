@@ -1,7 +1,13 @@
-//! The soft parent-frame pin through the production entries: the neutral
-//! owner-fork retention (`ForkPhysicalCustody::retain`), the soft frame
-//! retirement (`SoftMemory::unmap_frame`, `SoftStage2::unmap_stage2_range`)
-//! and the neutral custody release (`NativeChildPhysical::release`).
+//! The soft parent-frame pin. The child is always the neutral owner-fork
+//! custody (`ForkPhysicalCustody::retain` over the soft backend, released by
+//! `NativeChildPhysical::release`).
+//!
+//! The parent's side: the two ruling rows drive a guest's anonymous memory
+//! through the runtime's own soft entries, `Aarch64Vmm::add_alias` and
+//! `Aarch64Vmm::on_unmap`, where every mapping is one alias window. The
+//! other rows drive the stage-2 retirement those entries end in
+//! (`SoftStage2::unmap_stage2_range`, also reached through the
+//! `SoftMemory::unmap_frame` fixture, which maps one 4 KiB window per frame).
 
 use std::sync::Arc;
 
