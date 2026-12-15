@@ -1,6 +1,9 @@
 /*
- * #4099: 24 live thread births on the soft A64 CLI venue (`carrick debug
+ * #4099: live thread births on the soft A64 CLI venue (`carrick debug
  * soft-run`), where the process's threads run in the ring on the idle seat.
+ * Each leaf parks in a timed FUTEX_WAIT in the ring; the gate's wake hands
+ * a leaf to the host, whose first entry must start it with the wait ended.
+ * Built with -DLEAVES=4 the births stay within the initial host stock.
  *
  * The root clones LEAVES threads that all stay alive: each parks on `gate`
  * in a futex wait until the root opens it. Live births keep the host-stocked

@@ -665,18 +665,6 @@ struct PendingIpcOwnerPhysical {
 
 pub use super::CarrierRunMetrics;
 
-/// #4099 diagnostics only: host loads and zone-wait resumes of futex frames,
-/// in order, for the stall report.
-static FUTEX_FRAME_TRAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-fn trail_futex_frame(line: String) {
-    if let Ok(mut trail) = FUTEX_FRAME_TRAIL.lock()
-        && trail.len() < 48
-    {
-        trail.push(line);
-    }
-}
-
 /// One soft A64 task's binding: its ARM load identity, its Kernel thread,
 /// and the forward it keeps while parked.
 pub(crate) struct SoftA64TaskBinding {
@@ -858,18 +846,6 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
             )));
         }
         self.load.validate_state(state)?;
-        if let GuestCpuState::Aarch64V1(cpu) = &state.cpu
-            && cpu.gprs[8] == 98
-        {
-            trail_futex_frame(format!(
-                "load tid={} pc={:#x} x0={:#x} zone_parked={} continuation={}",
-                self.thread.tid.raw(),
-                cpu.pc,
-                cpu.gprs[0],
-                self.zone_parked.load(Ordering::Acquire),
-                cpu.syscall_continuation.is_some(),
-            ));
-        }
         // The slot is published under this binding's own thread: two
         // threads of one address space are two tasks to EL1's scheduler.
         let thread = Arc::clone(self.fresh_context()?.thread());
@@ -908,7 +884,6 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
         // with (cleared of any stale syscall continuation), which its resume
         // completes from the record.
         let parked = self.zone_parked.swap(false, Ordering::AcqRel);
-        let idle_parked = seat.idle_parked;
         let SoftSeatView { engine, zone, .. } = seat.view()?;
         let cpu = if parked {
             engine.discard_terminal_syscall_continuation()?;
@@ -918,16 +893,6 @@ impl<X: PoolExecutor> IsaTaskBinding<SoftA64Seat<X>> for SoftA64TaskBinding {
             *self.image_slot()? = Some(saved.clone());
             saved
         };
-        if let GuestCpuState::Aarch64V1(saved) = &cpu
-            && saved.gprs[8] == 98
-        {
-            trail_futex_frame(format!(
-                "save tid={} zone_parked={parked} idle_parked={idle_parked} pc={:#x} x0={:#x}",
-                self.thread.tid.raw(),
-                saved.pc,
-                saved.gprs[0],
-            ));
-        }
         if let Some(zone) = zone {
             zone.vacate_task_slot();
         }
@@ -1413,21 +1378,6 @@ impl SoftA64ExitService {
         let context = binding.fresh_context()?;
         let lifecycle = context.thread().control_lease().lifecycle();
         let siblings = !lifecycle.live_is_sole_uncontested() || lifecycle.exit_wait().is_some();
-        trail_futex_frame(format!(
-            "parked tid={} own={} requeued={requeued} siblings={siblings} host_owned={} service={} next={}",
-            binding.thread.tid.raw(),
-            own.raw(),
-            carrick_kernel::el1_zone::zone().is_some_and(|zone| matches!(
-                zone.record(own).claim(),
-                carrick_el1_abi::Claim::Host { .. }
-            )),
-            service.is_some(),
-            match &next {
-                Ok(Some(raw)) => format!("syscall {}", raw.native_number.0),
-                Ok(None) => "none".to_owned(),
-                Err(_) => "error".to_owned(),
-            },
-        ));
         if requeued && matches!(next, Ok(Some(_))) {
             lane.seat_mut()
                 .engine_mut()?
@@ -1772,14 +1722,6 @@ impl SoftA64ExitService {
                     super::aarch64::SyscallEnding::AsSaved => None,
                 };
                 self.tally_zone_wait_resume(record, value, &resumed)?;
-                trail_futex_frame(format!(
-                    "zone-resume tid={} record={} ending={ending:?} pc={:#x} x8={} x0={:#x}",
-                    binding.thread.tid.raw(),
-                    record.id.raw(),
-                    resumed.pc,
-                    resumed.gprs[8],
-                    resumed.gprs[0],
-                ));
                 // The wait's ending is the call's return: a record saved at
                 // its `SVC` re-executes it with its original `x0..x5`, and
                 // a `Resumed` one already holds its return.
@@ -3958,13 +3900,7 @@ fn stalled(
         root.execution_diagnostic(),
         root.control_slot().zone_record(),
         root_read_wait_evidence(root),
-        format!(
-            "{resumes}\nfutex frame trail: {:#?}",
-            FUTEX_FRAME_TRAIL
-                .lock()
-                .map(|trail| trail.clone())
-                .unwrap_or_default()
-        ),
+        resumes,
         scheduler
             .kernel()
             .degraded_snapshot(std::time::Instant::now() + std::time::Duration::from_millis(200)),

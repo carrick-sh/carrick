@@ -1052,7 +1052,6 @@ pub fn soft_stall_census() -> String {
             "EL1 (nr, served, forwarded): {calls:?}; faults {}; refused {refused:?}; irqs {irqs:?}; exits {exits:?}; lifecycle declines {declines:?}",
             counters.fault_taken.load(Relaxed),
         );
-        let _ = counters.write_syscall_frames(&mut census);
     }
     census
 }
