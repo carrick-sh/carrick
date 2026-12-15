@@ -1786,12 +1786,13 @@ pub struct SoftRunTally {
     pub terminating_fault: Option<SoftFaultTermination>,
     /// Set only after the idle root-exit crossing has settled successfully.
     pub terminal_owner: Option<SoftTerminalOwner>,
-    /// Plain zone waits the seat resumed from their records, by the record's
-    /// handback (`Handback as u32`): which wake kinds reached a host resume.
-    /// For a stall report only (#4099); nothing reads it to decide.
-    pub zone_wait_resumes: std::collections::BTreeMap<u32, u64>,
-    /// The last zone-wait resume whose handback applied no value
-    /// (`Resumed`): its record id and the saved pc, x8 and x0 it resumed.
+    /// Plain zone waits the seat resumed from their records, by the value
+    /// each ending applied as the call's return. For a stall report only
+    /// (#4099); nothing reads it to decide.
+    pub zone_wait_resumes: std::collections::BTreeMap<i64, u64>,
+    /// Plain zone-wait resumes that applied no value (`Resumed`).
+    pub zone_wait_resumes_unvalued: u64,
+    /// The last of those: its record id and the saved pc, x8 and x0.
     pub last_unvalued_resume: Option<[u64; 4]>,
 }
 
