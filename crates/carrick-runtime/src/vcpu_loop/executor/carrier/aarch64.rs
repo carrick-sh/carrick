@@ -145,16 +145,16 @@ impl FirstEntryContext {
     /// owner continuation, or with an object operation in custody. A host
     /// request never replaces a settled handback
     /// (`ZoneRecord::apply_first_entry_request`), so the handback is the
-    /// thread's own state. A custody whose record is gone or not activating
-    /// is a broken invariant, refused.
+    /// thread's own state. A custody whose record is not activating this
+    /// incarnation (gone, reused or released) is a broken invariant, refused.
     pub(crate) fn of_activation(
         zone: &carrick_el1_abi::ZoneTables,
         custody: &carrick_el1_abi::FirstEntryActivation,
     ) -> Result<Self, String> {
         let record = custody.record();
-        let parked = zone
-            .live(record)
-            .ok_or_else(|| format!("first-entry activation of {record:?}: record is gone"))?;
+        let parked = zone.record(record.id);
+        // The claim word carries the incarnation: `Activating` for this one
+        // authenticates the record without a second liveness decision.
         let claim = parked.claim();
         if claim
             != (carrick_el1_abi::Claim::Activating {
