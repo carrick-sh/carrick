@@ -70,9 +70,16 @@ expect_red() {
         tail -n 25 "$log" >&2
         exit 1
     fi
+    if ! grep -Eq '^test .* FAILED$' "$log"; then
+        echo "COMPILE_OR_INFRA_ERROR [$id] (exit=$ec): mutant did not reach a runtime test assertion! See $log" >&2
+        tail -n 25 "$log" >&2
+        exit 1
+    fi
     local assertion
-    assertion=$(grep -m1 -E 'panicked at|assertion|FAILED' "$log" || true)
-    echo "KILLED [$id] (exit=$ec): $assertion"
+    assertion=$(grep -m1 -E '^test .* FAILED$' "$log" || true)
+    local panic_line
+    panic_line=$(grep -m1 -E 'panicked at|assertion' "$log" || true)
+    echo "KILLED [$id] (exit=$ec): $assertion | $panic_line"
 }
 
 echo "Running #4036/#4038 removal mutants on arch=$arch (logs in $log_dir)"
@@ -160,7 +167,7 @@ if [[ "$arch" == "x86_64" ]]; then
         'for &va in pending_vas.pages() {
                 let mask = self.chain_state.invalidate_va(va, |_| true);' \
         'for &_va in pending_vas.pages() {
-                let mask = carrick_softmmu::SlotMask::<X86_REGIME_SLOTS>::empty();' \
+                let mask = SlotMask::<SOFT_TLB_REGIME_SLOTS>::empty();' \
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer invlpg_data_page_drops_zero_links_while_code_page_invalidates
 
     expect_red M2_x86_record_exec_page \
