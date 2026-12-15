@@ -2043,24 +2043,18 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         ))
     }
 
-    /// The settled loan no longer names the parent: a settlement doorbell
-    /// refused `ForkLoanPending` waits for exactly this `PendingEdit`
-    /// release (#1369 slice 3, L1). Published with the fork stock released.
+    /// The settled loan's `PendingEdit` release on the parent, through the
+    /// shared ARM step, with the runtime's installed wake venue. Published
+    /// with the fork stock released.
     fn publish_settled(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
         _: &ForkStockReply,
     ) -> Result<(), TrapError> {
-        if let (Some(zone), Some(parent)) = (
-            carrick_el1_abi::zone_tables(),
-            carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()),
-        ) {
-            return_settlement::publish_space_release(
-                self.custody,
-                zone,
-                parent,
-                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
-            );
+        if let Some(wake) = self.custody.native_wait_channel_wake.lock().clone() {
+            self.stopped.publish_settled(execution, &|zone, effects| {
+                wake.complete_mm_wake(zone, effects)
+            });
         }
         Ok(())
     }

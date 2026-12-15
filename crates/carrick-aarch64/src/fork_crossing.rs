@@ -373,6 +373,52 @@ impl<'a> StoppedForkCrossing<'a> {
         }
         ForkStockReply::DENIED
     }
+
+    /// Publish a settled loan's release: the loan no longer names the
+    /// parent, and a settlement doorbell the ring refused `ForkLoanPending`
+    /// parks on exactly the parent MM's `PendingEdit` release (#1369 slice
+    /// 3, L1). The release goes through the zone of this crossing's own
+    /// retained region, and `deliver` completes the wakes it owes (the
+    /// carrier's host object-wake venue). Every ARM carrier publishes it
+    /// here, once the shared protocol settled the loan. `false` when the
+    /// parent has no live notification source: nothing can be parked on
+    /// it.
+    pub fn publish_settled(
+        &self,
+        execution: GrantExecution,
+        deliver: &dyn for<'z> Fn(
+            &'z carrick_el1_abi::ZoneTables,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+    ) -> bool {
+        use carrick_sched_core::spaces::notification::{
+            SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+        };
+        let Some((_, zone)) = crate::stopped_abi::stopped_records(self.region, self.cpu) else {
+            return false;
+        };
+        let Some(parent) = core::num::NonZeroU64::new(execution.binding.mm.raw()) else {
+            return false;
+        };
+        let forward = |zone: &carrick_el1_abi::ZoneTables,
+                       _: carrick_sched_core::Waker,
+                       effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| deliver(zone, effects);
+        zone.publish_space_release(
+            parent,
+            SpaceWaitCause::PendingEdit,
+            SpaceReleaseVenue {
+                zone,
+                waker: carrick_sched_core::Waker::Host,
+                deliver: SpaceWakeDelivery::Captured(&forward),
+            },
+        )
+    }
 }
 
 #[cfg(test)]

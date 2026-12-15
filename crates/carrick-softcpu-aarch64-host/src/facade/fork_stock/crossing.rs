@@ -14,10 +14,12 @@
 //!   mapped when the stock has none (HVF leases global-frame IPA);
 //! - soft keeps no separate table ledger ([`NoTableLedger`]).
 //!
+//! A settled loan publishes the parent's `PendingEdit` release through the
+//! shared ARM step ([`StoppedForkCrossing::publish_settled`]).
+//!
 //! Not yet served on soft, each answered as an unrouted crossing with no
 //! custody step: the descriptor settlement and a loan while the stock holds
-//! a quarantined child (its reclaim). The settlement's `PendingEdit`
-//! release is not published yet. The carrier profile keeps
+//! a quarantined child (its reclaim). The carrier profile keeps
 //! `ProcessFork::Refused` until they are, so no guest reaches them.
 
 use std::num::NonZeroU64;
@@ -285,11 +287,18 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
         ))
     }
 
-    /// Not yet published on soft: the `PendingEdit` space release a
-    /// settlement doorbell refused `ForkLoanPending` waits for. Soft has no
-    /// host-parked space waiter to wake yet; this is served before the
-    /// profile admits a guest fork.
-    fn publish_settled(&mut self, _: GrantExecution, _: &ForkStockReply) -> Result<(), TrapError> {
+    /// The settled loan's `PendingEdit` release on the parent, through the
+    /// shared ARM step, with soft's host object-wake venue (the one its
+    /// native service supply delivers through).
+    fn publish_settled(
+        &mut self,
+        execution: GrantExecution,
+        _: &ForkStockReply,
+    ) -> Result<(), TrapError> {
+        self.stopped.publish_settled(
+            execution,
+            &carrick_kernel::el1_zone::complete_host_object_wake,
+        );
         Ok(())
     }
 }
