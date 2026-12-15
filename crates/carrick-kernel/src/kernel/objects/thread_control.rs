@@ -210,12 +210,14 @@ struct FreeSlot {
     index: usize,
 }
 
-/// The complete mapping granule contains only shared ABI bytes.
+/// The complete mapping granule contains only shared ABI bytes: the
+/// process's lifecycle page and its pool's thread controls, in the one slot
+/// shape the ring's native stock owner admits (#4114).
 #[repr(C, align(16384))]
 #[derive(Debug)]
 struct LifecycleBacking {
-    page: ThreadLifecyclePage,
-    padding: [u8; PAGE_BYTES - std::mem::size_of::<ThreadLifecyclePage>()],
+    slot: carrick_el1_abi::LifecycleSlot,
+    padding: [u8; PAGE_BYTES - std::mem::size_of::<carrick_el1_abi::LifecycleSlot>()],
 }
 
 #[repr(C, align(16384))]
@@ -298,8 +300,9 @@ impl ThreadLifecycleLease {
         let page = Self(
             Arc::new(SharedAbiPage::new(
                 LifecycleBacking {
-                    page: ThreadLifecyclePage::with_hatches(*LIFECYCLE_HATCHES),
-                    padding: [0; PAGE_BYTES - std::mem::size_of::<ThreadLifecyclePage>()],
+                    slot: carrick_el1_abi::LifecycleSlot::with_hatches(*LIFECYCLE_HATCHES),
+                    padding: [0; PAGE_BYTES
+                        - std::mem::size_of::<carrick_el1_abi::LifecycleSlot>()],
                 },
                 pool,
             )),
@@ -355,7 +358,7 @@ impl ThreadLifecycleLease {
 impl Deref for ThreadLifecycleLease {
     type Target = ThreadLifecyclePage;
     fn deref(&self) -> &Self::Target {
-        &self.0.page
+        self.0.slot.page()
     }
 }
 
