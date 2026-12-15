@@ -1069,9 +1069,13 @@ fn zone_seat_idle_root_exit_by_a_ring_owned_member_hands_the_terminal_to_its_pro
     // would find it first), then the root's host leader and its ring-owned
     // member on the root's page.
     let mm = root.shared().mm().id().entry_key();
+    // A ring-admitted record names its thread by tid and its process's birth
+    // serial, not the host thread serial (soft A64 run 49499719842: the
+    // root's record was tid 10039 serial 6), so the serial here is not the
+    // host thread's.
     let host_record = |context: &KernelContext, page: u64| carrick_sched_core::ThreadIdentity {
         tid: carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()).raw(),
-        serial: context.thread().key().serial.raw(),
+        serial: context.thread().key().serial.raw() + 0x100,
         mm: mm.raw(),
         lifecycle_page: page,
         ..Default::default()

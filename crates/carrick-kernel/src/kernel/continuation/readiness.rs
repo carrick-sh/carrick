@@ -1292,13 +1292,7 @@ impl Kernel {
         if page != 0
             && let Some(thread) = records()
                 .filter(|identity| identity.lifecycle_page == page)
-                .find_map(|identity| {
-                    let key = ThreadKey::from_zone_identity(
-                        i32::try_from(identity.tid).ok()?,
-                        std::num::NonZeroU64::new(identity.serial)?,
-                    )?;
-                    self.exact_thread_for_scheduler(key)
-                })
+                .find_map(|identity| self.live_host_thread_on_mm(identity.tid, binding.mm))
         {
             return Ok(thread);
         }
@@ -1331,6 +1325,26 @@ impl Kernel {
             tid_mm: any_tid.map_or(0, |identity| identity.mm),
             tid_page: any_tid.map_or(0, |identity| identity.lifecycle_page),
             crossing_mm: binding.mm.raw(),
+        })
+    }
+
+    /// The live host thread with zone tid `tid` whose task runs `mm`. A
+    /// ring-admitted record names its thread by tid and its process's birth
+    /// serial, not the host thread serial (soft A64 run 49499719842: the
+    /// root's record is tid 10039 serial 6), so the tid, unique among live
+    /// threads, and the MM select the host member.
+    fn live_host_thread_on_mm(
+        &self,
+        tid: u64,
+        mm: carrick_core_abi::EntryMmKey,
+    ) -> Option<Arc<crate::kernel::objects::Thread>> {
+        let tid = crate::kernel::LinuxTid::from_registry_allocation(std::num::NonZeroI32::new(
+            i32::try_from(tid).ok()?,
+        )?);
+        let state = self.registry().settled().read();
+        state.tasks.values().find_map(|record| {
+            let thread = record.task.thread(tid)?;
+            (record.task.shared().mm().id().entry_key() == mm).then_some(thread)
         })
     }
 
