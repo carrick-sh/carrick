@@ -2333,6 +2333,78 @@ mod tests {
         assert_eq!(standing(&peer), 0, "no standing depth, no stock");
     }
 
+    /// #4114: a page the ring's native stock owner admitted is that owner's
+    /// alone. Neither a ring clone's on-demand stock request nor a binding
+    /// that would replenish a multithreaded process stocks it here, so the
+    /// stock never has a second owner or a second growth path.
+    #[test]
+    fn ring_stocked_page_is_never_host_stocked() {
+        use crate::kernel::thread_adoption::{
+            ThreadBirthAdoptionFactory, ThreadBirthAdoptionReservation,
+        };
+        use carrick_core_abi::service::CarrierWorkReply;
+        #[derive(Debug)]
+        struct Executable(crate::kernel::TaskKey);
+        impl ThreadBirthAdoptionFactory for Executable {
+            fn executable_births(&self) -> bool {
+                true
+            }
+            fn owner(&self) -> crate::kernel::TaskKey {
+                self.0
+            }
+            fn reserve(
+                &self,
+                thread: crate::kernel::ThreadKey,
+            ) -> Option<ThreadBirthAdoptionReservation> {
+                Some(ThreadBirthAdoptionReservation::new(self.0, thread, ()))
+            }
+        }
+        let (kernel, root) = bootstrap(9_870);
+        root.task()
+            .install_thread_adoption_factory(Arc::new(Executable(root.task().key())))
+            .unwrap();
+        kernel.prepare_executable_thread_births(&root);
+        let page = root.thread().control_lease().lifecycle();
+        assert!(
+            page.slot_controls().is_some(),
+            "every host page is laid in the slot shape the ring admits"
+        );
+        page.admit_ring_stock();
+        let member = carrick_sched_core::ThreadIdentity {
+            tid: carrick_el1_abi::El1TaskId::from_linux_tid(root.thread().key().tid.raw()).raw(),
+            serial: root.thread().key().serial.raw(),
+            ..Default::default()
+        };
+        assert_eq!(
+            kernel.stock_thread_births_on_demand(&member),
+            CarrierWorkReply::Unstockable
+        );
+        // A host clone publishes a second live thread (and replenishes after
+        // its publication); a binding of a multithreaded process replenishes.
+        let _sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_871),
+                None,
+            )
+            .unwrap();
+        kernel.settle_thread_ledger();
+        assert_eq!(page.live(), 2);
+        kernel.prepare_executable_thread_births(&root);
+        assert_eq!(
+            kernel
+                .standing_thread_identities(root.task().key().id)
+                .len(),
+            0,
+            "the host ledger stocked a ring-stocked page"
+        );
+        assert_eq!(
+            page.claim_any().map(|_| ()),
+            Err(carrick_el1_abi::TransitionError::PoolEmpty)
+        );
+    }
+
     #[test]
     fn lifecycle_adoption_capacity_declines_before_birth_in_only_its_owner() {
         use crate::kernel::thread_adoption::{
