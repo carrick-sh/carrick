@@ -460,7 +460,18 @@ fn assert_thread_fixture(
     stdout: &[u8],
     claim: &str,
 ) -> serde_json::Value {
-    let rootfs = fixture_rootfs(source, name);
+    assert_thread_fixture_with_flags(source, name, &[], stdout, claim)
+}
+
+/// [`assert_thread_fixture`] with extra compiler `flags` for the fixture.
+fn assert_thread_fixture_with_flags(
+    source: &str,
+    name: &str,
+    flags: &[&str],
+    stdout: &[u8],
+    claim: &str,
+) -> serde_json::Value {
+    let rootfs = fixture_rootfs_with_flags(source, name, flags);
     let (status, out, stderr, record, stall) =
         soft_run_bounded(rootfs.path(), &format!("/{name}"), THREAD_RUN_BOUND);
     assert_eq!(
@@ -515,6 +526,20 @@ fn soft_run_live_thread_births_restock_the_pool() {
         "live_births",
         b"S\n",
         "24 live soft A64 thread births did not all run and join",
+    );
+}
+
+/// #4099's control: the same fixture with 4 leaves, which the initial
+/// host stock (`DEFAULT_THREAD_POOL_DEPTH`) covers, so no clone asks the
+/// carrier for thread stock: stdout `S`, exit 42.
+#[test]
+fn soft_run_live_thread_births_within_the_initial_stock() {
+    assert_thread_fixture_with_flags(
+        "a64_live_thread_births.c",
+        "live_births_4",
+        &["-DLEAVES=4"],
+        b"S\n",
+        "4 live soft A64 thread births did not all run and join",
     );
 }
 
