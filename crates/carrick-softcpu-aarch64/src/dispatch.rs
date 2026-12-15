@@ -3513,13 +3513,18 @@ mod tests {
             },
             &mut cache,
         );
-        assert!(matches!(
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(_),
+                    ..
+                }
+            ),
+            "unexpected stop={:?} pc={:#x}",
             report.stop,
-            Stop::Event {
-                event: Event::ProviderExit(_),
-                ..
-            }
-        ));
+            cpu.pc.0
+        );
         assert_eq!(report.work.chain.table_hits(), 1);
         assert_eq!(report.work.chain.table_misses(), 2);
         assert_eq!(report.work.chain.links_written(), 5);
@@ -3911,6 +3916,475 @@ mod tests {
             backing.normal_loan_requests.load(Ordering::Relaxed),
             2,
             "Normal page should request inline loans only while MAIR maps it Normal (2 before remap, 0 after)"
+        );
+    }
+
+    /// Minimal persistent stage-1 guest memory for AArch64 dispatcher tests:
+    /// provides a stable `ExtentTableId`, non-zero `code_epoch` / `tlb_generation`,
+    /// and a 4-level stage-1 page table backing so `run_controlled` exercises
+    /// real `PhysicalTlb`, `ChainState`, and `TLBI`/`MSR TTBR0_EL1` paths on
+    /// every host architecture (both x86_64 and arm64).
+    struct Stage1PersistentMem {
+        flat: Flat,
+        domain: ExtentTableId,
+        code_epoch: u64,
+        tlb_generation: u64,
+        code_gens: std::collections::BTreeMap<FrameGpa, u64>,
+    }
+
+    impl Stage1PersistentMem {
+        fn new() -> Self {
+            let table = carrick_softmmu::ExtentTable::new().expect("extent table");
+            Self {
+                flat: Flat::default(),
+                domain: table.identity(),
+                code_epoch: 1,
+                tlb_generation: 1,
+                code_gens: std::collections::BTreeMap::new(),
+            }
+        }
+
+        fn write_u64(&mut self, pa: u64, val: u64) {
+            self.flat
+                .write(VirtualAddress(pa), &val.to_le_bytes())
+                .expect("write_u64");
+        }
+
+        fn install_l3_root(&mut self, root_pa: u64, mappings: &[(u64, u64)]) {
+            let table = |next: u64| next | 0b11;
+            self.write_u64(root_pa, table(root_pa + 0x1000));
+            self.write_u64(root_pa + 0x1000, table(root_pa + 0x2000));
+            self.write_u64(root_pa + 0x2000, table(root_pa + 0x3000));
+            let l3 = root_pa + 0x3000;
+            for &(va, desc) in mappings {
+                self.write_u64(l3 + 8 * ((va >> 12) & 0x1ff), desc);
+            }
+        }
+
+        fn set_l3_leaf(&mut self, root_pa: u64, va: u64, desc: u64) {
+            let l3 = root_pa + 0x3000;
+            self.write_u64(l3 + 8 * ((va >> 12) & 0x1ff), desc);
+        }
+    }
+
+    impl GuestMemory for Stage1PersistentMem {
+        fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+            self.flat.read(a, bytes)
+        }
+        fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+            let frame = FrameGpa::new(a.0 & !0xfff);
+            if let Some(code_gen) = self.code_gens.get_mut(&frame) {
+                *code_gen += 1;
+                self.code_epoch += 1;
+            }
+            self.flat.write(a, bytes)
+        }
+        fn stage1_is_local(&self) -> bool {
+            true
+        }
+        fn code_cache_domain(&self) -> Option<ExtentTableId> {
+            Some(self.domain)
+        }
+        fn code_epoch(&self) -> u64 {
+            self.code_epoch
+        }
+        fn tlb_generation(&self) -> u64 {
+            self.tlb_generation
+        }
+        fn record_tlbi(&mut self) {
+            self.tlb_generation += 1;
+        }
+        fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+            let entry = self.code_gens.entry(frame).or_insert(1);
+            Some(CodeGeneration(*entry))
+        }
+        fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+            self.code_gens.get(&frame).copied().map(CodeGeneration)
+        }
+    }
+
+    struct SlotChainExecutor {
+        active_slot: usize,
+        slots: [std::collections::BTreeMap<u64, FrameGpa>; 4],
+    }
+
+    impl SlotChainExecutor {
+        fn new() -> Self {
+            Self {
+                active_slot: 0,
+                slots: core::array::from_fn(|_| std::collections::BTreeMap::new()),
+            }
+        }
+    }
+
+    impl ExecuteBlock for SlotChainExecutor {
+        type Error = <GuestSemantics as ExecuteBlock>::Error;
+        type Code = ();
+        fn retain_blocks(&self) -> bool {
+            true
+        }
+        fn retain_stage1(&self) -> bool {
+            true
+        }
+        fn chain_blocks(&self) -> bool {
+            true
+        }
+        fn link_block(&mut self, resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
+            let pc = resident.prepared().0.guest().start().0;
+            let frame = resident.frame();
+            self.slots[self.active_slot].insert(pc, frame).is_none()
+        }
+        fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
+            let mut removed = false;
+            for slot in &mut self.slots {
+                let before = slot.len();
+                match frame {
+                    None => slot.clear(),
+                    Some(f) => slot.retain(|_, v| *v != f),
+                }
+                removed |= slot.len() != before;
+            }
+            removed
+        }
+        fn prepare(&mut self, block: &TranslatedBlock) -> Result<Self::Code, Self::Error> {
+            GuestSemantics.prepare(block)
+        }
+        fn execute(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &Self::Code,
+            cpu: &mut CpuState,
+        ) -> Result<usize, Self::Error> {
+            GuestSemantics.execute(block, code, cpu)
+        }
+        fn execute_chain(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &Self::Code,
+            cpu: &mut CpuState,
+            memory: BlockMemory<'_>,
+            budget: ChainBudget<'_>,
+        ) -> Result<ChainExit<Self::Code>, Self::Error> {
+            let exit = GuestSemantics.execute_with_memory(block, code, cpu, memory)?;
+            let mut out = ChainExit::single(exit, cpu.pc);
+            if let Some(BlockExit::Continue(target)) = block.exits().get(exit).copied() {
+                if self.slots[self.active_slot].contains_key(&target.0) && budget.steps > 1 {
+                    out.preceding_blocks = 1;
+                } else {
+                    out.table_miss = true;
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// #4036 (narrow `TLBI VAE1` on AArch64 soft CPU): executing `TLBI VAE1` on
+    /// a data-only VA must drop ZERO chain links (`link_drops{tlb} == 0`) and
+    /// keep untouched pages warm in `PhysicalTlb`, while still evicting the
+    /// targeted data VA and invalidating links when `TLBI VAE1` targets a code
+    /// page.
+    #[test]
+    fn narrow_data_tlbi_vae1_drops_zero_links_while_code_tlbi_invalidates() {
+        use crate::state::{RegisterValue, Sctlr, SystemValue};
+        use crate::{Gpr, OperandRegister};
+        const ROOT: u64 = 0x1_0000;
+        const CODE_VA: u64 = 0x2_0000;
+        const TARGET_VA: u64 = 0x2_1000;
+        const DATA_VA: u64 = 0x2_2000;
+        const KEEP_DATA_VA: u64 = 0x2_3000;
+        const DATA_PA_2: u64 = 0x2_4000;
+        const TARGET_PA_2: u64 = 0x2_5000;
+        const TCR_4K: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36); // T0SZ=16, T1SZ=16, TG1=4K, AS=16b
+
+        // Normal EL1 RWX non-global leaf: AF=1(10), SH=11(9:8), nG=1(11), AttrIndx=0(4:2), page=0b11
+        let leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11;
+
+        let mut mem = Stage1PersistentMem::new();
+        mem.install_l3_root(
+            ROOT,
+            &[
+                (CODE_VA, leaf(CODE_VA)),
+                (TARGET_VA, leaf(TARGET_VA)),
+                (DATA_VA, leaf(DATA_VA)),
+                (KEEP_DATA_VA, leaf(KEEP_DATA_VA)),
+            ],
+        );
+        mem.write_u64(DATA_VA, 0x1111_2222);
+        mem.write_u64(DATA_PA_2, 0x3333_4444);
+        mem.write_u64(KEEP_DATA_VA, 0x5555_6666);
+
+        // CODE_VA:
+        //   +0x00: tlbi vae1, x10   (0xd508_872a: op1=0, crn=8, crm=7, op2=1, rt=10)
+        //   +0x04: ldr x2, [x11]    (0xf940_0162) -> reads DATA_VA
+        //   +0x08: ldr x3, [x12]    (0xf940_0183) -> reads KEEP_DATA_VA (untouched!)
+        //   +0x0c: b TARGET_VA      (offset = +0xff4 -> imm26 = 0x3fd -> 0x1400_03fd)
+        mem.flat
+            .code(CODE_VA, &[0xd508_872a, 0xf940_0162, 0xf940_0183, 0x1400_03fd]);
+        // TARGET_VA (old): movz x4, #0x11; subs x1, x1, #1; b.ne CODE_VA; hvc #2
+        //   +0x00: movz x4, #0x11   (0xd280_0224)
+        //   +0x04: subs x1, x1, #1  (0xf100_0421)
+        //   +0x08: b.ne -0x1008     (imm19 = -0x402 = 0x7fbfe -> 0x54ff_7fc1)
+        //   +0x0c: hvc #2           (0xd400_0042)
+        mem.flat
+            .code(TARGET_VA, &[0xd280_0224, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042]);
+        // TARGET_PA_2 (new): movz x4, #0x22; subs x1, x1, #1; b.ne CODE_VA; hvc #2
+        mem.flat
+            .code(TARGET_PA_2, &[0xd280_0444, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042]);
+
+        let mut cpu = el1();
+        cpu.pc = ProgramCounter(CODE_VA);
+        cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT);
+        cpu.el1.tcr = SystemValue(TCR_4K);
+        cpu.el1.mair = SystemValue(0xff);
+        cpu.el1.sctlr = Sctlr(1); // M=1
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(20));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(10).unwrap()),
+            RegisterValue((1u64 << 48) | (DATA_VA >> 12)),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(11).unwrap()),
+            RegisterValue(DATA_VA),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(12).unwrap()),
+            RegisterValue(KEEP_DATA_VA),
+        );
+
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = SlotChainExecutor::new();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            2000,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(_),
+                    ..
+                }
+            ),
+            "unexpected stop={:?} pc={:#x}",
+            report.stop,
+            cpu.pc.0
+        );
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x1111_2222);
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap())).0, 0x5555_6666);
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0, 0x11);
+        assert_eq!(
+            report.work.chain.link_drops_for(LinkDropCause::Tlb),
+            0,
+            "#4036: data-page TLBI VAE1 must drop zero code chain links"
+        );
+        // Only cold walks (CODE_VA, TARGET_VA, KEEP_DATA_VA = 3) + 20 DATA_VA re-walks = 23.
+        assert!(
+            report.work.stage1_walks <= 26,
+            "narrow data-page TLBI VAE1 must not flush untouched CODE/TARGET/KEEP_DATA from PhysicalTlb (got {} walks)",
+            report.work.stage1_walks
+        );
+
+        // Remap DATA_VA -> DATA_PA_2 and run 1 iteration: must observe 0x3333_4444 with 0 link drops.
+        mem.set_l3_leaf(ROOT, DATA_VA, leaf(DATA_PA_2));
+        cpu.pc = ProgramCounter(CODE_VA);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
+        let r2 = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            200,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x3333_4444);
+        assert_eq!(r2.work.chain.link_drops_for(LinkDropCause::Tlb), 0);
+
+        // Negative: remap TARGET_VA -> TARGET_PA_2 and issue `tlbi vae1` on TARGET_VA.
+        // Must invalidate links (`link_drops{tlb} >= 1`) and execute x4 = 0x22!
+        mem.set_l3_leaf(ROOT, TARGET_VA, leaf(TARGET_PA_2));
+        cpu.pc = ProgramCounter(CODE_VA);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(10).unwrap()),
+            RegisterValue((1u64 << 48) | (TARGET_VA >> 12)),
+        );
+        let r3 = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            200,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0,
+            0x22,
+            "code-page TLBI VAE1 must execute remapped code"
+        );
+        assert!(
+            r3.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "code-page TLBI VAE1 must drop chain links"
+        );
+    }
+
+    /// #4038 (multi-regime ASID `PhysicalTlb` + `RegimeChainState` on AArch64):
+    /// toggling `MSR TTBR0_EL1` between ASID 1 and ASID 2 must drop ZERO
+    /// identity links (`link_drops{identity} == 0`) and keep both ASIDs warm in
+    /// `PhysicalTlb` while strictly isolating same-VA translations across ASIDs.
+    #[test]
+    fn asid_ttbr0_switches_drop_zero_identity_links_and_isolate_same_va() {
+        use crate::state::{RegisterValue, Sctlr, SystemValue};
+        use crate::{Gpr, OperandRegister};
+        const ROOT_A: u64 = 0x1_0000;
+        const ROOT_B: u64 = 0x1_8000;
+        const TRAMP_VA: u64 = 0x2_0000;
+        const WORK_VA: u64 = 0x2_1000;
+        const DATA_VA: u64 = 0x2_2000;
+        const WORK_PA_B: u64 = 0x2_4000;
+        const DATA_PA_B: u64 = 0x2_5000;
+        const TCR_4K: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36);
+
+        let global_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11; // nG=0
+        let ng_leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11; // nG=1
+
+        let mut mem = Stage1PersistentMem::new();
+        mem.install_l3_root(
+            ROOT_A,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, ng_leaf(WORK_VA)),
+                (DATA_VA, ng_leaf(DATA_VA)),
+            ],
+        );
+        mem.install_l3_root(
+            ROOT_B,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, ng_leaf(WORK_PA_B)),
+                (DATA_VA, ng_leaf(DATA_PA_B)),
+            ],
+        );
+        mem.write_u64(DATA_VA, 0xaaaa_0001);
+        mem.write_u64(DATA_PA_B, 0xbbbb_0002);
+
+        // TRAMP_VA:
+        //   +0x00: msr ttbr0_el1, x10   (0xd518_200a) -> ASID 1
+        //   +0x04: isb                  (0xd503_3fdf)
+        //   +0x08: b WORK_VA            (offset +0xff8 -> imm26=0x3fe -> 0x1400_03fe)
+        //   +0x0c: ldr x3, [x12]        (0xf940_0183) -> DATA_VA under ASID 1
+        //   +0x10: msr ttbr0_el1, x11   (0xd518_200b) -> ASID 2
+        //   +0x14: isb                  (0xd503_3fdf)
+        //   +0x18: b WORK_VA            (offset +0xfe8 -> imm26=0x3fa -> 0x1400_03fa)
+        //   +0x1c: ldr x5, [x12]        (0xf940_0185) -> DATA_VA under ASID 2
+        //   +0x20: subs x1, x1, #1      (0xf100_0421)
+        //   +0x24: b.ne TRAMP_VA        (offset -0x24 -> imm19=-9=0x7fff7 -> 0x54ff_fee1)
+        //   +0x28: hvc #2               (0xd400_0042)
+        mem.flat.code(
+            TRAMP_VA,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                0x1400_03fe,
+                0xf940_0183,
+                0xd518_200b,
+                0xd503_3fdf,
+                0x1400_03fa,
+                0xf940_0185,
+                0xf100_0421,
+                0x54ff_fee1,
+                0xd400_0042,
+            ],
+        );
+        // WORK_VA (ASID 1): movz x2, #0x101 (0xd280_2022); b TRAMP_VA+0x0c (off=-0xff8 -> imm26=-0x3fe -> 0x17ff_fc02)
+        mem.flat.code(WORK_VA, &[0xd280_2022, 0x17ff_fc02]);
+        // WORK_PA_B (ASID 2): movz x4, #0x202 (0xd280_4044); b TRAMP_VA+0x1c (off=-0xfe8 -> imm26=-0x3fa -> 0x17ff_fc06)
+        mem.flat.code(WORK_PA_B, &[0xd280_4044, 0x17ff_fc06]);
+
+        let mut cpu = el1();
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+        cpu.el1.tcr = SystemValue(TCR_4K);
+        cpu.el1.mair = SystemValue(0xff);
+        cpu.el1.sctlr = Sctlr(1);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(30));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(10).unwrap()),
+            RegisterValue((1u64 << 48) | ROOT_A),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(11).unwrap()),
+            RegisterValue((2u64 << 48) | ROOT_B),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(12).unwrap()),
+            RegisterValue(DATA_VA),
+        );
+
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = SlotChainExecutor::new();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            4000,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(_),
+                    ..
+                }
+            ),
+            "unexpected stop={:?} pc={:#x}",
+            report.stop,
+            cpu.pc.0
+        );
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x101);
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap())).0, 0xaaaa_0001);
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0, 0x202);
+        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(5).unwrap())).0, 0xbbbb_0002);
+        assert_eq!(
+            report.work.chain.link_drops_for(LinkDropCause::Identity),
+            0,
+            "#4038: pooled ASID 1 <-> ASID 2 TTBR0 switches must drop zero identity links"
+        );
+        assert!(
+            report.work.stage1_walks <= 12,
+            "#4038: pooled PhysicalTlb must walk only cold pages across 60 ASID switches (got {} walks)",
+            report.work.stage1_walks
         );
     }
 }
