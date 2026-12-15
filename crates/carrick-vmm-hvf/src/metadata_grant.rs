@@ -54,13 +54,14 @@ use carrick_aarch64::stopped_abi::root_execution; // the root-terminal witness
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use carrick_aarch64::fork_crossing::{
     ForkStockReply, StoppedForkCrossing, fork_custody_in_retained_region,
-    report_fork_stock_refusal as report_stock_refusal,
 };
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use carrick_aarch64::stopped_abi::{
     RetainedAbiRegion, abi_stack_ptr, abi_stack_record, root_stack_record, stopped_execution,
     stopped_records,
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use carrick_hal::fork_stock::crossing::report_fork_stock_refusal as report_stock_refusal;
 
 /// Runtime-owned handback venue for an already enrolled parent wait.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1818,7 +1819,12 @@ pub(crate) fn service_native_fork_stock(
     }
     let mut crossing = HvfForkStockCrossing {
         custody,
-        stopped: StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0),
+        region,
+        // SAFETY: this trap stopped `cpu` synchronously and serves its
+        // crossing to completion before the CPU resumes; `region` retains
+        // its EL1 region, and nothing else here reads the wire record at
+        // `address` while the crossing serves it.
+        stopped: unsafe { StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0) },
     };
     let reply = carrick_hal::fork_stock::crossing::serve_fork_stock_crossing(&mut crossing)?;
     Ok([reply.word(), 0, 0, 0])
@@ -1832,6 +1838,9 @@ pub(crate) fn service_native_fork_stock(
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 struct HvfForkStockCrossing<'a> {
     custody: &'a Arc<crate::trap::CarrierVmCustody>,
+    /// The stopped CPU's retained EL1 region, for the custody rows the
+    /// crossing reads beside its wire record (never the record itself).
+    region: RetainedAbiRegion<'a>,
     stopped: StoppedForkCrossing<'a>,
 }
 
@@ -1864,7 +1873,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         execution: carrick_hal::fork_stock::GrantExecution,
     ) -> Result<ForkStockReply, TrapError> {
         let custody = self.custody;
-        let region = self.stopped.region();
+        let region = self.region;
         let cpu = self.stopped.cpu();
         let Some(exchange) = self.stopped.exchange() else {
             return Ok(ForkStockReply::INVALID);
@@ -1916,7 +1925,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
     ) -> Result<ForkStockReply, TrapError> {
-        let (custody, region) = (self.custody, self.stopped.region());
+        let (custody, region) = (self.custody, self.region);
         let Some(settlement) = self.stopped.descriptor_settlement() else {
             return Ok(ForkStockReply::INVALID);
         };
@@ -1930,7 +1939,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
     ) -> Result<ForkStockReply, TrapError> {
         use crate::fork_stock::ForkStockHostCustody;
         let custody = self.custody;
-        let region = self.stopped.region();
+        let region = self.region;
         let Some(settlement) = self.stopped.settlement() else {
             return Ok(ForkStockReply::INVALID);
         };

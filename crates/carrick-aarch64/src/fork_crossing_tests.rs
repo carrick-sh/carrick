@@ -220,7 +220,11 @@ fn unauthenticated_crossing_refuses_every_route_stale_with_no_custody_step() {
         ] {
             write(pending);
             let mut carrier = Recorder {
-                stopped: StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0),
+                stopped: {
+                    // SAFETY: the test's stack stands stopped; no view of the
+                    // record outlives the crossing step that takes it.
+                    unsafe { StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0) }
+                },
                 steps: Vec::new(),
             };
             let reply = serve_fork_stock_crossing(&mut carrier).unwrap();
@@ -231,7 +235,11 @@ fn unauthenticated_crossing_refuses_every_route_stale_with_no_custody_step() {
 
         write(pending);
         let mut carrier = Recorder {
-            stopped: StoppedForkCrossing::new(region, cpu, address, u64::from(CPU), TTBR0),
+            stopped: {
+                // SAFETY: the test's stack stands stopped; no view of the
+                // record outlives the crossing step that takes it.
+                unsafe { StoppedForkCrossing::new(region, cpu, address, u64::from(CPU), TTBR0) }
+            },
             steps: Vec::new(),
         };
         let reply = serve_fork_stock_crossing(&mut carrier).unwrap();
@@ -277,7 +285,11 @@ fn crossing_reads_only_its_own_cpu_stack() {
         ),
     ] {
         let mut carrier = Recorder {
-            stopped: StoppedForkCrossing::new(region, cpu, address, u64::from(CPU), 0),
+            stopped: {
+                // SAFETY: the test's stack stands stopped; no view of the
+                // record outlives the crossing step that takes it.
+                unsafe { StoppedForkCrossing::new(region, cpu, address, u64::from(CPU), 0) }
+            },
             steps: Vec::new(),
         };
         assert!(carrier.stopped.exchange().is_none(), "{why}");

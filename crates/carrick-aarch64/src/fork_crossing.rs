@@ -84,25 +84,6 @@ pub fn fork_custody_in_retained_region(offset: usize, bytes: usize) -> bool {
             .is_some_and(|end| end <= carrick_el1_abi::EL1_REGION_SIZE as usize)
 }
 
-/// Name a fork-stock refusal on the `el1-native-fork-stock-refusal` probe:
-/// the record's own request beside the authenticated execution, if any.
-pub fn report_fork_stock_refusal(
-    request: Option<(
-        carrick_core_abi::ExecutionBinding,
-        carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
-    )>,
-    execution: Option<GrantExecution>,
-    reason: &str,
-) {
-    carrick_observability::probes::el1_native_fork_stock_refusal(
-        reason,
-        &format!("{:?}", request.map(|r| r.0)),
-        &format!("{:?}", execution.map(|e| e.binding)),
-        &format!("{:?}", request.map(|r| r.1)),
-        &format!("{:?}", execution.map(|e| e.context)),
-    );
-}
-
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
 /// of words every bit pattern of which is valid, so a view of guest bytes
 /// as one is sound. Sealed: no other type is read off a stopped stack here.
@@ -147,7 +128,49 @@ impl<'a> StoppedForkCrossing<'a> {
     /// The crossing `cpu` trapped with: the record at `address`, the CPU
     /// the guest named in its request (`requested_cpu`), and the CPU's
     /// `TTBR0`.
-    pub fn new(
+    ///
+    /// Safe code cannot build one, so it cannot hold two crossings over one
+    /// record and alias their views:
+    ///
+    /// ```compile_fail,E0133
+    /// use carrick_aarch64::fork_crossing::StoppedForkCrossing;
+    /// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+    /// fn forge<'a>(
+    ///     region: RetainedAbiRegion<'a>,
+    ///     cpu: carrick_guest_arch::CpuId,
+    ///     address: carrick_guest_arch::KernelVa,
+    /// ) -> StoppedForkCrossing<'a> {
+    ///     StoppedForkCrossing::new(region, cpu, address, u64::from(cpu.raw()), 0)
+    /// }
+    /// ```
+    ///
+    /// Nor can it take the region back out of a crossing to read the record
+    /// beside a live view:
+    ///
+    /// ```compile_fail,E0599
+    /// fn leak(crossing: &carrick_aarch64::fork_crossing::StoppedForkCrossing<'_>) {
+    ///     let _ = crossing.region();
+    /// }
+    /// ```
+    ///
+    /// One crossing holds at most one live view of its record:
+    ///
+    /// ```compile_fail,E0499
+    /// fn alias(crossing: &mut carrick_aarch64::fork_crossing::StoppedForkCrossing<'_>) {
+    ///     let exchange = crossing.exchange();
+    ///     let settlement = crossing.settlement();
+    ///     drop((exchange, settlement));
+    /// }
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// `cpu` is synchronously stopped in this crossing for as long as the
+    /// crossing lives, and `region` is the retained EL1 region its stack
+    /// lies in. No other access to the wire record at `address` on `cpu`'s
+    /// stack (another crossing, a stopped-stack reader, the guest) may
+    /// overlap a view this crossing returns.
+    pub unsafe fn new(
         region: RetainedAbiRegion<'a>,
         cpu: carrick_guest_arch::CpuId,
         address: carrick_guest_arch::KernelVa,
@@ -161,11 +184,6 @@ impl<'a> StoppedForkCrossing<'a> {
             requested_cpu,
             ttbr0,
         }
-    }
-
-    /// The retained ABI region the crossing reads.
-    pub fn region(&self) -> RetainedAbiRegion<'a> {
-        self.region
     }
 
     /// The stopped CPU.
@@ -198,9 +216,9 @@ impl<'a> StoppedForkCrossing<'a> {
     /// the stopped CPU's stack for the synchronous crossing.
     fn record<T: CrossingRecord>(&mut self) -> Option<&mut T> {
         let pointer = abi_stack_ptr::<T>(self.region, self.cpu, self.address)?;
-        // SAFETY: the synchronous crossing exclusively retains this complete
-        // aligned wire record on the stopped CPU's stack; `T` is a sealed
-        // all-words wire record, and `&mut self` keeps this the only view.
+        // SAFETY: `new`'s contract keeps `cpu` stopped and every other access
+        // to this record off it while a view lives; `T` is a sealed all-words
+        // wire record, and `&mut self` keeps this the crossing's only view.
         Some(unsafe { &mut *pointer })
     }
 
@@ -234,7 +252,7 @@ impl<'a> StoppedForkCrossing<'a> {
                 let Some(exchange) = self.exchange() else {
                     return ForkStockReply::INVALID;
                 };
-                report_fork_stock_refusal(
+                carrick_hal::fork_stock::crossing::report_fork_stock_refusal(
                     exchange.request().map(|r| (r.binding, r.context)),
                     None,
                     "NoLiveExecution",
@@ -252,7 +270,11 @@ impl<'a> StoppedForkCrossing<'a> {
                     return ForkStockReply::INVALID;
                 };
                 if route == ForkStockRoute::Reserve {
-                    report_fork_stock_refusal(None, None, "Reserve: NoLiveExecution");
+                    carrick_hal::fork_stock::crossing::report_fork_stock_refusal(
+                        None,
+                        None,
+                        "Reserve: NoLiveExecution",
+                    );
                 }
                 settlement.refuse(ForkStockRefusal::Stale);
             }
