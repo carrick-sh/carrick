@@ -413,6 +413,16 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
         stopped: S::IdleStopped,
     ) -> Result<IdleStop, TrapError>;
 
+    /// The run's terminal for the in-ring owner's root exit `status`, the
+    /// ring's own verdict, lowered unchanged into this ISA's result domain
+    /// after `exits` guest exits. A status the domain cannot carry is the
+    /// ISA's typed run failure or an error, never a different status.
+    fn root_exit_terminal(
+        &self,
+        status: carrick_sched_core::process::TerminationStatus,
+        exits: usize,
+    ) -> Result<Self::RunExit, TrapError>;
+
     /// Move the seat's custody of the loaded task from an exec `predecessor`
     /// to its `successor`. Both move, or neither does. Which loaded tasks may
     /// exec is the ISA's rule: x86 CPL0 retargets only the run root.

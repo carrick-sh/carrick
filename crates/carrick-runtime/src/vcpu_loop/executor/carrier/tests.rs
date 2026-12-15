@@ -429,7 +429,8 @@ struct ProbeService;
 
 impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     type Shared = ();
-    type RunExit = ();
+    /// The ring's status the lane published, unchanged.
+    type RunExit = carrick_sched_core::process::TerminationStatus;
     type Ingress = ();
 
     fn create((): &()) -> Self {
@@ -503,6 +504,13 @@ impl IsaExitService<ProbeSeat, ProbeBinding> for ProbeService {
     ) -> Result<(), TrapError> {
         no_guest()
     }
+    fn root_exit_terminal(
+        &self,
+        status: carrick_sched_core::process::TerminationStatus,
+        _: usize,
+    ) -> Result<carrick_sched_core::process::TerminationStatus, TrapError> {
+        Ok(status)
+    }
 }
 
 struct Probe {
@@ -512,7 +520,7 @@ struct Probe {
     lease: ThreadExecutionLease,
     log: Log,
     /// Keeps the run's completion channel open for the executor's drop.
-    _completed: mpsc::Receiver<Result<(), String>>,
+    _completed: mpsc::Receiver<Result<carrick_sched_core::process::TerminationStatus, String>>,
 }
 
 fn probe(pid: i32) -> Probe {
@@ -558,7 +566,7 @@ fn executor_on(
     idle: Option<ProbeIdle>,
 ) -> (
     CarrierExecutor<ProbeSeat, ProbeBinding>,
-    mpsc::Receiver<Result<(), String>>,
+    mpsc::Receiver<Result<carrick_sched_core::process::TerminationStatus, String>>,
 ) {
     let (completed, receiver) = mpsc::channel();
     let executor = CarrierExecutor {
@@ -949,13 +957,21 @@ fn zone_seat_idle_service_is_finished_by_the_pool_with_the_schedulers_kernel() {
     scheduler.unregister_executor(&registration).unwrap();
 }
 
-/// A root exit that crosses on the idle zone seat reaches the pool, which
-/// hands the terminal to the exact exiting thread and keeps serving. A vfork
-/// child that shares the exiting MM is a second live process: it is not
-/// woken and owes no terminal.
+/// #4123 (P1 of #4114): a root exit that crosses on the idle zone seat is
+/// the ring's verdict, and the carrier lane applies it as the run's terminal.
+/// No host thread owns it: each crossing below names an exiting member, in
+/// turn, that is the host leader itself, a ring-owned birth beside the parked
+/// host leader (no host thread), and a member of a process with no host
+/// member left. Every one publishes the ring's exact status once, keeps the
+/// executor serving, settles the slot, and wakes and owes nothing to a host
+/// thread, the parked leader and a vfork child sharing the MM included. On
+/// #4118's head a ring-owned member's crossing killed the executor
+/// (`OwnerGone`).
 #[test]
-fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
+fn zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner() {
     use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
+    const MEMBER_TID: u64 = 23_610;
+    const MEMBER_SERIAL: u64 = 0x77;
     test_zone!(zone, slot);
     let (kernel, root) = bootstrap(23_594);
     root.thread().set_affinity(CpuAffinity::all(1));
@@ -974,66 +990,104 @@ fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
     scheduler
         .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
         .unwrap();
-    // EL1 installed the exiting space on the idle vCPU, then crossed.
-    zone.occupancy
-        .install(
-            carrick_sched_core::ExecutionSlot::zone(slot),
+    let mm = root.shared().mm().id().entry_key();
+    let ring_member = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(MEMBER_TID),
+        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+        mm,
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(MEMBER_SERIAL),
+    };
+    // A process with no host member at all: its MM and member name nothing
+    // in the host registry (its host leader retired before the last member
+    // took the exit).
+    let hostless = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(MEMBER_TID + 1),
+        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+        mm: carrick_core_abi::EntryMmKey::from_raw(mm.raw() + 0x40),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(MEMBER_SERIAL + 1),
+    };
+    let crossings = [
+        // The leader's own crossing first: a lane that also handed it to the
+        // pool would wake the leader and owe it the terminal.
+        (
+            exit_binding(&root),
             root.shared().mm().id().address_space(),
-        )
-        .unwrap();
-    let status = carrick_sched_core::process::TerminationStatus::signaled(11, true);
-    let log = Log::default();
-    let (mut executor, _completed) = executor_on(
-        Arc::clone(&scheduler),
-        &log,
-        Some(slot),
-        Some(ProbeIdle::RootExit(status, exit_binding(&root))),
-    );
-    crate::host_globals_tests::with_test_zone(zone, || {
-        let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
-        assert!(
-            matches!(next, Ok(None)),
-            "the idle executor survives the crossing and keeps serving: {:?}",
-            next.as_ref().err().map(|_| "fatal")
-        );
-        assert!(
-            matches!(
-                root.thread().execution_state(),
-                ThreadExecutionState::Runnable { .. }
+            carrick_sched_core::process::TerminationStatus::signaled(11, true),
+        ),
+        (
+            ring_member,
+            root.shared().mm().id().address_space(),
+            carrick_sched_core::process::TerminationStatus::exited(61),
+        ),
+        (
+            hostless,
+            carrick_sched_core::AddressSpaceKey::new(
+                std::num::NonZeroU64::new(hostless.mm.raw()).unwrap(),
             ),
-            "the exiting thread is woken to take its terminal"
-        );
-        assert!(
-            matches!(
-                child.thread().execution_state(),
-                ThreadExecutionState::Blocked { .. }
-            ),
-            "the vfork child sharing the MM is not woken"
-        );
+            carrick_sched_core::process::TerminationStatus::signaled(9, false),
+        ),
+    ];
+    for (binding, space, status) in crossings {
         assert_eq!(
-            zone.installed_space(slot),
-            0,
-            "the crossing's slot no longer names the exiting space"
+            ThreadKey::from_execution_binding(binding)
+                .is_some_and(|key| { key == root.thread().key() || key == child.thread().key() }),
+            binding == exit_binding(&root),
+            "only the leader's crossing names a host thread"
         );
-    });
-    let (root_key, child_key) = (root.thread().key(), child.thread().key());
-    assert_eq!(
-        root.task().take_native_root_exit_for(child_key),
-        None,
-        "only the exact exiting thread takes the terminal"
-    );
-    assert_eq!(child.task().take_native_root_exit_for(child_key), None);
-    assert_eq!(
-        root.task().take_native_root_exit_for(root_key),
-        Some(status),
-        "the exiting thread's task carries the crossing's status"
-    );
-    assert_eq!(
-        root.task().take_native_root_exit_for(root_key),
-        None,
-        "the process crosses its terminal once"
-    );
-    executor.destroy().unwrap();
+        // EL1 installed the exiting space on the idle vCPU, then crossed.
+        zone.occupancy
+            .install(carrick_sched_core::ExecutionSlot::zone(slot), space)
+            .unwrap();
+        let log = Log::default();
+        let (mut executor, completed) = executor_on(
+            Arc::clone(&scheduler),
+            &log,
+            Some(slot),
+            Some(ProbeIdle::RootExit(status, binding)),
+        );
+        crate::host_globals_tests::with_test_zone(zone, || {
+            let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
+            assert!(
+                matches!(next, Ok(None)),
+                "the idle executor survives the crossing and keeps serving: {:?}",
+                next.as_ref().err().map(|_| "fatal")
+            );
+            assert_eq!(
+                zone.installed_space(slot),
+                0,
+                "the crossing's slot no longer names the exiting space"
+            );
+        });
+        assert_eq!(
+            completed.try_recv(),
+            Ok(Ok(status)),
+            "the lane publishes the ring's exact status as the run's terminal"
+        );
+        assert!(
+            completed.try_recv().is_err(),
+            "the run's terminal is published once"
+        );
+        for (context, what) in [
+            (&root, "the parked host leader"),
+            (&child, "the vfork child"),
+        ] {
+            assert!(
+                matches!(
+                    context.thread().execution_state(),
+                    ThreadExecutionState::Blocked { .. }
+                ),
+                "{what} is not woken to own the terminal"
+            );
+            assert_eq!(
+                context
+                    .task()
+                    .take_native_root_exit_for(context.thread().key()),
+                None,
+                "{what} is owed no terminal"
+            );
+        }
+        executor.destroy().unwrap();
+    }
 }
 
 /// With the EL1 zone disabled (`el1_zone::zone() == None`), a zone seat does
@@ -1940,6 +1994,13 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
             _: &mut RetrySeat,
             _: &Arc<RetryBinding>,
             _: &Arc<RetryBinding>,
+        ) -> Result<(), TrapError> {
+            no_guest()
+        }
+        fn root_exit_terminal(
+            &self,
+            _: carrick_sched_core::process::TerminationStatus,
+            _: usize,
         ) -> Result<(), TrapError> {
             no_guest()
         }
