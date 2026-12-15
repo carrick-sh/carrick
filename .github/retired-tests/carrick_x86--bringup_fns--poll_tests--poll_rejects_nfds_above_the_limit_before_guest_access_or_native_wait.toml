@@ -1,0 +1,3 @@
+test = "carrick_x86::bringup_fns::poll_tests::poll_rejects_nfds_above_the_limit_before_guest_access_or_native_wait"
+reason = "#4085: deleted with its subject. carrick_x86::bringup_fns::run_elf_service_loop (and its private sys_poll helper) had zero remaining callers after retiring the KVM x86 (#4077), bhyve, and NVMM standalone run-elf bypass entries (executor-census service_loop_entry x86_shared 1 -> 0). Product x86 poll(2) runs through the shared kernel dispatcher (CARRICK_PRIVATE_X86_POLL in carrick-kernel/src/dispatch/net.rs)."
+pr = 4146

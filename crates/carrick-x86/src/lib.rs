@@ -4,16 +4,16 @@
 //! BELOW the per-VMM backend crates (`carrick-vmm-bhyve`, `carrick-vmm-kvm`'s KVM
 //! lane, `carrick-vmm-nvmm`). Its job is to own — ONCE — everything the x86 VMM
 //! backends currently re-implement by copy: the trap loop, the register walk,
-//! the long-mode bring-up, the snapshot/restore triple, and the run-elf service
-//! loop, all parameterized over the thin [`X86Vmm`] + [`X86Vcpu`] trait pair.
+//! the long-mode bring-up, and the snapshot/restore triple, all parameterized
+//! over the thin [`X86Vmm`] + [`X86Vcpu`] trait pair.
 //!
 //! ## Status
 //!
 //! This is no longer a compile-only scaffold. The shared [`X86EngineCore`] and
 //! bring-up helpers are consumed by the x86_64 KVM, bhyve, and NVMM backend
 //! lanes. Backend crates still own the raw VMM operations and host glue, but
-//! the long-mode setup, register/snapshot model, fault tables, and service loop
-//! live here so those lanes do not reimplement the same x86 mechanics by copy.
+//! the long-mode setup, register/snapshot model, and fault tables live here so
+//! those lanes do not reimplement the same x86 mechanics by copy.
 
 pub mod arch_context;
 pub mod bringup;
@@ -35,9 +35,9 @@ pub use cpuid::{
 
 pub use bringup::{MsrInitBlob, fp_stub_bytes, msr_init_blob, run_fp_stub};
 pub use bringup_fns::{
-    BringupLayout, LongModeSegmentState, X86VcpuSnapshot, build_pml4, load_x86_elf_image,
-    long_mode_segment_state, plan_windows, program_longmode_entry, program_user_segments, restore,
-    run_elf_service_loop, seed_entry, snapshot, write_bringup_images,
+    BringupLayout, LongModeSegmentState, X86VcpuSnapshot, build_pml4, long_mode_segment_state,
+    plan_windows, program_longmode_entry, program_user_segments, restore, seed_entry, snapshot,
+    write_bringup_images,
 };
 pub use engine::X86EngineCore;
 pub use fault::{
