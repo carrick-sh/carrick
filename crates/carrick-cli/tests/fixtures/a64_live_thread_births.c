@@ -62,7 +62,9 @@ static __attribute__((noreturn)) void exit_thread(int code) {
     __builtin_unreachable();
 }
 
+#ifndef LEAVES
 #define LEAVES 24
+#endif
 
 static unsigned char leaf_stacks[LEAVES][4096] __attribute__((aligned(16)));
 /* Initialized, so the RW segment carries .data and its file offset stays
