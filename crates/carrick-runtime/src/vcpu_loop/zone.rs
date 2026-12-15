@@ -1739,17 +1739,14 @@ where
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             RuntimeError::Configuration("EL1 zone resume without zone tables".to_owned())
         })?;
-        let (x0, disposition) = match executor::carrier::aarch64::zone_wait_ending(
+        let disposition = match executor::carrier::aarch64::zone_wait_ending(
             zone,
             record,
             executor::carrier::aarch64::ZoneWaitResume::Active,
         )
         .map_err(|error| RuntimeError::Configuration(format!("EL1 {error}")))?
         {
-            executor::carrier::aarch64::ZoneWaitEnding::Finished {
-                ending,
-                disposition,
-            } => (ending, disposition),
+            executor::carrier::aarch64::ZoneWaitEnding::Finished { disposition } => disposition,
             executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired { .. } => {
                 return Err(RuntimeError::Configuration(
                     "active EL1 zone wait resume returned TerminalRetired".to_owned(),
@@ -1815,16 +1812,6 @@ where
                 return Ok(executor::ExecutorExit::Syscall);
             }
         };
-        // The wait's ending is the call's return (one rule with the soft A64
-        // seat and a born thread's first entry, #4099): a record saved at
-        // its `SVC` replays it with its original `x0`.
-        if let executor::carrier::aarch64::SyscallEnding::Return(value) = x0 {
-            engine
-                .set_reg(carrick_hal::Reg::X(0), value as u64)
-                .map_err(|error| {
-                    RuntimeError::Configuration(format!("EL1 zone resume x0: {error}"))
-                })?;
-        }
         zone.free_record(record.id);
         self.state.service_kernel_context = Some(context.retain_exact());
         if matches!(

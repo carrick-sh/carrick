@@ -1760,10 +1760,11 @@ fn adopt_born_record(
             "host-owned birth has no host thread key: record={record:?}"
         )));
     };
-    // The stopped executor owns this Host handback or claimed service head.
-    // A birth EL1 ran in the ring and parked in a wait starts with that
-    // call ended, never from its saved arguments (#4099).
-    let frame = carrier::aarch64::FirstEntryContext::of_record(live);
+    // The stopped executor owns this record's first-entry activation. A
+    // birth EL1 ran in the ring and parked in a wait starts with that call
+    // ended, never from its saved arguments (#4099).
+    let frame = carrier::aarch64::FirstEntryContext::of_activation(zone, &custody)
+        .map_err(NextError::Fatal)?;
     let mut custody = Some(custody);
     let mut retire = || {
         let custody = custody

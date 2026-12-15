@@ -212,6 +212,13 @@ pub(crate) fn materialize_zone_at(
     // SAFETY: the host owns the record (checked above); its context is
     // frozen until the loader frees it.
     let parked = unsafe { *rec.ctx_mut() };
+    // How the call it parked in ended, decided once from the record (#4099):
+    // every ARM carrier that loads a zone-parked task resumes it with that
+    // ending in `x0`.
+    let ending = crate::vcpu_loop::executor::carrier::aarch64::SyscallEnding::of_parked(
+        rec, &parked, record,
+    )
+    .map_err(TrapError::Hypervisor)?;
     let disposition = rec.resume_disposition();
     let ctx = parked.host_resume(disposition).ok_or_else(|| {
         TrapError::Hypervisor(format!(
@@ -223,6 +230,7 @@ pub(crate) fn materialize_zone_at(
     })?;
     let mut state = (**base).clone();
     state.gprs = ctx.x;
+    ending.apply(&mut state.gprs[0]);
     // Zone settlement retained this job's translation state through its
     // stage-1 lease, even if EL1 switched to another task or the idle root.
     // The record owns the EL0 registers, not a hardware TTBR: scheduler-only
@@ -484,6 +492,235 @@ mod tests {
         (zone, retired.unwrap())
     }
 
+    /// How a plain zone wait's record comes back to the host in
+    /// [`materialized_after`].
+    #[derive(Clone, Copy, Debug)]
+    enum PlainWaitEnd {
+        /// A futex wake takes it (`Woken`, the waiter's index).
+        Wake,
+        /// The host claims it for this kind.
+        Claim(carrick_el1_abi::Handback),
+        /// EL1 preempted it at an arbitrary instruction (no call in flight)
+        /// and queued it `Resumed`; the host claims it for a control action.
+        Preempted,
+    }
+
+    const PLAIN_WAIT_GATE: u64 = 0x0000_7f5a_0042_4000;
+    const PLAIN_WAIT_INDEX: u32 = 5;
+    const PLAIN_WAIT_LIVE_X0: u64 = 0x8000_dead_beef_cafe;
+
+    /// #4099: a thread parked in a plain futex wait on the ring (its record
+    /// saved at `position`, after or at its `SVC`, `x0` the futex word) comes
+    /// back to the host by `end`, and the zone materializer every ARM carrier
+    /// loads it through (`materialize_zone_at`, the HVF job's and the soft A64
+    /// seat's one path) builds its registers. Returns its (pc, x0).
+    fn materialized_after(
+        position: carrick_sched_core::SavedSyscallPc,
+        owner: bool,
+        end: PlainWaitEnd,
+    ) -> (u64, u64) {
+        materialized_at_word(
+            carrick_guest_arch::SavedSyscallPcWord::new(position),
+            owner,
+            end,
+        )
+        .unwrap_or_else(|error| panic!("{end:?}: materialize: {error}"))
+    }
+
+    /// [`materialized_after`] with the position word saved verbatim.
+    fn materialized_at_word(
+        position: carrick_guest_arch::SavedSyscallPcWord,
+        owner: bool,
+        end: PlainWaitEnd,
+    ) -> Result<(u64, u64), TrapError> {
+        use carrick_kernel::el1_zone::HostLockWait;
+        let zone = zone();
+        let mm = 1;
+        let id = zone
+            .alloc_record(ThreadIdentity {
+                tid: 103,
+                serial: 103,
+                mm,
+                file_table: 1,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let complete = |owned: OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| {
+            carrick_sched_core::LockWait::complete_object_wake(&HostLockWait, owned.zone(), owned)
+        };
+        // SAFETY: the record is unpublished; this party owns its context.
+        unsafe {
+            let rec = zone.record(id);
+            if owner {
+                rec.publish_owner_continuation(
+                    carrick_sched_core::object_wait::OwnerEntry::Syscall,
+                );
+            }
+            let ctx = rec.ctx_mut();
+            ctx.native.pstate = 0;
+            ctx.native.x[8] = 98;
+            ctx.native.x[1] = 128;
+            match end {
+                PlainWaitEnd::Preempted => {
+                    ctx.replace_saved_pc_word(0x400500, position);
+                    ctx.native.x[0] = PLAIN_WAIT_LIVE_X0;
+                }
+                _ => {
+                    ctx.replace_saved_pc_word(0x4001fc, position);
+                    ctx.native.x[0] = PLAIN_WAIT_GATE;
+                }
+            }
+        }
+        if let PlainWaitEnd::Preempted = end {
+            assert!(matches!(
+                zone.requeue_preempted(carrick_sched_core::SlotId::new(0), id, &passes),
+                carrick_sched_core::Requeue::Queued { .. }
+            ));
+            assert_eq!(
+                zone.claim_for_host(
+                    record,
+                    None,
+                    carrick_el1_abi::Handback::Control,
+                    &HostLockWait,
+                    &complete,
+                    &passes,
+                ),
+                carrick_el1_abi::HostClaim::Claimed
+            );
+        } else {
+            let seq = {
+                let guard = zone.futex_bucket(mm, PLAIN_WAIT_GATE);
+                let seq = zone.next_seq(id);
+                zone.enqueue(
+                    &guard,
+                    id,
+                    seq,
+                    mm,
+                    PLAIN_WAIT_GATE,
+                    u32::MAX,
+                    PLAIN_WAIT_INDEX,
+                )
+                .unwrap();
+                zone.publish_park(id, seq);
+                seq
+            };
+            match end {
+                PlainWaitEnd::Wake => {
+                    let guard = zone.futex_bucket(mm, PLAIN_WAIT_GATE);
+                    let mut woken = [carrick_sched_core::WakeRecord::Empty];
+                    assert_eq!(
+                        zone.wake(&guard, mm, PLAIN_WAIT_GATE, u32::MAX, 1, &mut woken),
+                        1
+                    );
+                    drop(guard);
+                    let [mut woken] = woken;
+                    assert_eq!(woken.take_ready(&HostLockWait, &complete), Some(record));
+                }
+                PlainWaitEnd::Claim(kind) => assert_eq!(
+                    zone.claim_for_host(record, Some(seq), kind, &HostLockWait, &complete, &passes),
+                    carrick_el1_abi::HostClaim::Claimed
+                ),
+                PlainWaitEnd::Preempted => unreachable!(),
+            }
+        }
+        assert!(
+            matches!(zone.record(id).claim(), carrick_el1_abi::Claim::Host { .. }),
+            "{end:?}: the host owns the record: {:?}",
+            zone.record(id).claim()
+        );
+        let restored = materialize_zone_in(
+            &zone,
+            &pending_read(),
+            record,
+            ZoneResumeOrigin::GuestRecord,
+        )?;
+        let GuestCpuState::Aarch64V1(cpu) = restored else {
+            panic!("AArch64 restore");
+        };
+        Ok((cpu.pc, cpu.gprs[0]))
+    }
+
+    /// #4099: a record saved with a corrupt syscall position is refused, the
+    /// way EL1's switch-in refuses it: its call's ending is never guessed as
+    /// if it were saved after its `SVC`.
+    #[test]
+    fn a_materialized_wait_refuses_a_corrupt_saved_position() {
+        let corrupt = carrick_guest_arch::SavedSyscallPcWord::from_stored(0x00de_ad00);
+        assert_eq!(corrupt.get(), None, "the fixture word is corrupt");
+        let refused = materialized_at_word(corrupt, false, PlainWaitEnd::Wake)
+            .expect_err("a corrupt saved position is refused");
+        assert!(
+            refused.to_string().contains("corrupt syscall position"),
+            "{refused}"
+        );
+    }
+
+    /// #4099: a finished plain wait resumes with its call's ending in `x0`
+    /// on every ARM carrier: the wake's waiter index, `-ETIMEDOUT`, `-EINTR`
+    /// or a control action's spurious `0`, never the futex word's address.
+    #[test]
+    fn a_materialized_plain_wait_resumes_with_its_calls_ending() {
+        use carrick_el1_abi::Handback;
+        use carrick_sched_core::SavedSyscallPc::AfterSyscall;
+        for (end, value) in [
+            (PlainWaitEnd::Wake, u64::from(PLAIN_WAIT_INDEX)),
+            (
+                PlainWaitEnd::Claim(Handback::Timeout),
+                carrick_abi::LINUX_ETIMEDOUT.guest_retval() as u64,
+            ),
+            (
+                PlainWaitEnd::Claim(Handback::Signal),
+                carrick_abi::LINUX_EINTR.guest_retval() as u64,
+            ),
+            (PlainWaitEnd::Claim(Handback::Control), 0),
+        ] {
+            assert_eq!(
+                materialized_after(AfterSyscall, false, end),
+                (0x4001fc, value),
+                "{end:?}"
+            );
+        }
+    }
+
+    /// #4099: a wait saved at its `SVC` replays the call with its original
+    /// `x0`, and a thread EL1 preempted at an arbitrary instruction keeps its
+    /// live `x0`: neither is a call's ending.
+    #[test]
+    fn a_materialized_replay_or_preempted_thread_keeps_its_x0() {
+        use carrick_sched_core::SavedSyscallPc::{AfterSyscall, AtSyscall};
+        assert_eq!(
+            materialized_after(AtSyscall, false, PlainWaitEnd::Wake),
+            (0x4001fc, PLAIN_WAIT_GATE),
+            "a wait saved at its SVC replays with its original x0"
+        );
+        assert_eq!(
+            materialized_after(AfterSyscall, false, PlainWaitEnd::Preempted),
+            (0x400500, PLAIN_WAIT_LIVE_X0),
+            "a preempted thread keeps its live x0"
+        );
+    }
+
+    /// #4099: a wait an owner continuation finishes keeps its original `x0`:
+    /// the owner, not the wake, ends the call.
+    #[test]
+    fn a_materialized_owner_continuation_keeps_its_x0() {
+        let (_, x0) = materialized_after(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+            true,
+            PlainWaitEnd::Wake,
+        );
+        assert_eq!(x0, PLAIN_WAIT_GATE);
+    }
+
     #[test]
     fn recycled_owner_wait_record_restores_one_root_to_both_halves() {
         let (zone, retired) = exercise_zone_wakes(true);
@@ -575,7 +812,11 @@ mod tests {
             (cpu.trap_pc, cpu.trap_pstate),
             (ctx.native.pc, ctx.native.pstate)
         );
-        assert_eq!(cpu.gprs, ctx.native.x);
+        // The woken futex call returns its wake's result (0) in `x0`; every
+        // other register is the saved caller's (#4099).
+        let mut returned = ctx.native.x;
+        returned[0] = 0;
+        assert_eq!(cpu.gprs, returned);
         assert_eq!(
             cpu.ttbr0, 0x4000,
             "resume the parked caller's published root"
