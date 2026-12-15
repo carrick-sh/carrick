@@ -217,7 +217,7 @@ pub(crate) struct ThreadedLoopCompletion {
 /// The ONE threaded vCPU run loop, parameterized over the host seam
 /// [`HostBackend`]: builds the shared scaffold + the host's trait objects,
 /// installs the kick handler / pump via the coordinator, wires timer
-/// delivery, and drives the generic `vcpu_loop::run_vcpu_until_exit`. Logical
+/// delivery, and launches `vcpu_loop::launch_persistent_hvpatch_job`. Logical
 /// process fork (`DispatchOutcome::Fork`, no host process), sibling-vCPU
 /// thread clone, and the private/shared futex paths all flow through it.
 pub(crate) fn run_threaded_loop<E, H>(
