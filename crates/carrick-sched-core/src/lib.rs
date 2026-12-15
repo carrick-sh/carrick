@@ -7540,6 +7540,30 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             .or_else(|| self.steal(slot, passes))
     }
 
+    /// The threads waiting on the zone run queues of the slots bound to guest
+    /// CPU `cpu` (#4125). The zone queue is the authoritative run queue of a
+    /// thread the guest schedules, so the host's fairness decision for the
+    /// thread a host executor runs on `cpu` reads that contention here;
+    /// nothing mirrors it host side. Scans only the non-empty queues.
+    pub fn queued_on_cpu(&self, cpu: u32) -> usize {
+        let mut queued = 0;
+        for (word_index, word) in self.queued_map.iter().enumerate() {
+            let mut bits = word.load(Ordering::Acquire);
+            while bits != 0 {
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let Some(slot) = SlotId::from_index(word_index * 64 + bit) else {
+                    continue;
+                };
+                let slot = self.slot(slot);
+                if slot.bound_cpu() == Some(cpu) {
+                    queued += slot.queued();
+                }
+            }
+        }
+        queued
+    }
+
     /// EL1 on idle `thief`: take a queued thread it may run from another
     /// slot's run queue (never a home record, which must run on its home) and
     /// switch it in. Takes the victim's lock only (never two slot locks).
