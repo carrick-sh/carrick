@@ -952,8 +952,12 @@ fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_fo
         host_backing: None,
         fork_sequence: None,
     };
+    assert!(
+        slot_ref.publish_prepared_fault_selection(reply_gen.get(), window),
+        "publish prepared fault selection into PortalGrantSlot"
+    );
     let txn = carrier.stock.with_owner_mut(|owner| {
-        owner
+        let txn = owner
             .stage_native_prepared_reply(
                 &mut NoTableLedger,
                 child_owner,
@@ -962,7 +966,12 @@ fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_fo
                 window,
             )
             .expect("stage prepared reply")
-            .expect("inherited frame produced a descriptor txn")
+            .expect("inherited frame produced a descriptor txn");
+        assert!(
+            owner.offer_native_backing_reply(child_owner, child_root, slot_ref, &txn),
+            "offer staged backing reply into PortalGrantSlot"
+        );
+        txn
     });
     assert_eq!(txn.id.generation, reply_gen);
 
@@ -1020,8 +1029,36 @@ fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_fo
     );
     assert_eq!(out.take(foreign_owner, reply_gen, slot_kva), Some(Err(())));
 
-    // Positive row: exact owner + generation + slot settles cleanly (withdrawing
-    // the unclaimed prepared reply) and answers SUCCESS.
+    // Negative row 3: stopped CPU's root_generation (test_lane::ROOT_GENERATION = 77)
+    // does not match child_owner.incarnation() (1) -> refused DENIED.
+    let mut mismatch_lane = NativeDescriptorSettlement::EMPTY;
+    mismatch_lane
+        .initialize(child_owner, reply_gen, slot_kva)
+        .unwrap();
+    let (word, mut out) = cross_child(&mut carrier, mismatch_lane);
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "mismatched lane root_generation must be refused DENIED"
+    );
+    assert_eq!(out.take(child_owner, reply_gen, slot_kva), Some(Err(())));
+
+    // Publish the child's admitted incarnation as CPU 0's root_generation.
+    // SAFETY: CPU 0's CurrentTask record inside the mapped EL1 region.
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+        child_owner.incarnation(),
+    ));
+
+    // Positive row: exact owner + generation + lane incarnation + slot settles
+    // cleanly (withdrawing the unclaimed prepared reply) and answers SUCCESS.
     let mut good = NativeDescriptorSettlement::EMPTY;
     good.initialize(child_owner, reply_gen, slot_kva).unwrap();
     let (word, mut out) = cross_child(&mut carrier, good);
@@ -1031,7 +1068,7 @@ fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_fo
     );
     assert_eq!(out.take(child_owner, reply_gen, slot_kva), Some(Ok(())));
 
-    // Negative row 3: replaying the spent settlement is refused DENIED.
+    // Negative row 4: replaying the spent settlement is refused DENIED.
     let mut replay = NativeDescriptorSettlement::EMPTY;
     replay.initialize(child_owner, reply_gen, slot_kva).unwrap();
     let (word, mut out) = cross_child(&mut carrier, replay);

@@ -141,10 +141,47 @@ unsafe impl OwnerForkMappingView for SoftWindowView {
     fn mark_icache_dirty(&self, _offset: usize, _len: usize) {}
 }
 
-/// The soft carrier never has a native-frame owner to upgrade: its frames
-/// live in its windows.
+/// One backing window supplied to a soft native child (anonymous/COW fault or
+/// native exec). Retiring it checks both the exact window and its extent token
+/// so a stale owner never touches a recycled window at the same IPA.
 #[derive(Debug)]
-pub(crate) enum SoftNativeOwner {}
+pub(crate) struct SoftNativeOwner {
+    window: GpaExtent,
+    extent_token: u64,
+}
+
+impl SoftNativeOwner {
+    #[allow(dead_code)]
+    pub(crate) fn new(window: GpaExtent, extent_token: u64) -> Self {
+        Self {
+            window,
+            extent_token,
+        }
+    }
+
+    /// Release an unused supplied backing window in `stage2`. Matches both
+    /// `window` and `extent_token` so a recycled successor at the same IPA is
+    /// never touched. Active pins defer unmap (`RetainUntilMmRetirement`).
+    pub(crate) fn release_unused_in(
+        &self,
+        stage2: &mut SoftStage2,
+    ) -> Result<carrick_hal::physical_grants::PhysicalGrantRelease, TrapError> {
+        let Some(live) = stage2.core.live_extent_at(self.window.ipa()) else {
+            return Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released);
+        };
+        if live.extent != self.window || live.id.token() != self.extent_token {
+            return Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released);
+        }
+        match stage2.retire_window(self.window)? {
+            super::WindowRetirement::Unmapped { .. } => {
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released)
+            }
+            super::WindowRetirement::Deferred => {
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement)
+            }
+        }
+    }
+}
 
 impl SoftStage2 {
     /// Pin `[ipa, ipa + len)` for a fork's custody, with a view of its bytes
@@ -446,9 +483,19 @@ impl ForkCustodySink<SoftChildPhysical> for &SoftCrossingStage2<'_> {
     }
 
     fn release(&mut self, retired: RetiredCustody<SoftChildPhysical>) {
-        retired
-            .into_custody()
-            .release(&SOFT_OWNER_FORK_SEAL, &mut **self.stage2.borrow_mut());
+        let mut stage2 = self.stage2.borrow_mut();
+        retired.into_custody().release_with_backings(
+            &SOFT_OWNER_FORK_SEAL,
+            &mut **stage2,
+            |stage2, backing| {
+                if let Err(error) = backing.release_unused_in(stage2) {
+                    soft_carrier_broken(format_args!(
+                        "soft fork custody failed to release supplied window {:?}: {error:?}",
+                        backing.window
+                    ));
+                }
+            },
+        );
     }
 }
 /// The neutral custody hands each pin it ends to the stage 2 its caller

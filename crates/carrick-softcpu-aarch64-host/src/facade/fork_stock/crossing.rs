@@ -14,21 +14,20 @@
 //!   mapped when the stock has none (HVF leases global-frame IPA);
 //! - soft keeps no separate table ledger ([`NoTableLedger`]).
 //!
-//! A settled loan publishes the parent's `PendingEdit` release through the
-//! shared ARM step ([`StoppedForkCrossing::publish_settled`]), and a loan
-//! while the stock holds a quarantined child reclaims through the shared
-//! ARM step ([`carrick_aarch64::fork_crossing::reclaim_fork_stock`]).
-//!
-//! Not yet served on soft, answered as an unrouted crossing with no custody
-//! step: the descriptor settlement. The carrier profile keeps
-//! `ProcessFork::Refused` until all fork crossings are live, so no guest
-//! reaches them.
+//! Every op-3 route is served on soft through the shared protocol and
+//! AArch64 crossing helpers: loan (including quarantine reclaim via
+//! [`carrick_aarch64::fork_crossing::reclaim_fork_stock`]), reserve,
+//! commit/abort (including parent `PendingEdit` release via
+//! [`StoppedForkCrossing::publish_settled`]), descriptor settlement (via
+//! [`carrick_aarch64::fork_crossing::serve_child_descriptor_settlement`]),
+//! and vfork lifecycle lend/return.
 
 use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{
     ForkStockReply, StoppedForkCrossing, reclaim_fork_stock, retain_custody_rows,
+    serve_child_descriptor_settlement,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
@@ -238,8 +237,24 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
         Ok(ForkStockReply::answered(accepted))
     }
 
-    fn descriptor(&mut self, _: GrantExecution) -> Result<ForkStockReply, TrapError> {
-        Ok(self.stopped.unrouted())
+    fn descriptor(&mut self, execution: GrantExecution) -> Result<ForkStockReply, TrapError> {
+        let region = self.region;
+        let aperture = self.aperture;
+        let stage2 = &self.stage2;
+        let Some(settlement) = self.stopped.descriptor_settlement() else {
+            return Ok(ForkStockReply::INVALID);
+        };
+        let mut state = self.stock.lock();
+        let accepted = serve_child_descriptor_settlement(
+            &mut state.owner,
+            &mut NoTableLedger,
+            region,
+            execution,
+            settlement,
+            |address, len, align| aperture.pin_range(address, len, align).ok(),
+            |backing| backing.release_unused_in(&mut stage2.stage2()),
+        )?;
+        Ok(ForkStockReply::answered(accepted))
     }
 
     fn reserve(&mut self, execution: GrantExecution) -> Result<ForkStockReply, TrapError> {

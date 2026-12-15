@@ -845,7 +845,7 @@ impl SoftAperture {
     /// Pin the live retained mapping covering guest range
     /// `address..address + len` with the required alignment, returning the
     /// pinned host pointer to `address` and its backing pin.
-    fn pin_range(
+    pub(crate) fn pin_range(
         &self,
         address: u64,
         len: usize,

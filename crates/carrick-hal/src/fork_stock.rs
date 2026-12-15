@@ -3203,6 +3203,31 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(Some(txn))
     }
 
+    /// Publish a staged backing-reply descriptor transaction into `reply`
+    /// under the child's sealed `ChildIncarnation` (zero `child_physical_mut`
+    /// side path). Returns `false` if the child is not live or no matching
+    /// staged reply exists.
+    pub fn offer_native_backing_reply(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        txn: &carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn,
+    ) -> bool
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        let Some(child) = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Live)
+        else {
+            return false;
+        };
+        self.child_custody_entry_mut(child, ChildCustodyAccess::Live)
+            .and_then(|row| {
+                crate::physical_grants::NativeSupplyCustody::supplied(&mut row.physical)
+            })
+            .is_some_and(|grants| grants.offer_backing_reply(reply, txn))
+    }
+
     /// Authenticate the stopped child execution against its committed
     /// `ChildIncarnation`, look up its exact pending backing-reply descriptor
     /// transaction, and settle physical + table custody through

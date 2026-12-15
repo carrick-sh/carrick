@@ -546,11 +546,11 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// inherited pin to `venue` and then every supplied backing owner `N` to
     /// `release_backing` (for carriers whose supplied backing owners retire
     /// under a stage-2 borrow rather than a `Drop` impl).
-    pub fn release_with_backings(
+    pub fn release_with_backings<V: OwnerForkPinRelease<P>>(
         self,
         seal: &B::Seal,
-        venue: &mut impl OwnerForkPinRelease<P>,
-        release_backing: impl FnMut(N),
+        venue: &mut V,
+        mut release_backing: impl FnMut(&mut V, N),
     ) where
         N: Send + 'static,
     {
@@ -558,7 +558,7 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
             row.release(seal, venue);
         }
         if let Some(supplied) = self.supplied {
-            supplied.release_backings(release_backing);
+            supplied.release_backings(|backing| release_backing(venue, backing));
         }
     }
 
