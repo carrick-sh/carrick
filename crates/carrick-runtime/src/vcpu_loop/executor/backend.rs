@@ -856,8 +856,11 @@ pub(crate) enum GuestIdleExit {
     /// A parked native continuation; physical backing custody survives the lane.
     Service(Box<dyn PendingNativeService>),
     /// The in-ring process owner crossed its authenticated root exit on this
-    /// vCPU while no host task was loaded. The process terminal is owed to a
-    /// host member of the exiting process; this executor holds none.
+    /// vCPU while no host task was loaded, on an executor whose process
+    /// terminal is a host job's (the HVF HVPatch executor): the terminal is
+    /// owed to the exiting thread's host job; this executor holds none. A
+    /// carrier lane publishes the verdict itself and returns
+    /// [`Self::Idle`] instead (`CarrierExecutor::run_idle_lane`, #4123).
     RootExit(IdleRootExit),
     /// No guest scheduler on this backend or carrier.
     Unsupported,
@@ -908,6 +911,13 @@ impl IdleRootExit {
 
     pub(crate) fn binding(&self) -> carrick_core_abi::ExecutionBinding {
         self.binding
+    }
+
+    /// The settled slot this crossing proved, once its verdict is applied:
+    /// [`Self::settle`] already retired the exiting space and left no
+    /// switched record, so the executor may park or load on the slot.
+    pub(crate) fn into_settled(self) -> SettledIdleSlot {
+        self._settled
     }
 }
 

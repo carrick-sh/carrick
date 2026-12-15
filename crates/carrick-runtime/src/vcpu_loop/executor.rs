@@ -2046,20 +2046,21 @@ fn wait_for_idle_admission(
     Ok(None)
 }
 
-/// An idle executor received the in-ring owner's root exit: it has no task
-/// binding to enter the process terminal with. Retain the status on the
-/// exiting thread's task, owed to that exact thread, and control-wake it; its
-/// loop top takes the status and owns the terminal
+/// An idle HVF HVPatch executor received the in-ring owner's root exit: it
+/// has no task binding to enter the process terminal with, and that
+/// terminal is a host job's (`ProductionHvpatchLoopJob`). Retain the status
+/// on the exiting thread's task, owed to that exact thread, and
+/// control-wake it; its loop top takes the status and owns the terminal
 /// (`ProductionHvpatchLoopJob::poll_with_engine`). This executor keeps
 /// serving. Treating the crossing as a dead worker instead left every member
 /// parked and the run's physical-retirement waiter with no publication.
 ///
-/// The owner is always a live host thread here: EL1 runs a record natively
-/// from the zone only after an executor adopted it (`needs_executor` sends
-/// an unadopted birth to its executor), so it has a host execution
-/// generation; its host thread is parked on that record's continuation, and
-/// only its own binding can settle it exited, which it cannot do while the
-/// record still runs in the zone. A refusal is therefore a broken invariant.
+/// A carrier lane (soft A64, x86 CPL0) never returns this crossing: it
+/// publishes the ring's verdict itself (`CarrierExecutor::run_idle_lane`),
+/// with no host owner (#4123). Here the exiting thread must be a live host
+/// thread; a ring-owned member, which has none, is refused
+/// (`IdleRootExitRefusal::OwnerGone`) until the HVF terminal can be applied
+/// without a host job (#4123's HVF arm).
 fn deliver_idle_root_exit(
     scheduler: &Arc<Scheduler>,
     exit: &backend::IdleRootExit,
