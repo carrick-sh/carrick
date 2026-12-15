@@ -1966,13 +1966,13 @@ pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
                 RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
                     root.address().raw() + offset as u64,
                 ))
-                .ok_or(NativeForkInstallError::Layout)?,
+                .ok_or(NativeForkInstallError::Malformed)?,
             );
         }
     }
     let (base, len) = lifecycle_extent().map_err(NativeForkInstallError::Backend)?;
     let lifecycles = lifecycle_slots(metadata_base, base, len / LIFECYCLE_SLOT_STRIDE)
-        .ok_or(NativeForkInstallError::Layout)?;
+        .ok_or(NativeForkInstallError::Malformed)?;
     owner
         .install(tables, TableReserve::EMPTY, lifecycles)
         .map_err(NativeForkInstallError::Stock)?;
@@ -1985,8 +1985,9 @@ pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
 pub enum NativeForkInstallError<E> {
     /// A different stock is already installed on this carrier.
     AlreadyInstalled,
-    /// An arena page or the lifecycle extent does not lay out.
-    Layout,
+    /// An arena page or the lifecycle extent is malformed: an unaligned
+    /// table page, or an extent that holds no well-formed record.
+    Malformed,
     /// The carrier could not back an arena or map the lifecycle extent.
     Backend(E),
     /// The stock owner refused the tables or records.

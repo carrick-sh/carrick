@@ -188,7 +188,7 @@ impl ForkStockHostCustody {
         )
         .map_err(|error| match error {
             NativeForkInstallError::AlreadyInstalled => fail("native fork stock already installed"),
-            NativeForkInstallError::Layout => fail("native fork stock layout"),
+            NativeForkInstallError::Malformed => fail("native fork stock layout"),
             NativeForkInstallError::Backend(error) => error,
             NativeForkInstallError::Stock(error) => {
                 fail(&format!("native fork stock install: {error:?}"))
