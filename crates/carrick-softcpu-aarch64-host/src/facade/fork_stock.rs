@@ -126,6 +126,22 @@ struct SoftForkStockState {
     /// by its exact grant identity, and the host base of the backing this
     /// stock gave it.
     lifecycle: Option<(MetadataExtent, HostVa)>,
+    /// Root executable seeds supplied by op 14 (`GRANT_OP_ROOT_FORK_SEED`)
+    /// awaiting the subsequent op-3 `Reserve` or `Settle`.
+    root_executables: carrick_hal::fork_stock::RootExecutableSeeds,
+}
+
+type RootForkSeedCallback = dyn Fn(
+        &mut carrick_el1_abi::service::RootForkSeed,
+    ) -> (
+        bool,
+        Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+    ) + Send
+    + Sync;
+
+struct SoftRootForkSeed {
+    capability: carrick_el1_abi::service::ExecCapabilityId,
+    seed: Arc<RootForkSeedCallback>,
 }
 
 impl SoftForkStockState {
@@ -140,6 +156,7 @@ impl SoftForkStockState {
 pub(crate) struct SoftForkStock {
     state: Mutex<SoftForkStockState>,
     asids: AsidAllocator,
+    root_fork_seed: Mutex<Option<SoftRootForkSeed>>,
 }
 
 impl SoftForkStock {
@@ -150,9 +167,53 @@ impl SoftForkStock {
                 owner: ForkStock::new(carrier, None, asids.clone()),
                 backing: None,
                 lifecycle: None,
+                root_executables: Default::default(),
             }),
             asids,
+            root_fork_seed: Mutex::new(None),
         }
+    }
+
+    /// Register the root process's fork-seed handler for op 14
+    /// (`GRANT_OP_ROOT_FORK_SEED`), bound to its exact `ExecCapabilityId`.
+    pub(crate) fn install_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        seed: impl Fn(
+            &mut carrick_el1_abi::service::RootForkSeed,
+        ) -> (
+            bool,
+            Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) {
+        *self
+            .root_fork_seed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(SoftRootForkSeed {
+            capability,
+            seed: Arc::new(seed),
+        });
+    }
+
+    pub(super) fn serve_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        record: &mut carrick_el1_abi::service::RootForkSeed,
+    ) -> Option<Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>> {
+        let seed = {
+            let guard = self
+                .root_fork_seed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|entry| entry.capability == capability)
+                .map(|entry| Arc::clone(&entry.seed))
+        }?;
+        let (served, executable) = seed(record);
+        served.then_some(executable)
     }
 
     fn lock(&self) -> MutexGuard<'_, SoftForkStockState> {
@@ -204,7 +265,12 @@ impl SoftForkStock {
     ///
     /// [`ExclusiveStage2`]: super::ExclusiveStage2
     pub(crate) fn drain_at_teardown(&mut self, stage2: &mut SoftStage2) -> usize {
+        self.root_fork_seed
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        state.root_executables = Default::default();
         let carrier = state.owner.carrier();
         let stock = core::mem::replace(
             &mut state.owner,
@@ -240,6 +306,7 @@ impl SoftForkStock {
             owner,
             backing,
             lifecycle: installed_lifecycle,
+            ..
         } = &mut *state;
         let stage2 = RefCell::new(stage2);
         let mut mapped: Vec<GpaExtent> = Vec::new();
@@ -312,7 +379,7 @@ impl SoftForkStock {
 }
 
 mod crossing;
-pub(crate) use crossing::service_soft_fork_stock;
+pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
 
 #[cfg(test)]
 impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {

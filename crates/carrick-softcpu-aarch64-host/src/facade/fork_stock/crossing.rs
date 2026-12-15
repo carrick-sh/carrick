@@ -26,14 +26,18 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{
-    ForkStockReply, StoppedForkCrossing, reclaim_fork_stock, retain_custody_rows,
-    serve_child_descriptor_settlement,
+    CowSupplyDecision, ForkStockReply, StoppedForkCrossing, classify_native_cow_supply,
+    reclaim_fork_stock, retain_custody_rows, serve_child_descriptor_settlement,
+    serve_child_reclaim, serve_child_retire, serve_root_fork_seed, serve_wait_channel_wake,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
 use carrick_el1_abi::{
-    AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, ForkCapacityResource,
-    ForkStockRefusal, ReservationMm, VforkBorrower, VforkLifecycleKind,
+    AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, EntryMmKey,
+    ForkCapacityResource, ForkStockRefusal, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
+    GRANT_OP_COW_SUPPLY, GRANT_OP_ROOT_FORK_SEED, GRANT_OP_WAIT_CHANNEL_WAKE,
+    METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NATIVE_SERVICE,
+    ReservationMm, VforkBorrower, VforkLifecycleKind,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::fork_stock::crossing::{
@@ -88,6 +92,117 @@ pub(crate) fn service_soft_fork_stock(
         stopped: unsafe { StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0) },
     };
     serve_fork_stock_crossing(&mut crossing).map(ForkStockReply::word)
+}
+
+/// Serve one fork/child lifecycle metadata-grant crossing on soft A64:
+/// op 14 (`GRANT_OP_ROOT_FORK_SEED`), op 5 (`GRANT_OP_CHILD_RETIRE`),
+/// op 6 (`GRANT_OP_COW_SUPPLY`), op 7 (`GRANT_OP_WAIT_CHANNEL_WAKE`), or
+/// op 10 (`GRANT_OP_CHILD_RECLAIM`), through the shared ARM crossing handlers
+/// in `carrick_aarch64::fork_crossing`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn service_soft_fork_lifecycle_grant(
+    stage2: &mut SoftStage2,
+    aperture: &SoftAperture,
+    stock: &SoftForkStock,
+    cpu: CpuId,
+    op: u64,
+    args: [u64; 3],
+    ttbr0: u64,
+    wake_channel: impl FnOnce(EntryMmKey, NonZeroU64) -> Option<u32>,
+) -> Result<[u64; 4], TrapError> {
+    let len = usize::try_from(EL1_REGION_SIZE)
+        .map_err(|_| TrapError::Hypervisor("EL1 region exceeds usize".into()))?;
+    let Some(base) = stage2.host_ptr(EL1_REGION_BASE, len) else {
+        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    };
+    // SAFETY: the borrowed stage 2 retains the initialized EL1 region for
+    // the whole crossing, and its vCPU is stopped at this crossing.
+    let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
+        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    };
+    match op {
+        GRANT_OP_ROOT_FORK_SEED => Ok(serve_root_fork_seed(
+            region,
+            cpu,
+            KernelVa::new(args[0]),
+            args[1],
+            ttbr0,
+            |address, size, align| aperture.pin_range(address, size, align).ok(),
+            |capability, record| stock.serve_root_fork_seed(capability, record),
+            |execution, executable| {
+                let mut state = stock.lock();
+                state.root_executables.take(execution);
+                if let Some(executable) = executable {
+                    if let Some(admitted) = state.owner.pending_admitted_physical_mut(execution) {
+                        admitted.sources_mut().bind_executable(executable);
+                    } else {
+                        state.root_executables.seed(execution, Some(executable));
+                    }
+                }
+            },
+        )),
+        GRANT_OP_COW_SUPPLY => {
+            let state = stock.lock();
+            Ok(
+                match classify_native_cow_supply(&state.owner, region, cpu, ttbr0, args[0], args[1])
+                {
+                    CowSupplyDecision::NativeChild => [METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0],
+                    CowSupplyDecision::Root { .. } | CowSupplyDecision::Denied => {
+                        [METADATA_GRANT_ERR_DENIED, 0, 0, 0]
+                    }
+                },
+            )
+        }
+        GRANT_OP_CHILD_RETIRE => serve_child_retire(
+            region,
+            cpu,
+            args,
+            ttbr0,
+            &carrick_kernel::el1_zone::complete_host_object_wake,
+            |_| Ok(()),
+            |_, _, _| true,
+            |execution, retire| stock.lock().owner.retire_child(execution, retire),
+        ),
+        GRANT_OP_CHILD_RECLAIM => {
+            let crossing_stage2 = SoftCrossingStage2::new(stage2);
+            let mut state = stock.lock();
+            let inventory = state.inventory();
+            // SAFETY: the borrowed stage 2 retains the stock's lifecycle
+            // extent and table arenas read-write until carrier drop, and
+            // this crossing holds the stock's lock.
+            match unsafe {
+                serve_child_reclaim(
+                    &mut state.owner,
+                    &mut NoTableLedger,
+                    &crossing_stage2,
+                    aperture,
+                    inventory.as_deref(),
+                    region,
+                    cpu,
+                    args,
+                    ttbr0,
+                    &mut &crossing_stage2,
+                )
+            } {
+                Ok(reply) => Ok(reply),
+                Err(ForkStockServiceError::BrokenRelease(broken)) => {
+                    soft_carrier_broken(format_args!(
+                        "soft child reclaim found a broken invariant at {}",
+                        broken.site()
+                    ))
+                }
+                Err(_) => Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]),
+            }
+        }
+        GRANT_OP_WAIT_CHANNEL_WAKE => Ok(serve_wait_channel_wake(
+            region,
+            cpu,
+            args,
+            ttbr0,
+            wake_channel,
+        )),
+        _ => Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]),
+    }
 }
 
 struct SoftForkStockCrossing<'c, 's> {
@@ -264,6 +379,7 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
         };
         let stage2 = &self.stage2;
         let mut state = self.stock.lock();
+        let seeded_executable = state.root_executables.of(execution).cloned();
         // SAFETY: as in `loan`.
         let accepted = unsafe {
             serve_reserve(
@@ -288,11 +404,18 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
                         &custody,
                         |row| row.release(&SOFT_OWNER_FORK_SEAL, &mut &*backend),
                     )?;
-                    Ok(NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, rows))
+                    let mut physical = NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, rows);
+                    if let Some(executable) = seeded_executable.clone() {
+                        physical.sources_mut().bind_executable(executable);
+                    }
+                    Ok(physical)
                 },
                 &mut &*stage2,
             )
         };
+        if accepted {
+            state.root_executables.take(execution);
+        }
         Ok(ForkStockReply::answered(accepted))
     }
 
@@ -323,6 +446,9 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
                 &mut &*stage2,
             )
         };
+        if accepted {
+            state.root_executables.take(execution);
+        }
         Ok(ForkStockReply::answered(accepted))
     }
 

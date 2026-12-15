@@ -59,7 +59,7 @@ mod mm_portal_fork;
 mod mm_portal_grant;
 pub use carrick_core_abi::{
     ExtentGrantReceipt, MetadataExtent, MetadataExtentResolver, MetadataResolutionError,
-    PinnedMetadataExtent, entry, lifecycle, mm, wait,
+    PinnedMetadataExtent, entry, lifecycle, mm, service, wait,
 };
 pub use carrick_core_abi::{entry::*, lifecycle::*, mm::*, wait::*};
 pub mod entry_state;

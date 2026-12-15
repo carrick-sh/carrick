@@ -2051,6 +2051,16 @@ where
                 inventory: root_ctx.kernel().physical_frame_inventory(),
             })
             .map_err(|e| carrier_failed(format!("install the soft fork stock: {e}")))?;
+        let capability = carrick_kernel::dispatch::exec_files::native_exec_capability(&root_ctx);
+        let root_seed =
+            carrick_kernel::dispatch::resources::WeakHostRootForkSeed::capture(&root_ctx);
+        let root_executable = dispatcher.root_executable_seed();
+        engine
+            .vm()
+            .install_root_fork_seed(capability, move |record| {
+                let served = root_seed.seed_fork(record);
+                (served, served.then(|| root_executable.clone()).flatten())
+            });
     }
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)

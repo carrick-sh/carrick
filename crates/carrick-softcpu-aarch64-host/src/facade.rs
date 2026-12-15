@@ -2869,6 +2869,7 @@ where
             Wfi(Option<std::time::Instant>),
             CheckRootExit,
             ForkStock,
+            ForkLifecycleGrant(u64),
             CurrentElPanic {
                 x0: u64,
                 source_line: u64,
@@ -3025,6 +3026,20 @@ where
                                 }
                                 Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_FORK_STOCK => {
                                     return InlineSessionStep::Done(SessionOutcome::ForkStock);
+                                }
+                                Ok(x0)
+                                    if matches!(
+                                        x0,
+                                        carrick_el1_abi::GRANT_OP_ROOT_FORK_SEED
+                                            | carrick_el1_abi::GRANT_OP_CHILD_RETIRE
+                                            | carrick_el1_abi::GRANT_OP_COW_SUPPLY
+                                            | carrick_el1_abi::GRANT_OP_WAIT_CHANNEL_WAKE
+                                            | carrick_el1_abi::GRANT_OP_CHILD_RECLAIM
+                                    ) =>
+                                {
+                                    return InlineSessionStep::Done(
+                                        SessionOutcome::ForkLifecycleGrant(x0),
+                                    );
                                 }
                                 Ok(_) => {
                                     // Single-process soft bring-up does not run a dynamic
@@ -3214,6 +3229,23 @@ where
                             self.cpu.named.ttbr0.0,
                         )?;
                         self.write_gpr(0, reply)?;
+                        quanta += 1;
+                    }
+                    SessionOutcome::ForkLifecycleGrant(op) => {
+                        let args = [self.read_gpr(1)?, self.read_gpr(2)?, self.read_gpr(3)?];
+                        let reply = fork_stock::service_soft_fork_lifecycle_grant(
+                            &mut stage2,
+                            &stage2_owner.aperture,
+                            &stage2_owner.fork_stock,
+                            SOFT_CPU,
+                            op,
+                            args,
+                            self.cpu.named.ttbr0.0,
+                            carrick_kernel::el1_zone::wake_exit_wait_channel,
+                        )?;
+                        for (reg, word) in reply.into_iter().enumerate() {
+                            self.write_gpr(reg as u8, word)?;
+                        }
                         quanta += 1;
                     }
                     SessionOutcome::CurrentElPanic {
@@ -4585,6 +4617,25 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         authority: Arc<dyn carrick_hal::FrameCowAuthority>,
     ) {
         self.frame_cow_authority = Some(authority);
+    }
+
+    /// Register the root process's fork-seed handler for op 14
+    /// (`GRANT_OP_ROOT_FORK_SEED`), bound to its exact `ExecCapabilityId`.
+    pub(crate) fn install_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        seed: impl Fn(
+            &mut carrick_el1_abi::service::RootForkSeed,
+        ) -> (
+            bool,
+            Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) {
+        self.stage2
+            .fork_stock
+            .install_root_fork_seed(capability, seed);
     }
 
     /// Number of live stage-2 host alias windows currently registered.

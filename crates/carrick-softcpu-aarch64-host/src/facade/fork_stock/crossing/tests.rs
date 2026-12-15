@@ -1086,3 +1086,779 @@ fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_fo
     } = carrier;
     assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
 }
+
+#[derive(Debug)]
+struct TestExecutable(&'static str);
+
+impl carrick_hal::fork_stock::ExecutableIdentity for TestExecutable {
+    fn display_path(&self) -> String {
+        self.0.to_owned()
+    }
+}
+
+/// Op 14 (`GRANT_OP_ROOT_FORK_SEED`) on soft's production crossing entry:
+/// refuses wrong CPU, unauthenticated TTBR0, foreign ExecCapabilityId, and
+/// uninitialized records; serves the exact root capability once with live
+/// cwd/root and binds the seeded `ExecutableIdentity` into the forked child's
+/// `SoftChildPhysical` on the subsequent op-3 `Reserve` + `Commit`.
+#[test]
+fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_child_custody() {
+    use carrick_el1_abi::service::{ExecCapabilityId, RootForkSeed};
+    use carrick_el1_abi::{GRANT_OP_ROOT_FORK_SEED, METADATA_GRANT_ERR_INVALID};
+
+    let mut carrier = carrier();
+    let cap = ExecCapabilityId::new(NonZeroU64::new(0x51a0_0001).unwrap());
+    let foreign_cap = ExecCapabilityId::new(NonZeroU64::new(0x51a0_0002).unwrap());
+    let exe: Arc<dyn carrick_hal::fork_stock::ExecutableIdentity> =
+        Arc::new(TestExecutable("/bin/soft-fork-test"));
+    carrier.stock.install_root_fork_seed(cap, {
+        let exe = Arc::clone(&exe);
+        move |record| {
+            (
+                record.serve(b"/work/dir", Some(b"/")),
+                Some(Arc::clone(&exe)),
+            )
+        }
+    });
+
+    let seed_va = EL1_REGION_BASE + EL1_BOOTSTRAP_METADATA_OFFSET + 0x3000;
+    let seed_ptr = carrier.at::<RootForkSeed>(seed_va);
+    let arm_seed = |capability: ExecCapabilityId| {
+        // SAFETY: aligned bootstrap metadata range inside the mapped EL1 region.
+        unsafe { (*seed_ptr).request(capability) };
+    };
+    let noop_wake = |_, _| None;
+
+    // Negative 1: wrong claimed CPU -> DENIED, record untouched.
+    arm_seed(cap);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_ROOT_FORK_SEED,
+        [seed_va, u64::from(CPU) + 1, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(unsafe { (*seed_ptr).requested() }, Some(cap));
+
+    // Negative 2: unauthenticated TTBR0 -> DENIED, record untouched.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_ROOT_FORK_SEED,
+        [seed_va, u64::from(CPU), 0],
+        TTBR0 + 4096,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(unsafe { (*seed_ptr).requested() }, Some(cap));
+
+    // Negative 3: foreign ExecCapabilityId -> DENIED, record untouched.
+    arm_seed(foreign_cap);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_ROOT_FORK_SEED,
+        [seed_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(unsafe { (*seed_ptr).requested() }, Some(foreign_cap));
+
+    // Negative 4: uninitialized/zeroed record -> INVALID.
+    // SAFETY: zeroed RootForkSeed inside bootstrap metadata.
+    unsafe { core::ptr::write_bytes(seed_ptr, 0, 1) };
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_ROOT_FORK_SEED,
+        [seed_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_INVALID);
+
+    // Positive: exact capability serves cwd/root and seeds executable into the
+    // child's custody when op-3 Reserve + Commit run.
+    arm_seed(cap);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_ROOT_FORK_SEED,
+        [seed_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
+    // SAFETY: served record in bootstrap metadata.
+    let (cwd, root) = unsafe { (*seed_ptr).served() }.expect("served RootForkSeed");
+    assert_eq!(cwd, b"/work/dir");
+    assert_eq!(root, Some(b"/".as_slice()));
+
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+
+    let child_root = carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+        loan.request.child_tables.base,
+    ))
+    .unwrap();
+    let child_exe = carrier.stock.with_owner_mut(|owner| {
+        owner
+            .child_physical_mut(ReservationMm::new(CHILD_MM).unwrap(), child_root)
+            .and_then(|physical| physical.sources().executable())
+            .map(|id| id.display_path())
+    });
+    assert_eq!(
+        child_exe.as_deref(),
+        Some("/bin/soft-fork-test"),
+        "seeded root executable was not bound into committed child custody"
+    );
+
+    let Carrier {
+        mut stage2,
+        mut stock,
+        ..
+    } = carrier;
+    assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
+}
+
+/// Op 6 (`GRANT_OP_COW_SUPPLY`) on soft's production crossing entry:
+/// returns `METADATA_GRANT_ERR_NATIVE_SERVICE` for an authenticated live native
+/// child (matching `ChildIncarnation`, `carrier`, `ttbr0`, `cpu`), and refuses
+/// `DENIED` for wrong CPU, wrong TTBR0, mismatched incarnation, or the root MM.
+#[test]
+fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_refuses_stale() {
+    use carrick_el1_abi::{
+        EL1_MM_PORTAL_OFFSET, GRANT_OP_COW_SUPPLY, METADATA_GRANT_ERR_NATIVE_SERVICE,
+        MmPortalSlots, PortalGrantWindow, ReservationIncarnation, ReservationProtection,
+        ReservationRange,
+    };
+    use carrick_guest_arch::{ContextGeneration, FrameGpa, RootGpa};
+
+    let mut carrier = carrier();
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let child_ttbr0 = (u64::from(loan.asid.expect("loan granted an ASID").raw()) << 48)
+        | child_root.address().raw();
+    let child_owner = completion.child;
+    let fault_va = 0x7f00_0000_0000 + (FRAME & 0xffff_f000);
+    let noop_wake = |_, _| None;
+
+    // Initialize MmPortalSlots carrier identity inside the EL1 region.
+    // SAFETY: fixed atomic MmPortalSlots inside mapped EL1 region.
+    let slots = unsafe {
+        &*carrier
+            .region
+            .add(EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    slots.bind_carrier(child_owner.carrier());
+    let grant_slot = slots.grant(CPU as usize).unwrap();
+
+    // Negative 1: root MM COW selection -> DENIED on soft (CowSupply::HostService).
+    let root_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: child_owner.carrier(),
+            mm: ReservationMm::new(PARENT_MM).unwrap(),
+            incarnation: NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+            sequence: NonZeroU64::new(1).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    assert!(grant_slot.publish_cow_fault_selection(1, root_window));
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert!(grant_slot.take_cow_fault_selection(root_window));
+
+    // Switch CPU 0 to CHILD_MM under child_ttbr0 with child's admitted incarnation.
+    // SAFETY: EL1 region owned by test stage 2.
+    unsafe { test_lane::stopped_lane(carrier.region, CPU, CHILD_MM, child_ttbr0) };
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.publish_root_generation(ContextGeneration::new(child_owner.incarnation()));
+
+    // Negative 2: mismatched incarnation in COW window -> DENIED.
+    let bad_inc_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: child_owner.carrier(),
+            mm: child_owner.mm(),
+            incarnation: NonZeroU64::new(99).unwrap(),
+            sequence: NonZeroU64::new(2).unwrap(),
+        },
+        ..root_window
+    };
+    assert!(grant_slot.publish_cow_fault_selection(2, bad_inc_window));
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "mismatched child incarnation must not route to native service"
+    );
+    assert!(grant_slot.take_cow_fault_selection(bad_inc_window));
+
+    // Positive: exact live child incarnation + root + carrier + CPU -> NATIVE_SERVICE.
+    let child_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: child_owner.carrier(),
+            mm: child_owner.mm(),
+            incarnation: child_owner.incarnation(),
+            sequence: NonZeroU64::new(3).unwrap(),
+        },
+        ..root_window
+    };
+    assert!(grant_slot.publish_cow_fault_selection(3, child_window));
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_NATIVE_SERVICE,
+        "authenticated live native child COW fault must answer NATIVE_SERVICE"
+    );
+
+    // Negative 3: wrong TTBR0 (parent's) with same live selection -> DENIED.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+
+    // Negative 4: wrong claimed CPU -> DENIED.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU) + 1, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+
+    let Carrier {
+        mut stage2,
+        mut stock,
+        ..
+    } = carrier;
+    assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
+}
+
+/// Ops 5 (`GRANT_OP_CHILD_RETIRE`), 7 (`GRANT_OP_WAIT_CHANNEL_WAKE`), and
+/// 10 (`GRANT_OP_CHILD_RECLAIM`) end-to-end on soft's production crossing
+/// entry: authenticates terminal phase, root, and `ChildIncarnation`, refuses
+/// wrong root/CPU/phase/MM, quarantines the child via op 5, delivers the
+/// exit wait-channel wake via op 7, and reclaims pins + inventory + owed
+/// returns + dirty root table page via op 10 once unpublished.
+#[test]
+fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_phase_or_root() {
+    use carrick_core::mm::reservation::{Decision, Placement, RetiredReservationTable};
+    use carrick_el1_abi::{
+        EL1_FRAME_GRANT_RESIDENCY_OFFSET, EL1_RESERVATIONS_OFFSET, EntryMmKey,
+        FrameGrantResidencyTable, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
+        GRANT_OP_WAIT_CHANNEL_WAKE, METADATA_GRANT_ERR_INVALID, NativeChildRetire,
+        ReservationBackingReceipt, ReservationCompletion, ReservationProtection, ReservationRange,
+    };
+    use carrick_guest_arch::{
+        AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa, SlotId,
+    };
+    use carrick_personality_linux::mm::LinuxReservationLayout;
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+    use carrick_sched_core::{ExecutionSlot, ThreadIdentity};
+
+    let inventory = Arc::new(RecordingInventory::new());
+    let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+    let aperture = SoftAperture::new().expect("allocate the aperture");
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let len = carrick_el1_abi::EL1_REGION_SIZE;
+    stage2
+        .map_owned_anonymous(EL1_REGION_BASE, len, rw, false)
+        .expect("map the EL1 region");
+    let region = stage2
+        .host_ptr(EL1_REGION_BASE, len as usize)
+        .expect("the EL1 region's host bytes");
+    // SAFETY: zeroed EL1 region owned by test stage 2.
+    unsafe {
+        test_lane::stopped_lane(region, CPU, PARENT_MM, TTBR0);
+        FrameGrantResidencyTable::init_in_place(
+            region
+                .add(EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+                .cast::<FrameGrantResidencyTable>(),
+        );
+    }
+    let stock = SoftForkStock::new(stage2.core.carrier().raw());
+    let inv_trait: Arc<dyn carrick_hal::PhysicalFrameInventory> = Arc::clone(&inventory) as _;
+    let tables = SoftForkTables::first_pool_slots(1).expect("one pool slot");
+    stock
+        .install(&mut stage2, &aperture, resources(&tables, &inv_trait))
+        .expect("the boot install");
+    stage2
+        .map_owned_anonymous(FRAME, GUEST_PAGE_BYTES, rw, false)
+        .expect("map the parent frame");
+    stage2
+        .write_gpa_bytes(FRAME, &FRAME_BYTES)
+        .expect("tag the parent frame");
+    let mut carrier = Carrier {
+        stage2,
+        aperture,
+        stock,
+        region,
+    };
+
+    // Fork and commit CHILD_MM holding FRAME (pin=1).
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+    assert_eq!(carrier.pins(FRAME), 1);
+
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let child_ttbr0 = (u64::from(loan.asid.expect("loan granted an ASID").raw()) << 48)
+        | child_root.address().raw();
+    let table_sentinel = 0xfeed_face_0102_0304_u64.to_le_bytes();
+    carrier
+        .stage2
+        .write_gpa_bytes(child_root.address().raw(), &table_sentinel)
+        .unwrap();
+
+    // Publish CHILD_MM, journal an owed return, close space gate, retire reservation root.
+    let child_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(CHILD_MM, child_ttbr0, child_ttbr0)
+        .unwrap();
+    carrier.zone().spaces.open(child_space);
+    let child_mm = ReservationMm::new(CHILD_MM).unwrap();
+    let res_table = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<TestSharedReservations>()
+    };
+    let retired_view = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<RetiredReservationTable>()
+    };
+    let layout = LinuxReservationLayout {
+        heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
+        arena: ReservationRange::new(0x10_0000, 0x100_0000).unwrap(),
+        brk: 0x1000,
+        address_limit: u64::MAX,
+        data_limit: u64::MAX,
+        external_address_bytes: 0,
+        external_data_bytes: 0,
+    };
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let space_access = || {
+        SpaceAccess::notified(SpaceReleaseVenue {
+            zone: carrier.zone(),
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver),
+        })
+    };
+    let child_slot_idx = child_space.index();
+    res_table.publish(child_slot_idx, child_mm, layout).unwrap();
+    res_table
+        .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+        .unwrap()
+        .finish_import()
+        .unwrap();
+    {
+        let mut root = res_table
+            .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+            .unwrap();
+        let Decision::Work(map_req) = root
+            .mmap(
+                Placement::Fixed(0x30_0000),
+                0x4000,
+                ReservationProtection::READ_WRITE,
+            )
+            .unwrap()
+        else {
+            panic!("expected mmap transaction");
+        };
+        let map_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                map_req,
+                ReservationBackingReceipt {
+                    receipt: map_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete(map_receipt).unwrap();
+        let Decision::Work(unmap_req) = root
+            .munmap(ReservationRange::new(0x30_0000, 0x30_2000).unwrap())
+            .unwrap()
+        else {
+            panic!("expected munmap transaction");
+        };
+        let slot = root.reserve_return(unmap_req.range).unwrap();
+        let unmap_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                unmap_req,
+                ReservationBackingReceipt {
+                    receipt: unmap_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete_deferring_return(unmap_receipt, slot).unwrap();
+        carrier.zone().spaces.close(child_space);
+        root.retire_final().unwrap();
+    }
+    assert!(retired_view.mm_has_owed_returns(child_mm));
+
+    // Prepare CPU 0 in PendingRetirement terminal phase for CHILD_MM.
+    let slot0 = SlotId::new(CPU as u8);
+    let mut child_binding = carrier.execution().binding;
+    child_binding.mm = EntryMmKey::from_raw(CHILD_MM);
+    // SAFETY: CPU 0's CurrentTask record inside mapped EL1 region.
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.mm
+        .key
+        .store(CHILD_MM, core::sync::atomic::Ordering::Release);
+    task.publish_root_generation(ContextGeneration::new(completion.child.incarnation()));
+    let terminal_id = ThreadIdentity {
+        tid: child_binding.task.raw(),
+        generation: child_binding.generation.raw(),
+        mm: CHILD_MM,
+        serial: child_binding.thread_generation.raw(),
+        ..Default::default()
+    };
+    carrier.zone().publish_terminal(slot0, terminal_id);
+
+    let child_ctx = AddressContext {
+        root: child_root,
+        mm: MmGeneration::new(NonZeroU64::new(CHILD_MM).unwrap()),
+        generation: ContextGeneration::new(completion.child.incarnation()),
+    };
+    let retire_va = Carrier::record_va();
+    let arm_retire = |carrier: &Carrier| {
+        let retire_rec = NativeChildRetire::new(child_binding, child_ctx).unwrap();
+        // SAFETY: CPU 0's stack inside mapped EL1 region.
+        unsafe { carrier.at::<NativeChildRetire>(retire_va).write(retire_rec) };
+    };
+    let noop_wake = |_, _| None;
+
+    // Op 5 Negative 1: wrong TTBR0 -> DENIED, child stays live (not quarantined).
+    arm_retire(&carrier);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine())
+    );
+
+    // Op 5 Negative 2: wrong claimed CPU -> DENIED.
+    arm_retire(&carrier);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU) + 1, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+
+    // Op 5 Negative 3: misaligned/off-stack record -> INVALID.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [EL1_REGION_BASE + 8, u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_INVALID);
+
+    // Op 5 Positive: exact TTBR0 + PendingRetirement -> SUCCESS (quarantines child & accepts terminal).
+    arm_retire(&carrier);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_SUCCESS,
+        "op 5 child retire must succeed for authenticated child"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| owner.has_quarantine()),
+        "op 5 did not quarantine the retired child"
+    );
+
+    // Op 5 Negative 4: replay after terminal accepted (now Retired phase) -> DENIED.
+    arm_retire(&carrier);
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+
+    // Switch CPU 0 to maintenance/idle root (occupancy=0, ttbr0=IDLE_TTBR).
+    const IDLE_TTBR: u64 = 0x2d_001f_8000;
+    carrier.zone().spaces.set_idle_ttbr(IDLE_TTBR);
+    assert!(
+        carrier
+            .zone()
+            .occupancy
+            .replace(ExecutionSlot::zone(slot0), PARENT_MM, 0)
+    );
+
+    // Op 7 Negative: non-idle TTBR0 -> DENIED (wake not invoked).
+    let mut woken = Vec::new();
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_WAIT_CHANNEL_WAKE,
+        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU)],
+        child_ttbr0,
+        |mm, addr| {
+            woken.push((mm.raw(), addr.get()));
+            Some(3)
+        },
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert!(woken.is_empty());
+
+    // Op 7 Positive: idle TTBR0 + Retired phase -> SUCCESS, X1 = 3.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_WAIT_CHANNEL_WAKE,
+        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU)],
+        IDLE_TTBR,
+        |mm, addr| {
+            woken.push((mm.raw(), addr.get()));
+            Some(3)
+        },
+    )
+    .unwrap();
+    assert_eq!(reply, [METADATA_GRANT_SUCCESS, 3, 0, 0]);
+    assert_eq!(woken, vec![(CHILD_MM, 0x7fff_1234_0000)]);
+
+    // Op 10 Negative 1: CHILD_MM still published in zone.spaces -> SUCCESS with X1=0, pin intact.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [CHILD_MM, 0, u64::from(CPU)],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply, [METADATA_GRANT_SUCCESS, 0, 0, 0]);
+    assert_eq!(carrier.pins(FRAME), 1);
+    assert!(retired_view.mm_has_owed_returns(child_mm));
+    assert!(inventory.retired().is_empty());
+
+    // Free CHILD_MM from zone.spaces.
+    carrier.zone().spaces.free(child_space);
+
+    // Op 10 Negative 2: wrong TTBR0 (not idle) -> DENIED, pin stays 1.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [CHILD_MM, 0, u64::from(CPU)],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(carrier.pins(FRAME), 1);
+
+    // Op 10 Negative 3: wrong MM in args[0] -> DENIED, pin stays 1.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [PARENT_MM, 0, u64::from(CPU)],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(carrier.pins(FRAME), 1);
+
+    // Op 10 Positive: exact idle TTBR0 + Retired + unpublished CHILD_MM -> SUCCESS, X1=1!
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [CHILD_MM, 0, u64::from(CPU)],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply, [METADATA_GRANT_SUCCESS, 1, 0, 0]);
+    assert_eq!(carrier.pins(FRAME), 0);
+    assert_eq!(inventory.retired(), vec![CHILD_MM]);
+    assert!(!retired_view.mm_has_owed_returns(child_mm));
+    let mut cleared = [0u8; 8];
+    carrier
+        .stage2
+        .read_gpa_bytes(child_root.address().raw(), &mut cleared)
+        .unwrap();
+    assert_eq!(cleared, [0u8; 8]);
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine())
+    );
+}
