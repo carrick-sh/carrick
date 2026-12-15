@@ -3018,6 +3018,54 @@ mod tests {
             carrick_hal::GuestVmBackend::host_ptr(engine.backend(), foreign.address().raw(), 4096)
                 .is_none(),
             "a refused install mapped its arena"
+    /// #4125 (P3 of #4114): the production soft A64 root boot binds the
+    /// carrier's ring realtime word to the container clock, as HVF and x86
+    /// CPL0 do, so EL1 serves CLOCK_REALTIME (`counter_ns + word`) for a
+    /// ring-owned thread that has no host thread to forward it to. The zone's
+    /// word is published at boot, and `counter_ns + word` is the wall clock
+    /// to within a second (the calibration's own sub-millisecond precision
+    /// is not witnessed here: a soft boot's count at bind is that small).
+    #[test]
+    fn soft_a64_root_boot_binds_the_ring_realtime_word() {
+        let _guard = SOFT_SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elf = minimal_soft_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, "/soft-realtime-witness");
+        let unix_ns = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("wall clock after the Unix epoch")
+                    .as_nanos(),
+            )
+            .expect("wall clock in u64 nanoseconds")
+        };
+        let carrier = boot_soft_root(&config, BootOnlySoftExecutor)
+            .expect("boot soft root")
+            .into_carrier();
+        let word = carrick_el1_abi::zone_tables()
+            .expect("the booted soft root's zone tables")
+            .realtime_offset()
+            .expect("the soft root boot publishes the ring realtime word");
+        let before = unix_ns();
+        let count = carrier
+            .engine()
+            .expect("booted soft engine")
+            .vcpu()
+            .virtual_clock()
+            .now()
+            .raw();
+        let after = unix_ns();
+        let realtime = count.wrapping_add(word);
+        // The word was calibrated during boot from two back-to-back reads; a
+        // second either side covers that skew and any preemption, and an
+        // unset word (or one missing the epoch) is far outside it.
+        assert!(
+            realtime >= before.saturating_sub(1_000_000_000)
+                && realtime <= after.saturating_add(1_000_000_000),
+            "counter_ns + word is the wall clock: count {count}, word {word}, \
+             realtime {realtime}, wall clock [{before}, {after}]"
         );
     }
 
