@@ -175,10 +175,28 @@ for mutant in "$@"; do
                     just test-soft-a64-runtime soft_run_clock_nanosleep_wakes_with_every_other_thread_parked \
                     > "$log_dir/$mutant-cli.log" 2>&1 || cli_rc=$?
                 if [[ "$cli_rc" == 0 ]]; then
+                    {
+                        echo "=== $mutant unexpected CLI pass diagnostics ==="
+                        cat /proc/uptime
+                        python3 -c 'import time; print("host_monotonic_ns=", time.monotonic_ns())'
+                        ls -la target/debug/carrick target/debug/deps/a64_soft_run* 2>&1 || true
+                        git diff -- "$facade"
+                        elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
+                        CARRICK_A64_ELF="$PWD/$elf" CARRICK_VCPU=soft \
+                            cargo test --locked -p carrick-cli --no-default-features --features syscall-shim,platform-linux \
+                            --test a64_soft_run -- --exact --nocapture \
+                            soft_run_clock_nanosleep_wakes_with_every_other_thread_parked 2>&1 || true
+                    } > "$log_dir/$mutant-cli-diag.log"
+                    cat "$log_dir/$mutant-cli-diag.log" >&2
                     echo "$mutant (a64_soft_run): expected red stall/failure, got exit 0" >&2
                     exit 1
                 fi
-                echo "$mutant (a64_soft_run): red exit=$cli_rc"
+                cli_expected='ring-served clock_nanosleep'
+                if ! grep -Fq "$cli_expected" "$log_dir/$mutant-cli.log"; then
+                    echo "$mutant (a64_soft_run): expected failure containing '$cli_expected', got exit $cli_rc" >&2
+                    exit 1
+                fi
+                echo "$mutant (a64_soft_run): red exit=$cli_rc assertion=$cli_expected"
             fi
             ;;
         M3-no-realtime-offset-publish)
