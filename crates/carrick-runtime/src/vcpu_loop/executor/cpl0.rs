@@ -1455,6 +1455,17 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 )
             })
     }
+
+    fn root_exit_terminal(
+        &self,
+        status: carrick_sched_core::process::TerminationStatus,
+        exits: usize,
+    ) -> Result<InitialProcessExit, TrapError> {
+        Ok(initial_process_exit(
+            PhysicalProcessExit::Exited(status),
+            exits,
+        ))
+    }
 }
 
 pub(crate) struct Cpl0TaskBinding {
