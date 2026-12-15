@@ -353,6 +353,12 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
         Some(CpuId::new(SOFT_A64_SEAT_SLOT as u32))
     }
 
+    fn note_bound_cpu(&mut self, cpu: Option<u32>) {
+        if let Some(carrier) = self.carrier.as_mut() {
+            carrier.set_bound_cpu(cpu.map(carrick_hal::GuestCpuId::new));
+        }
+    }
+
     /// The soft seat runs only its loaded task. Its image is reloadable
     /// unless the vCPU is in EL1's idle frame or mid-operation in EL1.
     fn can_save_loaded_leader(&self, task: SoftA64Task) -> Result<bool, TrapError> {

@@ -1120,6 +1120,62 @@ fn soft_a64_seat_factory_refuses_a_second_carrier_and_leaves_it_with_its_owner()
     );
 }
 
+/// #4141: `CarrierSeat::note_bound_cpu` on `SoftA64Seat` forwards the
+/// executor's bound CPU into `SoftZone`, so slot 0 publishes that CPU for
+/// `ZoneTables::queued_on_cpu`.
+#[test]
+fn soft_a64_seat_note_bound_cpu_updates_zone_slot_cpu() {
+    use carrick_softcpu_aarch64_host::{HostBlockRunner, SoftSingleProcessConfig, boot_soft_root};
+
+    let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let elf = nop_elf();
+    let config = SoftSingleProcessConfig::new(&elf, "/soft-seat-bound-cpu");
+    let executor = HostBlockRunner::new().expect("Linux arm64 block runner");
+    let mut carrier = boot_soft_root(&config, executor)
+        .expect("boot soft root")
+        .into_carrier();
+    carrier.start_zone().expect("start zone");
+    let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+    let slot = carrier.zone_slot().expect("soft zone slot");
+    assert_eq!(zone.slot(slot).bound_cpu(), Some(0));
+
+    let factory = SoftA64SeatFactory::<HostBlockRunner>::unsupplied();
+    let mut supplied = Some(carrier);
+    factory.supply(&mut supplied).expect("supply carrier");
+    let mut seat = factory.claim(0).expect("claim slot 0");
+
+    seat.note_bound_cpu(Some(3));
+    seat.view()
+        .expect("seat view")
+        .zone
+        .expect("soft zone")
+        .vacate_task_slot();
+    assert_eq!(
+        zone.slot(slot).bound_cpu(),
+        Some(3),
+        "SoftA64Seat::note_bound_cpu must update slot 0's published CPU"
+    );
+
+    seat.note_bound_cpu(None);
+    seat.view()
+        .expect("seat view")
+        .zone
+        .expect("soft zone")
+        .vacate_task_slot();
+    assert_eq!(
+        zone.slot(slot).bound_cpu(),
+        None,
+        "SoftA64Seat::note_bound_cpu(None) must clear slot 0's published CPU"
+    );
+
+    drop(seat);
+    factory
+        .take_back()
+        .expect("returned carrier")
+        .retire()
+        .expect("retire carrier");
+}
+
 /// #3901 Runtime P0-2 (production Soft A64 path): when a non-last thread's raw
 /// `exit(2)` hits `KernelOperationError::TaskBusy`, `SoftA64ExitService` must:
 /// 1. leave `clear_child_tid` untouched (joiner stays parked);

@@ -319,6 +319,11 @@ pub struct SoftZone {
     /// retained so host first-touch fault supply can edit the root page tables
     /// even when EL1 left the idle vCPU on the maintenance root.
     lease_ttbr0: u64,
+    /// Guest CPU this slot is currently bound to (`Some(0)` by default on the
+    /// single-seat soft carrier; updated by `SoftA64Seat::note_bound_cpu`
+    /// before each load and idle entry so `ZoneTables::queued_on_cpu` sees
+    /// slot 0's queue demand, #4141).
+    bound_cpu: Option<carrick_hal::GuestCpuId>,
     in_guest: InGuestFlag,
     /// The zone was closed: its slot left, its space retired.
     closed: bool,
@@ -376,6 +381,12 @@ impl SoftZone {
     /// The root process's `TTBR0_EL1` value (stage-1 base GPA + the root's ASID).
     pub const fn root_ttbr0(&self) -> u64 {
         self.lease_ttbr0
+    }
+
+    /// Update the guest CPU published on slot 0 at the next load or idle entry
+    /// (mirrors `HvpatchPersistentExecutor::note_bound_cpu`, #4141).
+    pub fn set_bound_cpu(&mut self, cpu: Option<carrick_hal::GuestCpuId>) {
+        self.bound_cpu = cpu;
     }
 
     /// Start the zone for the booted `root` on `engine`'s one slot.
@@ -452,6 +463,7 @@ impl SoftZone {
             tid,
             mm,
             lease_ttbr0,
+            bound_cpu: Some(carrick_hal::GuestCpuId::new(0)),
             in_guest,
             closed: false,
             cow_settlement: None,
@@ -488,7 +500,7 @@ impl SoftZone {
                 driver: SOFT_ZONE_DRIVER,
                 mm,
                 serial: root.thread().key().serial,
-                bound_cpu: None,
+                bound_cpu: zone.bound_cpu,
                 affinity: root.thread().control_slot().affinity_source(),
             },
             &mut SoftStoppedSlot,
@@ -621,7 +633,7 @@ impl SoftZone {
         let Some(zone) = carrick_kernel::el1_zone::zone() else {
             return Err("the soft carrier's zone turned off under its idle wait".to_owned());
         };
-        Self::publish_idle_slot(zone);
+        self.publish_idle_slot(zone);
         let frame = carrick_el1_abi::prepare_idle_frame(SOFT_ZONE_SLOT.index())
             .ok_or("the soft idle entry has no EL1 region")?;
         engine
@@ -702,9 +714,15 @@ impl SoftZone {
     /// on slot 0 is then recognized as needing its executor (`needs_executor`)
     /// so `probe_zone_runnable` takes and adopts it instead of looping in EL1's
     /// idle entry.
-    fn publish_idle_slot(zone: &carrick_el1_abi::ZoneTables) {
+    fn publish_idle_slot(&self, zone: &carrick_el1_abi::ZoneTables) {
         let passes = carrick_el1_abi::OwedPasses::new();
-        zone.publish_slot(SOFT_ZONE_SLOT, 0, None, 0, &passes);
+        zone.publish_slot(
+            SOFT_ZONE_SLOT,
+            0,
+            self.bound_cpu.map(carrick_hal::GuestCpuId::as_u32),
+            0,
+            &passes,
+        );
         passes.deliver(carrick_kernel::el1_zone::resched_slot);
         carrick_el1_abi::publish_zone_identity(SOFT_ZONE_SLOT.index(), 0, 0);
     }
@@ -717,7 +735,7 @@ impl SoftZone {
             participation.vacate_slot();
         }
         if let Some(zone) = carrick_kernel::el1_zone::zone() {
-            Self::publish_idle_slot(zone);
+            self.publish_idle_slot(zone);
         }
     }
 
@@ -742,7 +760,7 @@ impl SoftZone {
                 driver: SOFT_ZONE_DRIVER,
                 mm: self.mm,
                 serial: root.key().serial,
-                bound_cpu: None,
+                bound_cpu: self.bound_cpu,
                 affinity: root.control_slot().affinity_source(),
             },
             &mut SoftStoppedSlot,
@@ -1613,6 +1631,14 @@ where
             .map_err(|_| "soft A64 dispatcher poisoned".to_owned())?;
         self.zone = Some(SoftZone::start(engine, &dispatcher, context)?);
         Ok(())
+    }
+
+    /// Record the guest CPU bound to this carrier's zone slot for the next
+    /// load or idle publication (#4141).
+    pub fn set_bound_cpu(&mut self, cpu: Option<carrick_hal::GuestCpuId>) {
+        if let Some(zone) = self.zone.as_mut() {
+            zone.set_bound_cpu(cpu);
+        }
     }
 
     /// Publish `thread` as the task loaded on slot 0: its `CurrentTask`
@@ -3180,7 +3206,39 @@ mod tests {
         );
         assert_eq!(zone.queued_on_cpu(0), 1);
 
-        // Drain the synthetic queued record before carrier retirement.
+        // Updating `bound_cpu` (as `SoftA64Seat::note_bound_cpu` does) moves
+        // the published CPU on the next idle/load boundary; `None` unbinds it.
+        carrier.set_bound_cpu(Some(carrick_hal::GuestCpuId::new(2)));
+        carrier
+            .zone
+            .as_mut()
+            .expect("soft zone")
+            .vacate_task_slot();
+        assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
+        assert_eq!(zone.queued_on_cpu(2), 1);
+        assert_eq!(zone.queued_on_cpu(0), 0);
+        carrier
+            .zone
+            .as_mut()
+            .expect("soft zone")
+            .occupy_task_slot(&root)
+            .expect("reoccupy slot 0 on CPU 2");
+        assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
+        assert_eq!(zone.queued_on_cpu(2), 1);
+
+        carrier.set_bound_cpu(None);
+        carrier
+            .zone
+            .as_mut()
+            .expect("soft zone")
+            .vacate_task_slot();
+        assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), None);
+        assert_eq!(zone.queued_on_cpu(0), 0);
+        assert_eq!(zone.queued_on_cpu(2), 0);
+
+        // Drain the synthetic queued record and drop our root Arc before
+        // carrier retirement unmaps the EL1 region.
+        drop(root);
         let _ = zone.drain_slot(
             SOFT_ZONE_SLOT,
             &mut |record, _| zone.free_record(record.id),
