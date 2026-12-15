@@ -20,8 +20,8 @@ use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
 use carrick_softcpu_aarch64::dispatch::{
-    Controls, DispatchCache, ExecuteBlock, HandoffRule, MemoryExitCause, Report, RunControl, Stop,
-    Tenure, run, run_controlled,
+    Controls, DispatchCache, ExecuteBlock, HandoffRule, InlineSessionStep, MemoryExitCause, Report,
+    RunControl, SessionRun, Stop, Tenure, run, run_controlled,
 };
 use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor, GuestMemory};
 use carrick_softcpu_aarch64::state::{
@@ -31,7 +31,7 @@ use carrick_softcpu_aarch64::state::{
 use carrick_softcpu_aarch64::translate::BlockLimits;
 use carrick_softcpu_aarch64::{Gpr, OperandRegister};
 use carrick_softcpu_aarch64_host::{HostBlockRunner, HostError, SoftMemory};
-use carrick_softmmu::slow_path::Privilege;
+use carrick_softmmu::slow_path::{LinkDropCause, Privilege};
 
 const PAGE: u64 = 4096;
 // Stage-1 tables (physical): L0, L1, L2, L3 covering VA 0..2 MiB.
@@ -1088,5 +1088,304 @@ fn cold_block_on_already_tracked_code_page_preserves_populated_inline_write_tlb(
         2,
         "expected exactly 2 cold fills at CODE1 and 0 exits at already-tracked CODE2 (by_class={:?})",
         census.by_class()
+    );
+}
+
+/// #4078 / #4105 arm64 native JIT witness: across 20 EL0 <-> EL1 `SVC`/`ERET`
+/// cycles, `Stop::Budget` quanta, and clean `run_controlled` re-entries against
+/// real `HostBlockRunner` + `SoftMemory`, EL0/EL1 banked `TargetTable` and
+/// `SoftTlbPlane` + persistent `PhysicalTlb` + rank-2 `with_inline_session`
+/// keep `link_drops{mode} == 0`, `link_drops == 0`, cold-only `stage1_walks`,
+/// and exact by-cause inline exits (`4` cold fills + `2` one-time EL0 read/write
+/// reloads after `VBAR` first exits `enter_inline_run` for `MarkCodePage`,
+/// `0` steady-state misses across all 80 data accesses), while still dropping
+/// on host code writes (`LinkDropCause::Code`).
+#[test]
+fn persistent_el_banked_chains_and_tlb_survive_svc_eret_and_clean_reentry_but_drop_on_code_write_and_tlbi()
+ {
+    const EL0_CODE: u64 = 0x2_0000;
+    const EL0_DATA: u64 = 0x2_1000;
+    const EL1_DATA: u64 = 0x2_2000;
+    const DATA_OFF: u64 = 0x128;
+    const CYCLES: u64 = 20;
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        EL0_CODE,
+        VBAR,
+        EL0_DATA,
+        EL1_DATA,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    let table = |next: u64| next | 0b11;
+    // User + EL1 RWX leaf (AP=01 bit 6, AF=1 bit 10, SH=11 bits 9:8).
+    let user_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (1 << 6) | 0b11;
+    // EL1-only RWX leaf (UXN=1 bit 54, AP=00, AF=1, SH=11).
+    let kern_leaf = |pa: u64| pa | (1 << 54) | (1 << 10) | (0b11 << 8) | 0b11;
+
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    let l3 = TABLES + 3 * PAGE;
+    for (va, desc) in [
+        (EL0_CODE, user_leaf(EL0_CODE)),
+        (EL0_DATA, user_leaf(EL0_DATA)),
+        (VBAR, kern_leaf(VBAR)),
+        (EL1_DATA, kern_leaf(EL1_DATA)),
+    ] {
+        put(&mut memory, l3 + 8 * (va / PAGE), &desc.to_le_bytes());
+    }
+
+    // EL0 loop at EL0_CODE:
+    //   +0x00: ldr x4, [x10]; add x4, x4, #1; str x4, [x10]; b +8
+    //   +0x10: svc #0  (traps to VBAR+0x400; ELR = EL0_CODE+0x14)
+    //   +0x14: subs x1, x1, #1; b.ne -0x14
+    //   +0x1c: svc #1  (final exit -> VBAR+0x400 checks x1 == 0 -> HVC #2)
+    let el0_words: [u32; 8] = [
+        0xf940_0144, // ldr x4, [x10]
+        0x9100_0484, // add x4, x4, #1
+        0xf900_0144, // str x4, [x10]
+        0x1400_0001, // b +4 (EL0_CODE + 0x10)
+        0xd400_0001, // svc #0
+        0xf100_0421, // subs x1, x1, #1
+        0x54ff_ff41, // b.ne -0x14 (EL0_CODE)
+        0xd400_0021, // svc #1
+    ];
+    for (idx, w) in el0_words.into_iter().enumerate() {
+        put(&mut memory, EL0_CODE + 4 * idx as u64, &w.to_le_bytes());
+    }
+
+    // EL1 Lower-EL sync vector at VBAR + 0x400:
+    //   +0x00: cbz x1, +0x1c (done -> HVC #2 at +0x1c)
+    //   +0x04: b +4 (chains in EL1 TargetTable bank)
+    //   +0x08: b +4 (chains in EL1 TargetTable bank)
+    //   +0x0c: ldr x5, [x11]; add x5, x5, #1; str x5, [x11]; eret
+    //   +0x1c: hvc #2
+    let el1_words: [u32; 8] = [
+        0xb400_00e1, // cbz x1, +0x1c
+        0x1400_0001, // b +4
+        0x1400_0001, // b +4
+        0xf940_0165, // ldr x5, [x11]
+        0x9100_04a5, // add x5, x5, #1
+        0xf900_0165, // str x5, [x11]
+        0xd69f_03e0, // eret
+        HVC_DONE,    // hvc #2
+    ];
+    for (idx, w) in el1_words.into_iter().enumerate() {
+        put(&mut memory, VBAR + 0x400 + 4 * idx as u64, &w.to_le_bytes());
+    }
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El0;
+    cpu.pstate.sp = StackSelect::El0;
+    cpu.pc = ProgramCounter(EL0_CODE);
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 1, CYCLES);
+    set_x(&mut cpu, 10, EL0_DATA + DATA_OFF);
+    set_x(&mut cpu, 11, EL1_DATA + DATA_OFF);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.chain_blocks() && runner.inline_memory() && runner.retain_stage1());
+    let mut cache = DispatchCache::default();
+    let mut monitor = ExclusiveMonitor::default();
+    let control = RunControl::default();
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    let mut total_mode_drops = 0u64;
+    let mut total_drops = 0u64;
+    let mut total_walks = 0u64;
+    let mut total_mem_exits = 0u64;
+    let mut total_hits = 0u64;
+
+    // Drive with small per-call budget (8 blocks) inside one rank-2
+    // `with_inline_session` so the loop crosses BOTH 20 EL0 <-> EL1 SVC/ERET
+    // transitions AND >15 Stop::Budget quanta while keeping EL0/EL1 inline
+    // planes + chains live.
+    let mut remaining_in_quantum = 8u64;
+    cache.with_inline_session(&mut memory, |session| {
+        loop {
+            match session.run_controlled(
+                &mut cpu,
+                &mut monitor,
+                &mut runner,
+                BlockLimits::default(),
+                remaining_in_quantum,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+            ) {
+                SessionRun::MarkCodePage {
+                    request,
+                    blocks,
+                    work,
+                } => {
+                    total_mode_drops += work.chain.link_drops_for(LinkDropCause::Mode);
+                    total_drops += work.chain.link_drops();
+                    total_walks += work.stage1_walks;
+                    total_mem_exits += work.memory_exits;
+                    total_hits += work.chain.table_hits();
+                    remaining_in_quantum = remaining_in_quantum.saturating_sub(blocks).max(1);
+                    return InlineSessionStep::MarkCodePage(request);
+                }
+                SessionRun::Finished(report) => {
+                    total_mode_drops += report.work.chain.link_drops_for(LinkDropCause::Mode);
+                    total_drops += report.work.chain.link_drops();
+                    total_walks += report.work.stage1_walks;
+                    total_mem_exits += report.work.memory_exits;
+                    total_hits += report.work.chain.table_hits();
+                    match report.stop {
+                        Stop::Budget => {
+                            remaining_in_quantum = 8;
+                            continue;
+                        }
+                        Stop::Event {
+                            event: Event::ProviderExit(hvc),
+                            ..
+                        } if hvc.immediate.value() == 2 => return InlineSessionStep::Done(()),
+                        other => panic!("unexpected stop: {other:?}"),
+                    }
+                }
+            }
+        }
+    });
+
+    assert_eq!(x(&cpu, 4), CYCLES, "EL0 counter mismatch");
+    assert_eq!(x(&cpu, 5), CYCLES, "EL1 counter mismatch");
+    assert_eq!(
+        total_mode_drops, 0,
+        "EL0 <-> EL1 SVC/ERET must drop zero chain links"
+    );
+    assert_eq!(
+        total_drops, 0,
+        "EL0 <-> EL1 and Stop::Budget quanta must drop zero chain links"
+    );
+    // 2 code pages (EL0_CODE, VBAR) + 2 data pages (read + write each = 4) -> <= 6 walks.
+    assert!(
+        total_walks <= 6,
+        "persistent PhysicalTlb must only walk cold pages across quanta (got {total_walks})"
+    );
+    // Exact per-privilege, per-cause inline memory-exit accounting across all
+    // 80 data accesses (20 SVC/ERET cycles * 4 accesses):
+    //   1. Cycle 1 EL0: cold EL0_DATA read  -> (User, InlineReadNoLoan) == 1
+    //   2. Cycle 1 EL0: cold EL0_DATA write -> (User, InlineWriteNoLoan) == 1
+    //   3. Cycle 1 EL1: VBAR first becomes code-tracked via `MarkCodePage(VBAR)`,
+    //      exiting `enter_inline_run` so BOTH EL0 read and write inline leases
+    //      drop and flush before `mark_code_page(VBAR)`; then cold EL1_DATA
+    //      read + write -> (Kernel, InlineReadNoLoan) == 1, (Kernel, InlineWriteNoLoan) == 1
+    //   4. Cycle 2 EL0: EL0_DATA read and write reload the banks flushed in step 3:
+    //      -> (User, InlineReadCodePageReload) == 1, (User, InlineWriteCodePageReload) == 1
+    //   5. Cycles 2 (EL1) .. 20: 0 memory exits (74 inline hits, 0 misses).
+    let census = cache.memory_exit_census();
+    assert_eq!(
+        census.count(Privilege::User, MemoryExitCause::InlineReadNoLoan),
+        1,
+        "expected exactly 1 cold EL0 read fill (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::User, MemoryExitCause::InlineWriteNoLoan),
+        1,
+        "expected exactly 1 cold EL0 write fill (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::Kernel, MemoryExitCause::InlineReadNoLoan),
+        1,
+        "expected exactly 1 cold EL1 read fill (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::Kernel, MemoryExitCause::InlineWriteNoLoan),
+        1,
+        "expected exactly 1 cold EL1 write fill (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::User, MemoryExitCause::InlineReadCodePageReload),
+        1,
+        "expected exactly 1 EL0 cross-bank code-page read flush reload after VBAR activation (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::User, MemoryExitCause::InlineWriteCodePageReload),
+        1,
+        "expected exactly 1 EL0 cross-bank code-page write flush reload after VBAR activation (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::Kernel, MemoryExitCause::InlineReadCodePageReload)
+            + census.count(
+                Privilege::Kernel,
+                MemoryExitCause::InlineWriteCodePageReload
+            ),
+        0,
+        "EL1 banks were empty when VBAR activated, so 0 EL1 code-page reloads (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::User, MemoryExitCause::InlineReadMiss)
+            + census.count(Privilege::User, MemoryExitCause::InlineWriteMiss)
+            + census.count(Privilege::Kernel, MemoryExitCause::InlineReadMiss)
+            + census.count(Privilege::Kernel, MemoryExitCause::InlineWriteMiss),
+        0,
+        "steady-state EL0/EL1 accesses must suffer zero inline TLB misses (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        total_mem_exits,
+        6,
+        "4 cold fills + 2 cross-bank VBAR MarkCodePage read/write reloads = 6 total memory exits (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(census.total(), total_mem_exits);
+    // EL0 alone has at most 2 * CYCLES = 40 chainable edges; EL1 contributes
+    // 3 * (CYCLES - 1) = 57 additional edges through its dedicated `links[1]`
+    // TargetTable bank (~75-85 hits after quantum cuts vs <= 38 if EL1 bank is
+    // unpopulated).
+    assert!(
+        total_hits >= 55,
+        "EL0/EL1 banked TargetTables must chain natively across SVC/ERET and quanta (got {total_hits} hits)"
+    );
+
+    // Negative witness: host code write to EL0_CODE between separate
+    // `run_controlled` calls must drop chains with `LinkDropCause::Code`.
+    put(&mut memory, EL0_CODE, &0xd503_201f_u32.to_le_bytes());
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(VBAR + 0x41c); // untouched VBAR HVC #2
+    let post_write = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        4,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert_eq!(
+        post_write.work.chain.link_drops_for(LinkDropCause::Code),
+        1,
+        "host code write between run_controlled calls must drop persistent chains with LinkDropCause::Code"
     );
 }

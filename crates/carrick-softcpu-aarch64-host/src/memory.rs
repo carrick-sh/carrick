@@ -259,6 +259,18 @@ impl GuestMemory for SoftMemory {
         self.stage2.code_cache_domain()
     }
 
+    fn code_epoch(&self) -> u64 {
+        self.stage2.code_epoch()
+    }
+
+    fn tlb_generation(&self) -> u64 {
+        self.stage2.tlb_generation()
+    }
+
+    fn record_tlbi(&mut self) {
+        self.stage2.record_tlbi();
+    }
+
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.stage2.read(address, bytes)
     }
@@ -969,12 +981,14 @@ mod tests",
             0x4444_dddd_0000_0004,
             "post-TLBI store must update remapped DATA_B (tlbi-write flush)"
         );
-        // Restore TABLES_A mapping to DATA_A before Part 2.
+        // Restore TABLES_A mapping to DATA_A before Part 2 and record the
+        // architectural TLB maintenance so persistent PhysicalTlb invalidates.
         put(
             &mut memory,
             TABLES_A + 3 * PAGE + 8 * (DATA_VA / PAGE),
             &leaf(DATA_A).to_le_bytes(),
         );
+        memory.record_tlbi();
 
         // Part 2a: populate BOTH read and write planes for DATA_VA -> DATA_A under TABLES_A.
         cpu.named.ttbr0 = SystemValue(TABLES_A);

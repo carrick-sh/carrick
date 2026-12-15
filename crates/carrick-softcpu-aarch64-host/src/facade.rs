@@ -58,8 +58,8 @@ use carrick_mem::memory::{
 };
 use carrick_mmu_core::aarch64::PageTableError;
 use carrick_softcpu_aarch64::dispatch::{
-    AARCH64_RESIDENCY, Controls, DispatchCache, ExecuteBlock, HandoffRule, RunControl, RunWork,
-    SpawnExecutor, Stop, Tenure, run_controlled,
+    AARCH64_RESIDENCY, Controls, DispatchCache, ExecuteBlock, HandoffRule, InlineSessionStep,
+    RunControl, RunWork, SessionRun, SpawnExecutor, Stop, Tenure,
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
@@ -849,6 +849,11 @@ pub struct SoftStage2 {
     extents: ExtentTable,
     core: SoftCore,
     page_perms: BTreeMap<u64, MemPerms>,
+    /// Monotonic non-zero TLB/stage-2 mapping generation (`0` on saturation ->
+    /// fails closed). Advanced on every `protect_stage2`, `unmap_stage2*`, and
+    /// guest `TLBI` (`record_tlbi`), so persistent `PhysicalTlb` and `TargetTable`
+    /// entries invalidate across vCPUs and host exits.
+    tlb_generation: u64,
     last_abort: Option<Stage2Abort>,
     _ipc_pin: Option<Arc<dyn IpcWindowBacking>>,
 }
@@ -886,9 +891,14 @@ impl SoftStage2 {
             extents,
             core,
             page_perms: BTreeMap::new(),
+            tlb_generation: 1,
             last_abort: None,
             _ipc_pin: None,
         })
+    }
+
+    fn bump_tlb_generation(&mut self) {
+        self.tlb_generation = self.tlb_generation.checked_add(1).unwrap_or(0);
     }
 
     #[must_use]
@@ -1382,6 +1392,7 @@ impl SoftStage2 {
             }
             frame += GUEST_PAGE_BYTES;
         }
+        self.bump_tlb_generation();
         Ok(())
     }
 
@@ -1424,6 +1435,7 @@ impl SoftStage2 {
             self.page_perms.remove(&key);
         }
         let extent = Self::checked_window_extent(window.start, window.end)?;
+        self.bump_tlb_generation();
         self.remove_window(extent)
     }
 
@@ -1454,6 +1466,9 @@ impl SoftStage2 {
         };
         let host_granule = usize::try_from(self.geometry.host_backing_granule)
             .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
+        if !overlapping.is_empty() {
+            self.bump_tlb_generation();
+        }
         for extent in overlapping {
             let win_start = extent.ipa();
             let win_end = extent.end();
@@ -1783,6 +1798,18 @@ impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
         self.0.code_cache_domain()
     }
 
+    fn code_epoch(&self) -> u64 {
+        self.0.code_epoch()
+    }
+
+    fn tlb_generation(&self) -> u64 {
+        self.0.tlb_generation()
+    }
+
+    fn record_tlbi(&mut self) {
+        self.0.record_tlbi();
+    }
+
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.0.read(address, bytes)
     }
@@ -1829,6 +1856,22 @@ impl SoftGuestMemory for SoftStage2 {
     /// execute permission and retiring a window clear the frame as well.
     fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
         Some(self.extents.identity())
+    }
+
+    fn code_epoch(&self) -> u64 {
+        self.extents.code_epoch()
+    }
+
+    fn tlb_generation(&self) -> u64 {
+        if self.extents.is_terminal() {
+            0
+        } else {
+            self.tlb_generation
+        }
+    }
+
+    fn record_tlbi(&mut self) {
+        self.bump_tlb_generation();
     }
 
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
@@ -2524,128 +2567,339 @@ where
             }
         }
         let stage2_owner = Arc::clone(&self.stage2);
-        let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
-        self.tenure.acquire();
+        // Move `self.code` into a local before the borrow-epoch loop so
+        // `code.with_inline_session(&mut *stage2, ...)` borrows both `code`
+        // and `&mut *stage2` inside rank-2 `enter_inline_run` while leaving
+        // `self` free for `absorb_sgis` / `sample_counter` / `deliver_sgis`.
+        let mut resident = self.code.take();
         let mut discarded: Option<DispatchCache<X::Code>> = None;
+        let code = match resident.as_mut() {
+            Some(code) => code,
+            None => {
+                let cache = discarded.get_or_insert_with(DispatchCache::default);
+                cache.clear();
+                cache
+            }
+        };
         let mut quanta = 0;
         // Blocks of the current quantum spent by launches an SGI ended: that
         // stop ends the launch, not the quantum, so the run's block bound
         // (`block_quantum * max_quanta_per_exit`) holds however often the
         // guest sends one.
         let mut spent = 0;
-        while !self.max_quanta_per_exit.is_exhausted(quanta) {
-            self.absorb_sgis();
-            self.sample_counter();
-            let code = match self.code.as_mut() {
-                Some(code) => code,
-                None => {
-                    let cache = discarded.get_or_insert_with(DispatchCache::default);
-                    cache.clear();
-                    cache
-                }
-            };
-            let report = run_controlled(
-                &mut self.cpu,
-                &mut self.monitor,
-                &mut *stage2,
-                &mut self.executor,
-                BlockLimits::default(),
-                self.block_quantum - spent,
-                Controls {
-                    control: &self.seat.control,
-                    tenure: &mut self.tenure,
-                },
-                code,
-            );
-            self.work.accumulate(report.work);
-            self.deliver_sgis(&stage2_owner);
-            match report.stop {
-                Stop::Budget => {
-                    quanta += 1;
-                    spent = 0;
-                }
-                // The SGI was delivered above, before this seat runs another
-                // block (#3409). The stop keeps the borrow, so the monitor
-                // stays: no context switch happened, and the guest is owed
-                // no kick.
-                Stop::SgiSent => {
-                    spent += report.blocks;
-                    if spent >= self.block_quantum {
-                        quanta += 1;
-                        spent = 0;
+        enum SessionOutcome {
+            Return(Result<Aarch64Exit, TrapError>),
+            Handoff,
+            Wfi(Option<std::time::Instant>),
+            CheckRootExit,
+            CurrentElPanic {
+                x0: u64,
+                source_line: u64,
+                registers: carrick_el1_abi::ArmEntryFatalRegisters,
+            },
+            FetchFault(VirtualAddress),
+            MemoryFault {
+                gpa: u64,
+                pc: u64,
+            },
+        }
+        let outcome = (|| -> Result<Aarch64Exit, TrapError> {
+            let mut stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+            self.tenure.acquire();
+            loop {
+                let step = code.with_inline_session(&mut *stage2, |session| loop {
+                    if self.max_quanta_per_exit.is_exhausted(quanta) {
+                        return InlineSessionStep::Done(SessionOutcome::Return(Err(
+                            TrapError::UnexpectedExit {
+                                reason: format!(
+                                    "soft CPU block budget ({}) exhausted at PC={:#x}",
+                                    self.block_quantum.saturating_mul(
+                                        self.max_quanta_per_exit.bound().unwrap_or(quanta)
+                                    ),
+                                    self.cpu.pc.0
+                                ),
+                            },
+                        )));
                     }
-                }
-                Stop::Kicked => return Ok(Aarch64Exit::Kicked),
-                // A hand-off is not a kick (#3392): the borrow goes to the
-                // borrower first in line and this run queues behind it,
-                // inside this `run`, so the engine never sees an exit and
-                // the guest never a kick IRQ. Its SGIs were delivered above,
-                // under the borrow. Giving the borrow up is a context
-                // switch, which may clear the local monitor (D1.7.2), and
-                // is not a quantum.
-                //
-                // The hand-off rule withholds a hand-off while the monitor is
-                // open, up to its `CAP`; one served with it open is forced.
-                Stop::Handoff => {
-                    self.handoffs.handoffs += 1;
-                    #[cfg(any(test, feature = "test-support"))]
-                    self.seat.handoffs.fetch_add(1, Ordering::Release);
-                    if self.monitor.is_open() {
-                        self.handoffs.forced += 1;
-                        carrick_kernel::probes::soft_handoff_forced(
-                            self.seat.mpidr,
-                            u64::from(self.tenure.deferred()),
-                        );
-                    }
-                    self.monitor.clear();
-                    drop(stage2);
-                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
-                    self.tenure.acquire();
-                }
-                // The WFI retired. It completes when the GIC asserts this
-                // PE's IRQ input, masked or not; until then the thread parks
-                // outside the stage-2 borrow for the timer or a kick.
-                Stop::Event {
-                    event: Event::Hint(Hint::Wfi),
-                    ..
-                } => {
                     self.absorb_sgis();
                     self.sample_counter();
-                    if self.cpu.irq_pending() {
-                        continue;
+                    let report = match session.run_controlled(
+                        &mut self.cpu,
+                        &mut self.monitor,
+                        &mut self.executor,
+                        BlockLimits::default(),
+                        self.block_quantum - spent,
+                        Controls {
+                            control: &self.seat.control,
+                            tenure: &mut self.tenure,
+                        },
+                    ) {
+                        SessionRun::MarkCodePage {
+                            request,
+                            blocks,
+                            work,
+                        } => {
+                            self.work.accumulate(work);
+                            spent += blocks;
+                            return InlineSessionStep::MarkCodePage(request);
+                        }
+                        SessionRun::Finished(report) => report,
+                    };
+                    self.work.accumulate(report.work);
+                    self.deliver_sgis(&stage2_owner);
+                    match report.stop {
+                        Stop::Budget => {
+                            quanta += 1;
+                            spent = 0;
+                        }
+                        // The SGI was delivered above, before this seat runs another
+                        // block (#3409). The stop keeps the borrow, so the monitor
+                        // stays: no context switch happened, and the guest is owed
+                        // no kick.
+                        Stop::SgiSent => {
+                            spent += report.blocks;
+                            if spent >= self.block_quantum {
+                                quanta += 1;
+                                spent = 0;
+                            }
+                        }
+                        Stop::Kicked => {
+                            return InlineSessionStep::Done(SessionOutcome::Return(Ok(
+                                Aarch64Exit::Kicked,
+                            )));
+                        }
+                        // A hand-off is not a kick (#3392): the borrow goes to the
+                        // borrower first in line and this run queues behind it,
+                        // inside this `run`, so the engine never sees an exit and
+                        // the guest never a kick IRQ. Its SGIs were delivered above,
+                        // under the borrow. Giving the borrow up is a context
+                        // switch, which may clear the local monitor (D1.7.2), and
+                        // is not a quantum.
+                        //
+                        // The hand-off rule withholds a hand-off while the monitor is
+                        // open, up to its `CAP`; one served with it open is forced.
+                        Stop::Handoff => {
+                            self.handoffs.handoffs += 1;
+                            #[cfg(any(test, feature = "test-support"))]
+                            self.seat.handoffs.fetch_add(1, Ordering::Release);
+                            if self.monitor.is_open() {
+                                self.handoffs.forced += 1;
+                                carrick_kernel::probes::soft_handoff_forced(
+                                    self.seat.mpidr,
+                                    u64::from(self.tenure.deferred()),
+                                );
+                            }
+                            self.monitor.clear();
+                            return InlineSessionStep::Done(SessionOutcome::Handoff);
+                        }
+                        // The WFI retired. It completes when the GIC asserts this
+                        // PE's IRQ input, masked or not; until then the thread parks
+                        // outside the stage-2 borrow for the timer or a kick.
+                        Stop::Event {
+                            event: Event::Hint(Hint::Wfi),
+                            ..
+                        } => {
+                            self.absorb_sgis();
+                            self.sample_counter();
+                            if self.cpu.irq_pending() {
+                                continue;
+                            }
+                            let deadline = self
+                                .cpu
+                                .virtual_timer_deadline()
+                                .and_then(|count| self.virtual_clock().counter_instant(count));
+                            return InlineSessionStep::Done(SessionOutcome::Wfi(deadline));
+                        }
+                        Stop::Event {
+                            event: Event::Hint(Hint::Wfe),
+                            ..
+                        } => {
+                            return InlineSessionStep::Done(SessionOutcome::Return(Ok(
+                                Aarch64Exit::Halt,
+                            )));
+                        }
+                        Stop::Event {
+                            event: Event::ProviderExit(exit),
+                            ..
+                        } => match classify_hvc_immediate(exit.immediate.value()) {
+                            HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
+                                return InlineSessionStep::Done(SessionOutcome::Return(Ok(
+                                    Aarch64Exit::MaintenanceDone,
+                                )));
+                            }
+                            HvcImmediateKind::Kick => {
+                                return InlineSessionStep::Done(SessionOutcome::Return(
+                                    self.take_el0_kick_boundary().map(|()| Aarch64Exit::Kicked),
+                                ));
+                            }
+                            HvcImmediateKind::Idle => {
+                                return InlineSessionStep::Done(SessionOutcome::Return(Ok(
+                                    Aarch64Exit::Halt,
+                                )));
+                            }
+                            HvcImmediateKind::MetadataGrant => match self.read_gpr(0) {
+                                Err(err) => {
+                                    return InlineSessionStep::Done(SessionOutcome::Return(Err(
+                                        err,
+                                    )));
+                                }
+                                Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_ROOT_EXIT => {
+                                    return InlineSessionStep::Done(SessionOutcome::CheckRootExit);
+                                }
+                                Ok(_) => {
+                                    // Single-process soft bring-up does not run a dynamic
+                                    // metadata allocator; fail closed with `ERR_DENIED`
+                                    // rather than echoing unallocated request arguments.
+                                    if let Some(mb) = carrick_el1_abi::metadata_mailbox_host()
+                                        && mb.claim_request().is_some()
+                                    {
+                                        mb.publish_response(
+                                            carrick_el1_abi::METADATA_GRANT_ERR_DENIED,
+                                            0,
+                                            0,
+                                            0,
+                                        );
+                                    }
+                                    quanta += 1;
+                                }
+                            },
+                            HvcImmediateKind::SyscallOrFault => {
+                                if let Some(mailbox) = self.mailbox.as_mut() {
+                                    match mailbox.take_request() {
+                                        Ok(Some(req)) => {
+                                            // Keep `cpu.el1.esr` synchronized with the
+                                            // mailbox's saved syndrome for fault diagnostics.
+                                            self.cpu.el1.esr = Syndrome(req.esr);
+                                            return InlineSessionStep::Done(
+                                                SessionOutcome::Return(Ok(Aarch64Exit::Syscall {
+                                                    frame: req.frame,
+                                                    resume_pc: req.resume_pc,
+                                                    current_guest_sp: Some(req.sp),
+                                                })),
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(err) => {
+                                            return InlineSessionStep::Done(
+                                                SessionOutcome::Return(Err(TrapError::Hypervisor(
+                                                    format!(
+                                                        "aarch64 syscall mailbox protocol error: {err:?}"
+                                                    ),
+                                                ))),
+                                            );
+                                        }
+                                    }
+                                }
+                                let syndrome = self.cpu.el1.esr.0;
+                                if decode_el0_sys64_read(syndrome).is_some() {
+                                    return InlineSessionStep::Done(SessionOutcome::Return(Ok(
+                                        Aarch64Exit::Sys64Read { esr: syndrome },
+                                    )));
+                                }
+                                let fault = (|| -> Result<Aarch64Exit, TrapError> {
+                                    Ok(Aarch64Exit::EL0Fault {
+                                        syndrome,
+                                        elr: self.cpu.el1.elr.0,
+                                        far: self.cpu.el1.far.0,
+                                        x16: self.read_gpr(16)?,
+                                        x17: self.read_gpr(17)?,
+                                        x29: self.read_gpr(29)?,
+                                        x30: self.read_gpr(30)?,
+                                        sp: self.cpu.sp_el0.0,
+                                        from_el0_direct: false,
+                                    })
+                                })();
+                                return InlineSessionStep::Done(SessionOutcome::Return(fault));
+                            }
+                            HvcImmediateKind::CurrentElFault => {
+                                let x0 = self.read_gpr(0).unwrap_or(0);
+                                if x0 == carrick_el1_abi::PANIC_SENTINEL {
+                                    let source_line = self.read_gpr(1).unwrap_or(0);
+                                    let registers = carrick_el1_abi::ArmEntryFatalRegisters {
+                                        reason: self.read_gpr(2).ok(),
+                                        source_location: self.read_gpr(3).ok(),
+                                        pc: Some(self.cpu.pc.0),
+                                        lr: self.read_gpr(30).ok(),
+                                        fp: self.read_gpr(29).ok(),
+                                        sp_el0: Some(self.cpu.sp_el0.0),
+                                        sp_el1: Some(self.cpu.sp_el1.0),
+                                        esr_el1: Some(self.cpu.el1.esr.0),
+                                        far_el1: Some(self.cpu.el1.far.0),
+                                        elr_el1: Some(self.cpu.el1.elr.0),
+                                        spsr_el1: Some(self.cpu.el1.spsr.0),
+                                    };
+                                    return InlineSessionStep::Done(
+                                        SessionOutcome::CurrentElPanic {
+                                            x0,
+                                            source_line,
+                                            registers,
+                                        },
+                                    );
+                                }
+                                return InlineSessionStep::Done(SessionOutcome::Return(Err(
+                                    TrapError::UnexpectedException {
+                                        syndrome: self.cpu.el1.esr.0,
+                                        virtual_address: self.cpu.el1.far.0,
+                                        physical_address: self.cpu.el1.elr.0,
+                                    },
+                                )));
+                            }
+                            HvcImmediateKind::Unknown(imm) => {
+                                return InlineSessionStep::Done(SessionOutcome::Return(Err(
+                                    TrapError::UnexpectedExit {
+                                        reason: format!(
+                                            "unallocated HVC #{imm} at PC={:#x} ELR={:#x} ESR={:#x}",
+                                            self.cpu.pc.0, self.cpu.el1.elr.0, self.cpu.el1.esr.0
+                                        ),
+                                    },
+                                )));
+                            }
+                        },
+                        Stop::Fetch(va) => {
+                            return InlineSessionStep::Done(SessionOutcome::FetchFault(va));
+                        }
+                        Stop::Event {
+                            instruction,
+                            event: Event::MemoryFault(fault),
+                        } => {
+                            return InlineSessionStep::Done(SessionOutcome::MemoryFault {
+                                gpa: fault.address.0,
+                                pc: instruction.pc().0,
+                            });
+                        }
+                        other => {
+                            return InlineSessionStep::Done(SessionOutcome::Return(Err(
+                                TrapError::UnexpectedExit {
+                                    reason: format!(
+                                        "soft CPU stopped: {other:?} at PC={:#x}",
+                                        self.cpu.pc.0
+                                    ),
+                                },
+                            )));
+                        }
                     }
-                    let deadline = self
-                        .cpu
-                        .virtual_timer_deadline()
-                        .and_then(|count| self.virtual_clock().counter_instant(count));
-                    // The park gives the borrow up: a context switch, which
-                    // may clear the local monitor (D1.7.2).
-                    drop(stage2);
-                    self.monitor.clear();
-                    self.idle_parks += 1;
-                    self.seat.park(deadline);
-                    stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
-                    self.tenure.acquire();
-                }
-                Stop::Event {
-                    event: Event::Hint(Hint::Wfe),
-                    ..
-                } => return Ok(Aarch64Exit::Halt),
-                Stop::Event {
-                    event: Event::ProviderExit(exit),
-                    ..
-                } => match classify_hvc_immediate(exit.immediate.value()) {
-                    HvcImmediateKind::Maintenance | HvcImmediateKind::ServiceReturn => {
-                        return Ok(Aarch64Exit::MaintenanceDone);
+                });
+                match step {
+                    SessionOutcome::Return(result) => return result,
+                    // `with_inline_session` has dropped and flushed every inline
+                    // TLB lease before returning, so releasing `stage2` cannot
+                    // leave any borrowed host pointer live.
+                    SessionOutcome::Handoff => {
+                        drop(stage2);
+                        stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+                        self.tenure.acquire();
                     }
-                    HvcImmediateKind::Kick => {
-                        self.take_el0_kick_boundary()?;
-                        return Ok(Aarch64Exit::Kicked);
+                    SessionOutcome::Wfi(deadline) => {
+                        // The park gives the borrow up: a context switch, which
+                        // may clear the local monitor (D1.7.2).
+                        drop(stage2);
+                        self.monitor.clear();
+                        self.idle_parks += 1;
+                        self.seat.park(deadline);
+                        stage2 = stage2_owner.arbiter.borrow_for_run(&self.seat);
+                        self.tenure.acquire();
                     }
-                    HvcImmediateKind::Idle => return Ok(Aarch64Exit::Halt),
-                    HvcImmediateKind::MetadataGrant
-                        if self.read_gpr(0)? == carrick_el1_abi::GRANT_OP_ROOT_EXIT =>
-                    {
+                    SessionOutcome::CheckRootExit => {
                         // The in-ring root owner's terminal crossing. A
                         // refused one leaves EL1 to fail closed.
                         let exit = authenticated_root_exit(
@@ -2667,155 +2921,59 @@ where
                             None => quanta += 1,
                         }
                     }
-                    HvcImmediateKind::MetadataGrant => {
-                        // Single-process soft bring-up does not run a dynamic
-                        // metadata allocator; fail closed with `ERR_DENIED`
-                        // rather than echoing unallocated request arguments.
-                        if let Some(mb) = carrick_el1_abi::metadata_mailbox_host()
-                            && mb.claim_request().is_some()
-                        {
-                            mb.publish_response(
-                                carrick_el1_abi::METADATA_GRANT_ERR_DENIED,
-                                0,
-                                0,
-                                0,
-                            );
-                        }
-                        quanta += 1;
-                    }
-                    HvcImmediateKind::SyscallOrFault => {
-                        if let Some(mailbox) = self.mailbox.as_mut() {
-                            match mailbox.take_request() {
-                                Ok(Some(req)) => {
-                                    // Keep `cpu.el1.esr` synchronized with the
-                                    // mailbox's saved syndrome for fault diagnostics.
-                                    self.cpu.el1.esr = Syndrome(req.esr);
-                                    return Ok(Aarch64Exit::Syscall {
-                                        frame: req.frame,
-                                        resume_pc: req.resume_pc,
-                                        current_guest_sp: Some(req.sp),
-                                    });
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    return Err(TrapError::Hypervisor(format!(
-                                        "aarch64 syscall mailbox protocol error: {err:?}"
-                                    )));
-                                }
-                            }
-                        }
-                        let syndrome = self.cpu.el1.esr.0;
-                        if decode_el0_sys64_read(syndrome).is_some() {
-                            return Ok(Aarch64Exit::Sys64Read { esr: syndrome });
-                        }
-                        return Ok(Aarch64Exit::EL0Fault {
-                            syndrome,
-                            elr: self.cpu.el1.elr.0,
-                            far: self.cpu.el1.far.0,
-                            x16: self.read_gpr(16)?,
-                            x17: self.read_gpr(17)?,
-                            x29: self.read_gpr(29)?,
-                            x30: self.read_gpr(30)?,
-                            sp: self.cpu.sp_el0.0,
-                            from_el0_direct: false,
-                        });
-                    }
-                    HvcImmediateKind::CurrentElFault => {
-                        let x0 = self.read_gpr(0).unwrap_or(0);
-                        if x0 == carrick_el1_abi::PANIC_SENTINEL {
-                            let source_line = self.read_gpr(1).unwrap_or(0);
-                            let registers = carrick_el1_abi::ArmEntryFatalRegisters {
-                                reason: self.read_gpr(2).ok(),
-                                source_location: self.read_gpr(3).ok(),
-                                pc: Some(self.cpu.pc.0),
-                                lr: self.read_gpr(30).ok(),
-                                fp: self.read_gpr(29).ok(),
-                                sp_el0: Some(self.cpu.sp_el0.0),
-                                sp_el1: Some(self.cpu.sp_el1.0),
-                                esr_el1: Some(self.cpu.el1.esr.0),
-                                far_el1: Some(self.cpu.el1.far.0),
-                                elr_el1: Some(self.cpu.el1.elr.0),
-                                spsr_el1: Some(self.cpu.el1.spsr.0),
-                            };
-                            let message =
-                                if carrick_el1_abi::is_entry_binding_fatal(x0, source_line) {
-                                    match soft_entry_binding_fatal(&stage2, registers) {
-                                        Some(context) => format!("{context}"),
-                                        None => format!(
-                                            "{}",
-                                            carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(
-                                                &registers
-                                            )
-                                        ),
-                                    }
-                                } else {
-                                    format!(
-                                        "{}",
-                                        carrick_el1_abi::ArmEl1FatalReport::Panic {
-                                            sentinel: x0,
-                                            elr_el1: self.cpu.el1.elr.0,
-                                            source_line,
-                                            source_column: self.read_gpr(2).unwrap_or(0),
-                                            publication_detail: self.read_gpr(3).unwrap_or(0),
-                                        }
+                    SessionOutcome::CurrentElPanic {
+                        x0,
+                        source_line,
+                        registers,
+                    } => {
+                        let message = if carrick_el1_abi::is_entry_binding_fatal(x0, source_line) {
+                            match soft_entry_binding_fatal(&stage2, registers) {
+                                Some(context) => format!("{context}"),
+                                None => format!(
+                                    "{}",
+                                    carrick_el1_abi::ArmEl1FatalReport::EntryUnavailable(
+                                        &registers
                                     )
-                                };
-                            return Err(TrapError::Hypervisor(format!(
-                                "soft A64 EL1 fatal: {message}"
-                            )));
-                        }
-                        return Err(TrapError::UnexpectedException {
-                            syndrome: self.cpu.el1.esr.0,
-                            virtual_address: self.cpu.el1.far.0,
-                            physical_address: self.cpu.el1.elr.0,
-                        });
+                                ),
+                            }
+                        } else {
+                            format!(
+                                "{}",
+                                carrick_el1_abi::ArmEl1FatalReport::Panic {
+                                    sentinel: x0,
+                                    elr_el1: self.cpu.el1.elr.0,
+                                    source_line,
+                                    source_column: self.read_gpr(2).unwrap_or(0),
+                                    publication_detail: self.read_gpr(3).unwrap_or(0),
+                                }
+                            )
+                        };
+                        return Err(TrapError::Hypervisor(format!(
+                            "soft A64 EL1 fatal: {message}"
+                        )));
                     }
-                    HvcImmediateKind::Unknown(imm) => {
+                    SessionOutcome::FetchFault(va) => {
                         return Err(TrapError::UnexpectedExit {
                             reason: format!(
-                                "unallocated HVC #{imm} at PC={:#x} ELR={:#x} ESR={:#x}",
-                                self.cpu.pc.0, self.cpu.el1.elr.0, self.cpu.el1.esr.0
+                                "soft CPU instruction fetch fault at VA={:#x} stage2_abort={:?}",
+                                va.0,
+                                stage2.last_abort()
                             ),
                         });
                     }
-                },
-                Stop::Fetch(va) => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!(
-                            "soft CPU instruction fetch fault at VA={:#x} stage2_abort={:?}",
-                            va.0,
-                            stage2.last_abort()
-                        ),
-                    });
-                }
-                Stop::Event {
-                    instruction,
-                    event: Event::MemoryFault(fault),
-                } => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!(
-                            "soft CPU stage-2 memory fault at GPA={:#x} PC={:#x} abort={:?}",
-                            fault.address.0,
-                            instruction.pc().0,
-                            stage2.last_abort()
-                        ),
-                    });
-                }
-                other => {
-                    return Err(TrapError::UnexpectedExit {
-                        reason: format!("soft CPU stopped: {other:?} at PC={:#x}", self.cpu.pc.0),
-                    });
+                    SessionOutcome::MemoryFault { gpa, pc } => {
+                        return Err(TrapError::UnexpectedExit {
+                            reason: format!(
+                                "soft CPU stage-2 memory fault at GPA={gpa:#x} PC={pc:#x} abort={:?}",
+                                stage2.last_abort()
+                            ),
+                        });
+                    }
                 }
             }
-        }
-        Err(TrapError::UnexpectedExit {
-            reason: format!(
-                "soft CPU block budget ({}) exhausted at PC={:#x}",
-                self.block_quantum
-                    .saturating_mul(self.max_quanta_per_exit.bound().unwrap_or(quanta)),
-                self.cpu.pc.0
-            ),
-        })
+        })();
+        self.code = resident;
+        outcome
     }
 }
 
@@ -6426,10 +6584,8 @@ mod tests {
             }
 
             fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
-                // Key by (el1, pc) when `is_el1` exists, or pc before; here we
-                // track linked addresses to observe every `unlink` call.
                 self.linked
-                    .insert((false, resident.prepared().0.guest().start().0))
+                    .insert((resident.is_el1(), resident.prepared().0.guest().start().0))
             }
 
             fn unlink(&mut self, frame: Option<FrameGpa>) -> bool {
@@ -6603,24 +6759,38 @@ mod tests {
             work.stage1_walks
         );
 
-        // Negative witness 1: host code write between runs must bump code_epoch
-        // and drop links with LinkDropCause::Code.
+        // Negative witness 1: host code write to EL0_CODE between runs must bump
+        // `code_epoch` so `ChainState::reconcile` IMMEDIATELY drops links with
+        // `LinkDropCause::Code` on the very first block at untouched `VBAR + 0x40c`
+        // (before `EL0_CODE` is even fetched!).
         {
             let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
             stage2
                 .write_gpa_bytes(EL0_CODE, &0xd503_201f_u32.to_le_bytes())
                 .expect("rewrite code word");
         }
+        vcpu.set_block_bound(1, 1);
+        let _ = vcpu.run();
+        assert_eq!(
+            vcpu.run_work().chain.link_drops_for(LinkDropCause::Code),
+            1,
+            "host write to a code page between runs must immediately trigger LinkDropCause::Code on next entry"
+        );
+        // Resume unbounded to complete the cycle back to HVC #5 (re-linking cleanly).
+        vcpu.max_quanta_per_exit = carrick_softmmu::SoftBlockBudget::Unbounded;
+        vcpu.block_quantum = 2;
         let exit = vcpu.run().expect("post-code-write cycle");
         assert!(matches!(exit, Aarch64Exit::Halt));
         assert_eq!(
             vcpu.run_work().chain.link_drops_for(LinkDropCause::Code),
             1,
-            "host write to a code page between runs must trigger LinkDropCause::Code"
+            "re-translating other stale blocks on EL0_CODE must not spuriously unlink newly linked gen2 blocks"
         );
+        let walks_before_protect = vcpu.run_work().stage1_walks;
 
         // Negative witness 2: stage-2 permission edit between runs must bump
-        // tlb_generation and drop links with LinkDropCause::Tlb.
+        // `tlb_generation` so `ChainState::reconcile` immediately drops links
+        // with `LinkDropCause::Tlb` and invalidates persistent `PhysicalTlb`.
         {
             let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
             stage2
@@ -6641,6 +6811,10 @@ mod tests {
             vcpu.run_work().chain.link_drops_for(LinkDropCause::Tlb),
             1,
             "stage-2 permission edit between runs must trigger LinkDropCause::Tlb"
+        );
+        assert!(
+            vcpu.run_work().stage1_walks > walks_before_protect,
+            "stage-2 permission edit must invalidate persistent PhysicalTlb and force re-walk"
         );
     }
 }

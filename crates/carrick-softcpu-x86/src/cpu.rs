@@ -1,8 +1,8 @@
 //! Level 0 `SoftCpu` execution engine and executable code-buffer management.
 
 use carrick_softmmu::block_cache::{
-    BlockCache, BlockLink, ChainSlot, ChainSlots, CodeBytes, ResidencyBudget, ResidencyCensus,
-    ResidentBlocks,
+    BlockCache, BlockLink, ChainGeneration, ChainSlot, ChainSlots, ChainState, ChainTransition,
+    CodeBytes, ResidencyBudget, ResidencyCensus, ResidentBlocks,
 };
 use carrick_softmmu::slow_path::{ChainWorkCounters, LinkDropCause};
 use carrick_softmmu::{ExtentTable, InventoryTerminal, SoftRequester, SoftSeatError};
@@ -137,24 +137,8 @@ const CHAIN_SLOTS: u32 = 2 * X86_RESIDENT_BLOCKS as u32;
 /// (`max_block_insns`, `max_block_span`). Mode is part of [`BlockKey`], not
 /// the generation, and stepping (`limits.2`) is launch-local rather than a
 /// generation transition. CR3 counts through the TLB flush.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ChainGeneration {
-    identity: crate::context::ContextIdentity,
-    code_epoch: u64,
-    tlb_flush_generation: u64,
-    max_block_insns: usize,
-    max_block_span: usize,
-}
-
-/// Lifecycle state of in-JIT links owned by [`SoftCpu`] (#3863).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ChainState {
-    /// No link exists: fresh CPU, after `invalidate_translated_blocks`, or
-    /// while chaining is off (`jit_chaining` false or code epoch saturated to 0).
-    Unbound,
-    /// Every linked word was validated under this generation.
-    Bound(ChainGeneration),
-}
+type X86ChainGeneration = ChainGeneration<crate::context::ContextIdentity, (usize, usize)>;
+type X86ChainState = ChainState<crate::context::ContextIdentity, (usize, usize)>;
 
 /// Pending direct-exit link request left by the previous launch (#3863).
 /// Bound to the launch's native SIMD class and [`ModeKey`].
@@ -220,7 +204,7 @@ pub struct SoftCpu {
     /// last unlink-all, and the generation state they were linked under.
     chain_slots: std::sync::Arc<ChainSlots>,
     chain_linked: Vec<ChainSlot>,
-    chain_state: ChainState,
+    chain_state: X86ChainState,
     jit_chaining: bool,
     /// The link word the last launch left through, its native SIMD class,
     /// and the launch mode key it was taken under.
@@ -777,7 +761,7 @@ impl SoftCpu {
         self.chain_site = None;
         self.chain_pred = BlockLink::NONE;
         self.unlink_all_chains(None);
-        self.chain_state = ChainState::Unbound;
+        self.chain_state.reset();
         self.blocks.clear();
     }
 
@@ -940,48 +924,17 @@ impl SoftCpu {
         // still observes and executes a generation-move or chaining-off drop.
         let chaining_enabled = self.jit_chaining && domain_code_epoch != 0;
         let chainable = chaining_enabled && !limits.2;
-        let generation = ChainGeneration {
+        let generation = X86ChainGeneration {
             identity: self.ctx.identity(),
             code_epoch: domain_code_epoch,
-            tlb_flush_generation,
-            max_block_insns: max_i,
-            max_block_span: max_s,
+            tlb_generation: tlb_flush_generation,
+            limits: (max_i, max_s),
         };
-        let same_generation = self.chain_state == ChainState::Bound(generation);
-        match (self.chain_state, chaining_enabled) {
-            (ChainState::Unbound, false) => {}
-            (ChainState::Bound(_), false) => {
-                self.unlink_all_chains(Some(LinkDropCause::Off));
-                self.chain_state = ChainState::Unbound;
-            }
-            (ChainState::Unbound, true) => {
-                self.chain_state = ChainState::Bound(generation);
-            }
-            (ChainState::Bound(prev), true) if prev == generation => {}
-            (ChainState::Bound(prev), true) => {
-                let cause = LinkDropCause::single(&[
-                    (
-                        LinkDropCause::Identity,
-                        prev.identity != generation.identity,
-                    ),
-                    (
-                        LinkDropCause::Code,
-                        prev.code_epoch != generation.code_epoch,
-                    ),
-                    (
-                        LinkDropCause::Tlb,
-                        prev.tlb_flush_generation != generation.tlb_flush_generation,
-                    ),
-                    (
-                        LinkDropCause::Limits,
-                        (prev.max_block_insns, prev.max_block_span)
-                            != (generation.max_block_insns, generation.max_block_span),
-                    ),
-                ]);
-                self.unlink_all_chains(cause);
-                self.chain_state = ChainState::Bound(generation);
-            }
+        let transition = self.chain_state.reconcile(chaining_enabled, generation);
+        if let ChainTransition::DropAll(cause) = transition {
+            self.unlink_all_chains(cause);
         }
+        let same_generation = transition.keeps_previous_links();
         // An exit taken under another generation or another mode is not
         // linked; a stepping launch (`!chainable`) also discards any pending
         // link request. It links the next time it is taken normally.

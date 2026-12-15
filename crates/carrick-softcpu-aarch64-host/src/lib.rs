@@ -151,10 +151,11 @@ pub struct HostBlockRunner {
     inline_memory: bool,
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     chain_blocks: bool,
-    /// SIMD and scalar blocks have different host stack layouts. A launch
-    /// can only inherit an entry from the bank matching its cold prologue.
+    /// Separate `[el1][simd]` target table banks: EL0 (`[0]`) and EL1 (`[1]`)
+    /// stay independent so `SVC`/`ERET` drops zero chain links (`link_drops{mode} == 0`),
+    /// and scalar (`[0]`) vs SIMD (`[1]`) blocks keep their distinct host stack layouts.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-    links: [SoftA64TargetTable; 2],
+    links: [[SoftA64TargetTable; 2]; 2],
     /// The engine frame region: the frame is its last element, so everything
     /// below it is headroom for host signal frames.
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
@@ -190,7 +191,9 @@ impl HostBlockRunner {
                     != Some(std::ffi::OsStr::new("0")),
             chain_blocks: std::env::var_os("CARRICK_SOFT_AARCH64_CHAIN").as_deref()
                 != Some(std::ffi::OsStr::new("0")),
-            links: core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL)),
+            links: core::array::from_fn(|_| {
+                core::array::from_fn(|_| SoftA64TargetTable::new(&SOFT_A64_TARGET_SEAL))
+            }),
             region: vec![BlockFrame::default(); frames].into_boxed_slice(),
         })
     }
@@ -289,7 +292,7 @@ impl ExecuteBlock for HostBlockRunner {
         if let Some((pc, entry)) = code.linked
             && let Some(entry) = core::num::NonZeroU64::new(entry as u64)
         {
-            let bank = &mut self.links[usize::from(code.simd)];
+            let bank = &mut self.links[usize::from(resident.is_el1())][usize::from(code.simd)];
             let index = frame::chain_slot(pc.0);
             if bank
                 .owner_at(&SOFT_A64_TARGET_SEAL, index)
@@ -312,14 +315,16 @@ impl ExecuteBlock for HostBlockRunner {
     #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
     fn unlink(&mut self, frame: Option<carrick_guest_arch::FrameGpa>) -> bool {
         let mut removed = false;
-        for bank in &mut self.links {
-            let cleared = match frame {
-                None => bank.unlink_all(&SOFT_A64_TARGET_SEAL),
-                Some(target) => {
-                    bank.unlink_where(&SOFT_A64_TARGET_SEAL, |owner| owner.frame() == target)
-                }
-            };
-            removed |= cleared > 0;
+        for el_banks in &mut self.links {
+            for bank in el_banks {
+                let cleared = match frame {
+                    None => bank.unlink_all(&SOFT_A64_TARGET_SEAL),
+                    Some(target) => {
+                        bank.unlink_where(&SOFT_A64_TARGET_SEAL, |owner| owner.frame() == target)
+                    }
+                };
+                removed |= cleared > 0;
+            }
         }
         removed
     }
@@ -418,9 +423,10 @@ impl HostBlockRunner {
         budget: Option<ChainBudget<'_>>,
     ) -> ChainExit<HostCode> {
         let top = self.region.len() - 1;
-        self.region[top].load_from(cpu);
+        self.region[top].load_from_for(cpu, code.simd);
         let slots = &mut self.region[top].slots;
-        let bank = &self.links[usize::from(code.simd)];
+        let el1 = cpu.pstate.el == carrick_softcpu_aarch64::state::ExceptionLevel::El1;
+        let bank = &self.links[usize::from(el1)][usize::from(code.simd)];
         let mut remaining = 0;
         if let Some(budget) = &budget {
             slots[frame::CHAIN_LAST as usize / 8] = u64::MAX;
@@ -471,7 +477,7 @@ impl HostBlockRunner {
         };
         self.region[top].slots[frame::INLINE_READ_TLB as usize / 8] = 0;
         self.region[top].slots[frame::INLINE_WRITE_TLB as usize / 8] = 0;
-        self.region[top].store_to(cpu);
+        self.region[top].store_to_for(cpu, code.simd);
         let slots = &mut self.region[top].slots;
         if budget.is_some() {
             let last = usize::try_from(slots[frame::CHAIN_LAST as usize / 8])

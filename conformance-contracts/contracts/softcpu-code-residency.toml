@@ -26,6 +26,8 @@ vm_free = [
   "carrick-softcpu-aarch64-host::inline_pair_span::chain_table_holds_128_hot_blocks_without_thrashing (#4078: 4,096-slot TargetTable chains 128-block loop without hot misses)",
   "carrick-softcpu-aarch64-host::facade::tests::soft_vcpu_default_budget_runs_past_400_quanta_while_explicit_bound_still_stops (#4078: shared SoftBlockBudget::Unbounded production default vs explicit set_block_bound)",
   "carrick-softmmu::budget_tests::soft_block_budget_distinguishes_unbounded_from_bounded (#4078: shared neutral SoftBlockBudget)",
+  "carrick-softmmu::block_cache::tests::shared_chain_state_reconciles_keep_drop_causes_and_zero_epoch_fail_closed (#4078: shared neutral ChainState lifecycle for soft x86 and soft AArch64)",
+  "carrick-softcpu-aarch64::translate::inline_pair_tests::block_frame_scalar_transfer_skips_vectors_while_simd_transfers_them (#4078: scalar BlockFrame transfer skips 512B vector copy)",
   "carrick-softcpu-x86::softcpu_level0::working_set_of_4096_blocks_stays_resident_across_passes",
   "carrick-softcpu-x86::softcpu_level0::a_runtime_sized_working_set_stays_resident_and_linked",
   "carrick-softcpu-x86::softcpu_level0::hot_loop_survives_a_cold_scan",

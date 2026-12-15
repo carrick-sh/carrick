@@ -183,6 +183,22 @@ impl CounterSource {
     }
 }
 
+impl CpuState {
+    #[inline]
+    pub(crate) fn copy_gprs_to(&self, dst: &mut [u64]) {
+        for (slot, reg) in dst.iter_mut().zip(self.x.iter()) {
+            *slot = reg.0;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn copy_gprs_from(&mut self, src: &[u64]) {
+        for (reg, &slot) in self.x.iter_mut().zip(src.iter()) {
+            reg.0 = slot;
+        }
+    }
+}
+
 impl core::fmt::Debug for CounterSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self.read {

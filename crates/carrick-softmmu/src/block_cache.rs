@@ -957,6 +957,143 @@ impl<B: TargetTableBrand, O, const BITS: u32> TargetTable<B, O, BITS> {
     }
 }
 
+/// Generation inputs under which a soft CPU's in-JIT chain links stay valid
+/// across launches (#3863, #4078). Shared by soft x86 (`ChainSlots`) and
+/// soft AArch64 (`TargetTable`).
+///
+/// Privilege/permission mode is deliberately excluded: soft x86 carries
+/// `ModeKey` in `BlockKey` and per-site links, and soft AArch64 banks its
+/// `TargetTable` by `(el1, simd)`, so `CPL3 <-> CPL0` and `EL0 <-> EL1`
+/// transitions drop zero links (`link_drops{mode} == 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChainGeneration<I, L> {
+    pub identity: I,
+    pub code_epoch: u64,
+    pub tlb_generation: u64,
+    pub limits: L,
+}
+
+/// Transition returned by [`ChainState::reconcile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChainTransition {
+    /// Chaining is disabled and no links were bound.
+    Disabled,
+    /// Transitioned `Unbound -> Bound(generation)`; caller may link under it.
+    Bind,
+    /// Already `Bound` under the exact same generation: keep all links.
+    Keep,
+    /// Previously `Bound` links are invalid (`cause` attributes the drop);
+    /// caller must unlink all in-JIT links before executing translated code.
+    DropAll(Option<crate::slow_path::LinkDropCause>),
+}
+
+impl ChainTransition {
+    /// Whether links created before this launch stay valid for the launch.
+    #[must_use]
+    pub const fn keeps_previous_links(self) -> bool {
+        matches!(self, Self::Keep)
+    }
+}
+
+/// Shared lifecycle state machine for a soft CPU's in-JIT chain links
+/// (#3863, #4078).
+///
+/// States:
+/// - `Unbound`: no persistent links exist (fresh CPU, after cache clear /
+///   explicit `reset()`, or while chaining is disabled / `code_epoch == 0`).
+/// - `Bound(generation)`: every live link was validated under `generation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChainState<I, L> {
+    #[default]
+    Unbound,
+    Bound(ChainGeneration<I, L>),
+}
+
+impl<I: Copy + Eq, L: Copy + Eq> ChainState<I, L> {
+    /// Reconcile the bound state with `(enabled, generation)`.
+    ///
+    /// `code_epoch == 0` fails closed as disabled (exhausted or untracked
+    /// code-invalidation epoch).
+    pub fn reconcile(
+        &mut self,
+        enabled: bool,
+        generation: ChainGeneration<I, L>,
+    ) -> ChainTransition {
+        use crate::slow_path::LinkDropCause;
+        let active = enabled && generation.code_epoch != 0;
+        match (*self, active) {
+            (Self::Unbound, false) => ChainTransition::Disabled,
+            (Self::Bound(_), false) => {
+                *self = Self::Unbound;
+                ChainTransition::DropAll(Some(LinkDropCause::Off))
+            }
+            (Self::Unbound, true) => {
+                *self = Self::Bound(generation);
+                ChainTransition::Bind
+            }
+            (Self::Bound(prev), true) if prev == generation => ChainTransition::Keep,
+            (Self::Bound(prev), true) => {
+                let cause = LinkDropCause::single(&[
+                    (
+                        LinkDropCause::Identity,
+                        prev.identity != generation.identity,
+                    ),
+                    (
+                        LinkDropCause::Code,
+                        prev.code_epoch != generation.code_epoch,
+                    ),
+                    (
+                        LinkDropCause::Tlb,
+                        prev.tlb_generation != generation.tlb_generation,
+                    ),
+                    (LinkDropCause::Limits, prev.limits != generation.limits),
+                ]);
+                *self = Self::Bound(generation);
+                ChainTransition::DropAll(cause)
+            }
+        }
+    }
+
+    /// Advance the bound `code_epoch` in place after an already-handled
+    /// fine-grained per-frame unlink (or reset to `Unbound` if `0`).
+    pub fn advance_code_epoch(&mut self, code_epoch: u64) {
+        match self {
+            Self::Bound(bound) if code_epoch != 0 => bound.code_epoch = code_epoch,
+            Self::Bound(_) => *self = Self::Unbound,
+            Self::Unbound => {}
+        }
+    }
+
+    /// Advance the bound `tlb_generation` in place after an already-handled
+    /// local TLBI full unlink (or reset to `Unbound` if `0`).
+    pub fn advance_tlb_generation(&mut self, tlb_generation: u64) {
+        match self {
+            Self::Bound(bound) if tlb_generation != 0 => bound.tlb_generation = tlb_generation,
+            Self::Bound(_) => *self = Self::Unbound,
+            Self::Unbound => {}
+        }
+    }
+
+    /// Transition `Bound(_) -> Unbound` with `DropAll(Some(LinkDropCause::Off))`,
+    /// or `Disabled` if already `Unbound`. Used when chaining is disabled or the
+    /// owner cannot provide a valid identity/epoch.
+    pub fn disable(&mut self) -> ChainTransition {
+        match *self {
+            Self::Unbound => ChainTransition::Disabled,
+            Self::Bound(_) => {
+                *self = Self::Unbound;
+                ChainTransition::DropAll(Some(crate::slow_path::LinkDropCause::Off))
+            }
+        }
+    }
+
+    /// Discard any bound generation (used when the owner explicitly clears
+    /// its code cache or finishes a non-persistent run).
+    pub fn reset(&mut self) {
+        *self = Self::Unbound;
+    }
+}
+
 /// Chained-block accounting for one launch (#3863).
 ///
 /// The dispatcher loads a launch's *fuel*: the number of blocks it may run.
@@ -1597,5 +1734,77 @@ mod tests {
         assert_eq!(cache.get_hashed(&40, 0), Some(&400));
         cache.clear();
         assert_eq!(cache.get_hashed(&40, 0), None);
+    }
+
+    #[test]
+    fn shared_chain_state_reconciles_keep_drop_causes_and_zero_epoch_fail_closed() {
+        use crate::slow_path::LinkDropCause;
+
+        let base = ChainGeneration {
+            identity: 0x11u64,
+            code_epoch: 1,
+            tlb_generation: 1,
+            limits: (64usize, 256usize),
+        };
+        let mut state = ChainState::default();
+        assert_eq!(state.reconcile(false, base), ChainTransition::Disabled);
+        assert_eq!(
+            state.reconcile(
+                true,
+                ChainGeneration {
+                    code_epoch: 0,
+                    ..base
+                }
+            ),
+            ChainTransition::Disabled,
+            "code_epoch == 0 must fail closed as disabled"
+        );
+        assert_eq!(state.reconcile(true, base), ChainTransition::Bind);
+        assert_eq!(state.reconcile(true, base), ChainTransition::Keep);
+        assert!(state.reconcile(true, base).keeps_previous_links());
+
+        // Single-cause transitions attribute the exact LinkDropCause.
+        let mut g = base;
+        g.identity = 0x22;
+        assert_eq!(
+            state.reconcile(true, g),
+            ChainTransition::DropAll(Some(LinkDropCause::Identity))
+        );
+        g.code_epoch = 2;
+        assert_eq!(
+            state.reconcile(true, g),
+            ChainTransition::DropAll(Some(LinkDropCause::Code))
+        );
+        g.tlb_generation = 2;
+        assert_eq!(
+            state.reconcile(true, g),
+            ChainTransition::DropAll(Some(LinkDropCause::Tlb))
+        );
+        g.limits = (128, 512);
+        assert_eq!(
+            state.reconcile(true, g),
+            ChainTransition::DropAll(Some(LinkDropCause::Limits))
+        );
+        // Multi-cause change produces unlabeled DropAll(None).
+        let mut multi = g;
+        multi.code_epoch = 3;
+        multi.tlb_generation = 3;
+        assert_eq!(state.reconcile(true, multi), ChainTransition::DropAll(None));
+
+        // In-place epoch advances avoid double-dropping already-handled local flushes.
+        state.advance_code_epoch(4);
+        state.advance_tlb_generation(4);
+        multi.code_epoch = 4;
+        multi.tlb_generation = 4;
+        assert_eq!(state.reconcile(true, multi), ChainTransition::Keep);
+
+        // Code-epoch saturation to 0 fails closed with LinkDropCause::Off.
+        multi.code_epoch = 0;
+        assert_eq!(
+            state.reconcile(true, multi),
+            ChainTransition::DropAll(Some(LinkDropCause::Off))
+        );
+        assert_eq!(state, ChainState::Unbound);
+        assert_eq!(state.disable(), ChainTransition::Disabled);
     }
 }
