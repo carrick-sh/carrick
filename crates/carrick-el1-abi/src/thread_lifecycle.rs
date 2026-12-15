@@ -1575,7 +1575,10 @@ pub struct LifecycleSlot {
 const _: () = {
     assert!(core::mem::offset_of!(LifecycleSlot, page) == 0);
     assert!(core::mem::offset_of!(LifecycleSlot, controls) as u64 == LIFECYCLE_CONTROLS_OFFSET);
+    assert!(core::mem::size_of::<LifecycleSlot>() == 0x2000);
+    assert!(core::mem::align_of::<LifecycleSlot>() == 0x1000);
     assert!(core::mem::size_of::<LifecycleSlot>() as u64 <= LIFECYCLE_SLOT_STRIDE);
+    assert!(LIFECYCLE_CONTROLS_OFFSET == 0x1000 && LIFECYCLE_SLOT_STRIDE == 0x4000);
     assert!(core::mem::size_of::<ThreadLifecyclePage>() as u64 <= LIFECYCLE_CONTROLS_OFFSET);
 };
 
