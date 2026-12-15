@@ -5,7 +5,6 @@
 //! exit subscription notification, and unreferenced file table and MM I/O retirement.
 
 use crate::kernel::registry::RegistryWriteGuardExt;
-use carrick_el1_abi::Lifecycle;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -21,9 +20,7 @@ use crate::kernel::core::{
     VforkReleaseReason, ZombieRecord,
 };
 use crate::kernel::ids::{FileTableId, LinuxTid, TaskId};
-use crate::kernel::objects::{
-    FileTable, LinuxWaitStatus, Mm, TaskKey, TaskLifecycle, TaskParticipantError, Zombie,
-};
+use crate::kernel::objects::{FileTable, LinuxWaitStatus, Mm, TaskKey, TaskLifecycle, Zombie};
 
 /// Which authority already removed the departing thread from the ABI census.
 #[derive(Debug)]
@@ -584,21 +581,11 @@ impl Kernel {
         if record.task.key() != context.task.key() {
             return Err(KernelOperationError::ParentExited);
         }
-        let exit_participants = context
-            .task
-            .thread_exit_participants(context.thread.key())
-            .map_err(|TaskParticipantError::UnknownThread { .. }| {
-                KernelOperationError::UnknownThread(context.thread.key().tid)
-            })?;
-        let ring_closing = context
-            .lifecycle_page()
-            .process_exit_custody()
-            .caller_reserved();
-        if !ring_closing && !exit_participants.permits_nonfinal_exit() {
-            return Err(KernelOperationError::LastThreadRequiresTaskExit(
-                context.thread.key().tid,
-            ));
-        }
+        // Whether this exit is the process's last is the lifecycle page's
+        // verdict (the neutral owner's membership floor, reserved below),
+        // never this graph's own thread count: a ring birth on a ring-stocked
+        // page is a live member the host graph never folds (#4114 option A,
+        // #4124). The exact-thread check follows.
         let tid = context.thread.key().tid;
         if context.task.thread(tid).is_none_or(|thread| {
             thread.key() != context.thread.key() || !Arc::ptr_eq(&thread, &context.thread)
@@ -1621,26 +1608,6 @@ mod tests {
         ));
         assert!(sibling.exact_thread_is_live());
         assert_eq!(page.live(), 1);
-    }
-
-    #[test]
-    fn thread_exit_participants_require_an_exact_survivor() {
-        let (kernel, leader) = bootstrap(19_430);
-        let sibling = clone_sibling(&kernel, &leader, 19_431);
-        let witness = leader
-            .task()
-            .thread_exit_participants(leader.thread().key())
-            .expect("exact exit owner");
-
-        assert!(witness.permits_nonfinal_exit());
-        assert!(witness.contains_survivor(sibling.thread().key()));
-
-        let (_sole_kernel, sole) = bootstrap(19_432);
-        let sole_witness = sole
-            .task()
-            .thread_exit_participants(sole.thread().key())
-            .expect("exact sole owner");
-        assert!(!sole_witness.permits_nonfinal_exit());
     }
 
     #[test]
