@@ -252,5 +252,24 @@ pub fn answer_vfork_lifecycle<S: VforkLifecycleStock + ?Sized>(
     answered.unwrap_or(VforkLifecycleAnswer::Malformed)
 }
 
+/// Name a fork-stock refusal on the `el1-native-fork-stock-refusal` probe:
+/// the record's own request beside the authenticated execution, if any.
+pub fn report_fork_stock_refusal(
+    request: Option<(
+        carrick_core_abi::ExecutionBinding,
+        carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+    )>,
+    execution: Option<super::GrantExecution>,
+    reason: &str,
+) {
+    carrick_observability::probes::el1_native_fork_stock_refusal(
+        reason,
+        &format!("{:?}", request.map(|r| r.0)),
+        &format!("{:?}", execution.map(|e| e.binding)),
+        &format!("{:?}", request.map(|r| r.1)),
+        &format!("{:?}", execution.map(|e| e.context)),
+    );
+}
+
 #[cfg(test)]
 mod tests;
