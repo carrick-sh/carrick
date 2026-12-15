@@ -26,7 +26,7 @@ use carrick_kernel::kernel::{
 };
 
 /// Per-mm stage-1 table backing. Guest frames never live in this slot.
-const STAGE1_ROOT_SLOT_SIZE: u64 = 2 * 1024 * 1024;
+const STAGE1_ROOT_SLOT_SIZE: u64 = carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE;
 const STAGE1_ROOT_SLOT_COUNT: u32 =
     (carrick_mem::memory::LINUX_HVPATCH_ROOT_SLOT_ARENA_SIZE / STAGE1_ROOT_SLOT_SIZE) as u32;
 

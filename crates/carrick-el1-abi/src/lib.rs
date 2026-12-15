@@ -445,6 +445,15 @@ pub const AARCH64_STAGE1_TABLE_POOL_BASE: u64 = 0x9A_0000_0000;
 /// Bytes of [`AARCH64_STAGE1_TABLE_POOL_BASE`]'s pool (2048 arenas).
 pub const AARCH64_STAGE1_TABLE_POOL_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
+/// Bytes of one stage-1 table arena of the pool at
+/// [`AARCH64_STAGE1_TABLE_POOL_BASE`]: an MM's root slot, an extension arena
+/// or a native fork-stock arena, on every ARM carrier.
+pub const AARCH64_STAGE1_TABLE_ARENA_SIZE: u64 = 2 * 1024 * 1024;
+
+const _: () = assert!(AARCH64_STAGE1_TABLE_POOL_SIZE / AARCH64_STAGE1_TABLE_ARENA_SIZE == 2048);
+const _: () =
+    assert!(AARCH64_STAGE1_TABLE_POOL_BASE.is_multiple_of(AARCH64_STAGE1_TABLE_ARENA_SIZE));
+
 /// EL1's window over every stage-1 table arena of the pool (each MM's
 /// extension arenas, and its primary arena when that is a pool slot). The
 /// MM's primary arena is also reachable through
