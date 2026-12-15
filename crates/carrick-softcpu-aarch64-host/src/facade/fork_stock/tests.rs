@@ -7,7 +7,7 @@ use crate::facade::GUEST_PAGE_BYTES;
 
 const CARRIER: NonZeroU64 = NonZeroU64::MIN;
 const PAGE: usize = 4096;
-const PAGES_PER_ARENA: usize = (AARCH64_STAGE1_TABLE_ARENA_SIZE / 4096) as usize;
+const PAGES_PER_ARENA: usize = (STAGE1_TABLE_ARENA_SIZE / 4096) as usize;
 
 /// The install keeps the inventory and never asks it anything.
 struct UnusedInventory;
@@ -43,7 +43,7 @@ impl carrick_hal::PhysicalFrameInventory for UnusedInventory {
 
 fn slot(index: u64) -> RootGpa {
     RootGpa::page_aligned(FrameGpa::new(
-        AARCH64_STAGE1_TABLE_POOL_BASE + index * AARCH64_STAGE1_TABLE_ARENA_SIZE,
+        AARCH64_STAGE1_TABLE_POOL_BASE + index * STAGE1_TABLE_ARENA_SIZE,
     ))
     .expect("a pool slot is page aligned")
 }

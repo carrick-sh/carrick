@@ -220,6 +220,17 @@ impl std::fmt::Debug for Stage1Authority {
     }
 }
 
+/// Bytes of one stage-1 table arena of the pool at
+/// [`carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE`]: an MM's root slot,
+/// an extension arena or a native fork-stock arena, on every ARM carrier.
+pub const STAGE1_TABLE_ARENA_SIZE: u64 = 2 * 1024 * 1024;
+
+const _: () =
+    assert!(carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE / STAGE1_TABLE_ARENA_SIZE == 2048);
+const _: () = assert!(
+    carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE.is_multiple_of(STAGE1_TABLE_ARENA_SIZE)
+);
+
 fn stage1_primary_in_pool(base: u64) -> bool {
     let pool_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
     let pool_end = pool_base + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE;

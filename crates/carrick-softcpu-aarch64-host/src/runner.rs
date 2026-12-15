@@ -2859,7 +2859,7 @@ mod tests {
     fn fork_pool_slot(index: u64) -> carrick_guest_arch::RootGpa {
         carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
             carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
-                + index * carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE,
+                + index * carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE,
         ))
         .expect("a pool slot is page aligned")
     }
@@ -2879,7 +2879,7 @@ mod tests {
         let arenas = carrick_aarch64::Aarch64Vmm::native_fork_table_arenas(engine.vm());
         assert_eq!(arenas, 8);
         let pool = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
-        let arena = carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE;
+        let arena = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
         engine.vm().with_fork_stock(|stock, stage2, extent| {
             let tables = stock.table_stock();
             assert_eq!(

@@ -18,10 +18,11 @@ use std::cell::RefCell;
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
 use carrick_core::mm::own::GpaExtent;
 use carrick_el1_abi::{
-    AARCH64_STAGE1_TABLE_ARENA_SIZE, AARCH64_STAGE1_TABLE_POOL_BASE,
-    AARCH64_STAGE1_TABLE_POOL_SIZE, EL1_DYNAMIC_METADATA_BASE, MetadataExtent,
+    AARCH64_STAGE1_TABLE_POOL_BASE, AARCH64_STAGE1_TABLE_POOL_SIZE, EL1_DYNAMIC_METADATA_BASE,
+    MetadataExtent,
 };
 use carrick_guest_arch::{FrameGpa, RootGpa};
 use carrick_guest_mem::HostVa;
@@ -55,14 +56,14 @@ impl SoftForkTables {
     /// The first `count` arenas of the stage-1 table pool.
     pub(crate) fn first_pool_slots(count: usize) -> Result<Arc<Self>, TrapError> {
         let refuse = || TrapError::Hypervisor(format!("soft fork stock: {count} arenas"));
-        let slots = AARCH64_STAGE1_TABLE_POOL_SIZE / AARCH64_STAGE1_TABLE_ARENA_SIZE;
+        let slots = AARCH64_STAGE1_TABLE_POOL_SIZE / STAGE1_TABLE_ARENA_SIZE;
         if count == 0 || u64::try_from(count).map_err(|_| refuse())? > slots {
             return Err(refuse());
         }
         let arenas = (0..count as u64)
             .map(|slot| {
                 RootGpa::page_aligned(FrameGpa::new(
-                    AARCH64_STAGE1_TABLE_POOL_BASE + slot * AARCH64_STAGE1_TABLE_ARENA_SIZE,
+                    AARCH64_STAGE1_TABLE_POOL_BASE + slot * STAGE1_TABLE_ARENA_SIZE,
                 ))
                 .ok_or_else(refuse)
             })
@@ -193,7 +194,7 @@ impl SoftForkStock {
         aperture: &SoftAperture,
         resources: NativeForkStockResources,
     ) -> Result<(), TrapError> {
-        let arena_bytes = usize::try_from(AARCH64_STAGE1_TABLE_ARENA_SIZE)
+        let arena_bytes = usize::try_from(STAGE1_TABLE_ARENA_SIZE)
             .map_err(|_| TrapError::Hypervisor("soft fork arena exceeds usize".into()))?;
         let mut state = self.lock();
         let SoftForkStockState {
@@ -211,7 +212,7 @@ impl SoftForkStock {
             arena_bytes,
             |arena: RootGpa| {
                 let base = arena.address().raw();
-                let window = GpaExtent::new(base, AARCH64_STAGE1_TABLE_ARENA_SIZE)
+                let window = GpaExtent::new(base, STAGE1_TABLE_ARENA_SIZE)
                     .ok_or_else(|| TrapError::Hypervisor("soft fork arena extent".into()))?;
                 // EL1 writes these tables and the soft walker reads them;
                 // nothing executes from them.
@@ -220,12 +221,9 @@ impl SoftForkStock {
                     write: true,
                     exec: false,
                 };
-                stage2.borrow_mut().map_owned_anonymous(
-                    base,
-                    AARCH64_STAGE1_TABLE_ARENA_SIZE,
-                    rw,
-                    true,
-                )?;
+                stage2
+                    .borrow_mut()
+                    .map_owned_anonymous(base, STAGE1_TABLE_ARENA_SIZE, rw, true)?;
                 mapped.push(window);
                 Ok(SoftTableArena { _arena: arena })
             },
