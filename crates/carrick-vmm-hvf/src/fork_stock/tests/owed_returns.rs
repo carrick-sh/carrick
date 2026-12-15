@@ -116,13 +116,13 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
     }
     let inventory = Arc::new(Inventory(AtomicUsize::new(0)));
     let mut stock = custody.fork_stock.lock();
-    stock.backing = Some(NativeForkBacking {
-        _arenas: Vec::new(),
-        resources: carrick_hal::fork_stock::NativeForkStockResources {
+    stock.backing = Some(carrick_hal::fork_stock::NativeForkBacking::new(
+        carrick_hal::fork_stock::NativeForkStockResources {
             tables: Arc::new(Tables),
             inventory: inventory.clone(),
         },
-    });
+        Vec::new(),
+    ));
     stock.owner.set_carrier(custody.transfer_carrier);
     stock
         .owner

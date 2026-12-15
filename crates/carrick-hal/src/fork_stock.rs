@@ -1905,11 +1905,31 @@ impl NativeForkStockResources {
 }
 /// A carrier's installed native fork stock backing: the resources it was
 /// installed from and each table arena's carrier backing owner, retained
-/// until the stock ends. [`install_native_fork_stock`] builds the only value.
+/// until the stock ends. [`install_native_fork_stock`] builds it.
 #[derive(Debug)]
 pub struct NativeForkBacking<A> {
     resources: NativeForkStockResources,
-    _arenas: Vec<A>,
+    arenas: Vec<A>,
+}
+
+impl<A> NativeForkBacking<A> {
+    /// A backing that retains `arenas` for `resources`. Only a carrier's
+    /// own fixtures build one directly; production installs through
+    /// [`install_native_fork_stock`].
+    pub fn new(resources: NativeForkStockResources, arenas: Vec<A>) -> Self {
+        Self { resources, arenas }
+    }
+
+    /// The resources the stock was installed from.
+    pub fn resources(&self) -> &NativeForkStockResources {
+        &self.resources
+    }
+
+    /// Retain one more arena the carrier backed for this stock (control
+    /// capacity provided after install) until the stock ends.
+    pub fn retain_arena(&mut self, arena: A) {
+        self.arenas.push(arena);
+    }
 }
 
 /// Install a carrier's native fork stock exactly once, the one install
@@ -1956,10 +1976,7 @@ pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
     owner
         .install(tables, TableReserve::EMPTY, lifecycles)
         .map_err(NativeForkInstallError::Stock)?;
-    *installed = Some(NativeForkBacking {
-        resources,
-        _arenas: arenas,
-    });
+    *installed = Some(NativeForkBacking::new(resources, arenas));
     Ok(())
 }
 

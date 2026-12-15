@@ -2,6 +2,7 @@
 //!
 //! Wire records are kernel virtual addresses on the stopped CPU's retained
 //! ABI stack. Only table frames are resolved through physical inventory.
+#[cfg(test)]
 use carrick_guest_arch::{FrameGpa, RootGpa};
 use carrick_hal::asid::{AsidAllocator, AsidGeneration};
 pub use carrick_hal::fork_stock::{ForkStockServiceError, GrantExecution, take_fork_table_stock};
@@ -237,7 +238,7 @@ impl ForkStockHostCustody {
                 TrapError::Hypervisor(format!("native fork control install: {error:?}"))
             })?;
         if let Some(backing) = self.backing.as_mut() {
-            backing._arenas.push(owner);
+            backing.retain_arena(owner);
         }
         Ok(())
     }
@@ -247,7 +248,7 @@ impl ForkStockHostCustody {
         &self,
     ) -> Option<std::sync::Arc<dyn carrick_hal::PhysicalFrameInventory>> {
         Some(std::sync::Arc::clone(
-            &self.backing.as_ref()?.resources.inventory,
+            &self.backing.as_ref()?.resources().inventory,
         ))
     }
 
@@ -611,13 +612,13 @@ pub(crate) mod tests {
         }
         let mut ledger = fork_table_accounting(custody);
         let mut stock = custody.fork_stock.lock();
-        stock.backing = Some(NativeForkBacking {
-            _arenas: Vec::new(),
-            resources: carrick_hal::fork_stock::NativeForkStockResources {
+        stock.backing = Some(carrick_hal::fork_stock::NativeForkBacking::new(
+            carrick_hal::fork_stock::NativeForkStockResources {
                 tables: std::sync::Arc::new(Tables),
                 inventory: std::sync::Arc::new(Inventory),
             },
-        });
+            Vec::new(),
+        ));
         stock.owner.set_carrier(custody.transfer_carrier);
         let stock_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
         stock
