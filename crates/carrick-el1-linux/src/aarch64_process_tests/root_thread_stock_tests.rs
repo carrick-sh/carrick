@@ -11,9 +11,11 @@ use super::*;
 /// glibc/musl `pthread_create` clone flags.
 const THREAD_FLAGS: u64 = 0x003d_0f00;
 
-/// Four more live clones than the page's own entries: the ninth and later
-/// are born only into a segment the stock linked.
-const LIVE_CLONES: usize = carrick_el1_abi::THREAD_POOL_ENTRIES + 4;
+/// Four more live clones than the page and one segment hold: the ninth
+/// and later are born only into segments the stock linked, the 25th and
+/// later only into a second one, reached through the first's link.
+const LIVE_CLONES: usize =
+    carrick_el1_abi::THREAD_POOL_ENTRIES + carrick_el1_abi::THREAD_POOL_SEGMENT_ENTRIES + 4;
 
 /// A root whose page heads a slot, as every ARM carrier's root page does.
 fn slot_root() -> &'static Fixture {
@@ -65,7 +67,8 @@ fn clone_thread(
 /// so its page stayed the host ledger's, which never links a segment. A
 /// clone that found the page's 8 entries all live took the unmanaged path
 /// (a carrier `ThreadStock` demand, then the host-issued answer), never a
-/// ring birth. Here 12 live clones are all ring births and the page grew.
+/// ring birth. Here 28 live clones are all ring births and the page grew
+/// by two segments.
 #[test]
 fn arm_root_live_clones_grow_the_ring_stock_past_its_page() {
     use carrick_el1_abi::Lifecycle;
@@ -86,9 +89,10 @@ fn arm_root_live_clones_grow_the_ring_stock_past_its_page() {
         fixture.page.ring_stocked(),
         "the root's first entry admits its page to the ring's stock owner"
     );
-    assert!(
-        fixture.page.entry_count() > carrick_el1_abi::THREAD_POOL_ENTRIES,
-        "the stock linked a segment past the page's own entries"
+    assert_eq!(
+        fixture.page.entry_count(),
+        carrick_el1_abi::THREAD_POOL_ENTRIES + 2 * carrick_el1_abi::THREAD_POOL_SEGMENT_ENTRIES,
+        "the stock linked two segments past the page's own entries"
     );
     assert_eq!(fixture.page.live(), 1 + LIVE_CLONES as u32);
     assert_eq!(
