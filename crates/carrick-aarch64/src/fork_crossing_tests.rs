@@ -5,7 +5,6 @@ use carrick_el1_abi::{ForkStockKind, VforkBorrower, VforkLifecycleKind};
 use carrick_hal::fork_stock::crossing::{
     ForkStockCrossing, SettlementKind, serve_fork_stock_crossing,
 };
-use core::sync::atomic::Ordering;
 
 /// The stopped lane every row uses: CPU 3, MM 5 installed under this TTBR0.
 const CPU: u32 = 3;
@@ -76,33 +75,8 @@ impl ForkStockCrossing for Recorder<'_> {
 /// [`TTBR0`], as `stopped_abi`'s own root-exit row builds it.
 fn stopped_lane(storage: &mut carrick_test_support::TestEl1Region) -> *mut u8 {
     let ptr = storage.as_mut_ptr();
-    // SAFETY: aligned retained zeroed ABI storage; all zone fields accept zero.
-    let zone = unsafe {
-        &*ptr
-            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
-            .cast::<carrick_el1_abi::ZoneTables>()
-    };
-    let slot = carrick_guest_arch::SlotId::new(CPU as u8);
-    let space = zone.spaces.publish_closed(5, TTBR0, TTBR0).unwrap();
-    zone.spaces.open(space);
-    zone.drive(slot, 5, &carrick_sched_core::OwedPasses::new());
-    zone.publish_slot(slot, 5, Some(3), 1, &carrick_sched_core::OwedPasses::new());
-    zone.enter_guest(slot);
-    zone.install_space(slot, 5).unwrap();
-    let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
-        + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
-    // SAFETY: the zeroed current-task record of slot 3 in the region.
-    let task = unsafe { &*ptr.add(task_offset).cast::<carrick_el1_abi::CurrentTask>() };
-    task.set(
-        carrick_el1_abi::El1TaskId::from_linux_tid(41),
-        carrick_el1_abi::SnapshotGeneration::from_raw(11),
-        1,
-    );
-    task.mm.key.store(5, Ordering::Release);
-    task.mm.thread_generation.store(101, Ordering::Release);
-    task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
-        core::num::NonZeroU64::new(77).unwrap(),
-    ));
+    // SAFETY: the zeroed, aligned EL1 region `storage` owns.
+    unsafe { crate::stopped_abi::test_lane::stopped_lane(ptr, CPU, 5, TTBR0) };
     ptr
 }
 

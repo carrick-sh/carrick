@@ -33,6 +33,7 @@ carrick-vfs = { path = "../carrick-vfs" }
 libc.workspace = true
 
 [dev-dependencies]
+carrick-aarch64 = { path = "../carrick-aarch64", features = ["test-support"] }
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }
 carrick-softcpu-aarch64-host = { path = ".", features = ["test-support"] }
 carrick-personality-linux = { path = "../carrick-personality-linux", features = ["host-test"] }

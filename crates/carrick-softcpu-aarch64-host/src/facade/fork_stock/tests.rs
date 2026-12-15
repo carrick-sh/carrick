@@ -10,7 +10,7 @@ const PAGE: usize = 4096;
 const PAGES_PER_ARENA: usize = (STAGE1_TABLE_ARENA_SIZE / 4096) as usize;
 
 /// The install keeps the inventory and never asks it anything.
-struct UnusedInventory;
+pub(super) struct UnusedInventory;
 
 impl carrick_hal::PhysicalFrameInventory for UnusedInventory {
     fn bind(
@@ -48,7 +48,7 @@ fn slot(index: u64) -> RootGpa {
     .expect("a pool slot is page aligned")
 }
 
-fn resources(
+pub(super) fn resources(
     tables: &Arc<SoftForkTables>,
     inventory: &Arc<dyn carrick_hal::PhysicalFrameInventory>,
 ) -> NativeForkStockResources {

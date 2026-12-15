@@ -241,6 +241,66 @@ pub fn entry_binding_fatal_context(
     })
 }
 
+/// Test support: a retained EL1 region showing one stopped lane, for the
+/// crossings every AArch64 carrier serves (the shared rows here and each
+/// carrier's own rows over its real stage 2).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_lane {
+    #![allow(clippy::unwrap_used)]
+    use core::sync::atomic::Ordering;
+
+    /// The stopped lane's task, snapshot generation, thread generation and
+    /// root context generation.
+    pub const TASK: u64 = 41;
+    pub const SNAPSHOT: u64 = 11;
+    pub const THREAD: u64 = 101;
+    pub const ROOT_GENERATION: u64 = 77;
+
+    /// Make the zeroed EL1 region at `region` show CPU `cpu` running MM
+    /// `mm`'s issued root under `ttbr0`: the zone publishes and installs
+    /// the MM's open space on the CPU's slot, and the CPU's current-task
+    /// record names task [`TASK`] at its generations.
+    ///
+    /// # Safety
+    ///
+    /// `region` is the base of a zeroed, 16-byte-aligned EL1 region of
+    /// `EL1_REGION_SIZE` bytes that the caller exclusively owns.
+    pub unsafe fn stopped_lane(region: *mut u8, cpu: u32, mm: u64, ttbr0: u64) {
+        // SAFETY: the caller's zeroed retained ABI storage; all zone fields
+        // accept zero.
+        let zone = unsafe {
+            &*region
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let slot = carrick_guest_arch::SlotId::new(cpu as u8);
+        let space = zone.spaces.publish_closed(mm, ttbr0, ttbr0).unwrap();
+        zone.spaces.open(space);
+        zone.drive(slot, mm, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, mm, Some(3), 1, &carrick_sched_core::OwedPasses::new());
+        zone.enter_guest(slot);
+        zone.install_space(slot, mm).unwrap();
+        let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+            + cpu as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
+        // SAFETY: the zeroed current-task record of `cpu`'s slot.
+        let task = unsafe {
+            &*region
+                .add(task_offset)
+                .cast::<carrick_el1_abi::CurrentTask>()
+        };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(TASK as i32),
+            carrick_el1_abi::SnapshotGeneration::from_raw(SNAPSHOT),
+            1,
+        );
+        task.mm.key.store(mm, Ordering::Release);
+        task.mm.thread_generation.store(THREAD, Ordering::Release);
+        task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+            core::num::NonZeroU64::new(ROOT_GENERATION).unwrap(),
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

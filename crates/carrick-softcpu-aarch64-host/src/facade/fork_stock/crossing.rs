@@ -287,3 +287,6 @@ impl SoftForkStockCrossing<'_, '_> {
         SoftForkStock::ensure_control_capacity(state, &mut stage2.stage2())
     }
 }
+
+#[cfg(test)]
+mod tests;
