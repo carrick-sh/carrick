@@ -631,14 +631,7 @@ fn a_stale_incarnation_cannot_retire_a_live_childs_custody_on<T: ChildAddressTag
     let (granted, completion) = f.admit(302, 1);
     f.commit(granted, completion);
     let live = child_of(granted, 43);
-    let stale = GrantExecution::new(
-        live.cpu,
-        live.binding,
-        AddressContext {
-            generation: ContextGeneration::new(NonZeroU64::new(2).unwrap()),
-            ..live.context
-        },
-    );
+    let stale = incarnation_of(live, 2);
 
     assert_eq!(
         retire(&mut f.stock, stale),
@@ -676,13 +669,14 @@ fn a_stock_holding_custody_refuses_a_new_carrier_on<T: ChildAddressTags>(mut f: 
     let (granted, completion) = f.admit(302, 1);
     f.commit(granted, completion);
 
-    let _ = f.stock.set_carrier(OTHER_CARRIER);
+    let rebound = f.stock.set_carrier(OTHER_CARRIER);
 
     assert_eq!(
         f.stock.carrier(),
         CARRIER,
         "a stock holding custody took a new carrier"
     );
+    assert_eq!(rebound, Err(ForkStockServiceError::CustodyHeld));
     let Fixture { stock, ledger } = f;
     let mut foreign = Recorder {
         carrier: OTHER_CARRIER,
