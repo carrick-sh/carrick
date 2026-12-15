@@ -1649,8 +1649,25 @@ impl SoftStage2 {
     /// that only partly overlaps the unmapped range and immediately releasing
     /// retired GPA extents and whole host pages.
     pub fn unmap_stage2_range(&mut self, gpa: u64, len: u64) -> Result<(), TrapError> {
-        if len == 0 {
+        let Some((end, overlapping)) = self.stage2_cut(gpa, len)? else {
             return Ok(());
+        };
+        self.cut_live_windows(gpa, end, overlapping)
+    }
+
+    /// Validate a stage-2 cut of `[gpa, gpa + len)` without changing
+    /// anything: the live windows it reaches, and its end, or `None` for an
+    /// empty cut. Refused, before anything changes, when it is unaligned or
+    /// cuts part of a pinned window. [`Self::unmap_stage2_range`] runs this
+    /// same check; a caller that edits other state before the cut runs it
+    /// first, so a refusal leaves that state untouched too.
+    pub(crate) fn stage2_cut(
+        &self,
+        gpa: u64,
+        len: u64,
+    ) -> Result<Option<(u64, Vec<GpaExtent>)>, TrapError> {
+        if len == 0 {
+            return Ok(None);
         }
         let end = gpa
             .checked_add(len)
@@ -1696,7 +1713,16 @@ impl SoftStage2 {
             }
             live.push(extent);
         }
-        let overlapping = live;
+        Ok(Some((end, live)))
+    }
+
+    /// Cut `[gpa, end)` out of the live windows [`Self::stage2_cut`] admitted.
+    fn cut_live_windows(
+        &mut self,
+        gpa: u64,
+        end: u64,
+        overlapping: Vec<GpaExtent>,
+    ) -> Result<(), TrapError> {
         let host_granule = usize::try_from(self.geometry.host_backing_granule)
             .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
         if !overlapping.is_empty() {
@@ -3964,6 +3990,46 @@ struct SoftHostAlias {
     inventory: Option<AliasInventoryRecord>,
 }
 
+/// One host alias's share of an unmap: the cut of its VA range, the GPAs
+/// that cut names, and the slices of the alias that survive on either side
+/// (`(gpa, len)`).
+struct AliasCut {
+    entry_start: u64,
+    alias: SoftHostAlias,
+    va_end: u64,
+    gpa_start: u64,
+    gpa_end: u64,
+    left: Option<(u64, u64)>,
+    right: Option<(u64, u64)>,
+}
+
+impl AliasCut {
+    fn of(entry_start: u64, alias: SoftHostAlias, unmap_start: u64, unmap_end: u64) -> Self {
+        let cut_va_start = unmap_start.max(entry_start);
+        let cut_va_end = unmap_end.min(alias.va_end);
+        let gpa_start = alias.gpa_start + (cut_va_start - entry_start);
+        let gpa_end = alias.gpa_start + (cut_va_end - entry_start);
+        Self {
+            entry_start,
+            alias,
+            va_end: cut_va_end,
+            gpa_start,
+            gpa_end,
+            left: (entry_start < cut_va_start)
+                .then_some((alias.gpa_start, cut_va_start - entry_start)),
+            right: (cut_va_end < alias.va_end).then_some((gpa_end, alias.va_end - cut_va_end)),
+        }
+    }
+
+    /// The surviving slices, keyed by their VA start.
+    fn survivors(&self) -> impl Iterator<Item = (u64, (u64, u64))> + '_ {
+        self.left
+            .map(|slice| (self.entry_start, slice))
+            .into_iter()
+            .chain(self.right.map(|slice| (self.va_end, slice)))
+    }
+}
+
 /// Subtract all GPA ranges still covered by any remaining entry in `host_aliases`
 /// from `[gpa_start, gpa_end)`, returning the sorted disjoint sub-ranges that have
 /// zero remaining VA references.
@@ -4119,17 +4185,54 @@ fn retire_host_alias_range(
     if overlapping.is_empty() {
         return Ok(());
     }
+    let cuts: Vec<AliasCut> = overlapping
+        .into_iter()
+        .map(|(entry_start, alias)| AliasCut::of(entry_start, alias, unmap_start, unmap_end))
+        .collect();
 
-    for (entry_start, alias) in overlapping {
-        let cut_va_start = unmap_start.max(entry_start);
-        let cut_va_end = unmap_end.min(alias.va_end);
-        let cut_gpa_start = alias.gpa_start + (cut_va_start - entry_start);
-        let cut_gpa_end = alias.gpa_start + (cut_va_end - entry_start);
+    // Validate every stage-2 cut before anything changes. A refused cut
+    // (one through part of a pinned span, #4128) then leaves the aliases,
+    // the kernel's frame inventory and stage 2 as they were. Each alias's
+    // uncovered GPAs depend on the aliases cut before it, so the cuts are
+    // replayed over a copy of the alias map, as the edit below makes them.
+    let mut coverage = host_aliases.clone();
+    let mut stage2_cuts = Vec::new();
+    for cut in &cuts {
+        stage2_cuts.extend(uncovered_gpa_ranges(
+            &coverage,
+            cut.entry_start,
+            cut.gpa_start,
+            cut.gpa_end,
+        ));
+        coverage.remove(&cut.entry_start);
+        for (va, (gpa, len)) in cut.survivors() {
+            coverage.insert(
+                va,
+                SoftHostAlias {
+                    va_end: va + len,
+                    gpa_start: gpa,
+                    inventory: None,
+                },
+            );
+        }
+    }
+    if !stage2_cuts.is_empty() {
+        let s2 = stage2.arbiter.borrow_when_released();
+        for &(start, end) in &stage2_cuts {
+            s2.stage2_cut(start, end - start)?;
+        }
+    }
 
-        let left_slice =
-            (entry_start < cut_va_start).then_some((alias.gpa_start, cut_va_start - entry_start));
-        let right_slice =
-            (cut_va_end < alias.va_end).then_some((cut_gpa_end, alias.va_end - cut_va_end));
+    for cut in cuts {
+        let AliasCut {
+            entry_start,
+            alias,
+            va_end: cut_va_end,
+            gpa_start: cut_gpa_start,
+            gpa_end: cut_gpa_end,
+            left: left_slice,
+            right: right_slice,
+        } = cut;
 
         let uncovered = uncovered_gpa_ranges(host_aliases, entry_start, cut_gpa_start, cut_gpa_end);
         if uncovered.is_empty() && left_slice.is_none() && right_slice.is_none() {
