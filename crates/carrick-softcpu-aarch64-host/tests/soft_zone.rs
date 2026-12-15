@@ -2053,3 +2053,108 @@ fn soft_root_rt_sigreturn_under_pending_host_work_rewinds_and_resumes() {
         "rt_sigreturn must be served once in ring: {served:?}"
     );
 }
+
+/// #2941 on soft A64: the root's `exit_group(0x29)` traps into EL1 while its
+/// task owes host work. The shared dispatcher declines it before the
+/// lifecycle owner runs; that decline rewinds onto `svc #0` and publishes
+/// `ServedBoundary::Completed`, so the soft carrier settles the work and the
+/// exit reruns in ring: exit 0x29, `exit_group` served once in ring and never
+/// forwarded. Red on main: the decline took the host replay
+/// (`ForwardOriginal`), counted as a forward of `exit_group`.
+///
+/// The arming mirrors the `rt_sigreturn` witness above: the first PreEntry
+/// mark after the ring-served `getpid` is settled by the return path's
+/// signal check; the second lands on the direct EL0 entry right before the
+/// exit's `svc #0`.
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_exit_group_under_pending_host_work_reruns_in_ring() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const STATUS: u16 = 0x29;
+
+    let mut code = Vec::new();
+    code.push(movz(8, NR_GETPID, 0));
+    code.push(A64_SVC_0);
+    code.push(movz(0, STATUS, 0));
+    exit_with_x0(&mut code);
+
+    let elf = build_elf(&code, &[]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/exit-group-owed-work");
+    config.el1_elf_override = Some(&el1);
+
+    let el1_counters = Arc::new(Mutex::new(None));
+    let el1_counters_in_setup = Arc::clone(&el1_counters);
+    let el1_counters_in_hook = Arc::clone(&el1_counters);
+    let arm_phase = Arc::new(AtomicUsize::new(0));
+    let arm_phase_in_hook = Arc::clone(&arm_phase);
+
+    let (run, metrics) = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *el1_counters_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, _ctx, publish| {
+            publish()?;
+            if site == SoftSignalPublishSite::PreEntry {
+                let getpid_served =
+                    el1_counters_in_hook
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|retained| {
+                            retained.el1_counters().served[usize::from(NR_GETPID)]
+                                .load(Ordering::Acquire)
+                                >= 1
+                        });
+                if getpid_served {
+                    let phase = arm_phase_in_hook.load(Ordering::Acquire);
+                    if phase < 2 {
+                        arm_phase_in_hook.store(phase + 1, Ordering::Release);
+                        carrick_el1_abi::mark_pending_host_work(0);
+                    }
+                }
+            }
+            Ok(())
+        }),
+    )
+    .expect("exit_group under owed host work must complete cleanly");
+    assert!(metrics.executor_entries > 0);
+    assert_eq!(
+        arm_phase.load(Ordering::Acquire),
+        2,
+        "witness must have armed pending_host_work on direct EL0 entry before exit_group"
+    );
+    let retained = el1_counters.lock().unwrap();
+    let counters = retained
+        .as_ref()
+        .expect("retained EL1 counters")
+        .el1_counters();
+    let forwarded = counters.forwarded[usize::from(NR_EXIT_GROUP)].load(Ordering::Acquire);
+    let served = counters.served[usize::from(NR_EXIT_GROUP)].load(Ordering::Acquire);
+    println!(
+        "exit_group under pending_host_work: exit={} fault={:?} census={:?} served={served} forwarded={forwarded} counted_enosys={:?}",
+        run.exit_code, run.terminating_fault, run.reply_census, run.counted_enosys
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert_eq!(
+        forwarded, 0,
+        "a declined exit_group must never take the host replay"
+    );
+    assert_eq!(served, 1, "exit_group must be served once in ring on rerun");
+    assert_eq!(run.exit_code, i32::from(STATUS));
+}
