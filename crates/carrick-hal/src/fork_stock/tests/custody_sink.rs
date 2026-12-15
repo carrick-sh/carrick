@@ -58,15 +58,25 @@ impl ForkCustodySink<Lease> for Recorder {
     }
 }
 
-struct Fixture {
-    stock: ForkStock<UntaggedRoots, Lease>,
+/// One carrier's stock over the linear custody, with either ISA's child
+/// address tags: x86's untagged roots or ARM's carrier ASIDs.
+struct Fixture<T: ChildAddressTags> {
+    stock: ForkStock<T, Lease>,
     ledger: Rc<RefCell<Ledger>>,
 }
 
-impl Fixture {
-    fn new() -> Self {
+/// Run `row` once per ISA's tag configuration.
+macro_rules! on_both_isas {
+    ($row:ident) => {
+        $row(Fixture::new(UntaggedRoots));
+        $row(Fixture::new(AsidAllocator::with_limit_for_tests(8)));
+    };
+}
+
+impl<T: ChildAddressTags> Fixture<T> {
+    fn new(tags: T) -> Self {
         Self {
-            stock: stock_of(UntaggedRoots, 16, 4),
+            stock: stock_of(tags, 16, 4),
             ledger: Rc::default(),
         }
     }
@@ -180,7 +190,7 @@ impl Fixture {
 
     fn settle_predecessor(
         &mut self,
-        receipt: ExecPredecessorReceipt<()>,
+        receipt: ExecPredecessorReceipt<T::Tag>,
         released: bool,
         sink: &mut Recorder,
     ) -> Result<(), ForkStockServiceError> {
@@ -221,7 +231,10 @@ fn successor(raw: u64) -> El1MmHandle {
 
 #[test]
 fn an_abort_hands_the_admitted_custody_to_the_sink_once() {
-    let mut f = Fixture::new();
+    on_both_isas!(an_abort_hands_the_admitted_custody_to_the_sink_once_on);
+}
+
+fn an_abort_hands_the_admitted_custody_to_the_sink_once_on<T: ChildAddressTags>(mut f: Fixture<T>) {
     let (granted, completion) = f.admit(302, 1);
     let mut sink = f.sink();
     f.abort(granted, &mut sink).unwrap();
@@ -236,7 +249,10 @@ fn an_abort_hands_the_admitted_custody_to_the_sink_once() {
 
 #[test]
 fn a_reclaim_hands_the_child_custody_to_the_sink_once() {
-    let mut f = Fixture::new();
+    on_both_isas!(a_reclaim_hands_the_child_custody_to_the_sink_once_on);
+}
+
+fn a_reclaim_hands_the_child_custody_to_the_sink_once_on<T: ChildAddressTags>(mut f: Fixture<T>) {
     let (granted, completion) = f.admit(302, 1);
     f.commit(granted, completion);
     retire(&mut f.stock, child_of(granted, 43)).unwrap();
@@ -262,7 +278,12 @@ fn a_reclaim_hands_the_child_custody_to_the_sink_once() {
 
 #[test]
 fn a_settled_exec_predecessor_hands_its_custody_to_the_sink_once() {
-    let mut f = Fixture::new();
+    on_both_isas!(a_settled_exec_predecessor_hands_its_custody_to_the_sink_once_on);
+}
+
+fn a_settled_exec_predecessor_hands_its_custody_to_the_sink_once_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
     let (granted, completion) = f.admit(302, 1);
     f.commit(granted, completion);
     let successor = successor(310);
@@ -305,7 +326,10 @@ fn a_settled_exec_predecessor_hands_its_custody_to_the_sink_once() {
 
 #[test]
 fn teardown_drains_every_held_custody_to_the_sink_once() {
-    let mut f = Fixture::new();
+    on_both_isas!(teardown_drains_every_held_custody_to_the_sink_once_on);
+}
+
+fn teardown_drains_every_held_custody_to_the_sink_once_on<T: ChildAddressTags>(mut f: Fixture<T>) {
     // Child 302 execs: its predecessor stays owed, successor 310 is live.
     let (exec, exec_done) = f.admit(302, 1);
     f.commit(exec, exec_done);
@@ -341,7 +365,12 @@ fn teardown_drains_every_held_custody_to_the_sink_once() {
 
 #[test]
 fn a_foreign_carriers_sink_is_refused_before_anything_moves() {
-    let mut f = Fixture::new();
+    on_both_isas!(a_foreign_carriers_sink_is_refused_before_anything_moves_on);
+}
+
+fn a_foreign_carriers_sink_is_refused_before_anything_moves_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
     let mut foreign = f.foreign();
     let mut sink = f.sink();
 
@@ -446,7 +475,10 @@ fn a_foreign_carriers_sink_is_refused_before_anything_moves() {
 
 #[test]
 fn an_answered_reservation_is_refused_before_retention() {
-    let mut f = Fixture::new();
+    on_both_isas!(an_answered_reservation_is_refused_before_retention_on);
+}
+
+fn an_answered_reservation_is_refused_before_retention_on<T: ChildAddressTags>(mut f: Fixture<T>) {
     let granted = loan(&mut f.stock, parent(), 302, 1, 1).unwrap();
     let mut reserve = reservation(granted, completion(granted));
     assert!(reserve.refuse(ForkStockRefusal::Inventory));
@@ -479,7 +511,10 @@ fn an_answered_reservation_is_refused_before_retention() {
 /// overwrites the first child, whose custody would otherwise be dropped.
 #[test]
 fn a_commit_never_overwrites_a_live_childs_custody() {
-    let mut f = Fixture::new();
+    on_both_isas!(a_commit_never_overwrites_a_live_childs_custody_on);
+}
+
+fn a_commit_never_overwrites_a_live_childs_custody_on<T: ChildAddressTags>(mut f: Fixture<T>) {
     let first_parent = parent();
     let second_parent = execution(42, 1, 401, 0x2000);
     let first = loan(&mut f.stock, first_parent, 302, 1, 1).unwrap();
@@ -514,22 +549,19 @@ fn a_commit_never_overwrites_a_live_childs_custody() {
             )
             .unwrap();
     }
-    let commit = |stock: &mut ForkStock<UntaggedRoots, Lease>,
-                  execution,
-                  granted,
-                  done,
-                  sink: &mut Recorder| {
-        let mut settlement = ForkStockSettlement::commit_reserved(granted, done).unwrap();
-        stock.settle(
-            &mut NoTableLedger,
-            execution,
-            &mut settlement,
-            |_| true,
-            |_| true,
-            |_| true,
-            sink,
-        )
-    };
+    let commit =
+        |stock: &mut ForkStock<T, Lease>, execution, granted, done, sink: &mut Recorder| {
+            let mut settlement = ForkStockSettlement::commit_reserved(granted, done).unwrap();
+            stock.settle(
+                &mut NoTableLedger,
+                execution,
+                &mut settlement,
+                |_| true,
+                |_| true,
+                |_| true,
+                sink,
+            )
+        };
     commit(&mut f.stock, first_parent, first, first_done, &mut sink).unwrap();
     assert_eq!(
         commit(&mut f.stock, second_parent, second, second_done, &mut sink),
