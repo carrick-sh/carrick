@@ -55,6 +55,7 @@ pub(super) struct HandoffSlot {
 /// It does not move a task, its registers, or its thread-affine vCPU.
 #[must_use = "keep the guard alive for the entire external host operation"]
 pub struct HostWaitToken<'a> {
+    kernel: Arc<Kernel>,
     queue: Arc<RunQueueInner>,
     executors: Arc<ExecutorDirectory>,
     preemption: Arc<Mutex<PreemptionState>>,
@@ -199,7 +200,12 @@ impl HostWaitToken<'_> {
                     cpu: Some(self.cpu),
                     kind: SchedulingEventKind::Dispatch,
                 });
-                recompute_demand_state(&self.queue, &self.preemption, &self.preemption_condvar);
+                recompute_demand_state(
+                    &self.kernel,
+                    &self.queue,
+                    &self.preemption,
+                    &self.preemption_condvar,
+                );
                 if !reasons_to_restore.is_empty() {
                     self.executors.deliver_kick_to(self.registration.id);
                     self.preemption_condvar.notify_all();
@@ -447,6 +453,7 @@ impl Scheduler {
             kick.host_wait_began();
         }
         Ok(HostWaitToken {
+            kernel: Arc::clone(self.kernel()),
             queue: Arc::clone(&self.queue.inner),
             executors: Arc::clone(&self.executors),
             preemption: Arc::clone(&self.preemption),
