@@ -625,11 +625,17 @@ mod tests {
                 -5,
                 "diagnostics split must not change errno for {quarantine:?}"
             );
-            let record = NativeRunFailure::new(binding, reason.at_caller());
-            let decoded = record
-                .cause_for(binding)
-                .expect("encoded service quarantine reason must decode");
+            let cause = reason.at_caller();
+            let record = NativeRunFailure::new(binding, cause);
+            let mut consumer = carrick_core_abi::NativeRunFailureConsumer::default();
+            let (decoded, crossings) = consumer
+                .consume(&record, binding)
+                .expect("encoded service quarantine reason must be admitted by consumer");
+            assert_eq!(decoded, cause.report());
             assert_eq!(decoded.reason, reason);
+            assert_eq!(crossings, 1);
+            assert_eq!(consumer.crossings(), 1);
+            assert_eq!(consumer.consume(&record, binding), None);
             let rendered = std::format!("{decoded}");
             let expected_prefix = std::format!("{expected} at ");
             assert!(
@@ -637,7 +643,7 @@ mod tests {
                 "wire report {rendered:?} must start with {expected_prefix:?}"
             );
             assert_eq!(
-                native_process_error_from_run_failure(reason),
+                native_process_error_from_run_failure(decoded.reason),
                 NativeProcessError::ServiceQuarantined(quarantine),
                 "reverse mapping must recover exact variant for {quarantine:?}"
             );

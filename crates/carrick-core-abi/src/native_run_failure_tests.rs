@@ -731,11 +731,22 @@ fn every_native_run_failure_reason_round_trips_and_formats_exact_text() {
             seen_text.insert(expected_text),
             "duplicate text {expected_text:?}"
         );
-        let record = super::NativeRunFailure::new(binding, reason.at_caller());
-        let report = record
-            .cause_for(binding)
-            .expect("encoded reason must decode");
+        let cause = reason.at_caller();
+        let record = super::NativeRunFailure::new(binding, cause);
+        let mut consumer = super::NativeRunFailureConsumer::default();
+        let (report, crossings) = consumer
+            .consume(&record, binding)
+            .expect("encoded reason must be admitted by consumer");
+        assert_eq!(report, cause.report());
         assert_eq!(report.reason, reason);
+        assert_eq!(crossings, 1);
+        assert_eq!(consumer.crossings(), 1);
+        assert_eq!(
+            consumer.consume(&record, binding),
+            None,
+            "consumer must be one-shot for {reason:?}"
+        );
+        assert_eq!(consumer.crossings(), 1);
         let formatted = report.to_string();
         let expected_prefix = std::format!("{expected_text} at ");
         assert!(
@@ -744,21 +755,50 @@ fn every_native_run_failure_reason_round_trips_and_formats_exact_text() {
         );
     }
     // Every raw code that `from_raw` decodes is covered above, and unknown
-    // codes are refused.
+    // full-width codes (including high-bit-polluted variants of valid low 32-bit
+    // discriminants) are refused without consuming the carrier's crossing.
     let decoded: BTreeSet<u64> = (0..=255u64)
         .filter(|&raw| R::from_raw(raw).is_some())
         .collect();
     assert_eq!(decoded, seen_raw);
-    assert_eq!(R::from_raw(0), None);
-    assert_eq!(R::from_raw(140), None);
-    assert_eq!(R::from_raw(u64::MAX), None);
+    let bad_codes = [
+        0u64,
+        140,
+        (1u64 << 32) | 16,
+        (0x8000_0001u64 << 32) | 1,
+        (1u64 << 63) | 139,
+        u64::MAX,
+    ];
     let mut invalid = super::NativeRunFailure::new(binding, R::NativeQuarantined.at_caller());
-    for bad in [0u64, 140, u64::MAX] {
+    let mut consumer = super::NativeRunFailureConsumer::default();
+    for bad in bad_codes {
+        assert_eq!(R::from_raw(bad), None, "from_raw({bad:#x}) must be refused");
         invalid.words[5] = bad;
         assert_eq!(
             invalid.cause_for(binding),
             None,
-            "raw {bad} must be refused"
+            "cause_for raw {bad:#x} must be refused"
+        );
+        assert_eq!(
+            consumer.consume(&invalid, binding),
+            None,
+            "consumer must refuse raw {bad:#x}"
+        );
+        assert_eq!(
+            consumer.crossings(),
+            0,
+            "refused raw {bad:#x} must not consume the crossing"
         );
     }
+    // After refusing every malformed record, the consumer must remain available
+    // to admit the next valid record exactly once.
+    let valid_cause = R::ServiceQuarantinedHandoffAuthentication.at_caller();
+    let valid_record = super::NativeRunFailure::new(binding, valid_cause);
+    assert_eq!(
+        consumer.consume(&valid_record, binding),
+        Some((valid_cause.report(), 1)),
+        "consumer must remain available after rejecting malformed records"
+    );
+    assert_eq!(consumer.crossings(), 1);
+    assert_eq!(consumer.consume(&valid_record, binding), None);
 }
