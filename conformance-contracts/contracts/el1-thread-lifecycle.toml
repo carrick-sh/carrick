@@ -1,3 +1,7 @@
+# #4124 (P2 of #4114): a host member's exit is final only by the lifecycle
+# page's membership floor; the host graph's own thread count no longer
+# refuses a leader whose other members are ring births. The last member's
+# exit status is the run's (soft A64: exit 77 / 79 rows). Bound below.
 # #4114 (option A, #2751): every host lifecycle page is laid in the one
 # LifecycleSlot shape (page, then its pool controls at 0x1000), and the ARM
 # root's first process entry admits it to the shared NativeThreadStock, as
@@ -203,6 +207,7 @@ embed = [
 # applied per retained lifecycle page; this does not complete guest waits.
 vm_free = [
   "carrick-el1-linux::aarch64_process_tests::root_thread_stock_tests::{arm_root_live_clones_grow_the_ring_stock_past_its_page,slot_controls_are_only_a_slot_pages_own} (#4114/#2751: an ARM root whose page heads the one LifecycleSlot shape admits its thread stock to the shared native stock owner at its first process entry, through the production ARM syscall adapter; 12 live clones are ring births, the page grows past its 8 entries, and no birth is announced to the host ledger's activity. Red with the admission removed (first clone Suspended on the unmanaged ThreadStock demand) and with the activity guard removed (pending 12))",
+  "carrick-kernel::kernel::thread_ledger::tests::{host_leader_exit_beside_a_ring_birth_is_nonfinal,host_leader_exit_with_no_other_live_member_is_the_last_thread} (#4124, P2 of #4114: the lifecycle page, not the host graph, decides a host member's last exit; a host leader on a ring-stocked page beside a ring birth the graph never folds retires as a thread only through Kernel::exit_thread, and a sole leader is still refused with the thread, task and page unchanged; red with the host-graph survivor gate restored (LastThreadRequiresTaskExit))",
   "carrick-kernel::kernel::thread_ledger::tests::ring_stocked_page_is_never_host_stocked (#4114: the host ledger stocks nothing on a ring-stocked page, through on-demand stock and a multithreaded process's replenishing binding; red with the refusal removed (Stocked))",
   "carrick-kernel::kernel::tests::production_namespaced_roots_grow_local_identity_storage (nine simultaneous production roots cross local metadata growth; each namespace retains PID 1)",
   "carrick-el1-linux::native_process_runtime::host_test_support::terminal_park_tests::{ring_leader_in_flight_raw_exit_settles_sibling_exit_group_x86,ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64,ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x86,ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_aarch64,ring_leader_refused_removal_leaves_close_parked_x86,ring_leader_refused_removal_leaves_close_parked_aarch64,ring_leader_failed_release_leaves_close_parked_x86,ring_leader_failed_release_leaves_close_parked_aarch64} (#4060: Home and Switched ring releases precede exact unregister; failed release or removal leaves close parked)",
