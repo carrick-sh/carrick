@@ -236,6 +236,16 @@ impl ExtentTable {
         ExtentTableId(self.domain.nonce())
     }
 
+    /// Current code-invalidation epoch of this inventory's domain (`0` when
+    /// terminal or exhausted, failing closed for persistent in-JIT chaining).
+    pub fn code_epoch(&self) -> u64 {
+        if self.terminal {
+            0
+        } else {
+            self.domain.code_epoch()
+        }
+    }
+
     /// An independent copy of the records in a fresh invalidation domain
     /// with no members. There is no `Clone`: a copy that shared this
     /// domain but not its reclaim queue could reuse an identity whose

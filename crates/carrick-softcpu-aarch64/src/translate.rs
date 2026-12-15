@@ -8,14 +8,13 @@
 //! ADD immediate C6.2.4, MOVZ/MOVK C6.2.193/C6.2.191, B C6.2.26, RET C6.2.219,
 //! MRS/MSR C6.2.194/C6.2.196, B.cond C6.2.25, CBZ C6.2.45, TBZ C6.2.331).
 use crate::state::{
-    CpuState, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, RegisterValue, StackPointer,
-    SystemValue,
+    CpuState, ExceptionLevel, FPCR_MASK, FPSR_MASK, ProgramCounter, StackPointer, SystemValue,
 };
 use crate::{
     AddressBase, AtomicTransfer, AtomicTransferKind, Barrier, BarrierKind, Branch, Decoded,
-    ExceptionKind, Extend, GUEST_CPU_PROFILE, Gpr, Hint, Instruction, LogicalOperand,
-    MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, OperandRegister, PairMemory,
-    RegisterBranch, ScalarMemory, decode_instruction,
+    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, Instruction, LogicalOperand, MemoryAddress,
+    MemoryIndex, MemoryOperation, MemoryRegister, OperandRegister, PairMemory, RegisterBranch,
+    ScalarMemory, decode_instruction,
 };
 use alloc::vec::Vec;
 
@@ -531,34 +530,42 @@ impl BlockFrame {
     }
 
     /// Load the guest registers a block can observe: X0..X30, the current
-    /// banked SP, NZCV, and Q0..Q31.
-    pub fn load_from(&mut self, cpu: &CpuState) {
-        for n in 0..31u8 {
-            if let Some(r) = Gpr::new(n) {
-                self.slots[usize::from(n)] = cpu.read_operand(OperandRegister::Gpr(r)).0;
-            }
+    /// banked SP, NZCV, and (when `simd` is true) Q0..Q31, FPCR, and FPSR.
+    #[inline]
+    pub fn load_from_for(&mut self, cpu: &CpuState, simd: bool) {
+        cpu.copy_gprs_to(&mut self.slots[..31]);
+        if simd {
+            self.vectors = cpu.vectors;
+            self.slots[slot(frame::FPCR)] = cpu.named.fpcr.0 & FPCR_MASK;
+            self.slots[slot(frame::FPSR)] = cpu.named.fpsr.0 & FPSR_MASK;
         }
-        self.vectors = cpu.vectors;
-        self.slots[slot(frame::FPCR)] = cpu.named.fpcr.0 & FPCR_MASK;
-        self.slots[slot(frame::FPSR)] = cpu.named.fpsr.0 & FPSR_MASK;
         self.slots[slot(frame::GUEST_SP)] = cpu.sp().0;
         self.slots[slot(frame::NZCV)] = u64::from(cpu.pstate.nzcv & 15) << 28;
     }
-    /// Write back what a block may have changed.
-    pub fn store_to(&self, cpu: &mut CpuState) {
-        for n in 0..31u8 {
-            if let Some(r) = Gpr::new(n) {
-                cpu.write_operand(
-                    OperandRegister::Gpr(r),
-                    RegisterValue(self.slots[usize::from(n)]),
-                );
-            }
+
+    /// Load all guest registers (GPRs, SP, NZCV, and SIMD/FP state).
+    pub fn load_from(&mut self, cpu: &CpuState) {
+        self.load_from_for(cpu, true);
+    }
+
+    /// Write back what a block may have changed (skipping the 512-byte vector
+    /// file and FPCR/FPSR for scalar-only launches where emitted code never
+    /// touches Q0..Q31 or chains into a SIMD bank).
+    #[inline]
+    pub fn store_to_for(&self, cpu: &mut CpuState, simd: bool) {
+        cpu.copy_gprs_from(&self.slots[..31]);
+        if simd {
+            cpu.vectors = self.vectors;
+            cpu.named.fpcr = SystemValue(self.slots[slot(frame::FPCR)] & FPCR_MASK);
+            cpu.named.fpsr = SystemValue(self.slots[slot(frame::FPSR)] & FPSR_MASK);
         }
-        cpu.vectors = self.vectors;
-        cpu.named.fpcr = SystemValue(self.slots[slot(frame::FPCR)] & FPCR_MASK);
-        cpu.named.fpsr = SystemValue(self.slots[slot(frame::FPSR)] & FPSR_MASK);
         cpu.set_sp(StackPointer(self.slots[slot(frame::GUEST_SP)]));
         cpu.pstate.nzcv = ((self.slots[slot(frame::NZCV)] >> 28) & 15) as u8;
+    }
+
+    /// Write back all guest registers (GPRs, SP, NZCV, and SIMD/FP state).
+    pub fn store_to(&self, cpu: &mut CpuState) {
+        self.store_to_for(cpu, true);
     }
 }
 
@@ -1919,6 +1926,43 @@ mod inline_pair_tests {
             seen.len(),
             256,
             "256 sequential hot PCs collided in chain_slot"
+        );
+    }
+
+    #[test]
+    fn block_frame_scalar_transfer_skips_vectors_while_simd_transfers_them() {
+        let mut cpu = CpuState::default();
+        cpu.vectors[0] = 0xdead_beef_cafe_babe_0123_4567_89ab_cdef;
+        cpu.vectors[31] = 0xfeed_face_1122_3344_5566_7788_99aa_bbcc;
+        cpu.named.fpcr = SystemValue(0x0100_0000);
+        cpu.named.fpsr = SystemValue(0x0000_001f);
+
+        let mut frame = BlockFrame::default();
+        frame.vectors[0] = 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa;
+        frame.vectors[31] = 0xbbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb_bbbb;
+        frame.load_from_for(&cpu, false);
+        assert_eq!(
+            frame.vectors[0], 0xaaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa_aaaa,
+            "scalar load_from_for(false) must not overwrite frame vectors"
+        );
+        frame.store_to_for(&mut cpu, false);
+        assert_eq!(
+            cpu.vectors[0], 0xdead_beef_cafe_babe_0123_4567_89ab_cdef,
+            "scalar store_to_for(false) must preserve guest CPU vectors"
+        );
+        assert_eq!(
+            cpu.vectors[31], 0xfeed_face_1122_3344_5566_7788_99aa_bbcc,
+            "scalar store_to_for(false) must preserve high guest CPU vectors"
+        );
+
+        frame.load_from_for(&cpu, true);
+        assert_eq!(frame.vectors[0], cpu.vectors[0]);
+        assert_eq!(frame.vectors[31], cpu.vectors[31]);
+        frame.vectors[0] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        frame.store_to_for(&mut cpu, true);
+        assert_eq!(
+            cpu.vectors[0], 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            "simd store_to_for(true) must write back updated vectors"
         );
     }
 }

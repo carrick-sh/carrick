@@ -101,6 +101,26 @@ pub trait GuestMemory {
         None
     }
 
+    /// Monotonic non-zero domain code-invalidation epoch (`0` when untracked
+    /// or exhausted, failing closed so in-JIT chain links do not persist
+    /// across dispatcher calls). Must advance on every code-page write,
+    /// `invalidate_code_frame`, execute-permission removal, or extent unmap.
+    fn code_epoch(&self) -> u64 {
+        0
+    }
+
+    /// Monotonic non-zero stage-1/stage-2 TLB invalidation epoch (`0` when
+    /// untracked or exhausted, failing closed so `PhysicalTlb` and chain links
+    /// do not persist across dispatcher calls). Must advance on every stage-2
+    /// unmap/permission edit and every guest `TLBI` via [`Self::record_tlbi`].
+    fn tlb_generation(&self) -> u64 {
+        0
+    }
+
+    /// Record a guest `TLBI` against a shared memory owner so peer vCPUs
+    /// observe the bumped [`Self::tlb_generation`].
+    fn record_tlbi(&mut self) {}
+
     /// A generation is supplied only for a fully readable code frame whose
     /// memory owner tracks all guest and host writes and backing changes.
     /// The owner must never reuse a generation for changed bytes or backing
@@ -173,6 +193,16 @@ pub trait InlineRunMemory<'run> {
         None
     }
 
+    fn code_epoch(&self) -> u64 {
+        0
+    }
+
+    fn tlb_generation(&self) -> u64 {
+        0
+    }
+
+    fn record_tlbi(&mut self) {}
+
     fn code_generation(&self, _frame: FrameGpa) -> Option<CodeGeneration> {
         None
     }
@@ -217,6 +247,18 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
 
     fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
         self.0.code_cache_domain()
+    }
+
+    fn code_epoch(&self) -> u64 {
+        self.0.code_epoch()
+    }
+
+    fn tlb_generation(&self) -> u64 {
+        self.0.tlb_generation()
+    }
+
+    fn record_tlbi(&mut self) {
+        self.0.record_tlbi();
     }
 
     fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
