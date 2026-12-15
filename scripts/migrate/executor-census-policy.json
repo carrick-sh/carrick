@@ -928,23 +928,9 @@
       "target_kind": "bin"
     },
     {
-      "path": "crates/carrick-vmm-kvm/src/run_elf.rs",
-      "backend": "kvm_arm",
-      "role": "r1_run_loop",
-      "kind": "duplicate",
-      "target_kind": "lib"
-    },
-    {
       "path": "crates/carrick-vmm-kvm/src/timer_delivery.rs",
       "backend": "kvm_x86",
       "role": "r6_timers_kicks",
-      "kind": "mechanics",
-      "target_kind": "lib"
-    },
-    {
-      "path": "crates/carrick-vmm-kvm/src/trap_engine.rs",
-      "backend": "kvm_arm",
-      "role": "r1_run_loop",
       "kind": "mechanics",
       "target_kind": "lib"
     },
@@ -1656,13 +1642,6 @@
   ],
   "carrier_bypass_entries": [
     {
-      "path": "crates/carrick-vmm-kvm/src/main.rs",
-      "symbol": "main[aarch64]",
-      "kind": "standalone_binary",
-      "backend": "kvm_arm",
-      "cfg_target_arch": "aarch64"
-    },
-    {
       "path": "crates/carrick-vmm-bhyve/src/main.rs",
       "symbol": "main[x86_64]",
       "kind": "standalone_binary",
@@ -1675,12 +1654,6 @@
       "kind": "standalone_binary",
       "backend": "nvmm",
       "cfg_target_arch": "x86_64"
-    },
-    {
-      "path": "crates/carrick-vmm-kvm/src/run_elf.rs",
-      "symbol": "run_elf_kvm",
-      "kind": "public_api",
-      "backend": "kvm_arm"
     },
     {
       "path": "crates/carrick-vmm-bhyve/src/run_elf.rs",

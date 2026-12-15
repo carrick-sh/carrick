@@ -39,19 +39,12 @@ pub type KvmHostSignal = carrick_hal::GenericHostSignalBridge<KvmGlue>;
 // loop constructs that directly, so this backend has no SignalArrival module.
 pub mod timer_delivery;
 
-// aarch64-only modules: the MMIO-sentinel trap engine and the aarch64 standalone
-// run-elf loop all use ARM-specific KVM APIs (KVM_GET/SET_ONE_REG, ARM sysregs,
-// EL1 vector, vDSO vvar) that do not exist on x86_64.  The x86_64 analogues live
-// in the cfg(x86_64) stubs below.
-// The KVM aarch64 lane on the shared `carrick-aarch64` scaffold (Stage 2-KVM):
-// `KvmAarch64Vmm`/`impl Aarch64Vcpu for KvmVcpu` + `bring_up` →
-// `Aarch64EngineCore<KvmAarch64Vmm>`. Replaces the hand-rolled `KvmTrapEngine`.
+// aarch64-only module: the KVM aarch64 lane on the shared `carrick-aarch64`
+// scaffold (`KvmAarch64Vmm`/`impl Aarch64Vcpu for KvmVcpu` + `bring_up` ->
+// `Aarch64EngineCore<KvmAarch64Vmm>`). The standalone `run_elf_kvm` loop and
+// the `KvmTrapEngine` alias are retired (#4085).
 #[cfg(target_arch = "aarch64")]
 pub mod kvm_aarch64_engine;
-#[cfg(target_arch = "aarch64")]
-pub mod run_elf;
-#[cfg(target_arch = "aarch64")]
-pub mod trap_engine;
 
 pub use kvm::{KvmVcpu, KvmVm};
 pub use kvm_fork_coord::KvmSignalPumpControl;
@@ -61,10 +54,6 @@ pub use timer_delivery::KvmTimerDelivery;
 
 #[cfg(target_arch = "aarch64")]
 pub use kvm_aarch64_engine::{KvmAarch64Engine, KvmAarch64Vmm, bring_up as aarch64_bring_up};
-#[cfg(target_arch = "aarch64")]
-pub use run_elf::run_elf_kvm;
-#[cfg(target_arch = "aarch64")]
-pub use trap_engine::KvmTrapEngine;
 
 #[cfg(target_arch = "x86_64")]
 pub mod carrier_cpu;

@@ -8,9 +8,8 @@ license.workspace = true
 name = "carrick_vmm_kvm"
 path = "src/lib.rs"
 
-# The MVP `run-elf` entry point. Self-contained (no carrick-runtime dep), so it
-# links for aarch64-linux independently of the macOS dispatch layer. On non-Linux
-# hosts `main` is a stub (the lib is empty there), so the workspace still builds.
+# Refusal stub for the retired standalone `run-elf` binary (#4077, #4085).
+# Kept so workspace `--bins` checks build cleanly and direct invocations exit 1.
 [[bin]]
 name = "carrick-vmm-kvm"
 path = "src/main.rs"
@@ -68,9 +67,9 @@ carrick-abi = { path = "../carrick-abi" }
 # and lifecycle) the CPL0 carrier drives on KVM.
 carrick-x86 = { path = "../carrick-x86" }
 carrick-x86-cpl0-host = { path = "../carrick-x86-cpl0-host" }
-# The shared aarch64 engine scaffold (Stage 2-KVM): the KVM aarch64 lane is
-# migrated onto `Aarch64EngineCore<KvmAarch64Vmm>` instead of the hand-rolled
-# `KvmTrapEngine`. Only the thin `Aarch64Vcpu`/`Aarch64Vmm` impls live in this crate.
+# The shared aarch64 engine scaffold (Stage 2-KVM): the KVM aarch64 lane runs
+# on `Aarch64EngineCore<KvmAarch64Vmm>` (`KvmAarch64Engine`). Only the thin
+# `Aarch64Vcpu`/`Aarch64Vmm` impls live in this crate.
 carrick-aarch64 = { path = "../carrick-aarch64" }
 # Neutral timer slot/registry bookkeeping. `KvmTimerDelivery` delegates slot
 # mutation here and (for POSIX) spawns the wall-clock firing thread; interval
