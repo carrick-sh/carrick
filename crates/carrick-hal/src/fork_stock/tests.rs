@@ -1968,7 +1968,7 @@ fn kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve() {
     let base = carrick_el1_abi::X86_CPL0_DYNAMIC_METADATA_BASE;
     let reserve = crate::fork_stock::LifecycleReserve::new(
         base,
-        base + X86_FORK_LIFECYCLE_OFFSET + 2 * crate::fork_stock::LIFECYCLE_SLOT_STRIDE,
+        base + X86_FORK_LIFECYCLE_OFFSET + 2 * carrick_el1_abi::LIFECYCLE_SLOT_STRIDE,
         3,
     )
     .unwrap();
