@@ -1485,27 +1485,188 @@ impl ContinuationFamily {
     }
 }
 
+/// Return whether `outcome` is a blocking outcome owned by
+/// [`BlockedContinuation`].
+///
+/// Exhaustive over [`DispatchOutcome`] (no wildcard arm): adding a new variant
+/// forces a compile-time decision right beside [`BlockedContinuation::from_blocking_outcome`].
 pub const fn is_blocking_dispatch_outcome(outcome: &DispatchOutcome) -> bool {
-    matches!(
-        outcome,
+    match outcome {
         DispatchOutcome::FutexWait { .. }
-            | DispatchOutcome::FutexWaitv { .. }
-            | DispatchOutcome::SharedFutexWait { .. }
-            | DispatchOutcome::SharedFutexWaitv { .. }
-            | DispatchOutcome::WaitOnSharedWord { .. }
-            | DispatchOutcome::WaitOnFds { .. }
-            | DispatchOutcome::BlockingWrite(_)
-            | DispatchOutcome::BlockingOpen(_)
-            | DispatchOutcome::BlockingTimerFdRead(_)
-            | DispatchOutcome::BlockingSemop(_)
-            | DispatchOutcome::BlockingMqueue(_)
-            | DispatchOutcome::BlockingFdWait { .. }
-            | DispatchOutcome::BlockingRecordLock(_)
-            | DispatchOutcome::WaitOnHvpatchChild { .. }
-            | DispatchOutcome::WaitOnPtraceStopSettle { .. }
-            | DispatchOutcome::WaitOnSignals { .. }
-            | DispatchOutcome::WaitOnSleep { .. }
-    )
+        | DispatchOutcome::FutexWaitv { .. }
+        | DispatchOutcome::SharedFutexWait { .. }
+        | DispatchOutcome::SharedFutexWaitv { .. }
+        | DispatchOutcome::WaitOnSharedWord { .. }
+        | DispatchOutcome::WaitOnFds { .. }
+        | DispatchOutcome::BlockingWrite(_)
+        | DispatchOutcome::BlockingOpen(_)
+        | DispatchOutcome::BlockingTimerFdRead(_)
+        | DispatchOutcome::BlockingSemop(_)
+        | DispatchOutcome::BlockingMqueue(_)
+        | DispatchOutcome::BlockingFdWait { .. }
+        | DispatchOutcome::BlockingRecordLock(_)
+        | DispatchOutcome::WaitOnHvpatchChild { .. }
+        | DispatchOutcome::WaitOnPtraceStopSettle { .. }
+        | DispatchOutcome::WaitOnSignals { .. }
+        | DispatchOutcome::WaitOnSleep { .. } => true,
+        DispatchOutcome::Returned { .. }
+        | DispatchOutcome::SchedulerYield
+        | DispatchOutcome::Errno { .. }
+        | DispatchOutcome::WriteCopyInSuspended(_)
+        | DispatchOutcome::SleepCopyInSuspended(_)
+        | DispatchOutcome::OwnerCancelled(_)
+        | DispatchOutcome::PipeReadSuspended(_)
+        | DispatchOutcome::IpcLockContended(_)
+        | DispatchOutcome::OutputSuspended(_)
+        | DispatchOutcome::OwnerMemoryWait { .. }
+        | DispatchOutcome::OwnerMemorySupply { .. }
+        | DispatchOutcome::OwnerPhysicalWait { .. }
+        | DispatchOutcome::Exit { .. }
+        | DispatchOutcome::SignalDeath { .. }
+        | DispatchOutcome::Fork { .. }
+        | DispatchOutcome::Execve { .. }
+        | DispatchOutcome::SetMemoryModel { .. }
+        | DispatchOutcome::MapHostAlias { .. }
+        | DispatchOutcome::SigReturn
+        | DispatchOutcome::CloneThread { .. }
+        | DispatchOutcome::ThreadExit { .. }
+        | DispatchOutcome::SignalThread { .. }
+        | DispatchOutcome::SharedFutexWake { .. }
+        | DispatchOutcome::SharedFutexRequeue { .. }
+        | DispatchOutcome::ZoneFutexWait { .. }
+        | DispatchOutcome::ZoneFutexWoken { .. } => false,
+    }
+}
+
+/// A [`DispatchOutcome`] proven by [`split_blocking_dispatch_outcome`] to be a
+/// blocking outcome owned by [`BlockedContinuation`].
+///
+/// The inner [`DispatchOutcome`] is private to this module so callers outside
+/// `continuation` cannot forge or mutate a [`BlockingDispatchOutcome`]:
+///
+/// ```compile_fail,E0423
+/// use carrick_kernel::dispatch::DispatchOutcome;
+/// use carrick_kernel::kernel::continuation::BlockingDispatchOutcome;
+///
+/// let _forged = BlockingDispatchOutcome(DispatchOutcome::Returned { value: 0 });
+/// ```
+///
+/// ```compile_fail,E0616
+/// use std::time::Duration;
+/// use carrick_kernel::dispatch::DispatchOutcome;
+/// use carrick_kernel::kernel::continuation::{
+///     BlockingDispatchSplit, split_blocking_dispatch_outcome,
+/// };
+///
+/// let BlockingDispatchSplit::Blocking(mut blocking) =
+///     split_blocking_dispatch_outcome(DispatchOutcome::WaitOnSleep {
+///         duration: Duration::from_millis(1),
+///         remaining: None,
+///     })
+/// else {
+///     unreachable!();
+/// };
+/// blocking.0 = DispatchOutcome::Returned { value: 0 };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a blocking dispatch outcome must escape to a continuation"]
+pub struct BlockingDispatchOutcome(DispatchOutcome);
+
+impl BlockingDispatchOutcome {
+    /// Inspect the proven-blocking outcome.
+    pub const fn as_outcome(&self) -> &DispatchOutcome {
+        &self.0
+    }
+
+    /// Consume the proof wrapper and return the owned blocking outcome.
+    pub fn into_outcome(self) -> DispatchOutcome {
+        self.0
+    }
+}
+
+/// A [`DispatchOutcome`] proven by [`split_blocking_dispatch_outcome`] NOT to
+/// belong to [`BlockedContinuation`]'s blocking set.
+///
+/// The inner [`DispatchOutcome`] is private to this module so callers outside
+/// `continuation` cannot forge or mutate a [`NonBlockingDispatchOutcome`]:
+///
+/// ```compile_fail,E0423
+/// use std::time::Duration;
+/// use carrick_kernel::dispatch::DispatchOutcome;
+/// use carrick_kernel::kernel::continuation::NonBlockingDispatchOutcome;
+///
+/// let _forged = NonBlockingDispatchOutcome(DispatchOutcome::WaitOnSleep {
+///     duration: Duration::from_millis(1),
+///     remaining: None,
+/// });
+/// ```
+///
+/// ```compile_fail,E0616
+/// use std::time::Duration;
+/// use carrick_kernel::dispatch::DispatchOutcome;
+/// use carrick_kernel::kernel::continuation::{
+///     BlockingDispatchSplit, split_blocking_dispatch_outcome,
+/// };
+///
+/// let BlockingDispatchSplit::NonBlocking(mut non_blocking) =
+///     split_blocking_dispatch_outcome(DispatchOutcome::Returned { value: 0 })
+/// else {
+///     unreachable!();
+/// };
+/// non_blocking.0 = DispatchOutcome::WaitOnSleep {
+///     duration: Duration::from_millis(1),
+///     remaining: None,
+/// };
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a non-blocking dispatch outcome must be serviced by the caller"]
+pub struct NonBlockingDispatchOutcome(DispatchOutcome);
+
+impl NonBlockingDispatchOutcome {
+    /// Inspect the proven-non-blocking outcome.
+    pub const fn as_outcome(&self) -> &DispatchOutcome {
+        &self.0
+    }
+
+    /// Consume the proof wrapper and return the owned non-blocking outcome.
+    pub fn into_outcome(self) -> DispatchOutcome {
+        self.0
+    }
+}
+
+/// Typed partition of a [`DispatchOutcome`] into either a blocking outcome
+/// (owned by [`BlockedContinuation`]) or a non-blocking outcome (for the
+/// post-dispatch service tail).
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "both blocking and non-blocking outcomes must be routed"]
+pub enum BlockingDispatchSplit {
+    Blocking(BlockingDispatchOutcome),
+    NonBlocking(NonBlockingDispatchOutcome),
+}
+
+impl BlockingDispatchSplit {
+    /// Consume the split and return the underlying [`DispatchOutcome`].
+    pub fn into_outcome(self) -> DispatchOutcome {
+        match self {
+            Self::Blocking(blocking) => blocking.into_outcome(),
+            Self::NonBlocking(non_blocking) => non_blocking.into_outcome(),
+        }
+    }
+}
+
+/// Partition `outcome` through the single exhaustive blocking classification in
+/// [`is_blocking_dispatch_outcome`].
+///
+/// Because both [`BlockingDispatchOutcome`] and [`NonBlockingDispatchOutcome`]
+/// keep their inner [`DispatchOutcome`] private to this module, any post-dispatch
+/// service tail accepting [`NonBlockingDispatchOutcome`] cannot receive a
+/// blocking outcome by construction.
+pub fn split_blocking_dispatch_outcome(outcome: DispatchOutcome) -> BlockingDispatchSplit {
+    if is_blocking_dispatch_outcome(&outcome) {
+        BlockingDispatchSplit::Blocking(BlockingDispatchOutcome(outcome))
+    } else {
+        BlockingDispatchSplit::NonBlocking(NonBlockingDispatchOutcome(outcome))
+    }
 }
 
 #[derive(Debug, Eq, PartialEq, thiserror::Error)]
@@ -1525,8 +1686,25 @@ pub enum ContinuationBuildError {
 impl BlockedContinuation {
     pub fn from_dispatch_outcome(
         outcome: DispatchOutcome,
+        capture: ContinuationCapture,
+    ) -> Result<Self, ContinuationBuildError> {
+        match split_blocking_dispatch_outcome(outcome) {
+            BlockingDispatchSplit::Blocking(blocking) => {
+                Self::from_blocking_outcome(blocking, capture)
+            }
+            BlockingDispatchSplit::NonBlocking(_) => {
+                Err(ContinuationBuildError::NonBlockingOutcome)
+            }
+        }
+    }
+
+    /// Build a [`BlockedContinuation`] from a [`BlockingDispatchOutcome`]
+    /// proven by [`split_blocking_dispatch_outcome`].
+    pub fn from_blocking_outcome(
+        outcome: BlockingDispatchOutcome,
         mut capture: ContinuationCapture,
     ) -> Result<Self, ContinuationBuildError> {
+        let outcome = outcome.into_outcome();
         // The dispatcher publishes SO_RCVTIMEO/SO_SNDTIMEO on the fd wait, while
         // recvmmsg carries its per-call timeout pointer in args[4] without
         // bounding the first-datagram fd wait. Route blocked fd waits through
