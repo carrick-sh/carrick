@@ -173,7 +173,7 @@ pub use carrick_thread::{fork_quiesce, thread};
 // Under platform-linux there is no carrick-vmm-hvf to re-export `trap` from; the
 // SyscallTrap/TrapError contract lives in carrick-hal (section
 // HAL). Re-export a `trap` shim so `crate::trap::{SyscallTrap, …}` resolves on
-// both platforms. The concrete engine (HvfTrapEngine / KvmTrapEngine) is
+// both platforms. The concrete engine (HvfTrapEngine / KvmAarch64Engine) is
 // selected by the run-loop, which is itself platform-gated.
 #[cfg(any(
     feature = "platform-linux",

@@ -328,8 +328,10 @@ fn standalone_kvm_binary_refuses_run_elf_without_touching_its_input() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("retired") && stderr.contains("carrick run"),
-        "refusal stderr must name retirement and carrick run: {stderr:?}",
+        stderr.contains("retired")
+            && stderr.contains("carrick run")
+            && stderr.contains("SoftAarch64"),
+        "refusal stderr must name retirement, carrick run, and the current Linux aarch64 SoftAarch64 status: {stderr:?}",
     );
     assert_eq!(
         std::fs::read(&marker).expect("read marker after refusal"),
