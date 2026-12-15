@@ -63,6 +63,12 @@ pub const THREAD_POOL_ENTRIES: usize = 8;
 /// Pool entries, and their thread controls, in one extension segment.
 pub const THREAD_POOL_SEGMENT_ENTRIES: usize = 16;
 
+/// Byte stride between lifecycle slots; each slot holds the 4 KiB lifecycle
+/// page and, [`LIFECYCLE_CONTROLS_OFFSET`] above it, the thread controls.
+pub const LIFECYCLE_SLOT_STRIDE: u64 = 0x4000;
+/// Offset of a slot's thread control array from its lifecycle page.
+pub const LIFECYCLE_CONTROLS_OFFSET: u64 = 0x1000;
+
 /// Why a lifecycle service leaves its unchanged syscall to the host, or
 /// (`CloneNoExecutor`) refuses it in ring.
 #[repr(usize)]
@@ -1546,6 +1552,47 @@ pub struct ThreadLifecyclePage {
 
 const _: () = assert!(core::mem::size_of::<ThreadLifecyclePage>() == THREAD_LIFECYCLE_PAGE_SIZE);
 
+/// One process's lifecycle page and, [`LIFECYCLE_CONTROLS_OFFSET`] above it,
+/// the thread controls of the page's own pool entries: the one slot shape
+/// every carrier lays a process page in (#4114). The ring's native stock
+/// owner finds the controls through [`ThreadLifecyclePage::slot_controls`].
+///
+/// The page is reachable only by reference, so it never leaves its slot:
+///
+/// ```compile_fail,E0616
+/// let slot = carrick_el1_abi::LifecycleSlot::with_hatches(
+///     carrick_el1_abi::LifecycleHatches::ON,
+/// );
+/// let page = slot.page;
+/// ```
+#[repr(C, align(4096))]
+#[derive(::core::fmt::Debug)]
+pub struct LifecycleSlot {
+    page: ThreadLifecyclePage,
+    controls: [ThreadControlSlot; THREAD_POOL_ENTRIES + 1],
+}
+
+const _: () = {
+    assert!(core::mem::offset_of!(LifecycleSlot, page) == 0);
+    assert!(core::mem::offset_of!(LifecycleSlot, controls) as u64 == LIFECYCLE_CONTROLS_OFFSET);
+    assert!(core::mem::size_of::<LifecycleSlot>() as u64 <= LIFECYCLE_SLOT_STRIDE);
+    assert!(core::mem::size_of::<ThreadLifecyclePage>() as u64 <= LIFECYCLE_CONTROLS_OFFSET);
+};
+
+impl LifecycleSlot {
+    /// A fresh page with the services `hatches` allows, and vacant controls.
+    pub const fn with_hatches(hatches: LifecycleHatches) -> Self {
+        Self {
+            page: ThreadLifecyclePage::with_serving(hatches.bits() | SERVING_LIFECYCLE_SLOT),
+            controls: [const { ThreadControlSlot::new() }; THREAD_POOL_ENTRIES + 1],
+        }
+    }
+
+    pub fn page(&self) -> &ThreadLifecyclePage {
+        &self.page
+    }
+}
+
 /// Growth of a process's pool beyond its lifecycle page: more entries, each
 /// with its control binding and its thread control, linked from the page and
 /// never unlinked while a record names the page. The stock owner supplies the
@@ -1679,6 +1726,13 @@ const SERVING_EXECUTOR_SIBLINGS_STAMP: u32 = SERVING_EXECUTOR_STAMPED | SERVING_
 const SERVING_EXECUTOR_RING_STAMP: u32 = SERVING_EXECUTOR_STAMPED | SERVING_EXECUTOR_RING_SCHEDULED;
 const SERVING_EXECUTOR_MASK: u32 =
     SERVING_EXECUTOR_STAMPED | SERVING_EXECUTOR_SIBLINGS | SERVING_EXECUTOR_RING_SCHEDULED;
+/// The page is the head of a [`LifecycleSlot`], so its own entries' thread
+/// controls follow it. Only [`LifecycleSlot::with_hatches`] builds a page
+/// with this bit, and nothing ever clears it.
+const SERVING_LIFECYCLE_SLOT: u32 = 32;
+/// The ring's native stock owner admitted this page's entries (#4114); the
+/// host ledger never stocks them after that.
+const SERVING_RING_STOCK: u32 = 64;
 
 /// Whether the carrier that runs a process can execute a second thread of it.
 ///
@@ -1825,12 +1879,16 @@ impl ThreadLifecyclePage {
 
     /// [`Self::new`] with the services `hatches` allows.
     pub const fn with_hatches(hatches: LifecycleHatches) -> Self {
+        Self::with_serving(hatches.bits())
+    }
+
+    const fn with_serving(serving: u32) -> Self {
         Self {
             gate: AtomicU32::new(GateState::Open as u32),
             live: AtomicU64::new(1),
             pending: PendingSummary::new(),
             entries: [const { PoolEntry::new() }; THREAD_POOL_ENTRIES],
-            serving: AtomicU32::new(hatches.bits()),
+            serving: AtomicU32::new(serving),
             root_identity: AtomicU64::new(0),
             ledger_host: AtomicU64::new(0),
             ledger_guest: AtomicU64::new(0),
@@ -2271,6 +2329,34 @@ impl ThreadLifecyclePage {
             .fetch_update(Ordering::Release, Ordering::Relaxed, |bits| {
                 Some((bits & !SERVING_EXECUTOR_MASK) | stamp)
             });
+    }
+
+    /// The thread controls of the page's own pool entries, when the page is
+    /// the head of a [`LifecycleSlot`]: the leader's spare first, then one
+    /// per entry, as [`Self::pool_control`] reads them. `None` for a page
+    /// built alone, whose owner keeps its controls elsewhere.
+    pub fn slot_controls(&self) -> Option<&[ThreadControlSlot]> {
+        if self.serving.load(Ordering::Acquire) & SERVING_LIFECYCLE_SLOT == 0 {
+            return None;
+        }
+        // SAFETY: only `LifecycleSlot::with_hatches` builds a page with this
+        // bit, and a slot hands its page out only by reference, so `self` is
+        // the `page` field at offset 0 of a live `LifecycleSlot` that this
+        // borrow keeps alive. A carrier maps the whole slot with its page.
+        let slot = unsafe { &*core::ptr::from_ref(self).cast::<LifecycleSlot>() };
+        Some(&slot.controls)
+    }
+
+    /// Record that the ring's native stock owner admitted this page's
+    /// entries (#4114). From then on the host ledger never stocks the page:
+    /// one stock owner, one growth path.
+    pub fn admit_ring_stock(&self) {
+        self.serving.fetch_or(SERVING_RING_STOCK, Ordering::AcqRel);
+    }
+
+    /// Whether the ring's native stock owner owns this page's entries.
+    pub fn ring_stocked(&self) -> bool {
+        self.serving.load(Ordering::Acquire) & SERVING_RING_STOCK != 0
     }
 
     /// The executors the mapping carrier published; unknown means refusal.

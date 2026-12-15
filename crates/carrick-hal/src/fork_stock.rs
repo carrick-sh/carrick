@@ -548,11 +548,7 @@ impl ForkTableLedger for NoTableLedger {
     fn give_back(&mut self, _: RootGpa, _: ReservationMm) {}
 }
 
-/// Byte stride between lifecycle slots; each slot holds the 4 KiB lifecycle
-/// page and, [`LIFECYCLE_CONTROLS_OFFSET`] above it, the thread controls.
-pub const LIFECYCLE_SLOT_STRIDE: u64 = 0x4000;
-/// Offset of a slot's thread control array from its lifecycle page.
-pub const LIFECYCLE_CONTROLS_OFFSET: u64 = 0x1000;
+use carrick_el1_abi::{LIFECYCLE_CONTROLS_OFFSET, LIFECYCLE_SLOT_STRIDE};
 
 /// `count` lifecycle slots starting at `first_page` inside the metadata
 /// aperture at `aperture`. Every carrier uses this one slot shape.

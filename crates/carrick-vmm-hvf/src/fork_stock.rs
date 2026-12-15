@@ -194,7 +194,7 @@ impl ForkStockHostCustody {
         let lifecycles = carrick_hal::fork_stock::lifecycle_slots(
             carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
             extent.base(),
-            extent.len() / carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE,
+            extent.len() / carrick_el1_abi::LIFECYCLE_SLOT_STRIDE,
         )
         .ok_or_else(|| fail("native fork lifecycle extent layout"))?;
         stock
