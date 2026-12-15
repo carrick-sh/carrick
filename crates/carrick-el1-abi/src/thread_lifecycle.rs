@@ -2466,6 +2466,13 @@ impl ThreadLifecyclePage {
             .store(0, Ordering::SeqCst);
     }
     fn activity(&self) -> Option<&ThreadLedgerActivity> {
+        // The host ledger settles only the entries it stocked; it stocks
+        // none on a ring-stocked page, whose births and exits the ring's own
+        // owner settles. Announcing them would leave the ledger's pending
+        // count raised for good, and every registry read settling (#4114).
+        if self.ring_stocked() {
+            return None;
+        }
         #[cfg(target_os = "none")]
         let address = self.ledger_guest.load(Ordering::Acquire);
         #[cfg(not(target_os = "none"))]
