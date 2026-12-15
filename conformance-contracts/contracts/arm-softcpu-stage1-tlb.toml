@@ -18,6 +18,7 @@ vm_free = [
   "carrick-softcpu-aarch64-host::boot_probe::marking_code_revokes_the_inline_store_loan",
   "carrick-softcpu-aarch64-host::inline_pair_span::direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi (#4078: 1,024-entry direct-mapped SoftTlbPlane inline lookup hits across 6 hot pages and flushes on TLBI)",
   "carrick-softcpu-aarch64-host::inline_pair_span::inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change (#4098: native arm64 HostBlockRunner witness for regime-read/write and drop-read/write inline TLB flushes)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::cold_block_on_already_tracked_code_page_preserves_populated_inline_write_tlb (#4098: native arm64 HostBlockRunner witness that an already code-tracked cold block does not spuriously flush populated inline write/read TLB entries)",
   "carrick-softcpu-aarch64::stage1::tlbi_invalidates_a_loaded_translation_before_the_next_load",
   "carrick-softcpu-aarch64::stage1::dispatcher_tlb_checks_ttbr_asid_and_pan_after_a_hit",
   "carrick-softcpu-aarch64::stage1::dispatcher_discards_stage1_when_translation_is_disabled",
