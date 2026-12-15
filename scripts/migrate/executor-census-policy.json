@@ -1012,13 +1012,6 @@
       "target_kind": "bin"
     },
     {
-      "path": "crates/carrick-vmm-bhyve/src/run_elf.rs",
-      "backend": "bhyve",
-      "role": "r1_run_loop",
-      "kind": "duplicate",
-      "target_kind": "lib"
-    },
-    {
       "path": "crates/carrick-vmm-bhyve/src/vmm.rs",
       "backend": "bhyve",
       "role": "r1_run_loop",
@@ -1092,13 +1085,6 @@
       "path": "crates/carrick-vmm-nvmm/src/nvmm_x86_engine.rs",
       "backend": "nvmm",
       "role": "r10_carrier_topology",
-      "kind": "duplicate",
-      "target_kind": "lib"
-    },
-    {
-      "path": "crates/carrick-vmm-nvmm/src/run_elf.rs",
-      "backend": "nvmm",
-      "role": "r1_run_loop",
       "kind": "duplicate",
       "target_kind": "lib"
     },
@@ -1656,36 +1642,10 @@
       "cfg_target_arch": "aarch64"
     },
     {
-      "path": "crates/carrick-vmm-bhyve/src/main.rs",
-      "symbol": "main[x86_64]",
-      "kind": "standalone_binary",
-      "backend": "bhyve",
-      "cfg_target_arch": "x86_64"
-    },
-    {
-      "path": "crates/carrick-vmm-nvmm/src/main.rs",
-      "symbol": "main[x86_64]",
-      "kind": "standalone_binary",
-      "backend": "nvmm",
-      "cfg_target_arch": "x86_64"
-    },
-    {
       "path": "crates/carrick-vmm-kvm/src/run_elf.rs",
       "symbol": "run_elf_kvm",
       "kind": "public_api",
       "backend": "kvm_arm"
-    },
-    {
-      "path": "crates/carrick-vmm-bhyve/src/run_elf.rs",
-      "symbol": "run_elf_bhyve",
-      "kind": "public_api",
-      "backend": "bhyve"
-    },
-    {
-      "path": "crates/carrick-vmm-nvmm/src/run_elf.rs",
-      "symbol": "run_elf_nvmm",
-      "kind": "public_api",
-      "backend": "nvmm"
     }
   ]
 }

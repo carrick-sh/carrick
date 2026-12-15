@@ -20,10 +20,8 @@
 //!
 //! On every host that is not NetBSD/x86_64 this crate is intentionally empty.
 //! The arch half of that gate is load-bearing, not decorative: NVMM is an
-//! x86-only NetBSD subsystem (no `/usr/lib/libnvmm.so`, no `/usr/include/nvmm.h`
-//! and no `/dev/nvmm` on NetBSD/aarch64), and this crate has no per-module arch
-//! gating at all — `nvmm_x86_engine`, `run_elf` and `nvmm.rs`'s
-//! `#[link(name = "nvmm")]` would otherwise all compile on NetBSD/aarch64.
+//! x86-only NetBSD subsystem and there is no `/usr/lib/libnvmm.so` on arm64, so
+//! the manifest is what keeps `-lnvmm` off a NetBSD/aarch64 link line.
 //! `carrick-runtime`/`carrick-cli` already scope the dependency edge to
 //! `all(target_os = "netbsd", target_arch = "x86_64")`; this gate is the
 //! defence in depth that keeps an accidental un-scoped edge an empty crate
@@ -38,7 +36,6 @@ pub use nvmm_signal_backend::NvmmGlue;
 pub mod nvmm_signum;
 pub mod nvmm_threaded_glue;
 pub mod nvmm_x86_engine;
-pub mod run_elf;
 
 pub use nvmm::{
     NVMM_PROT_EXEC, NVMM_PROT_READ, NVMM_PROT_WRITE, NVMM_VCPU_EXIT_HALTED, NVMM_VCPU_EXIT_IO,
@@ -51,4 +48,3 @@ pub use nvmm::{
 pub use nvmm_futex::{NvmmFutex, make_nvmm_futex};
 pub use nvmm_threaded_glue::{NvmmSignalPumpControl, NvmmTimerDelivery};
 pub use nvmm_x86_engine::{NVMM_X86_LAYOUT, NvmmVmm, bring_up};
-pub use run_elf::run_elf_nvmm;
