@@ -692,6 +692,79 @@ pub(crate) fn settle_dispatched<H>(
     })
 }
 
+/// Serve `raw`, the plain forward of a ring-owned member of the bound
+/// process that stopped its CPU, under that process's host task context: the
+/// one member crossing x86 CPL0 serves for a stopped
+/// [`StoppedSubject::Member`] (#2780), here for an ARM member the ring holds
+/// (#4125). `stopped_mm` is the member's address context and `bound_mm` the
+/// bound process's: as x86's forward execution authenticates a member, the
+/// address context is what ties it to this image (an `execve` leaves the
+/// process on a new MM with one thread), so any other MM is an in-zone task
+/// with no host context, refused.
+///
+/// EL1 settles its boundary first (`slot`): a call it completed in ring
+/// returns its own result, and a forward of the original call re-runs with
+/// its original first argument. Only a call that finishes now is served; a
+/// wait or a process terminal is the member's typed refusal
+/// ([`MemberCrossing`]), never a park on a lease the member does not hold.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_member_forward(
+    dispatcher: &mut SyscallDispatcher,
+    executor: Option<&mut carrick_kernel::dispatch::MmExecutorParticipation>,
+    context: &KernelContext,
+    memory: &mut impl CurrentMmMemory,
+    reporter: &CompatReporter,
+    slot: usize,
+    stopped_mm: u64,
+    mut raw: carrick_hal::RawSyscall,
+) -> Result<Result<i64, ForwardAuthorityRefusal>, TrapError> {
+    let native = raw.native_number.0;
+    let bound_mm = context.shared().mm().id().raw();
+    let Some(HostContextCrossing::Member) =
+        ForwardAuthority::of(stopped_mm, bound_mm, StoppedSubject::Member)
+            .host_context_crossing(false)
+    else {
+        return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));
+    };
+    match carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, dispatcher) {
+        Some(carrick_el1_abi::ServedBoundary::Completed) => return Ok(Ok(raw.args[0] as i64)),
+        Some(
+            carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
+            | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
+        ) => {
+            let orig = carrick_el1_abi::get_orig_arg0(slot);
+            raw.args[0] = if orig != 0 { orig } else { x0 };
+        }
+        None => {}
+    }
+    let request = SyscallRequest::from_raw(raw);
+    let outcome = match executor {
+        Some(executor) => {
+            dispatcher.dispatch_with_mm_executor(executor, context, request, memory, reporter)
+        }
+        None => dispatcher.dispatch(context, request, memory, reporter),
+    }
+    .map_err(|error| TrapError::Hypervisor(format!("dispatch a member's forward: {error}")))?;
+    let decision = match settle_dispatched::<core::convert::Infallible>(
+        outcome,
+        HostContextCrossing::Member,
+        native,
+        ForwardRequest::Syscall(request),
+    )? {
+        Ok(decision) => decision,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let ForwardDecision::Immediate(disposition) = decision else {
+        return Ok(Err(ForwardAuthorityRefusal::BlockingWait));
+    };
+    Ok(match lower_forwarded_outcome(disposition) {
+        ForwardAction::Complete(value) => Ok(value),
+        ForwardAction::RetireThread(_) | ForwardAction::EndProcess(_) => {
+            Err(ForwardAuthorityRefusal::HostTaskContext { native })
+        }
+    })
+}
+
 /// The census family a refused host-file serve is counted under
 /// (`kernel.native.host-file-venue`, #3951).
 pub(crate) const HOST_FILE_VENUE_REFUSAL: ForwardClass = ForwardClass::Refuse("host_file_venue");

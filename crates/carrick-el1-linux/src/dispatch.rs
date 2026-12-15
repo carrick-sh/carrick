@@ -1238,23 +1238,32 @@ pub(super) fn native_unstaged_exit(
     owner: impl FnOnce() -> super::native_process_runtime::NativeThreadGroupOwner,
     counters: &Counters,
 ) -> NativeUnstagedExit {
-    if action == Action::Forward
-        && (frame.esr >> 26) & 0x3f == 0x15
-        && unclaimed_native_syscall(owner()) == UnclaimedNativeSyscall::CountedEnosys
-    {
-        // The counted ENOSYS answers an unported call or a declined one. An
-        // admitted futex wake always finishes in ring; a forward of one
-        // would lose the wake (#1941). A futex wait may decline and keeps
-        // the counted refusal.
-        let mut args = [0; 6];
-        args.copy_from_slice(&frame.x[..6]);
-        if carrick_personality_linux::sched::ring_owned_futex(
-            carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
-            args,
-        ) {
-            return NativeUnstagedExit::OwnedFamilyForward;
-        }
-        return NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(frame, counters));
+    if action == Action::Forward && (frame.esr >> 26) & 0x3f == 0x15 {
+        return match unclaimed_native_syscall(owner()) {
+            UnclaimedNativeSyscall::CountedEnosys => {
+                // The counted ENOSYS answers an unported call or a declined
+                // one. An admitted futex wake always finishes in ring; a
+                // forward of one would lose the wake (#1941). A futex wait
+                // may decline and keeps the counted refusal.
+                let mut args = [0; 6];
+                args.copy_from_slice(&frame.x[..6]);
+                if carrick_personality_linux::sched::ring_owned_futex(
+                    carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
+                    args,
+                ) {
+                    return NativeUnstagedExit::OwnedFamilyForward;
+                }
+                NativeUnstagedExit::Refused(refuse_unclaimed_native_syscall(frame, counters))
+            }
+            // The task's process holds a host task context (a root's member,
+            // or a thread the venue could not admit): the call leaves as the
+            // plain forward its carrier serves under that process's authority
+            // (`ForwardAuthority::TaskMember`), the exit x86 CPL0's Forward
+            // arm takes for the same decision. Never a `Crossing` service:
+            // no carrier supplies one, so it could only be a counted ENOSYS
+            // for a call the process's host context serves (#4125).
+            UnclaimedNativeSyscall::HostRoute => NativeUnstagedExit::Declined,
+        };
     }
     native_service_operation(frame, state, action, exit)
         .map_or(NativeUnstagedExit::Declined, NativeUnstagedExit::Operation)
