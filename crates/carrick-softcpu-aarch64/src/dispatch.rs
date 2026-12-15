@@ -774,8 +774,8 @@ fn classify_memory_exit(
         if !memory.retain_stage1 {
             return MemoryExitCause::InlineNoTlb;
         }
-        let bank =
-            &memory.inline_banks[memory.active_inline_slot][usize::from(el == ExceptionLevel::El1)];
+        let bank = &memory.inline_banks[memory.inline_pool.active_slot]
+            [usize::from(el == ExceptionLevel::El1)];
         if is_store {
             if monitor.is_open() {
                 return MemoryExitCause::InlineWriteMonitorOpen;
@@ -1201,6 +1201,28 @@ pub enum InlineSessionStep<'run, R> {
     Done(R),
 }
 
+#[derive(Clone, Copy, Default)]
+struct InlineBankPoolState {
+    stage1: [Option<Stage1Registers>; A64_REGIME_SLOTS],
+    lru: [u64; A64_REGIME_SLOTS],
+    lru_clock: u64,
+    active_slot: usize,
+}
+
+impl InlineBankPoolState {
+    fn reset(&mut self) {
+        self.stage1 = [None; A64_REGIME_SLOTS];
+        self.lru = [0; A64_REGIME_SLOTS];
+        self.lru_clock = 0;
+        self.active_slot = 0;
+    }
+
+    fn next_lru(&mut self) -> u64 {
+        self.lru_clock = self.lru_clock.wrapping_add(1);
+        self.lru_clock
+    }
+}
+
 /// Active rank-2 inline-memory session entered through
 /// [`DispatchCache::with_inline_session`].
 ///
@@ -1219,6 +1241,7 @@ pub enum InlineSessionStep<'run, R> {
 /// fn forge<'c, 'a, 'run>() -> InlineRunSession<'c, 'a, 'run, ()> {
 ///     InlineRunSession {
 ///         inline_banks: todo!(),
+///         inline_pool: todo!(),
 ///         state: todo!(),
 ///         memory: todo!(),
 ///         tried_mark_frame: None,
@@ -1239,6 +1262,7 @@ pub struct InlineRunSession<'c, 'a, 'run, C> {
     // drop and flush every borrowed host pointer before the rank-2 run view is
     // released (including on unwind).
     inline_banks: [[InlineBankLease<'c, 'run>; 2]; A64_REGIME_SLOTS],
+    inline_pool: InlineBankPoolState,
     state: &'c mut DispatchState<C>,
     memory: &'a mut (dyn InlineRunMemory<'run> + 'a),
     tried_mark_frame: Option<FrameGpa>,
@@ -1395,58 +1419,62 @@ impl<C> DispatchCache<C> {
         let mut tried_mark_frame: Option<FrameGpa> = None;
         let mut read_code_reload = [[false; 2]; A64_REGIME_SLOTS];
         let mut write_code_reload = [[false; 2]; A64_REGIME_SLOTS];
+        let mut inline_pool = InlineBankPoolState::default();
         loop {
             let state = &mut self.state;
             let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut self.inline_banks;
-            let (step, next_read_reload, next_write_reload) = memory.enter_inline_run(|run_mem| {
-                let mut session = InlineRunSession {
-                    inline_banks: [
-                        [
-                            s0_0.lease(read_code_reload[0][0], write_code_reload[0][0]),
-                            s0_1.lease(read_code_reload[0][1], write_code_reload[0][1]),
+            let (step, next_read_reload, next_write_reload, next_pool) =
+                memory.enter_inline_run(|run_mem| {
+                    let mut session = InlineRunSession {
+                        inline_banks: [
+                            [
+                                s0_0.lease(read_code_reload[0][0], write_code_reload[0][0]),
+                                s0_1.lease(read_code_reload[0][1], write_code_reload[0][1]),
+                            ],
+                            [
+                                s1_0.lease(read_code_reload[1][0], write_code_reload[1][0]),
+                                s1_1.lease(read_code_reload[1][1], write_code_reload[1][1]),
+                            ],
+                            [
+                                s2_0.lease(read_code_reload[2][0], write_code_reload[2][0]),
+                                s2_1.lease(read_code_reload[2][1], write_code_reload[2][1]),
+                            ],
+                            [
+                                s3_0.lease(read_code_reload[3][0], write_code_reload[3][0]),
+                                s3_1.lease(read_code_reload[3][1], write_code_reload[3][1]),
+                            ],
                         ],
+                        inline_pool,
+                        state,
+                        memory: run_mem,
+                        tried_mark_frame,
+                    };
+                    let step = match f(&mut session) {
+                        InlineSessionStep::Done(value) => ResolvedStep::Done(value),
+                        InlineSessionStep::MarkCodePage(request) => {
+                            ResolvedStep::MarkCodePage(request.frame)
+                        }
+                    };
+                    let r_occ = core::array::from_fn(|slot| {
                         [
-                            s1_0.lease(read_code_reload[1][0], write_code_reload[1][0]),
-                            s1_1.lease(read_code_reload[1][1], write_code_reload[1][1]),
-                        ],
+                            !session.inline_banks[slot][0].read.is_empty()
+                                || *session.inline_banks[slot][0].read_flushed_by_code_page,
+                            !session.inline_banks[slot][1].read.is_empty()
+                                || *session.inline_banks[slot][1].read_flushed_by_code_page,
+                        ]
+                    });
+                    let w_occ = core::array::from_fn(|slot| {
                         [
-                            s2_0.lease(read_code_reload[2][0], write_code_reload[2][0]),
-                            s2_1.lease(read_code_reload[2][1], write_code_reload[2][1]),
-                        ],
-                        [
-                            s3_0.lease(read_code_reload[3][0], write_code_reload[3][0]),
-                            s3_1.lease(read_code_reload[3][1], write_code_reload[3][1]),
-                        ],
-                    ],
-                    state,
-                    memory: run_mem,
-                    tried_mark_frame,
-                };
-                let step = match f(&mut session) {
-                    InlineSessionStep::Done(value) => ResolvedStep::Done(value),
-                    InlineSessionStep::MarkCodePage(request) => {
-                        ResolvedStep::MarkCodePage(request.frame)
-                    }
-                };
-                let r_occ = core::array::from_fn(|slot| {
-                    [
-                        !session.inline_banks[slot][0].read.is_empty()
-                            || *session.inline_banks[slot][0].read_flushed_by_code_page,
-                        !session.inline_banks[slot][1].read.is_empty()
-                            || *session.inline_banks[slot][1].read_flushed_by_code_page,
-                    ]
+                            !session.inline_banks[slot][0].write.is_empty()
+                                || *session.inline_banks[slot][0].write_flushed_by_code_page,
+                            !session.inline_banks[slot][1].write.is_empty()
+                                || *session.inline_banks[slot][1].write_flushed_by_code_page,
+                        ]
+                    });
+                    let next_pool = session.inline_pool;
+                    drop(session);
+                    (step, r_occ, w_occ, next_pool)
                 });
-                let w_occ = core::array::from_fn(|slot| {
-                    [
-                        !session.inline_banks[slot][0].write.is_empty()
-                            || *session.inline_banks[slot][0].write_flushed_by_code_page,
-                        !session.inline_banks[slot][1].write.is_empty()
-                            || *session.inline_banks[slot][1].write_flushed_by_code_page,
-                    ]
-                });
-                drop(session);
-                (step, r_occ, w_occ)
-            });
             match step {
                 ResolvedStep::Done(value) => return value,
                 ResolvedStep::MarkCodePage(frame) => {
@@ -1459,6 +1487,7 @@ impl<C> DispatchCache<C> {
                     tried_mark_frame = Some(frame);
                     read_code_reload = next_read_reload;
                     write_code_reload = next_write_reload;
+                    inline_pool = next_pool;
                 }
             }
         }
@@ -1480,10 +1509,7 @@ impl<C> DispatchCache<C> {
 
 struct MeasuredMemory<'a, 'b, 'run> {
     inline_banks: &'a mut [[InlineBankLease<'b, 'run>; 2]; A64_REGIME_SLOTS],
-    inline_stage1: [Option<Stage1Registers>; A64_REGIME_SLOTS],
-    inline_lru: [u64; A64_REGIME_SLOTS],
-    inline_lru_clock: u64,
-    active_inline_slot: usize,
+    inline_pool: &'a mut InlineBankPoolState,
     inner: &'a mut (dyn InlineRunMemory<'run> + 'a),
     walks: u64,
     retain_stage1: bool,
@@ -1506,30 +1532,27 @@ impl MeasuredMemory<'_, '_, '_> {
         )
     }
 
-    fn next_inline_lru(&mut self) -> u64 {
-        self.inline_lru_clock = self.inline_lru_clock.wrapping_add(1);
-        self.inline_lru_clock
-    }
-
     fn select_inline_slot(&mut self, regs: Stage1Registers) -> usize {
-        if self.inline_stage1[self.active_inline_slot] == Some(regs) {
-            self.inline_lru[self.active_inline_slot] = self.next_inline_lru();
-            return self.active_inline_slot;
+        if self.inline_pool.stage1[self.inline_pool.active_slot] == Some(regs) {
+            self.inline_pool.lru[self.inline_pool.active_slot] = self.inline_pool.next_lru();
+            return self.inline_pool.active_slot;
         }
         if let Some(found) = self
-            .inline_stage1
+            .inline_pool
+            .stage1
             .iter()
             .position(|slot| *slot == Some(regs))
         {
-            self.inline_lru[found] = self.next_inline_lru();
-            self.active_inline_slot = found;
+            self.inline_pool.lru[found] = self.inline_pool.next_lru();
+            self.inline_pool.active_slot = found;
             return found;
         }
-        let chosen = if let Some(free) = self.inline_stage1.iter().position(Option::is_none) {
+        let chosen = if let Some(free) = self.inline_pool.stage1.iter().position(Option::is_none) {
             free
         } else {
             let lru = self
-                .inline_lru
+                .inline_pool
+                .lru
                 .iter()
                 .enumerate()
                 .min_by_key(|&(_, &tick)| tick)
@@ -1538,9 +1561,9 @@ impl MeasuredMemory<'_, '_, '_> {
             self.inline_banks[lru][1].flush();
             lru
         };
-        self.inline_stage1[chosen] = Some(regs);
-        self.inline_lru[chosen] = self.next_inline_lru();
-        self.active_inline_slot = chosen;
+        self.inline_pool.stage1[chosen] = Some(regs);
+        self.inline_pool.lru[chosen] = self.inline_pool.next_lru();
+        self.inline_pool.active_slot = chosen;
         chosen
     }
 
@@ -1579,10 +1602,12 @@ impl MeasuredMemory<'_, '_, '_> {
     }
 
     fn flush_inline_asid(&mut self, asid: u16) {
-        for (slot, regs) in self.inline_stage1.iter().enumerate() {
-            if regs.is_some_and(|r| r.asid() == asid) {
-                self.inline_banks[slot][0].flush_keeping_regime();
-                self.inline_banks[slot][1].flush_keeping_regime();
+        for (slot, slot_banks) in self.inline_banks.iter_mut().enumerate() {
+            let matches_pool = self.inline_pool.stage1[slot].is_some_and(|r| r.asid() == asid);
+            for bank in slot_banks.iter_mut() {
+                if matches_pool || bank.regime.is_some_and(|(r, _, _)| r.asid() == asid) {
+                    bank.flush_keeping_regime();
+                }
             }
         }
     }
@@ -1912,6 +1937,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             for bank in self.inline_banks.iter_mut().flatten() {
                 bank.flush();
             }
+            self.inline_pool.reset();
             if chaining && executor.unlink(None) {
                 work.chain.record_link_drop(None);
             }
@@ -1933,6 +1959,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 for bank in self.inline_banks.iter_mut().flatten() {
                     bank.flush();
                 }
+                self.inline_pool.reset();
                 self.state.tlb_epoch = expected_epoch;
             }
         } else if !resuming_mark_code {
@@ -1941,6 +1968,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             for bank in self.inline_banks.iter_mut().flatten() {
                 bank.flush();
             }
+            self.inline_pool.reset();
             if chaining && executor.unlink(None) {
                 work.chain.record_link_drop(None);
             }
@@ -1952,10 +1980,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
 
         let mut measured = MeasuredMemory {
             inline_banks: &mut self.inline_banks,
-            inline_stage1: [None; A64_REGIME_SLOTS],
-            inline_lru: [0; A64_REGIME_SLOTS],
-            inline_lru_clock: 0,
-            active_inline_slot: 0,
+            inline_pool: &mut self.inline_pool,
             inner: self.memory,
             walks: 0,
             retain_stage1,
@@ -2042,7 +2067,12 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
                     let cur_code_epoch = memory.inner.code_epoch();
                     let cur_tlb_gen = memory.inner.tlb_generation();
-                    ((persist_domain, inline_memory), cur_tlb_gen != 0, cur_code_epoch, cur_tlb_gen)
+                    (
+                        (persist_domain, inline_memory),
+                        cur_tlb_gen != 0,
+                        cur_code_epoch,
+                        cur_tlb_gen,
+                    )
                 } else {
                     ((None, inline_memory), true, 1, 1)
                 };
@@ -2329,8 +2359,10 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                         work.chain.record_link_drop(Some(LinkDropCause::Code));
                                     }
                                     let new_code_epoch = memory.inner.code_epoch();
-                                    let _ = chain_state
-                                        .advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
+                                    let _ = chain_state.advance_code_epoch_checked(
+                                        prev_code_epoch,
+                                        new_code_epoch,
+                                    );
                                 }
                                 Event::Tlbi(notice) => {
                                     work.tlb_invalidations += 1;
@@ -2340,9 +2372,9 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                             asid,
                                             broadcast,
                                         } => {
-                                            let _ = memory.tlb.evict_va(va, VaMatch::Low56, |r| {
-                                                r.asid() == asid
-                                            });
+                                            let _ = memory
+                                                .tlb
+                                                .evict_va(va, VaMatch::Low56, |r| r.asid() == asid);
                                             memory.evict_inline_va(va);
                                             if chaining {
                                                 // Invalidate EVERY pooled regime whose executable
@@ -2366,8 +2398,8 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                             prev_tlb_gen,
                                                             new_tlb_gen,
                                                         );
-                                                    *tlb_epoch = persist_domain
-                                                        .map(|d| (d, new_tlb_gen));
+                                                    *tlb_epoch =
+                                                        persist_domain.map(|d| (d, new_tlb_gen));
                                                 } else {
                                                     // Concurrent sibling TLBI or exhaustion: fail closed.
                                                     memory.tlb.invalidate();
@@ -2410,8 +2442,8 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                             prev_tlb_gen,
                                                             new_tlb_gen,
                                                         );
-                                                    *tlb_epoch = persist_domain
-                                                        .map(|d| (d, new_tlb_gen));
+                                                    *tlb_epoch =
+                                                        persist_domain.map(|d| (d, new_tlb_gen));
                                                 } else {
                                                     memory.tlb.invalidate();
                                                     memory.flush_inline();
@@ -2455,8 +2487,8 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                                             prev_tlb_gen,
                                                             new_tlb_gen,
                                                         );
-                                                    *tlb_epoch = persist_domain
-                                                        .map(|d| (d, new_tlb_gen));
+                                                    *tlb_epoch =
+                                                        persist_domain.map(|d| (d, new_tlb_gen));
                                                 } else {
                                                     memory.tlb.invalidate();
                                                     memory.flush_inline();
@@ -2541,6 +2573,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     for bank in self.inline_banks.iter_mut().flatten() {
                         bank.flush();
                     }
+                    self.inline_pool.reset();
                 }
                 if context.is_none() {
                     // Without an inventory identity the code is not valid past this call.
@@ -3394,12 +3427,10 @@ mod tests {
         let rw_va = GuestVa::new(0x20000);
         let data_va = GuestVa::new(0x30000);
         let mut view = handler::UnpinnedRunView(&mut inner);
+        let mut pool = InlineBankPoolState::default();
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
-            inline_stage1: [None; A64_REGIME_SLOTS],
-            inline_lru: [0; A64_REGIME_SLOTS],
-            inline_lru_clock: 0,
-            active_inline_slot: 0,
+            inline_pool: &mut pool,
             inner: &mut view,
             walks: 0,
             retain_stage1: true,
@@ -3551,12 +3582,10 @@ mod tests {
         let mut flat = Flat::default();
         let monitor = ExclusiveMonitor::default();
         let mut view = handler::UnpinnedRunView(&mut flat);
+        let mut pool = InlineBankPoolState::default();
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
-            inline_stage1: [None; A64_REGIME_SLOTS],
-            inline_lru: [0; A64_REGIME_SLOTS],
-            inline_lru_clock: 0,
-            active_inline_slot: 0,
+            inline_pool: &mut pool,
             inner: &mut view,
             walks: 0,
             retain_stage1: true,
@@ -3584,7 +3613,7 @@ mod tests {
                     SoftTlbEntry::INVALID,
                     "{label}: regime switch must expose empty inline write plane"
                 );
-                let active = mm.active_inline_slot;
+                let active = mm.inline_pool.active_slot;
                 assert!(
                     mm.inline_banks[active][1].read.is_empty(),
                     "{label}: read plane not empty"
@@ -3658,7 +3687,7 @@ mod tests {
         cpu.named.ttbr0 = crate::state::SystemValue((1u64 << 48) | 0x2000);
         assert_el1_both_flushed(&mut mm, &cpu, "TTBR0/ASID");
         assert_ne!(
-            mm.active_inline_slot, slot0,
+            mm.inline_pool.active_slot, slot0,
             "new ASID must get its own pooled inline bank slot"
         );
         cpu.named.ttbr0 = crate::state::SystemValue(0x1000);
@@ -3761,10 +3790,7 @@ mod tests {
         cache.with_inline_session(&mut mem, |session| {
             let mm = MeasuredMemory {
                 inline_banks: &mut session.inline_banks,
-                inline_stage1: [None; A64_REGIME_SLOTS],
-                inline_lru: [0; A64_REGIME_SLOTS],
-                inline_lru_clock: 0,
-                active_inline_slot: 0,
+                inline_pool: &mut session.inline_pool,
                 inner: session.memory,
                 walks: 0,
                 retain_stage1: true,
@@ -4557,18 +4583,24 @@ mod tests {
         //   +0x04: ldr x2, [x11]    (0xf940_0162) -> reads DATA_VA
         //   +0x08: ldr x3, [x12]    (0xf940_0183) -> reads KEEP_DATA_VA (untouched!)
         //   +0x0c: b TARGET_VA      (offset = +0xff4 -> imm26 = 0x3fd -> 0x1400_03fd)
-        mem.flat
-            .code(CODE_VA, &[0xd508_872a, 0xf940_0162, 0xf940_0183, 0x1400_03fd]);
+        mem.flat.code(
+            CODE_VA,
+            &[0xd508_872a, 0xf940_0162, 0xf940_0183, 0x1400_03fd],
+        );
         // TARGET_VA (old): movz x4, #0x11; subs x1, x1, #1; b.ne CODE_VA; hvc #2
         //   +0x00: movz x4, #0x11   (0xd280_0224)
         //   +0x04: subs x1, x1, #1  (0xf100_0421)
         //   +0x08: b.ne -0x1008     (imm19 = -0x402 = 0x7fbfe -> 0x54ff_7fc1)
         //   +0x0c: hvc #2           (0xd400_0042)
-        mem.flat
-            .code(TARGET_VA, &[0xd280_0224, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042]);
+        mem.flat.code(
+            TARGET_VA,
+            &[0xd280_0224, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042],
+        );
         // TARGET_PA_2 (new): movz x4, #0x22; subs x1, x1, #1; b.ne CODE_VA; hvc #2
-        mem.flat
-            .code(TARGET_PA_2, &[0xd280_0444, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042]);
+        mem.flat.code(
+            TARGET_PA_2,
+            &[0xd280_0444, 0xf100_0421, 0x54ff_7fc1, 0xd400_0042],
+        );
 
         let mut cpu = el1();
         cpu.pc = ProgramCounter(CODE_VA);
@@ -4576,7 +4608,10 @@ mod tests {
         cpu.el1.tcr = SystemValue(TCR_4K);
         cpu.el1.mair = SystemValue(0xff);
         cpu.el1.sctlr = Sctlr(1); // M=1
-        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(20));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(1).unwrap()),
+            RegisterValue(20),
+        );
         cpu.write_operand(
             OperandRegister::Gpr(Gpr::new(10).unwrap()),
             RegisterValue((1u64 << 48) | (DATA_VA >> 12)),
@@ -4620,9 +4655,21 @@ mod tests {
             report.stop,
             cpu.pc.0
         );
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x1111_2222);
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap())).0, 0x5555_6666);
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0, 0x11);
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            0x1111_2222
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap()))
+                .0,
+            0x5555_6666
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap()))
+                .0,
+            0x11
+        );
         assert_eq!(
             report.work.chain.link_drops_for(LinkDropCause::Tlb),
             0,
@@ -4652,7 +4699,11 @@ mod tests {
             },
             &mut cache,
         );
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x3333_4444);
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            0x3333_4444
+        );
         assert_eq!(r2.work.chain.link_drops_for(LinkDropCause::Tlb), 0);
 
         // Negative: remap TARGET_VA -> TARGET_PA_2 and issue `tlbi vae1` on TARGET_VA.
@@ -4678,7 +4729,8 @@ mod tests {
             &mut cache,
         );
         assert_eq!(
-            cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0,
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap()))
+                .0,
             0x22,
             "code-page TLBI VAE1 must execute remapped code"
         );
@@ -4767,7 +4819,10 @@ mod tests {
         cpu.el1.tcr = SystemValue(TCR_4K);
         cpu.el1.mair = SystemValue(0xff);
         cpu.el1.sctlr = Sctlr(1);
-        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(30));
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(1).unwrap()),
+            RegisterValue(30),
+        );
         cpu.write_operand(
             OperandRegister::Gpr(Gpr::new(10).unwrap()),
             RegisterValue((1u64 << 48) | ROOT_A),
@@ -4811,10 +4866,26 @@ mod tests {
             report.stop,
             cpu.pc.0
         );
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap())).0, 0x101);
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap())).0, 0xaaaa_0001);
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap())).0, 0x202);
-        assert_eq!(cpu.read_operand(OperandRegister::Gpr(Gpr::new(5).unwrap())).0, 0xbbbb_0002);
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            0x101
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(3).unwrap()))
+                .0,
+            0xaaaa_0001
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(4).unwrap()))
+                .0,
+            0x202
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(5).unwrap()))
+                .0,
+            0xbbbb_0002
+        );
         assert_eq!(
             report.work.chain.link_drops_for(LinkDropCause::Identity),
             0,
@@ -4825,5 +4896,662 @@ mod tests {
             "#4038: pooled PhysicalTlb must walk only cold pages across 60 ASID switches (got {} walks)",
             report.work.stage1_walks
         );
+    }
+
+    /// #4036 + #4038 comprehensive production-entry witness on AArch64 soft CPU:
+    /// 1. Self-modifying code via aliased RW mapping (`ALIAS_RW_VA != WORK_VA`,
+    ///    same physical frame) mapped RX in BOTH ASID 1 and ASID 2 invalidates
+    ///    and executes patched code in BOTH ASIDs with no `TLBI`.
+    /// 2. Narrow `TLBI VAE1` issued for ASID 1 ONLY on a global (`nG=0`) shared
+    ///    code page invalidates BOTH ASID 1 and ASID 2.
+    /// 3. TTBR1 high-VA (`0xffff_0000_0002_1000`, bit 55 set) narrow `TLBI VAE1`
+    ///    sign-extension invalidates TTBR1 code cleanly.
+    /// 4. 2 MiB (L2 block) executable leaf remapped + narrow `TLBI VAE1` on a
+    ///    sibling 4 KiB subpage (`+0x5000`) invalidates and executes new code.
+    /// 5. `TLBI ASIDE1` invalidates only the target ASID while keeping other
+    ///    ASIDs warm, `TLBI VMALLE1` clears all pooled slots, and 5-ASID LRU
+    ///    rotation across 4 pooled slots evicts cleanly with `LinkDropCause::Identity`.
+    #[test]
+    fn smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf() {
+        use crate::state::{RegisterValue, Sctlr, SystemValue};
+        use crate::{Gpr, OperandRegister};
+
+        const ROOT_A: u64 = 0x1_0000;
+        const ROOT_B: u64 = 0x1_8000;
+        const ROOT_TTBR1: u64 = 0x3_0000;
+        const TRAMP_VA: u64 = 0x2_0000;
+        const WORK_VA: u64 = 0x2_1000;
+        const ALIAS_RW_VA: u64 = 0x2_2000;
+        const WORK_PA_SHARED: u64 = 0x2_1000;
+        const WORK_PA_REMAPPED: u64 = 0x2_5000;
+        const TTBR1_CODE_VA: u64 = 0xffff_0000_0002_0000;
+        const TTBR1_TARGET_VA: u64 = 0xffff_0000_0002_1000;
+        const TTBR1_CODE_PA: u64 = 0x3_4000;
+        const TTBR1_TARGET_OLD_PA: u64 = 0x3_5000;
+        const TTBR1_TARGET_NEW_PA: u64 = 0x3_6000;
+        const L2_VA: u64 = 0x20_0000;
+        const L2_CODE_VA: u64 = L2_VA + 0x1000;
+        const L2_SUBPAGE_VA: u64 = L2_VA + 0x5000;
+        const L2_OLD_PA: u64 = 0x20_0000;
+        const L2_NEW_PA: u64 = 0x40_0000;
+        const WORK_NG_A1: u64 = 0x5_0000;
+        const WORK_NG_A2: u64 = 0x5_1000;
+        const WORK_NG_B1: u64 = 0x5_2000;
+        const WORK_NG_B2: u64 = 0x5_3000;
+        const TCR_4K: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36);
+
+        let global_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11; // nG=0
+        let ng_leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11; // nG=1
+        let l2_block = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b01; // L2 2 MiB block
+
+        let b_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x1400_0000 | ((words as u32) & 0x03ff_ffff)
+        };
+        let b_ne_rel = |from: u64, to: u64| -> u32 {
+            let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+            0x5400_0001 | (((words as u32) & 0x7_ffff) << 5)
+        };
+        let movz_x2 = |imm16: u16| -> u32 { 0xd280_0000 | (u32::from(imm16) << 5) | 2 };
+
+        let mut mem = Stage1PersistentMem::new();
+        mem.install_l3_root(
+            ROOT_A,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, global_leaf(WORK_PA_SHARED)),
+                (ALIAS_RW_VA, ng_leaf(WORK_PA_SHARED)),
+            ],
+        );
+        mem.install_l3_root(
+            ROOT_B,
+            &[
+                (TRAMP_VA, global_leaf(TRAMP_VA)),
+                (WORK_VA, global_leaf(WORK_PA_SHARED)),
+            ],
+        );
+        // L2 entry 1 (`0x20_0000..0x40_0000`) -> 2 MiB block leaf in ROOT_A.
+        mem.write_u64(ROOT_A + 0x2000 + 8, l2_block(L2_OLD_PA));
+        // TTBR1 root mapping TTBR1_CODE_VA and TTBR1_TARGET_VA.
+        mem.install_l3_root(
+            ROOT_TTBR1,
+            &[
+                (TTBR1_CODE_VA, global_leaf(TTBR1_CODE_PA)),
+                (TTBR1_TARGET_VA, ng_leaf(TTBR1_TARGET_OLD_PA)),
+            ],
+        );
+
+        // TRAMP_VA routines:
+        // +0x00: msr ttbr0_el1, x10; isb; b WORK_VA; subs x1, x1, #1; b.ne +0x08; hvc #2
+        mem.flat.code(
+            TRAMP_VA,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                b_rel(TRAMP_VA + 0x08, WORK_VA),
+                0xf100_0421,
+                b_ne_rel(TRAMP_VA + 0x10, TRAMP_VA + 0x08),
+                0xd400_0042,
+            ],
+        );
+        // +0x40 (SMC via ALIAS_RW_VA in ASID 1): msr ttbr0_el1, x10; isb; str w14, [x13]; b WORK_VA
+        mem.flat.code(
+            TRAMP_VA + 0x40,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                0xb900_01ae, // str w14, [x13]
+                b_rel(TRAMP_VA + 0x4c, WORK_VA),
+            ],
+        );
+        // +0x80 (TLBI VAE1): msr ttbr0_el1, x10; isb; tlbi vae1, x15; b WORK_VA
+        mem.flat.code(
+            TRAMP_VA + 0x80,
+            &[
+                0xd518_200a,
+                0xd503_3fdf,
+                0xd508_872f, // tlbi vae1, x15
+                b_rel(TRAMP_VA + 0x8c, WORK_VA),
+            ],
+        );
+        // +0xa0 (2 MiB subpage TLBI VAE1): tlbi vae1, x15; b L2_CODE_VA
+        mem.flat.code(
+            TRAMP_VA + 0xa0,
+            &[0xd508_872f, b_rel(TRAMP_VA + 0xa4, L2_CODE_VA)],
+        );
+        // +0xc0 (TLBI ASIDE1): tlbi aside1, x15; hvc #2
+        mem.flat.code(TRAMP_VA + 0xc0, &[0xd508_874f, 0xd400_0042]);
+        // +0xd0 (TLBI VMALLE1): tlbi vmalle1; hvc #2
+        mem.flat.code(TRAMP_VA + 0xd0, &[0xd508_871f, 0xd400_0042]);
+
+        // WORK_PA_SHARED (old: 0x111) and WORK_PA_REMAPPED (0x333)
+        mem.flat.code(
+            WORK_PA_SHARED,
+            &[movz_x2(0x111), b_rel(WORK_VA + 4, TRAMP_VA + 0x0c)],
+        );
+        mem.flat.code(
+            WORK_PA_REMAPPED,
+            &[movz_x2(0x333), b_rel(WORK_VA + 4, TRAMP_VA + 0x0c)],
+        );
+
+        // TTBR1 routines:
+        mem.flat.code(
+            TTBR1_CODE_PA,
+            &[
+                b_rel(TTBR1_CODE_VA, TTBR1_TARGET_VA),
+                0xf100_0421,
+                b_ne_rel(TTBR1_CODE_VA + 8, TTBR1_CODE_VA),
+                0xd400_0042,
+                0xd508_872f, // +0x10: tlbi vae1, x15
+                b_rel(TTBR1_CODE_VA + 0x14, TTBR1_TARGET_VA),
+            ],
+        );
+        mem.flat.code(
+            TTBR1_TARGET_OLD_PA,
+            &[
+                movz_x2(0x444),
+                b_rel(TTBR1_TARGET_VA + 4, TTBR1_CODE_VA + 4),
+            ],
+        );
+        mem.flat.code(
+            TTBR1_TARGET_NEW_PA,
+            &[
+                movz_x2(0x555),
+                b_rel(TTBR1_TARGET_VA + 4, TTBR1_CODE_VA + 4),
+            ],
+        );
+
+        // 2 MiB L2 block code routines:
+        mem.flat.code(
+            L2_OLD_PA + 0x1000,
+            &[
+                movz_x2(0x666),
+                0xf100_0421,
+                b_ne_rel(L2_CODE_VA + 8, L2_CODE_VA),
+                0xd400_0042,
+            ],
+        );
+        mem.flat.code(
+            L2_NEW_PA + 0x1000,
+            &[
+                movz_x2(0x777),
+                0xf100_0421,
+                b_ne_rel(L2_CODE_VA + 8, L2_CODE_VA),
+                0xd400_0042,
+            ],
+        );
+
+        // Non-global ASID 1 & ASID 2 code routines for TLBI ASIDE1 / VMALLE1:
+        for &(pa, imm) in &[
+            (WORK_NG_A1, 0x811u16),
+            (WORK_NG_A2, 0x812),
+            (WORK_NG_B1, 0x821),
+            (WORK_NG_B2, 0x822),
+        ] {
+            mem.flat
+                .code(pa, &[movz_x2(imm), b_rel(WORK_VA + 4, TRAMP_VA + 0x0c)]);
+        }
+
+        // 5 distinct ASID roots (ASIDs 11..=15) for LRU eviction test:
+        let mut lru_roots = Vec::new();
+        for i in 0u64..5 {
+            let root = 0x6_0000 + i * 0x8000;
+            let work_pa = 0x6_4000 + i * 0x8000;
+            let asid = 11 + i;
+            let tag = 0x900u16 + i as u16;
+            mem.install_l3_root(
+                root,
+                &[
+                    (TRAMP_VA, global_leaf(TRAMP_VA)),
+                    (WORK_VA, ng_leaf(work_pa)),
+                ],
+            );
+            mem.flat.code(
+                work_pa,
+                &[movz_x2(tag), b_rel(WORK_VA + 4, TRAMP_VA + 0x0c)],
+            );
+            lru_roots.push((asid, root, u64::from(tag)));
+        }
+
+        let mut cpu = el1();
+        cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+        cpu.named.ttbr1 = SystemValue(ROOT_TTBR1);
+        cpu.el1.tcr = SystemValue(TCR_4K);
+        cpu.el1.mair = SystemValue(0xff);
+        cpu.el1.sctlr = Sctlr(1);
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = SlotChainExecutor::new();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+        let set_x = |cpu: &mut CpuState, reg: u8, val: u64| {
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(reg).unwrap()),
+                RegisterValue(val),
+            );
+        };
+        let get_x = |cpu: &CpuState, reg: u8| -> u64 {
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(reg).unwrap()))
+                .0
+        };
+        let run_step = |cpu: &mut CpuState,
+                        monitor: &mut ExclusiveMonitor,
+                        mem: &mut Stage1PersistentMem,
+                        exec: &mut SlotChainExecutor,
+                        cache: &mut DispatchCache<()>,
+                        tenure: &mut Tenure| {
+            let r = run_controlled(
+                cpu,
+                monitor,
+                mem,
+                exec,
+                BlockLimits::default(),
+                2000,
+                Controls {
+                    control: &control,
+                    tenure,
+                },
+                cache,
+            );
+            assert!(
+                matches!(
+                    r.stop,
+                    Stop::Event {
+                        event: Event::ProviderExit(_),
+                        ..
+                    }
+                ),
+                "unexpected stop={:?} pc={:#x}",
+                r.stop,
+                cpu.pc.0
+            );
+            r
+        };
+
+        // 1. Warm shared WORK_VA in BOTH ASID 1 and ASID 2, then SMC via ALIAS_RW_VA in ASID 1.
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 1, 4);
+        let r = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x111);
+        assert_eq!(r.work.chain.link_drops(), 0);
+
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 4);
+        let r = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x111);
+        assert_eq!(r.work.chain.link_drops(), 0);
+
+        // Patch WORK_PA_SHARED via ALIAS_RW_VA in ASID 1 (NO TLBI, NO IC!).
+        cpu.pc = ProgramCounter(TRAMP_VA + 0x40);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 13, ALIAS_RW_VA);
+        set_x(&mut cpu, 14, u64::from(movz_x2(0x222)));
+        set_x(&mut cpu, 1, 1);
+        let r_smc1 = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x222,
+            "ASID 1 must execute SMC patched through ALIAS_RW_VA"
+        );
+        assert!(
+            r_smc1.work.chain.link_drops_for(LinkDropCause::Code) >= 1,
+            "aliased SMC write must drop chain links with LinkDropCause::Code"
+        );
+
+        // Immediately switch to ASID 2 with NO TLBI: ASID 2 MUST also execute 0x222!
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 3);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x222,
+            "ASID 2 must ALSO execute SMC patched via ALIAS_RW_VA in ASID 1"
+        );
+
+        // Re-warm ASID 1 at 0x222 so both ASID 1 and ASID 2 hold live links to global WORK_VA.
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 1, 3);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x222);
+
+        // 2. Shared global (`nG=0`) code page narrow `TLBI VAE1` in ASID 1 ONLY:
+        //    must invalidate BOTH ASID 1 and ASID 2!
+        let code_epoch_before = mem.code_epoch;
+        mem.set_l3_leaf(ROOT_A, WORK_VA, global_leaf(WORK_PA_REMAPPED));
+        mem.set_l3_leaf(ROOT_B, WORK_VA, global_leaf(WORK_PA_REMAPPED));
+        assert_eq!(mem.code_epoch, code_epoch_before);
+
+        cpu.pc = ProgramCounter(TRAMP_VA + 0x80);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 15, (1u64 << 48) | (WORK_VA >> 12));
+        set_x(&mut cpu, 1, 1);
+        let r_g1 = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x333,
+            "ASID 1 must run remapped global WORK_VA after narrow TLBI VAE1"
+        );
+        assert!(
+            r_g1.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "narrow TLBI VAE1 on global code page must drop links with LinkDropCause::Tlb"
+        );
+
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 1);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x333,
+            "ASID 2 must ALSO invalidate global (nG=0) WORK_VA after ASID 1 narrow TLBI VAE1"
+        );
+
+        // 3. TTBR1 high-VA narrow `TLBI VAE1` with bit 55 sign-extension:
+        let ttbr1_operand = (1u64 << 48) | ((TTBR1_TARGET_VA >> 12) & ((1u64 << 44) - 1));
+        assert_eq!(
+            mmu::decode_tlbi_va(ttbr1_operand),
+            GuestVa::new(TTBR1_TARGET_VA),
+            "decode_tlbi_va must sign-extend bit 55 into bits [63:56] for TTBR1"
+        );
+        cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+        cpu.pc = ProgramCounter(TTBR1_CODE_VA);
+        set_x(&mut cpu, 1, 4);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x444);
+
+        mem.set_l3_leaf(ROOT_TTBR1, TTBR1_TARGET_VA, ng_leaf(TTBR1_TARGET_NEW_PA));
+        cpu.pc = ProgramCounter(TTBR1_CODE_VA + 0x10);
+        set_x(&mut cpu, 15, ttbr1_operand);
+        set_x(&mut cpu, 1, 1);
+        let r_ttbr1 = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x555,
+            "TTBR1 narrow TLBI VAE1 must invalidate and execute remapped high-VA code"
+        );
+        assert!(
+            r_ttbr1.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "TTBR1 code-page TLBI VAE1 must drop links with LinkDropCause::Tlb"
+        );
+
+        // 4. 2 MiB L2 block executable leaf remapped + narrow `TLBI VAE1` on sibling subpage +0x5000:
+        cpu.pc = ProgramCounter(L2_CODE_VA);
+        set_x(&mut cpu, 1, 4);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x666);
+
+        mem.write_u64(ROOT_A + 0x2000 + 8, l2_block(L2_NEW_PA));
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xa0);
+        set_x(&mut cpu, 15, (1u64 << 48) | (L2_SUBPAGE_VA >> 12));
+        set_x(&mut cpu, 1, 1);
+        let r_2m = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x777,
+            "narrow TLBI VAE1 on sibling 4 KiB subpage of 2 MiB L2 block must invalidate code"
+        );
+        assert!(
+            r_2m.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "2 MiB code-leaf subpage TLBI VAE1 must drop links with LinkDropCause::Tlb"
+        );
+
+        // 5. `TLBI ASIDE1` isolates ASID 1 from ASID 2, `TLBI VMALLE1` clears all,
+        //    and 5-ASID LRU rotation across 4 pooled slots evicts cleanly.
+        mem.set_l3_leaf(ROOT_A, WORK_VA, ng_leaf(WORK_NG_A1));
+        mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_NG_B1));
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xd0); // TLBI VMALLE1
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+
+        // Warm ASID 1 (0x811) and ASID 2 (0x821).
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 1, 3);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x811);
+
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 3);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x821);
+
+        // Remap BOTH roots without bumping code_epoch, then issue `TLBI ASIDE1` for ASID 1 ONLY.
+        mem.set_l3_leaf(ROOT_A, WORK_VA, ng_leaf(WORK_NG_A2));
+        mem.set_l3_leaf(ROOT_B, WORK_VA, ng_leaf(WORK_NG_B2));
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xc0);
+        set_x(&mut cpu, 15, 1u64 << 48); // ASID 1 only
+        let r_aside = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert!(
+            r_aside.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "TLBI ASIDE1 on ASID 1 must drop ASID 1 links"
+        );
+
+        // ASID 1 sees remapped 0x812; ASID 2 STILL runs warm cached 0x821 with 0 walks!
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+        set_x(&mut cpu, 1, 1);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), 0x812, "TLBI ASIDE1 must invalidate ASID 1");
+
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 1);
+        let r_asid2_warm = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x821,
+            "TLBI ASIDE1 for ASID 1 must leave ASID 2 warm and untouched"
+        );
+        assert_eq!(
+            r_asid2_warm.work.stage1_walks, 0,
+            "ASID 2 must suffer zero stage-1 walks after ASID 1 TLBI ASIDE1"
+        );
+
+        // Global TLBI VMALLE1 clears ALL pooled slots, so ASID 2 now observes 0x822!
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xd0);
+        let r_vmall = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert!(
+            r_vmall.work.chain.link_drops_for(LinkDropCause::Tlb) >= 1,
+            "TLBI VMALLE1 must drop remaining warm slots"
+        );
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+        set_x(&mut cpu, 1, 1);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(
+            get_x(&cpu, 2),
+            0x822,
+            "TLBI VMALLE1 must clear ASID 2 so remapped 0x822 executes"
+        );
+
+        // 5-ASID LRU rotation across 4 pooled slots:
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xd0); // start from clean pool
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        let mut lru_id_drops = 0u64;
+        for (idx, &(asid, root, expected_tag)) in lru_roots.iter().enumerate() {
+            cpu.pc = ProgramCounter(TRAMP_VA);
+            set_x(&mut cpu, 10, (asid << 48) | root);
+            set_x(&mut cpu, 1, 3);
+            let r_lru = run_step(
+                &mut cpu,
+                &mut monitor,
+                &mut mem,
+                &mut exec,
+                &mut cache,
+                &mut tenure,
+            );
+            assert_eq!(get_x(&cpu, 2), expected_tag, "ASID {asid} tag mismatch");
+            if idx < 3 {
+                assert_eq!(
+                    r_lru.work.chain.link_drops_for(LinkDropCause::Identity),
+                    0,
+                    "first 3 new ASIDs (alongside initial ASID 2) must fit without LRU eviction"
+                );
+            }
+            lru_id_drops += r_lru.work.chain.link_drops_for(LinkDropCause::Identity);
+        }
+        assert!(
+            lru_id_drops >= 1,
+            "5th distinct ASID over 4 pooled slots must LRU-evict with LinkDropCause::Identity"
+        );
+        // Returning to LRU-evicted ASID 11 must still execute ASID 11's exact code (zero aliasing).
+        let (asid11, root11, tag11) = lru_roots[0];
+        cpu.pc = ProgramCounter(TRAMP_VA);
+        set_x(&mut cpu, 10, (asid11 << 48) | root11);
+        set_x(&mut cpu, 1, 2);
+        let _ = run_step(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            &mut cache,
+            &mut tenure,
+        );
+        assert_eq!(get_x(&cpu, 2), tag11);
     }
 }

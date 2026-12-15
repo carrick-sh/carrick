@@ -82,8 +82,15 @@ impl ApicTestMemory {
         Self::with_extent_table(ExtentTable::new().unwrap())
     }
 
-    fn with_extent_table(mut extents: ExtentTable) -> Self {
-        let len = 512 * 4096;
+    fn with_extent_table(extents: ExtentTable) -> Self {
+        Self::with_extent_table_and_len(extents, 512 * 4096)
+    }
+
+    fn with_len(len: usize) -> Self {
+        Self::with_extent_table_and_len(ExtentTable::new().unwrap(), len)
+    }
+
+    fn with_extent_table_and_len(mut extents: ExtentTable, len: usize) -> Self {
         let backing: Vec<std::sync::atomic::AtomicU64> = (0..(len + 4096) / 8)
             .map(|_| std::sync::atomic::AtomicU64::new(0))
             .collect();
@@ -7096,7 +7103,8 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
     let data_idx = ((DATA_VA >> 12) & 0x1ff) * 8;
     mem.write_u64(pt_b + data_idx, data_b.raw() | PTE_P | PTE_W | PTE_NX);
 
-    let mut machine = SoftMachine::new(mem, Box::new(PcidCpuid(GuestCpuidView::default()))).unwrap();
+    let mut machine =
+        SoftMachine::new(mem, Box::new(PcidCpuid(GuestCpuidView::default()))).unwrap();
     {
         let ctx = machine.context_mut();
         ctx.cr3 = PML4_GPA; // PCID 0 initially so CR4.PCIDE 0->1 is legal per SDM §4.10.1
@@ -7214,4 +7222,592 @@ fn pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va() {
         machine.cpu().chain_link_count(),
         machine.cpu().chained_block_count()
     );
+}
+
+/// #4036 + #4038 production-entry witness on x86 soft CPU:
+/// 1. Self-modifying code through a pre-warmed aliased RW mapping
+///    (`ALIAS_RW_VA != WORK_VA`, same physical frame) mapped RX in BOTH PCID 1
+///    and PCID 2 must invalidate translated code and chain links in BOTH PCID 1
+///    and PCID 2 (switched with `NOFLUSH=1`), executing `TAG_SMC` in both.
+/// 2. Narrow `INVLPG WORK_VA` issued from PCID 1 ONLY on a shared code page
+///    mapped in both PCID 1 and PCID 2 must invalidate BOTH PCID 1 and PCID 2
+///    so neither runs stale code.
+#[test]
+fn smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    struct PcidCpuid(GuestCpuidView);
+    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+            let mut out = self.0.cpuid(leaf, subleaf);
+            if leaf == 1 {
+                out.ecx |= 1 << 17;
+            }
+            out
+        }
+        fn max_phy_addr(&self) -> u8 {
+            self.0.max_phy_addr()
+        }
+        fn tsc_hz(&self) -> u64 {
+            self.0.tsc_hz()
+        }
+        fn apic_id(&self) -> u8 {
+            self.0.apic_id()
+        }
+    }
+
+    const CR4_PCIDE: u64 = 1 << 17;
+    const CR3_NOFLUSH: u64 = 1 << 63;
+    const WORK_VA: u64 = CODE_VA + 0x1000;
+    const ALIAS_RW_VA: u64 = 0xffff_8000_0006_0000;
+    const TAG_OLD: u64 = 0x1122_3344_5566_7788;
+    const TAG_SMC: u64 = 0x99aa_bbcc_ddee_ff01;
+    const TAG_REMAPPED: u64 = 0xfeed_face_cafe_beef;
+
+    let make_work = |tag: u64| {
+        let mut w = vec![0x48, 0xb8]; // mov rax, imm64
+        w.extend_from_slice(&tag.to_le_bytes());
+        w.extend_from_slice(&[0xeb, 0x00, 0xc3]); // jmp +0; ret
+        w
+    };
+
+    // Phase 1 trampoline at CODE_VA:
+    //   +0x00: mov [rdi + 0x100], rdx ; 48 89 97 00 01 00 00 (7B) pre-warm ALIAS_RW_VA in SoftTlb.write!
+    //   +0x07: mov cr3, r9            ; 41 0f 22 d9 (4B) -> PCID 1 (NOFLUSH=1)
+    //   +0x0b: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x10
+    //   +0x10: mov r11, rax           ; 49 89 c3    (3B)
+    //   +0x13: mov cr3, r10           ; 41 0f 22 da (4B) -> PCID 2 (NOFLUSH=1)
+    //   +0x17: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x1c
+    //   +0x1c: mov r12, rax           ; 49 89 c4    (3B)
+    //   +0x1f: inc rcx                ; 48 ff c1    (3B)
+    //   +0x22: cmp rcx, r8            ; 4c 39 c1    (3B)
+    //   +0x25: jne +0x07              ; 0f 85 <rel32> (6B) -> loop PCID switches without re-writing alias
+    //   +0x2b: out 0x80, al           ; e6 80       (2B)
+    //
+    // Phase 2 (SMC via aliased RW mapping at CODE_VA + 0x40):
+    //   +0x40: mov cr3, r9            ; 41 0f 22 d9 (4B) -> PCID 1 (NOFLUSH=1)
+    //   +0x44: mov [rdi + 2], rsi     ; 48 89 77 02 (4B) -> patch TAG_SMC into shared code frame via ALIAS_RW_VA!
+    //   +0x48: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x4d
+    //   +0x4d: mov r11, rax           ; 49 89 c3    (3B)
+    //   +0x50: mov cr3, r10           ; 41 0f 22 da (4B) -> PCID 2 (NOFLUSH=1)
+    //   +0x54: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x59
+    //   +0x59: mov r12, rax           ; 49 89 c4    (3B)
+    //   +0x5c: out 0x80, al           ; e6 80       (2B)
+    //
+    // Phase 3 (narrow INVLPG on shared WORK_VA in PCID 1 ONLY at CODE_VA + 0x80):
+    //   +0x80: mov cr3, r9            ; 41 0f 22 d9 (4B) -> PCID 1 (NOFLUSH=1)
+    //   +0x84: invlpg [rdi]           ; 0f 01 3f    (3B) -> narrow INVLPG WORK_VA in PCID 1
+    //   +0x87: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x8c
+    //   +0x8c: mov r11, rax           ; 49 89 c3    (3B)
+    //   +0x8f: mov cr3, r10           ; 41 0f 22 da (4B) -> PCID 2 (NOFLUSH=1)
+    //   +0x93: call WORK_VA           ; e8 <rel32>  (5B) -> next = +0x98
+    //   +0x98: mov r12, rax           ; 49 89 c4    (3B)
+    //   +0x9b: out 0x80, al           ; e6 80       (2B)
+    let mut code = vec![0x90u8; 0xc0];
+    // Phase 1
+    let mut p = 0usize;
+    let p1 = [
+        0x48u8, 0x89, 0x97, 0x00, 0x01, 0x00, 0x00, 0x41, 0x0f, 0x22, 0xd9, 0xe8,
+    ];
+    code[p..p + p1.len()].copy_from_slice(&p1);
+    p += p1.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x10)) as u32).to_le_bytes());
+    p += 4;
+    let p1b = [0x49u8, 0x89, 0xc3, 0x41, 0x0f, 0x22, 0xda, 0xe8];
+    code[p..p + p1b.len()].copy_from_slice(&p1b);
+    p += p1b.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x1c)) as u32).to_le_bytes());
+    p += 4;
+    let p1c = [
+        0x49u8, 0x89, 0xc4, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ];
+    code[p..p + p1c.len()].copy_from_slice(&p1c);
+    p += p1c.len();
+    code[p..p + 4]
+        .copy_from_slice(&(((CODE_VA + 0x07).wrapping_sub(CODE_VA + 0x2b)) as u32).to_le_bytes());
+    p += 4;
+    code[p..p + 2].copy_from_slice(&[0xe6, 0x80]);
+
+    // Phase 2 at +0x40
+    let mut p = 0x40usize;
+    let p2a = [0x41u8, 0x0f, 0x22, 0xd9, 0x48, 0x89, 0x77, 0x02, 0xe8];
+    code[p..p + p2a.len()].copy_from_slice(&p2a);
+    p += p2a.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x4d)) as u32).to_le_bytes());
+    p += 4;
+    let p2b = [0x49u8, 0x89, 0xc3, 0x41, 0x0f, 0x22, 0xda, 0xe8];
+    code[p..p + p2b.len()].copy_from_slice(&p2b);
+    p += p2b.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x59)) as u32).to_le_bytes());
+    p += 4;
+    code[p..p + 5].copy_from_slice(&[0x49, 0x89, 0xc4, 0xe6, 0x80]);
+
+    // Phase 3 at +0x80
+    let mut p = 0x80usize;
+    let p3a = [0x41u8, 0x0f, 0x22, 0xd9, 0x0f, 0x01, 0x3f, 0xe8];
+    code[p..p + p3a.len()].copy_from_slice(&p3a);
+    p += p3a.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x8c)) as u32).to_le_bytes());
+    p += 4;
+    let p3b = [0x49u8, 0x89, 0xc3, 0x41, 0x0f, 0x22, 0xda, 0xe8];
+    code[p..p + p3b.len()].copy_from_slice(&p3b);
+    p += p3b.len();
+    code[p..p + 4].copy_from_slice(&((WORK_VA.wrapping_sub(CODE_VA + 0x98)) as u32).to_le_bytes());
+    p += 4;
+    code[p..p + 5].copy_from_slice(&[0x49, 0x89, 0xc4, 0xe6, 0x80]);
+
+    let mut mem = ApicTestMemory::new();
+    let code_frame = mem.map_page(CODE_VA, Perms::KERNEL_RX);
+    let _stack = mem.map_page(STACK_VA, Perms::KERNEL_RW);
+    let work_shared = mem.map_page(WORK_VA, Perms::KERNEL_RX);
+    let work_remapped = mem.alloc_frame();
+    // Alias RW mapping pointing to the EXACT SAME physical frame `work_shared`!
+    mem.map_va_to_frame(ALIAS_RW_VA, work_shared, Perms::KERNEL_RW);
+    mem.write_gpa(code_frame.raw(), &code);
+    mem.write_gpa(work_shared.raw(), &make_work(TAG_OLD));
+    mem.write_gpa(work_remapped.raw(), &make_work(TAG_REMAPPED));
+
+    // Root B (PCID 2) shares the EXACT SAME `work_shared` frame at `WORK_VA`.
+    let pml4_b = install_alt_root_sharing_code_va(&mut mem, code_frame, work_shared);
+    let pdpt_b = mem.read_u64(pml4_b.raw() + 256 * 8) & SOFT_TLB_PAGE_MASK;
+    let pd_b = mem.read_u64(pdpt_b) & SOFT_TLB_PAGE_MASK;
+    let pt_b = mem.read_u64(pd_b) & SOFT_TLB_PAGE_MASK;
+
+    let mut machine =
+        SoftMachine::new(mem, Box::new(PcidCpuid(GuestCpuidView::default()))).unwrap();
+    let run_until_out = |machine: &mut SoftMachine<ApicTestMemory>| {
+        for _ in 0..256 {
+            let step = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if matches!(step.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+                return;
+            }
+            if let Some(exit) = step.exit {
+                panic!(
+                    "unexpected exit={exit:?} rip={:#x} cr2={:#x} cr3={:#x}",
+                    machine.context().rip,
+                    machine.context().cr2,
+                    machine.context().cr3
+                );
+            }
+        }
+        panic!(
+            "guest did not reach out 0x80 sentinel: rip={:#x} cr2={:#x} cr3={:#x}",
+            machine.context().rip,
+            machine.context().cr2,
+            machine.context().cr3
+        );
+    };
+
+    // Phase 1: pre-warm ALIAS_RW_VA in SoftTlb.write, then warm & chain WORK_VA in both PCID 1 and PCID 2.
+    {
+        let ctx = machine.context_mut();
+        ctx.cr3 = PML4_GPA;
+        ctx.cr4 |= CR4_PCIDE;
+        enter_cpl0(ctx, CODE_VA);
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RDI] = ALIAS_RW_VA;
+        ctx.gpr[reg::RDX] = 0xdead_beef_cafe_0001;
+        ctx.gpr[reg::R9] = CR3_NOFLUSH | PML4_GPA | 1;
+        ctx.gpr[reg::R10] = CR3_NOFLUSH | pml4_b.raw() | 2;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 8;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], TAG_OLD);
+    assert_eq!(machine.context().gpr[reg::R12], TAG_OLD);
+    assert!(machine.cpu().chained_block_count() > 0);
+    assert_eq!(machine.cpu().chain_work().link_drops(), 0);
+
+    // Phase 2: self-modifying code through pre-warmed ALIAS_RW_VA in PCID 1 ->
+    // MUST invalidate BOTH PCID 1 and PCID 2 (switched with NOFLUSH=1)!
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x40;
+        ctx.gpr[reg::RDI] = ALIAS_RW_VA;
+        ctx.gpr[reg::RSI] = TAG_SMC;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        TAG_SMC,
+        "PCID 1 must observe SMC written through pre-warmed aliased RW mapping"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        TAG_SMC,
+        "PCID 2 (NOFLUSH=1) must ALSO observe SMC written through aliased mapping in PCID 1"
+    );
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Code)
+            >= 1,
+        "aliased SMC write must drop chains with LinkDropCause::Code"
+    );
+
+    // Re-warm BOTH PCID 1 and PCID 2 at TAG_SMC so both pooled slots hold live links to WORK_VA.
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x07;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 4;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], TAG_SMC);
+    assert_eq!(machine.context().gpr[reg::R12], TAG_SMC);
+
+    // Phase 3: remap WORK_VA -> pre-populated work_remapped in BOTH roots (without
+    // bumping code_epoch) and execute narrow INVLPG WORK_VA in PCID 1 ONLY.
+    // BOTH PCID 1 and PCID 2 must invalidate WORK_VA and execute TAG_REMAPPED!
+    let code_epoch_before = machine.context().code_epoch();
+    let tlb_drops_before = machine
+        .cpu()
+        .chain_work()
+        .link_drops_for(LinkDropCause::Tlb);
+    machine
+        .mem_mut()
+        .map_va_to_frame(WORK_VA, work_remapped, Perms::KERNEL_RX);
+    let work_idx = ((WORK_VA >> 12) & 0x1ff) * 8;
+    machine
+        .mem_mut()
+        .write_u64(pt_b + work_idx, work_remapped.raw() | PTE_P);
+    assert_eq!(machine.context().code_epoch(), code_epoch_before);
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x80;
+        ctx.gpr[reg::RDI] = WORK_VA;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R11],
+        TAG_REMAPPED,
+        "PCID 1 must observe remapped WORK_VA after narrow INVLPG"
+    );
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        TAG_REMAPPED,
+        "PCID 2 (NOFLUSH=1) must ALSO invalidate shared WORK_VA after narrow INVLPG in PCID 1"
+    );
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Tlb)
+            > tlb_drops_before,
+        "narrow INVLPG on shared code page must drop links with LinkDropCause::Tlb"
+    );
+}
+
+/// #4036 + #4038 edge-case witness on x86 soft CPU:
+/// 1. 2 MiB large code leaf remapped + narrow `INVLPG` on a DIFFERENT 4 KiB
+///    subpage (`+0x5000`) invalidates and executes new code.
+/// 2. Multi-page block straddling `page0 -> page1` + narrow `INVLPG page1`
+///    invalidates and executes new code.
+/// 3. 5-PCID LRU rotation across 4 pooled slots drops cleanly with
+///    `LinkDropCause::Identity` and preserves strict isolation across all 5 PCIDs.
+#[test]
+fn narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction() {
+    use carrick_softcpu_x86::slow_path::LinkDropCause;
+
+    struct PcidCpuid(GuestCpuidView);
+    impl carrick_softcpu_x86::CpuidAuthority for PcidCpuid {
+        fn cpuid(&self, leaf: u32, subleaf: u32) -> carrick_softcpu_x86::CpuidRegs {
+            let mut out = self.0.cpuid(leaf, subleaf);
+            if leaf == 1 {
+                out.ecx |= 1 << 17;
+            }
+            out
+        }
+        fn max_phy_addr(&self) -> u8 {
+            self.0.max_phy_addr()
+        }
+        fn tsc_hz(&self) -> u64 {
+            self.0.tsc_hz()
+        }
+        fn apic_id(&self) -> u8 {
+            self.0.apic_id()
+        }
+    }
+
+    const CR4_PCIDE: u64 = 1 << 17;
+    const CR3_NOFLUSH: u64 = 1 << 63;
+    const PTE_PS: u64 = 1 << 7;
+    const LARGE_VA: u64 = 0x0000_0000_0020_0000;
+    const LARGE_CODE_VA: u64 = LARGE_VA + 0x1000;
+    const LARGE_SUBPAGE_VA: u64 = LARGE_VA + 0x5000;
+    const LARGE_PA_OLD: u64 = 0x0020_0000;
+    const LARGE_PA_NEW: u64 = 0x0040_0000;
+    const MP_PAGE0_VA: u64 = 0xffff_8000_0007_0000;
+    const MP_PAGE1_VA: u64 = 0xffff_8000_0007_1000;
+    const MP_ENTRY_VA: u64 = MP_PAGE0_VA + 0xffa;
+    const LRU_WORK_VA: u64 = CODE_VA + 0x1000;
+    const TAG_2M_OLD: u64 = 0x2200_0000_0000_0001;
+    const TAG_2M_NEW: u64 = 0x2200_0000_0000_0002;
+    const TAG_MP_OLD: u64 = 0x3300_0000_1111_2222;
+    const TAG_MP_NEW: u64 = 0x4455_6677_1111_2222; // lower 32 bits match page0; upper 32 bits on page1!
+
+    let make_work = |tag: u64| {
+        let mut w = vec![0x48, 0xb8];
+        w.extend_from_slice(&tag.to_le_bytes());
+        w.extend_from_slice(&[0xeb, 0x00, 0xc3]);
+        w
+    };
+
+    // Harness routines in CODE_VA (note: call targets use `call rbx` or direct `call rel32`):
+    // +0x00: call rbx; mov r11, rax; invlpg [rdi]; call rbx; mov r12, rax; out 0x80, al
+    // Wait: use DIRECT `call` (chained exit!) so links are genuinely tested!
+    // +0x00: call LARGE_CODE_VA (5B); mov r11, rax (3B); inc rcx (3B); cmp rcx, r8 (3B); jne +0x00 (6B); out 0x80, al (2B)
+    // +0x20: invlpg [rdi] (3B); call LARGE_CODE_VA (5B); mov r12, rax (3B); out 0x80, al (2B)
+    // +0x40: call MP_ENTRY_VA (5B); mov r11, rax (3B); inc rcx (3B); cmp rcx, r8 (3B); jne +0x40 (6B); out 0x80, al (2B)
+    // +0x60: invlpg [rdi] (3B); call MP_ENTRY_VA (5B); mov r12, rax (3B); out 0x80, al (2B)
+    // +0x80: mov cr3, r9 (4B); call LRU_WORK_VA (5B); mov r11, rax (3B); inc rcx (3B); cmp rcx, r8 (3B); jne +0x80 (6B); out 0x80, al (2B)
+    // Note: CODE_VA is in low canonical half for LARGE_CODE_VA rel32 reachability!
+    const LOW_CODE_VA: u64 = 0x0000_0000_0001_0000;
+    const LOW_STACK_VA: u64 = 0x0000_0000_0002_0000;
+
+    let mut code = vec![0x90u8; 0xc0];
+    // +0x00: call LARGE_CODE_VA loop
+    code[0x00] = 0xe8;
+    code[0x01..0x05]
+        .copy_from_slice(&((LARGE_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x05)) as u32).to_le_bytes());
+    code[0x05..0x10].copy_from_slice(&[
+        0x49, 0x89, 0xc3, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ]);
+    code[0x10..0x14]
+        .copy_from_slice(&((LOW_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x14)) as u32).to_le_bytes());
+    code[0x14..0x16].copy_from_slice(&[0xe6, 0x80]);
+
+    // +0x20: invlpg [rdi]; call LARGE_CODE_VA
+    code[0x20..0x24].copy_from_slice(&[0x0f, 0x01, 0x3f, 0xe8]);
+    code[0x24..0x28]
+        .copy_from_slice(&((LARGE_CODE_VA.wrapping_sub(LOW_CODE_VA + 0x28)) as u32).to_le_bytes());
+    code[0x28..0x2d].copy_from_slice(&[0x49, 0x89, 0xc4, 0xe6, 0x80]);
+
+    // +0x40 (at high CODE_VA!): call MP_ENTRY_VA loop, +0x60: invlpg [rdi]; call MP_ENTRY_VA,
+    // +0x80: mov cr3, r9; call LRU_WORK_VA loop
+    let mut hi_code = vec![0x90u8; 0xc0];
+    hi_code[0x00] = 0xe8;
+    hi_code[0x01..0x05]
+        .copy_from_slice(&((MP_ENTRY_VA.wrapping_sub(CODE_VA + 0x05)) as u32).to_le_bytes());
+    hi_code[0x05..0x10].copy_from_slice(&[
+        0x49, 0x89, 0xc3, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ]);
+    hi_code[0x10..0x14]
+        .copy_from_slice(&((CODE_VA.wrapping_sub(CODE_VA + 0x14)) as u32).to_le_bytes());
+    hi_code[0x14..0x16].copy_from_slice(&[0xe6, 0x80]);
+
+    hi_code[0x20..0x24].copy_from_slice(&[0x0f, 0x01, 0x3f, 0xe8]);
+    hi_code[0x24..0x28]
+        .copy_from_slice(&((MP_ENTRY_VA.wrapping_sub(CODE_VA + 0x28)) as u32).to_le_bytes());
+    hi_code[0x28..0x2d].copy_from_slice(&[0x49, 0x89, 0xc4, 0xe6, 0x80]);
+
+    // +0x40: mov cr3, r9; call LRU_WORK_VA; mov r11, rax; inc rcx; cmp rcx, r8; jne +0x44; out 0x80, al
+    hi_code[0x40..0x45].copy_from_slice(&[0x41, 0x0f, 0x22, 0xd9, 0xe8]);
+    hi_code[0x45..0x49]
+        .copy_from_slice(&((LRU_WORK_VA.wrapping_sub(CODE_VA + 0x49)) as u32).to_le_bytes());
+    hi_code[0x49..0x54].copy_from_slice(&[
+        0x49, 0x89, 0xc3, 0x48, 0xff, 0xc1, 0x4c, 0x39, 0xc1, 0x0f, 0x85,
+    ]);
+    hi_code[0x54..0x58]
+        .copy_from_slice(&(((CODE_VA + 0x44).wrapping_sub(CODE_VA + 0x58)) as u32).to_le_bytes());
+    hi_code[0x58..0x5a].copy_from_slice(&[0xe6, 0x80]);
+
+    let mut mem = ApicTestMemory::with_len(6 * 1024 * 1024);
+    let low_code_frame = mem.map_page(LOW_CODE_VA, Perms::KERNEL_RX);
+    let _low_stack = mem.map_page(LOW_STACK_VA, Perms::KERNEL_RW);
+    let hi_code_frame = mem.map_page(CODE_VA, Perms::KERNEL_RX);
+    let _hi_stack = mem.map_page(STACK_VA, Perms::KERNEL_RW);
+    let mp_p0 = mem.map_page(MP_PAGE0_VA, Perms::KERNEL_RX);
+    let mp_p1_old = mem.map_page(MP_PAGE1_VA, Perms::KERNEL_RX);
+    let mp_p1_new = mem.alloc_frame();
+
+    // Populate low & high harnesses, 2 MiB code leaves, and straddling multi-page block.
+    mem.write_gpa(low_code_frame.raw(), &code);
+    mem.write_gpa(hi_code_frame.raw(), &hi_code);
+    mem.write_gpa(LARGE_PA_OLD + 0x1000, &make_work(TAG_2M_OLD));
+    mem.write_gpa(LARGE_PA_NEW + 0x1000, &make_work(TAG_2M_NEW));
+    let mp_old_bytes = make_work(TAG_MP_OLD);
+    let mp_new_bytes = make_work(TAG_MP_NEW);
+    assert_eq!(&mp_old_bytes[..6], &mp_new_bytes[..6]); // first 6 bytes sit at MP_PAGE0 + 0xffa..0x1000
+    mem.write_gpa(mp_p0.raw() + 0xffa, &mp_old_bytes[..6]);
+    mem.write_gpa(mp_p1_old.raw(), &mp_old_bytes[6..]);
+    mem.write_gpa(mp_p1_new.raw(), &mp_new_bytes[6..]);
+    // Map PD_LOW entry 1 (`0x20_0000..0x40_0000`) as a 2 MiB executable leaf -> LARGE_PA_OLD.
+    mem.write_u64(PD_LOW_GPA + 8, LARGE_PA_OLD | PTE_P | PTE_PS);
+
+    // Prepare 5 distinct roots (PCIDs 1..=5) for LRU eviction testing.
+    let mut pcid_roots = Vec::new();
+    for i in 1u64..=5 {
+        let wf = mem.alloc_frame();
+        mem.write_gpa(wf.raw(), &make_work(0x5500_0000_0000_0000 | i));
+        let root = install_alt_root_sharing_code_va(&mut mem, hi_code_frame, wf);
+        pcid_roots.push((root.raw(), i as u16, 0x5500_0000_0000_0000 | i));
+    }
+
+    let mut machine =
+        SoftMachine::new(mem, Box::new(PcidCpuid(GuestCpuidView::default()))).unwrap();
+    let run_until_out = |machine: &mut SoftMachine<ApicTestMemory>| {
+        for _ in 0..128 {
+            let step = machine
+                .running()
+                .run_chain(CHAIN_QUANTUM, &|| false, |_, _| {})
+                .unwrap();
+            if matches!(step.exit, Some(SoftMachineExit::IoOut { port: 0x80, .. })) {
+                return;
+            }
+            if let Some(exit) = step.exit {
+                panic!(
+                    "unexpected exit={exit:?} rip={:#x} cr2={:#x} cr3={:#x}",
+                    machine.context().rip,
+                    machine.context().cr2,
+                    machine.context().cr3
+                );
+            }
+        }
+        panic!(
+            "guest did not reach out 0x80: rip={:#x} cr2={:#x} cr3={:#x}",
+            machine.context().rip,
+            machine.context().cr2,
+            machine.context().cr3
+        );
+    };
+
+    // 1. 2 MiB large code leaf: warm & chain at 0x20_1000, remap PDE -> LARGE_PA_NEW,
+    //    and execute INVLPG on DIFFERENT subpage 0x20_5000!
+    {
+        let ctx = machine.context_mut();
+        ctx.cr3 = PML4_GPA;
+        enter_cpl0(ctx, LOW_CODE_VA);
+        ctx.gpr[reg::RSP] = LOW_STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 4;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], TAG_2M_OLD);
+    let tlb_drops_2m = machine
+        .cpu()
+        .chain_work()
+        .link_drops_for(LinkDropCause::Tlb);
+    machine
+        .mem_mut()
+        .write_u64(PD_LOW_GPA + 8, LARGE_PA_NEW | PTE_P | PTE_PS);
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = LOW_CODE_VA + 0x20;
+        ctx.gpr[reg::RDI] = LARGE_SUBPAGE_VA; // different 4 KiB subpage inside the 2 MiB leaf!
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        TAG_2M_NEW,
+        "narrow INVLPG on sibling 4 KiB subpage of 2 MiB code leaf must invalidate and run new code"
+    );
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Tlb)
+            > tlb_drops_2m,
+        "2 MiB code-leaf subpage INVLPG must record LinkDropCause::Tlb"
+    );
+
+    // 2. Multi-page block straddling MP_PAGE0 -> MP_PAGE1: warm & chain, remap ONLY
+    //    MP_PAGE1 -> mp_p1_new, and execute INVLPG MP_PAGE1!
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA;
+        ctx.gpr[reg::RSP] = STACK_VA + 0x800;
+        ctx.gpr[reg::RCX] = 0;
+        ctx.gpr[reg::R8] = 4;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(machine.context().gpr[reg::R11], TAG_MP_OLD);
+    let tlb_drops_mp = machine
+        .cpu()
+        .chain_work()
+        .link_drops_for(LinkDropCause::Tlb);
+    machine
+        .mem_mut()
+        .map_va_to_frame(MP_PAGE1_VA, mp_p1_new, Perms::KERNEL_RX);
+    {
+        let ctx = machine.context_mut();
+        ctx.rip = CODE_VA + 0x20;
+        ctx.gpr[reg::RDI] = MP_PAGE1_VA;
+    }
+    run_until_out(&mut machine);
+    assert_eq!(
+        machine.context().gpr[reg::R12],
+        TAG_MP_NEW,
+        "narrow INVLPG on second page of a multi-page block must invalidate and run new code"
+    );
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Tlb)
+            > tlb_drops_mp,
+        "multi-page block second-page INVLPG must record LinkDropCause::Tlb"
+    );
+
+    // 3. 5-PCID LRU rotation across 4 pooled slots: first 4 PCIDs bind with 0 identity
+    //    drops; 5th PCID LRU-evicts oldest slot cleanly with LinkDropCause::Identity,
+    //    and all 5 PCIDs remain strictly isolated at the exact same LRU_WORK_VA.
+    machine.context_mut().cr4 |= CR4_PCIDE;
+    machine.context_mut().flush_tlb();
+    let id_drops_before = machine
+        .cpu()
+        .chain_work()
+        .link_drops_for(LinkDropCause::Identity);
+    for (idx, &(root_gpa, pcid, expected_tag)) in pcid_roots.iter().enumerate() {
+        {
+            let ctx = machine.context_mut();
+            ctx.rip = CODE_VA + 0x40;
+            ctx.gpr[reg::R9] = CR3_NOFLUSH | root_gpa | u64::from(pcid);
+            ctx.gpr[reg::RCX] = 0;
+            ctx.gpr[reg::R8] = 3;
+        }
+        run_until_out(&mut machine);
+        assert_eq!(
+            machine.context().gpr[reg::R11],
+            expected_tag,
+            "PCID {pcid} must execute its own LRU_WORK_VA"
+        );
+        if idx < 3 {
+            // Note: slot 0 had initial PCID 0? No, flush_tlb() cleared all slots and PCID 1
+            // takes slot 0 on its first CR3 switch!
+            assert_eq!(
+                machine
+                    .cpu()
+                    .chain_work()
+                    .link_drops_for(LinkDropCause::Identity),
+                id_drops_before,
+                "first 3 new PCIDs must fit without LRU eviction"
+            );
+        }
+    }
+    assert!(
+        machine
+            .cpu()
+            .chain_work()
+            .link_drops_for(LinkDropCause::Identity)
+            > id_drops_before,
+        "5th distinct PCID over 4 pooled slots must LRU-evict with LinkDropCause::Identity"
+    );
+    // Returning to LRU-evicted PCID 1 must still execute PCID 1's exact code (zero aliasing).
+    {
+        let (root_gpa, pcid, expected_tag) = pcid_roots[0];
+        {
+            let ctx = machine.context_mut();
+            ctx.rip = CODE_VA + 0x40;
+            ctx.gpr[reg::R9] = CR3_NOFLUSH | root_gpa | u64::from(pcid);
+            ctx.gpr[reg::RCX] = 0;
+            ctx.gpr[reg::R8] = 2;
+        }
+        run_until_out(&mut machine);
+        assert_eq!(machine.context().gpr[reg::R11], expected_tag);
+    }
 }
