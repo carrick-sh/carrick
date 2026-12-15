@@ -15,26 +15,30 @@
 //! - soft keeps no separate table ledger ([`NoTableLedger`]).
 //!
 //! Not yet served on soft, each answered as an unrouted crossing with no
-//! custody step: the descriptor settlement, a borrowing vfork child's
-//! lifecycle loan, and a loan while the stock holds a quarantined child
-//! (its reclaim). The carrier profile keeps `ProcessFork::Refused` until
-//! they are, so no guest reaches them.
+//! custody step: the descriptor settlement and a loan while the stock holds
+//! a quarantined child (its reclaim). The settlement's `PendingEdit`
+//! release is not published yet. The carrier profile keeps
+//! `ProcessFork::Refused` until they are, so no guest reaches them.
 
-use std::sync::Arc;
+use std::num::NonZeroU64;
+use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{ForkStockReply, StoppedForkCrossing, retain_custody_rows};
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::RetainedAbiRegion;
 use carrick_el1_abi::{
     AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, ForkCapacityResource,
-    VforkLifecycleKind,
+    ForkStockRefusal, VforkBorrower, VforkLifecycleKind,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::fork_stock::crossing::{
-    ForkStockCrossing, ForkStockRoute, SettlementKind, serve_fork_stock_crossing, serve_loan,
-    serve_reserve, serve_settle,
+    ForkStockCrossing, ForkStockRoute, SettlementKind, VforkLifecycleAnswer, VforkLifecycleStock,
+    answer_vfork_lifecycle, serve_fork_stock_crossing, serve_loan, serve_reserve, serve_settle,
+    serve_vfork_lend, serve_vfork_return,
 };
-use carrick_hal::fork_stock::{GrantExecution, NoTableLedger};
+use carrick_hal::fork_stock::{
+    ForkStockServiceError, GrantExecution, LentLifecycleGrant, NoTableLedger,
+};
 use carrick_hal::{MemPerms, TrapError};
 
 use super::{SoftForkStock, SoftForkStockState, SoftTableArena};
@@ -265,16 +269,63 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
 
     fn vfork_lifecycle(
         &mut self,
-        _: GrantExecution,
-        _: VforkLifecycleKind,
+        execution: GrantExecution,
+        kind: VforkLifecycleKind,
     ) -> Result<ForkStockReply, TrapError> {
-        Ok(self.stopped.unrouted())
+        let Some(record) = self.stopped.vfork_exchange() else {
+            return Ok(ForkStockReply::INVALID);
+        };
+        let mut stock = SoftVforkStock {
+            stage2: &self.stage2,
+            state: self.stock.lock(),
+        };
+        Ok(ForkStockReply::answered(
+            answer_vfork_lifecycle(&mut stock, execution, kind, record)
+                == VforkLifecycleAnswer::Served,
+        ))
     }
 
-    /// Soft has one vCPU, and the parent it serves is the one stopped here:
-    /// no other CPU waits on this settlement's release.
+    /// Not yet published on soft: the `PendingEdit` space release a
+    /// settlement doorbell refused `ForkLoanPending` waits for. Soft has no
+    /// host-parked space waiter to wake yet; this is served before the
+    /// profile admits a guest fork.
     fn publish_settled(&mut self, _: GrantExecution, _: &ForkStockReply) -> Result<(), TrapError> {
         Ok(())
+    }
+}
+
+/// Soft's stock steps for a borrowing vfork child's lifecycle-only loan
+/// (#3799): a lend first gives the stock a control window if it has none;
+/// the lend and the return are the neutral steps HVF drives.
+struct SoftVforkStock<'c, 's> {
+    stage2: &'c SoftCrossingStage2<'s>,
+    state: MutexGuard<'c, SoftForkStockState>,
+}
+
+impl VforkLifecycleStock for SoftVforkStock<'_, '_> {
+    fn lend(
+        &mut self,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+    ) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+        if SoftForkStock::ensure_control_capacity(&mut self.state, &mut self.stage2.stage2())
+            .is_err()
+        {
+            return Err(ForkStockRefusal::Capacity(ForkCapacityResource::Control));
+        }
+        // SAFETY: as in the loan: the crossing's stage 2 retains the stock's
+        // lifecycle extent, and this crossing holds the stock's lock.
+        unsafe { serve_vfork_lend(&mut self.state.owner, self.stage2, execution, borrower) }
+    }
+
+    fn give_back(
+        &mut self,
+        raw: NonZeroU64,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+    ) -> Result<(), ForkStockServiceError> {
+        // SAFETY: as in `lend`.
+        unsafe { serve_vfork_return(&mut self.state.owner, self.stage2, raw, execution, borrower) }
     }
 }
 

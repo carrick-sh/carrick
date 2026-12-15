@@ -14,7 +14,7 @@ use carrick_el1_abi::{
     EL1_BOOTSTRAP_METADATA_OFFSET, EL1_REGION_BASE, El1MmHandle, ForkStockExchange,
     ForkStockRefusal, ForkStockRequest, ForkStockSettlement, METADATA_GRANT_ERR_DENIED,
     METADATA_GRANT_SUCCESS, PortalForkCompletion, PortalForkCustody, PortalOperation,
-    ReservationGeneration, ReservationMm,
+    ReservationGeneration, ReservationMm, VforkBorrower, VforkLifecycleExchange,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::MemPerms;
@@ -326,4 +326,49 @@ fn soft_op3_loan_for_a_foreign_carrier_is_refused_stale_and_lends_nothing() {
         ReservationMm::new(CHILD_MM).unwrap(),
         "the valid loan was not granted"
     );
+}
+
+/// A borrowing vfork child's lifecycle-only loan on soft (#3799): the lend
+/// draws a lifecycle record and a control window, the return clears and
+/// gives back that record, and a second return of the spent loan is refused
+/// `Stale` with nothing changed: the next lend is granted again.
+#[test]
+fn soft_op3_vfork_lifecycle_loan_lends_returns_once_and_refuses_a_spent_return() {
+    let mut carrier = carrier();
+    let borrower = VforkBorrower::from_wire((7 << 32) | 43).unwrap();
+
+    let (word, lent) = carrier.cross(VforkLifecycleExchange::lend(borrower));
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "the soft vfork lend was not served"
+    );
+    let (id, _lifecycle, control) = lent
+        .take_lend()
+        .expect("the lend answered the record")
+        .expect("the lend was granted");
+    assert!(
+        control.is_multiple_of(carrick_el1_abi::AARCH64_KERNEL_CONTROL_SIZE),
+        "the lent control window {control:#x} is not a whole control window"
+    );
+
+    let (word, returned) = carrier.cross(VforkLifecycleExchange::return_loan(id, borrower));
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "the soft vfork return was not served"
+    );
+    assert_eq!(returned.take_return(id), Some(Ok(())));
+
+    let (word, spent) = carrier.cross(VforkLifecycleExchange::return_loan(id, borrower));
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "a spent loan was returned twice"
+    );
+    assert_eq!(spent.take_return(id), Some(Err(ForkStockRefusal::Stale)));
+
+    let (word, again) = carrier.cross(VforkLifecycleExchange::lend(borrower));
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "the refused return changed the stock"
+    );
+    assert!(matches!(again.take_lend(), Some(Ok(_))));
 }

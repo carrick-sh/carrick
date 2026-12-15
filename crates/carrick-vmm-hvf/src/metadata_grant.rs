@@ -60,8 +60,6 @@ pub(crate) use carrick_aarch64::stopped_abi::{
     RetainedAbiRegion, abi_stack_ptr, abi_stack_record, root_stack_record, stopped_execution,
     stopped_records,
 };
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use carrick_hal::fork_stock::crossing::report_fork_stock_refusal as report_stock_refusal;
 
 /// Runtime-owned handback venue for an already enrolled parent wait.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2090,20 +2088,17 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
                 carrick_el1_abi::ForkCapacityResource::Control,
             ));
         }
-        self.stock
-            .owner
-            .lend_lifecycle_qualified(execution, borrower, |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-            })
-            .inspect_err(|refusal| {
-                report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
-            })
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // (`install_fork_lifecycle`) read-write for the carrier's life, and
+        // this crossing holds the stock's lock.
+        unsafe {
+            carrick_hal::fork_stock::crossing::serve_vfork_lend(
+                &mut self.stock.owner,
+                custody.ledger(),
+                execution,
+                borrower,
+            )
+        }
     }
 
     fn give_back(
@@ -2112,19 +2107,16 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         execution: carrick_hal::fork_stock::GrantExecution,
         borrower: carrick_el1_abi::VforkBorrower,
     ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
-        let custody = self.custody;
-        self.stock
-            .owner
-            .return_lent_lifecycle_named(raw, execution, borrower, |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-                .is_some_and(|window| window.clear(life))
-            })
+        // SAFETY: as in `lend`.
+        unsafe {
+            carrick_hal::fork_stock::crossing::serve_vfork_return(
+                &mut self.stock.owner,
+                self.custody.ledger(),
+                raw,
+                execution,
+                borrower,
+            )
+        }
     }
 }
 

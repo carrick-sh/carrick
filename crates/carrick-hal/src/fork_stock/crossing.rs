@@ -439,6 +439,50 @@ pub unsafe fn serve_settle<T: super::ChildAddressTags, C>(
     }
 }
 
+/// Lend a borrowing vfork child's lifecycle-only loan on `owner` (op 3,
+/// `VforkLend`, #3799), cold-qualified over the lifecycle window `venue`
+/// retains, with a refusal named on the refusal probe. The carrier checks
+/// its control capacity first.
+///
+/// # Safety
+///
+/// As [`serve_loan`].
+pub unsafe fn serve_vfork_lend<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    execution: GrantExecution,
+    borrower: VforkBorrower,
+) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+    owner
+        .lend_lifecycle_qualified(execution, borrower, |life| {
+            // SAFETY: the caller's contract, as in `serve_loan`.
+            unsafe { lifecycle_window(venue, life) }
+        })
+        .inspect_err(|refusal| {
+            report_fork_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
+        })
+}
+
+/// Return the vfork lifecycle loan the guest names `raw` on `owner` (op 3,
+/// `VforkReturn`): its lifecycle window in `venue` is cleared before the
+/// record goes back to the stock.
+///
+/// # Safety
+///
+/// As [`serve_loan`].
+pub unsafe fn serve_vfork_return<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    raw: NonZeroU64,
+    execution: GrantExecution,
+    borrower: VforkBorrower,
+) -> Result<(), ForkStockServiceError> {
+    owner.return_lent_lifecycle_named(raw, execution, borrower, |life| {
+        // SAFETY: as above.
+        unsafe { lifecycle_window(venue, life) }.is_some_and(|window| window.clear(life))
+    })
+}
+
 /// Name a fork-stock refusal on the `el1-native-fork-stock-refusal` probe:
 /// the record's own request beside the authenticated execution, if any.
 pub fn report_fork_stock_refusal(
