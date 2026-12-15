@@ -2319,7 +2319,7 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
 /// parks for +host_uptime (~hours) and stalls until killed.
 #[test]
 fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
-    let started = Instant::now();
+    let started = std::time::Instant::now();
     let _record = assert_thread_fixture(
         "a64_clock_nanosleep_parked.c",
         "clock_nanosleep_parked",
