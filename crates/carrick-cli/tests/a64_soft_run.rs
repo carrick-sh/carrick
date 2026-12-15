@@ -998,6 +998,31 @@ fn soft_run_static_go_goroutines_and_sleep_exit_zero() {
     );
 }
 
+/// #4141 (director ruling (a) on #4125): two live threads, a host-loaded
+/// leader that never yields (it spins with no syscall) and a ring member that
+/// sleeps eight times in `nanosleep`. Each of the member's entries (its birth
+/// and every expired sleep) queues it on the zone queue of the slot the
+/// leader holds; only a fairness preemption of the leader runs it. The host
+/// preemption driver must count that zone-queued member as demand on the
+/// leader's CPU at each placement, so the member runs and ends the group with
+/// 42 and stdout "R". Without it the member never runs again and the row
+/// stalls at its bound.
+#[test]
+fn soft_run_ring_member_runs_beside_a_spinning_host_leader() {
+    let rootfs = fixture_rootfs(
+        "a64_ring_member_beside_spinning_leader.c",
+        "ring_member_spin",
+    );
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/ring_member_spin", THREAD_RUN_BOUND);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(42), b"R\n".as_slice(), None),
+        "the ring member did not run beside the spinning host leader: {record}; stderr: {stderr}; stall: {stall:?}",
+    );
+    assert!(executor_entries(&record) > 0, "{record}");
+}
+
 /// The refusal side: a command the rootfs lacks never reaches the soft CPU,
 /// and exits as a shell's lookup would (127), with no guest output.
 #[test]
