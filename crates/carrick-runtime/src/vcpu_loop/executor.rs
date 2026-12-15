@@ -1760,8 +1760,10 @@ fn adopt_born_record(
             "host-owned birth has no host thread key: record={record:?}"
         )));
     };
-    // SAFETY: the stopped executor owns this Host handback or claimed service head.
-    let frame = unsafe { *live.ctx_mut() };
+    // The stopped executor owns this Host handback or claimed service head.
+    // A birth EL1 ran in the ring and parked in a wait starts with that
+    // call ended, never from its saved arguments (#4099).
+    let frame = carrier::aarch64::FirstEntryContext::of_record(live);
     let mut custody = Some(custody);
     let mut retire = || {
         let custody = custody
@@ -1788,7 +1790,7 @@ fn adopt_born_record(
     };
     let adoption = scheduler
         .kernel()
-        .adopt_born_thread_at_first_entry(key, &frame.native, &mut retire)
+        .adopt_born_thread_at_first_entry(key, frame.native(), &mut retire)
         .map_err(NextError::Fatal)?;
     if adoption == carrick_kernel::kernel::FirstEntryAdoption::Adopted {
         if custody.is_some() {

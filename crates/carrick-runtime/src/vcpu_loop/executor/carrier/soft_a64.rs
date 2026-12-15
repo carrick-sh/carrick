@@ -1736,8 +1736,6 @@ impl SoftA64ExitService {
         record: carrick_el1_abi::RecordRef,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        use carrick_sched_core::object_wait::ResumeDisposition;
-
         let context = binding.fresh_context()?;
         let mut result = super::resume_blocked_lease(submission, &context)?;
         // Keep the reserved signal across `resume_ipc_operation` so an IPC
@@ -1766,26 +1764,26 @@ impl SoftA64ExitService {
         resumed.ttbr1 = base.ttbr1;
         match ending {
             super::aarch64::ZoneWaitEnding::Finished {
-                value,
-                disposition,
-                at_syscall,
+                ending,
+                disposition: _,
             } => {
+                let value = match ending {
+                    super::aarch64::SyscallEnding::Return(value) => Some(value),
+                    super::aarch64::SyscallEnding::AsSaved => None,
+                };
                 self.tally_zone_wait_resume(record, value, &resumed)?;
                 trail_futex_frame(format!(
-                    "zone-resume tid={} record={} value={value:?} disposition={disposition:?} at_syscall={at_syscall} pc={:#x} x8={} x0={:#x}",
+                    "zone-resume tid={} record={} ending={ending:?} pc={:#x} x8={} x0={:#x}",
                     binding.thread.tid.raw(),
                     record.id.raw(),
                     resumed.pc,
                     resumed.gprs[8],
                     resumed.gprs[0],
                 ));
-                // A record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is
-                // re-executing the syscall with its original `x0..x5`
-                // arguments, never taking a wake return value in `x0`.
-                if disposition == ResumeDisposition::UserReturn
-                    && !at_syscall
-                    && let Some(value) = value
-                {
+                // The wait's ending is the call's return: a record saved at
+                // its `SVC` re-executes it with its original `x0..x5`, and
+                // a `Resumed` one already holds its return.
+                if let super::aarch64::SyscallEnding::Return(value) = ending {
                     resumed.gprs[0] = value as u64;
                 }
                 let resumed = GuestCpuState::from_aarch64_v1(resumed);
