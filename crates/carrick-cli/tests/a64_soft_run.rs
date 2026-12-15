@@ -122,17 +122,23 @@ fn ipc_ring_wait(record: &serde_json::Value, cause: &str) -> u64 {
 }
 
 /// The ring path really waits: no pipe, eventfd or epoll call left the ring
-/// for the host (`ipc_ring_waits.leaves`, the host-pipe counter), and no
-/// read, write, poll or epoll wait was forwarded (#4118, ruling condition 2).
+/// for the host (`ipc_ring_waits.leaves`, the host-pipe counter), no ring
+/// wake was left to the host (`woke_deferred`), and no read, poll or epoll
+/// wait was forwarded (#4118, ruling condition 2). The program's one
+/// `write(1)` to the CLI's stdout is a real host crossing, not a pipe.
 fn assert_no_host_pipe_or_poll(record: &serde_json::Value, row: &str) {
     assert_eq!(
         ipc_ring_wait(record, "leaves"),
         0,
         "{row}: a pipe/epoll call left the ring for the host: {record}"
     );
+    assert_eq!(
+        ipc_ring_wait(record, "woke_deferred"),
+        0,
+        "{row}: a ring wake was left to the host: {record}"
+    );
     for (nr, name) in [
         (63, "read"),
-        (64, "write"),
         (22, "epoll_pwait"),
         (72, "pselect6"),
         (73, "ppoll"),
@@ -772,16 +778,16 @@ fn soft_run_last_sibling_raw_exit_reports_its_status() {
 /// its peer is parked in blocking ring `read(pipe)`, writes the pipe, and exits
 /// (stdout `PIPE\n`, exit 42).
 ///
-/// #4118 (director ruling, 2026-12-15): the siblings are ring-owned births,
-/// so `worker1`'s wait is served in the ring by design and the old total
-/// (`ipc_custody_resumes >= 2`, one host custody resume per host-adopted
-/// waiter) no longer measures it. Each cause is asserted from its own
-/// counter instead: the host-loaded root's `ZoneWaitEnding::Custody` resume
-/// through `zone::resume_ipc_operation` (`ipc_custody_resumes >= 1`), the
-/// ring member's enrolment and park on the pipe's wait queue
-/// (`ipc_ring_waits.parked >= 1`) and the writer's in-ring wake of it
-/// (`ipc_ring_waits.woke_in_ring >= 1`), with no host-pipe leave and no
-/// forwarded read, write or poll.
+/// #4118 (director ruling, 2026-12-15): the siblings are ring-owned births.
+/// The old total (`ipc_custody_resumes >= 2`) counted one host custody resume
+/// per host-adopted waiter; a ring-owned sibling is never host-adopted, so
+/// only the host-loaded root takes one. Each cause is asserted from its own
+/// counter instead: the root's `ZoneWaitEnding::Custody` resume through
+/// `zone::resume_ipc_operation` (`ipc_custody_resumes >= 1`); a read that
+/// enrolled on its pipe's wait queue and parked in the ring
+/// (`ipc_ring_waits.parked >= 1`); the ring writer's wake of it, queued in
+/// the ring (`woke_in_ring >= 1`, none deferred); and no host-pipe leave and
+/// no forwarded read or poll.
 #[test]
 fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
     let record = assert_thread_fixture(
@@ -805,26 +811,29 @@ fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
     assert_no_host_pipe_or_poll(&record, "pipe wait row");
 }
 
-/// #3901 Runtime P0-1 (`epoll_pwait`): zero-sleep two-thread protocol where
-/// `root` blocks in ring `epoll_pwait(epfd, ..., -1)` on a pipe while
+/// #3901 Runtime P0-1 (`epoll_pwait` Custody): zero-sleep two-thread protocol
+/// where `root` blocks in ring `epoll_pwait(epfd, ..., -1)` on a pipe while
 /// `worker` forces a host crossing (`mmap`+`munmap`), writes the pipe, and
-/// exits (stdout `EPOLL\n`, exit 42, zero forwarded `epoll_pwait`).
+/// exits, resuming `root`'s `epoll_pwait` through `ZoneWaitEnding::Custody` ->
+/// shared `zone::resume_ipc_operation` (stdout `EPOLL\n`, exit 42,
+/// `ipc_custody_resumes >= 1`, zero forwarded `epoll_pwait`).
 ///
-/// #4118 (director ruling, 2026-12-15): `worker` is a ring-owned birth, so
-/// its write wakes the root's ring `epoll_pwait` in the ring and the old
-/// total (`ipc_custody_resumes >= 1`, the host custody resume a host-adopted
-/// writer forced) no longer measures the wait. It is asserted by cause: the
-/// root's `epoll_pwait` enrols on the epoll's wait queue and parks in ring
-/// (`ipc_ring_waits.parked >= 1`), the writer wakes it in ring
-/// (`ipc_ring_waits.woke_in_ring >= 1`), with no host-pipe leave and no
-/// forwarded read, write or poll.
+/// #4118 (director ruling, 2026-12-15): each further cause from its own
+/// counter: the root's `epoll_pwait` enrolled on the epoll's wait queue and
+/// parked in the ring (`ipc_ring_waits.parked >= 1`), the ring writer woke it
+/// in the ring (`woke_in_ring >= 1`, none deferred), and no host-pipe leave
+/// and no forwarded read or poll.
 #[test]
 fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
     let record = assert_thread_fixture(
         "a64_thread_epoll_wait.c",
         "thread_epoll_wait",
         b"EPOLL\n",
-        "two soft A64 threads did not resume blocking ring epoll_pwait",
+        "two soft A64 threads did not resume blocking ring epoll_pwait through IPC custody",
+    );
+    assert!(
+        ipc_custody_resumes(&record) >= 1,
+        "epoll_pwait row did not take the ZoneWaitEnding::Custody resume path: {record}"
     );
     assert!(
         ipc_ring_wait(&record, "parked") >= 1,
@@ -833,6 +842,11 @@ fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
     assert!(
         ipc_ring_wait(&record, "woke_in_ring") >= 1,
         "epoll_pwait row: the writer did not wake the epoll waiter in ring: {record}"
+    );
+    assert_eq!(
+        forwarded_syscall_count(&record, 22),
+        0,
+        "ring-first epoll_pwait(22) forwarded calls to the host instead of serving in ring: {record}"
     );
     assert_no_host_pipe_or_poll(&record, "epoll_pwait row");
 }
