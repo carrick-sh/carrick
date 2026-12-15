@@ -5,6 +5,10 @@
 # Behaviour-preserving refactor; this contract's semantics, bindings and
 # budgets are unchanged (new witnesses bound under kernel.memory.owner-wait
 # and kernel.copyout.owner-refusal).
+# #4085 (#3948 L4c slice 2): behaviour-preserving refactor retiring
+# vcpu_loop/mod.rs:2362 dispatch_outcome_match via typed BlockingDispatchSplit
+# in carrick-kernel::kernel::continuation and HostAliasForward in forward.rs;
+# this contract's guest semantics, bindings, and budgets are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The losing exec falls through to its own
 # service and terminal transfer. The winner retains the existing wait

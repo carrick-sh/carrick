@@ -153,6 +153,51 @@ pub(crate) struct HostAliasForward {
     pub(crate) prot_none: bool,
 }
 
+/// Typed split of a [`DispatchOutcome`] into either [`HostAliasForward`] (the
+/// payload of [`SeatForward::HostAlias`]) or every other outcome untouched.
+#[must_use = "both host-alias and non-alias outcomes must be routed"]
+pub(crate) enum HostAliasSplit {
+    HostAlias(HostAliasForward),
+    Other(DispatchOutcome),
+}
+
+impl HostAliasForward {
+    /// Lower a [`DispatchOutcome::MapHostAlias`] into
+    /// [`HostAliasSplit::HostAlias`] (the payload of
+    /// [`SeatForward::HostAlias`]), returning every other outcome untouched.
+    ///
+    /// Both [`serve_neutral`] (via [`SeatForward::HostAlias`]) and
+    /// `vcpu_loop/mod.rs` route `MapHostAlias` through this single lowering so
+    /// no second `DispatchOutcome::MapHostAlias` matcher lives outside
+    /// `forward.rs`.
+    pub(crate) fn split_outcome(outcome: DispatchOutcome) -> HostAliasSplit {
+        match outcome {
+            DispatchOutcome::MapHostAlias {
+                transaction,
+                va,
+                ipa,
+                len,
+                success_retval,
+                payload,
+                backing,
+                prot,
+                prot_none,
+            } => HostAliasSplit::HostAlias(Self {
+                transaction,
+                va,
+                ipa,
+                len,
+                success_retval,
+                payload,
+                backing,
+                prot,
+                prot_none,
+            }),
+            other => HostAliasSplit::Other(other),
+        }
+    }
+}
+
 /// A dispatch outcome only the stopped CPU's seat can apply: it edits that
 /// CPU's registers or its translation tables (#3631 L2b).
 pub(crate) enum SeatForward {
@@ -239,32 +284,14 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
         DispatchOutcome::SetMemoryModel { tso } => {
             return Ok(NeutralOutcome::Seat(SeatForward::MemoryModel { tso }));
         }
-        DispatchOutcome::MapHostAlias {
-            transaction,
-            va,
-            ipa,
-            len,
-            success_retval,
-            payload,
-            backing,
-            prot,
-            prot_none,
-        } => {
-            return Ok(NeutralOutcome::Seat(SeatForward::HostAlias(
-                HostAliasForward {
-                    transaction,
-                    va,
-                    ipa,
-                    len,
-                    success_retval,
-                    payload,
-                    backing,
-                    prot,
-                    prot_none,
-                },
-            )));
+        other => {
+            return Ok(match HostAliasForward::split_outcome(other) {
+                HostAliasSplit::HostAlias(alias) => {
+                    NeutralOutcome::Seat(SeatForward::HostAlias(alias))
+                }
+                HostAliasSplit::Other(other) => NeutralOutcome::Other(other),
+            });
         }
-        other => return Ok(NeutralOutcome::Other(other)),
     };
     Ok(NeutralOutcome::Settled(settled))
 }

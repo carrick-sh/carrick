@@ -253,11 +253,16 @@ fn static_hvpatch_continuation_closure_forbids_host_blocking_authority() {
     let dispatch = loop_source
         .split("fn redispatch_threaded_syscall_for_executor_inner")
         .nth(1)
-        .and_then(|tail| tail.split("\n    fn ").next())
+        .and_then(|tail| tail.split("\n    fn install_hvpatch_host_alias").next())
         .expect("dispatch service body");
     assert!(
-        dispatch.contains("continuation::is_blocking_dispatch_outcome(&outcome)"),
-        "HVPatch must still escape a blocking outcome at the dispatch seam"
+        dispatch.contains("continuation::split_blocking_dispatch_outcome(outcome)"),
+        "HVPatch must split blocking outcomes through the typed blocking split at the dispatch seam"
+    );
+    assert!(
+        dispatch.contains("BlockingDispatchSplit::Blocking(")
+            && dispatch.contains("BlockingDispatchSplit::NonBlocking("),
+        "HVPatch must route blocking and non-blocking halves through BlockingDispatchSplit"
     );
     let quiesce = include_str!("../quiesce.rs");
     let hvpatch_fork = quiesce

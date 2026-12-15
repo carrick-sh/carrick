@@ -11986,13 +11986,13 @@ mod tests {
     fn alias_install_publishes_inventory_before_releasing_the_topology_lock() {
         let source = include_str!("mod.rs");
         let arm = source
-            .split("DispatchOutcome::MapHostAlias {")
+            .split("fn install_hvpatch_host_alias(")
             .nth(1)
-            .expect("the alias-install arm exists");
+            .expect("the alias-install helper exists");
         let arm = arm
-            .split("break 'service installed;")
+            .split("\n    pub(super) fn complete_returned(")
             .next()
-            .expect("the alias-install arm ends by breaking with its result");
+            .expect("the alias-install helper ends before complete_returned");
         // Anchor after the backend commit is taken: the failed-install
         // rollback above it drops the lock too, and must not satisfy this.
         let tail = arm
@@ -12000,7 +12000,7 @@ mod tests {
             .nth(1)
             .expect("the arm takes the backend alias commit");
         let publish = tail
-            .find("apply_alias_frame_inventory(&kernel_context, commit)")
+            .find("apply_alias_frame_inventory(kernel_context, commit)")
             .expect("the arm publishes the alias inventory");
         let release = tail
             .find("drop(registry);")
@@ -12019,12 +12019,12 @@ mod tests {
     fn alias_install_accepts_a_backend_applied_commit_only_on_the_guest_lane() {
         let source = include_str!("mod.rs");
         let arm = source
-            .split("DispatchOutcome::MapHostAlias {")
+            .split("fn install_hvpatch_host_alias(")
             .nth(1)
-            .and_then(|arm| arm.split("break 'service installed;").next())
-            .expect("the alias-install arm");
+            .and_then(|arm| arm.split("\n    pub(super) fn complete_returned(").next())
+            .expect("the alias-install helper");
         let lane = arm
-            .find("let guest_lane = engine.live_descriptor_owner()")
+            .find("let guest_lane =")
             .expect("the arm reads the MM's descriptor lane");
         let install = arm
             .find(".map_host_alias(va, ipa, len, &payload, backing)")
