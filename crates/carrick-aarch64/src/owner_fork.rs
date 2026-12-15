@@ -110,6 +110,21 @@ pub struct RetainedOwnerForkExtent<P, M> {
     pub record: OwnerForkRecordSnapshot,
 }
 
+/// The carrier half of ending one owner-fork pin (#4102 L6a-2 part 2b).
+///
+/// A pin is a lease on one carrier extent, minted by
+/// [`OwnerForkPhysicalBackend::retain_extent`]. The neutral custody that
+/// holds it decides when it ends: [`ForkPhysicalRetention::release`] and
+/// [`NativeChildPhysical::release`] take the owning carrier's seal and hand
+/// each pin to the venue their caller already holds, so the release runs
+/// under the borrow the retiring crossing holds rather than wherever the
+/// custody happens to drop. The carrier only applies the verdict: return
+/// the pin to its memory owner and finish any unmap the pin deferred.
+pub trait OwnerForkPinRelease<P> {
+    /// Return `pin` to the carrier's memory owner.
+    fn release_pin(&mut self, pin: P);
+}
+
 /// Retention receipt type produced by a [`ForkPhysicalCustody`] for backend `C`.
 pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
     B,
@@ -261,6 +276,45 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
         self.selected
     }
 
+    /// End this receipt: drop each retained mapping view, then hand its pin
+    /// to `venue`, under the owning carrier's seal. The receipt's native
+    /// owners and host backing drop with it.
+    ///
+    /// Another carrier's seal does not release it:
+    ///
+    /// ```compile_fail,E0308
+    /// use carrick_aarch64::owner_fork::{
+    ///     ForkPhysicalRetention, OwnerForkBrand, OwnerForkPinRelease,
+    /// };
+    /// enum Carrier {}
+    /// pub struct CarrierSeal(());
+    /// unsafe impl OwnerForkBrand for Carrier {
+    ///     type Seal = CarrierSeal;
+    /// }
+    /// pub struct ForeignSeal(());
+    /// struct Venue;
+    /// impl OwnerForkPinRelease<()> for Venue {
+    ///     fn release_pin(&mut self, _: ()) {}
+    /// }
+    /// fn forge(row: ForkPhysicalRetention<Carrier, (), (), ()>, seal: &ForeignSeal) {
+    ///     row.release(seal, &mut Venue);
+    /// }
+    /// ```
+    pub fn release(self, _seal: &B::Seal, venue: &mut impl OwnerForkPinRelease<P>) {
+        let Self {
+            _frames: frames,
+            _native_owners: native_owners,
+            source,
+            ..
+        } = self;
+        for (pin, mapping) in frames {
+            drop(mapping);
+            venue.release_pin(pin);
+        }
+        drop(native_owners);
+        drop(source);
+    }
+
     /// Test-only inspection of the retained `(pin, mapping)` slices under the
     /// owning carrier's seal.
     #[cfg(any(test, feature = "test-support"))]
@@ -348,6 +402,38 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// whose fork selected none.
     pub fn empty(seal: &B::Seal) -> Self {
         Self::new(seal, Vec::new())
+    }
+
+    /// End this MM's custody under the owning carrier's seal: every pin
+    /// its inherited rows hold goes to `venue` ([`ForkPhysicalRetention::release`]),
+    /// in VA order; its sources and supplied frames drop with it. The
+    /// neutral owner that retires the fork crossing calls this, under the
+    /// carrier borrow it already holds.
+    ///
+    /// Another carrier's seal does not release it:
+    ///
+    /// ```compile_fail,E0308
+    /// use carrick_aarch64::owner_fork::{
+    ///     NativeChildPhysical, OwnerForkBrand, OwnerForkPinRelease,
+    /// };
+    /// enum Carrier {}
+    /// pub struct CarrierSeal(());
+    /// unsafe impl OwnerForkBrand for Carrier {
+    ///     type Seal = CarrierSeal;
+    /// }
+    /// pub struct ForeignSeal(());
+    /// struct Venue;
+    /// impl OwnerForkPinRelease<()> for Venue {
+    ///     fn release_pin(&mut self, _: ()) {}
+    /// }
+    /// fn forge(custody: NativeChildPhysical<Carrier, (), (), ()>, seal: &ForeignSeal) {
+    ///     custody.release(seal, &mut Venue);
+    /// }
+    /// ```
+    pub fn release(self, seal: &B::Seal, venue: &mut impl OwnerForkPinRelease<P>) {
+        for row in self.inherited {
+            row.release(seal, venue);
+        }
     }
 
     /// Every byte source this MM's custody holds, as a fork from this MM

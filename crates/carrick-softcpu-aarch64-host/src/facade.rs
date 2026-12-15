@@ -640,6 +640,18 @@ impl HostAccess {
 // accessed only through `ExclusiveStage2`'s Acquire/Release borrow guard.
 unsafe impl Send for WindowHost {}
 
+/// What retiring one window did (#4102 L6a-2 part 2b).
+enum WindowRetirement {
+    /// The window left the core: its host base and owned backing.
+    Unmapped {
+        host_ptr: NonNull<u8>,
+        host: WindowHost,
+    },
+    /// A fork pin holds the window's extent: the core keeps it `Retiring`,
+    /// reserved and unreachable, until the last pin's release unmaps it.
+    Deferred,
+}
+
 /// A copy of one installed window's geometry, read from the core.
 #[derive(Clone, Copy)]
 struct Stage2Window {
@@ -661,6 +673,14 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the soft op-3 reserve retains its custody through this backend from L6a-2 PR 3 (#4102)"
+    )
+)]
+mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
 /// invariant, and ends the carrier.
@@ -1054,6 +1074,11 @@ impl SoftStage2 {
     fn window_for_range(&self, gpa: u64, len: usize) -> Option<Stage2Window> {
         let end = gpa.checked_add(u64::try_from(len).ok()?)?;
         let view = self.core.installed_at_or_below(gpa)?;
+        // A retired window whose unmap a fork pin defers stays reserved in
+        // the core but is no longer reachable: only a live extent answers.
+        self.core
+            .live_extent_at(view.extent.ipa())
+            .filter(|live| live.extent == view.extent)?;
         let window = Stage2Window {
             start: view.extent.ipa(),
             end: view.extent.end(),
@@ -1092,8 +1117,10 @@ impl SoftStage2 {
 
     /// Install one window in the carrier core: reserve its extent and map it
     /// (the soft backend's map is the record itself, so it completes at
-    /// once). A refusal hands the host backing back, so a failed install
-    /// unmaps it.
+    /// once), then carve one frame extent over the whole window, which is
+    /// what a fork pins (`CarrierCore` pins extents, not mappings; #4102
+    /// L6a-2 part 2b). A refusal hands the host backing back, so a failed
+    /// install unmaps it.
     fn install_window(
         &mut self,
         extent: GpaExtent,
@@ -1113,11 +1140,23 @@ impl SoftStage2 {
                 refused.reason
             ))
         })?;
+        let mapping = ticket.mapping();
         if let Err(refused) = self.core.finish_map(ticket, BackendResult::Done) {
             soft_carrier_broken(format_args!(
                 "soft map ticket refused at once: {:?}",
                 refused.reason
             ));
+        }
+        if let Err(refused) = self.core.carve(extent, ()) {
+            // Nothing is carved inside: unmap the window, and its backing
+            // drops here.
+            drop(self.unmap_mapping(mapping, extent)?);
+            return Err(TrapError::Hypervisor(format!(
+                "soft stage-2 window {:#x}..{:#x} refused its frame extent: {:?}",
+                extent.ipa(),
+                extent.end(),
+                refused.reason
+            )));
         }
         Ok(())
     }
@@ -1215,8 +1254,14 @@ impl SoftStage2 {
         )))
     }
 
-    /// Unmap the window from the core and return its host pointer and owned backing.
-    fn take_window(&mut self, extent: GpaExtent) -> Result<(NonNull<u8>, WindowHost), TrapError> {
+    /// Retire the window at exactly `extent`. Its frame extent retires
+    /// first: an unpinned window leaves the core at once, and its host
+    /// pointer and owned backing come back. A pinned one is
+    /// [`WindowRetirement::Deferred`]: the core keeps its extent `Retiring`,
+    /// so the window stays reserved (no GPA reuse) and keeps its bytes, but
+    /// the stage 2 no longer reaches it; the last pin's release
+    /// ([`Self::release_frame_pin`]) finishes the unmap.
+    fn retire_window(&mut self, extent: GpaExtent) -> Result<WindowRetirement, TrapError> {
         let view = self
             .core
             .installed_at_or_below(extent.ipa())
@@ -1228,29 +1273,58 @@ impl SoftStage2 {
         let host_ptr = NonNull::new(view.host_addr as *mut u8).ok_or_else(|| {
             TrapError::Hypervisor(format!("null soft window host_addr at {:#x}", extent.ipa()))
         })?;
-        let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
-            TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
-        })?;
-        let host = match self.core.finish_unmap(ticket, BackendResult::Done) {
-            Ok(Some(host)) => host,
-            Ok(None) => {
+        let id = self
+            .core
+            .live_extent_at(extent.ipa())
+            .filter(|live| live.extent == extent)
+            .map(|live| live.id)
+            .ok_or_else(|| {
+                TrapError::Hypervisor(format!(
+                    "soft window at {:#x} has no live frame extent",
+                    extent.ipa()
+                ))
+            })?;
+        match self.core.retire_extent(id) {
+            Ok(Retire::Released(_)) => {}
+            Ok(Retire::Deferred) => return Ok(WindowRetirement::Deferred),
+            Err(reason) => {
                 return Err(TrapError::Hypervisor(format!(
-                    "soft window unmap returned no host at {:#x}",
+                    "soft window extent at {:#x} refused its retirement: {reason:?}",
                     extent.ipa()
                 )));
             }
+        }
+        let host = self.unmap_mapping(mapping, extent)?;
+        Ok(WindowRetirement::Unmapped { host_ptr, host })
+    }
+
+    /// Unmap one installed mapping with nothing carved inside, and hand its
+    /// host backing back.
+    fn unmap_mapping(
+        &mut self,
+        mapping: carrick_core::mm::own::MappingId,
+        extent: GpaExtent,
+    ) -> Result<WindowHost, TrapError> {
+        let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
+            TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
+        })?;
+        match self.core.finish_unmap(ticket, BackendResult::Done) {
+            Ok(Some(host)) => Ok(host),
+            Ok(None) => Err(TrapError::Hypervisor(format!(
+                "soft window unmap returned no host at {:#x}",
+                extent.ipa()
+            ))),
             Err(refused) => soft_carrier_broken(format_args!(
                 "soft unmap ticket refused at once: {:?}",
                 refused.reason
             )),
-        };
-        Ok((host_ptr, host))
+        }
     }
 
-    /// Unmap the window from the core, which hands its host backing back to
-    /// drop.
+    /// Retire the window at exactly `extent`; an unpinned window's host
+    /// backing drops here, a pinned one's when its last pin returns.
     fn remove_window(&mut self, extent: GpaExtent) -> Result<(), TrapError> {
-        self.take_window(extent).map(|_| ())
+        self.retire_window(extent).map(drop)
     }
 }
 
@@ -1574,6 +1648,30 @@ impl SoftStage2 {
                 .filter(|ext| ext.end() > gpa && ext.ipa() < end)
                 .collect(),
         };
+        // A window already retired under a fork pin is not reachable and has
+        // nothing left to retire. A pinned live window retires whole or not
+        // at all: its backing cannot be split under the pin, so a partial
+        // cut is refused before anything changes.
+        let mut live = Vec::with_capacity(overlapping.len());
+        for extent in overlapping {
+            let Some(pins) = self
+                .core
+                .live_extent_at(extent.ipa())
+                .filter(|view| view.extent == extent)
+                .map(|view| view.pins)
+            else {
+                continue;
+            };
+            if pins != 0 && (gpa > extent.ipa() || end < extent.end()) {
+                return Err(TrapError::Hypervisor(format!(
+                    "unmap_stage2_range {gpa:#x}..{end:#x} cuts pinned window {:#x}..{:#x}",
+                    extent.ipa(),
+                    extent.end()
+                )));
+            }
+            live.push(extent);
+        }
+        let overlapping = live;
         let host_granule = usize::try_from(self.geometry.host_backing_granule)
             .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
         if !overlapping.is_empty() {
@@ -1613,7 +1711,15 @@ impl SoftStage2 {
             for key in stale_keys {
                 self.page_perms.remove(&key);
             }
-            let (old_ptr, old_host) = self.take_window(extent)?;
+            let WindowRetirement::Unmapped {
+                host_ptr: old_ptr,
+                host: old_host,
+            } = self.retire_window(extent)?
+            else {
+                // Pinned and cut whole (a partial cut was refused above):
+                // nothing survives to reinstall.
+                continue;
+            };
             let default_perms = old_host.default_perms;
             let shared = old_host.shared;
             let access = old_host.access;
@@ -4729,20 +4835,10 @@ where
     type ProcessBuilder = ();
 
     fn publish_user_executable(&self, output: u64, len: u64) -> Result<(), PageTableError> {
-        let mut stage2 = self.stage2.arbiter.borrow_when_released();
-        let size = usize::try_from(len).map_err(|_| PageTableError::BadAddress)?;
-        if stage2.host_ptr(output, size).is_none() {
-            return Err(PageTableError::UnresolvedArena(output));
-        }
-        let end = output.checked_add(len).ok_or(PageTableError::BadAddress)?;
-        let first = output & !(GUEST_PAGE_BYTES - 1);
-        let last = end.saturating_sub(1) & !(GUEST_PAGE_BYTES - 1);
-        let mut frame = first;
-        while frame <= last {
-            let _ = stage2.invalidate_code_frame(FrameGpa::new(frame));
-            frame += GUEST_PAGE_BYTES;
-        }
-        Ok(())
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .publish_user_executable(output, len)
     }
 
     fn carrier_maintenance_root(&self) -> Result<CarrierMaintenanceRoot, TrapError> {
