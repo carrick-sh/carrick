@@ -107,7 +107,10 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
     .unwrap();
     {
         let mut stock = custody.fork_stock.lock();
-        stock.owner.set_carrier(custody.transfer_carrier);
+        stock
+            .owner
+            .set_carrier(custody.transfer_carrier)
+            .expect("an empty stock takes its carrier");
         stock
             .owner
             .install(

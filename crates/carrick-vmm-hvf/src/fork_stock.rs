@@ -626,7 +626,10 @@ pub(crate) mod tests {
             },
             Vec::new(),
         ));
-        stock.owner.set_carrier(custody.transfer_carrier);
+        stock
+            .owner
+            .set_carrier(custody.transfer_carrier)
+            .expect("an empty stock takes its carrier");
         let stock_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
         stock
             .owner
@@ -812,7 +815,10 @@ pub(crate) mod tests {
         }
         {
             let mut stock = custody.fork_stock.lock();
-            stock.owner.set_carrier(NonZeroU64::new(7).unwrap());
+            stock
+                .owner
+                .set_carrier(NonZeroU64::new(7).unwrap())
+                .expect("an empty stock takes its carrier");
             stock
                 .owner
                 .install(
@@ -1014,7 +1020,10 @@ pub(crate) mod tests {
         }
         {
             let mut stock = custody.fork_stock.lock();
-            stock.owner.set_carrier(custody.transfer_carrier);
+            stock
+                .owner
+                .set_carrier(custody.transfer_carrier)
+                .expect("an empty stock takes its carrier");
             stock
                 .owner
                 .install(

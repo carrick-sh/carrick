@@ -280,7 +280,8 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
         "the consuming predecessor receipt must reject duplicates"
     );
 
-    let successor_execution = execution(43, 1, 303, 0x90_0000);
+    // The successor runs the incarnation its owner was admitted under.
+    let successor_execution = incarnation_of(execution(43, 1, 303, 0x90_0000), 9);
     retire(&mut stock, successor_execution).unwrap();
     assert_eq!(reclaim(&mut stock, |_| true, &RefCell::new(Vec::new())), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 2);
@@ -727,6 +728,20 @@ pub(super) fn execution(task: u64, cpu: u32, mm: u64, root: u64) -> GrantExecuti
             mm: MmGeneration::new(NonZeroU64::new(mm).unwrap()),
             root: page(root),
             generation: ContextGeneration::new(NonZeroU64::MIN),
+        },
+    )
+}
+
+/// `exec` running the incarnation `generation` of its MM: a child retires,
+/// lends and reads its custody only under the incarnation its owner was
+/// admitted under.
+pub(super) fn incarnation_of(exec: GrantExecution, generation: u64) -> GrantExecution {
+    GrantExecution::new(
+        exec.cpu,
+        exec.binding,
+        AddressContext {
+            generation: ContextGeneration::new(NonZeroU64::new(generation).unwrap()),
+            ..exec.context
         },
     )
 }
@@ -4234,7 +4249,11 @@ fn a_built_exec_successor_commits_its_linked_tables_and_returns_the_rest() {
         )
         .unwrap();
     assert_eq!(cleared.borrow().len(), 1, "the predecessor's one table");
-    retire(&mut stock, execution(43, 1, 303, pages[0].address().raw())).unwrap();
+    retire(
+        &mut stock,
+        incarnation_of(execution(43, 1, 303, pages[0].address().raw()), 9),
+    )
+    .unwrap();
     let reclaimed = RefCell::new(Vec::new());
     assert_eq!(reclaim(&mut stock, |_| true, &reclaimed), 1);
     assert_eq!(

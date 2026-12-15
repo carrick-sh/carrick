@@ -123,7 +123,10 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
         },
         Vec::new(),
     ));
-    stock.owner.set_carrier(custody.transfer_carrier);
+    stock
+        .owner
+        .set_carrier(custody.transfer_carrier)
+        .expect("an empty stock takes its carrier");
     stock
         .owner
         .install(

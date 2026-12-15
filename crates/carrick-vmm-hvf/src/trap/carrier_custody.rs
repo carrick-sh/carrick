@@ -4138,7 +4138,10 @@ mod carrier_vm_custody_tests {
                 let stock_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE + 0x20_0000;
                 {
                     let mut stock = custody.fork_stock.lock();
-                    stock.owner.set_carrier(custody.transfer_carrier);
+                    stock
+                        .owner
+                        .set_carrier(custody.transfer_carrier)
+                        .expect("an empty stock takes its carrier");
                     stock
                         .owner
                         .install(

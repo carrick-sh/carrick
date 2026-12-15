@@ -298,19 +298,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let key = bound_mm(execution)?;
         let mm = key.mm()?;
         let context = execution.context;
+        let lender = super::ChildIncarnation::of(mm, context)?;
         let row_exact = match (self.children.get(&key), self.roots.get(&key)) {
-            (Some(child), _) => {
-                child.owner.carrier() == self.carrier
-                    && child.owner.mm() == mm
-                    && child.root == context.root
-                    && child.owner.incarnation() == context.generation.raw()
-            }
-            (None, Some((owner, root))) => {
-                owner.carrier() == self.carrier
-                    && owner.mm() == mm
-                    && *root == context.root
-                    && owner.incarnation() == context.generation.raw()
-            }
+            (Some(child), _) => lender.names(self.carrier, child.owner, child.root),
+            (None, Some((owner, root))) => lender.names(self.carrier, *owner, *root),
             (None, None) => true,
         };
         let retiring = self.quarantine.contains_key(&key)

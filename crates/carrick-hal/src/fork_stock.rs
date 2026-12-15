@@ -385,6 +385,9 @@ pub enum ForkStockServiceError {
     /// before anything moves: a broken invariant of the backend, never
     /// contention.
     ForeignCustodySink,
+    /// The stock already holds a loan or a custody, each keyed to the carrier
+    /// it was admitted under: its carrier no longer changes.
+    CustodyHeld,
 }
 
 /// Per-child address-space tag. AArch64 tags every forked root with a
@@ -987,6 +990,46 @@ impl MmKey {
 
     fn mm(self) -> Option<ReservationMm> {
         ReservationMm::new(self.0.get())
+    }
+}
+
+/// One MM's exact live incarnation, as an authenticated execution names it:
+/// the MM, and the root and owner incarnation of the one address context the
+/// execution runs. Only [`ChildIncarnation::of`] builds one, from the MM and
+/// that whole context, and only [`ChildIncarnation::names`] compares one with
+/// a stock row, so every authority keyed on a child or root MM (its retire,
+/// its exec predecessor, its lifecycle loans) refuses a stale incarnation on
+/// a recycled MM and root by construction (#4137 review P0).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ChildIncarnation {
+    key: MmKey,
+    mm: ReservationMm,
+    context: AddressContext<RootGpa>,
+}
+
+impl ChildIncarnation {
+    /// `mm` running `context`.
+    fn of(mm: ReservationMm, context: AddressContext<RootGpa>) -> Option<Self> {
+        Some(Self {
+            key: MmKey::of(mm)?,
+            mm,
+            context,
+        })
+    }
+
+    /// Whether the stock row `owner`, running `root`, is exactly this
+    /// incarnation under `carrier`: the one place a row and an execution's
+    /// incarnation are compared.
+    fn names(
+        self,
+        carrier: NonZeroU64,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> bool {
+        owner.carrier() == carrier
+            && owner.mm() == self.mm
+            && root == self.context.root
+            && owner.incarnation() == self.context.generation.raw()
     }
 }
 
@@ -2123,8 +2166,22 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.carrier
     }
 
-    pub fn set_carrier(&mut self, carrier: NonZeroU64) {
+    /// Bind an empty stock to `carrier`. Every loan and custody the stock
+    /// admits is keyed to its carrier, and the custody sink is admitted
+    /// against it, so a stock that holds a pending loan, a child, an owed
+    /// exec predecessor or a lent lifecycle record refuses
+    /// ([`ForkStockServiceError::CustodyHeld`]) and keeps its carrier: its
+    /// custody never reaches another carrier's sink.
+    pub fn set_carrier(&mut self, carrier: NonZeroU64) -> Result<(), ForkStockServiceError> {
+        if !self.pending.is_empty()
+            || !self.children.is_empty()
+            || !self.exec_predecessors.is_empty()
+            || !self.lent_lifecycles.is_empty()
+        {
+            return Err(ForkStockServiceError::CustodyHeld);
+        }
         self.carrier = carrier;
+        Ok(())
     }
 
     pub fn tags(&self) -> &T {
@@ -3149,11 +3206,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
         let exact_predecessor = match self.children.get(&predecessor_key) {
             Some(child) if !root_predecessor => {
-                child.owner.carrier() == self.carrier
-                    && child.owner.mm() == predecessor_mm
-                    && child.root == execution.context.root
-                    && child.owner.incarnation() == execution.context.generation.raw()
-                    && execution.context.mm.raw().get() == predecessor_mm.raw()
+                execution.context.mm.raw().get() == predecessor_mm.raw()
+                    && ChildIncarnation::of(predecessor_mm, execution.context).is_some_and(
+                        |predecessor| predecessor.names(self.carrier, child.owner, child.root),
+                    )
             }
             None if root_predecessor => {
                 execution.context.mm.raw().get() == predecessor_mm.raw()
@@ -3161,9 +3217,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                         .roots
                         .get(&predecessor_key)
                         .is_none_or(|(owner, root)| {
-                            owner.carrier() == self.carrier
-                                && owner.incarnation() == execution.context.generation.raw()
-                                && *root == execution.context.root
+                            ChildIncarnation::of(predecessor_mm, execution.context).is_some_and(
+                                |predecessor| predecessor.names(self.carrier, *owner, *root),
+                            )
                         })
             }
             _ => false,
@@ -4290,15 +4346,18 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         execution: GrantExecution,
         retire: &mut NativeChildRetire,
     ) -> Result<(), ForkStockServiceError> {
-        let key = ReservationMm::new(execution.binding.mm.raw()).and_then(MmKey::of);
-        let admitted = key.filter(|key| {
-            retire.request_matches(execution.binding, execution.context)
-                && self
-                    .children
-                    .get(key)
-                    .is_some_and(|child| child.root == execution.context.root)
-                && !self.quarantine.contains_key(key)
-        });
+        let incarnation = ReservationMm::new(execution.binding.mm.raw())
+            .and_then(|mm| ChildIncarnation::of(mm, execution.context));
+        let admitted = incarnation
+            .filter(|child| {
+                retire.request_matches(execution.binding, execution.context)
+                    && self
+                        .children
+                        .get(&child.key)
+                        .is_some_and(|row| child.names(self.carrier, row.owner, row.root))
+                    && !self.quarantine.contains_key(&child.key)
+            })
+            .map(|child| child.key);
         let Some(key) = admitted else {
             retire.refuse(ChildRetireRefusal::Stale);
             self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
