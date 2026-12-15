@@ -3710,6 +3710,9 @@ impl std::fmt::Debug for Scheduler {
 #[derive(Clone, Debug)]
 struct ResidencyCandidate {
     executor: ExecutorId,
+    /// The observed residency: a verdict applies only while this exact
+    /// residency is still the executor's (#4142 review P0-4).
+    ticket: preemption::DemandTicket,
     cpu: GuestCpuId,
     start: Instant,
     thread: SchedThreadId,
@@ -4670,24 +4673,52 @@ pub(super) fn recompute_demand_state(
     preemption_lock: &Mutex<PreemptionState>,
     preemption_condvar: &Condvar,
 ) {
-    let demands = queue.snapshot_queued_demands();
-    let candidates = {
-        let preemption = preemption_lock.lock();
-        preemption
+    if let Some(observation) = observe_demand(queue, preemption_lock) {
+        apply_demand(observation, preemption_lock, preemption_condvar);
+    }
+}
+
+/// One recompute's view of demand and its verdicts, applied later under the
+/// preemption lock by [`apply_demand`] unless a newer observation has
+/// already applied (#4142 review P0-4).
+struct DemandObservation {
+    seq: preemption::DemandObservationSeq,
+    actions: Vec<(
+        ExecutorId,
+        preemption::DemandTicket,
+        Option<PreemptionAction>,
+    )>,
+}
+
+/// Observe the run queue's and the zone's demand and decide each running
+/// residency's verdict, outside the preemption lock. The observation's
+/// sequence is taken before any demand is read.
+fn observe_demand(
+    queue: &RunQueueInner,
+    preemption_lock: &Mutex<PreemptionState>,
+) -> Option<DemandObservation> {
+    let (seq, candidates) = {
+        let mut preemption = preemption_lock.lock();
+        let seq = preemption.demand_observed.next();
+        preemption.demand_observed = seq;
+        let candidates = preemption
             .residencies
             .iter()
             .map(|(exec_id, res)| ResidencyCandidate {
                 executor: *exec_id,
+                ticket: res.ticket,
                 cpu: res.cpu,
                 start: res.start,
                 thread: SchedThreadId::new(res.thread.serial.raw()),
                 process: SchedProcessId::new(res.binding.thread.serial.raw()),
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (seq, candidates)
     };
+    let demands = queue.snapshot_queued_demands();
 
     if candidates.is_empty() {
-        return;
+        return None;
     }
 
     // Sort candidates by residency start (oldest residency first)
@@ -4750,18 +4781,39 @@ pub(super) fn recompute_demand_state(
                 eligible_queued,
             };
             let action = queue.policy.on_contention(&contention_ctx);
-            actions.push((candidate.executor, Some(action)));
+            actions.push((candidate.executor, candidate.ticket, Some(action)));
         } else {
-            actions.push((candidate.executor, None));
+            actions.push((candidate.executor, candidate.ticket, None));
         }
     }
+    Some(DemandObservation { seq, actions })
+}
 
-    // Apply under preemption lock
+/// Apply one observation's verdicts under the preemption lock. A stale
+/// observation (a newer one already applied) applies nothing, and a verdict
+/// for a residency the executor no longer runs is skipped: neither may
+/// cancel or arm a deadline a newer observation decided.
+fn apply_demand(
+    observation: DemandObservation,
+    preemption_lock: &Mutex<PreemptionState>,
+    preemption_condvar: &Condvar,
+) {
     let mut preemption = preemption_lock.lock();
+    if preemption.demand_applied > observation.seq {
+        return;
+    }
+    preemption.demand_applied = observation.seq;
     let mut notify = false;
     let now = preemption.clock.now();
 
-    for (executor, maybe_action) in actions {
+    for (executor, ticket, maybe_action) in observation.actions {
+        if preemption
+            .residencies
+            .get(&executor)
+            .is_none_or(|residency| residency.ticket != ticket)
+        {
+            continue;
+        }
         match maybe_action {
             None => {
                 // No demand for this executor: cancel unclaimed deadline
@@ -11593,6 +11645,187 @@ mod tests {
                 scheduler.has_deadline(executor.id()),
                 "a direct host placement on the leader's running slot is demand on its CPU"
             );
+            drop(running);
+            scheduler.close();
+        }
+
+        /// #4142 review P0-5: the shared handback publisher keeps each
+        /// carrier's native-deadline edge. HVF's driver
+        /// (`CarrierDeadlineNotice::WhileSchedulerLive`) is notified only
+        /// while its scheduler is live and never pokes executor control; the
+        /// soft A64 seat's driver (`AndPokeExecutors`) is notified even with
+        /// no live scheduler, and a live scheduler's executor control is
+        /// poked so the seat's executor applies the moved deadline. Every
+        /// other event leaves both untouched.
+        #[test]
+        fn handback_publisher_keeps_each_carriers_native_deadline_edge() {
+            use crate::el1_zone::{
+                CarrierDeadlineNotice, HandbackEvent, carrier_handback_publisher,
+            };
+            use std::sync::atomic::AtomicUsize;
+            let counter = || {
+                let count = Arc::new(AtomicUsize::new(0));
+                let notify: Arc<dyn Fn() + Send + Sync> = {
+                    let count = Arc::clone(&count);
+                    Arc::new(move || {
+                        count.fetch_add(1, Ordering::AcqRel);
+                    })
+                };
+                (count, notify)
+            };
+            let (kernel, _root) = bootstrap(14_145);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let epoch = |scheduler: &Scheduler| scheduler.scheduler_summary().control_epoch;
+
+            // HVF: notified while live, never a poke.
+            let (hvf, notify) = counter();
+            let publisher = carrier_handback_publisher(
+                Arc::downgrade(&scheduler),
+                Some(CarrierDeadlineNotice::WhileSchedulerLive(notify)),
+                None,
+            );
+            let before = epoch(&scheduler);
+            publisher(HandbackEvent::NativeDeadlineChanged);
+            assert_eq!(
+                hvf.load(Ordering::Acquire),
+                1,
+                "a live HVF driver is notified"
+            );
+            assert_eq!(
+                epoch(&scheduler),
+                before,
+                "HVF never pokes executor control"
+            );
+            publisher(HandbackEvent::ZoneDemandChanged);
+            assert_eq!(
+                hvf.load(Ordering::Acquire),
+                1,
+                "only a moved deadline notifies"
+            );
+
+            // Soft A64: notified and poked while live.
+            let (soft, notify) = counter();
+            let publisher = carrier_handback_publisher(
+                Arc::downgrade(&scheduler),
+                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                None,
+            );
+            let before = epoch(&scheduler);
+            publisher(HandbackEvent::NativeDeadlineChanged);
+            assert_eq!(
+                soft.load(Ordering::Acquire),
+                1,
+                "the soft seat's driver is notified"
+            );
+            assert_eq!(
+                epoch(&scheduler),
+                before + 1,
+                "the soft seat's executor control is poked once"
+            );
+
+            // Soft A64 with no scheduler registered: still notified.
+            let (unbound, notify) = counter();
+            let publisher = carrier_handback_publisher(
+                std::sync::Weak::new(),
+                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                None,
+            );
+            publisher(HandbackEvent::NativeDeadlineChanged);
+            assert_eq!(
+                unbound.load(Ordering::Acquire),
+                1,
+                "a soft seat with no scheduler still reaches its driver"
+            );
+
+            // HVF after its scheduler retired: never notified.
+            let (retired, notify) = counter();
+            let publisher = carrier_handback_publisher(
+                Arc::downgrade(&scheduler),
+                Some(CarrierDeadlineNotice::WhileSchedulerLive(notify)),
+                None,
+            );
+            scheduler.close();
+            drop(scheduler);
+            publisher(HandbackEvent::NativeDeadlineChanged);
+            assert_eq!(
+                retired.load(Ordering::Acquire),
+                0,
+                "a retired scheduler's HVF driver is never notified"
+            );
+        }
+
+        /// #4142 review P0-4: a demand observation that read no demand, and
+        /// applies only after a newer observation armed the leader's
+        /// deadline for a zone-queued member, must not cancel that deadline.
+        /// The interleaving is driven through the production observe and
+        /// apply halves of `recompute_demand_state`.
+        #[test]
+        fn a_stale_demand_observation_never_erases_a_newer_deadline() {
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+            zone.publish_slot(slot, 0, Some(0), 0, &carrick_sched_core::OwedPasses::new());
+            let (kernel, root) = bootstrap(14_146);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            let peer = sibling(&kernel, &root, 14_147);
+            peer.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 46);
+            publish(&peer, 47);
+            let control = peer.thread().control_slot();
+            // SAFETY: this exact live control is mapped directly in the host
+            // fixture.
+            unsafe {
+                control.publish_affinity_aliases(carrick_guest_arch::GuestVa::new(
+                    core::ptr::from_ref(control).expose_provenance() as u64,
+                ));
+            }
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+
+            crate::el1_zone::with_test_zone(zone, || {
+                // A recompute observes no demand and pauses before applying.
+                let stale = crate::kernel::scheduler::observe_demand(
+                    &scheduler.queue.inner,
+                    &scheduler.preemption,
+                )
+                .expect("a running residency");
+                // The member is queued on the leader's slot; its placement's
+                // recompute arms the leader's deadline.
+                scheduler.make_runnable(peer.thread().key()).unwrap();
+                assert_eq!(zone.slot(slot).queued(), 1);
+                assert!(
+                    scheduler.has_deadline(executor.id()),
+                    "the newer observation armed the deadline"
+                );
+                // The stale observation resumes: it must not cancel it.
+                crate::kernel::scheduler::apply_demand(
+                    stale,
+                    &scheduler.preemption,
+                    &scheduler.preemption_condvar,
+                );
+                assert!(
+                    scheduler.has_deadline(executor.id()),
+                    "a stale no-demand observation erased a newer deadline"
+                );
+            });
             drop(running);
             scheduler.close();
         }
