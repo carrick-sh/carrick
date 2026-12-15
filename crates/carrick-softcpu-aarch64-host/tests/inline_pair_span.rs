@@ -1679,7 +1679,7 @@ fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_p
             &mut memory,
             &mut runner,
             BlockLimits::default(),
-            ITERS * 4,
+            ITERS * 16,
             Controls {
                 control: &control,
                 tenure: &mut tenure,
@@ -2108,8 +2108,13 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
         }
         let table = |next: u64| next | 0b11;
-        // EL0 + EL1 RWX Normal WB (AttrIndx 0 = 0xff, AP = 0b01 ALL_RW).
-        let leaf_all = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (0b01 << 6) | 0b11;
+        // ARMv8 D5.4.4: EL0-writable pages (AP = 0b01) are implicitly PXN at EL1.
+        // Map EL1 vector/SMC pages as EL1 RWX (AP = 0b00), shared EL0+EL1 code
+        // as RO-exec (AP = 0b11, executable at both EL0 and EL1), and PAGE1_VA
+        // data as EL0+EL1 RW (AP = 0b01).
+        let leaf_el1_rwx = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let leaf_all_rx = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (0b11 << 6) | 0b11;
+        let leaf_all_rw = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (0b01 << 6) | 0b11;
         put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
         put(
             &mut memory,
@@ -2122,18 +2127,14 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             &table(TABLES + 3 * PAGE).to_le_bytes(),
         );
         let l3 = TABLES + 3 * PAGE;
-        for (va, pa) in [
-            (CODE, CODE),
-            (VBAR, VBAR),
-            (PAGE1_VA, PAGE1_PA),
-            (SMC_VA, SMC_VA),
-            (SMC2_VA, SMC2_VA),
+        for (va, desc) in [
+            (CODE, leaf_all_rx(CODE)),
+            (VBAR, leaf_el1_rwx(VBAR)),
+            (PAGE1_VA, leaf_all_rw(PAGE1_PA)),
+            (SMC_VA, leaf_el1_rwx(SMC_VA)),
+            (SMC2_VA, leaf_el1_rwx(SMC2_VA)),
         ] {
-            put(
-                &mut memory,
-                l3 + 8 * (va / PAGE),
-                &leaf_all(pa).to_le_bytes(),
-            );
+            put(&mut memory, l3 + 8 * (va / PAGE), &desc.to_le_bytes());
         }
         put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
         put(&mut memory, VBAR + 0x400, &HVC_VECTOR.to_le_bytes());
@@ -2152,24 +2153,28 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         ),
     ] {
         let mut memory = make_mem();
-        // Loop:
-        //   0: msr nzcv, x10
-        //   1: dc zva, x3
-        //   2: mrs x11, nzcv
-        //   3: subs x12, x12, #1
-        //   4: b.ne -4
-        //   5: svc #0 (EL0) or hvc #2 (EL1)
+        // Pre-warm PAGE1_VA into INLINE_WRITE_TLB at offset +0x00 so every
+        // DC ZVA iteration targeting [0x80..0xc0) executes inline (ensuring a
+        // cold handler::dc_zva call cannot mask a broken inline zero length).
+        //   0: str  x7, [x0]
+        //   1: msr  nzcv, x10
+        //   2: dc   zva, x3
+        //   3: mrs  x11, nzcv
+        //   4: subs x12, x12, #1
+        //   5: b.ne -4
+        //   6: svc #0 (EL0) or hvc #2 (EL1)
         let stop_word = if el == ExceptionLevel::El0 {
             0xd400_0001 // svc #0 -> traps to VBAR+0x400 (hvc #3)
         } else {
             HVC_DONE
         };
         let words = [
+            STR_X7_X0,   // str x7, [x0] (warms PAGE1_VA at +0x00)
             0xd51b_420a, // msr nzcv, x10
             DC_ZVA_X3,   // dc zva, x3
             0xd53b_420b, // mrs x11, nzcv
             0xf100_058c, // subs x12, x12, #1
-            b_ne(-4),    // b.ne loop
+            b_ne(-4),    // b.ne loop (to msr nzcv, x10)
             stop_word,
         ];
         for (idx, w) in words.into_iter().enumerate() {
@@ -2190,6 +2195,8 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         cpu.el1.sctlr = Sctlr((SCTLR_EL1_BOOTSTRAP & !(1 << 1)) | sctlr_extra);
         // Unaligned Xt = PAGE1_VA + 0x80 + 0x27 -> must zero [0x80..0xc0) (64 bytes).
         let unaligned_xt = PAGE1_VA + 0x80 + 0x27;
+        set_x(&mut cpu, 0, PAGE1_VA);
+        set_x(&mut cpu, 7, PRIMER);
         set_x(&mut cpu, 3, unaligned_xt);
         set_x(&mut cpu, 10, TEST_NZCV);
         set_x(&mut cpu, 12, ITERS);
@@ -2205,7 +2212,7 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             &mut memory,
             &mut runner,
             BlockLimits::default(),
-            ITERS * 4,
+            ITERS * 8,
             Controls {
                 control: &control,
                 tenure: &mut tenure,
@@ -2220,7 +2227,7 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             );
             assert_eq!(cpu.el1.esr.0 >> 26, 0x15, "{label}: expected SVC #0 exit");
         } else {
-            assert_eq!(provider_exit(&report), (CODE + 20, 2), "{label}: {report}");
+            assert_eq!(provider_exit(&report), (CODE + 24, 2), "{label}: {report}");
         }
         assert_eq!(x(&cpu, 12), 0, "{label}: loop count");
         assert_eq!(x(&cpu, 3), unaligned_xt, "{label}: Xt must be preserved");
@@ -2284,11 +2291,17 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
     // --- Part B: EL0 DZP=1 (DZE=0) traps EC=0x18 even after EL1 or EL0(DZE=1) warmed write TLB ---
     {
         let mut memory = make_mem();
-        // Run 1: EL0 with DZE=1 runs `dc zva, x3` at CODE+0 (warming EL0 INLINE_WRITE_TLB
-        // and caching the inline-DC-ZVA block for CODE+0!), then `svc #0`.
-        // Run 2: clear DZE=0 and re-enter CODE+0 at EL0 with refilled PAGE1_PA;
-        // BlockKey / chain identity MUST NOT reuse the DZE=1 block, and MUST trap EC=0x18!
-        for (idx, w) in [DC_ZVA_X3, 0xd400_0001u32].into_iter().enumerate() {
+        // Run 1: EL0 with DZE=1 runs `str x7, [x0]; dc zva, x3` at CODE+0
+        // (warming EL0 INLINE_WRITE_TLB and caching the inline-DC-ZVA block!),
+        // then `svc #0`.
+        // Run 2: clear DZE=0 and re-enter CODE+0 at EL0 with refilled [0x80..0xc0);
+        // `str x7, [x0]` warms EL0's INLINE_WRITE_TLB within the SAME run, then
+        // `dc zva, x3` MUST NOT reuse the DZE=1 block or hit INLINE_WRITE_TLB,
+        // and MUST trap EC=0x18 without zeroing [0x80..0xc0)!
+        for (idx, w) in [STR_X7_X0, DC_ZVA_X3, 0xd400_0001u32]
+            .into_iter()
+            .enumerate()
+        {
             put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
         }
         let mut cpu = CpuState::default();
@@ -2300,7 +2313,9 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
         cpu.named.ttbr0 = SystemValue(TABLES);
         cpu.el1.sctlr = Sctlr((SCTLR_EL1_BOOTSTRAP & !(1 << 1)) | (1 << 14)); // DZE=1
-        set_x(&mut cpu, 3, PAGE1_VA + 0x27);
+        set_x(&mut cpu, 0, PAGE1_VA);
+        set_x(&mut cpu, 7, PRIMER);
+        set_x(&mut cpu, 3, PAGE1_VA + 0x80 + 0x27);
 
         let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
         let mut cache = DispatchCache::default();
@@ -2326,10 +2341,10 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             0x15,
             "first run with DZE=1 must reach SVC"
         );
-        assert_eq!(page_bytes(&memory, PAGE1_PA, 0, 64), vec![0u8; 64]);
+        assert_eq!(page_bytes(&memory, PAGE1_PA, 0x80, 64), vec![0u8; 64]);
 
-        // Refill PAGE1_PA, clear SCTLR_EL1.DZE, and re-run the EXACT SAME PC at EL0.
-        put(&mut memory, PAGE1_PA, &[FILL_ZVA; 64]);
+        // Refill [0x80..0xc0), clear SCTLR_EL1.DZE, and re-run the EXACT SAME PC at EL0.
+        put(&mut memory, PAGE1_PA + 0x80, &[FILL_ZVA; 64]);
         cpu.pstate.el = ExceptionLevel::El0;
         cpu.pstate.sp = StackSelect::El0;
         cpu.pc = ProgramCounter(CODE);
@@ -2352,9 +2367,9 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
             cpu.el1.esr.0, 0x6212_dc68,
             "EL0 DC ZVA with DZE=0 must trap with EC=0x18 SYS64 ISS"
         );
-        assert_eq!(cpu.el1.elr.0, CODE);
+        assert_eq!(cpu.el1.elr.0, CODE + 4);
         assert_eq!(
-            page_bytes(&memory, PAGE1_PA, 0, 64),
+            page_bytes(&memory, PAGE1_PA, 0x80, 64),
             vec![FILL_ZVA; 64],
             "trapped EL0 DC ZVA must leave RAM untouched"
         );
