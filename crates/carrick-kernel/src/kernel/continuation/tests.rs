@@ -10176,3 +10176,285 @@ fn fault_owner_resume_after_exec_cancels_once_without_syscall_completion() {
     assert_eq!(result.restart(), RestartDecision::NoRestart);
     assert!(result.reserved_signal().is_none());
 }
+
+#[test]
+fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_variants() {
+    let (_kernel, context) = bootstrap(15_813);
+    let generation = publish(&context, 0x1813);
+    let tid = ThreadId::synthetic_for_tests(15_813);
+
+    // Every blocking DispatchOutcome family (all 16 DISPATCH_FAMILIES plus
+    // WaitOnPtraceStopSettle = all 17 blocking DispatchOutcome variants).
+    for family in DISPATCH_FAMILIES {
+        let outcome = outcome_for(family, tid, &context);
+        assert!(
+            is_blocking_dispatch_outcome(&outcome),
+            "{family:?} must satisfy is_blocking_dispatch_outcome"
+        );
+        let BlockingDispatchSplit::Blocking(blocking) = split_blocking_dispatch_outcome(outcome)
+        else {
+            panic!("{family:?} must split into BlockingDispatchSplit::Blocking");
+        };
+        assert!(is_blocking_dispatch_outcome(blocking.as_outcome()));
+        let continuation =
+            BlockedContinuation::from_blocking_outcome(blocking, capture(&context, generation))
+                .unwrap_or_else(|error| {
+                    panic!("{family:?} must construct a BlockedContinuation: {error}")
+                });
+        assert_eq!(continuation.family(), family);
+    }
+
+    let ptrace_outcome = DispatchOutcome::WaitOnPtraceStopSettle {
+        tracee: context.task().key(),
+        precheck: crate::kernel::objects::PtraceSettlePrecheck::for_test(0),
+    };
+    assert!(is_blocking_dispatch_outcome(&ptrace_outcome));
+    let BlockingDispatchSplit::Blocking(ptrace_blocking) =
+        split_blocking_dispatch_outcome(ptrace_outcome)
+    else {
+        panic!("WaitOnPtraceStopSettle must split into BlockingDispatchSplit::Blocking");
+    };
+    let ptrace_continuation =
+        BlockedContinuation::from_blocking_outcome(ptrace_blocking, capture(&context, generation))
+            .expect("WaitOnPtraceStopSettle builds continuation");
+    assert_eq!(
+        ptrace_continuation.family(),
+        ContinuationFamily::PtraceStopSettle
+    );
+
+    #[derive(Debug)]
+    struct ReadyPhysicalWait;
+    impl carrick_guest_mem::PhysicalMemoryWait for ReadyPhysicalWait {
+        fn is_ready(&self) -> bool {
+            true
+        }
+        fn enroll(
+            &self,
+            _: Arc<dyn Fn() + Send + Sync>,
+        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+            (Box::new(()), true)
+        }
+    }
+
+    // SAFETY: synthetic non-zero owner handle for unit testing non-blocking
+    // classification of `DispatchOutcome::OwnerMemoryWait`.
+    let owner_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            std::num::NonZeroU64::new(1).unwrap(),
+            carrick_el1_abi::ReservationMm::new(2).unwrap(),
+            std::num::NonZeroU64::new(3).unwrap(),
+        )
+    };
+
+    // Non-blocking DispatchOutcome variants must classify as NonBlocking,
+    // preserve full payloads through into_outcome, and be refused by
+    // BlockedContinuation::from_dispatch_outcome with NonBlockingOutcome.
+    let mut non_blocking_outcomes = vec![
+        DispatchOutcome::Returned {
+            value: -0x7fff_0000_0000_000d_i64,
+        },
+        DispatchOutcome::SchedulerYield,
+        DispatchOutcome::Errno {
+            errno: carrick_abi::LINUX_EINTR,
+        },
+        DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
+        DispatchOutcome::OwnerMemoryWait {
+            wait: carrick_el1_abi::PortalOwnerWait::host_readiness(
+                owner_handle,
+                0x8000_0000_0000_0007,
+            ),
+            committed: 0x0001_0000_0000_0003,
+        },
+        DispatchOutcome::OwnerMemorySupply {
+            request: carrick_guest_mem::MemorySupplyRequest::Grant(
+                carrick_el1_abi::PortalGrantWindow::decode([
+                    1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
+                ])
+                .unwrap(),
+            ),
+            committed: 12,
+        },
+        DispatchOutcome::OwnerPhysicalWait {
+            wait: carrick_guest_mem::OwnedMemoryWait(Arc::new(ReadyPhysicalWait)),
+            committed: 5,
+        },
+        DispatchOutcome::Exit { code: 42 },
+        DispatchOutcome::SignalDeath { signum: 15 },
+        DispatchOutcome::Fork {
+            flags: 0,
+            pidfd_out: None,
+            clone_parent: false,
+            parent_tid_addr: None,
+            child_tid_addr: None,
+            exit_signal: 17,
+            child_stack: 0,
+            vfork: None,
+        },
+        DispatchOutcome::Execve {
+            path: "/bin/true".to_owned(),
+            argv: vec![b"/bin/true".to_vec()],
+            env: Vec::new(),
+        },
+        DispatchOutcome::SetMemoryModel { tso: true },
+        DispatchOutcome::SigReturn,
+        DispatchOutcome::CloneThread {
+            stack: 0x8000_0000_0000_2000,
+            tls: Some(0x8000_0000_0000_3000),
+            flags: 0,
+            parent_tid_addr: 0,
+            child_tid_addr: 0,
+            clear_child_tid_addr: 0,
+        },
+        DispatchOutcome::ThreadExit { code: 9 },
+        DispatchOutcome::SignalThread {
+            tid,
+            signum: 10,
+            kernel_target: None,
+        },
+        DispatchOutcome::ZoneFutexWoken {
+            value: 3,
+            woken: Vec::new(),
+        },
+        DispatchOutcome::SharedFutexWake {
+            target: SharedFutexTarget {
+                location: SharedFutexLocation::Direct {
+                    word: HostVa::new(0x6000),
+                    waiter_key: 61,
+                },
+                waiter_key: 61,
+            },
+            count: 2,
+        },
+        DispatchOutcome::SharedFutexRequeue {
+            from: SharedFutexTarget {
+                location: SharedFutexLocation::Direct {
+                    word: HostVa::new(0x6000),
+                    waiter_key: 61,
+                },
+                waiter_key: 61,
+            },
+            to: SharedFutexTarget {
+                location: SharedFutexLocation::Direct {
+                    word: HostVa::new(0x7000),
+                    waiter_key: 71,
+                },
+                waiter_key: 71,
+            },
+            wake: 1,
+            requeue: 2,
+        },
+    ];
+
+    // Also include a real production MapHostAlias outcome from SyscallDispatcher.
+    let mut dispatcher = SyscallDispatcher::new();
+    let reporter = crate::compat::CompatReporter::default();
+    let mut mem = crate::dispatch::LinearMemory::new(0x1000, vec![0u8; 0x1000]);
+    let alias_va: u64 = 0x0000_0100_0000_0000;
+    let alias_outcome = dispatcher
+        .dispatch(
+            &context,
+            SyscallRequest::new(
+                carrick_abi::syscall::lookup_aarch64_by_name("mmap")
+                    .unwrap()
+                    .number,
+                crate::compat::SyscallArgs::new([
+                    alias_va,
+                    0x4000,
+                    carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                    carrick_abi::LINUX_MAP_PRIVATE
+                        | carrick_abi::LINUX_MAP_ANONYMOUS
+                        | carrick_abi::LINUX_MAP_FIXED,
+                    u64::MAX,
+                    0,
+                ]),
+            ),
+            &mut mem,
+            &reporter,
+        )
+        .expect("high-VA mmap produces MapHostAlias");
+    assert!(
+        matches!(alias_outcome, DispatchOutcome::MapHostAlias { va, .. } if va.raw() == alias_va),
+        "expected production MapHostAlias, got {alias_outcome:?}"
+    );
+    non_blocking_outcomes.push(alias_outcome);
+
+    for outcome in non_blocking_outcomes {
+        assert!(
+            !is_blocking_dispatch_outcome(&outcome),
+            "{outcome:?} must not satisfy is_blocking_dispatch_outcome"
+        );
+        let expected_debug = format!("{outcome:?}");
+        let BlockingDispatchSplit::NonBlocking(non_blocking) =
+            split_blocking_dispatch_outcome(outcome)
+        else {
+            panic!("{expected_debug} must split into BlockingDispatchSplit::NonBlocking");
+        };
+        assert!(!is_blocking_dispatch_outcome(non_blocking.as_outcome()));
+        assert_eq!(format!("{:?}", non_blocking.as_outcome()), expected_debug);
+        let recovered = non_blocking.into_outcome();
+        assert_eq!(format!("{recovered:?}"), expected_debug);
+        assert_eq!(
+            BlockedContinuation::from_dispatch_outcome(recovered, capture(&context, generation))
+                .expect_err("non-blocking outcome must be refused by from_dispatch_outcome"),
+            ContinuationBuildError::NonBlockingOutcome
+        );
+    }
+}
+
+#[test]
+fn blocking_dispatch_split_handles_production_nanosleep_and_getpid_on_canonical_dispatch() {
+    let (_kernel, context) = bootstrap(15_814);
+    let generation = publish(&context, 0x1814);
+    let mut dispatcher = SyscallDispatcher::new();
+    let reporter = crate::compat::CompatReporter::default();
+    // Guest timespec { tv_sec = 0, tv_nsec = 5_000_000 } at 0x2000.
+    let mut bytes = vec![0u8; 0x1000];
+    bytes[0..8].copy_from_slice(&0_i64.to_ne_bytes());
+    bytes[8..16].copy_from_slice(&5_000_000_i64.to_ne_bytes());
+    let mut mem = crate::dispatch::LinearMemory::new(0x2000, bytes);
+
+    let sleep_outcome = dispatcher
+        .dispatch(
+            &context,
+            SyscallRequest::new(
+                carrick_abi::syscall::lookup_aarch64_by_name("nanosleep")
+                    .unwrap()
+                    .number,
+                crate::compat::SyscallArgs::new([0x2000, 0, 0, 0, 0, 0]),
+            ),
+            &mut mem,
+            &reporter,
+        )
+        .expect("nanosleep dispatches");
+    let BlockingDispatchSplit::Blocking(blocking) = split_blocking_dispatch_outcome(sleep_outcome)
+    else {
+        panic!("production nanosleep must split into BlockingDispatchSplit::Blocking");
+    };
+    let continuation =
+        BlockedContinuation::from_blocking_outcome(blocking, capture(&context, generation))
+            .expect("blocking nanosleep builds Sleep continuation");
+    assert_eq!(continuation.family(), ContinuationFamily::WaitOnSleep);
+
+    let getpid_outcome = dispatcher
+        .dispatch(
+            &context,
+            SyscallRequest::new(
+                carrick_abi::syscall::lookup_aarch64_by_name("getpid")
+                    .unwrap()
+                    .number,
+                crate::compat::SyscallArgs::new([0; 6]),
+            ),
+            &mut mem,
+            &reporter,
+        )
+        .expect("getpid dispatches");
+    let BlockingDispatchSplit::NonBlocking(non_blocking) =
+        split_blocking_dispatch_outcome(getpid_outcome)
+    else {
+        panic!("production getpid must split into BlockingDispatchSplit::NonBlocking");
+    };
+    assert_eq!(
+        non_blocking.into_outcome(),
+        DispatchOutcome::Returned { value: 15_814 }
+    );
+}
