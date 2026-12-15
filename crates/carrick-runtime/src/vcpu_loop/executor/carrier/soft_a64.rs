@@ -1654,6 +1654,41 @@ impl SoftA64ExitService {
     /// the binding kept, and the wait's ending is its return value (or, for
     /// IPC custody, the shared [`crate::vcpu_loop::zone::resume_ipc_operation`]
     /// + [`crate::vcpu_loop::zone::drive_ipc_route`] path used by HVF).
+    /// Tally a plain zone wait this seat resumes, by its record's handback,
+    /// for the stall report (#4099): a `Resumed` handback applies no value,
+    /// so its saved pc, x8 and x0 are kept too.
+    fn tally_zone_wait_resume(
+        &self,
+        zone: &carrick_el1_abi::ZoneTables,
+        record: carrick_el1_abi::RecordRef,
+    ) -> Result<(), TrapError> {
+        let Some(parked) = zone.live(record) else {
+            return Ok(());
+        };
+        if parked.holds_custody() {
+            return Ok(());
+        }
+        let Some(handback) = parked.handback() else {
+            return Ok(());
+        };
+        // SAFETY: `zone.live(record)` authenticated this executor's host
+        // ownership of the record; this read-only copy of its saved
+        // registers races no other owner.
+        let ctx = unsafe { parked.ctx_mut() };
+        let words = [
+            u64::from(record.id.raw()),
+            ctx.native.pc,
+            ctx.native.x[8],
+            ctx.native.x[0],
+        ];
+        self.report(|tally| {
+            *tally.zone_wait_resumes.entry(handback as u32).or_default() += 1;
+            if handback == carrick_el1_abi::Handback::Resumed {
+                tally.last_unvalued_resume = Some(words);
+            }
+        })
+    }
+
     fn resume_zone_wait<X: PoolExecutor>(
         &mut self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1674,6 +1709,7 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
+        self.tally_zone_wait_resume(zone, record)?;
         let ending =
             super::aarch64::zone_wait_ending(zone, record, super::aarch64::ZoneWaitResume::Active)
                 .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?;
@@ -3731,7 +3767,10 @@ fn drive_root_pool<X: PoolExecutor>(
             match completed.recv_timeout(STALL_REPORT_AFTER) {
                 Ok(settled) => break Ok(settled),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = std::fs::write(path, stalled(&scheduler, &root_thread, &directory));
+                    let _ = std::fs::write(
+                        path,
+                        stalled(&scheduler, &root_thread, &directory, &shared.2),
+                    );
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     break Err("receiving on a closed channel".to_owned());
@@ -3842,6 +3881,7 @@ fn stalled(
     scheduler: &Scheduler,
     root: &carrick_kernel::kernel::Thread,
     directory: &TaskBindingDirectory<SoftA64TaskBinding>,
+    report: &super::CarrierRunReport<SoftRunTally>,
 ) -> String {
     use carrick_el1_abi::Lifecycle as _;
     let bindings: Vec<_> = directory
@@ -3856,8 +3896,16 @@ fn stalled(
     let pool: Vec<_> = (0..lifecycle.entry_count())
         .map(|index| lifecycle.state(index))
         .collect();
+    // Never block the report on a stuck executor holding the tally.
+    let resumes = match report.tally.try_lock() {
+        Ok(tally) => format!(
+            "{:?}, {:#x?}",
+            tally.zone_wait_resumes, tally.last_unvalued_resume
+        ),
+        Err(_) => "busy".to_owned(),
+    };
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nzone-wait resumes (handback, count), last unvalued (record, pc, x8, x0): {}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
@@ -3865,6 +3913,7 @@ fn stalled(
         root.execution_diagnostic(),
         root.control_slot().zone_record(),
         root_read_wait_evidence(root),
+        resumes,
         scheduler
             .kernel()
             .degraded_snapshot(std::time::Instant::now() + std::time::Duration::from_millis(200)),
