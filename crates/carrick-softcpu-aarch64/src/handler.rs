@@ -153,18 +153,46 @@ pub trait GuestMemory {
 /// Guest-memory view active for one rank-2 exclusive dispatch run `'run`
 /// entered through [`GuestMemory::enter_inline_run`].
 ///
-/// Because `'run` is universally quantified (`for<'run>`), any
+/// Deliberately does **not** extend [`GuestMemory`] and exposes **no**
+/// `mark_code_page`, unmap, permission-downgrade, or drop operations. Because
+/// `'run` is universally quantified (`for<'run>`) and nothing reachable through
+/// `InlineRunMemory<'run>` can unmap a frame, downgrade stage-2 permissions,
+/// or transition a writable non-code frame into a code-tracked frame, every
 /// [`carrick_softmmu::InlineRamPage<'run>`] returned by
-/// [`Self::inline_ram_page_for_run`] can populate an `InlineReadLease<'_, 'run>`
-/// or `InlineWriteLease<'_, 'run>` for the duration of the run, yet cannot
-/// escape the closure, outlive the provider, or be replayed across runs.
-pub trait InlineRunMemory<'run>: GuestMemory {
+/// [`Self::inline_ram_page_for_run`] remains valid for the entire run `'run`
+/// and can never escape the closure or outlive a code-page transition.
+pub trait InlineRunMemory<'run> {
+    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
+    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
+
+    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.read(address, bytes)
+    }
+
+    fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
+        None
+    }
+
+    fn code_generation(&self, _frame: FrameGpa) -> Option<CodeGeneration> {
+        None
+    }
+
+    fn invalidate_code_frame(&mut self, _frame: FrameGpa) -> Result<bool, MemoryFault> {
+        Ok(false)
+    }
+
+    fn stage1_is_local(&self) -> bool {
+        false
+    }
+
+    fn record_stage1_walk(&mut self) {}
+
     /// Resolve one 4 KiB RAM frame into a pinned loan valid for the entire
     /// rank-2 run `'run`, or `None` when stage-2 lacks the requested
     /// permission, the frame is code-tracked on a write request, or the
     /// provider does not pin RAM across runs.
     fn inline_ram_page_for_run(
-        &mut self,
+        &self,
         _frame: FrameGpa,
         _writable: bool,
     ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
@@ -174,7 +202,7 @@ pub trait InlineRunMemory<'run>: GuestMemory {
 
 pub(crate) struct UnpinnedRunView<'a, M: ?Sized>(pub(crate) &'a mut M);
 
-impl<M: GuestMemory + ?Sized> GuestMemory for UnpinnedRunView<'_, M> {
+impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.0.read(address, bytes)
     }
@@ -185,14 +213,6 @@ impl<M: GuestMemory + ?Sized> GuestMemory for UnpinnedRunView<'_, M> {
 
     fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.0.fetch(address, bytes)
-    }
-
-    fn inline_ram_page(
-        &self,
-        frame: FrameGpa,
-        writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
-        self.0.inline_ram_page(frame, writable)
     }
 
     fn code_cache_domain(&self) -> Option<carrick_softmmu::ExtentTableId> {
@@ -207,10 +227,6 @@ impl<M: GuestMemory + ?Sized> GuestMemory for UnpinnedRunView<'_, M> {
         self.0.invalidate_code_frame(frame)
     }
 
-    fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-        self.0.mark_code_page(frame)
-    }
-
     fn stage1_is_local(&self) -> bool {
         self.0.stage1_is_local()
     }
@@ -219,8 +235,6 @@ impl<M: GuestMemory + ?Sized> GuestMemory for UnpinnedRunView<'_, M> {
         self.0.record_stage1_walk();
     }
 }
-
-impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {}
 
 /// The virtual per-CPU exclusive monitor (D1.7 local monitor): a host
 /// reservation never survives a handler, so the monitor is ours.

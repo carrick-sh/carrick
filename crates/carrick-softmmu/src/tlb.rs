@@ -479,7 +479,12 @@ impl InlineReadTlbStorage {
     }
 
     #[must_use]
-    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+    pub fn entry_is_valid(&self, index: usize) -> bool {
+        self.0.entry(index).is_valid()
+    }
+
+    #[must_use]
+    pub(crate) fn entry(&self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
     }
 
@@ -514,7 +519,15 @@ impl Default for InlineReadTlbStorage {
 ///
 /// Entries can only be installed through a lifetime-bound [`InlineWriteLease`],
 /// which accepts only write-permitted pages and flushes every occupied slot on
-/// drop.
+/// drop. Unleased storage does not expose raw [`SoftTlbEntry`] translations,
+/// so even forgetting a lease cannot leak a host address through the storage:
+///
+/// ```compile_fail,E0599
+/// #![forbid(unsafe_code)]
+/// use carrick_softmmu::InlineWriteTlbStorage;
+/// let storage = InlineWriteTlbStorage::new();
+/// let _ = storage.entry(0);
+/// ```
 pub struct InlineWriteTlbStorage(InlinePlaneStorage);
 
 impl InlineWriteTlbStorage {
@@ -529,7 +542,12 @@ impl InlineWriteTlbStorage {
     }
 
     #[must_use]
-    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+    pub fn entry_is_valid(&self, index: usize) -> bool {
+        self.0.entry(index).is_valid()
+    }
+
+    #[must_use]
+    pub(crate) fn entry(&self, index: usize) -> SoftTlbEntry {
         self.0.entry(index)
     }
 
@@ -1285,17 +1303,17 @@ mod layout_pin_tests {
             read_storage.is_empty(),
             "InlineReadLease::drop must flush populated read plane"
         );
-        assert_eq!(
-            read_storage.entry(SoftTlb::index_for(ro_va)),
-            SoftTlbEntry::INVALID
+        assert!(
+            !read_storage.entry_is_valid(SoftTlb::index_for(ro_va)),
+            "InlineReadLease::drop must invalidate read plane slot"
         );
         assert!(
             write_storage.is_empty(),
             "InlineWriteLease::drop must flush populated write plane"
         );
-        assert_eq!(
-            write_storage.entry(SoftTlb::index_for(rw_va)),
-            SoftTlbEntry::INVALID
+        assert!(
+            !write_storage.entry_is_valid(SoftTlb::index_for(rw_va)),
+            "InlineWriteLease::drop must invalidate write plane slot"
         );
     }
 

@@ -1110,7 +1110,7 @@ mod tests",
         const DATA_PA: u64 = 0x6_0000;
 
         struct BuggyRunView<'a, 'run>(&'a mut (dyn InlineRunMemory<'run> + 'a));
-        impl GuestMemory for BuggyRunView<'_, '_> {
+        impl<'run> InlineRunMemory<'run> for BuggyRunView<'_, 'run> {
             fn stage1_is_local(&self) -> bool {
                 self.0.stage1_is_local()
             }
@@ -1129,20 +1129,14 @@ mod tests",
             fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
                 self.0.code_generation(frame)
             }
-            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-                self.0.mark_code_page(frame)
+            fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
+                self.0.invalidate_code_frame(frame)
             }
-            fn inline_ram_page(
-                &self,
-                frame: FrameGpa,
-                _writable: bool,
-            ) -> Option<InlineRamPage<'_>> {
-                self.0.inline_ram_page(frame, false)
+            fn record_stage1_walk(&mut self) {
+                self.0.record_stage1_walk();
             }
-        }
-        impl<'run> InlineRunMemory<'run> for BuggyRunView<'_, 'run> {
             fn inline_ram_page_for_run(
-                &mut self,
+                &self,
                 frame: FrameGpa,
                 _writable: bool,
             ) -> Option<InlineRamPage<'run>> {
@@ -1356,6 +1350,257 @@ mod tests",
         assert!(
             !exec.saw_write_valid,
             "read-only InlineRamPage must NEVER populate write_tlb even from a buggy provider"
+        );
+    }
+
+    /// Production `run_controlled` witness for Daybreak P0-1 (#4098):
+    /// A guest writes an instruction (`hvc #2`) into an initially non-code RWX
+    /// page `TARGET` (populating the inline write TLB for `TARGET`), then jumps
+    /// to `TARGET`. Because `InlineRunMemory<'run>` exposes no `mark_code_page`,
+    /// `run_controlled` exits `enter_inline_run` (dropping and flushing the
+    /// inline write lease), marks `TARGET` as code, and re-enters. When the
+    /// block at `TARGET` launches, the write TLB entry for `TARGET` MUST be
+    /// INVALID and `TARGET` must be code-tracked so subsequent writes invalidate
+    /// its code generation.
+    #[test]
+    fn run_controlled_flushes_inline_write_tlb_before_marking_rwx_frame_as_code() {
+        use carrick_guest_arch::GuestVa;
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+        use carrick_softcpu_aarch64::dispatch::{
+            AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
+            RunControl, Stop, Tenure, run_controlled,
+        };
+        use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
+        use carrick_softcpu_aarch64::state::{
+            CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+            SystemValue,
+        };
+        use carrick_softcpu_aarch64::translate::{BlockLimits, Terminator, TranslatedBlock};
+        use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+        use carrick_softmmu::{SoftTlb, SoftTlbEntry};
+
+        const PAGE: u64 = PAGE_SIZE_4K;
+        const CODE: u64 = 0x1_0000;
+        const CODE2: u64 = 0x1_1000;
+        const TARGET: u64 = 0x2_0000;
+        const TABLES: u64 = 0x4_0000;
+        const HVC_DONE: u32 = 0xd400_0042; // hvc #2
+
+        struct TargetObservingExecutor {
+            saw_target_write_valid_before_jump: bool,
+            saw_write_tlb_at_target: bool,
+            saw_target_write_valid_at_target: bool,
+            entered_target: bool,
+        }
+        impl ExecuteBlock for TargetObservingExecutor {
+            type Error = &'static str;
+            type Code = ();
+            fn retain_blocks(&self) -> bool {
+                true
+            }
+            fn inline_memory(&self) -> bool {
+                true
+            }
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn execute(
+                &mut self,
+                _: &TranslatedBlock,
+                _: &Self::Code,
+                _: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                unreachable!("execute_with_memory is overridden")
+            }
+            fn execute_with_memory(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &Self::Code,
+                cpu: &mut CpuState,
+                memory: BlockMemory<'_>,
+            ) -> Result<usize, Self::Error> {
+                let idx = SoftTlb::index_for(GuestVa::new(TARGET));
+                let write_tlb = memory.write_tlb();
+                let write_valid = write_tlb.is_some_and(|v| v.entry(idx) != SoftTlbEntry::INVALID);
+                if cpu.pc.0 == CODE2 {
+                    self.saw_target_write_valid_before_jump |= write_valid;
+                } else if cpu.pc.0 == TARGET {
+                    self.entered_target = true;
+                    self.saw_write_tlb_at_target |= write_tlb.is_some();
+                    self.saw_target_write_valid_at_target |= write_valid;
+                }
+                if let Some((exit_idx, _)) = block.exits().iter().enumerate().find(|(_, e)| {
+                    matches!(e, carrick_softcpu_aarch64::translate::BlockExit::Handler(_))
+                }) {
+                    return Ok(exit_idx);
+                }
+                match block.terminator() {
+                    Terminator::Handler(e) | Terminator::Jump(e) | Terminator::Fallthrough(e) => {
+                        Ok(e)
+                    }
+                    Terminator::Conditional { .. } => Err("unexpected conditional"),
+                }
+            }
+        }
+
+        let mut memory = SoftMemory::new().expect("allocate SoftMemory");
+        for pa in [
+            TABLES,
+            TABLES + PAGE,
+            TABLES + 2 * PAGE,
+            TABLES + 3 * PAGE,
+            CODE,
+            CODE2,
+            TARGET,
+        ] {
+            memory.map_zero(FrameGpa::new(pa)).expect("map page");
+        }
+        let table = |next: u64| next | 0b11;
+        let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let put = |mem: &mut SoftMemory, pa: u64, bytes: &[u8]| {
+            mem.stage2_mut()
+                .write_gpa_bytes(pa, bytes)
+                .expect("write bytes");
+        };
+        put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+        put(
+            &mut memory,
+            TABLES + PAGE,
+            &table(TABLES + 2 * PAGE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            TABLES + 2 * PAGE,
+            &table(TABLES + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = TABLES + 3 * PAGE;
+        put(
+            &mut memory,
+            l3 + 8 * (CODE / PAGE),
+            &leaf(CODE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            l3 + 8 * (CODE2 / PAGE),
+            &leaf(CODE2).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            l3 + 8 * (TARGET / PAGE),
+            &leaf(TARGET).to_le_bytes(),
+        );
+        // Program at CODE (already code-tracked):
+        //   0x00: str x4, [x10]   (writes [ldr w6, [x10]; hvc #2] into non-code RWX TARGET -> populates write TLB)
+        //   0x04: b CODE2         (+0xffc -> 0x1_1000, another already-code-tracked page; must NOT flush write TLB)
+        // At CODE2 (already code-tracked):
+        //   0x00: ldr w5, [x10]   (has_inline_memory() == true -> observes write TLB still populated for TARGET)
+        //   0x04: br x10          (jumps to untracked RWX TARGET)
+        // At TARGET (0x2_0000):
+        //   0x00: ldr w6, [x10]   (RunStep::MarkCodePage(TARGET) drops & flushes write TLB, marks TARGET as code;
+        //                          has_inline_memory() == true -> observes write_tlb.is_some() with TARGET INVALID)
+        //   0x04: hvc #2
+        const LDR_W6_X10: u32 = 0xb940_0146;
+        let target_pair: u64 = u64::from(LDR_W6_X10) | (u64::from(HVC_DONE) << 32);
+        let prog_code: [u32; 2] = [
+            0xf900_0144, // str x4, [x10]
+            0x1400_03ff, // b +0xffc (CODE2)
+        ];
+        for (i, w) in prog_code.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * i as u64, &w.to_le_bytes());
+        }
+        let prog_code2: [u32; 2] = [
+            0xb940_0145, // ldr w5, [x10]
+            0xd61f_0140, // br x10
+        ];
+        for (i, w) in prog_code2.into_iter().enumerate() {
+            put(&mut memory, CODE2 + 4 * i as u64, &w.to_le_bytes());
+        }
+
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(4).unwrap()),
+            RegisterValue(target_pair),
+        );
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(10).unwrap()),
+            RegisterValue(TARGET),
+        );
+
+        // Pre-mark CODE and CODE2 so both are already code-tracked before the
+        // run while TARGET starts as non-code writable RAM.
+        assert!(
+            memory.mark_code_page(FrameGpa::new(CODE)).is_some(),
+            "CODE must be markable as code"
+        );
+        assert!(
+            memory.mark_code_page(FrameGpa::new(CODE2)).is_some(),
+            "CODE2 must be markable as code"
+        );
+        assert!(
+            memory.code_generation(FrameGpa::new(TARGET)).is_none(),
+            "TARGET must start as non-code writable RAM"
+        );
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = TargetObservingExecutor {
+            saw_target_write_valid_before_jump: false,
+            saw_write_tlb_at_target: false,
+            saw_target_write_valid_at_target: false,
+            entered_target: false,
+        };
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert!(
+            exec.saw_target_write_valid_before_jump,
+            "control: store to non-code RWX TARGET must populate inline write TLB before jump"
+        );
+        assert!(exec.entered_target, "guest must execute TARGET block");
+        assert!(
+            memory.code_generation(FrameGpa::new(TARGET)).is_some(),
+            "TARGET must be code-tracked after RunStep::MarkCodePage"
+        );
+        assert!(
+            exec.saw_write_tlb_at_target,
+            "control: TARGET block must receive active write_tlb view (not None)"
+        );
+        assert!(
+            !exec.saw_target_write_valid_at_target,
+            "marking TARGET as code must drop/flush inline write TLB before executing TARGET"
+        );
+        assert!(
+            memory
+                .inline_ram_page(FrameGpa::new(TARGET), true)
+                .is_none(),
+            "code-tracked TARGET must refuse subsequent writable loans"
         );
     }
 }

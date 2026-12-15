@@ -150,7 +150,7 @@ impl GuestMemory for Pages {
             inner: &'a mut (dyn carrick_softcpu_aarch64::handler::InlineRunMemory<'run> + 'a),
             read_boot_root: &'a mut bool,
         }
-        impl GuestMemory for PagesRunView<'_, '_> {
+        impl<'run> carrick_softcpu_aarch64::handler::InlineRunMemory<'run> for PagesRunView<'_, 'run> {
             fn stage1_is_local(&self) -> bool {
                 self.inner.stage1_is_local()
             }
@@ -178,26 +178,17 @@ impl GuestMemory for Pages {
             fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
                 self.inner.write(address, bytes)
             }
-            fn inline_ram_page(
-                &self,
-                frame: FrameGpa,
-                writable: bool,
-            ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
-                self.inner.inline_ram_page(frame, writable)
-            }
             fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
                 self.inner.invalidate_code_frame(frame)
-            }
-            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
-                self.inner.mark_code_page(frame)
             }
             fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
                 self.inner.code_generation(frame)
             }
-        }
-        impl<'run> carrick_softcpu_aarch64::handler::InlineRunMemory<'run> for PagesRunView<'_, 'run> {
+            fn record_stage1_walk(&mut self) {
+                self.inner.record_stage1_walk();
+            }
             fn inline_ram_page_for_run(
-                &mut self,
+                &self,
                 frame: FrameGpa,
                 writable: bool,
             ) -> Option<carrick_softmmu::InlineRamPage<'run>> {
