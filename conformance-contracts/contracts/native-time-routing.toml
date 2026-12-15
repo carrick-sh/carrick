@@ -1,3 +1,9 @@
+# #4125 (P3 of #4114): the soft A64 root boot binds its ring realtime word
+# to the container clock (ClockDomain::bind_ring_realtime), as HVF and x86
+# CPL0 do, so EL1 serves CLOCK_REALTIME for a ring-owned ARM root thread.
+# Witness: carrick-softcpu-aarch64-host runner::tests::
+# soft_a64_root_boot_binds_the_ring_realtime_word. Semantics and budgets of
+# this contract are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The classification reads the caller of a
 # pending exec. Time service routing retains its existing bindings.
