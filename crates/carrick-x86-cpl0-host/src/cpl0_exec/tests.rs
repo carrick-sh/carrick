@@ -647,6 +647,7 @@ fn a_pending_fork_parks_the_exec_until_its_release_wakes_it_then_stages() {
                     |_| true,
                     |_| true,
                     |_| true,
+                    &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .unwrap();
         });
@@ -981,7 +982,14 @@ fn terminal_table_exhaustion_refuses_exec_with_enomem_and_committed_fork_wakes_p
             .unwrap();
     fixture
         .stock
-        .reserve_custody(parent, &mut reserve, |_| true, |_| true, |_, _, _| Ok(()))
+        .reserve_custody(
+            parent,
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(()),
+            &mut carrick_hal::fork_stock::DropReleases::new(fixture.stock.carrier()),
+        )
         .unwrap();
     let mut commit_settlement = ForkStockSettlement::commit_reserved(fork, completion).unwrap();
     fixture
@@ -993,6 +1001,7 @@ fn terminal_table_exhaustion_refuses_exec_with_enomem_and_committed_fork_wakes_p
             |_| true,
             |_| true,
             |_| true,
+            &mut carrick_hal::fork_stock::DropReleases::new(fixture.stock.carrier()),
         )
         .unwrap();
     assert_eq!(fixture.stock.returnable_tables(), 0);

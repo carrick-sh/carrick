@@ -9,6 +9,8 @@ use carrick_el1_abi::{
 use carrick_guest_arch::{ContextGeneration, FrameGpa, KernelVa, MmGeneration};
 use std::cell::RefCell;
 
+mod custody_sink;
+
 /// A test release step: `true` is done, `false` is "not now".
 fn done(finished: bool) -> ReleaseOutcome {
     ReleaseOutcome::done_or(finished, ReleaseWait::NextDrain)
@@ -75,6 +77,7 @@ fn committed_child_retains_physical_custody_through_quarantine() {
             |_| true,
             |_| true,
             |_, _, _| Ok(PhysicalPin(Arc::clone(&dropped), sources.clone())),
+            &mut sink(),
         )
         .unwrap();
     let mut settlement = ForkStockSettlement::commit_reserved(loan, completion).unwrap();
@@ -86,6 +89,7 @@ fn committed_child_retains_physical_custody_through_quarantine() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 0);
@@ -115,6 +119,7 @@ fn committed_child_retains_physical_custody_through_quarantine() {
             |_| true,
             |_| true,
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
@@ -180,6 +185,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
                     drops: Arc::clone(&drops),
                 })
             },
+            &mut sink(),
         )
         .unwrap();
     let mut settlement = ForkStockSettlement::commit_reserved(loan, completion).unwrap();
@@ -191,6 +197,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
 
@@ -226,6 +233,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
             wrong,
             |_| true,
             |physical, absence| done(physical.id == 1 && absence.mm() == loan.request.child_mm),
+            &mut sink(),
         ),
         Err(ForkStockServiceError::StaleExecution)
     );
@@ -239,6 +247,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
             absent(loan.request.child_mm).unwrap(),
             |_| panic!("a broken release clears no table"),
             |_, _| ReleaseOutcome::Broken(broken),
+            &mut sink(),
         ),
         Err(ForkStockServiceError::BrokenRelease(broken))
     );
@@ -252,6 +261,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
             predecessor_absent,
             |_| true,
             |physical, absence| done(physical.id == 1 && absence.mm() == loan.request.child_mm),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
@@ -262,6 +272,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
             absent(loan.request.child_mm).unwrap(),
             |_| true,
             |_, _| done(true),
+            &mut sink(),
         ),
         Err(ForkStockServiceError::StaleExecution),
         "the consuming predecessor receipt must reject duplicates"
@@ -311,6 +322,7 @@ fn root_exec_enters_shared_stock_and_reclaims_without_child_capacity() {
                 child_releases += 1;
                 done(false)
             },
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(child_releases, 0, "root frames are not fork-stock custody");
@@ -324,6 +336,7 @@ fn root_exec_enters_shared_stock_and_reclaims_without_child_capacity() {
                 |_| true,
                 |_| false,
                 |_| done(true),
+                &mut sink(),
             )
             .unwrap(),
         1
@@ -384,6 +397,7 @@ fn exec_replacement_absorbs_pending_descriptor_tables_with_peer_live() {
                 releases += 1;
                 done(true)
             },
+            &mut sink(),
         ),
         Err(ForkStockServiceError::ExposedDirtyTable)
     );
@@ -400,6 +414,7 @@ fn exec_replacement_absorbs_pending_descriptor_tables_with_peer_live() {
                 releases += 1;
                 done(true)
             },
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(
@@ -632,7 +647,14 @@ fn committed_child_weak_pin_venue_drops_carrier_without_reclaim_and_releases_on_
             .stock
             .lock()
             .unwrap()
-            .reserve_custody(parent, &mut reserve, |_| true, |_| true, |_, _, _| Ok(pin))
+            .reserve_custody(
+                parent,
+                &mut reserve,
+                |_| true,
+                |_| true,
+                |_, _, _| Ok(pin),
+                &mut sink(),
+            )
             .unwrap();
         let mut settlement = ForkStockSettlement::commit_reserved(loan, completion).unwrap();
         carrier
@@ -646,6 +668,7 @@ fn committed_child_weak_pin_venue_drops_carrier_without_reclaim_and_releases_on_
                 |_| true,
                 |_| true,
                 |_| true,
+                &mut sink(),
             )
             .unwrap();
         assert_eq!(carrier.stock.lock().unwrap().live_children(), 1);
@@ -749,6 +772,15 @@ fn lifecycles(count: u64) -> Vec<ForkLifecycleLoan> {
 }
 
 pub(super) fn stock<T: ChildAddressTags>(tags: T, pages: u64, records: u64) -> ForkStock<T> {
+    stock_of(tags, pages, records)
+}
+
+/// [`stock`] over any child custody `C`.
+pub(super) fn stock_of<T: ChildAddressTags, C>(
+    tags: T,
+    pages: u64,
+    records: u64,
+) -> ForkStock<T, C> {
     let mut stock = ForkStock::new(CARRIER, ForkControlCapacity::exclusive(0x1_0000_0000), tags);
     if records != 0 {
         stock
@@ -769,8 +801,8 @@ pub(super) fn stock<T: ChildAddressTags>(tags: T, pages: u64, records: u64) -> F
     stock
 }
 
-pub(super) fn loan<T: ChildAddressTags>(
-    stock: &mut ForkStock<T>,
+pub(super) fn loan<T: ChildAddressTags, C>(
+    stock: &mut ForkStock<T, C>,
     exec: GrantExecution,
     child_mm: u64,
     child: u64,
@@ -801,7 +833,14 @@ pub(super) fn commit<T: ChildAddressTags>(
         ForkStockSettlement::reserve(loan, completion, KernelVa::new(0xffff_8000_0001_0000), 0)
             .unwrap();
     stock
-        .reserve_custody(exec, &mut reserve, |_| true, |_| true, |_, _, _| Ok(()))
+        .reserve_custody(
+            exec,
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(()),
+            &mut sink(),
+        )
         .map_err(|_| ForkStockServiceError::InvalidRecord)?;
     let mut settlement = ForkStockSettlement::commit_reserved(loan, completion).unwrap();
     stock.settle(
@@ -811,6 +850,7 @@ pub(super) fn commit<T: ChildAddressTags>(
         |_| true,
         |_| true,
         |_| true,
+        &mut sink(),
     )
 }
 
@@ -866,6 +906,7 @@ pub(super) fn reclaim<T: ChildAddressTags, C>(
             },
             |_| true,
             |_| done(true),
+            &mut sink(),
         )
         .unwrap()
 }
@@ -978,7 +1019,8 @@ fn quarantined_stock_is_never_reissued_while_its_mm_is_live() {
                 absent,
                 |_| true,
                 |_| true,
-                |_| done(true)
+                |_| done(true),
+                &mut sink()
             )
             .unwrap(),
         0
@@ -1067,7 +1109,8 @@ fn abort_returns_cleared_lifecycle_and_untouched_tables() {
             &mut abort,
             |_| true,
             |_| true,
-            |_| false
+            |_| false,
+            &mut sink()
         ),
         Err(ForkStockServiceError::MemoryAccessFailed)
     );
@@ -1084,6 +1127,7 @@ fn abort_returns_cleared_lifecycle_and_untouched_tables() {
                 *cleared.borrow_mut() = Some(life);
                 true
             },
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(*cleared.borrow(), Some(granted.lifecycle));
@@ -1108,6 +1152,7 @@ fn a_loan_returns_by_its_execution_on_another_cpu() {
         |_| true,
         |_| true,
         |_| true,
+        &mut sink(),
     );
     assert_eq!(returned, Ok(()), "the parent's execution returns its loan");
     assert_eq!(stock.table_stock().len(), 4);
@@ -1134,6 +1179,7 @@ fn another_task_on_the_borrowing_cpu_cannot_return_the_loan() {
         |_| true,
         |_| true,
         |_| true,
+        &mut sink(),
     );
     assert_eq!(refused, Err(ForkStockServiceError::NoPendingLoan));
     assert_eq!(
@@ -1149,6 +1195,7 @@ fn another_task_on_the_borrowing_cpu_cannot_return_the_loan() {
         |_| true,
         |_| true,
         |_| true,
+        &mut sink(),
     );
     assert_eq!(returned, Ok(()));
     assert_eq!(stock.table_stock().len(), 4);
@@ -1181,6 +1228,7 @@ fn two_executions_on_one_cpu_each_hold_their_own_loan() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         ),
         Ok(())
     );
@@ -1216,6 +1264,7 @@ fn a_new_generation_of_the_borrowing_task_is_another_execution() {
                 |_| true,
                 |_| true,
                 |_| true,
+                &mut sink(),
             ),
             Err(ForkStockServiceError::NoPendingLoan)
         );
@@ -1293,6 +1342,7 @@ fn abort_settle_is_atomic_on_tag_release_failure() {
         |_| true,
         |_| true,
         |_| true,
+        &mut sink(),
     );
     assert_eq!(result, Err(ForkStockServiceError::InvalidRecord));
     assert_eq!(stock.table_stock().len(), 1);
@@ -1323,6 +1373,7 @@ fn an_answered_abort_record_keeps_the_loan_and_clears_nothing() {
             cleared.set(true);
             true
         },
+        &mut sink(),
     );
     assert_eq!(result, Err(ForkStockServiceError::InvalidRecord));
     assert!(!cleared.get(), "the lifecycle record was cleared");
@@ -1341,6 +1392,7 @@ fn an_answered_abort_record_keeps_the_loan_and_clears_nothing() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(stock.table_stock().len(), 4);
@@ -1362,6 +1414,7 @@ fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_abo
         |_| true,
         |_| is_clean.get(),
         |_| true,
+        &mut sink(),
     );
     assert_eq!(result, Err(ForkStockServiceError::ExposedDirtyTable));
     assert!(stock.pending(parent()).is_some());
@@ -1380,6 +1433,7 @@ fn abort_refuses_dirty_tables_and_subsequent_loan_refuses_until_scrubbed_and_abo
         |_| true,
         |_| is_clean.get(),
         |_| true,
+        &mut sink(),
     );
     assert_eq!(result, Ok(()));
     assert!(stock.pending(parent()).is_none());
@@ -1416,7 +1470,8 @@ fn commit_refuses_dirty_unused_tables() {
                 &mut reserve,
                 |_| true,
                 |_| false,
-                |_, _, _| Ok(())
+                |_, _, _| Ok(()),
+                &mut sink()
             )
             .unwrap_err(),
         ForkStockRefusal::Invalid
@@ -1429,7 +1484,8 @@ fn commit_refuses_dirty_unused_tables() {
             &mut settlement,
             |_| true,
             |_| true,
-            |_| true
+            |_| true,
+            &mut sink()
         ),
         Err(ForkStockServiceError::InvalidRecord)
     );
@@ -1554,6 +1610,7 @@ fn kvm_lifecycle_window_cycles_exceed_stock_with_cleared_records() {
                 },
                 |life| window.clear(life),
                 |_| done(true),
+                &mut sink(),
             )
             .unwrap();
         assert_eq!(returned, 1);
@@ -1602,6 +1659,7 @@ fn lifecycle_window_clear_refuses_graph_referenced_control_and_defers_reclaim() 
             |_| true,
             |life| window.clear(life),
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(deferred, 0);
@@ -1621,6 +1679,7 @@ fn lifecycle_window_clear_refuses_graph_referenced_control_and_defers_reclaim() 
             |_| true,
             |life| window.clear(life),
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(returned, 1);
@@ -1657,6 +1716,7 @@ fn kvm_unclearable_lifecycle_record_is_never_reissued_dirty() {
             |_| true,
             |_| true,
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(
@@ -1712,6 +1772,7 @@ fn kvm_live_children_beyond_lifecycle_records_are_counted_refusals() {
             |_| true,
             |life| window.clear(life),
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(returned, 1);
@@ -1778,6 +1839,7 @@ fn kvm_live_children_beyond_boot_records_draw_the_lifecycle_reserve() {
                 |_| true,
                 |life| window.clear(life),
                 |_| done(true),
+                &mut sink(),
             )
             .unwrap()
     };
@@ -1896,6 +1958,7 @@ fn lifecycle_windows_prove_reserve_records_cold_and_clear_them_for_reuse() {
             |_| true,
             |life| windows.clear(life),
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(returned, 1);
@@ -1983,6 +2046,7 @@ fn refused_release_keeps_the_child_quarantined_and_its_stock_held() {
                 released.borrow_mut().push(absence.mm());
                 done(false)
             },
+            &mut sink(),
         ),
         Ok(0)
     );
@@ -2021,6 +2085,7 @@ fn deferred_candidate_does_not_block_later_candidates() {
         |_| true,
         |_| true,
         |absence| done(absence.mm() != mm(302)),
+        &mut sink(),
     );
     assert_eq!(result, Ok(1));
     assert!(stock.is_quarantined(mm(302)));
@@ -2050,6 +2115,7 @@ fn failed_clear_after_release_is_retried_without_a_second_release() {
                 releases.set(releases.get() + 1);
                 done(true)
             },
+            &mut sink(),
         )
     };
     assert_eq!(attempt(&mut stock), Ok(0));
@@ -2076,6 +2142,7 @@ fn slot_absence_is_minted_only_when_no_slot_installs_the_mm() {
         |_| true,
         |_| true,
         |_| done(true),
+        &mut sink(),
     );
     assert_eq!(foreign, Ok(0));
     assert!(stock.is_quarantined(mm(302)));
@@ -2153,6 +2220,7 @@ fn reclaim_releases_each_child_once_across_a_retire_failure() {
                 releases.set(releases.get() + 1);
                 done(true)
             },
+            &mut sink(),
         )
     };
     assert_eq!(attempt(&mut stock), Ok(0));
@@ -2180,6 +2248,7 @@ fn reclaim_ends_on_a_broken_release_without_a_deferral() {
             |_| panic!("a broken release clears no table"),
             |_| panic!("a broken release clears no lifecycle"),
             |_| ReleaseOutcome::Broken(broken),
+            &mut sink(),
         ),
         Err(ForkStockServiceError::BrokenRelease(broken))
     );
@@ -2283,6 +2352,7 @@ fn second_candidate_refusal_keeps_first_candidate_released_and_returned() {
             });
             done(absence.mm() == mm(302))
         },
+        &mut sink(),
     );
     assert_eq!(result, Ok(1));
     // 302 was released before its tables were cleared and returned.
@@ -2314,6 +2384,7 @@ fn unreserved_commit_cannot_bypass_physical_custody_admission() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         ),
         Err(ForkStockServiceError::InvalidRecord),
         "every Commit must consume pre-publication physical custody admission"
@@ -2348,7 +2419,8 @@ fn reserve_custody_refuses_invalid_completion_before_retaining_physical_custody(
                 &mut reserve_dirty,
                 |_| true,
                 |_| false,
-                |_, _, _| panic!("retain_physical must not run when unused tables are dirty")
+                |_, _, _| panic!("retain_physical must not run when unused tables are dirty"),
+                &mut sink()
             )
             .unwrap_err(),
         ForkStockRefusal::Invalid
@@ -2363,7 +2435,8 @@ fn reserve_custody_refuses_invalid_completion_before_retaining_physical_custody(
                 &mut reserve_unresolvable,
                 |_| false,
                 |_| true,
-                |_, _, _| panic!("retain_physical must not run when tables are unresolvable")
+                |_, _, _| panic!("retain_physical must not run when tables are unresolvable"),
+                &mut sink()
             )
             .unwrap_err(),
         ForkStockRefusal::Inventory
@@ -2384,7 +2457,8 @@ fn reserve_custody_refuses_invalid_completion_before_retaining_physical_custody(
                 &mut reserve_ok,
                 |_| true,
                 |_| true,
-                |_, _, _| Ok(())
+                |_, _, _| Ok(()),
+                &mut sink()
             )
             .is_ok()
     );
@@ -2433,7 +2507,8 @@ fn host_fork_stock_settles_rebased_completion_and_refuses_stale_or_mismatched_sn
                 &mut cleared,
                 |_| true,
                 |_| true,
-                |_, _, _| panic!("retain_physical must not run on a cleared snapshot")
+                |_, _, _| panic!("retain_physical must not run on a cleared snapshot"),
+                &mut sink()
             )
             .unwrap_err(),
         ForkStockRefusal::Invalid
@@ -2459,6 +2534,7 @@ fn host_fork_stock_settles_rebased_completion_and_refuses_stale_or_mismatched_sn
                 retained_request = Some(req);
                 Ok(())
             },
+            &mut sink(),
         )
         .expect("rebased reservation settles on the host stock");
     assert_eq!(retained_request, Some(rebased_request));
@@ -2529,6 +2605,7 @@ fn pending_admitted_physical_mut_binds_root_seed_executable_into_committed_child
             |_| true,
             |_| true,
             |_, _, _| Ok(None),
+            &mut sink(),
         )
         .unwrap();
 
@@ -2687,6 +2764,7 @@ fn reserve_custody_refuses_retired_munmap_backing_and_rolls_back_earlier_pins() 
             // Second mapping's stage-2 record entered RetirementRequested from concurrent munmap.
             Err(ForkStockRefusal::Inventory)
         },
+        &mut sink(),
     );
     assert_eq!(result.unwrap_err(), ForkStockRefusal::Inventory);
     assert_eq!(
@@ -2712,6 +2790,7 @@ fn reserve_custody_refuses_retired_munmap_backing_and_rolls_back_earlier_pins() 
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert!(stock.pending(parent()).is_none());
@@ -2772,6 +2851,7 @@ fn admitted_custody_token_drops_reserved_pins_on_abort_and_consumes_infallibly_o
             |_| true,
             |_| true,
             |_, _, _| Ok(vec![PhysicalPin(Arc::clone(&dropped))]),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(reserve.take(granted), Some(Ok(())));
@@ -2785,6 +2865,7 @@ fn admitted_custody_token_drops_reserved_pins_on_abort_and_consumes_infallibly_o
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(
@@ -2818,6 +2899,7 @@ fn admitted_custody_token_drops_reserved_pins_on_abort_and_consumes_infallibly_o
             |_| true,
             |_| true,
             |_, _, _| Ok(vec![PhysicalPin(Arc::clone(&dropped))]),
+            &mut sink(),
         )
         .unwrap();
     let mut commit = ForkStockSettlement::commit_reserved(granted, completion).unwrap();
@@ -2838,6 +2920,7 @@ fn admitted_custody_token_drops_reserved_pins_on_abort_and_consumes_infallibly_o
             |_| true,
             |_| true,
             |_| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(dropped.load(Ordering::SeqCst), 2);
@@ -3021,7 +3104,8 @@ fn registered_root_draws_shared_tables_and_retires_once() {
                 absent,
                 |_| true,
                 |_| true,
-                |_| done(true)
+                |_| done(true),
+                &mut sink()
             )
             .unwrap(),
         1
@@ -3035,7 +3119,8 @@ fn registered_root_draws_shared_tables_and_retires_once() {
                 absent,
                 |_| true,
                 |_| true,
-                |_| done(true)
+                |_| done(true),
+                &mut sink()
             )
             .unwrap(),
         0
@@ -3424,7 +3509,14 @@ fn second_root_reuses_carrier_fork_stock_after_first_root_exits() {
     )
     .unwrap();
     stock
-        .reserve_custody(root1, &mut reserve1, |_| true, |_| true, |_, _, _| Ok(()))
+        .reserve_custody(
+            root1,
+            &mut reserve1,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(()),
+            &mut sink(),
+        )
         .unwrap();
     let mut settlement1 = ForkStockSettlement::commit_reserved(granted1, completion1).unwrap();
     stock
@@ -3435,6 +3527,7 @@ fn second_root_reuses_carrier_fork_stock_after_first_root_exits() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert!(stock.table_stock().is_empty());
@@ -3458,6 +3551,7 @@ fn second_root_reuses_carrier_fork_stock_after_first_root_exits() {
                 released.borrow_mut().push(absence.mm());
                 done(true)
             },
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(reclaimed, 2);
@@ -3538,6 +3632,7 @@ fn accepted_cold_lifecycle_publishes_all_affinity_aliases_and_abort_scrubs_them(
             |_| true,
             |_| true,
             |life| window.clear(life),
+            &mut sink(),
         )
         .unwrap();
     assert!(window.is_zero(granted.lifecycle));
@@ -3794,6 +3889,7 @@ fn a_pending_fork_holds_the_stock_until_its_abort_releases_the_successor() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert!(
@@ -3858,6 +3954,7 @@ fn an_enrolled_waiter_is_woken_once_by_the_holder_return() {
             |_| true,
             |_| true,
             |_| true,
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(wakes.load(Ordering::Acquire), 1, "the abort woke it");
@@ -3924,6 +4021,7 @@ fn settlement_exclusion_reclaims_all_64_slots_held_by_exited_fork_children() {
                             absence,
                         )
                     },
+                    &mut sink(),
                 )
                 .map(|_| ())
         }
@@ -4017,6 +4115,7 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
                 true
             },
             |_, _| done(false),
+            &mut sink(),
         )
         .unwrap();
     assert!(
@@ -4061,6 +4160,7 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
                 true
             },
             |_, _| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(
@@ -4125,6 +4225,7 @@ fn a_built_exec_successor_commits_its_linked_tables_and_returns_the_rest() {
                 true
             },
             |_, _| done(true),
+            &mut sink(),
         )
         .unwrap();
     assert_eq!(cleared.borrow().len(), 1, "the predecessor's one table");
@@ -4271,7 +4372,7 @@ fn a_fork_loan_takes_its_arenas_from_a_fresh_run() {
 /// those 199, never the 499 the whole demand would need.
 #[test]
 fn a_fork_loan_draws_only_the_run_the_stock_lacks() {
-    let mut stock = ForkStock::new(
+    let mut stock: ForkStock<UntaggedRoots> = ForkStock::new(
         CARRIER,
         ForkControlCapacity::exclusive(0x1_0000_0000),
         UntaggedRoots,
@@ -5088,4 +5189,9 @@ fn native_fork_stock_install_refuses_a_malformed_arena_or_extent_and_installs_no
     .expect("a well-formed install after the refusals");
     assert_eq!(owner.table_stock().len(), 1);
     assert_eq!(owner.lifecycle_stock().len(), 1);
+}
+
+/// The custody sink of a test stock whose custody releases itself on drop.
+fn sink() -> DropReleases {
+    DropReleases::new(CARRIER)
 }

@@ -327,6 +327,7 @@ impl PhysicalStock {
                         supplied: None,
                     })
                 },
+                &mut carrick_hal::fork_stock::DropReleases::new(self.owner.carrier()),
             )
             .map(|_| ())
     }
@@ -352,6 +353,7 @@ impl PhysicalStock {
                 |_| true,
                 |_| true,
                 |life| window.clear(life),
+                &mut carrick_hal::fork_stock::DropReleases::new(self.owner.carrier()),
             )
             .inspect_err(|error| {
                 settlement.refuse(
@@ -427,6 +429,7 @@ impl PhysicalStock {
                         absence,
                     )
                 },
+                &mut carrick_hal::fork_stock::DropReleases::new(self.owner.carrier()),
             )
             .unwrap();
         assert_eq!(

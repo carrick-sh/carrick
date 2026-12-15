@@ -3135,6 +3135,7 @@ mod tests {
                     |_| true,
                     |_| true,
                     |_, _, _| Ok(()),
+                    &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .expect("reserve custody");
             let mut settlement =
@@ -3148,6 +3149,7 @@ mod tests {
                     |_| true,
                     |_| true,
                     |_| true,
+                    &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .expect("commit");
 
@@ -3214,6 +3216,7 @@ mod tests {
                             absence,
                         )
                     },
+                    &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
                 )
                 .unwrap_or_else(|error| panic!("cycle {cycle}: {error:?}"));
             assert_eq!(returned, 1, "cycle {cycle}");

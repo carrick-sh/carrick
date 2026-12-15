@@ -395,7 +395,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 successor_physical,
             );
         };
-        let replaced = self.children.insert(
+        super::insert_vacant(
+            &mut self.children,
             successor_key,
             super::CommittedChild {
                 owner: successor,
@@ -406,7 +407,6 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 physical: successor_physical,
             },
         );
-        debug_assert!(replaced.is_none());
         if !successor_tables.is_empty() {
             self.committed_tables
                 .insert(successor_key, successor_tables);
