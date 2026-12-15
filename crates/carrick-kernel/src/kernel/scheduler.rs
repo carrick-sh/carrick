@@ -11154,6 +11154,74 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4125 (P3, the static Go stall; director ruling (a), 2026-12-15):
+        /// a thread the guest schedules, queued on the zone slot of the CPU
+        /// whose executor runs a host-loaded thread, is fairness demand on
+        /// that CPU. The zone queue is that thread's authoritative run queue,
+        /// so the running residency must get a preemption deadline. On main
+        /// the preemption driver counts only host-queued rows: the zone-queued
+        /// thread waits without bound (soft A64 static Go: a ring member
+        /// queued behind the host-loaded leader until the 90 s SIGTERM).
+        #[test]
+        fn a_zone_queued_thread_is_fairness_demand_on_its_cpu() {
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
+            zone.publish_slot(slot, 0, Some(0), 0, &carrick_sched_core::OwedPasses::new());
+            let (kernel, root) = bootstrap(12_491);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            let peer = sibling(&kernel, &root, 12_492);
+            peer.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 36);
+            publish(&peer, 37);
+            // The guest maps the peer's affinity: EL1 can place it.
+            let control = peer.thread().control_slot();
+            // SAFETY: this exact live control is mapped directly in the host
+            // fixture.
+            unsafe {
+                control.publish_affinity_aliases(carrick_guest_arch::GuestVa::new(
+                    core::ptr::from_ref(control).expose_provenance() as u64,
+                ));
+            }
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+
+            crate::el1_zone::with_test_zone(zone, || {
+                scheduler.make_runnable(peer.thread().key()).unwrap();
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "the guest schedules the peer: it waits on slot 0's zone queue"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "a zone-queued thread on the running thread's CPU is demand"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
         /// #4026 review P0-1, the zone control claim: a control wake inside
         /// the seat handoff window claims the parked record for the host and
         /// latches Ready, but the thread is not claimable until its
