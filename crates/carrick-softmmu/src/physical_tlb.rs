@@ -19,11 +19,13 @@ struct Entry<Mode, Attr> {
     global: bool,
 }
 
+type BankEntries<Mode, Attr> = Box<[Option<Entry<Mode, Attr>>]>;
+
 struct RegimeBank<Regime, Mode, Attr> {
     regime: Option<Regime>,
     last_used: u64,
     large_page_entries: u32,
-    entries: Option<Box<[Option<Entry<Mode, Attr>>]>>,
+    entries: Option<BankEntries<Mode, Attr>>,
 }
 
 impl<Regime, Mode: Copy, Attr: Copy> RegimeBank<Regime, Mode, Attr> {
