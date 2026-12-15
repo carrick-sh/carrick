@@ -614,3 +614,100 @@ fn a_commit_never_overwrites_a_live_childs_custody_on<T: ChildAddressTags>(mut f
     );
     assert_eq!(leaked, Vec::<u8>::new());
 }
+
+/// A child retire whose execution names another incarnation of the child's
+/// MM than the committed one (a stale generation on a recycled MM and root)
+/// is refused `Stale`. The live child is neither quarantined nor reclaimed,
+/// and its custody stays with it; the live incarnation's own retire then
+/// reclaims it, once (#4137 review P0).
+#[test]
+fn a_stale_incarnation_cannot_retire_a_live_childs_custody() {
+    on_both_isas!(a_stale_incarnation_cannot_retire_a_live_childs_custody_on);
+}
+
+fn a_stale_incarnation_cannot_retire_a_live_childs_custody_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+    let live = child_of(granted, 43);
+    let stale = GrantExecution::new(
+        live.cpu,
+        live.binding,
+        AddressContext {
+            generation: ContextGeneration::new(NonZeroU64::new(2).unwrap()),
+            ..live.context
+        },
+    );
+
+    assert_eq!(
+        retire(&mut f.stock, stale),
+        Err(ForkStockServiceError::StaleExecution),
+        "a stale incarnation retired the live child"
+    );
+    let mut sink = f.sink();
+    assert_eq!(
+        f.reclaim(true, &mut sink),
+        Ok(0),
+        "a stale retire quarantined the live child"
+    );
+    assert_eq!(f.released(), [], "a stale retire released the live custody");
+
+    retire(&mut f.stock, live).unwrap();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert_eq!(
+        f.released(),
+        [(1, completion.child, CustodyRetirement::Reclaimed)]
+    );
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// A stock that holds custody keeps its carrier: rebinding it is refused and
+/// changes nothing, so its custody still reaches only its own carrier's sink
+/// and another carrier's sink is still refused (#4137 review P1).
+#[test]
+fn a_stock_holding_custody_refuses_a_new_carrier() {
+    on_both_isas!(a_stock_holding_custody_refuses_a_new_carrier_on);
+}
+
+fn a_stock_holding_custody_refuses_a_new_carrier_on<T: ChildAddressTags>(mut f: Fixture<T>) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+
+    let _ = f.stock.set_carrier(OTHER_CARRIER);
+
+    assert_eq!(
+        f.stock.carrier(),
+        CARRIER,
+        "a stock holding custody took a new carrier"
+    );
+    let Fixture { stock, ledger } = f;
+    let mut foreign = Recorder {
+        carrier: OTHER_CARRIER,
+        ledger: Rc::clone(&ledger),
+    };
+    let refused = match stock.drain_custody(&mut foreign) {
+        Ok(drained) => panic!("another carrier's sink drained {drained} custodies"),
+        Err(refused) => refused,
+    };
+    assert_eq!(refused.error, ForkStockServiceError::ForeignCustodySink);
+    let f = Fixture {
+        stock: refused.stock,
+        ledger,
+    };
+    assert_eq!(
+        f.released(),
+        [],
+        "another carrier's sink received the custody"
+    );
+    let mut sink = f.sink();
+    let (drained, released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
+    assert_eq!(
+        released,
+        [(1, completion.child, CustodyRetirement::Teardown)]
+    );
+    assert_eq!(leaked, Vec::<u8>::new());
+}
