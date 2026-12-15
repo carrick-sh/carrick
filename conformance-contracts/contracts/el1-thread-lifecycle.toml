@@ -1,3 +1,9 @@
+# #4123 (P1 of #4114): a root exit the ring's owner crosses on an idle
+# carrier vCPU is applied by the shared carrier lane
+# (CarrierExecutor::run_idle_lane publishes the ring's status as the run's
+# terminal), never handed to a host thread, so a ring-owned exiting member
+# ends the run. HVF's executor keeps its exact-owner handoff. Semantics and
+# budgets are unchanged; the lane witness is bound below.
 # #4082 (#4081, L4c layer 4): deletes the HVF single-threaded fixture loop
 # (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop and
 # SplitView, the run_syscall_loop entries) with the helpers only it reached
@@ -204,6 +210,7 @@ embed = [
 # zone admission record has already been released. One control-wake batch is
 # applied per retained lifecycle page; this does not complete guest waits.
 vm_free = [
+  "carrick-runtime::vcpu_loop::executor::carrier::tests::zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner (#4123: an idle root exit crossed for the host leader, a ring-owned member beside the parked leader, and a process with no host member each publishes the ring's exact status once on the carrier lane, keeps the executor serving, settles the slot, and wakes or owes nothing to the parked leader or a vfork child sharing the MM; soft A64 production row carrick-cli a64_soft_run::soft_run_l2a_exit_group_61_matches_native)",
   "carrick-kernel::kernel::tests::production_namespaced_roots_grow_local_identity_storage (nine simultaneous production roots cross local metadata growth; each namespace retains PID 1)",
   "carrick-el1-linux::native_process_runtime::host_test_support::terminal_park_tests::{ring_leader_in_flight_raw_exit_settles_sibling_exit_group_x86,ring_leader_in_flight_raw_exit_settles_sibling_exit_group_aarch64,ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_x86,ring_leader_committed_raw_exit_before_unregister_settles_sibling_exit_group_aarch64,ring_leader_refused_removal_leaves_close_parked_x86,ring_leader_refused_removal_leaves_close_parked_aarch64,ring_leader_failed_release_leaves_close_parked_x86,ring_leader_failed_release_leaves_close_parked_aarch64} (#4060: Home and Switched ring releases precede exact unregister; failed release or removal leaves close parked)",
   "carrick-personality-linux::x86_wave2::x5_exit_refuses_a_release_proof_from_an_earlier_incarnation",
