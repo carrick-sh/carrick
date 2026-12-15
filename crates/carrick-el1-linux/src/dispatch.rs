@@ -9886,7 +9886,6 @@ mod tests {
     #[test]
     fn native_fork_child_futex_wake_forward_is_an_invariant_break() {
         use super::super::native_process_runtime::NativeThreadGroupOwner;
-        use carrick_core_abi::service::ServiceOperation;
         use carrick_personality_linux::sched::{
             FUTEX_WAIT_PRIVATE, FUTEX_WAKE_BITSET_PRIVATE, FUTEX_WAKE_PRIVATE,
         };
@@ -9958,10 +9957,11 @@ mod tests {
             assert_eq!(counters.refused_child[98].load(Ordering::Relaxed), 1);
         }
 
-        // A root keeps its host route for the same call.
+        // A root keeps its host route for the same call: the plain forward
+        // its carrier serves under the process's authority (#4125).
         let counters = Counters::new();
         let mut frame = futex(FUTEX_WAKE_PRIVATE, 1, 0);
-        assert!(matches!(
+        assert_eq!(
             native_unstaged_exit(
                 &mut frame,
                 &task.linux,
@@ -9970,8 +9970,8 @@ mod tests {
                 || NativeThreadGroupOwner::Root,
                 &counters,
             ),
-            NativeUnstagedExit::Operation(ServiceOperation::Crossing { .. })
-        ));
+            NativeUnstagedExit::Declined
+        );
         assert_eq!(counters.refused[98].load(Ordering::Relaxed), 0);
     }
 
@@ -10017,28 +10017,37 @@ mod tests {
         assert_eq!(counters.venue_refused[451].load(Ordering::Relaxed), 0);
         assert_eq!(counters.served[451].load(Ordering::Relaxed), 1);
 
-        // A root or unadmitted task keeps its crossing; nothing is counted.
+        // A root's member or an unadmitted task keeps its host route: the
+        // plain forward its carrier serves under the process's authority,
+        // as x86 CPL0's Forward arm (#4125). Never a `Crossing` service no
+        // carrier supplies; the frame is untouched and nothing is counted.
         for owner in [
             NativeThreadGroupOwner::Root,
             NativeThreadGroupOwner::Unowned,
         ] {
             let counters = Counters::new();
             let mut frame = svc(451);
-            assert_eq!(
-                native_unstaged_exit(
-                    &mut frame,
-                    &task.linux,
-                    Action::Forward,
-                    crate::cow_resolver::FaultExit::default(),
-                    || owner,
-                    &counters
-                ),
+            let exit = native_unstaged_exit(
+                &mut frame,
+                &task.linux,
+                Action::Forward,
+                crate::cow_resolver::FaultExit::default(),
+                || owner,
+                &counters,
+            );
+            assert_ne!(
+                exit,
                 NativeUnstagedExit::Operation(ServiceOperation::Crossing {
                     ordinal: NativeOrdinal::new(451)
-                })
+                }),
+                "{owner:?}: a host-routed syscall became a Crossing service no carrier serves"
             );
+            assert_eq!(exit, NativeUnstagedExit::Declined, "{owner:?}");
             assert_eq!(frame.x[0], 0xfeed);
+            assert_eq!(frame.x[8], 451);
             assert_eq!(counters.refused[451].load(Ordering::Relaxed), 0);
+            assert_eq!(counters.venue_refused[451].load(Ordering::Relaxed), 0);
+            assert_eq!(counters.served[451].load(Ordering::Relaxed), 0);
         }
 
         // Not a syscall: a fork child's breakpoint stays its exception
