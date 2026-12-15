@@ -3019,6 +3019,23 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
     ) -> Result<(), TrapError> {
         Err(Self::unserved("an exec retarget"))
     }
+
+    fn root_exit_terminal(
+        &self,
+        status: carrick_sched_core::process::TerminationStatus,
+        _exits: usize,
+    ) -> Result<GuestTerminal, TrapError> {
+        let (code, signal) =
+            carrick_kernel::run_result::native_terminal_exit(status).ok_or_else(|| {
+                TrapError::Hypervisor(format!(
+                    "soft A64 root exit status {status:?} exceeds the result domain"
+                ))
+            })?;
+        Ok(match signal {
+            Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
+            None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
+        })
+    }
 }
 
 /// The soft A64 pool's binding directory: the neutral directory's lookups.
