@@ -6,7 +6,9 @@
 # runtime/exec.rs stop_after_traced_exec) and a trap.rs doc line. No product
 # run reached that loop: every HVF run takes run_threaded_hvf_loop ->
 # launch_persistent_hvpatch_job, which this contract's bindings witness.
-# Semantics, bindings and budgets are unchanged.
+# The deleted SplitView native fault entry witness is replaced by the shared
+# settle_pending_native_synchronous_fault witness the production path calls.
+# Semantics and budgets are unchanged.
 # #3368 (P2): adds #[cfg(test)] service-park model_stop hooks; no non-test or guest-visible change.
 # #3433 (process.exec.custody): The host fixture edits exercise an exec
 # service reply and the group drain. Existing signal delivery fixtures
@@ -133,7 +135,7 @@ vm_free = [
   "carrick-el1-abi::thread_lifecycle::tests::rebinding_a_different_record_is_never_masked_as_idempotent",
   "carrick-personality-linux::signal::arm::tests::*",
   "carrick-personality-linux::signal::signal_stack_tests::{minimum_is_typed_by_guest_isa,delivery_stack_uses_open_base_closed_top}",
-  "carrick-runtime::runtime::tests::split_view_preserves_native_fault_entry_result",
+  "carrick-kernel::dispatch::synchronous_fault_tests::pending_native_fault_reenters_then_settles_default_when_the_venue_is_gone",
   "carrick-runtime::vcpu_loop::binding::tests::classified_fault_default_loses_to_sibling_exit_group_and_settles",
   "carrick-runtime::vcpu_loop::signal::tests::{native_signal_owner_root_maperr_and_bus_checkpoint_then_default_terminates,native_signal_owner_without_fault_venue_terminates_and_clears_payload}",
   "carrick-kernel::signal_ingress_producer::tests::full_ingress_merges_two_exact_thread_sigpipes_without_aborting",
