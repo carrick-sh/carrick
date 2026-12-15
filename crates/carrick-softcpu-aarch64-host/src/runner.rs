@@ -958,12 +958,14 @@ pub fn soft_stall_census() -> String {
                     ident.serial,
                     rec.holds_custody(),
                     ctx_pc,
+                    rec.handback(),
+                    rec.result() as i64,
                 )
             })
             .collect();
         let _ = writeln!(
             census,
-            "records 1..=8 (id, claim, tid, serial, custody, ctx): {records:?}"
+            "records 1..=8 (id, claim, tid, serial, custody, ctx, handback, result): {records:?}"
         );
         let c = &zone.counters;
         let claims: Vec<u64> = c.host_claims.iter().map(|n| n.load(Relaxed)).collect();
@@ -1784,6 +1786,13 @@ pub struct SoftRunTally {
     pub terminating_fault: Option<SoftFaultTermination>,
     /// Set only after the idle root-exit crossing has settled successfully.
     pub terminal_owner: Option<SoftTerminalOwner>,
+    /// Plain zone waits the seat resumed from their records, by the record's
+    /// handback (`Handback as u32`): which wake kinds reached a host resume.
+    /// For a stall report only (#4099); nothing reads it to decide.
+    pub zone_wait_resumes: std::collections::BTreeMap<u32, u64>,
+    /// The last zone-wait resume whose handback applied no value
+    /// (`Resumed`): its record id and the saved pc, x8 and x0 it resumed.
+    pub last_unvalued_resume: Option<[u64; 4]>,
 }
 
 /// The authenticated terminal source observed by the soft AArch64 carrier.
