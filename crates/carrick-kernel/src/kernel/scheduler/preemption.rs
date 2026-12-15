@@ -31,6 +31,23 @@ bitflags::bitflags! {
     }
 }
 
+/// The order of one scheduler's demand observations: a recompute that takes
+/// a later sequence read its demand after every earlier one began, so its
+/// verdicts supersede theirs (#4142 review P0-4).
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DemandObservationSeq(u64);
+
+impl DemandObservationSeq {
+    pub const NONE: Self = Self(0);
+
+    /// The next observation. A `u64` count of recomputes never wraps in a
+    /// run; saturating keeps the order total if it ever did.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+}
+
 /// Monotonically increasing ticket identifying a residency demand phase.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct DemandTicket(pub u64);
@@ -198,6 +215,13 @@ pub struct PreemptionState {
     pub(crate) deadlines: BTreeMap<(Instant, ExecutorId), DeadlineEntry>,
     pub(crate) executor_deadlines: BTreeMap<ExecutorId, Instant>,
     pub(crate) demand_counter: u64,
+    /// The last demand observation taken ([`DemandObservationSeq`]): each
+    /// recompute takes the next one under this lock before it reads any
+    /// demand, so a later sequence saw every change an earlier one saw.
+    pub(crate) demand_observed: DemandObservationSeq,
+    /// The newest demand observation whose verdicts were applied. An older
+    /// observation is stale and applies nothing (#4142 review P0-4).
+    pub(crate) demand_applied: DemandObservationSeq,
     pub(crate) event_sequence: Arc<AtomicU64>,
     pub(crate) clock: Arc<dyn MonotonicClock>,
     pub(crate) shutdown: bool,
@@ -228,6 +252,8 @@ impl PreemptionState {
             deadlines: BTreeMap::new(),
             executor_deadlines: BTreeMap::new(),
             demand_counter: 0,
+            demand_observed: DemandObservationSeq::NONE,
+            demand_applied: DemandObservationSeq::NONE,
             event_sequence,
             clock,
             shutdown: false,
