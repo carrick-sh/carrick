@@ -1090,7 +1090,7 @@ enum ChildCustodyAccess {
 ///     owner: carrick_el1_abi::El1MmHandle,
 ///     root: carrick_guest_arch::RootGpa,
 /// ) -> Option<ChildIncarnation> {
-///     stock.authenticate_child_owner(owner, root)
+///     stock.authenticate_child_owner(owner, root, todo!())
 /// }
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
