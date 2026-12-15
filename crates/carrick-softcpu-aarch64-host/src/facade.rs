@@ -5792,7 +5792,7 @@ mod tests {
         drop(storage);
     }
 
-    fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {
+    pub(in crate::facade) fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {
         let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
         stage2.geometry = MappingGeometry {
             guest_page_bytes: GUEST_PAGE_BYTES,

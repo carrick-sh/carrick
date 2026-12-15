@@ -258,8 +258,12 @@ fn soft_frame_pin_release_refuses_another_carriers_pin_and_changes_nothing() {
     assert!(free(&owner, PINNED));
 }
 
+/// #4128: a pin isolates the span it names. Pinning two pages in the middle
+/// of a four-page window leaves a window of exactly those two pages, so a
+/// cut beside it succeeds; only a cut through that pinned span (part of
+/// it) is still refused, with nothing changed.
 #[test]
-fn soft_unmap_refuses_to_cut_part_of_a_pinned_window_and_changes_nothing() {
+fn soft_unmap_refuses_to_cut_part_of_a_pinned_multi_page_span_and_changes_nothing() {
     let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
     let rw = MemPerms {
         read: true,
@@ -272,11 +276,11 @@ fn soft_unmap_refuses_to_cut_part_of_a_pinned_window_and_changes_nothing() {
         .write_gpa_bytes(PINNED + 0x1000, &PINNED_BYTES)
         .unwrap();
     let retained = stage2
-        .pin_frame(PINNED + 0x2000, 1)
+        .pin_frame(PINNED + 0x1000, 2 * GUEST_PAGE_BYTES)
         .unwrap()
-        .expect("pin a page of the window");
-    assert_eq!(retained.record.ipa, PINNED);
-    assert_eq!(retained.record.len, len as usize);
+        .expect("pin two pages of the window");
+    assert_eq!(retained.record.ipa, PINNED + 0x1000);
+    assert_eq!(retained.record.len, 2 * GUEST_PAGE_BYTES as usize);
     assert_eq!(
         retained.record.host_addr,
         retained.mapping.host.as_ptr() as usize
@@ -286,28 +290,109 @@ fn soft_unmap_refuses_to_cut_part_of_a_pinned_window_and_changes_nothing() {
         stage2
             .unmap_stage2_range(PINNED + 0x1000, GUEST_PAGE_BYTES)
             .is_err(),
-        "a pinned window was cut"
+        "part of a pinned span was cut"
     );
     assert!(
-        stage2.host_ptr(PINNED, len as usize).is_some(),
-        "a refused cut changed the window"
+        stage2
+            .host_ptr(PINNED + 0x1000, 2 * GUEST_PAGE_BYTES as usize)
+            .is_some(),
+        "a refused cut changed the pinned span"
     );
     assert_eq!(read8(&stage2, PINNED + 0x1000), PINNED_BYTES);
+    stage2
+        .unmap_stage2_range(PINNED, GUEST_PAGE_BYTES)
+        .expect("a cut beside the pinned span");
+    assert_eq!(stage2.host_ptr(PINNED, 8), None);
 
     stage2
         .release_frame_pin(retained.pin)
         .expect("release the pin");
     stage2
         .unmap_stage2_range(PINNED + 0x1000, GUEST_PAGE_BYTES)
-        .expect("an unpinned window is cut");
-    assert!(stage2.host_ptr(PINNED, GUEST_PAGE_BYTES as usize).is_some());
+        .expect("an unpinned span is cut");
     assert_eq!(stage2.host_ptr(PINNED + 0x1000, 8), None);
-    assert!(
-        stage2
-            .host_ptr(PINNED + 0x2000, 2 * GUEST_PAGE_BYTES as usize)
-            .is_some()
-    );
+    for page in [PINNED + 0x2000, PINNED + 0x3000] {
+        assert!(stage2.host_ptr(page, GUEST_PAGE_BYTES as usize).is_some());
+    }
     stage2.core.check_invariants().expect("core invariants");
+}
+
+/// #4128 on wide host pages: isolating a 4 KiB page out of a window backed
+/// by 16 KiB or 64 KiB host pages moves no byte. The host page the page
+/// shares with its neighbours is shared by every piece, and stays mapped
+/// until the last piece holding it goes: the neighbours' retirement keeps
+/// it for the pinned page, and the pin's release frees it.
+#[test]
+fn soft_pin_isolation_shares_a_straddled_host_page_until_every_piece_goes() {
+    let host_page = crate::facade::MappingGeometry::probe().host_backing_granule;
+    for granule in [
+        host_page,
+        host_page.max(16 * 1024),
+        host_page.max(64 * 1024),
+    ] {
+        let mut stage2 = crate::facade::tests::stage2_with_granule(granule);
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let pages = 8u64;
+        stage2
+            .map_owned_anonymous(PINNED, pages * GUEST_PAGE_BYTES, rw, false)
+            .unwrap();
+        for page in 0..pages {
+            stage2
+                .write_gpa_bytes(
+                    PINNED + page * GUEST_PAGE_BYTES + 0xff8,
+                    &(0x8bad_0000_0000_0000_u64 | page).to_le_bytes(),
+                )
+                .unwrap();
+        }
+        let pinned = PINNED + GUEST_PAGE_BYTES;
+        let retained = stage2
+            .pin_frame(pinned + 0x10, 1)
+            .unwrap()
+            .expect("pin one page");
+        assert_eq!(
+            (retained.record.ipa, retained.record.len),
+            (pinned, GUEST_PAGE_BYTES as usize),
+            "granule={granule}: the pin does not cover exactly its page"
+        );
+        let inherited = retained.mapping.host.as_ptr();
+        // Every neighbour keeps its bytes across the split.
+        for page in (0..pages).filter(|page| *page != 1) {
+            assert_eq!(
+                read8(&stage2, PINNED + page * GUEST_PAGE_BYTES + 0xff8),
+                (0x8bad_0000_0000_0000_u64 | page).to_le_bytes(),
+                "granule={granule} page={page}: a neighbour lost its bytes"
+            );
+        }
+        // Retire every page in one cut: the neighbours go, the pinned page
+        // is deferred and keeps the host page it shares.
+        stage2
+            .unmap_stage2_range(PINNED, pages * GUEST_PAGE_BYTES)
+            .expect("retire the whole mapping");
+        assert_eq!(stage2.host_ptr(pinned, 8), None);
+        assert_eq!(
+            stage2.host_mmap_bytes(),
+            granule as usize,
+            "granule={granule}: the pinned page keeps more, or less, than its one host page"
+        );
+        // SAFETY: the pin keeps the retired window's backing mapped.
+        let kept = unsafe { core::ptr::read_unaligned(inherited.add(0xff8).cast::<[u8; 8]>()) };
+        assert_eq!(
+            kept,
+            (0x8bad_0000_0000_0000_u64 | 1).to_le_bytes(),
+            "granule={granule}: the pinned page lost its bytes"
+        );
+        stage2
+            .release_frame_pin(retained.pin)
+            .expect("release the pin");
+        assert_eq!(stage2.host_mmap_bytes(), 0, "granule={granule}");
+        assert_eq!(stage2.alias_arena_occupied_bytes(), 0, "granule={granule}");
+        assert!(free(&stage2, pinned));
+        stage2.core.check_invariants().expect("core invariants");
+    }
 }
 
 #[test]
@@ -693,4 +778,173 @@ fn soft_refused_structural_copy_hands_back_both_pins() {
         .expect("unmap the frame");
     assert!(free(&stage2, PINNED));
     stage2.core.check_invariants().expect("core invariants");
+}
+
+/// A child's custody over one `Frame` row of the parent's private mapping,
+/// `len` bytes at `va`/`ipa`, retained through the neutral owner-fork
+/// custody, as op 3's reserve retains it.
+fn child_custody_over(stage2: &mut SoftStage2, va: u64, ipa: u64, len: u64) -> SoftChildPhysical {
+    let request = request(stage2);
+    let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
+        &SOFT_OWNER_FORK_SEAL,
+        SoftOwnerForkBackend::new(stage2),
+        Arc::new(|_, _| None),
+    );
+    let row = custody
+        .retain(
+            request,
+            PortalForkCustody::Frame {
+                va,
+                ipa,
+                len,
+                shared: false,
+            },
+        )
+        .expect("retain the parent's frames")
+        .expect("live private frames are retained");
+    NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, vec![row])
+}
+
+/// The window holding the page at `ipa`, as `(start, end)`.
+fn window_of(stage2: &SoftStage2, ipa: u64) -> Option<(u64, u64)> {
+    stage2
+        .window_for_range(ipa, GUEST_PAGE_BYTES as usize)
+        .map(|window| (window.start, window.end))
+}
+
+fn page_tag(page: u64) -> [u8; 8] {
+    (0xc0de_5eed_0000_0000_u64 | (page << 40) | page).to_le_bytes()
+}
+
+/// #4128, through the production `Aarch64Vmm::add_alias` and
+/// `Aarch64Vmm::on_unmap`, with two live processes: a parent's four-page
+/// private mapping, and a child whose custody pins pages 1 and 2 of it as
+/// one `Frame` row. The parent unmaps page 0, then page 2 alone, then maps
+/// both again; every step succeeds, as on Linux. The child keeps the bytes
+/// it inherited, the parent's remaps get fresh frames, and the child's exit
+/// frees exactly its one retired page.
+#[test]
+fn soft_parent_partial_munmap_of_a_mapping_its_child_pins_succeeds_and_the_child_keeps_its_pages() {
+    let pages = 4u64;
+    let (mut vmm, _dispatcher, kernel, mm) = make_test_vmm();
+    let old = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        PARENT_VA,
+        pages * GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    let page = |n: u64| old + n * GUEST_PAGE_BYTES;
+    let va = |n: u64| PARENT_VA + n * GUEST_PAGE_BYTES;
+    let (child, inherited) = {
+        let mut stage2 = vmm.stage2.arbiter.borrow_when_released();
+        assert_eq!(window_of(&stage2, page(1)), Some((page(0), page(4))));
+        for n in 0..pages {
+            stage2
+                .write_gpa_bytes(page(n) + 0xff8, &page_tag(n))
+                .expect("the parent writes its page");
+        }
+        let inherited = stage2
+            .host_ptr(page(1), 2 * GUEST_PAGE_BYTES as usize)
+            .expect("the inherited pages' host bytes");
+        let child = child_custody_over(&mut stage2, va(1), page(1), 2 * GUEST_PAGE_BYTES);
+        for n in 0..pages {
+            assert_eq!(read8(&stage2, page(n) + 0xff8), page_tag(n));
+        }
+        (child, inherited)
+    };
+    let occupied = vmm.alias_arena_occupied_bytes();
+    assert_eq!(occupied, pages * GUEST_PAGE_BYTES);
+
+    // The parent unmaps page 0, which the child does not hold, then page 2
+    // alone, which it does.
+    vmm.on_unmap(va(0), GUEST_PAGE_BYTES as usize)
+        .expect("the parent unmaps a page beside its child's pin");
+    vmm.on_unmap(va(2), GUEST_PAGE_BYTES as usize)
+        .expect("the parent unmaps one page its child pins");
+    assert_eq!(vmm.resolve_alias_gpa(va(0), va(0), 8), None);
+    assert_eq!(vmm.resolve_alias_gpa(va(2), va(2), 8), None);
+    for n in [1, 3] {
+        assert_eq!(
+            vmm.resolve_alias_gpa(va(n), va(n), 8),
+            Some(page(n)),
+            "the parent lost page {n}, which it never unmapped"
+        );
+        // One pin per page: page 1 is a window of its own, and so is page 3,
+        // the survivor of its split.
+        assert_eq!(
+            window_of(&vmm.stage2.arbiter.borrow_when_released(), page(n)),
+            Some((page(n), page(n + 1))),
+            "page {n} is not a window of its own"
+        );
+        assert_eq!(
+            read8(&vmm.stage2.arbiter.borrow_when_released(), page(n) + 0xff8),
+            page_tag(n),
+            "the parent's page {n} lost its bytes"
+        );
+    }
+
+    // The parent maps both again: fresh, zeroed frames.
+    let fresh0 = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        va(0),
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    let fresh2 = vmm_add_anon_alias_with(
+        &mut vmm,
+        &kernel,
+        mm,
+        va(2),
+        GUEST_PAGE_BYTES,
+        HostAliasSharing::Private,
+    );
+    assert_ne!(
+        fresh2,
+        page(2),
+        "the parent's remap took the pinned page's GPA"
+    );
+    {
+        let stage2 = vmm.stage2.arbiter.borrow_when_released();
+        for fresh in [fresh0, fresh2] {
+            assert_eq!(read8(&stage2, fresh + 0xff8), [0; 8]);
+        }
+        assert!(!free(&stage2, page(2)), "the pinned page's GPA was freed");
+    }
+    // SAFETY: the child's pins keep both inherited windows' backings mapped.
+    let kept = |n: usize| unsafe {
+        core::ptr::read_unaligned(
+            inherited
+                .add(n * GUEST_PAGE_BYTES as usize + 0xff8)
+                .cast::<[u8; 8]>(),
+        )
+    };
+    assert_eq!(kept(0), page_tag(1), "the child's page 1 lost its bytes");
+    assert_eq!(kept(1), page_tag(2), "the child's page 2 lost its bytes");
+    assert_eq!(
+        vmm.alias_arena_occupied_bytes(),
+        occupied + GUEST_PAGE_BYTES,
+        "the parent's live pages and the child's one retired page are miscounted"
+    );
+
+    // The child exits: exactly its retired page 2 is freed; page 1, which
+    // the parent still maps, stays.
+    child.release(
+        &SOFT_OWNER_FORK_SEAL,
+        &mut *vmm.stage2.arbiter.borrow_when_released(),
+    );
+    assert_eq!(
+        vmm.alias_arena_occupied_bytes(),
+        occupied,
+        "the child's exit freed more, or less, than its one retired page"
+    );
+    let stage2 = vmm.stage2.arbiter.borrow_when_released();
+    assert!(free(&stage2, page(2)));
+    assert_eq!(read8(&stage2, page(1) + 0xff8), page_tag(1));
+    assert_eq!(read8(&stage2, page(3) + 0xff8), page_tag(3));
+    stage2.core.check_invariants().expect("core invariants");
+    assert_eq!(stage2.core.extent_count(), stage2.core.mapping_count());
 }
