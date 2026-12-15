@@ -449,6 +449,45 @@ mod zone_wait_return_tests {
         );
     }
 
+    /// #4099: the one ending rule every host resume of a record applies. A
+    /// finished wait's value is written only for a call saved after its
+    /// `SVC` that returns to user space; a call saved at its `SVC` replays
+    /// with its original `x0`, an owner continuation finishes the call
+    /// itself, and a `Resumed` record already holds its return.
+    #[test]
+    fn a_wait_ending_is_written_only_after_its_svc_on_a_user_return() {
+        use carrick_sched_core::object_wait::{OwnerEntry, ResumeDisposition};
+
+        use super::SyscallEnding;
+        let result = 0x8000_0000_0000_0005_u64;
+        let user = ResumeDisposition::UserReturn;
+        let owner = ResumeDisposition::OwnerContinuation(OwnerEntry::Syscall);
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Woken), result, user, false),
+            Ok(SyscallEnding::Return(result as i64))
+        );
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Timeout), result, user, false),
+            Ok(SyscallEnding::Return(-110))
+        );
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Woken), result, user, true),
+            Ok(SyscallEnding::AsSaved)
+        );
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Woken), result, owner, false),
+            Ok(SyscallEnding::AsSaved)
+        );
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Resumed), result, user, false),
+            Ok(SyscallEnding::AsSaved)
+        );
+        assert_eq!(
+            SyscallEnding::of_wait(Some(Handback::Service), result, user, false),
+            Err(Some(Handback::Service))
+        );
+    }
+
     /// A record the host made runnable as a service, a cancelled one and
     /// one with no handback are refused, each naming what it held.
     #[test]
