@@ -76,11 +76,44 @@ struct SoftRunSummary {
     ipc_custody_resumes: u64,
     /// `IPC_HANDBACK_NR` traps settled through the shared `drive_ipc_route` path.
     ipc_handbacks: u64,
+    /// The EL1 adapter's ring pipe/eventfd/epoll wait census
+    /// (`Counters::ipc_waits` by `IpcWait` name) and its host leaves
+    /// (`Counters::ipc_leaves` summed); `None` when EL1 counters are
+    /// unavailable (#4118).
+    ipc_ring_waits: Option<IpcRingWaits>,
     /// The authenticated terminal source, when the idle root-exit route settled.
     terminal_owner: Option<&'static str>,
     /// The root vCPU's soft-CPU work across the whole run; absent when the
     /// carrier failed.
     soft_cpu: Option<SoftCpuWork>,
+}
+
+/// Each ring IPC wait cause the EL1 adapter counted, and the calls it left
+/// for the host (#4118).
+#[derive(Debug, serde::Serialize)]
+struct IpcRingWaits {
+    parked: u64,
+    woke_in_ring: u64,
+    woke_deferred: u64,
+    leaves: u64,
+}
+
+impl IpcRingWaits {
+    fn from_counters(counters: &carrick_el1_abi::Counters) -> Self {
+        use carrick_el1_abi::IpcWait;
+        use std::sync::atomic::Ordering;
+        let wait = |cause: IpcWait| counters.ipc_waits[cause as usize].load(Ordering::Relaxed);
+        Self {
+            parked: wait(IpcWait::Parked),
+            woke_in_ring: wait(IpcWait::WokeInRing),
+            woke_deferred: wait(IpcWait::WokeDeferred),
+            leaves: counters
+                .ipc_leaves
+                .iter()
+                .map(|count| count.load(Ordering::Relaxed))
+                .sum(),
+        }
+    }
 }
 
 /// The soft CPU's own cost counters for the root vCPU
@@ -255,6 +288,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
         executor_entries: 0,
         ipc_custody_resumes: 0,
         ipc_handbacks: 0,
+        ipc_ring_waits: None,
         terminal_owner: None,
         soft_cpu: None,
     };
@@ -284,6 +318,7 @@ fn run_to_status(options: &SoftRunOptions<'_>) -> Result<i32> {
                     })
                     .collect()
             });
+            summary.ipc_ring_waits = el1_counters(&run.engine).map(IpcRingWaits::from_counters);
             summary.census_published = publish_census(&run.engine)?;
             summary.executor_entries = metrics.executor_entries;
             summary.ipc_custody_resumes = metrics.ipc_custody_resumes;

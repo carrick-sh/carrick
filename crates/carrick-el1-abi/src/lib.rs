@@ -1914,6 +1914,7 @@ carrick_core_abi::shared_layout!(Counters {
     syscall_frame_slots,
     fault_parks_on_probed_cause,
     process_entries,
+    ipc_waits,
     capacity,
 });
 
@@ -4444,9 +4445,52 @@ pub struct Counters {
     /// paid, by [`ProcessEntrySite`] (#3229): one served call owes at most
     /// one, the dispatch entry, when its return has no work.
     pub process_entries: [AtomicU64; ProcessEntrySite::COUNT],
+    /// Pipe, eventfd and epoll waits the EL1 adapter served in the ring, by
+    /// [`IpcWait`]: each cause counted where it happens, beside
+    /// [`Self::ipc_leaves`] (#4118).
+    pub ipc_waits: [AtomicU64; IpcWait::COUNT],
     /// Fork refusals, unavailable fault selections and the kernel heap
     /// gauge (#3231 section 5).
     pub capacity: CapacityCensus,
+}
+
+/// How a pipe, eventfd or epoll wait the EL1 adapter served in the ring
+/// progressed (#4118): the call enrolled on its object's wait queue and
+/// parked, and a ring writer's notification of that queue either queued
+/// the waiter in the ring or deferred it to the host. Append only.
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+#[repr(usize)]
+pub enum IpcWait {
+    /// A would-block call enrolled on its object's wait queue and parked.
+    Parked = 0,
+    /// Waiters a ring notification of an object's wait queue queued in the
+    /// ring (an in-ring wake).
+    WokeInRing = 1,
+    /// Waiters a ring notification left to the host (a stopped home slot
+    /// or address-space admission prevented placement).
+    WokeDeferred = 2,
+}
+
+impl IpcWait {
+    pub const COUNT: usize = 3;
+
+    /// Every variant, in ordinal order.
+    pub const ALL: [IpcWait; Self::COUNT] = [Self::Parked, Self::WokeInRing, Self::WokeDeferred];
+
+    /// The stable snake_case name reports key this variant by.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Parked => "parked",
+            Self::WokeInRing => "woke_in_ring",
+            Self::WokeDeferred => "woke_deferred",
+        }
+    }
 }
 
 /// Where a ring syscall entered the shared Linux process runtime (#3229).
@@ -4505,6 +4549,7 @@ impl Counters {
             syscall_frame_slots: AtomicU64::new(0),
             fault_parks_on_probed_cause: AtomicU64::new(0),
             process_entries: [const { AtomicU64::new(0) }; ProcessEntrySite::COUNT],
+            ipc_waits: [const { AtomicU64::new(0) }; IpcWait::COUNT],
             capacity: CapacityCensus::new(),
         }
     }
@@ -4582,6 +4627,9 @@ impl Counters {
             Ordering::Relaxed,
         );
         for (target, source) in snapshot.process_entries.iter().zip(&self.process_entries) {
+            target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        for (target, source) in snapshot.ipc_waits.iter().zip(&self.ipc_waits) {
             target.store(source.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         snapshot.capacity.copy_from(&self.capacity);
@@ -7081,7 +7129,8 @@ mod tests {
                 + 32 * 16
                 + 1
                 + 1
-                + ProcessEntrySite::COUNT)
+                + ProcessEntrySite::COUNT
+                + IpcWait::COUNT)
                 * 8
                 + core::mem::size_of::<CapacityCensus>()
         );
