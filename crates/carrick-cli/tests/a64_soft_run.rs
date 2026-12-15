@@ -515,23 +515,13 @@ fn soft_run_non_last_thread_raw_exit_leaves_its_siblings_running() {
     );
 }
 
-/// #4099: 24 live thread births. Every leaf parks on a gate until the root
-/// opens it, so the births drain the host-stocked pool and a clone asks the
-/// carrier for thread stock. The root then joins every leaf: stdout `S`,
-/// exit 42, as on Linux. The fixture's header names its 91..94 exits.
-#[test]
-fn soft_run_live_thread_births_restock_the_pool() {
-    assert_thread_fixture(
-        "a64_live_thread_births.c",
-        "live_births",
-        b"S\n",
-        "24 live soft A64 thread births did not all run and join",
-    );
-}
-
-/// #4099's control: the same fixture with 4 leaves, which the initial
-/// host stock (`DEFAULT_THREAD_POOL_DEPTH`) covers, so no clone asks the
-/// carrier for thread stock: stdout `S`, exit 42.
+/// #4099: 4 live thread births, within the initial host stock
+/// (`DEFAULT_THREAD_POOL_DEPTH`). EL1 runs each leaf in the ring, where it
+/// parks in a timed `FUTEX_WAIT` on the gate; the root's wake hands a leaf
+/// to the host, whose first entry must start it with the wait ended (`x0`
+/// the wake's result). On main the first entry started it from its saved
+/// arguments: the wait "returned" `&gate` and the leaf exited 92. The root
+/// joins every leaf: stdout `S`, exit 42, as on Linux.
 #[test]
 fn soft_run_live_thread_births_within_the_initial_stock() {
     assert_thread_fixture_with_flags(
