@@ -831,6 +831,13 @@ fn foreign_context(exec: GrantExecution) -> GrantExecution {
     )
 }
 
+/// `exec` whose binding names another MM than the address context it runs.
+fn foreign_binding(exec: GrantExecution) -> GrantExecution {
+    let mut binding = exec.binding;
+    binding.mm = EntryMmKey::from_raw(999);
+    GrantExecution::new(exec.cpu, binding, exec.context)
+}
+
 /// `exec` with no issued binding: the task key is zero.
 fn unissued(exec: GrantExecution) -> GrantExecution {
     let mut binding = exec.binding;
@@ -841,7 +848,8 @@ fn unissued(exec: GrantExecution) -> GrantExecution {
 /// A child's retire is authority over its custody only from an issued
 /// binding of the child's MM whose address context runs that same MM, at
 /// the child's root and incarnation. A retire whose context names another
-/// MM, or whose binding is not issued, is refused `Stale` and changes
+/// MM, whose binding names another MM than its context, or whose binding is
+/// not issued, is refused `Stale` and changes
 /// nothing; the live child's own retire then reclaims it once (#4137
 /// confirming review P0-2).
 #[test]
@@ -858,6 +866,7 @@ fn a_retire_from_a_foreign_context_or_unissued_binding_is_refused_on<T: ChildAdd
     let mut sink = f.sink();
     for (why, wrong) in [
         ("a foreign address context", foreign_context(live)),
+        ("a binding of another MM", foreign_binding(live)),
         ("an unissued binding", unissued(live)),
     ] {
         // The guest writes the wire words itself; the carrier never builds
@@ -912,6 +921,7 @@ fn an_exec_from_a_foreign_context_or_unissued_binding_is_refused_on<T: ChildAddr
     let successor = successor(310);
     for (id, why, wrong) in [
         (2, "a foreign address context", foreign_context(live)),
+        (5, "a binding of another MM", foreign_binding(live)),
         (3, "an unissued binding", unissued(live)),
     ] {
         let lease = f.lease(id);
