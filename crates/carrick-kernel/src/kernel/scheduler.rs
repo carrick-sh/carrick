@@ -6158,12 +6158,16 @@ impl Scheduler {
     }
 
     /// Attach a preemption driver to this scheduler.
-    pub fn attach_preemption_driver(&self) -> Result<(), PreemptionDriverError> {
-        self.preemption.lock().attach_driver()
+    pub fn attach_preemption_driver(self: &Arc<Self>) -> Result<(), PreemptionDriverError> {
+        self.preemption.lock().attach_driver()?;
+        self.kernel
+            .attach_zone_demand_scheduler(Arc::downgrade(self));
+        Ok(())
     }
 
     /// Detach the preemption driver from this scheduler.
     pub fn detach_preemption_driver(&self) {
+        self.kernel.detach_zone_demand_scheduler(self);
         self.preemption.lock().detach_driver();
     }
 
@@ -11914,6 +11918,115 @@ mod tests {
                 scheduler.has_deadline(executor.id()),
                 "a member queued on the CPL0 carrier zone is demand on its CPU"
             );
+            drop(running);
+            scheduler.close();
+        }
+
+        /// #4142 review P0-2: the `el1_delegation` host-work boundary
+        /// (`settle_host_work_boundary` -> `deliver_boundary_wakes`) on a
+        /// CPL0 carrier zone (no process-global ARM zone and no process-global
+        /// handback publisher) notifies THIS kernel's preemption-driven
+        /// scheduler when a member is queued on the carrier zone, arming the
+        /// running leader's fairness deadline. With no queued member, the
+        /// boundary leaves the leader uncontended.
+        #[test]
+        fn a_carrier_zone_boundary_notice_arms_fairness_deadline() {
+            use carrick_sched_core::{
+                CarrierZoneWake, OwedPasses, ParkedContextWords, SlotId as ZoneSlot, ZoneTables,
+            };
+            struct Carrier(&'static ZoneTables<ParkedContextWords>);
+            impl CarrierZoneWake<ParkedContextWords> for Carrier {
+                fn zone(&self) -> &ZoneTables<ParkedContextWords> {
+                    self.0
+                }
+                fn resched(&self, _: ZoneSlot) {}
+                fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                    None
+                }
+            }
+            const MM: u64 = 0x4142_2100;
+            let layout = std::alloc::Layout::new::<ZoneTables<ParkedContextWords>>();
+            // SAFETY: the shared zone ABI's empty state is all-zero; the
+            // fixture leaks it for the 'static carrier binding.
+            let zone: &'static ZoneTables<ParkedContextWords> =
+                unsafe { &*std::alloc::alloc_zeroed(layout).cast() };
+            let slot = ZoneSlot::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+
+            let (kernel, root) = bootstrap(14_149);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 49);
+            let owner = Arc::new(crate::el1_ipc::HostIpc::new(1 << 20).unwrap());
+            assert!(owner.bind_carrier_zone(Arc::new(Carrier(zone))).is_ok());
+            kernel.install_ipc_for_test(owner);
+            assert!(
+                crate::el1_zone::zone().is_none(),
+                "the CPL0 shape: no process-global zone"
+            );
+
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            scheduler
+                .attach_preemption_driver()
+                .expect("attach preemption driver");
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+
+            // Negative case: settling a host-work doorbell while the carrier
+            // zone is empty must leave the running leader without a deadline.
+            let waker = carrick_el1_abi::CurrentTask::new();
+            waker.linux.mark_pending_host_work();
+            let empty_doorbell = waker.linux.take_host_work_doorbell();
+            assert!(empty_doorbell.is_some());
+            crate::el1_delegation::settle_host_work_boundary(&kernel, false, empty_doorbell);
+            assert!(
+                !scheduler.has_deadline(executor.id()),
+                "an empty carrier zone boundary must not arm a fairness deadline"
+            );
+
+            // Positive case: queue a ring member on slot 0 and settle the
+            // WORK_PORT doorbell through `settle_host_work_boundary`.
+            let member = zone
+                .alloc_record(carrick_sched_core::ThreadIdentity {
+                    tid: 41_49,
+                    serial: 41_490,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            assert!(
+                zone.requeue_preempted(slot, member, &OwedPasses::new())
+                    .is_queued()
+            );
+            waker.linux.mark_pending_host_work();
+            let doorbell = waker.linux.take_host_work_doorbell();
+            assert!(doorbell.is_some());
+            crate::el1_delegation::settle_host_work_boundary(&kernel, false, doorbell);
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "the CPL0 host-work boundary must arm fairness demand on this kernel's scheduler"
+            );
+
+            // Detaching the driver must unlink this scheduler from the kernel.
+            scheduler.detach_preemption_driver();
             drop(running);
             scheduler.close();
         }
