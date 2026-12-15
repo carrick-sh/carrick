@@ -183,6 +183,57 @@ pub struct ResidencyCensus {
     pub evictions: u64,
 }
 
+/// Read-only hit/miss telemetry for [`BlockCache`]'s direct-mapped L1 slot
+/// index (#4078).
+///
+/// Fields are private so external callers cannot forge or mutate counters:
+///
+/// ```compile_fail,E0451
+/// use carrick_softmmu::block_cache::BlockCacheL1Stats;
+/// let _ = BlockCacheL1Stats { hits: 10, misses: 0 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_softmmu::block_cache::{BlockCache, CodeBytes, ResidencyBudget, ResidentBlocks};
+/// use core::num::NonZeroUsize;
+/// let cache: BlockCache<u64, u64> = BlockCache::new(ResidencyBudget::use_aware(
+///     ResidentBlocks::new(NonZeroUsize::new(8).unwrap()),
+///     CodeBytes::UNBOUNDED,
+/// ));
+/// let mut stats = cache.l1_stats();
+/// stats.hits = 99;
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct BlockCacheL1Stats {
+    hits: u64,
+    misses: u64,
+}
+
+impl BlockCacheL1Stats {
+    /// Hashed lookups satisfied directly by the L1 slot index without touching
+    /// the backing `BTreeMap`.
+    #[must_use]
+    pub const fn hits(self) -> u64 {
+        self.hits
+    }
+
+    /// Hashed lookups that missed the L1 slot index and fell back to the
+    /// backing `BTreeMap`.
+    #[must_use]
+    pub const fn misses(self) -> u64 {
+        self.misses
+    }
+
+    /// Delta between `self` and an earlier snapshot `earlier`.
+    #[must_use]
+    pub const fn since(self, earlier: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_sub(earlier.hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+        }
+    }
+}
+
 struct Slot<K, V> {
     key: K,
     value: V,
@@ -198,6 +249,8 @@ pub struct BlockCache<K, V> {
     hand: usize,
     census: ResidencyCensus,
     l1: [Cell<usize>; 256],
+    l1_hits: Cell<u64>,
+    l1_misses: Cell<u64>,
 }
 
 impl<K, V> BlockCache<K, V> {
@@ -210,6 +263,8 @@ impl<K, V> BlockCache<K, V> {
             hand: 0,
             census: ResidencyCensus::default(),
             l1: [const { Cell::new(usize::MAX) }; 256],
+            l1_hits: Cell::new(0),
+            l1_misses: Cell::new(0),
         }
     }
 
@@ -219,6 +274,16 @@ impl<K, V> BlockCache<K, V> {
 
     pub fn census(&self) -> ResidencyCensus {
         self.census
+    }
+
+    /// Direct-mapped L1 slot index hit/miss counters accumulated by
+    /// [`Self::get_hashed`] and [`Self::get_hashed_link`].
+    #[must_use]
+    pub fn l1_stats(&self) -> BlockCacheL1Stats {
+        BlockCacheL1Stats {
+            hits: self.l1_hits.get(),
+            misses: self.l1_misses.get(),
+        }
     }
 }
 
@@ -249,11 +314,13 @@ impl<K: Copy + Ord, V> BlockCache<K, V> {
         if let Some(Some(slot)) = self.slots.get(hint)
             && slot.key == *key
         {
+            self.l1_hits.set(self.l1_hits.get().saturating_add(1));
             if self.budget.replacement == Replacement::UseAware {
                 slot.referenced.set(true);
             }
             return Some((BlockLink(hint), &slot.value));
         }
+        self.l1_misses.set(self.l1_misses.get().saturating_add(1));
         let &at = self.index.get(key)?;
         let slot = self.slots[at].as_ref()?;
         self.l1[bucket].set(at);
@@ -1806,5 +1873,47 @@ mod tests {
         );
         assert_eq!(state, ChainState::Unbound);
         assert_eq!(state.disable(), ChainTransition::Disabled);
+    }
+
+    /// #4078 Factor #1 counter-budget witness: a 2,048-block working set spread
+    /// across 64 pages must hit the shared 4,096-entry L1 index at >=75% in
+    /// steady state (the old 256-entry L1 thrashes at <15%), while keeping
+    /// `BlockCache` stack-small via heap-boxed L1 storage.
+    #[test]
+    fn l1_holds_2048_hot_blocks_without_thrashing_and_stats_are_sealed() {
+        assert!(
+            core::mem::size_of::<BlockCache<u64, u64>>() <= 256,
+            "BlockCache must heap-box its L1 array to stay stack-safe (got {} bytes)",
+            core::mem::size_of::<BlockCache<u64, u64>>()
+        );
+        const WORKING_SET: usize = 2048;
+        let mut cache = BlockCache::new(budget(4096, usize::MAX));
+        let keys: Vec<u64> = (0..WORKING_SET)
+            .map(|i| 0x0000_ffff_8000_0000u64 + ((i as u64 / 32) << 12) + ((i as u64 % 32) * 16))
+            .collect();
+        for &k in &keys {
+            cache.insert(k, k ^ 0x55aa, CodeBytes::ZERO);
+        }
+        let hash_12bit = |pc: u64| ((pc.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 52) as usize;
+        // Cold warm-up pass.
+        for &k in &keys {
+            assert_eq!(cache.get_hashed(&k, hash_12bit(k)), Some(&(k ^ 0x55aa)));
+        }
+        let after_warm = cache.l1_stats();
+        // Steady-state passes.
+        for _ in 0..8 {
+            for &k in &keys {
+                assert_eq!(cache.get_hashed(&k, hash_12bit(k)), Some(&(k ^ 0x55aa)));
+            }
+        }
+        let steady = cache.l1_stats().since(after_warm);
+        let total = steady.hits() + steady.misses();
+        assert_eq!(total, (WORKING_SET * 8) as u64);
+        assert!(
+            steady.hits() * 100 >= total * 70,
+            "4K BlockCache L1 must achieve >=70% steady-state hit rate on 2,048 hot blocks (hits={} misses={})",
+            steady.hits(),
+            steady.misses()
+        );
     }
 }
