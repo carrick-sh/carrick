@@ -121,7 +121,7 @@ impl GuestMemory for SoftMemory {
         &mut self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::HostVa> {
+    ) -> Option<carrick_softmmu::InlineRamPage> {
         self.stage2.inline_ram_page(frame, writable)
     }
 
@@ -286,9 +286,11 @@ mod tests {
         let r1 = memory.inline_ram_page(f1, false).expect("f1 readable");
         let w0 = memory.inline_ram_page(f0, true).expect("f0 writable");
         let w1 = memory.inline_ram_page(f1, true).expect("f1 writable");
-        assert_eq!(r0, w0);
-        assert_eq!(r1, w1);
-        assert_ne!(r0, r1);
+        assert!(!r0.is_writable() && !r1.is_writable());
+        assert!(w0.is_writable() && w1.is_writable());
+        assert_eq!(r0.host_va(), w0.host_va());
+        assert_eq!(r1.host_va(), w1.host_va());
+        assert_ne!(r0.host_va(), r1.host_va());
 
         assert_eq!(
             memory.inline_ram_page(misaligned, false),
@@ -403,6 +405,660 @@ mod tests",
             extent_table_owners,
             vec![("facade.rs".to_owned(), 1)],
             "SoftStage2 in facade.rs must be the sole ExtentTable owner"
+        );
+    }
+
+    /// Production-entry `run_controlled` + real `SoftMemory` witness (#4098 P0-2 & M13):
+    /// drives an `inline_memory() == true` executor over real `BlockMemory::read_tlb()`
+    /// and `BlockMemory::write_tlb()` across:
+    /// 1. Non-zero page offset (`0x128`) PA masking into both read and write planes (M13).
+    /// 2. Guest `MSR TTBR0_EL1` + `ISB` address-space switch inside one run without
+    ///    `TLBI` (M17 `regime-read` + M18 `regime-write`).
+    /// 3. Host stage-1 remap (`DATA_A -> DATA_C`) + stage-2 RO permission downgrade
+    ///    between two `run_controlled` calls sharing one `DispatchCache` (M15
+    ///    `drop-read` + M16 `drop-write`).
+    #[test]
+    fn run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch() {
+        use carrick_guest_arch::GuestVa;
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+        use carrick_softcpu_aarch64::dispatch::{
+            AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
+            RunControl, Stop, Tenure, run_controlled,
+        };
+        use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
+        use carrick_softcpu_aarch64::state::{
+            CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+            SystemValue,
+        };
+        use carrick_softcpu_aarch64::translate::{
+            BlockExit, BlockLimits, Terminator, TranslatedBlock,
+        };
+        use carrick_softcpu_aarch64::{
+            Gpr, Instruction, MemoryAddress, MemoryOperation, MemoryRegister, OperandRegister,
+        };
+        use carrick_softmmu::{SoftTlb, SoftTlbEntry};
+
+        const PAGE: u64 = PAGE_SIZE_4K;
+        const CODE: u64 = 0x1_0000;
+        const DATA_VA: u64 = 0x2_0000;
+        const DATA_OFF: u64 = 0x128;
+        const TABLES_A: u64 = 0x4_0000;
+        const TABLES_B: u64 = 0x5_0000;
+        const DATA_A: u64 = 0x6_0000;
+        const DATA_B: u64 = 0x7_0000;
+        const DATA_C: u64 = 0x8_0000;
+
+        struct InlineProbeExecutor {
+            read_hits: u64,
+            write_hits: u64,
+        }
+
+        impl ExecuteBlock for InlineProbeExecutor {
+            type Error = &'static str;
+            type Code = ();
+            fn retain_blocks(&self) -> bool {
+                true
+            }
+            fn retain_stage1(&self) -> bool {
+                true
+            }
+            fn inline_memory(&self) -> bool {
+                true
+            }
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &(),
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                self.execute_with_memory(block, code, cpu, BlockMemory::empty())
+            }
+            fn execute_with_memory(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                cpu: &mut CpuState,
+                memory: BlockMemory<'_>,
+            ) -> Result<usize, Self::Error> {
+                for i in block.guest().instructions() {
+                    if let Instruction::ScalarMemory(s) = i.instruction() {
+                        let MemoryAddress::Immediate { base, offset, .. } = s.address else {
+                            return Err("unexpected scalar address");
+                        };
+                        let va = cpu
+                            .read_operand(base)
+                            .0
+                            .wrapping_add(offset.bytes() as i64 as u64);
+                        let va_page = va & !(PAGE - 1);
+                        let idx = SoftTlb::index_for(GuestVa::new(va));
+                        match s.operation {
+                            MemoryOperation::Load => {
+                                let entry = memory
+                                    .read_tlb()
+                                    .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx));
+                                if (entry.tag & 1) == 0 && entry.tag == va_page {
+                                    let host_ptr = entry.translate(GuestVa::new(va)) as *const u64;
+                                    // SAFETY: `read_tlb` entry is live for this launch.
+                                    let val = unsafe { core::ptr::read_unaligned(host_ptr) };
+                                    if let MemoryRegister::Integer { register, .. } = s.register {
+                                        cpu.write_operand(register, RegisterValue(val));
+                                    }
+                                    self.read_hits += 1;
+                                    continue;
+                                }
+                            }
+                            MemoryOperation::Store => {
+                                let entry = memory
+                                    .write_tlb()
+                                    .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx));
+                                if (entry.tag & 1) == 0 && entry.tag == va_page {
+                                    let host_ptr = entry.translate(GuestVa::new(va)) as *mut u64;
+                                    let val = match s.register {
+                                        MemoryRegister::Integer { register, .. } => {
+                                            cpu.read_operand(register).0
+                                        }
+                                        _ => return Err("unexpected store reg"),
+                                    };
+                                    // SAFETY: `write_tlb` entry is live and writable for this launch.
+                                    unsafe { core::ptr::write_unaligned(host_ptr, val) };
+                                    self.write_hits += 1;
+                                    continue;
+                                }
+                            }
+                            _ => return Err("unexpected scalar op"),
+                        }
+                        let exit_idx = block
+                            .exits()
+                            .iter()
+                            .position(|e| *e == BlockExit::Handler(*i))
+                            .ok_or("missing inline handler exit")?;
+                        return Ok(exit_idx);
+                    }
+                    match i.instruction() {
+                        Instruction::Hint(carrick_softcpu_aarch64::Hint::Nop)
+                        | Instruction::Barrier(_) => {}
+                        _ if i.class().terminates() => {}
+                        _ => return Err("unexpected non-inline instruction"),
+                    }
+                }
+                match block.terminator() {
+                    Terminator::Handler(e) | Terminator::Jump(e) | Terminator::Fallthrough(e) => {
+                        Ok(e)
+                    }
+                    Terminator::Conditional { .. } => Err("unexpected conditional"),
+                }
+            }
+        }
+
+        let put = |mem: &mut SoftMemory, pa: u64, bytes: &[u8]| {
+            mem.stage2_mut()
+                .write_gpa_bytes(pa, bytes)
+                .expect("write fixture bytes");
+        };
+        let get_u64 = |mem: &mut SoftMemory, pa: u64| -> u64 {
+            let mut buf = [0u8; 8];
+            mem.read(VirtualAddress(pa), &mut buf).expect("read u64");
+            u64::from_le_bytes(buf)
+        };
+        let set_x = |cpu: &mut CpuState, n: u8, v: u64| {
+            cpu.write_operand(OperandRegister::Gpr(Gpr::new(n).unwrap()), RegisterValue(v));
+        };
+        let get_x = |cpu: &CpuState, n: u8| {
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(n).unwrap()))
+                .0
+        };
+
+        let mut memory = SoftMemory::new().expect("allocate SoftMemory");
+        for pa in [
+            TABLES_A,
+            TABLES_A + PAGE,
+            TABLES_A + 2 * PAGE,
+            TABLES_A + 3 * PAGE,
+            TABLES_B,
+            TABLES_B + PAGE,
+            TABLES_B + 2 * PAGE,
+            TABLES_B + 3 * PAGE,
+            CODE,
+            DATA_A,
+            DATA_B,
+            DATA_C,
+        ] {
+            memory.map_zero(FrameGpa::new(pa)).expect("map page");
+        }
+        let table = |next: u64| next | 0b11;
+        let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        for (root, data_pa) in [(TABLES_A, DATA_A), (TABLES_B, DATA_B)] {
+            put(&mut memory, root, &table(root + PAGE).to_le_bytes());
+            put(
+                &mut memory,
+                root + PAGE,
+                &table(root + 2 * PAGE).to_le_bytes(),
+            );
+            put(
+                &mut memory,
+                root + 2 * PAGE,
+                &table(root + 3 * PAGE).to_le_bytes(),
+            );
+            let l3 = root + 3 * PAGE;
+            put(
+                &mut memory,
+                l3 + 8 * (CODE / PAGE),
+                &leaf(CODE).to_le_bytes(),
+            );
+            put(
+                &mut memory,
+                l3 + 8 * (DATA_VA / PAGE),
+                &leaf(data_pa).to_le_bytes(),
+            );
+        }
+
+        // Program 1: warm read+write at non-zero offset DATA_OFF (0x128), hit
+        // both inline once (proves PA masking installed page-aligned frames),
+        // then switch TTBR0_EL1 to TABLES_B + ISB and read+write DATA_VA again.
+        let prog1: [u32; 9] = [
+            0xf940_0144, // ldr x4, [x10]  (cold -> populates inline_read)
+            0xf900_0145, // str x5, [x10]  (cold -> populates inline_write)
+            0xf940_0148, // ldr x8, [x10]  (hot -> MUST hit inline_read)
+            0xf900_0145, // str x5, [x10]  (hot -> MUST hit inline_write)
+            0xd518_2002, // msr ttbr0_el1, x2 (switch to TABLES_B)
+            0xd503_3fdf, // isb
+            0xf940_0146, // ldr x6, [x10]  (MUST read DATA_B, not stale DATA_A)
+            0xf900_0147, // str x7, [x10]  (MUST write DATA_B, not clobber DATA_A)
+            0xd400_0042, // hvc #2
+        ];
+        for (idx, word) in prog1.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &word.to_le_bytes());
+        }
+        // Program 2: read + write + hvc #2 (tests run-end drop flush across remap + RO).
+        let prog2: [u32; 3] = [
+            0xf940_0144, // ldr x4, [x10]
+            0xf900_0145, // str x5, [x10]
+            0xd400_0042, // hvc #2
+        ];
+        for (idx, word) in prog2.into_iter().enumerate() {
+            put(
+                &mut memory,
+                CODE + 0x100 + 4 * idx as u64,
+                &word.to_le_bytes(),
+            );
+        }
+
+        put(
+            &mut memory,
+            DATA_A + DATA_OFF,
+            &0xaaaa_1111_2222_3333u64.to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            DATA_B + DATA_OFF,
+            &0xbbbb_4444_5555_6666u64.to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            DATA_C + DATA_OFF,
+            &0xfeed_face_cafe_beefu64.to_le_bytes(),
+        );
+
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES_A);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+        set_x(&mut cpu, 2, TABLES_B);
+        set_x(&mut cpu, 5, 0x5555_aaaa_0000_0001);
+        set_x(&mut cpu, 7, 0x7777_bbbb_0000_0002);
+        set_x(&mut cpu, 10, DATA_VA + DATA_OFF);
+
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = InlineProbeExecutor {
+            read_hits: 0,
+            write_hits: 0,
+        };
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+        let r1 = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            r1.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert!(
+            exec.read_hits >= 1 && exec.write_hits >= 1,
+            "non-zero page offset read/write must install page-aligned frame into inline_read and inline_write (hits r={} w={})",
+            exec.read_hits,
+            exec.write_hits
+        );
+        assert_eq!(get_x(&cpu, 4), 0xaaaa_1111_2222_3333);
+        assert_eq!(get_x(&cpu, 8), 0x5555_aaaa_0000_0001);
+        assert_eq!(
+            get_x(&cpu, 6),
+            0xbbbb_4444_5555_6666,
+            "post-TTBR0 load must observe TABLES_B (regime-read flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_A + DATA_OFF),
+            0x5555_aaaa_0000_0001,
+            "post-TTBR0 store must NOT clobber DATA_A (regime-write flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_B + DATA_OFF),
+            0x7777_bbbb_0000_0002,
+            "post-TTBR0 store must update DATA_B (regime-write flush)"
+        );
+
+        // Part 2a: populate BOTH read and write planes for DATA_VA -> DATA_A under TABLES_A.
+        cpu.named.ttbr0 = SystemValue(TABLES_A);
+        cpu.pc = ProgramCounter(CODE + 0x100);
+        set_x(&mut cpu, 5, 0x1234_5678_9abc_def0);
+        let r2a = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            r2a.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert!(
+            cache.inline_read_is_empty(),
+            "run_controlled must flush inline_read before returning (drop-read flush)"
+        );
+        assert!(
+            cache.inline_write_is_empty(),
+            "run_controlled must flush inline_write before returning (drop-write flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_A + DATA_OFF),
+            0x1234_5678_9abc_def0
+        );
+
+        // Between runs (same DispatchCache, same TTBR0): remap DATA_VA -> DATA_C
+        // and protect DATA_C stage-2 RO.
+        put(
+            &mut memory,
+            TABLES_A + 3 * PAGE + 8 * (DATA_VA / PAGE),
+            &leaf(DATA_C).to_le_bytes(),
+        );
+        memory
+            .stage2_mut()
+            .protect_stage2(
+                DATA_C,
+                PAGE,
+                MemPerms {
+                    read: true,
+                    write: false,
+                    exec: false,
+                },
+            )
+            .expect("protect DATA_C RO");
+
+        cpu.pc = ProgramCounter(CODE + 0x100);
+        set_x(&mut cpu, 4, 0);
+        set_x(&mut cpu, 5, 0xbad0_0bad_0bad_0bad);
+        let r2b = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                r2b.stop,
+                Stop::Event {
+                    event: Event::MemoryFault(_),
+                    ..
+                }
+            ),
+            "RO write after run-end remap/protect must fault through handler (drop-write flush), got {:?}",
+            r2b.stop
+        );
+        assert_eq!(
+            get_x(&cpu, 4),
+            0xfeed_face_cafe_beef,
+            "load after run-end remap must observe DATA_C (drop-read flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_A + DATA_OFF),
+            0x1234_5678_9abc_def0,
+            "stale inline write must NOT mutate DATA_A (drop-write flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_C + DATA_OFF),
+            0xfeed_face_cafe_beef,
+            "RO DATA_C must remain unchanged"
+        );
+    }
+
+    /// Production-entry consumer-side permission witness (#4098 P0-1): wraps
+    /// `SoftMemory` in a buggy provider that ignores `writable == true` and
+    /// hands back a read-only `InlineRamPage`. Drives real `run_controlled`
+    /// and proves `InlineWriteLease` STILL refuses to install the read-only
+    /// loan into `BlockMemory::write_tlb()`, while `read_tlb()` succeeds.
+    #[test]
+    fn run_controlled_refuses_read_only_inline_ram_page_from_buggy_provider() {
+        use carrick_guest_arch::GuestVa;
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+        use carrick_softcpu_aarch64::dispatch::{
+            AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
+            RunControl, Stop, Tenure, run_controlled,
+        };
+        use carrick_softcpu_aarch64::handler::{
+            CodeGeneration, Event, ExclusiveMonitor, MemoryFault,
+        };
+        use carrick_softcpu_aarch64::state::{
+            CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+            SystemValue,
+        };
+        use carrick_softcpu_aarch64::translate::{BlockLimits, Terminator, TranslatedBlock};
+        use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+        use carrick_softmmu::{ExtentTableId, InlineRamPage, SoftTlb, SoftTlbEntry};
+
+        const PAGE: u64 = PAGE_SIZE_4K;
+        const CODE: u64 = 0x1_0000;
+        const DATA_VA: u64 = 0x2_0000;
+        const TABLES: u64 = 0x4_0000;
+        const DATA_PA: u64 = 0x6_0000;
+
+        struct BuggyProvider(SoftMemory);
+        impl GuestMemory for BuggyProvider {
+            fn stage1_is_local(&self) -> bool {
+                self.0.stage1_is_local()
+            }
+            fn code_cache_domain(&self) -> Option<ExtentTableId> {
+                self.0.code_cache_domain()
+            }
+            fn read(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.read(a, b)
+            }
+            fn fetch(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.fetch(a, b)
+            }
+            fn write(&mut self, a: VirtualAddress, b: &[u8]) -> Result<(), MemoryFault> {
+                self.0.write(a, b)
+            }
+            fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.0.code_generation(frame)
+            }
+            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.0.mark_code_page(frame)
+            }
+            fn inline_ram_page(
+                &mut self,
+                frame: FrameGpa,
+                _writable: bool,
+            ) -> Option<InlineRamPage> {
+                // Deliberately ignore `_writable == true` and always return a read-only loan!
+                self.0.inline_ram_page(frame, false)
+            }
+        }
+
+        struct ObservingExecutor {
+            saw_read_valid: bool,
+            saw_write_valid: bool,
+        }
+        impl ExecuteBlock for ObservingExecutor {
+            type Error = &'static str;
+            type Code = ();
+            fn retain_blocks(&self) -> bool {
+                true
+            }
+            fn retain_stage1(&self) -> bool {
+                true
+            }
+            fn inline_memory(&self) -> bool {
+                true
+            }
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &(),
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                self.execute_with_memory(block, code, cpu, BlockMemory::empty())
+            }
+            fn execute_with_memory(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                _cpu: &mut CpuState,
+                memory: BlockMemory<'_>,
+            ) -> Result<usize, Self::Error> {
+                let idx = SoftTlb::index_for(GuestVa::new(DATA_VA));
+                if memory
+                    .read_tlb()
+                    .is_some_and(|v| v.entry(idx) != SoftTlbEntry::INVALID)
+                {
+                    self.saw_read_valid = true;
+                }
+                if memory
+                    .write_tlb()
+                    .is_some_and(|v| v.entry(idx) != SoftTlbEntry::INVALID)
+                {
+                    self.saw_write_valid = true;
+                }
+                // Force every memory instruction to exit to the handler so
+                // `translate_stage1` runs for both `ldr` and `str`.
+                if let Some((exit_idx, _)) = block.exits().iter().enumerate().find(|(_, e)| {
+                    matches!(e, carrick_softcpu_aarch64::translate::BlockExit::Handler(_))
+                }) {
+                    return Ok(exit_idx);
+                }
+                match block.terminator() {
+                    Terminator::Handler(e) | Terminator::Jump(e) | Terminator::Fallthrough(e) => {
+                        Ok(e)
+                    }
+                    Terminator::Conditional { .. } => Err("unexpected conditional"),
+                }
+            }
+        }
+
+        let mut memory = SoftMemory::new().expect("allocate SoftMemory");
+        for pa in [
+            TABLES,
+            TABLES + PAGE,
+            TABLES + 2 * PAGE,
+            TABLES + 3 * PAGE,
+            CODE,
+            DATA_PA,
+        ] {
+            memory.map_zero(FrameGpa::new(pa)).expect("map page");
+        }
+        let table = |next: u64| next | 0b11;
+        let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let put = |mem: &mut SoftMemory, pa: u64, bytes: &[u8]| {
+            mem.stage2_mut()
+                .write_gpa_bytes(pa, bytes)
+                .expect("write bytes");
+        };
+        put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+        put(
+            &mut memory,
+            TABLES + PAGE,
+            &table(TABLES + 2 * PAGE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            TABLES + 2 * PAGE,
+            &table(TABLES + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = TABLES + 3 * PAGE;
+        put(
+            &mut memory,
+            l3 + 8 * (CODE / PAGE),
+            &leaf(CODE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            l3 + 8 * (DATA_VA / PAGE),
+            &leaf(DATA_PA).to_le_bytes(),
+        );
+        // `ldr x4, [x10]; str x5, [x10]; str x5, [x10]; hvc #2`
+        // The second `str` ensures the post-write block has `has_inline_memory()`
+        // so `ObservingExecutor` inspects `BlockMemory::write_tlb()` after
+        // `translate_stage1(..., Write)` runs.
+        for (idx, word) in [0xf940_0144u32, 0xf900_0145, 0xf900_0145, 0xd400_0042]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut memory, CODE + 4 * idx as u64, &word.to_le_bytes());
+        }
+
+        let mut buggy = BuggyProvider(memory);
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(10).unwrap()),
+            RegisterValue(DATA_VA + 0x128),
+        );
+
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = ObservingExecutor {
+            saw_read_valid: false,
+            saw_write_valid: false,
+        };
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut buggy,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert!(
+            exec.saw_read_valid,
+            "read-only InlineRamPage must populate read_tlb"
+        );
+        assert!(
+            !exec.saw_write_valid,
+            "read-only InlineRamPage must NEVER populate write_tlb even from a buggy provider"
         );
     }
 }

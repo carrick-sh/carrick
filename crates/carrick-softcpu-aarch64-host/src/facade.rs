@@ -1826,12 +1826,25 @@ impl SoftGuestMemory for SoftStage2 {
         &mut self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::HostVa> {
+    ) -> Option<carrick_softmmu::InlineRamPage> {
         if self.extents.is_terminal() || !frame.raw().is_multiple_of(GUEST_PAGE_BYTES) {
             return None;
         }
         let win = self.window_for_range(frame.raw(), PAGE_BYTES_USIZE)?;
         let perms = self.perms_for_frame(win, frame.raw());
+        let off = usize::try_from(frame.raw() - win.start).ok()?;
+        // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
+        // `win.host` is non-null, and `&mut self` holds exclusive stage-2
+        // access for the enclosing dispatcher run while no stage-2 windows
+        // can be unmapped or re-protected.
+        let ptr = unsafe {
+            core::ptr::NonNull::new_unchecked(
+                win.host
+                    .as_ptr()
+                    .add(off)
+                    .cast::<[u8; carrick_softmmu::PAGE_SIZE_4K_USIZE]>(),
+            )
+        };
         if writable {
             if !perms.write {
                 return None;
@@ -1840,14 +1853,18 @@ impl SoftGuestMemory for SoftStage2 {
             if self.extents.is_code_page(page) {
                 return None;
             }
-        } else if !perms.read {
-            return None;
+            // SAFETY: verified `perms.write`, `!is_code_page`, `!is_terminal`,
+            // and 4 KiB in-bounds backing pinned for `&mut self`.
+            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_write(ptr) })
+        } else {
+            if !perms.read {
+                return None;
+            }
+            // SAFETY: verified `perms.read`, `!is_terminal`, and 4 KiB
+            // in-bounds backing pinned for `&mut self`. Read requests always
+            // yield a read-only loan that cannot populate a write plane.
+            Some(unsafe { carrick_softmmu::InlineRamPage::from_pinned_read_only(ptr) })
         }
-        let off = usize::try_from(frame.raw() - win.start).ok()?;
-        // SAFETY: `window_for_range` verified a full 4 KiB page inside `win`,
-        // and `&mut self` holds exclusive stage-2 access for the enclosing run.
-        let ptr = unsafe { win.host.as_ptr().add(off) } as usize;
-        Some(carrick_softmmu::HostVa::new(ptr))
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -5929,23 +5946,29 @@ mod tests {
         let page2 = FrameGpa::new(0x4000_2000);
         let ro_page = FrameGpa::new(0x4001_0000);
 
-        assert_eq!(
-            stage2.inline_ram_page(page0, false),
-            Some(carrick_softmmu::HostVa::new(base_host))
+        let p0_read = stage2.inline_ram_page(page0, false).expect("page0 read");
+        assert_eq!(p0_read.host_va(), carrick_softmmu::HostVa::new(base_host));
+        assert!(
+            !p0_read.is_writable(),
+            "read request must yield a read-only InlineRamPage even on an RW frame"
         );
+        let p1_write = stage2.inline_ram_page(page1, true).expect("page1 write");
         assert_eq!(
-            stage2.inline_ram_page(page1, true),
-            Some(carrick_softmmu::HostVa::new(base_host + 0x1000))
+            p1_write.host_va(),
+            carrick_softmmu::HostVa::new(base_host + 0x1000)
         );
+        assert!(p1_write.is_writable());
+        let p2_write = stage2.inline_ram_page(page2, true).expect("page2 write");
         assert_eq!(
-            stage2.inline_ram_page(page2, true),
-            Some(carrick_softmmu::HostVa::new(base_host + 0x2000))
+            p2_write.host_va(),
+            carrick_softmmu::HostVa::new(base_host + 0x2000)
         );
-        // Negative witness: read-only stage-2 page resolves for reads, never writes.
-        assert_eq!(
-            stage2.inline_ram_page(ro_page, false),
-            Some(carrick_softmmu::HostVa::new(ro_host))
-        );
+        assert!(p2_write.is_writable());
+        // Negative witness: read-only stage-2 page resolves for reads (read-only loan), never writes.
+        let ro_read = stage2.inline_ram_page(ro_page, false).expect("ro read");
+        assert_eq!(ro_read.host_va(), carrick_softmmu::HostVa::new(ro_host));
+        assert!(!ro_read.is_writable());
+        assert_eq!(ro_read.into_write(), None);
         assert_eq!(
             stage2.inline_ram_page(ro_page, true),
             None,
@@ -5958,12 +5981,16 @@ mod tests {
         );
 
         // Once a frame is tracked as a code page, write loans for it must be
-        // refused while read loans remain valid.
+        // refused while read loans remain valid (and read-only).
         let _ = stage2.mark_code_page(page2).unwrap();
+        let p2_read = stage2
+            .inline_ram_page(page2, false)
+            .expect("code page read");
         assert_eq!(
-            stage2.inline_ram_page(page2, false),
-            Some(carrick_softmmu::HostVa::new(base_host + 0x2000))
+            p2_read.host_va(),
+            carrick_softmmu::HostVa::new(base_host + 0x2000)
         );
+        assert!(!p2_read.is_writable());
         assert_eq!(
             stage2.inline_ram_page(page2, true),
             None,

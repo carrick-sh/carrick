@@ -17,12 +17,19 @@ vm_free = [
   "carrick-softcpu-aarch64-host::boot_probe::translated_memory_loop_walks_each_page_once",
   "carrick-softcpu-aarch64-host::boot_probe::marking_code_revokes_the_inline_store_loan",
   "carrick-softcpu-aarch64-host::inline_pair_span::direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi (#4078: 1,024-entry direct-mapped SoftTlbPlane inline lookup hits across 6 hot pages and flushes on TLBI)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permission_change (#4098: native arm64 HostBlockRunner witness for regime-read/write and drop-read/write inline TLB flushes)",
   "carrick-softcpu-aarch64::stage1::tlbi_invalidates_a_loaded_translation_before_the_next_load",
   "carrick-softcpu-aarch64::stage1::dispatcher_tlb_checks_ttbr_asid_and_pan_after_a_hit",
   "carrick-softcpu-aarch64::stage1::dispatcher_discards_stage1_when_translation_is_disabled",
   "carrick-softcpu-aarch64::dispatch::tests::direct_mapped_inline_plane_retains_six_pages_and_flushes_on_regime_or_code_mark (#4078: O(occupied) SoftTlbPlane retains >2 pages and flushes cleanly)",
-  "carrick-softcpu-aarch64::dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark (#4078: negative witnesses for RO, monitor-open, uncached, code-mark, regime change, and drop flush)",
+  "carrick-softcpu-aarch64::dispatch::tests::inline_ram_slots_refuses_write_pointer_for_read_only_page (#4098: consumer-side write-plane refusal of read-only InlinePage and buggy-provider InlineRamPage)",
+  "carrick-softcpu-aarch64::dispatch::tests::measured_memory_refuses_write_tlb_when_monitor_open_or_uncached_and_flushes_on_code_mark (#4078: negative witnesses for RO, monitor-open, uncached, and code-mark flush)",
+  "carrick-softcpu-aarch64::dispatch::tests::inline_lease_drop_flushes_populated_read_and_write_planes (#4098: dedicated non-masked drop-read and drop-write invalidation witness)",
+  "carrick-softcpu-aarch64::dispatch::tests::inline_regime_switch_flushes_both_populated_read_and_write_planes (#4098: dedicated non-masked EL/TTBR0/ASID/PAN regime-read and regime-write invalidation witness)",
+  "carrick-softcpu-aarch64-host::memory::tests::run_controlled_flushes_inline_planes_on_run_end_backing_change_and_regime_switch (#4098: production run_controlled + SoftMemory witness for PA masking, backing/permission change, and MSR TTBR0_EL1 switch)",
+  "carrick-softcpu-aarch64-host::memory::tests::run_controlled_refuses_read_only_inline_ram_page_from_buggy_provider (#4098: production run_controlled consumer-side refusal of read-only InlineRamPage)",
   "carrick-softmmu::tlb::layout_pin_tests::plane_install_page_4k_translates_extreme_vas_and_refuses_bad_inputs (#4078: shared SoftTlbPlane 4 KiB install and refusal bounds)",
+  "carrick-softmmu::tlb::layout_pin_tests::inline_leases_enforce_read_write_separation_and_flush_on_drop (#4098: permission-typed InlineReadLease/InlineWriteLease refusal and RAII drop flush)",
 ]
 
 [bindings.unresolved]

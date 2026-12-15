@@ -2,13 +2,19 @@
 //!
 //! Each plane holds `1024` 16-byte [`SoftTlbEntry`] records indexed by `(va >> 12) & 0x3ff`.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use core::marker::PhantomData;
 use core::mem::size_of;
+use core::ptr::NonNull;
 
 use crate::domains::{
     Access, Cpl, CpuAccessMode, GuestVa, PAGE_BASE_MASK_4K, PAGE_SHIFT_4K, PAGE_SIZE_4K, X86Page4K,
     crosses_page_4k, page_base_4k,
 };
 use crate::placement::{HostVa, host_page_base_4k};
+
+pub const PAGE_SIZE_4K_USIZE: usize = PAGE_SIZE_4K as usize;
 
 pub const SOFT_TLB_BITS: u32 = 10;
 pub const SOFT_TLB_ENTRIES: usize = 1 << SOFT_TLB_BITS;
@@ -61,6 +67,18 @@ impl Default for SoftTlbEntry {
 }
 
 /// One 1024-entry direct-mapped TLB plane (`16 KiB`).
+///
+/// Entries cannot be installed directly from outside `carrick-softmmu` with a
+/// raw `HostVa`; inline soft-CPU planes must be populated through the
+/// permission-typed, lifetime-bound [`InlineReadLease`] and
+/// [`InlineWriteLease`] interfaces:
+///
+/// ```compile_fail,E0624
+/// use carrick_softmmu::{GuestVa, HostVa, SoftTlbPlane};
+///
+/// let mut plane = SoftTlbPlane::new();
+/// let _ = plane.install_page_4k(GuestVa::new(0x1000), HostVa::new(0x2000));
+/// ```
 #[repr(C, align(64))]
 #[derive(Clone, Debug)]
 pub struct SoftTlbPlane {
@@ -88,10 +106,12 @@ impl SoftTlbPlane {
     /// Install a direct-mapped 4 KiB page translation (`tag = va_page`,
     /// `addend = host_page - va_page`) and return its slot index.
     ///
+    /// Crate-private: external callers populate planes only through
+    /// permission-typed [`InlineReadLease`] / [`InlineWriteLease`] handles.
     /// Refuses unaligned `va_page` or a null `host_page` without mutating the
     /// plane, preserving the invariant that every valid entry has bit 0 of
     /// `tag` clear (distinct from [`TLB_TAG_INVALID`]).
-    pub fn install_page_4k(&mut self, va_page: GuestVa, host_page: HostVa) -> Option<usize> {
+    pub(crate) fn install_page_4k(&mut self, va_page: GuestVa, host_page: HostVa) -> Option<usize> {
         if (va_page.raw() & crate::domains::PAGE_OFFSET_MASK_4K) != 0 || host_page.raw() == 0 {
             return None;
         }
@@ -103,14 +123,10 @@ impl SoftTlbPlane {
         Some(index)
     }
     /// Invalidate a single direct-mapped slot (no-op if out of range).
-    pub fn invalidate_slot(&mut self, index: usize) {
+    pub(crate) fn invalidate_slot(&mut self, index: usize) {
         if let Some(entry) = self.entries.get_mut(index) {
             *entry = SoftTlbEntry::INVALID;
         }
-    }
-    /// Invalidate every slot in this plane.
-    pub fn invalidate_all(&mut self) {
-        self.flush_all();
     }
     pub(crate) fn flush_all(&mut self) {
         self.entries.fill(SoftTlbEntry::INVALID);
@@ -120,6 +136,531 @@ impl SoftTlbPlane {
 impl Default for SoftTlbPlane {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// A live, 4 KiB read-only host RAM page loan tied to backing lifetime `'a`.
+///
+/// Cannot be turned into an [`InlineWritePage`] or installed into an
+/// [`InlineWriteLease`]:
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::{GuestVa, InlineReadPage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE};
+///
+/// let buf = [0u8; PAGE_SIZE_4K_USIZE];
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// let _ = lease.install_write_page_4k(GuestVa::new(0x1000), InlineReadPage::new(&buf));
+/// ```
+#[derive(Clone, Copy)]
+pub struct InlineReadPage<'a>(&'a [u8; PAGE_SIZE_4K_USIZE]);
+
+impl<'a> InlineReadPage<'a> {
+    #[must_use]
+    pub const fn new(page: &'a [u8; PAGE_SIZE_4K_USIZE]) -> Self {
+        Self(page)
+    }
+
+    #[must_use]
+    pub const fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+
+    #[must_use]
+    pub fn host_va(&self) -> HostVa {
+        HostVa::from_ptr(self.0.as_ptr())
+    }
+}
+
+/// A live, 4 KiB exclusive read-write host RAM page loan tied to backing
+/// lifetime `'a`.
+pub struct InlineWritePage<'a>(&'a mut [u8; PAGE_SIZE_4K_USIZE]);
+
+impl<'a> InlineWritePage<'a> {
+    #[must_use]
+    pub const fn new(page: &'a mut [u8; PAGE_SIZE_4K_USIZE]) -> Self {
+        Self(page)
+    }
+
+    #[must_use]
+    pub const fn as_read(&self) -> InlineReadPage<'_> {
+        InlineReadPage(self.0)
+    }
+
+    #[must_use]
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.0.as_mut_ptr()
+    }
+
+    #[must_use]
+    pub fn host_va(&self) -> HostVa {
+        HostVa::from_ptr(self.0.as_ptr())
+    }
+}
+
+/// Permission-typed 4 KiB borrowed host RAM page loan for inline execution.
+///
+/// A `Read` loan carries `&'a [u8; 4096]` and can never become an
+/// [`InlineWritePage`]; only `ReadWrite` carries `&'a mut [u8; 4096]`.
+pub enum InlinePage<'a> {
+    Read(InlineReadPage<'a>),
+    ReadWrite(InlineWritePage<'a>),
+}
+
+impl<'a> InlinePage<'a> {
+    #[must_use]
+    pub const fn read(page: &'a [u8; PAGE_SIZE_4K_USIZE]) -> Self {
+        Self::Read(InlineReadPage::new(page))
+    }
+
+    #[must_use]
+    pub const fn read_write(page: &'a mut [u8; PAGE_SIZE_4K_USIZE]) -> Self {
+        Self::ReadWrite(InlineWritePage::new(page))
+    }
+
+    #[must_use]
+    pub const fn as_read(&self) -> InlineReadPage<'_> {
+        match self {
+            Self::Read(page) => *page,
+            Self::ReadWrite(page) => page.as_read(),
+        }
+    }
+
+    #[must_use]
+    pub fn into_write(self) -> Option<InlineWritePage<'a>> {
+        match self {
+            Self::Read(_) => None,
+            Self::ReadWrite(page) => Some(page),
+        }
+    }
+}
+
+/// Pinned 4 KiB read-only RAM page backing authenticated at an audited `unsafe`
+/// memory-provider boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedReadPage(NonNull<[u8; PAGE_SIZE_4K_USIZE]>);
+
+impl PinnedReadPage {
+    #[must_use]
+    pub fn host_va(self) -> HostVa {
+        HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
+    }
+}
+
+/// Pinned 4 KiB read-write RAM page backing authenticated at an audited `unsafe`
+/// memory-provider boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinnedWritePage(NonNull<[u8; PAGE_SIZE_4K_USIZE]>);
+
+impl PinnedWritePage {
+    #[must_use]
+    pub fn host_va(self) -> HostVa {
+        HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InlineRamPageInner {
+    Read(PinnedReadPage),
+    ReadWrite(PinnedWritePage),
+}
+
+/// Permission-typed 4 KiB pinned host RAM page returned by a guest-memory
+/// provider for direct-mapped inline TLB installation during an active run.
+///
+/// Safe code cannot fabricate an `InlineRamPage` from a bare `HostVa`: both
+/// constructors are `unsafe` and require the provider to prove that the 4 KiB
+/// mapping remains live, un-reallocated, and permission-valid for the enclosing
+/// exclusive dispatcher run/lease:
+///
+/// ```compile_fail,E0133
+/// use core::ptr::NonNull;
+/// use carrick_softmmu::{InlineRamPage, PAGE_SIZE_4K_USIZE};
+///
+/// let mut buf = [0u8; PAGE_SIZE_4K_USIZE];
+/// let ptr = NonNull::from(&mut buf);
+/// let _ = InlineRamPage::from_pinned_read_write(ptr);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InlineRamPage(InlineRamPageInner);
+
+impl InlineRamPage {
+    /// Construct a read-only pinned 4 KiB RAM page loan.
+    ///
+    /// # Safety
+    /// `ptr` must point to a readable 4 KiB host RAM page that remains mapped
+    /// and un-reallocated for the full lifetime of the enclosing exclusive
+    /// dispatcher run / inline TLB lease, with no conflicting host writes.
+    #[must_use]
+    pub const unsafe fn from_pinned_read_only(ptr: NonNull<[u8; PAGE_SIZE_4K_USIZE]>) -> Self {
+        Self(InlineRamPageInner::Read(PinnedReadPage(ptr)))
+    }
+
+    /// Construct a writable pinned 4 KiB RAM page loan.
+    ///
+    /// # Safety
+    /// `ptr` must point to a readable and writable 4 KiB host RAM page (not
+    /// read-only and not code-tracked) that remains mapped and un-reallocated
+    /// for the full lifetime of the enclosing exclusive dispatcher run / inline
+    /// TLB lease, with exclusive guest-memory access held by the caller.
+    #[must_use]
+    pub const unsafe fn from_pinned_read_write(ptr: NonNull<[u8; PAGE_SIZE_4K_USIZE]>) -> Self {
+        Self(InlineRamPageInner::ReadWrite(PinnedWritePage(ptr)))
+    }
+
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        matches!(self.0, InlineRamPageInner::ReadWrite(_))
+    }
+
+    #[must_use]
+    pub fn host_va(&self) -> HostVa {
+        self.as_read().host_va()
+    }
+
+    #[must_use]
+    pub const fn as_read(&self) -> PinnedReadPage {
+        match self.0 {
+            InlineRamPageInner::Read(page) => page,
+            InlineRamPageInner::ReadWrite(page) => PinnedReadPage(page.0),
+        }
+    }
+
+    /// Extract a writable pinned page only when this loan was granted with
+    /// write permission. Read-only loans always return `None`.
+    #[must_use]
+    pub const fn into_write(self) -> Option<PinnedWritePage> {
+        match self.0 {
+            InlineRamPageInner::Read(_) => None,
+            InlineRamPageInner::ReadWrite(page) => Some(page),
+        }
+    }
+}
+
+/// Sealed read-only view of an active [`InlineReadLease`]'s direct-mapped
+/// [`SoftTlbPlane`].
+///
+/// Distinct in type from [`WriteTlbView`]: a read view can never be passed as
+/// a write plane:
+///
+/// ```compile_fail,E0308
+/// use carrick_softmmu::{InlineReadTlbStorage, ReadTlbView, WriteTlbView};
+///
+/// fn takes_write(_: WriteTlbView<'_>) {}
+///
+/// let mut storage = InlineReadTlbStorage::new();
+/// let lease = storage.lease();
+/// let read_view: ReadTlbView<'_> = lease.view();
+/// takes_write(read_view);
+/// ```
+#[derive(Clone, Copy, Debug)]
+pub struct ReadTlbView<'a>(&'a SoftTlbPlane);
+
+impl<'a> ReadTlbView<'a> {
+    #[must_use]
+    pub const fn entries_ptr(self) -> *const SoftTlbEntry {
+        self.0.entries_ptr()
+    }
+
+    #[must_use]
+    pub const fn entry(self, index: usize) -> SoftTlbEntry {
+        self.0.entry(index)
+    }
+}
+
+/// Sealed writable view of an active [`InlineWriteLease`]'s direct-mapped
+/// [`SoftTlbPlane`].
+#[derive(Clone, Copy, Debug)]
+pub struct WriteTlbView<'a>(&'a SoftTlbPlane);
+
+impl<'a> WriteTlbView<'a> {
+    #[must_use]
+    pub const fn entries_ptr(self) -> *const SoftTlbEntry {
+        self.0.entries_ptr()
+    }
+
+    #[must_use]
+    pub const fn entry(self, index: usize) -> SoftTlbEntry {
+        self.0.entry(index)
+    }
+}
+
+struct InlinePlaneStorage {
+    plane: Box<SoftTlbPlane>,
+    occupied: Vec<u16>,
+    occupied_bits: [u64; SOFT_TLB_ENTRIES / 64],
+}
+
+impl InlinePlaneStorage {
+    fn new() -> Self {
+        Self {
+            plane: Box::new(SoftTlbPlane::new()),
+            occupied: Vec::new(),
+            occupied_bits: [0; SOFT_TLB_ENTRIES / 64],
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.occupied.is_empty()
+    }
+
+    fn entry(&self, index: usize) -> SoftTlbEntry {
+        self.plane.entry(index)
+    }
+
+    fn install_raw(&mut self, va_page: GuestVa, host_page: HostVa) -> Option<usize> {
+        let index = self.plane.install_page_4k(va_page, host_page)?;
+        let word = index >> 6;
+        let bit = 1u64 << (index & 63);
+        if (self.occupied_bits[word] & bit) == 0 {
+            self.occupied_bits[word] |= bit;
+            self.occupied.push(index as u16);
+        }
+        Some(index)
+    }
+
+    fn flush(&mut self) -> usize {
+        let count = self.occupied.len();
+        for idx in self.occupied.drain(..) {
+            let index = usize::from(idx);
+            self.plane.invalidate_slot(index);
+            self.occupied_bits[index >> 6] = 0;
+        }
+        count
+    }
+}
+
+/// Pre-allocated backing storage for one direct-mapped inline **read** TLB
+/// plane with O(occupied) flushing.
+///
+/// Entries can only be installed through a lifetime-bound [`InlineReadLease`],
+/// which flushes every occupied slot on drop.
+pub struct InlineReadTlbStorage(InlinePlaneStorage);
+
+impl InlineReadTlbStorage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(InlinePlaneStorage::new())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+        self.0.entry(index)
+    }
+
+    pub fn flush(&mut self) -> usize {
+        self.0.flush()
+    }
+
+    /// Acquire a lifetime-bound RAII read-plane lease tied to backing lifetime
+    /// `'backing`. Storage starts empty and [`InlineReadLease::drop`] flushes
+    /// every installed slot unconditionally on release.
+    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineReadLease<'storage, 'backing> {
+        InlineReadLease {
+            storage: self,
+            _backing: PhantomData,
+        }
+    }
+}
+
+impl Default for InlineReadTlbStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Pre-allocated backing storage for one direct-mapped inline **write** TLB
+/// plane with O(occupied) flushing.
+///
+/// Entries can only be installed through a lifetime-bound [`InlineWriteLease`],
+/// which accepts only write-permitted pages and flushes every occupied slot on
+/// drop.
+pub struct InlineWriteTlbStorage(InlinePlaneStorage);
+
+impl InlineWriteTlbStorage {
+    #[must_use]
+    pub fn new() -> Self {
+        Self(InlinePlaneStorage::new())
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    #[must_use]
+    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+        self.0.entry(index)
+    }
+
+    pub fn flush(&mut self) -> usize {
+        self.0.flush()
+    }
+
+    /// Acquire a lifetime-bound RAII write-plane lease tied to exclusive
+    /// backing lifetime `'backing`. Storage starts empty and
+    /// [`InlineWriteLease::drop`] flushes every installed slot unconditionally
+    /// on release.
+    pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineWriteLease<'storage, 'backing> {
+        InlineWriteLease {
+            storage: self,
+            _backing: PhantomData,
+        }
+    }
+}
+
+impl Default for InlineWriteTlbStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// RAII lease over [`InlineReadTlbStorage`] tied to backing lifetime `'backing`.
+///
+/// Safe page installations borrow the backing for `'backing`, so Rust rejects
+/// dropping the backing while the lease (or its [`ReadTlbView`]) is still live:
+///
+/// ```compile_fail,E0597
+/// use carrick_softmmu::{GuestVa, InlineReadPage, InlineReadTlbStorage, PAGE_SIZE_4K_USIZE};
+///
+/// let mut storage = InlineReadTlbStorage::new();
+/// let mut lease = storage.lease();
+/// {
+///     let page = [0u8; PAGE_SIZE_4K_USIZE];
+///     let _ = lease.install_read_page_4k(GuestVa::new(0x1000), InlineReadPage::new(&page));
+/// }
+/// let _view = lease.view();
+/// ```
+pub struct InlineReadLease<'storage, 'backing> {
+    storage: &'storage mut InlineReadTlbStorage,
+    _backing: PhantomData<&'backing [u8]>,
+}
+
+impl<'backing> InlineReadLease<'_, 'backing> {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    #[must_use]
+    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+        self.storage.entry(index)
+    }
+
+    pub fn flush(&mut self) -> usize {
+        self.storage.flush()
+    }
+
+    #[must_use]
+    pub fn view(&self) -> ReadTlbView<'_> {
+        ReadTlbView(&self.storage.0.plane)
+    }
+
+    /// Install a lifetime-checked read-only page loan into the read plane.
+    pub fn install_read_page_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: InlineReadPage<'backing>,
+    ) -> Option<usize> {
+        self.storage.0.install_raw(va_page, page.host_va())
+    }
+
+    /// Install either variant of a lifetime-checked [`InlinePage`] into the
+    /// read plane.
+    pub fn install_inline_page_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: &InlinePage<'backing>,
+    ) -> Option<usize> {
+        self.storage
+            .0
+            .install_raw(va_page, page.as_read().host_va())
+    }
+
+    /// Install a pinned [`InlineRamPage`] (read-only or read-write) into the
+    /// read plane.
+    pub fn install_pinned_4k(&mut self, va_page: GuestVa, page: InlineRamPage) -> Option<usize> {
+        self.storage
+            .0
+            .install_raw(va_page, page.as_read().host_va())
+    }
+}
+
+impl Drop for InlineReadLease<'_, '_> {
+    fn drop(&mut self) {
+        self.storage.flush();
+    }
+}
+
+/// RAII lease over [`InlineWriteTlbStorage`] tied to exclusive backing
+/// lifetime `'backing`.
+///
+/// Only write-permitted loans can populate this plane; read-only loans are
+/// rejected statically (for [`InlineReadPage`]) or dynamically (returning
+/// `None` for [`InlinePage::Read`] and read-only [`InlineRamPage`]). Dropping
+/// the lease unconditionally flushes every installed slot.
+pub struct InlineWriteLease<'storage, 'backing> {
+    storage: &'storage mut InlineWriteTlbStorage,
+    _backing: PhantomData<&'backing mut [u8]>,
+}
+
+impl<'backing> InlineWriteLease<'_, 'backing> {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.storage.is_empty()
+    }
+
+    #[must_use]
+    pub fn entry(&self, index: usize) -> SoftTlbEntry {
+        self.storage.entry(index)
+    }
+
+    pub fn flush(&mut self) -> usize {
+        self.storage.flush()
+    }
+
+    #[must_use]
+    pub fn view(&self) -> WriteTlbView<'_> {
+        WriteTlbView(&self.storage.0.plane)
+    }
+
+    /// Install a lifetime-checked exclusive writable page loan into the write
+    /// plane.
+    pub fn install_write_page_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: InlineWritePage<'backing>,
+    ) -> Option<usize> {
+        self.storage.0.install_raw(va_page, page.host_va())
+    }
+
+    /// Install a lifetime-checked [`InlinePage`] into the write plane only if
+    /// it is [`InlinePage::ReadWrite`]. Refuses [`InlinePage::Read`] (`None`).
+    pub fn install_inline_page_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: InlinePage<'backing>,
+    ) -> Option<usize> {
+        let writable = page.into_write()?;
+        self.storage.0.install_raw(va_page, writable.host_va())
+    }
+
+    /// Install a pinned [`InlineRamPage`] into the write plane only if it was
+    /// granted with write permission. Refuses read-only loans (`None`).
+    pub fn install_pinned_4k(&mut self, va_page: GuestVa, page: InlineRamPage) -> Option<usize> {
+        let writable = page.into_write()?;
+        self.storage.0.install_raw(va_page, writable.host_va())
+    }
+}
+
+impl Drop for InlineWriteLease<'_, '_> {
+    fn drop(&mut self) {
+        self.storage.flush();
     }
 }
 
@@ -634,5 +1175,76 @@ mod layout_pin_tests {
             assert_eq!(plane.entry(idx), SoftTlbEntry::INVALID);
             assert_eq!(SoftTlbEntry::INVALID.tag & 1, 1);
         }
+    }
+
+    #[test]
+    fn inline_leases_enforce_read_write_separation_and_flush_on_drop() {
+        let ro_page = [0x11u8; PAGE_SIZE_4K_USIZE];
+        let mut rw_page = [0x22u8; PAGE_SIZE_4K_USIZE];
+        let ro_va = GuestVa::new(0x10000);
+        let rw_va = GuestVa::new(0x20000);
+
+        let mut read_storage = InlineReadTlbStorage::new();
+        let mut write_storage = InlineWriteTlbStorage::new();
+
+        {
+            let mut read_lease = read_storage.lease();
+            let mut write_lease = write_storage.lease();
+
+            // Safe borrowed read page installs into read plane, never write plane.
+            let ro_idx = read_lease
+                .install_read_page_4k(ro_va, InlineReadPage::new(&ro_page))
+                .expect("read install");
+            assert!(read_lease.view().entry(ro_idx).is_valid());
+            assert_eq!(
+                write_lease.install_inline_page_4k(ro_va, InlinePage::read(&ro_page)),
+                None,
+                "InlineWriteLease must refuse InlinePage::Read"
+            );
+            assert!(write_lease.is_empty());
+
+            // Pinned read-only loan is also refused by write lease.
+            // SAFETY: `ro_page` outlives this block and lease.
+            let pinned_ro =
+                unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(&ro_page)) };
+            assert!(!pinned_ro.is_writable());
+            assert_eq!(
+                pinned_ro.into_write(),
+                None,
+                "read-only InlineRamPage::into_write must return None"
+            );
+            assert_eq!(
+                write_lease.install_pinned_4k(ro_va, pinned_ro),
+                None,
+                "InlineWriteLease must refuse read-only InlineRamPage"
+            );
+            assert!(write_lease.is_empty());
+
+            // Exclusive write page installs into write plane.
+            let rw_idx = write_lease
+                .install_inline_page_4k(rw_va, InlinePage::read_write(&mut rw_page))
+                .expect("write install");
+            assert!(write_lease.view().entry(rw_idx).is_valid());
+            assert!(!read_lease.is_empty());
+            assert!(!write_lease.is_empty());
+        }
+
+        // Both leases dropped while populated -> both backing storages are flushed!
+        assert!(
+            read_storage.is_empty(),
+            "InlineReadLease::drop must flush populated read plane"
+        );
+        assert_eq!(
+            read_storage.entry(SoftTlb::index_for(ro_va)),
+            SoftTlbEntry::INVALID
+        );
+        assert!(
+            write_storage.is_empty(),
+            "InlineWriteLease::drop must flush populated write plane"
+        );
+        assert_eq!(
+            write_storage.entry(SoftTlb::index_for(rw_va)),
+            SoftTlbEntry::INVALID
+        );
     }
 }

@@ -55,20 +55,24 @@ pub trait GuestMemory {
         self.read(address, bytes)
     }
 
-    /// Resolve one 4 KiB guest-physical RAM frame to its host page base for
-    /// direct-mapped inline [`carrick_softmmu::SoftTlbPlane`] access during
-    /// this run.
+    /// Resolve one 4 KiB guest-physical RAM frame to a permission-typed pinned
+    /// [`carrick_softmmu::InlineRamPage`] for direct-mapped inline
+    /// [`carrick_softmmu::SoftTlbPlane`] access during this run.
     ///
     /// Providers MUST return `None` when stage-2 lacks the requested
     /// permission, the extent table is terminal, the address is not 4 KiB RAM
     /// backing, or `writable` is true and the frame is code-tracked or has
-    /// provider side effects. Returned pointers stay valid only for the
-    /// enclosing `&mut self` dispatcher run while no stage-2 extents change.
+    /// provider side effects. Constructing [`carrick_softmmu::InlineRamPage`]
+    /// requires `unsafe` proving the 4 KiB mapping remains live,
+    /// un-reallocated, and permission-valid for the enclosing `&mut self`
+    /// dispatcher run; read-only loans (`from_pinned_read_only`) are refused
+    /// consumer-side by `InlineWriteLease` even if returned when `writable` is
+    /// true.
     fn inline_ram_page(
         &mut self,
         _frame: FrameGpa,
         _writable: bool,
-    ) -> Option<carrick_softmmu::HostVa> {
+    ) -> Option<carrick_softmmu::InlineRamPage> {
         None
     }
 

@@ -75,9 +75,12 @@ pub use retirement::{
     SoftSeatError, SoftVcpu, SoftVcpuSeat,
 };
 pub use tlb::{
-    SOFT_TLB_BITS, SOFT_TLB_ENTRIES, SOFT_TLB_INDEX_MASK, SoftTlb, SoftTlbEntry, SoftTlbPlane,
-    SoftTlbStats, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_INVALID, TLB_TAG_MODE_MASK,
-    TLB_TAG_NXE_OFF_BIT, TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT, TLB_TAG_WP_OFF_BIT,
+    InlinePage, InlineRamPage, InlineReadLease, InlineReadPage, InlineReadTlbStorage,
+    InlineWriteLease, InlineWritePage, InlineWriteTlbStorage, PAGE_SIZE_4K_USIZE, PinnedReadPage,
+    PinnedWritePage, ReadTlbView, SOFT_TLB_BITS, SOFT_TLB_ENTRIES, SOFT_TLB_INDEX_MASK, SoftTlb,
+    SoftTlbEntry, SoftTlbPlane, SoftTlbStats, TLB_TAG_AC_BIT, TLB_TAG_CPL3_BIT, TLB_TAG_INVALID,
+    TLB_TAG_MODE_MASK, TLB_TAG_NXE_OFF_BIT, TLB_TAG_SMAP_OFF_BIT, TLB_TAG_SMEP_OFF_BIT,
+    TLB_TAG_WP_OFF_BIT, WriteTlbView,
 };
 pub use walker::{
     AccessOutcome, AuthenticatedDescriptorWords, ExtentCloneError, ExtentEditError, ExtentRecord,

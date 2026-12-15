@@ -136,7 +136,7 @@ impl GuestMemory for Pages {
         &mut self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::HostVa> {
+    ) -> Option<carrick_softmmu::InlineRamPage> {
         self.memory.inline_ram_page(frame, writable)
     }
 
