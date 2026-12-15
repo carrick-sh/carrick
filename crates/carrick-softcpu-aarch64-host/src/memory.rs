@@ -10,7 +10,7 @@ use crate::facade::SoftStage2;
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_hal::trap::TrapError;
-use carrick_softcpu_aarch64::handler::{CodeGeneration, GuestMemory, MemoryFault};
+use carrick_softcpu_aarch64::handler::{CodeGeneration, GuestMemory, InlineRunMemory, MemoryFault};
 use carrick_softcpu_aarch64::state::VirtualAddress;
 use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 
@@ -22,7 +22,7 @@ use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 /// Pinned inline RAM loans borrow `SoftMemory` and are neither `Copy` nor
 /// `Clone`, so safe code cannot unmap or drop the backing while a loan exists:
 ///
-/// ```compile_fail
+/// ```compile_fail,E0502
 /// #![forbid(unsafe_code)]
 /// use carrick_guest_arch::FrameGpa;
 /// use carrick_softcpu_aarch64::handler::GuestMemory;
@@ -39,6 +39,74 @@ use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 /// let mut storage = InlineWriteTlbStorage::new();
 /// let mut lease = storage.lease();
 /// let _ = lease.install_pinned_4k(va, loan);
+/// ```
+///
+/// Dropping `SoftMemory` while a loan is still held or installed into an outer
+/// lease is rejected at compile time:
+///
+/// ```compile_fail,E0597
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// {
+///     let mut mem = SoftMemory::new().unwrap();
+///     mem.map_zero(frame).unwrap();
+///     let loan = mem.inline_ram_page(frame, true).unwrap();
+///     let _ = lease.install_pinned_4k(va, loan);
+/// }
+/// let _ = lease.view();
+/// ```
+///
+/// Installing a loan into a lease binds the lease to `&SoftMemory` so unmapping
+/// the backing while the lease (or its view) is live is rejected at compile time:
+///
+/// ```compile_fail,E0502
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// let loan = mem.inline_ram_page(frame, true).unwrap();
+/// let _ = lease.install_pinned_4k(va, loan);
+/// let view = lease.view();
+/// mem.unmap_frame(frame).unwrap();
+/// let _ = view.entries_ptr();
+/// ```
+///
+/// Rank-2 run loans from [`GuestMemory::enter_inline_run`] cannot escape into
+/// an outer lease that outlives the closure:
+///
+/// ```compile_fail,E0521
+/// #![forbid(unsafe_code)]
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::GuestMemory;
+/// use carrick_softcpu_aarch64_host::SoftMemory;
+/// use carrick_softmmu::{GuestVa, InlineWriteTlbStorage};
+///
+/// let frame = FrameGpa::new(0x4000);
+/// let va = GuestVa::new(0x4000);
+/// let mut storage = InlineWriteTlbStorage::new();
+/// let mut lease = storage.lease();
+/// let mut mem = SoftMemory::new().unwrap();
+/// mem.map_zero(frame).unwrap();
+/// mem.enter_inline_run(|view| {
+///     let loan = view.inline_ram_page_for_run(frame, true).unwrap();
+///     let _ = lease.install_pinned_4k(va, loan);
+/// });
 /// ```
 pub struct SoftMemory {
     stage2: SoftStage2,
@@ -140,11 +208,18 @@ impl GuestMemory for SoftMemory {
     }
 
     fn inline_ram_page(
-        &mut self,
+        &self,
         frame: FrameGpa,
         writable: bool,
-    ) -> Option<carrick_softmmu::InlineRamPage> {
+    ) -> Option<carrick_softmmu::InlineRamPage<'_>> {
         self.stage2.inline_ram_page(frame, writable)
+    }
+
+    fn enter_inline_run<R>(
+        &mut self,
+        f: impl for<'a, 'run> FnOnce(&'a mut (dyn InlineRunMemory<'run> + 'a)) -> R,
+    ) -> R {
+        self.stage2.enter_inline_run(f)
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -637,6 +712,7 @@ mod tests",
                 l3 + 8 * (DATA_VA / PAGE),
                 &leaf(data_pa).to_le_bytes(),
             );
+            put(&mut memory, l3 + 8 * (l3 / PAGE), &leaf(l3).to_le_bytes());
         }
 
         // Program 1: warm read+write at non-zero offset DATA_OFF (0x128), hit
@@ -666,6 +742,27 @@ mod tests",
             put(
                 &mut memory,
                 CODE + 0x100 + 4 * idx as u64,
+                &word.to_le_bytes(),
+            );
+        }
+        // Program 3: warm read+write on DATA_A, remap L3 PTE to DATA_B, issue
+        // TLBI VMALLE1 + DSB ISH + ISB, then read+write DATA_VA (tests both
+        // read and write inline TLB flush on TLBI independently of regime sync).
+        let prog3: [u32; 9] = [
+            0xf940_0144, // ldr x4, [x10]  (cold -> populates inline_read -> DATA_A)
+            0xf900_0145, // str x5, [x10]  (cold -> populates inline_write -> DATA_A)
+            0xf900_018b, // str x11, [x12] (remap DATA_VA L3 PTE -> DATA_B)
+            0xd508_871f, // tlbi vmalle1
+            0xd503_3b9f, // dsb ish
+            0xd503_3fdf, // isb
+            0xf940_0146, // ldr x6, [x10]  (MUST observe DATA_B, not stale DATA_A)
+            0xf900_0147, // str x7, [x10]  (MUST update DATA_B, not clobber DATA_A)
+            0xd400_0042, // hvc #2
+        ];
+        for (idx, word) in prog3.into_iter().enumerate() {
+            put(
+                &mut memory,
+                CODE + 0x200 + 4 * idx as u64,
                 &word.to_le_bytes(),
             );
         }
@@ -750,6 +847,69 @@ mod tests",
             get_u64(&mut memory, DATA_B + DATA_OFF),
             0x7777_bbbb_0000_0002,
             "post-TTBR0 store must update DATA_B (regime-write flush)"
+        );
+
+        // Part 1b (#4098 Astra P0-4): TLBI VMALLE1 inside a single run must
+        // independently flush BOTH inline_read and inline_write without relying
+        // on regime-sync reset.
+        put(
+            &mut memory,
+            DATA_A + DATA_OFF,
+            &0xaaaa_1111_2222_3333u64.to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            DATA_B + DATA_OFF,
+            &0xbbbb_8888_9999_0000u64.to_le_bytes(),
+        );
+        cpu.named.ttbr0 = SystemValue(TABLES_A);
+        cpu.pc = ProgramCounter(CODE + 0x200);
+        set_x(&mut cpu, 4, 0);
+        set_x(&mut cpu, 5, 0x3333_cccc_0000_0003);
+        set_x(&mut cpu, 6, 0);
+        set_x(&mut cpu, 7, 0x4444_dddd_0000_0004);
+        set_x(&mut cpu, 11, leaf(DATA_B));
+        set_x(&mut cpu, 12, TABLES_A + 3 * PAGE + 8 * (DATA_VA / PAGE));
+        let r_tlbi = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            r_tlbi.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            get_x(&cpu, 6),
+            0xbbbb_8888_9999_0000,
+            "post-TLBI load must observe remapped DATA_B (tlbi-read flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_A + DATA_OFF),
+            0x3333_cccc_0000_0003,
+            "post-TLBI store must NOT clobber old DATA_A (tlbi-write flush)"
+        );
+        assert_eq!(
+            get_u64(&mut memory, DATA_B + DATA_OFF),
+            0x4444_dddd_0000_0004,
+            "post-TLBI store must update remapped DATA_B (tlbi-write flush)"
+        );
+        // Restore TABLES_A mapping to DATA_A before Part 2.
+        put(
+            &mut memory,
+            TABLES_A + 3 * PAGE + 8 * (DATA_VA / PAGE),
+            &leaf(DATA_A).to_le_bytes(),
         );
 
         // Part 2a: populate BOTH read and write planes for DATA_VA -> DATA_A under TABLES_A.
@@ -869,7 +1029,7 @@ mod tests",
             RunControl, Stop, Tenure, run_controlled,
         };
         use carrick_softcpu_aarch64::handler::{
-            CodeGeneration, Event, ExclusiveMonitor, MemoryFault,
+            CodeGeneration, Event, ExclusiveMonitor, InlineRunMemory, MemoryFault,
         };
         use carrick_softcpu_aarch64::state::{
             CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
@@ -884,6 +1044,48 @@ mod tests",
         const DATA_VA: u64 = 0x2_0000;
         const TABLES: u64 = 0x4_0000;
         const DATA_PA: u64 = 0x6_0000;
+
+        struct BuggyRunView<'a, 'run>(&'a mut (dyn InlineRunMemory<'run> + 'a));
+        impl GuestMemory for BuggyRunView<'_, '_> {
+            fn stage1_is_local(&self) -> bool {
+                self.0.stage1_is_local()
+            }
+            fn code_cache_domain(&self) -> Option<ExtentTableId> {
+                self.0.code_cache_domain()
+            }
+            fn read(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.read(a, b)
+            }
+            fn fetch(&mut self, a: VirtualAddress, b: &mut [u8]) -> Result<(), MemoryFault> {
+                self.0.fetch(a, b)
+            }
+            fn write(&mut self, a: VirtualAddress, b: &[u8]) -> Result<(), MemoryFault> {
+                self.0.write(a, b)
+            }
+            fn code_generation(&self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.0.code_generation(frame)
+            }
+            fn mark_code_page(&mut self, frame: FrameGpa) -> Option<CodeGeneration> {
+                self.0.mark_code_page(frame)
+            }
+            fn inline_ram_page(
+                &self,
+                frame: FrameGpa,
+                _writable: bool,
+            ) -> Option<InlineRamPage<'_>> {
+                self.0.inline_ram_page(frame, false)
+            }
+        }
+        impl<'run> InlineRunMemory<'run> for BuggyRunView<'_, 'run> {
+            fn inline_ram_page_for_run(
+                &mut self,
+                frame: FrameGpa,
+                _writable: bool,
+            ) -> Option<InlineRamPage<'run>> {
+                // Deliberately ignore `_writable == true` and always return a read-only loan!
+                self.0.inline_ram_page_for_run(frame, false)
+            }
+        }
 
         struct BuggyProvider(SoftMemory);
         impl GuestMemory for BuggyProvider {
@@ -909,12 +1111,21 @@ mod tests",
                 self.0.mark_code_page(frame)
             }
             fn inline_ram_page(
-                &mut self,
+                &self,
                 frame: FrameGpa,
                 _writable: bool,
-            ) -> Option<InlineRamPage> {
+            ) -> Option<InlineRamPage<'_>> {
                 // Deliberately ignore `_writable == true` and always return a read-only loan!
                 self.0.inline_ram_page(frame, false)
+            }
+            fn enter_inline_run<R>(
+                &mut self,
+                f: impl for<'a, 'run> FnOnce(&'a mut (dyn InlineRunMemory<'run> + 'a)) -> R,
+            ) -> R {
+                self.0.enter_inline_run(|view| {
+                    let mut buggy = BuggyRunView(view);
+                    f(&mut buggy)
+                })
             }
         }
 

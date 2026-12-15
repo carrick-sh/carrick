@@ -1801,12 +1801,24 @@ mod inline_pair_tests {
     /// #4078: inline loads and stores probe the shared 1,024-entry direct-mapped
     /// `carrick_softmmu::SoftTlbPlane` (`INLINE_READ_TLB` / `INLINE_WRITE_TLB`),
     /// testing `TLB_TAG_INVALID` bit 0 via `TBNZ x10, #0, slow` (pinning both
-    /// `b5` bit 31 and `b40` bits 23:19 as 0, and verifying the branch target
-    /// lands directly on the slow-path register restore) and translating via
-    /// `addend`.
+    /// `b5` bit 31 and `b40` bits 23:19 as 0, and distinguishing the slow-path
+    /// handler exit from the successful access path's `skip` branch) and
+    /// translating via `addend`.
     #[test]
     fn direct_mapped_inline_tlb_lookup_probes_soft_tlb_plane() {
-        let assert_tbnz_bit0_targets_slow = |words: &[u32], label: &str| {
+        let emit_translated = |word: u32| {
+            let b = split_block_for_run(
+                ProgramCounter(0x1000),
+                BlockLimits::default(),
+                ExceptionLevel::El1,
+                true,
+                |pc| (pc.0 == 0x1000).then_some(word),
+            );
+            emit_block_for_run(&b, false).expect("emit inline memory block")
+        };
+
+        let assert_tbnz_bit0_targets_slow = |block: &TranslatedBlock, label: &str| {
+            let words = block.words();
             // TBNZ Rt, #imm, label: b5[31] | 0b0110111[30:24] | b40[23:19] | imm14[18:5] | Rt[4:0].
             // Masking out only imm14 (0x0007_ffe0) pins b5=0, b40=0 (bit 0) and Rt=10.
             let (idx, tbnz_word) = words
@@ -1821,6 +1833,19 @@ mod inline_pair_tests {
             let rel = (imm14 << 18) >> 18;
             let target = usize::try_from(idx as isize + rel as isize)
                 .expect("TBNZ slow-path target must be in bounds");
+            // Both the success path (`slow - 3`) and slow path (`slow`) emit
+            // `ldr SCRATCH_2; ldp SCRATCH`, so pin the immediately preceding
+            // success-path `b done` skip branch AND the following handler-exit
+            // sequence (`stp x0, x1, [sp, #0]; movz x0, #handler_exit_idx; b common`).
+            let skip_branch = words
+                .get(target.checked_sub(1).expect("target > 0"))
+                .copied()
+                .expect("preceding skip branch");
+            assert_eq!(
+                skip_branch & 0xfc00_0000,
+                0x1400_0000,
+                "{label}: word before TBNZ target must be the success-path unconditional skip branch"
+            );
             assert_eq!(
                 words.get(target).copied(),
                 Some(encode::ldr(11, SP, frame::SCRATCH_2)),
@@ -1831,21 +1856,47 @@ mod inline_pair_tests {
                 Some(encode::ldp(9, 10, SP, frame::SCRATCH as i32)),
                 "{label}: TBNZ x10, #0 target+1 must restore SCRATCH pair"
             );
+            assert_eq!(
+                words.get(target + 2).copied(),
+                Some(encode::stp(0, 1, SP, 0)),
+                "{label}: TBNZ x10, #0 target+2 must spill guest x0/x1 into handler exit (not skip branch)"
+            );
+            let handler_idx = block
+                .exits()
+                .iter()
+                .position(|e| matches!(e, BlockExit::Handler(_)))
+                .expect("inline memory block must have a Handler exit");
+            assert_eq!(
+                words.get(target + 3).copied(),
+                Some(encode::movz(0, handler_idx as u16, 0)),
+                "{label}: TBNZ x10, #0 target+3 must select the BlockExit::Handler exit index"
+            );
+            let common_branch = words
+                .get(target + 4)
+                .copied()
+                .expect("handler exit branch to common");
+            assert_eq!(
+                common_branch & 0xfc00_0000,
+                0x1400_0000,
+                "{label}: TBNZ x10, #0 target+4 must branch to common exit"
+            );
         };
 
-        let read_words = emitted(0xc8df_fc00); // ldar x0, [x0]
+        let read_block = emit_translated(0xc8df_fc00); // ldar x0, [x0]
+        let read_words = read_block.words();
         assert!(read_words.contains(&encode::ldr(11, SP, frame::INLINE_READ_TLB)));
         assert!(read_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
         assert!(read_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(read_words.contains(&encode::add(9, 9, 10)));
-        assert_tbnz_bit0_targets_slow(&read_words, "read");
+        assert_tbnz_bit0_targets_slow(&read_block, "read");
 
-        let write_words = emitted(0xc89f_fc41); // stlr x1, [x2]
+        let write_block = emit_translated(0xc89f_fc41); // stlr x1, [x2]
+        let write_words = write_block.words();
         assert!(write_words.contains(&encode::ldr(11, SP, frame::INLINE_WRITE_TLB)));
         assert!(write_words.contains(&encode::ubfx(10, 9, 12, carrick_softmmu::SOFT_TLB_BITS)));
         assert!(write_words.contains(&encode::add_shift(11, 11, 10, 4)));
         assert!(write_words.contains(&encode::add(9, 9, 10)));
-        assert_tbnz_bit0_targets_slow(&write_words, "write");
+        assert_tbnz_bit0_targets_slow(&write_block, "write");
     }
 
     /// #4078: soft-a64's chain target table must hold at least 4,096 slots so

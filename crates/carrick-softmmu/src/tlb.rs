@@ -236,42 +236,54 @@ impl<'a> InlinePage<'a> {
 }
 
 /// Pinned 4 KiB read-only RAM page backing authenticated at an audited `unsafe`
-/// memory-provider boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PinnedReadPage(NonNull<[u8; PAGE_SIZE_4K_USIZE]>);
+/// memory-provider boundary and bound to backing lifetime `'m`.
+///
+/// Neither `Copy` nor `Clone`, and invariant in `'m`, so safe code cannot copy
+/// or shorten a pinned loan past its backing borrow.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PinnedReadPage<'m>(
+    NonNull<[u8; PAGE_SIZE_4K_USIZE]>,
+    PhantomData<fn(&'m ()) -> &'m ()>,
+);
 
-impl PinnedReadPage {
+impl PinnedReadPage<'_> {
     #[must_use]
-    pub fn host_va(self) -> HostVa {
+    pub fn host_va(&self) -> HostVa {
         HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
     }
 }
 
 /// Pinned 4 KiB read-write RAM page backing authenticated at an audited `unsafe`
-/// memory-provider boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PinnedWritePage(NonNull<[u8; PAGE_SIZE_4K_USIZE]>);
+/// memory-provider boundary and bound to backing lifetime `'m`.
+///
+/// Neither `Copy` nor `Clone`, and invariant in `'m`, so safe code cannot copy
+/// or shorten a pinned loan past its backing borrow.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PinnedWritePage<'m>(
+    NonNull<[u8; PAGE_SIZE_4K_USIZE]>,
+    PhantomData<fn(&'m ()) -> &'m ()>,
+);
 
-impl PinnedWritePage {
+impl PinnedWritePage<'_> {
     #[must_use]
-    pub fn host_va(self) -> HostVa {
+    pub fn host_va(&self) -> HostVa {
         HostVa::from_ptr(self.0.as_ptr().cast::<u8>())
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InlineRamPageInner {
-    Read(PinnedReadPage),
-    ReadWrite(PinnedWritePage),
+#[derive(Debug, PartialEq, Eq)]
+enum InlineRamPageInner<'m> {
+    Read(PinnedReadPage<'m>),
+    ReadWrite(PinnedWritePage<'m>),
 }
 
-/// Permission-typed 4 KiB pinned host RAM page returned by a guest-memory
-/// provider for direct-mapped inline TLB installation during an active run.
+/// Permission-typed 4 KiB pinned host RAM page bound to backing lifetime `'m`,
+/// returned by a guest-memory provider for direct-mapped inline TLB
+/// installation during an active run.
 ///
 /// Safe code cannot fabricate an `InlineRamPage` from a bare `HostVa`: both
 /// constructors are `unsafe` and require the provider to prove that the 4 KiB
-/// mapping remains live, un-reallocated, and permission-valid for the enclosing
-/// exclusive dispatcher run/lease:
+/// mapping remains live, un-reallocated, and permission-valid for `'m`:
 ///
 /// ```compile_fail,E0133
 /// use core::ptr::NonNull;
@@ -281,31 +293,45 @@ enum InlineRamPageInner {
 /// let ptr = NonNull::from(&mut buf);
 /// let _ = InlineRamPage::from_pinned_read_write(ptr);
 /// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct InlineRamPage(InlineRamPageInner);
+///
+/// `InlineRamPage` is neither `Copy` nor `Clone`, so a loan cannot be silently
+/// duplicated across leases or runs:
+///
+/// ```compile_fail,E0382
+/// use carrick_softmmu::InlineRamPage;
+///
+/// fn dup<'m>(loan: InlineRamPage<'m>) -> (InlineRamPage<'m>, InlineRamPage<'m>) {
+///     (loan, loan)
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct InlineRamPage<'m>(InlineRamPageInner<'m>);
 
-impl InlineRamPage {
-    /// Construct a read-only pinned 4 KiB RAM page loan.
+impl<'m> InlineRamPage<'m> {
+    /// Construct a read-only pinned 4 KiB RAM page loan bound to lifetime `'m`.
     ///
     /// # Safety
     /// `ptr` must point to a readable 4 KiB host RAM page that remains mapped
-    /// and un-reallocated for the full lifetime of the enclosing exclusive
-    /// dispatcher run / inline TLB lease, with no conflicting host writes.
+    /// and un-reallocated for the full lifetime `'m`, with no conflicting host
+    /// writes.
     #[must_use]
     pub const unsafe fn from_pinned_read_only(ptr: NonNull<[u8; PAGE_SIZE_4K_USIZE]>) -> Self {
-        Self(InlineRamPageInner::Read(PinnedReadPage(ptr)))
+        Self(InlineRamPageInner::Read(PinnedReadPage(ptr, PhantomData)))
     }
 
-    /// Construct a writable pinned 4 KiB RAM page loan.
+    /// Construct a writable pinned 4 KiB RAM page loan bound to lifetime `'m`.
     ///
     /// # Safety
     /// `ptr` must point to a readable and writable 4 KiB host RAM page (not
     /// read-only and not code-tracked) that remains mapped and un-reallocated
-    /// for the full lifetime of the enclosing exclusive dispatcher run / inline
-    /// TLB lease, with exclusive guest-memory access held by the caller.
+    /// for the full lifetime `'m`, with exclusive guest-memory access held by
+    /// the caller.
     #[must_use]
     pub const unsafe fn from_pinned_read_write(ptr: NonNull<[u8; PAGE_SIZE_4K_USIZE]>) -> Self {
-        Self(InlineRamPageInner::ReadWrite(PinnedWritePage(ptr)))
+        Self(InlineRamPageInner::ReadWrite(PinnedWritePage(
+            ptr,
+            PhantomData,
+        )))
     }
 
     #[must_use]
@@ -315,21 +341,25 @@ impl InlineRamPage {
 
     #[must_use]
     pub fn host_va(&self) -> HostVa {
-        self.as_read().host_va()
+        match &self.0 {
+            InlineRamPageInner::Read(page) => page.host_va(),
+            InlineRamPageInner::ReadWrite(page) => page.host_va(),
+        }
     }
 
+    /// Consume this loan as a read-only pinned page, preserving lifetime `'m`.
     #[must_use]
-    pub const fn as_read(&self) -> PinnedReadPage {
+    pub const fn into_read(self) -> PinnedReadPage<'m> {
         match self.0 {
             InlineRamPageInner::Read(page) => page,
-            InlineRamPageInner::ReadWrite(page) => PinnedReadPage(page.0),
+            InlineRamPageInner::ReadWrite(page) => PinnedReadPage(page.0, PhantomData),
         }
     }
 
     /// Extract a writable pinned page only when this loan was granted with
     /// write permission. Read-only loans always return `None`.
     #[must_use]
-    pub const fn into_write(self) -> Option<PinnedWritePage> {
+    pub const fn into_write(self) -> Option<PinnedWritePage<'m>> {
         match self.0 {
             InlineRamPageInner::Read(_) => None,
             InlineRamPageInner::ReadWrite(page) => Some(page),
@@ -457,10 +487,15 @@ impl InlineReadTlbStorage {
         self.0.flush()
     }
 
-    /// Acquire a lifetime-bound RAII read-plane lease tied to backing lifetime
-    /// `'backing`. Storage starts empty and [`InlineReadLease::drop`] flushes
-    /// every installed slot unconditionally on release.
+    /// Acquire a leak-safe, lifetime-bound RAII read-plane lease tied to
+    /// backing lifetime `'backing`.
+    ///
+    /// Flushes any residual occupied entries before issuing the guard so even a
+    /// previously forgotten lease (`core::mem::forget`) can never leak stale
+    /// translations to its successor; [`InlineReadLease::drop`] also flushes
+    /// unconditionally on normal release.
     pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineReadLease<'storage, 'backing> {
+        self.0.flush();
         InlineReadLease {
             storage: self,
             _backing: PhantomData,
@@ -502,11 +537,15 @@ impl InlineWriteTlbStorage {
         self.0.flush()
     }
 
-    /// Acquire a lifetime-bound RAII write-plane lease tied to exclusive
-    /// backing lifetime `'backing`. Storage starts empty and
-    /// [`InlineWriteLease::drop`] flushes every installed slot unconditionally
-    /// on release.
+    /// Acquire a leak-safe, lifetime-bound RAII write-plane lease tied to
+    /// exclusive backing lifetime `'backing`.
+    ///
+    /// Flushes any residual occupied entries before issuing the guard so even a
+    /// previously forgotten lease (`core::mem::forget`) can never leak stale
+    /// translations to its successor; [`InlineWriteLease::drop`] also flushes
+    /// unconditionally on normal release.
     pub fn lease<'storage, 'backing>(&'storage mut self) -> InlineWriteLease<'storage, 'backing> {
+        self.0.flush();
         InlineWriteLease {
             storage: self,
             _backing: PhantomData,
@@ -582,12 +621,16 @@ impl<'backing> InlineReadLease<'_, 'backing> {
             .install_raw(va_page, page.as_read().host_va())
     }
 
-    /// Install a pinned [`InlineRamPage`] (read-only or read-write) into the
-    /// read plane.
-    pub fn install_pinned_4k(&mut self, va_page: GuestVa, page: InlineRamPage) -> Option<usize> {
+    /// Install a pinned [`InlineRamPage`] (read-only or read-write) bound to
+    /// `'backing` into the read plane.
+    pub fn install_pinned_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: InlineRamPage<'backing>,
+    ) -> Option<usize> {
         self.storage
             .0
-            .install_raw(va_page, page.as_read().host_va())
+            .install_raw(va_page, page.into_read().host_va())
     }
 }
 
@@ -650,9 +693,14 @@ impl<'backing> InlineWriteLease<'_, 'backing> {
         self.storage.0.install_raw(va_page, writable.host_va())
     }
 
-    /// Install a pinned [`InlineRamPage`] into the write plane only if it was
-    /// granted with write permission. Refuses read-only loans (`None`).
-    pub fn install_pinned_4k(&mut self, va_page: GuestVa, page: InlineRamPage) -> Option<usize> {
+    /// Install a pinned [`InlineRamPage`] bound to `'backing` into the write
+    /// plane only if it was granted with write permission. Refuses read-only
+    /// loans (`None`).
+    pub fn install_pinned_4k(
+        &mut self,
+        va_page: GuestVa,
+        page: InlineRamPage<'backing>,
+    ) -> Option<usize> {
         let writable = page.into_write()?;
         self.storage.0.install_raw(va_page, writable.host_va())
     }
@@ -1213,8 +1261,11 @@ mod layout_pin_tests {
                 None,
                 "read-only InlineRamPage::into_write must return None"
             );
+            // SAFETY: `ro_page` outlives this block and lease.
+            let pinned_ro_for_lease =
+                unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(&ro_page)) };
             assert_eq!(
-                write_lease.install_pinned_4k(ro_va, pinned_ro),
+                write_lease.install_pinned_4k(ro_va, pinned_ro_for_lease),
                 None,
                 "InlineWriteLease must refuse read-only InlineRamPage"
             );
