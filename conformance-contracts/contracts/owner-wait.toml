@@ -1,3 +1,9 @@
+# #4085 (#3948, L4c): introduces typed OwnerMemoryAction in
+# carrick-kernel::dispatch::copyout and shared resolve_owner_memory_action in
+# carrick-runtime::vcpu_loop::owner_wait, retiring 4 dispatch_outcome_match
+# sites across vcpu_loop/{threads,binding}.rs (14 -> 10; hvf 13 -> 9).
+# Behaviour-preserving refactor; semantics and budgets are unchanged, and the
+# new lowering/routing/overflow witnesses are bound below.
 # #4082 (#4081, L4c layer 4): deletes the HVF single-threaded fixture loop
 # (runtime::run_combined_syscall_loop_with_dispatcher, run_split_loop and
 # SplitView, the run_syscall_loop entries) with the helpers only it reached
@@ -95,6 +101,7 @@ rationale = "Owner waits are killable-only: handled signals and stops never comp
 
 [bindings]
 vm_free = [
+  "carrick-kernel::dispatch::copyout::owner_memory_action_tests::{owner_memory_action_round_trips_with_dispatch_outcome_and_refuses_non_owner_outcomes,owner_memory_action_normalizes_metadata_supply_and_refuses_faults}; carrick-runtime::vcpu_loop::owner_wait::tests::{resolve_owner_memory_action_handles_supply_wait_and_physical_wait,resolve_owner_memory_action_refuses_overflow_before_calling_supply_or_mutating_progress}; carrick-runtime::vcpu_loop::binding::tests::serial_host_service_outcome_routes_owner_memory_actions_and_refuses_progress_overflow (#4085/#3948: typed OwnerMemoryAction lowering and shared resolve_owner_memory_action service Supply/Wait/PhysicalWait, committed-prefix progress accounting, and fail-closed overflow refusal through ProductionHvpatchLoopJob::route_outcome without mutating progress or calling supply)",
   "carrick-runtime::vcpu_loop::owner_wait::tests::{cancelled_owner_wait_never_probes_readiness,unready_owner_wait_retains_itself_then_releases_before_resume,ready_owner_wait_rechecks_typed_cancellation_after_dependency_release} (#4024: production OwnerWait::settle delegates the two typed cancellation samples and dependency-release transition to neutral seat::op policy; this pure policy does not grant load admission)",
   "carrick-kernel::dispatch::native_files::tests::native_concurrent_opens_of_one_process_never_answer_enomem (#3695: a native process's concurrent venue opens grow its one shared ring table without answering ENOMEM; this surface shares native_files.rs and its host-file install path)",
   "carrick-el1-linux::native_process_runtime::host_test_support::contention_not_now::{fork_preparation_busy_once_then_forks_x86,fork_preparation_busy_once_then_forks_aarch64,waitid_nohang_siginfo_busy_once_then_returns_zero_x86,waitid_nohang_siginfo_busy_once_then_returns_zero_aarch64,sigtimedwait_resumed_siginfo_busy_once_keeps_the_taken_signal_x86,sigtimedwait_resumed_siginfo_busy_once_keeps_the_taken_signal_aarch64,host_request_during_sleep_park_yields_then_reparks_x86,host_request_during_sleep_park_yields_then_reparks_aarch64,host_request_during_semop_park_yields_then_reparks_x86,host_request_during_semop_park_yields_then_reparks_aarch64,two_live_threads_park_their_own_semop_x86,two_live_threads_park_their_own_semop_aarch64} (#2306: contention once at the production venue keeps the operation and then completes; never EAGAIN, EFAULT or a run failure)",
