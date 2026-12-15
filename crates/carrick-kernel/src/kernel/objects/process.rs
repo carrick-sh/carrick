@@ -451,22 +451,25 @@ impl TaskShared {
         })
     }
 
-    /// Claim the single host-side `Closing` cancellation wake pass for `page`.
-    /// Returns `true` once per lifecycle page address; subsequent callers on
-    /// loaded or idle exits across any executor observe `false`.
+    /// Claim the single host-side `Closing` cancellation wake pass for this
+    /// task's current lifecycle page if it has entered `Closing`
+    /// (`exit_wait().is_some()`). Returns `Some(page)` once per lifecycle page
+    /// address; subsequent callers on loaded or idle exits across any executor
+    /// observe `None`.
     pub fn claim_native_closing_wakes(
         &self,
-        page: &crate::kernel::objects::ThreadLifecycleLease,
-    ) -> bool {
+    ) -> Option<crate::kernel::objects::ThreadLifecycleLease> {
+        let page = self.pending_signals.lifecycle_lease();
+        page.exit_wait()?;
         let mut dispatched = self.native_closing_wakes_dispatched.lock();
         if dispatched
             .as_ref()
             .is_some_and(|owned| owned.page_address() == page.page_address())
         {
-            return false;
+            return None;
         }
         *dispatched = Some(page.clone());
-        true
+        Some(page)
     }
 
     pub fn mm(&self) -> Arc<Mm> {

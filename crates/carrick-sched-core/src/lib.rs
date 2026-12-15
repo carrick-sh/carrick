@@ -6539,7 +6539,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record: RecordId,
         passes: &OwedPasses,
     ) -> Requeue {
-        self.requeue_resumed(slot, record, false, passes)
+        self.requeue_resumed(slot, record, false, true, passes)
     }
 
     /// Requeue a checkpointed native owner record back onto the head of `slot`'s
@@ -6552,7 +6552,20 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         record: RecordId,
         passes: &OwedPasses,
     ) -> Requeue {
-        self.requeue_resumed(slot, record, true, passes)
+        self.requeue_resumed(slot, record, true, false, passes)
+    }
+
+    /// Requeue a checkpointed native owner record back onto the tail of `slot`'s
+    /// run queue with [`Handback::Resumed`], without counting an EL1 preemption
+    /// (#4118): a ring-owned member returning from a host forward resumes after
+    /// any peer already waiting on the slot instead of cutting ahead of it.
+    pub fn requeue_checkpoint_tail(
+        &self,
+        slot: SlotId,
+        record: RecordId,
+        passes: &OwedPasses,
+    ) -> Requeue {
+        self.requeue_resumed(slot, record, false, false, passes)
     }
 
     fn requeue_resumed(
@@ -6560,6 +6573,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         slot: SlotId,
         record: RecordId,
         push_front: bool,
+        count_preemption: bool,
         passes: &OwedPasses,
     ) -> Requeue {
         // The claim and queue membership become visible together to a host
@@ -6627,9 +6641,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             self.push_front_locked(&guard, record);
         } else {
             self.push_locked(&guard, record, None);
-            self.counters
-                .el1_preemptions
-                .fetch_add(1, Ordering::Relaxed);
+            if count_preemption {
+                self.counters
+                    .el1_preemptions
+                    .fetch_add(1, Ordering::Relaxed);
+            }
         }
         Requeue::Queued
     }

@@ -1905,6 +1905,12 @@ fn next_runnable<F: PersistentExecutor>(
             drop(idle_wait);
             let waited = waited.map_err(NextError::from_idle_error)?;
             let waited = settle_owed_guest_idle(backend, kick, waited)?;
+            // A ring-owned member running while this seat was idle may have
+            // entered Closing (`page.exit_wait().is_some()`); wake every
+            // host-blocked member so it can publish its retirement receipt
+            // (#4118).
+            crate::vcpu_loop::threads::wake_closing_tasks_on_idle_exit(scheduler)
+                .map_err(|error| NextError::Fatal(error.to_string()))?;
             match waited {
                 GuestIdleExit::DeferEntry(wait) => {
                     return wait_for_idle_admission(wait, kick, || {
@@ -1975,7 +1981,13 @@ fn next_runnable<F: PersistentExecutor>(
     let waited = backend.wait_in_guest();
     backend.disarm_guest_idle();
     drop(idle_wait);
-    match waited.map_err(NextError::from_idle_error)? {
+    let waited = waited.map_err(NextError::from_idle_error)?;
+    // A ring-owned member running while this seat was idle may have entered
+    // Closing (`page.exit_wait().is_some()`); wake every host-blocked member
+    // across Soft A64 and HVF so it can publish its retirement receipt (#4118).
+    crate::vcpu_loop::threads::wake_closing_tasks_on_idle_exit(scheduler)
+        .map_err(|error| NextError::Fatal(error.to_string()))?;
+    match waited {
         GuestIdleExit::DeferEntry(wait) => wait_for_idle_admission(wait, kick, || {
             probe_zone_runnable(scheduler, zone, slot, registration)
         }),

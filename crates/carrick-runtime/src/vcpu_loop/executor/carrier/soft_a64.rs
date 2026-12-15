@@ -992,8 +992,6 @@ pub(crate) struct SoftA64ExitService {
     capabilities: CarrierCapabilities,
     report: Arc<super::CarrierRunReport<SoftRunTally>>,
     external_signals: HostSignalIngressProducer,
-    native_terminal_wakes:
-        parking_lot::Mutex<Option<carrick_kernel::kernel::objects::ThreadLifecycleLease>>,
     #[cfg(test)]
     idle_observations: Option<Arc<parking_lot::Mutex<IdleRootObservations>>>,
 }
@@ -3538,7 +3536,6 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             capabilities: shared.1,
             report: Arc::clone(&shared.2),
             external_signals: HostSignalIngressProducer::new(),
-            native_terminal_wakes: parking_lot::Mutex::new(None),
             #[cfg(test)]
             idle_observations: shared.3.clone(),
         }
@@ -3776,7 +3773,6 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         crate::vcpu_loop::threads::wake_native_terminal_members(
             &closing_context,
             submission.scheduler,
-            &self.native_terminal_wakes,
         )
         .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
         match stopped.exit {
