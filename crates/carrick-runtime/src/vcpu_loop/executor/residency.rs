@@ -583,7 +583,7 @@ mod tests {
         if let PlainWaitEnd::Preempted = end {
             assert!(matches!(
                 zone.requeue_preempted(carrick_sched_core::SlotId::new(0), id, &passes),
-                carrick_sched_core::Requeue::Queued { .. }
+                carrick_sched_core::Requeue::Queued
             ));
             assert_eq!(
                 zone.claim_for_host(
