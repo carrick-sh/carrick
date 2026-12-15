@@ -1550,19 +1550,6 @@ build-linux:
 lima-up:
     ./scripts/lima-up.sh
 
-# LOCAL, NON-GATING stretch: run a musl-static binary under carrick-vmm-kvm and
-# RECORD the first syscall it dies on (scopes the full-Linux-backend spec).
-# Never a pass/fail — logs the failing __NR_* and always exits 0.
-musl-record BIN:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    bin=target/release/carrick-vmm-kvm
-    echo "musl-record: running {{BIN}} under carrick-vmm-kvm (non-gating)..."
-    RUST_LOG=carrick_vmm_kvm=debug "$bin" run-elf "{{BIN}}" || true
-    echo "musl-record: see the last UnsupportedPlatform / ENOSYS syscall above."
-    echo "musl-record: this is informational only — recorded, never gating."
-    exit 0
-
 # aarch64 BSD test VMs on this Mac (spec: docs/superpowers/specs/2026-07-22-aarch64-bsd-vm-lanes-design.md)
 bsdvm-fetch VM:
     python3 scripts/bsdvm.py fetch {{VM}}

@@ -17,7 +17,7 @@
 //! `RegAccess` / `GuestMemory` / `ThreadedEngine`) are implemented ONCE over the
 //! thin [`Aarch64Vmm`] / [`Aarch64Vcpu`] pair.
 //! The KVM aarch64 backend (`carrick-vmm-kvm`'s `kvm_aarch64_engine`) is wired:
-//! `KvmTrapEngine` is now a type alias to `Aarch64EngineCore<KvmAarch64Vmm>`. The
+//! `KvmAarch64Engine` is a type alias to `Aarch64EngineCore<KvmAarch64Vmm>`. The
 //! HVF backend migration onto this engine is a later stage.
 
 // The aarch64 EL0-fault exit naturally carries the full architectural state both
