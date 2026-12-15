@@ -1569,6 +1569,72 @@ impl SoftA64ExitService {
         self.park_in_zone_wait(lane, binding, &context, own, submission)
     }
 
+    /// `current`, a ring-owned member of the root's process EL1 switched
+    /// onto slot 0, stopped at the plain forward `raw` (#4125): serve it
+    /// under the process's host context through the shared member crossing
+    /// x86 CPL0 serves (`forward::serve_member_forward`), then return the
+    /// member to the ring with the call completed
+    /// (`zone::requeue_served_native_forward`). `bound` is the bound
+    /// leader's fresh context on a loaded lane; the idle lane serves under
+    /// the root's. A member's wait or terminal is its typed refusal: the run
+    /// fails closed with it, counted, as on x86.
+    fn serve_switched_member<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        bound: Option<KernelContext>,
+        current: carrick_el1_abi::RecordId,
+        raw: RawSyscall,
+    ) -> Result<(), TrapError> {
+        let zone_tables = carrick_kernel::el1_zone::zone().ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 member forward without zone tables".into())
+        })?;
+        let slot = lane.seat().zone_slot().ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 member forward without zone slot".into())
+        })?;
+        let stopped_mm = zone_tables.record(current).identity().mm;
+        let mut dispatcher = self
+            .host
+            .dispatcher
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+        let SoftSeatView {
+            engine,
+            zone,
+            context: root,
+            ..
+        } = lane.seat_mut().view()?;
+        let context = bound.as_ref().or(root).ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 member forward has no process context".into())
+        })?;
+        let served = super::forward::serve_member_forward(
+            &mut dispatcher,
+            zone.and_then(SoftZone::participation_mut),
+            context,
+            engine,
+            &self.host.reporter,
+            usize::from(slot.raw()),
+            stopped_mm,
+            raw,
+        )?;
+        drop(dispatcher);
+        let value = match served {
+            Ok(value) => value,
+            Err(refusal) => {
+                self.host.stats.record_authority_refusal(refusal)?;
+                return Err(TrapError::Hypervisor(refusal.to_string()));
+            }
+        };
+        self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+        crate::vcpu_loop::zone::requeue_served_native_forward(
+            engine,
+            zone_tables,
+            slot,
+            current,
+            value,
+        )
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))
+    }
+
     /// EL1 switched another sibling `current` onto slot 0 while the loaded
     /// thread parked on `own`, and `current` exited to the host. Take
     /// `current` off the vCPU into its zone record and owe its adoption
@@ -1603,7 +1669,13 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("soft A64 switched exit without zone tables".into())
         })?;
+        if let Ok(Some(raw)) = &next
+            && zone.record(current).is_native_owned()
         {
+            // A ring-owned member has no host thread to adopt it: its
+            // forward is served here and it stays the ring's (#4125).
+            self.serve_switched_member(lane, Some(binding.fresh_context()?), current, *raw)?;
+        } else {
             let dispatcher = self
                 .host
                 .dispatcher
@@ -3835,21 +3907,34 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             let slot = lane.seat().zone_slot().ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 idle switched exit without zone slot".into())
             })?;
+            if let Ok(Some(raw)) = &stopped.next
+                && zone_tables.record(current).is_native_owned()
+            {
+                // A ring-owned member has no host thread to adopt it: its
+                // forward is served here and it stays the ring's (#4125).
+                self.serve_switched_member(lane, None, current, *raw)?;
+            } else {
+                let dispatcher =
+                    self.host.dispatcher.lock().map_err(|_| {
+                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                    })?;
+                let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+                crate::vcpu_loop::zone::handback_switched_current(
+                    engine,
+                    &dispatcher,
+                    zone_tables,
+                    slot,
+                    current,
+                    exit,
+                )
+                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+            }
             let dispatcher = self
                 .host
                 .dispatcher
                 .lock()
                 .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
             let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
-            crate::vcpu_loop::zone::handback_switched_current(
-                engine,
-                &dispatcher,
-                zone_tables,
-                slot,
-                current,
-                exit,
-            )
-            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
             // EL1 installed the switched thread's space onto slot 0 during
             // `run_idle` with no host occupancy port, and the host crossing
             // bypassed EL1's `release_space`. Switch TTBR0 back to the
