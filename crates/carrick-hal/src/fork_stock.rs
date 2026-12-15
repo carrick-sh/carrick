@@ -1067,12 +1067,47 @@ enum ChildCustodyAccess {
 /// All fields are private and there is no public constructor, so nothing
 /// outside [`ForkStock`] can build one:
 ///
+/// Unforgeable identity of one [`ForkStock`] instance: allocated once per
+/// [`ForkStock::new`] from a process-wide monotonic counter and kept private so
+/// no caller can copy or forge another stock's identity. Zero is permanent
+/// exhaustion and never matches any stock (even itself). Every stock-minted
+/// key ([`ChildIncarnation`], [`BorrowedExecCommit`], [`ExecPredecessorReceipt`])
+/// carries its issuer's `StockId`, so a token minted by stock A is refused by
+/// stock B even when both share carrier, MM, root, incarnation, and sequence
+/// counters.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StockId(u64);
+
+impl StockId {
+    fn next() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        loop {
+            let current = NEXT.load(Ordering::Relaxed);
+            if current == 0 || current == u64::MAX {
+                return Self(0);
+            }
+            if NEXT
+                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self(current);
+            }
+        }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        self.0 != 0 && self.0 == other.0
+    }
+}
+
 /// ```compile_fail,E0451
 /// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
 /// let root = carrick_guest_arch::RootGpa::page_aligned(
 ///     carrick_guest_arch::FrameGpa::new(0x1000),
 /// ).unwrap();
 /// let _forged = carrick_hal::fork_stock::ChildIncarnation {
+///     stock: unreachable!(),
 ///     key: unreachable!(),
 ///     carrier: core::num::NonZeroU64::MIN,
 ///     mm,
@@ -1095,6 +1130,7 @@ enum ChildCustodyAccess {
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChildIncarnation {
+    stock: StockId,
     key: MmKey,
     carrier: NonZeroU64,
     mm: ReservationMm,
@@ -1104,9 +1140,15 @@ pub struct ChildIncarnation {
 
 impl ChildIncarnation {
     /// The one place a [`ChildIncarnation`] is compared with a committed
-    /// child row under `carrier`.
-    fn matches<Tag, C>(self, carrier: NonZeroU64, row: &CommittedChild<Tag, C>) -> bool {
-        self.carrier == carrier
+    /// child row under the issuing `stock` and its `carrier`.
+    fn matches<Tag, C>(
+        self,
+        stock: StockId,
+        carrier: NonZeroU64,
+        row: &CommittedChild<Tag, C>,
+    ) -> bool {
+        self.stock.matches(stock)
+            && self.carrier == carrier
             && row.owner.carrier() == carrier
             && row.owner.mm() == self.mm
             && row.root == self.root
@@ -1277,6 +1319,7 @@ impl<T: Copy> ExecCommit<T> {
 /// process lifecycle moved to the successor, and the lent MM was left intact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BorrowedExecCommit<T> {
+    stock: StockId,
     lender: ReservationMm,
     successor: ReservationMm,
     successor_tag: T,
@@ -1386,9 +1429,22 @@ impl Drop for BorrowedExecDrain {
 }
 
 /// One-shot identity for settling an exec predecessor after the ring has
-/// switched translation and invalidated the old address tag.
+/// switched translation and invalidated the old address tag. Only the issuing
+/// [`ForkStock`] can construct one:
+///
+/// ```compile_fail,E0451
+/// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
+/// let _forged = carrick_hal::fork_stock::ExecPredecessorReceipt::<()> {
+///     stock: unreachable!(),
+///     sequence: core::num::NonZeroU64::MIN,
+///     predecessor: mm,
+///     successor: mm,
+///     successor_tag: (),
+/// };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecPredecessorReceipt<T> {
+    stock: StockId,
     sequence: NonZeroU64,
     predecessor: ReservationMm,
     successor: ReservationMm,
@@ -2179,6 +2235,7 @@ impl core::fmt::Debug for NativeForkStockResources {
 /// The carrier's bounded fork stock, pending loans and child quarantine.
 #[derive(Debug)]
 pub struct ForkStock<T: ChildAddressTags, C = ()> {
+    stock: StockId,
     carrier: NonZeroU64,
     controls: Vec<ForkControlCapacity>,
     unused_control: Option<ForkControlCapacity>,
@@ -2219,6 +2276,7 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
 impl<T: ChildAddressTags, C> ForkStock<T, C> {
     pub fn new(carrier: NonZeroU64, control: Option<ForkControlCapacity>, tags: T) -> Self {
         Self {
+            stock: StockId::next(),
             carrier,
             controls: control
                 .filter(|control| control.is_exclusive())
@@ -2272,6 +2330,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// controls, tags, counters).
     fn holds_custody(&self) -> bool {
         let Self {
+            stock: _,
             carrier: _,
             controls: _,
             unused_control: _,
@@ -2585,7 +2644,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
         self.children
             .get(&child.key)
-            .filter(|row| child.matches(self.carrier, row))
+            .filter(|row| child.matches(self.stock, self.carrier, row))
     }
 
     /// The one entry point to mutate a committed child's custody row from a
@@ -2598,16 +2657,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if access == ChildCustodyAccess::Live && self.quarantine.contains_key(&child.key) {
             return None;
         }
+        let stock = self.stock;
         let carrier = self.carrier;
         self.children
             .get_mut(&child.key)
-            .filter(|row| child.matches(carrier, row))
+            .filter(|row| child.matches(stock, carrier, row))
     }
 
     /// Mint a [`ChildIncarnation`] only when `(carrier, mm, incarnation,
     /// root)` matches an existing child row in `self.children` under
-    /// `self.carrier` and `access`. This is the ONLY constructor of
-    /// [`ChildIncarnation`].
+    /// `self.stock`, `self.carrier` and `access`. This is the ONLY constructor
+    /// of [`ChildIncarnation`].
     fn mint_child_incarnation(
         &self,
         carrier: NonZeroU64,
@@ -2617,6 +2677,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         access: ChildCustodyAccess,
     ) -> Option<ChildIncarnation> {
         let candidate = ChildIncarnation {
+            stock: self.stock,
             key: MmKey::of(mm)?,
             carrier,
             mm,
@@ -3592,6 +3653,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     .insert(successor_key, successor_tables);
             }
             return Ok(ExecCommit::Borrowed(BorrowedExecCommit {
+                stock: self.stock,
                 lender: predecessor_mm,
                 successor: successor_mm,
                 successor_tag,
@@ -3667,6 +3729,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         insert_vacant(&mut self.exec_predecessors, sequence, pending);
         self.next_exec_predecessor = next;
         Ok(ExecCommit::Replaced(ExecPredecessorReceipt {
+            stock: self.stock,
             sequence,
             predecessor: predecessor_mm,
             successor: successor_mm,
@@ -3692,6 +3755,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         commit: BorrowedExecCommit<T::Tag>,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Result<BorrowedExecSettlement, ForkStockServiceError> {
+        if !commit.stock.matches(self.stock) {
+            self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
+            return Err(ForkStockServiceError::StaleExecution);
+        }
         if !effects.contains(carrick_el1_abi::ExecCommitEffects::PREDECESSOR_RETIRED) {
             return Ok(BorrowedExecSettlement::Kept);
         }
@@ -3728,6 +3795,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         sink: &mut impl ForkCustodySink<C>,
     ) -> Result<(), ForkStockServiceError> {
         self.admit_sink(sink)?;
+        if !receipt.stock.matches(self.stock) {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
         // Decoded before the record leaves the map: a malformed receipt
         // refuses with the predecessor still owed.
         let successor_key =

@@ -399,6 +399,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.counters.lifecycle_loan_exec_commits =
             self.counters.lifecycle_loan_exec_commits.saturating_add(1);
         Ok(super::ExecCommit::Borrowed(super::BorrowedExecCommit {
+            stock: self.stock,
             lender: lender_mm,
             successor: successor_mm,
             successor_tag,
@@ -420,6 +421,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 /// ```compile_fail,E0451
 /// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
 /// let _forged = carrick_hal::fork_stock::BorrowedExecCommit::<()> {
+///     stock: unreachable!(),
 ///     lender: mm,
 ///     successor: mm,
 ///     successor_tag: (),
