@@ -551,6 +551,22 @@ fn soft_run_live_thread_births_restock_the_pool() {
     );
 }
 
+/// #4114: 40 live thread births, past the root's page and its first
+/// segment: the 25th and later leaves are born only into a second segment
+/// the ring's stock links through the first segment's guest link. Every
+/// leaf stays alive, then the root joins all 40: stdout `S`, exit 42, as on
+/// Linux. On this PR's red commit the 9th clone is a counted ENOSYS.
+#[test]
+fn soft_run_live_thread_births_link_a_second_segment() {
+    assert_thread_fixture_with_flags(
+        "a64_live_thread_births.c",
+        "live_births_40",
+        &["-DLEAVES=40"],
+        b"S\n",
+        "40 live soft A64 thread births did not all run and join",
+    );
+}
+
 /// #3901: `exit_group` ends the process beside a worker that spins in user
 /// code and never parks: stdout `G`, exit 42. Exit 91 on main (the thread
 /// `clone` is refused).
