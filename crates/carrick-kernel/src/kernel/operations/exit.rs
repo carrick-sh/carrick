@@ -22,6 +22,34 @@ use crate::kernel::core::{
 use crate::kernel::ids::{FileTableId, LinuxTid, TaskId};
 use crate::kernel::objects::{FileTable, LinuxWaitStatus, Mm, TaskKey, TaskLifecycle, Zombie};
 
+/// Whether `record`'s ring-owned members hold `target` (#4125). A ring
+/// birth on a ring-stocked page is served under the process's host context,
+/// whose fd table is the host leader's, and no host thread of it ever joins
+/// the graph. The page, the neutral owner of membership, let the leader
+/// retire without ending the process only because such a member lives (the
+/// registry's dead leader), and that member lives until the process's
+/// terminal: so the leader's table is held while the task is live, as Linux
+/// keeps a thread group's table while any member lives. The terminal
+/// retires it with the task excluded (`retire_file_table_for_exiting_task`).
+fn ring_members_hold_file_table(record: &TaskRecord, target: &Arc<FileTable>) -> bool {
+    let Some(leader) = record
+        .dead_leader
+        .as_ref()
+        .and_then(|dead| dead.thread.upgrade())
+    else {
+        return false;
+    };
+    if !Arc::ptr_eq(leader.resources().files_ref(), target) {
+        return false;
+    }
+    record
+        .task
+        .shared()
+        .pending_signals()
+        .lifecycle_lease()
+        .ring_stocked()
+}
+
 /// Which authority already removed the departing thread from the ABI census.
 #[derive(Debug)]
 pub(in crate::kernel) enum ThreadRetirementLane {
@@ -383,7 +411,9 @@ impl Kernel {
             .tasks
             .values()
             .filter(|record| excluded.is_none_or(|excluded| record.task.key() != excluded))
-            .any(|record| record.task.owns_file_table(target))
+            .any(|record| {
+                record.task.owns_file_table(target) || ring_members_hold_file_table(record, target)
+            })
     }
 
     /// Current FileTable generations of one exact live task. Exec/CLONE_FILES

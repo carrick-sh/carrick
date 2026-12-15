@@ -1636,6 +1636,53 @@ mod tests {
             files.acquire_functional_lease().is_some(),
             "the ring member's host context keeps the process's fd table"
         );
+        // The process's terminal retires it: the hold ends with the process.
+        kernel.retire_file_table_for_exiting_task(&files, root.task().key());
+        assert!(
+            files.acquire_functional_lease().is_none(),
+            "the process's terminal retires the table its ring members held"
+        );
+    }
+
+    /// The hold is the ring members' only: a leader that retires beside a
+    /// live **host** sibling on a page that is not ring-stocked leaves its
+    /// own table unheld (this sibling was cloned without `CLONE_FILES`, so it
+    /// holds a table of its own), and the table retires at the leader's exit
+    /// as before.
+    #[test]
+    fn host_leader_exit_beside_a_host_sibling_retires_the_leaders_own_fd_table() {
+        let (kernel, root) = bootstrap(9_885);
+        let host_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_886),
+                None,
+            )
+            .unwrap();
+        let page = root.thread().control_lease().lifecycle();
+        assert!(!page.ring_stocked());
+        let files = root.thread().resources().files();
+        assert!(!Arc::ptr_eq(
+            &files,
+            &host_sibling.thread().resources().files()
+        ));
+
+        kernel.exit_thread(&root, None).unwrap();
+        assert!(kernel.task_is_live(root.task().key().id));
+        assert!(
+            files.acquire_functional_lease().is_none(),
+            "no member holds the leader's own table: it retires at its exit"
+        );
+        assert!(
+            host_sibling
+                .thread()
+                .resources()
+                .files()
+                .acquire_functional_lease()
+                .is_some(),
+            "the sibling's own table is untouched"
+        );
     }
 
     /// The refusal the page keeps: a host leader whose page holds no other
