@@ -5,8 +5,9 @@ use carrick_core_abi::{ExecutionBinding, NativeRunFailureCause, NativeRunFailure
 pub(crate) const fn native_process_error_from_run_failure(
     reason: NativeRunFailureReason,
 ) -> crate::native_process_runtime::NativeProcessError {
-    use crate::native_process_runtime::NativeProcessError as E;
+    use crate::native_process_runtime::{NativeProcessError as E, NativeServiceQuarantine as Q};
     use NativeRunFailureReason as R;
+    use carrick_sched_core::object_wait::ObjectWaitError as ParkError;
     match reason {
         R::X86GroupExitCustody => E::GroupExitCustody,
         R::NativeInvalid => E::Invalid,
@@ -19,13 +20,213 @@ pub(crate) const fn native_process_error_from_run_failure(
         R::NativeQuarantined | R::BirthSettlement | R::ClaimRollback | R::BornEnqueueRefused => {
             E::Quarantined
         }
-        R::ExecAdoptServiceParked => E::ServiceQuarantined(
-            crate::native_process_runtime::NativeServiceQuarantine::ExecAdoptServiceParked,
-        ),
-        R::TerminalServiceParked => E::ServiceQuarantined(
-            crate::native_process_runtime::NativeServiceQuarantine::TerminalServiceParked,
-        ),
         R::NativeNoChild => E::NoChild,
+        R::ServiceQuarantinedHandoffAuthentication => {
+            E::ServiceQuarantined(Q::HandoffAuthentication)
+        }
+        R::ServiceQuarantinedMemberWaitInstalled => E::ServiceQuarantined(Q::MemberWaitInstalled),
+        R::ServiceQuarantinedClaimOverflow => E::ServiceQuarantined(Q::ClaimOverflow),
+        R::ServiceQuarantinedClosedGateNoExitRow => E::ServiceQuarantined(Q::ClosedGateNoExitRow),
+        R::ServiceQuarantinedDuplicateNoticeQueue => E::ServiceQuarantined(Q::DuplicateNoticeQueue),
+        R::ServiceQuarantinedDuplicateNoticeCleanup => {
+            E::ServiceQuarantined(Q::DuplicateNoticeCleanup)
+        }
+        R::ServiceQuarantinedRetainedServiceMissing => {
+            E::ServiceQuarantined(Q::RetainedServiceMissing)
+        }
+        R::ServiceQuarantinedRetainedServiceUnexpectedResume => {
+            E::ServiceQuarantined(Q::RetainedServiceUnexpectedResume)
+        }
+        R::ServiceQuarantinedRetainedSignalWaitMissing => {
+            E::ServiceQuarantined(Q::RetainedSignalWaitMissing)
+        }
+        R::ServiceQuarantinedRetainedLifecycleMissing => {
+            E::ServiceQuarantined(Q::RetainedLifecycleMissing)
+        }
+        R::ServiceQuarantinedRetainedHostCustody => E::ServiceQuarantined(Q::RetainedHostCustody),
+        R::ServiceQuarantinedRetainedLifecycleOutcome => {
+            E::ServiceQuarantined(Q::RetainedLifecycleOutcome)
+        }
+        R::ServiceQuarantinedAdapterOperationTake => E::ServiceQuarantined(Q::AdapterOperationTake),
+        R::ServiceQuarantinedAdapterOperationRestore => {
+            E::ServiceQuarantined(Q::AdapterOperationRestore)
+        }
+        R::ServiceQuarantinedHostCompletionQueue => E::ServiceQuarantined(Q::HostCompletionQueue),
+        R::ServiceQuarantinedServiceParkBusy => {
+            E::ServiceQuarantined(Q::ServiceParkRefused(ParkError::Busy))
+        }
+        R::ServiceQuarantinedServiceParkStale => {
+            E::ServiceQuarantined(Q::ServiceParkRefused(ParkError::Stale))
+        }
+        R::ServiceQuarantinedServiceParkChanged => {
+            E::ServiceQuarantined(Q::ServiceParkRefused(ParkError::Changed))
+        }
+        R::ServiceQuarantinedServiceParkOccupied => {
+            E::ServiceQuarantined(Q::ServiceParkRefused(ParkError::Occupied))
+        }
+        R::ServiceQuarantinedServiceParkExhausted => {
+            E::ServiceQuarantined(Q::ServiceParkRefused(ParkError::Exhausted))
+        }
+        R::ServiceQuarantinedNoticeParkBusy => {
+            E::ServiceQuarantined(Q::NoticeParkRefused(ParkError::Busy))
+        }
+        R::ServiceQuarantinedNoticeParkStale => {
+            E::ServiceQuarantined(Q::NoticeParkRefused(ParkError::Stale))
+        }
+        R::ServiceQuarantinedNoticeParkChanged => {
+            E::ServiceQuarantined(Q::NoticeParkRefused(ParkError::Changed))
+        }
+        R::ServiceQuarantinedNoticeParkOccupied => {
+            E::ServiceQuarantined(Q::NoticeParkRefused(ParkError::Occupied))
+        }
+        R::ServiceQuarantinedNoticeParkExhausted => {
+            E::ServiceQuarantined(Q::NoticeParkRefused(ParkError::Exhausted))
+        }
+        R::ServiceQuarantinedParkResultMissing => E::ServiceQuarantined(Q::ParkResultMissing),
+        R::ServiceQuarantinedRetainOperation => E::ServiceQuarantined(Q::RetainOperation),
+        R::ServiceQuarantinedRequeueRefused => E::ServiceQuarantined(Q::RequeueRefused),
+        R::ServiceQuarantinedReleaseRefused => E::ServiceQuarantined(Q::ReleaseRefused),
+        R::ServiceQuarantinedHandoffReceipt => E::ServiceQuarantined(Q::HandoffReceipt),
+        R::ServiceQuarantinedExecPayloadOwnerWait => E::ServiceQuarantined(Q::ExecPayloadOwnerWait),
+        R::ServiceQuarantinedHostFileOwnerWait => E::ServiceQuarantined(Q::HostFileOwnerWait),
+        R::ServiceQuarantinedRetryExecStageOperation => {
+            E::ServiceQuarantined(Q::RetryExecStageOperation)
+        }
+        R::ServiceQuarantinedMissingOperation => E::ServiceQuarantined(Q::MissingOperation),
+        R::ServiceQuarantinedIpcOperationToken => E::ServiceQuarantined(Q::IpcOperationToken),
+        R::ServiceQuarantinedIpcOperationBinding => E::ServiceQuarantined(Q::IpcOperationBinding),
+        R::ServiceQuarantinedIpcOperationUnpin => E::ServiceQuarantined(Q::IpcOperationUnpin),
+        R::ServiceQuarantinedIpcOperationRelease => E::ServiceQuarantined(Q::IpcOperationRelease),
+        R::ServiceQuarantinedIpcProgressOverflow => E::ServiceQuarantined(Q::IpcProgressOverflow),
+        R::ServiceQuarantinedClosingStatusMissing => E::ServiceQuarantined(Q::ClosingStatusMissing),
+        R::ServiceQuarantinedClosingHostCustody => E::ServiceQuarantined(Q::ClosingHostCustody),
+        R::ServiceQuarantinedClosingLifecycleOutcome => {
+            E::ServiceQuarantined(Q::ClosingLifecycleOutcome)
+        }
+        R::ExecAdoptServiceParked => E::ServiceQuarantined(Q::ExecAdoptServiceParked),
+        R::TerminalServiceParked => E::ServiceQuarantined(Q::TerminalServiceParked),
+        R::ServiceQuarantinedServiceBindBusy => E::ServiceQuarantined(Q::ServiceBindBusy),
+        R::ServiceQuarantinedServiceCancelBusy => E::ServiceQuarantined(Q::ServiceCancelBusy),
+        R::ServiceQuarantinedServiceBirthReadBusy => E::ServiceQuarantined(Q::ServiceBirthReadBusy),
+        R::ServiceQuarantinedServiceBirthProbeBusy => {
+            E::ServiceQuarantined(Q::ServiceBirthProbeBusy)
+        }
+        R::ServiceQuarantinedOwnerWaitPublishBusy => E::ServiceQuarantined(Q::OwnerWaitPublishBusy),
+        R::ServiceQuarantinedServicePublishBusy => E::ServiceQuarantined(Q::ServicePublishBusy),
+        R::ServiceQuarantinedNoticePublishBusy => E::ServiceQuarantined(Q::NoticePublishBusy),
+        R::ServiceQuarantinedNoticePublishDuplicate => {
+            E::ServiceQuarantined(Q::NoticePublishDuplicate)
+        }
+        R::ServiceQuarantinedSignalWaitAdapter => E::ServiceQuarantined(Q::SignalWaitAdapter),
+        R::ServiceQuarantinedRetainedServiceControl => {
+            E::ServiceQuarantined(Q::RetainedServiceControl)
+        }
+        R::ServiceQuarantinedNoticeAbortBusy => E::ServiceQuarantined(Q::NoticeAbortBusy),
+        R::ServiceQuarantinedNoticeConsumeBusy => E::ServiceQuarantined(Q::NoticeConsumeBusy),
+        R::ServiceQuarantinedParkCancelBusy => E::ServiceQuarantined(Q::ParkCancelBusy),
+        R::ServiceQuarantinedParkReadyBusy => E::ServiceQuarantined(Q::ParkReadyBusy),
+        R::ServiceQuarantinedParkConsumeBusy => E::ServiceQuarantined(Q::ParkConsumeBusy),
+        R::ServiceQuarantinedOwnerWaitFinishBusy => E::ServiceQuarantined(Q::OwnerWaitFinishBusy),
+        R::ServiceQuarantinedWaitCompletionBusy => E::ServiceQuarantined(Q::WaitCompletionBusy),
+        R::ServiceQuarantinedServiceRecordRebindBusy => {
+            E::ServiceQuarantined(Q::ServiceRecordRebindBusy)
+        }
+        R::ServiceQuarantinedReturnWorkHandoff => E::ServiceQuarantined(Q::ReturnWorkHandoff),
+        R::ServiceQuarantinedSignalReturnWork => E::ServiceQuarantined(Q::SignalReturnWork),
+        R::ServiceQuarantinedSignalDeferralOutcome => {
+            E::ServiceQuarantined(Q::SignalDeferralOutcome)
+        }
+        R::ServiceQuarantinedAdapterOperationIdentity => {
+            E::ServiceQuarantined(Q::AdapterOperationIdentity)
+        }
+        R::ServiceQuarantinedServiceOutcome => E::ServiceQuarantined(Q::ServiceOutcome),
+        R::ServiceQuarantinedOwnerWaitParkRefused => E::ServiceQuarantined(Q::OwnerWaitParkRefused),
+        R::ServiceQuarantinedOwedForkAbortUnnamedContention => {
+            E::ServiceQuarantined(Q::OwedForkAbortUnnamedContention)
+        }
+        R::ServiceQuarantinedExecAdoption => E::ServiceQuarantined(Q::ExecAdoption),
+        R::ServiceQuarantinedWaitRecordMissing => E::ServiceQuarantined(Q::WaitRecordMissing),
+        R::ServiceQuarantinedWaitHandoffStart => E::ServiceQuarantined(Q::WaitHandoffStart),
+        R::ServiceQuarantinedWaitEnqueue => E::ServiceQuarantined(Q::WaitEnqueue),
+        R::ServiceQuarantinedWaitHandoffReceipt => E::ServiceQuarantined(Q::WaitHandoffReceipt),
+        R::ServiceQuarantinedAdapterResultOperationTake => {
+            E::ServiceQuarantined(Q::AdapterResultOperationTake)
+        }
+        R::ServiceQuarantinedCompletionRequestMismatch => {
+            E::ServiceQuarantined(Q::CompletionRequestMismatch)
+        }
+        R::ServiceQuarantinedFaultReplyCancellation => {
+            E::ServiceQuarantined(Q::FaultReplyCancellation)
+        }
+        R::ServiceQuarantinedThreadStockReply => E::ServiceQuarantined(Q::ThreadStockReply),
+        R::ServiceQuarantinedRelativeFutexReply => E::ServiceQuarantined(Q::RelativeFutexReply),
+        R::ServiceQuarantinedClockReplyDecode => E::ServiceQuarantined(Q::ClockReplyDecode),
+        R::ServiceQuarantinedClockReplyVariant => E::ServiceQuarantined(Q::ClockReplyVariant),
+        R::ServiceQuarantinedClockOperationResult => E::ServiceQuarantined(Q::ClockOperationResult),
+        R::ServiceQuarantinedUnexpectedWaitResult => E::ServiceQuarantined(Q::UnexpectedWaitResult),
+        R::ServiceQuarantinedCarrierContinuation => E::ServiceQuarantined(Q::CarrierContinuation),
+        R::ServiceQuarantinedCarrierWorkRefused => E::ServiceQuarantined(Q::CarrierWorkRefused),
+        R::ServiceQuarantinedEntropyReplyMissing => E::ServiceQuarantined(Q::EntropyReplyMissing),
+        R::ServiceQuarantinedUnexpectedBackingFault => {
+            E::ServiceQuarantined(Q::UnexpectedBackingFault)
+        }
+        R::ServiceQuarantinedUnexpectedFailureResult => {
+            E::ServiceQuarantined(Q::UnexpectedFailureResult)
+        }
+        R::ServiceQuarantinedCrossingSupplied => E::ServiceQuarantined(Q::CrossingSupplied),
+        R::ServiceQuarantinedHostFileReplyMissing => E::ServiceQuarantined(Q::HostFileReplyMissing),
+        R::ServiceQuarantinedExceptionSupplied => E::ServiceQuarantined(Q::ExceptionSupplied),
+        R::ServiceQuarantinedExecSupplied => E::ServiceQuarantined(Q::ExecSupplied),
+        R::ServiceQuarantinedExecPreparedConsumed => E::ServiceQuarantined(Q::ExecPreparedConsumed),
+        R::ServiceQuarantinedUnexpectedExecPrepared => {
+            E::ServiceQuarantined(Q::UnexpectedExecPrepared)
+        }
+        R::ServiceQuarantinedExecCancelled => E::ServiceQuarantined(Q::ExecCancelled),
+        R::ServiceQuarantinedCompletionLifecycleOutcome => {
+            E::ServiceQuarantined(Q::CompletionLifecycleOutcome)
+        }
+        R::ServiceQuarantinedUserWriteMmCore => E::ServiceQuarantined(Q::UserWriteMmCore),
+        R::ServiceQuarantinedBirthControlResetUnclaim => {
+            E::ServiceQuarantined(Q::BirthControlResetUnclaim)
+        }
+        R::ServiceQuarantinedBirthAffinityUnclaim => E::ServiceQuarantined(Q::BirthAffinityUnclaim),
+        R::ServiceQuarantinedBirthVisibleTidUnclaim => {
+            E::ServiceQuarantined(Q::BirthVisibleTidUnclaim)
+        }
+        R::ServiceQuarantinedBirthRecordUnclaim => E::ServiceQuarantined(Q::BirthRecordUnclaim),
+        R::ServiceQuarantinedForkPublicationAbort => E::ServiceQuarantined(Q::ForkPublicationAbort),
+        R::ServiceQuarantinedBirthReservationRelease => {
+            E::ServiceQuarantined(Q::BirthReservationRelease)
+        }
+        R::ServiceQuarantinedBirthMmSettle => E::ServiceQuarantined(Q::BirthMmSettle),
+        R::ServiceQuarantinedChildGraphLookup => E::ServiceQuarantined(Q::ChildGraphLookup),
+        R::ServiceQuarantinedChildRegistryRegistration => {
+            E::ServiceQuarantined(Q::ChildRegistryRegistration)
+        }
+        R::ServiceQuarantinedChildNativeOwnership => E::ServiceQuarantined(Q::ChildNativeOwnership),
+        R::ServiceQuarantinedChildRequeue => E::ServiceQuarantined(Q::ChildRequeue),
+        R::ServiceQuarantinedSignalCompletionRoute => {
+            E::ServiceQuarantined(Q::SignalCompletionRoute)
+        }
+        R::ServiceQuarantinedForkLoanScrub => E::ServiceQuarantined(Q::ForkLoanScrub),
+        R::ServiceQuarantinedForkLoanAbort => E::ServiceQuarantined(Q::ForkLoanAbort),
+        R::ServiceQuarantinedExecPredecessorMm => E::ServiceQuarantined(Q::ExecPredecessorMm),
+        R::ServiceQuarantinedExecSuccessorMm => E::ServiceQuarantined(Q::ExecSuccessorMm),
+        R::ServiceQuarantinedExecPredecessorSpace => E::ServiceQuarantined(Q::ExecPredecessorSpace),
+        R::ServiceQuarantinedExecSuccessorSpace => E::ServiceQuarantined(Q::ExecSuccessorSpace),
+        R::ServiceQuarantinedExecPredecessorGrant => E::ServiceQuarantined(Q::ExecPredecessorGrant),
+        R::ServiceQuarantinedExecIdleRoot => E::ServiceQuarantined(Q::ExecIdleRoot),
+        R::ServiceQuarantinedExecSuccessorGrant => E::ServiceQuarantined(Q::ExecSuccessorGrant),
+        R::ServiceQuarantinedExecPortal => E::ServiceQuarantined(Q::ExecPortal),
+        R::ServiceQuarantinedExecRetiredSpaceDrain => {
+            E::ServiceQuarantined(Q::ExecRetiredSpaceDrain)
+        }
+        R::ServiceQuarantinedForkPublishCore => E::ServiceQuarantined(Q::ForkPublishCore),
+        R::ServiceQuarantinedForkInvalidRootAbort => E::ServiceQuarantined(Q::ForkInvalidRootAbort),
+        R::ServiceQuarantinedForkReserveAbort => E::ServiceQuarantined(Q::ForkReserveAbort),
+        R::ServiceQuarantinedForkAbortScrub => E::ServiceQuarantined(Q::ForkAbortScrub),
+        R::ServiceQuarantinedForkAbortLoan => E::ServiceQuarantined(Q::ForkAbortLoan),
+        R::ServiceQuarantinedForkSettleCustody => E::ServiceQuarantined(Q::ForkSettleCustody),
     }
 }
 
