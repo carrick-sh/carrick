@@ -682,6 +682,8 @@ impl carrick_hal::CarrierCpu for FakeIdleCpu {
     }
 }
 
+type ZoneIdleCallback = Arc<parking_lot::Mutex<Box<dyn FnMut() + Send>>>;
+
 #[derive(Clone, Default)]
 struct FakeFactory {
     /// One authenticated root exit the idle vCPU receives with no host task
@@ -692,10 +694,7 @@ struct FakeFactory {
     native_services: Option<Arc<parking_lot::Mutex<carrick_el1_linux::native_process_runtime::host_test_support::NativeServiceCapacityFixture>>>,
     native_progress: Option<std::sync::mpsc::Sender<usize>>,
     armed_idle: Option<(Option<carrick_el1_abi::SlotId>, FakeIdleKick)>,
-    zone_idle_entry: Option<(
-        carrick_el1_abi::SlotId,
-        Arc<parking_lot::Mutex<Box<dyn FnMut() + Send>>>,
-    )>,
+    zone_idle_entry: Option<(carrick_el1_abi::SlotId, ZoneIdleCallback)>,
     idle_waits_at_load: Arc<parking_lot::Mutex<Vec<usize>>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     topology: Option<Arc<carrick_vmm_hvf::trap::VcpuTopologyTestFixture>>,
@@ -13903,14 +13902,14 @@ fn run_zone_fairness_preemption_witness(syscall_loop: bool, base_pid: i32) {
         // SAFETY: `region` outlives the executor pool (dropped after
         // `pool.shutdown()`), and slot 0's `CurrentTask` sits at `task_ptr`.
         let task = unsafe { &*(task_ptr as *const CurrentTask) };
-        let mut cpu = carrick_el1_linux::sched::FakeCpu::default();
+        let mut cpu = carrick_el1::substrate::sched::FakeCpu::default();
         let counters = carrick_el1_abi::Counters::default();
-        let mut sched = carrick_el1_linux::sched::Sched {
+        let mut sched = carrick_el1::substrate::sched::Sched {
             zone,
             slot,
             task,
             cpu: &mut cpu,
-            user: &carrick_el1_linux::sched::HardwareUserWord,
+            user: &carrick_el1::substrate::sched::HardwareUserWord,
             counters: &counters,
             handoff: None,
         };

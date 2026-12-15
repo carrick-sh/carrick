@@ -14,13 +14,14 @@ if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
 fi
 
 soft_a64=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+scheduler=crates/carrick-kernel/src/kernel/scheduler.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4142-zone-queue-fairness-arm64.XXXXXX)}
 repeat=${REPEAT:-10}
 export CARRICK_RUN_ID=${CARRICK_RUN_ID:-4142-zone-queue-fairness-arm64}
 mkdir -p "$log_dir"
 hogs=()
 
-restore() { git restore --source=HEAD -- "$soft_a64"; }
+restore() { git restore --source=HEAD -- "$soft_a64" "$scheduler"; }
 cleanup() {
     if (( ${#hogs[@]} )); then
         kill "${hogs[@]}" 2>/dev/null || true
@@ -49,7 +50,7 @@ run_cli() {
 }
 
 status=0
-if run_lib seat-baseline && grep -Eq "test .*${seat_test} \.\.\. ok$" "$log_dir/seat-baseline/lib.log"; then
+if run_lib seat-baseline && grep -Eq "test .*${seat_test} \.\.\. ok$" "$log_dir/seat-baseline.log"; then
     echo "seat-baseline: ${seat_test} ok"
 else
     echo "seat-baseline: ${seat_test} NOT green (log $log_dir/seat-baseline.log)"
@@ -73,12 +74,12 @@ PY
 
 rc=0
 run_lib M-no-seat-note-bound-cpu || rc=$?
-if [[ "$rc" != 0 ]] && grep -Eq "test .*${seat_test} \.\.\. FAILED$" "$log_dir/M-no-seat-note-bound-cpu/lib.log" &&
-    grep -Fq "SoftA64Seat::note_bound_cpu must update slot 0's published CPU" "$log_dir/M-no-seat-note-bound-cpu/lib.log"; then
+if [[ "$rc" != 0 ]] && grep -Eq "test .*${seat_test} \.\.\. FAILED$" "$log_dir/M-no-seat-note-bound-cpu.log" &&
+    grep -Fq "SoftA64Seat::note_bound_cpu must update slot 0's published CPU" "$log_dir/M-no-seat-note-bound-cpu.log"; then
     echo "M-no-seat-note-bound-cpu: KILLED (exit $rc)"
 else
     echo "M-no-seat-note-bound-cpu: NOT killed as expected (exit $rc)"
-    cat "$log_dir/M-no-seat-note-bound-cpu/lib.log" 2>/dev/null || true
+    cat "$log_dir/M-no-seat-note-bound-cpu.log" 2>/dev/null || true
     status=1
 fi
 restore
@@ -91,11 +92,11 @@ if (( repeat > 0 )); then
     done
     ok=0
     for run in $(seq "$repeat"); do
-        if run_cli "spin-load-$run" "$spin_row" && grep -Eq "^test ${spin_row} \.\.\. ok$" "$log_dir/spin-load-$run/lane-1.log"; then
+        if run_cli "spin-load-$run" "$spin_row" && grep -Eq "^test ${spin_row} \.\.\. ok$" "$log_dir/spin-load-$run.log"; then
             ok=$((ok + 1))
         else
             echo "spin-load-$run: ${spin_row} FAILED"
-            cat "$log_dir/spin-load-$run/lane-1.log" 2>/dev/null || true
+            cat "$log_dir/spin-load-$run.log" 2>/dev/null || true
         fi
     done
     kill "${hogs[@]}"
@@ -107,11 +108,40 @@ if (( repeat > 0 )); then
     fi
 fi
 
+# Removal mutant on the real soft-A64 spinning-leader fixture: delete the
+# zone-queued demand loop from `recompute_demand_state` and verify the row
+# fails (stalls at its bound) without fairness demand accounting.
+python3 -I - "$scheduler" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+pattern = r"if let Some\(zone\) = crate::el1_zone::zone\(\) \{\s*for candidate in &sorted_candidates \{\s*let queued = zone\.queued_on_cpu\(candidate\.cpu\.as_u32\(\)\);\s*if queued > 0 \{\s*matched_executors\.insert\(candidate\.executor\);\s*\*candidate_backlog\.entry\(candidate\.executor\)\.or_insert\(0\) \+= queued;\s*\}\s*\}\s*\}"
+result, count = re.subn(pattern, "/* M-no-zone-demand-loop */", source, flags=re.DOTALL)
+if count != 1:
+    raise SystemExit(f"M-no-zone-demand-loop: anchor matched {count} times")
+path.write_text(result)
+PY
+
+rc=0
+run_cli M-no-zone-demand-loop "$spin_row" || rc=$?
+if [[ "$rc" != 0 ]] && grep -Eq "^test ${spin_row} \.\.\. FAILED$" "$log_dir/M-no-zone-demand-loop.log"; then
+    echo "M-no-zone-demand-loop: KILLED (exit $rc)"
+    grep -E "the ring member did not run beside|stall:" "$log_dir/M-no-zone-demand-loop.log" | head -n 5 || true
+else
+    echo "M-no-zone-demand-loop: NOT killed as expected (exit $rc)"
+    cat "$log_dir/M-no-zone-demand-loop.log" 2>/dev/null || true
+    status=1
+fi
+restore
+
 # Report static Go soft-A64 rows on this head (informational — full Go progress
 # also depends on #4118's ring-owned member crossings).
 go_rc=0
 run_cli static-go "go_" || go_rc=$?
 echo "static-go exit=$go_rc"
-grep -E "^test .* (ok|FAILED)$|^test result:" "$log_dir/static-go/lane-1.log" 2>/dev/null || true
+grep -E "^test .* (ok|FAILED)$|^test result:" "$log_dir/static-go.log" 2>/dev/null || true
 
 exit "$status"
