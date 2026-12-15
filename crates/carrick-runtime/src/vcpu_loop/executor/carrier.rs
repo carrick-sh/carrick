@@ -306,7 +306,11 @@ pub(crate) enum IdleStop {
     Service(Box<dyn PendingNativeService>),
     /// The in-ring owner crossed its root exit on this idle seat. The value
     /// is the settled crossing ([`IdleRootExit::settle`] is its only
-    /// constructor); the pool hands the terminal to the exiting thread.
+    /// constructor). The ring's owner already decided the process's exit, so
+    /// the lane applies that verdict itself
+    /// ([`IsaExitService::root_exit_terminal`], then the run's completion):
+    /// no host thread owns it, and the exiting member may have none (a
+    /// ring-owned birth, #4123).
     RootExit(IdleRootExit),
 }
 
@@ -1099,7 +1103,16 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             IdleStop::Idle => SettledIdleSlot::admit_source(lane.seat.idle_proof_source()?),
             IdleStop::Unsupported => Ok(GuestIdleExit::Unsupported),
             IdleStop::Service(service) => Ok(GuestIdleExit::Service(service)),
-            IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),
+            // The ring's owner decided the process's exit and the crossing
+            // settled this slot. The lane publishes that verdict as the run's
+            // terminal: it needs no host thread, so a ring-owned exiting
+            // member (#4123) ends the run as a host-born one does, and x86
+            // CPL0's idle root exit publishes the same way.
+            IdleStop::RootExit(exit) => {
+                let terminal = service.root_exit_terminal(exit.status(), lane.total_exits())?;
+                lane.publish_exit(terminal)?;
+                Ok(GuestIdleExit::Idle(exit.into_settled()))
+            }
         }
     }
 }

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Linux arm64 witness for the authenticated soft A64 idle root-exit handoff.
+# Linux arm64 witness for the authenticated soft A64 idle root exit: the
+# idle crossing settles its slot and the shared carrier lane publishes the
+# ring's verdict as the run's terminal, with no host owner (#4123).
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -9,7 +11,7 @@ if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
 fi
 
 runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
-engine=crates/carrick-aarch64/src/engine.rs
+carrier=crates/carrick-runtime/src/vcpu_loop/executor/carrier.rs
 cli_summary=crates/carrick-cli/src/debug_soft_run.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/3988-terminal-owner.XXXXXX)}
 repeat=${REPEAT:-10}
@@ -17,7 +19,7 @@ export CARRICK_RUN_ID=${CARRICK_RUN_ID:-3988-idle-owner}
 mkdir -p "$log_dir"
 hogs=()
 
-restore() { git restore --source=HEAD -- "$runtime" "$engine" "$cli_summary"; }
+restore() { git restore --source=HEAD -- "$runtime" "$carrier" "$cli_summary"; }
 cleanup() {
     if (( ${#hogs[@]} )); then
         kill "${hogs[@]}" 2>/dev/null || true
@@ -40,7 +42,12 @@ cli_witness=soft_run_terminal_owner_sigkill_beside_a_blocked_reader_is_signal_9
 run_witness lib baseline "$witness"
 run_witness a64_soft_run baseline-cli "$cli_witness"
 grep -Eq "^test ${cli_witness} \.\.\. ok$" "$log_dir/baseline-cli/lane-1.log"
-if (( $# == 0 && repeat > 0 )); then
+# The load population runs after the mutants, so a bounded job that runs
+# out of time still records every kill.
+run_load() {
+    # Every terminal-owner row in the CLI lane, counted from its source.
+    local cli_rows
+    cli_rows=$(grep -Ec '^fn soft_run_terminal_owner_' crates/carrick-cli/tests/a64_soft_run.rs)
     export CARRICK_ALLOW_LOAD=1
     for _ in $(seq "$(nproc)"); do
         sh -c 'while :; do :; done' &
@@ -50,10 +57,10 @@ if (( $# == 0 && repeat > 0 )); then
     for run in $(seq "$repeat"); do
         if run_witness lib,a64_soft_run "load-$run" terminal_owner &&
             grep -Eq "^test .*::${witness} \.\.\. ok$" "$log_dir/load-$run/runtime-lib.log" &&
-            [[ $(grep -Ec '^test soft_run_terminal_owner_.* \.\.\. ok$' "$log_dir/load-$run/lane-1.log") == 3 ]]; then
+            [[ $(grep -Ec '^test soft_run_terminal_owner_.* \.\.\. ok$' "$log_dir/load-$run/lane-1.log") == "$cli_rows" ]]; then
             ok=$((ok + 1))
         else
-            echo "load-$run: expected the idle receipt and all three CLI controls"
+            echo "load-$run: expected the idle receipt and all $cli_rows CLI controls"
         fi
     done
     kill "${hogs[@]}"
@@ -62,16 +69,16 @@ if (( $# == 0 && repeat > 0 )); then
     unset CARRICK_ALLOW_LOAD
     echo "load: $ok/$repeat (every CPU busy, CARRICK_ALLOW_LOAD=1)"
     [[ "$ok" == "$repeat" ]]
-fi
+}
 
 mutate() {
-    python3 -I - "$runtime" "$engine" "$cli_summary" "$1" <<'PY'
+    python3 -I - "$runtime" "$carrier" "$cli_summary" "$1" <<'PY'
 from pathlib import Path
 import re
 import sys
 
-runtime, engine, cli_summary, mutation = sys.argv[1:]
-path = Path(engine if mutation == "M-foreign-serial" else
+runtime, carrier, cli_summary, mutation = sys.argv[1:]
+path = Path(carrier if mutation == "M-no-lane-verdict" else
             cli_summary if mutation == "M-no-cli-projection" else runtime)
 source = path.read_text()
 
@@ -90,10 +97,12 @@ if mutation == "M-bypass-idle-settle":
         "    let _ = self.publish_native_root_exit(lane, status)?;\n"
         "    return Ok(IdleStop::Unsupported);",
     )
-elif mutation == "M-no-owner-take":
+elif mutation == "M-no-lane-verdict":
+    # The pre-#4123 handoff: the lane returns the crossing to the pool,
+    # which looks for the exiting thread's host job.
     result = replace_one(
-        r"if let Some\(exit\) = self.take_delivered_root_exit\([^)]*\)\? \{",
-        "if let Some(exit) = None::<ExecutorExit> {",
+        r"IdleStop::RootExit\(exit\) => \{.*?Ok\(GuestIdleExit::Idle\(exit\.into_settled\(\)\)\)\s*\}",
+        "IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),",
     )
 elif mutation == "M-no-maintenance-root":
     result = replace_one(
@@ -101,15 +110,6 @@ elif mutation == "M-no-maintenance-root":
         r"engine\s*\.vcpu_mut\(\)\s*\.set_sys_reg\(carrick_hal::SysReg::Ttbr0, maintenance_root.raw\(\)\)"
         r"\s*\}\)",
         "IdleRootExit::settle(slot, status, binding, || Ok(()))",
-    )
-elif mutation == "M-foreign-serial":
-    result = replace_one(
-        r"return Err\(TrapError::NativeRootExit \{ status, binding \}\);",
-        "let mut binding = binding;\n"
-        "binding.thread_generation = carrick_core_abi::EntryThreadGeneration::from_raw(\n"
-        "    binding.thread_generation.raw() ^ (1u64 << 63),\n"
-        ");\n"
-        "return Err(TrapError::NativeRootExit { status, binding });",
     )
 elif mutation == "M-no-owner-report":
     result = replace_one(
@@ -133,8 +133,10 @@ path.write_text(result)
 PY
 }
 
+load=0
+(( $# == 0 && repeat > 0 )) && load=1
 if (( $# == 0 )); then
-    set -- M-bypass-idle-settle M-no-owner-take M-no-maintenance-root M-foreign-serial \
+    set -- M-bypass-idle-settle M-no-lane-verdict M-no-maintenance-root \
         M-no-owner-report M-no-run-projection M-no-cli-projection
 fi
 status=0
@@ -159,9 +161,8 @@ for mutant in "$@"; do
     esac
     case "$mutant" in
         M-bypass-idle-settle) detail='the SIGKILL fixture must settle an idle root exit' ;;
-        M-no-owner-take) detail='the SIGKILL fixture must finish through the production root driver.*record.*(gone|retired)' ;;
+        M-no-lane-verdict) detail='idle-vCPU root exit: root exit owner .* is not a live host thread|the idle lane must apply the ring' ;;
         M-no-maintenance-root) detail='the idle root exit must restore the maintenance TTBR0' ;;
-        M-foreign-serial) detail='idle-vCPU root exit: root exit owner .* is not a live host thread' ;;
     esac
     rc=0
     run_witness lib "$mutant" "$witness" || rc=$?
@@ -191,4 +192,8 @@ for mutant in "$@"; do
         status=1
     fi
 done
+restore
+if (( load )); then
+    run_load || status=1
+fi
 exit "$status"

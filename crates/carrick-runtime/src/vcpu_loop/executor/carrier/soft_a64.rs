@@ -967,10 +967,15 @@ pub(crate) struct IdleRootCrossing {
     installed_space: u64,
 }
 
+/// What a soft A64 root exit test observes: the idle crossing's settled
+/// slot, and the ring's status with the terminal the lane lowered it to.
 #[cfg(test)]
 pub(crate) type IdleRootObservations = (
     Option<IdleRootCrossing>,
-    Option<(ThreadKey, carrick_core_abi::EntryMmKey)>,
+    Option<(
+        carrick_sched_core::process::TerminationStatus,
+        GuestTerminal,
+    )>,
 );
 
 impl SoftA64ExitService {
@@ -1559,12 +1564,7 @@ impl SoftA64ExitService {
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
         status: carrick_sched_core::process::TerminationStatus,
     ) -> Result<ExecutorExit, TrapError> {
-        let (code, signal) =
-            carrick_kernel::run_result::native_terminal_exit(status).ok_or_else(|| {
-                TrapError::Hypervisor(format!(
-                    "soft A64 root exit status {status:?} exceeds the result domain"
-                ))
-            })?;
+        let terminal = self.root_terminal(status)?;
         // The `NativeRootExit` crossing never re-enters EL1's guest stack:
         // switch the vCPU back to the carrier maintenance root and retire the
         // ring-installed space word on slot 0, mirroring `IdleRootExit::settle`
@@ -1584,44 +1584,8 @@ impl SoftA64ExitService {
                 .set_sys_reg(carrick_hal::SysReg::Ttbr0, maintenance_root.raw())?;
             let _ = carrick_kernel::kernel::retire_exited_zone_space(slot, space);
         }
-        let terminal = match signal {
-            Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
-            None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
-        };
         lane.publish_exit(terminal)?;
         Ok(ExecutorExit::Exited)
-    }
-
-    /// The idle seat settled this crossing without a task loaded. The pool
-    /// wakened the exact owner to take its status before trying to resume
-    /// the zone record that EL1 already retired. The scheduler cancels the
-    /// blocked continuation as part of settling this lease exited.
-    fn take_delivered_root_exit<X: PoolExecutor>(
-        &self,
-        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
-        binding: &SoftA64TaskBinding,
-    ) -> Result<Option<ExecutorExit>, TrapError> {
-        let Some(task) = lane
-            .seat()
-            .loaded_thread
-            .as_ref()
-            .and_then(|thread| thread.task())
-        else {
-            return Ok(None);
-        };
-        let owner = binding.thread;
-        let Some(status) = task.take_native_root_exit_for(owner) else {
-            return Ok(None);
-        };
-        let _ = binding.retained().take();
-        let exit = self.publish_native_root_exit(lane, status)?;
-        #[cfg(test)]
-        {
-            if let Some(observations) = &self.idle_observations {
-                observations.lock().1 = Some((owner, task.shared().mm().id().entry_key()));
-            }
-        }
-        Ok(Some(exit))
     }
 
     /// Clear and futex-wake `clear_child_tid` after graph retirement has
@@ -2711,9 +2675,6 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         task: SoftA64Task,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<Option<ExecutorExit>, TrapError> {
-        if let Some(exit) = self.take_delivered_root_exit(lane, binding)? {
-            return Ok(Some(exit));
-        }
         if let Some(retry) = binding.pending_thread_exit()?.take() {
             let context = binding.fresh_context()?;
             return Self::settle_thread_exit(lane, binding, &context, retry.status).map(Some);
@@ -3105,16 +3066,31 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         status: carrick_sched_core::process::TerminationStatus,
         _exits: usize,
     ) -> Result<GuestTerminal, TrapError> {
+        self.root_terminal(status)
+    }
+}
+
+impl SoftA64ExitService {
+    /// The run's terminal for the ring's root exit `status`, unchanged.
+    fn root_terminal(
+        &self,
+        status: carrick_sched_core::process::TerminationStatus,
+    ) -> Result<GuestTerminal, TrapError> {
         let (code, signal) =
             carrick_kernel::run_result::native_terminal_exit(status).ok_or_else(|| {
                 TrapError::Hypervisor(format!(
                     "soft A64 root exit status {status:?} exceeds the result domain"
                 ))
             })?;
-        Ok(match signal {
+        let terminal = match signal {
             Some(signal) => GuestTerminal::Signaled(GuestDeathSignal::from_linux(signal)?),
             None => GuestTerminal::Exited(GuestExitStatus::from_linux_code(code)),
-        })
+        };
+        #[cfg(test)]
+        if let Some(observations) = &self.idle_observations {
+            observations.lock().1 = Some((status, terminal));
+        }
+        Ok(terminal)
     }
 }
 
@@ -3966,7 +3942,7 @@ mod terminal_owner_tests {
     use carrick_abi::LINUX_SIGKILL;
     use carrick_softcpu_aarch64_host::SoftSingleProcessConfig;
 
-    use super::{GuestDeathSignal, GuestTerminal, RootDriverStop, ThreadKey, execute_root};
+    use super::{GuestDeathSignal, GuestTerminal, RootDriverStop, execute_root};
 
     #[test]
     fn soft_a64_terminal_owner_idle_receipt_carries_sigkill() {
@@ -4079,21 +4055,26 @@ mod terminal_owner_tests {
                 crossing.installed_space, 0,
                 "the idle root exit must retire the installed space"
             );
-            let (claimant, mm) = observations
+            let (status, published) = observations
                 .1
-                .expect("the SIGKILL fixture must take the delivered root exit");
+                .expect("the idle lane must apply the ring's root exit verdict");
             assert!(
                 crossing.binding.issued(),
                 "the crossing must carry an issued execution binding"
             );
+            // #4123: the lane applies the ring's verdict itself, with no
+            // host owner; the exiting worker is a ring-owned birth.
             assert_eq!(
-                ThreadKey::from_execution_binding(crossing.binding),
-                Some(claimant),
-                "the claimant must match the authenticated exiting thread"
+                status,
+                carrick_sched_core::process::TerminationStatus::signaled(
+                    LINUX_SIGKILL.unsigned_abs(),
+                    false
+                ),
+                "the lane applies the ring's own status"
             );
             assert_eq!(
-                crossing.binding.mm, mm,
-                "the claimant must match the authenticated exiting address space"
+                published, terminal,
+                "the run's terminal is the one the idle lane published"
             );
         }
         assert!(
