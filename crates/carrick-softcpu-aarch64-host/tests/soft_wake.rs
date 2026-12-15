@@ -215,11 +215,14 @@ where
     engine
 }
 
-/// The guest's virtual counter cannot have run longer than the time since
-/// `before_bring_up`: a compare value `delay` past that is at least `delay`
-/// in the guest's future, and fires no earlier than `delay` from now.
-fn compare_after(before_bring_up: Instant, delay: Duration) -> u64 {
-    u64::try_from((before_bring_up.elapsed() + delay).as_nanos()).unwrap()
+/// A compare value `delay` past the guest's current virtual counter, so the
+/// timer fires no earlier than `delay` from now.
+fn compare_after(clock: carrick_softcpu_aarch64_host::SoftVirtualClock, delay: Duration) -> u64 {
+    clock
+        .now()
+        .raw()
+        .checked_add(u64::try_from(delay.as_nanos()).unwrap())
+        .unwrap()
 }
 
 /// Enter the idle wait through the production idle entry, then re-enter
@@ -282,9 +285,9 @@ fn soft_idle_wfi_parks_until_the_virtual_timer_and_acknowledges_it() {
         A64_HVC_IDLE,
     ];
     let end_pc = el1_idle_entry_va() + 4 * wait.len() as u64;
-    let before_bring_up = Instant::now();
     let mut engine = bring_up_with_idle_wait(&wait);
-    let cval = compare_after(before_bring_up, DELAY);
+    let started = Instant::now();
+    let cval = compare_after(engine.vcpu().virtual_clock(), DELAY);
     {
         let vcpu = engine.vcpu_mut();
         vcpu.set_reg(Reg::X(1), cval).unwrap();
@@ -295,7 +298,6 @@ fn soft_idle_wfi_parks_until_the_virtual_timer_and_acknowledges_it() {
             vcpu.set_reg(Reg::X(n), u64::MAX).unwrap();
         }
     }
-    let started = Instant::now();
     let exits = run_idle_wait(&mut engine, end_pc);
     let waited = started.elapsed();
 
@@ -348,10 +350,9 @@ fn soft_wfi_park_ends_on_a_cross_thread_kick() {
         A64_WFI,
         A64_HVC_IDLE,
     ];
-    let before_bring_up = Instant::now();
     let mut engine = bring_up_with_idle_wait(&wait);
     let kick = engine.backend().kick_handle();
-    let cval = compare_after(before_bring_up, FAR);
+    let cval = compare_after(engine.vcpu().virtual_clock(), FAR);
     let root = engine.backend().carrier_maintenance_root().unwrap();
     let vcpu = engine.vcpu_mut();
     vcpu.set_reg(Reg::X(1), cval).unwrap();
