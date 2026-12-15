@@ -244,10 +244,14 @@ fn unauthenticated_crossing_refuses_every_route_stale_with_no_custody_step() {
         };
         let reply = serve_fork_stock_crossing(&mut carrier).unwrap();
         assert_eq!(reply, ForkStockReply::SUCCESS, "{route:?} authenticated");
-        assert_eq!(
-            carrier.steps.len(),
-            1 + usize::from(matches!(route, ForkStockRoute::Settle(_)))
-        );
+        let expected: &[&str] = match route {
+            ForkStockRoute::Loan => &["loan"],
+            ForkStockRoute::Descriptor => &["descriptor"],
+            ForkStockRoute::Reserve => &["reserve"],
+            ForkStockRoute::Settle(_) => &["settle", "publish"],
+            ForkStockRoute::Vfork(_) => &["vfork"],
+        };
+        assert_eq!(carrier.steps, expected, "{route:?} reaches its own step");
         assert_eq!(
             read(),
             pending,
