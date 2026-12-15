@@ -2867,8 +2867,10 @@ mod tests {
     /// #4102 L6a-2 PR 2 part 2a: the production soft boot installs the
     /// carrier's one native fork stock before the guest runs. Every stocked
     /// table page lies in the first stage-1 pool slots and resolves, clean,
-    /// through the soft frame venue; every lifecycle record resolves to a
-    /// retained window inside the EL1 dynamic metadata aperture.
+    /// through the soft frame venue. Every lifecycle record lies in the one
+    /// extent the stock mapped, which the aperture authenticates by its
+    /// grant identity, and resolves through the venue to that extent's
+    /// window, not to another owner's retained window.
     #[test]
     fn soft_boot_installs_one_native_fork_stock_that_its_frame_venue_resolves() {
         use carrick_hal::fork_stock::frame_venue::{lifecycle_window, tables_clean};
@@ -2878,7 +2880,7 @@ mod tests {
         assert_eq!(arenas, 8);
         let pool = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
         let arena = carrick_el1_abi::AARCH64_STAGE1_TABLE_ARENA_SIZE;
-        engine.vm().with_fork_stock(|stock, stage2| {
+        engine.vm().with_fork_stock(|stock, stage2, extent| {
             let tables = stock.table_stock();
             assert_eq!(
                 tables.len(),
@@ -2906,21 +2908,30 @@ mod tests {
                     / carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE as usize,
                 "the booted carrier stocked no lifecycle record, or not one extent's"
             );
+            let extent =
+                extent.expect("the stock's lifecycle extent is not one the aperture holds");
+            assert_eq!(
+                extent.len(),
+                carrick_el1_abi::EL1_DYNAMIC_METADATA_EXTENT_SIZE as u64
+            );
             assert!(
-                lifecycles
-                    .iter()
-                    // SAFETY: the stock's own lifecycle records in its
-                    // retained read-write extent; the window is dropped at
-                    // once, unread.
-                    .all(|life| unsafe { lifecycle_window(stage2, *life) }.is_some()),
-                "a stocked lifecycle record has no retained window in the aperture"
+                lifecycles.iter().all(|life| {
+                    let page = life.page.raw();
+                    page >= extent.base()
+                        && page < extent.base() + extent.len()
+                        // SAFETY: the stock's own lifecycle record in its
+                        // retained read-write extent; the window is dropped
+                        // at once, unread.
+                        && unsafe { lifecycle_window(stage2, *life) }.is_some()
+                }),
+                "a stocked lifecycle record lies outside the stock's own extent, or has no window"
             );
         });
     }
 
     /// The root's ASID is the carrier allocator's, the allocator the fork
-    /// stock hands every child's ASID from: the next ASID it hands out is
-    /// not the root's.
+    /// stock hands every child's ASID from: the next ASID the stock or the
+    /// hook hands out is not the root's, nor each other's.
     #[test]
     fn soft_root_asid_comes_from_the_allocator_that_hands_out_child_asids() {
         let (_guard, mut carrier) = boot_fork_stock_witness("/soft-root-asid");
@@ -2928,14 +2939,30 @@ mod tests {
         let root_asid = carrier.zone.as_ref().expect("the root's zone").root_ttbr0() >> 48;
         assert_ne!(root_asid, 0, "the root runs on the maintenance root's ASID");
         let engine = carrier.engine.as_ref().expect("booted engine");
-        let child = carrick_aarch64::Aarch64Vmm::carrier_asid_allocator(engine.vm())
+        let stock_child = engine.vm().with_fork_stock(|stock, _, _| {
+            stock
+                .tags()
+                .allocate()
+                .expect("a child's ASID from the stock")
+        });
+        assert_ne!(
+            u64::from(stock_child.raw()),
+            root_asid,
+            "the fork stock handed a child the root's ASID"
+        );
+        let hook_child = carrick_aarch64::Aarch64Vmm::carrier_asid_allocator(engine.vm())
             .expect("the soft carrier's ASID allocator")
             .allocate()
             .expect("a child's ASID");
         assert_ne!(
-            u64::from(child.raw()),
+            u64::from(hook_child.raw()),
             root_asid,
             "the carrier allocator handed a child the root's ASID"
+        );
+        assert_ne!(
+            hook_child.raw(),
+            stock_child.raw(),
+            "the hook's allocator is not the stock's"
         );
     }
 
@@ -2956,7 +2983,7 @@ mod tests {
         let stocked = || {
             engine
                 .vm()
-                .with_fork_stock(|stock, _| stock.table_stock().to_vec())
+                .with_fork_stock(|stock, _, extent| (stock.table_stock().to_vec(), extent))
         };
         let before = stocked();
 
