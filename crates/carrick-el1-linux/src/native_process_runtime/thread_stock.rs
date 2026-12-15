@@ -187,6 +187,9 @@ impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
         zone: &'a ZoneTables<C>,
         record: RecordRef,
     ) -> Result<Self, NativeProcessError> {
+        // Claimed before the freshness check: no host replenish stocks the
+        // page after this, and one that stocked earlier fails the check.
+        page.admit_ring_stock();
         let identities =
             StockEntries::for_fresh_root(page).map_err(|_| NativeProcessError::Invalid)?;
         Self::new_with_wait(

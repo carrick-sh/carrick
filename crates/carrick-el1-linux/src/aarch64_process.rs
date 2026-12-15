@@ -734,6 +734,12 @@ fn admit_entry_runtime(
     let runtime = Arc::new(NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
         source, task, page, control, address, address, words,
     )?);
+    // The root's own births are the ring's, as on x86 and for every native
+    // fork child (#4114): the shared stock owner stocks the page and grows
+    // it past its own entries. Every ARM carrier lays the page in a slot.
+    if let Some(controls) = page.slot_controls() {
+        runtime.admit_thread_stock(NativeLifecycleResources { page, controls })?;
+    }
     REGISTRY.register_root(runtime.clone(), source, task, address)?;
     Ok((runtime, address))
 }

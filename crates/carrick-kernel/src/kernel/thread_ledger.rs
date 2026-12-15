@@ -1001,10 +1001,11 @@ impl ThreadLedger {
         publisher: &KernelContext,
     ) {
         let depth = self.pool_depth();
-        if depth == 0
-            || publisher.thread().control_lease().lifecycle().gate()
-                != carrick_el1_abi::GateState::Open
-        {
+        let page = publisher.thread().control_lease().lifecycle();
+        // A page the ring's native stock owner admitted is that owner's
+        // alone (#4114): stocking it here would hand EL1's entries a second
+        // owner and a second growth path.
+        if depth == 0 || page.gate() != carrick_el1_abi::GateState::Open || page.ring_stocked() {
             return;
         }
         let Some(record) = state.tasks.get(&publisher.task().key().id) else {
