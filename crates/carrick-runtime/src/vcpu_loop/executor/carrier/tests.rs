@@ -1036,6 +1036,109 @@ fn zone_seat_idle_root_exit_hands_the_terminal_to_the_exact_exiting_thread() {
     executor.destroy().unwrap();
 }
 
+/// #4123 (P1 of #4114): a root exit taken by a ring-owned member, which has
+/// no host thread, is applied by a live host member of the same process: the
+/// zone record that shares the member's lifecycle page and MM. A vfork child
+/// sharing the MM has its own page and is neither woken nor owed the
+/// terminal. On #4118's head the pool's executor died with `OwnerGone`.
+#[test]
+fn zone_seat_idle_root_exit_by_a_ring_owned_member_hands_the_terminal_to_its_process() {
+    use carrick_kernel::kernel::objects::{BlockedReason, ThreadExecutionState};
+    const PAGE: u64 = 0x4000_0000;
+    const CHILD_PAGE: u64 = 0x4000_4000;
+    const MEMBER_TID: u64 = 23_610;
+    const MEMBER_SERIAL: u64 = 0x77;
+    test_zone!(zone, slot);
+    let (kernel, root) = bootstrap(23_600);
+    root.thread().set_affinity(CpuAffinity::all(1));
+    let child = vfork_child(&kernel, &root, 23_603);
+    child.thread().set_affinity(CpuAffinity::all(1));
+    assert_eq!(child.shared().mm().id(), root.shared().mm().id());
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let idle = scheduler.register_executor(kick.clone()).unwrap();
+    let _root_authority = enqueue_root(&scheduler, &root, publish(&root, 0x7206));
+    scheduler
+        .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
+        .unwrap();
+    let _child_authority = enqueue_root(&scheduler, &child, publish(&child, 0x7207));
+    scheduler
+        .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
+        .unwrap();
+    // The zone's records: the vfork child first (a page-blind lookup by MM
+    // would find it first), then the root's host leader and its ring-owned
+    // member on the root's page.
+    let mm = root.shared().mm().id().entry_key();
+    let host_record = |context: &KernelContext, page: u64| carrick_sched_core::ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()).raw(),
+        serial: context.thread().key().serial.raw(),
+        mm: mm.raw(),
+        lifecycle_page: page,
+        ..Default::default()
+    };
+    zone.alloc_record(host_record(&child, CHILD_PAGE)).unwrap();
+    zone.alloc_record(host_record(&root, PAGE)).unwrap();
+    zone.alloc_record(carrick_sched_core::ThreadIdentity {
+        tid: MEMBER_TID,
+        serial: MEMBER_SERIAL,
+        mm: mm.raw(),
+        lifecycle_page: PAGE,
+        ..Default::default()
+    })
+    .unwrap();
+    let member = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(MEMBER_TID),
+        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+        mm,
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(MEMBER_SERIAL),
+    };
+    zone.occupancy
+        .install(
+            carrick_sched_core::ExecutionSlot::zone(slot),
+            root.shared().mm().id().address_space(),
+        )
+        .unwrap();
+    let status = carrick_sched_core::process::TerminationStatus::exited(61);
+    let log = Log::default();
+    let (mut executor, _completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::RootExit(status, member)),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
+        assert!(
+            matches!(next, Ok(None)),
+            "the idle executor survives a ring-owned member's root exit: {:?}",
+            next.as_ref().err().map(|_| "fatal")
+        );
+        assert!(
+            matches!(
+                root.thread().execution_state(),
+                ThreadExecutionState::Runnable { .. }
+            ),
+            "the process's host member is woken to apply the terminal"
+        );
+        assert!(
+            matches!(
+                child.thread().execution_state(),
+                ThreadExecutionState::Blocked { .. }
+            ),
+            "the vfork child sharing the MM is not woken"
+        );
+    });
+    let (root_key, child_key) = (root.thread().key(), child.thread().key());
+    assert_eq!(child.task().take_native_root_exit_for(child_key), None);
+    assert_eq!(
+        root.task().take_native_root_exit_for(root_key),
+        Some(status),
+        "the member's process carries the ring's status, owed to its host member"
+    );
+    assert_eq!(root.task().take_native_root_exit_for(root_key), None);
+    executor.destroy().unwrap();
+}
+
 /// With the EL1 zone disabled (`el1_zone::zone() == None`), a zone seat does
 /// not have a physical idle lane: it must not enter `GuestIdleTarget::Physical`
 /// or `run_idle_peer`, and must park on and take from the host run queue
