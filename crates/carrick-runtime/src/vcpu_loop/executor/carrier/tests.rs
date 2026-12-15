@@ -219,6 +219,10 @@ struct ProbeSeat {
     physical_idle: bool,
     /// What the next idle entry stops on; an unscripted entry is an error.
     idle: Option<ProbeIdle>,
+    /// Runs once when the pool notes this seat's CPU: in the zone idle path
+    /// that is after the pool's last runnable probe and its shutdown check,
+    /// right before the idle entry.
+    on_bound_cpu: Option<Box<dyn FnOnce() + Send>>,
 }
 
 /// What an idle entry of the probe seat stopped on.
@@ -321,6 +325,9 @@ impl CarrierSeat for ProbeSeat {
 
     fn note_bound_cpu(&mut self, cpu: Option<u32>) {
         record(&self.log, Event::BoundCpu(cpu));
+        if let Some(hook) = self.on_bound_cpu.take() {
+            hook();
+        }
     }
     fn validate_loaded_hardware_identity(&self) -> Result<(), TrapError> {
         if self.hardware_drifted {
@@ -579,6 +586,7 @@ fn executor_on(
                 zone,
                 physical_idle: false,
                 idle,
+                on_bound_cpu: None,
             },
             idle_kick: ProbeKick::default(),
             idle_armed: None,
@@ -1088,6 +1096,128 @@ fn zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner() {
         }
         executor.destroy().unwrap();
     }
+}
+
+/// #4126 review: once the lane published the run's terminal, it is done. The
+/// production pool loop goes round again (`Ok(None)` at the worker loop), and
+/// every later idle entry on the same lane is refused (`Unsupported`) before
+/// it reaches the seat. The seat below is scripted with a second root-exit
+/// verdict (another member's exit racing in after the publication, on a slot
+/// EL1 installed the space on again): it is never entered, its space is not
+/// retired and no second terminal is published. The refused entry sends the
+/// pool to the host run queue's blocking take, as every `Unsupported` idle
+/// entry does; the seat asks for a residency flush at the idle entry, so that
+/// take returns the worker loop's `FlushRequested` instead of parking here.
+#[test]
+fn zone_seat_refuses_every_idle_entry_after_publishing_the_runs_terminal() {
+    use carrick_kernel::kernel::objects::BlockedReason;
+    const MEMBER_TID: u64 = 23_620;
+    test_zone!(zone, slot);
+    let (kernel, root) = bootstrap(23_598);
+    root.thread().set_affinity(CpuAffinity::all(1));
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let kick = worker_kick();
+    let idle = scheduler.register_executor(kick.clone()).unwrap();
+    let _root_authority = enqueue_root(&scheduler, &root, publish(&root, 0x7205));
+    scheduler
+        .settle_blocked(scheduler.take(&idle).unwrap(), BlockedReason::HostWait)
+        .unwrap();
+    let space = root.shared().mm().id().address_space();
+    let ring_member = carrick_core_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(MEMBER_TID),
+        generation: carrick_core_abi::SnapshotGeneration::INITIAL,
+        mm: root.shared().mm().id().entry_key(),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(0x79),
+    };
+    let published = carrick_sched_core::process::TerminationStatus::exited(61);
+    let racing = carrick_sched_core::process::TerminationStatus::signaled(9, false);
+    assert_ne!(published, racing, "the two verdicts are distinguishable");
+    zone.occupancy
+        .install(carrick_sched_core::ExecutionSlot::zone(slot), space)
+        .unwrap();
+    let log = Log::default();
+    let (mut executor, completed) = executor_on(
+        Arc::clone(&scheduler),
+        &log,
+        Some(slot),
+        Some(ProbeIdle::RootExit(published, ring_member)),
+    );
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
+        assert!(
+            matches!(next, Ok(None)),
+            "the publishing entry sends the pool round its loop: {:?}",
+            next.as_ref().err().map(|_| "fatal")
+        );
+    });
+    assert_eq!(
+        completed.try_recv(),
+        Ok(Ok(published)),
+        "the first verdict is the run's terminal"
+    );
+    assert_eq!(
+        taken(&log),
+        [
+            Event::BoundCpu(idle.bound_cpu().map(|cpu| cpu.as_u32())),
+            Event::IdleEntered
+        ],
+        "the publishing entry entered the seat once"
+    );
+    // A second verdict races in after the publication: EL1 installed the
+    // space on the slot again and the seat's next stop would carry it.
+    zone.occupancy
+        .install(carrick_sched_core::ExecutionSlot::zone(slot), space)
+        .unwrap();
+    executor.lane.seat.idle = Some(ProbeIdle::RootExit(racing, exit_binding(&root)));
+    let flushing = Arc::clone(&scheduler);
+    let executor_id = idle.id();
+    executor.lane.seat.on_bound_cpu = Some(Box::new(move || {
+        flushing.request_residency_flush(executor_id);
+    }));
+    crate::host_globals_tests::with_test_zone(zone, || {
+        let next = next_runnable(&scheduler, &mut executor, &idle, &kick);
+        assert_eq!(
+            completed.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "a later idle entry publishes no second terminal"
+        );
+        assert_eq!(
+            taken(&log),
+            [Event::BoundCpu(idle.bound_cpu().map(|cpu| cpu.as_u32()))],
+            "the pool reached the idle entry, and the lane refused it before the seat"
+        );
+        assert!(
+            matches!(
+                executor.lane.seat.idle,
+                Some(ProbeIdle::RootExit(status, _)) if status == racing
+            ),
+            "the racing verdict was never taken off the seat"
+        );
+        assert_eq!(
+            zone.installed_space(slot),
+            space.raw(),
+            "the refused entry retired nothing from the slot"
+        );
+        assert!(
+            matches!(
+                next,
+                Err(super::super::NextError::Queue(
+                    carrick_kernel::kernel::RunQueueError::FlushRequested
+                ))
+            ),
+            "the refused entry sends the pool to the host queue's take: {:?}",
+            next.as_ref().map(Option::is_some).err().map(|_| "error")
+        );
+    });
+    assert!(
+        executor.lane.idle_armed.is_none(),
+        "the refused entry's arm does not outlive it"
+    );
+    executor.destroy().unwrap();
+    assert!(
+        completed.try_recv().is_err(),
+        "a published lane's teardown reports nothing more"
+    );
 }
 
 /// With the EL1 zone disabled (`el1_zone::zone() == None`), a zone seat does
