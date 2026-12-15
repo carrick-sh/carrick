@@ -2092,6 +2092,28 @@ where
         }
         record_el1_region_host_ptr(ptr);
         aperture_scope.el1_host_ptr = ptr;
+        // The container's clock owns the ring realtime word from here on, as
+        // HVF's and x86 CPL0's carriers bind theirs: the ring serves
+        // CLOCK_REALTIME as `counter_ns + word` for a ring-owned thread,
+        // which has no host thread to forward it to (#4125), and every
+        // offset change (clock_settime, settimeofday, adjtimex)
+        // re-publishes it.
+        if let Some(host_off) = engine.vcpu().virtual_clock().realtime_host_off() {
+            dispatcher
+                .container()
+                .clock()
+                .bind_ring_realtime(carrick_kernel::kernel::RingRealtimeWord::new(
+                    host_off,
+                    |offset_ns| {
+                        if let Some(zone) = carrick_el1_abi::zone_tables() {
+                            zone.publish_realtime_offset(offset_ns);
+                        }
+                    },
+                ))
+                .map_err(|_| {
+                    carrier_failed("soft A64 container clock already bound a carrier".to_owned())
+                })?;
+        }
         if let Some(ipc_backing) = &ipc {
             // SAFETY: `engine` retains `ipc_backing` across the entire lifetime of `aperture_scope`.
             let window = unsafe {
