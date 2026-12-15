@@ -204,39 +204,46 @@ fn soft_frame_pin_release_refuses_another_carriers_pin_and_changes_nothing() {
         write: true,
         exec: false,
     };
-    // The same GPA in both carriers, so only the carrier tells them apart.
-    owner
-        .map_owned_anonymous(PINNED, GUEST_PAGE_BYTES, rw, false)
-        .unwrap();
-    other
-        .map_owned_anonymous(PINNED, GUEST_PAGE_BYTES, rw, false)
-        .unwrap();
-    let pin = owner
-        .pin_frame(PINNED, 1)
-        .unwrap()
-        .expect("pin the owner's frame")
-        .pin;
-    owner.unmap_stage2_range(PINNED, GUEST_PAGE_BYTES).unwrap();
-    assert!(!free(&owner, PINNED));
+    // The same GPA in both carriers, each pinned and retired, so the two
+    // pins name the same base and the same per-core extent number: only
+    // the carrier tells them apart.
+    let mut pins = Vec::new();
+    for stage2 in [&mut owner, &mut other] {
+        stage2
+            .map_owned_anonymous(PINNED, GUEST_PAGE_BYTES, rw, false)
+            .unwrap();
+        pins.push(
+            stage2
+                .pin_frame(PINNED, 1)
+                .unwrap()
+                .expect("pin the carrier's frame")
+                .pin,
+        );
+        stage2.unmap_stage2_range(PINNED, GUEST_PAGE_BYTES).unwrap();
+        assert!(!free(stage2, PINNED));
+    }
+    let other_pin = pins.pop().unwrap();
+    let owner_pin = pins.pop().unwrap();
+    assert_eq!(owner_pin.window(), other_pin.window());
 
     let refused = other
-        .release_frame_pin(pin)
+        .release_frame_pin(owner_pin)
         .expect_err("another carrier released the pin");
     assert_eq!(refused.reason, Refusal::NotFound);
     assert!(
-        other.has_mapped_frame(FrameGpa::new(PINNED)),
-        "the refusing carrier lost its own frame"
-    );
-    other.unmap_stage2_range(PINNED, GUEST_PAGE_BYTES).unwrap();
-    assert!(
-        free(&other, PINNED),
-        "the refusing carrier's frame became pinned"
+        !free(&other, PINNED),
+        "a foreign pin ended the carrier's own"
     );
     assert!(
         !free(&owner, PINNED),
         "a refused release freed the owner's frame"
     );
 
+    other
+        .release_frame_pin(other_pin)
+        .expect("the other carrier releases its own pin");
+    assert!(free(&other, PINNED));
+    assert!(!free(&owner, PINNED));
     owner
         .release_frame_pin(refused.offered)
         .expect("the owner releases its own pin");
@@ -293,4 +300,32 @@ fn soft_unmap_refuses_to_cut_part_of_a_pinned_window_and_changes_nothing() {
             .is_some()
     );
     stage2.core.check_invariants().expect("core invariants");
+}
+
+#[test]
+fn soft_fork_retention_refuses_a_window_whose_bytes_another_owner_frees() {
+    let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+    let len = stage2.geometry().host_backing_granule as usize;
+    let backing = crate::facade::anonymous_host_mmap(len, true).expect("external bytes");
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    // SAFETY: `backing` outlives the window, which is unmapped below.
+    unsafe { stage2.map_external_stage2(PINNED, backing.base, GUEST_PAGE_BYTES, rw, true) }
+        .expect("map an external window");
+    assert!(stage2.has_mapped_frame(FrameGpa::new(PINNED)));
+    assert!(
+        stage2.pin_frame(PINNED, 1).unwrap().is_none(),
+        "a window whose bytes another owner frees was pinned"
+    );
+    assert!(
+        fork_custody(&mut stage2, PINNED).is_none(),
+        "the neutral retention kept a window whose bytes another owner frees"
+    );
+    // Unpinned, it unmaps at once, before its owner's bytes go.
+    stage2.unmap_stage2(PINNED, GUEST_PAGE_BYTES).unwrap();
+    assert!(free(&stage2, PINNED));
+    drop(backing);
 }

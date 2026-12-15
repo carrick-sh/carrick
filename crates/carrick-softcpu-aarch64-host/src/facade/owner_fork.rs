@@ -44,7 +44,7 @@ use carrick_core::mm::retirement::CarrierStage2RecordId;
 use carrick_hal::TrapError;
 use carrick_mmu_core::aarch64::PageTableError;
 
-use super::{SoftGuestMemory, SoftStage2, soft_carrier_broken};
+use super::{SoftGuestMemory, SoftStage2, WindowBacking, soft_carrier_broken};
 
 /// The soft carrier's owner-fork brand. Its seal is private to this crate,
 /// so no other crate mints, reads or releases soft fork custody.
@@ -129,7 +129,10 @@ pub(crate) enum SoftNativeOwner {}
 impl SoftStage2 {
     /// Pin the live window holding `[ipa, ipa + len)` for a fork's custody,
     /// with a view of its bytes and its record. `None` when no live window
-    /// holds the whole range (the owner may select again).
+    /// holds the whole range (the owner may select again), or when the
+    /// window maps bytes it does not own (`WindowBacking::External`: a
+    /// retained metadata or IPC window, whose owner frees them on its own
+    /// retirement, so a deferred unmap would not keep them).
     pub(crate) fn pin_frame(
         &mut self,
         ipa: u64,
@@ -139,6 +142,13 @@ impl SoftStage2 {
         else {
             return Ok(None);
         };
+        let owned = self
+            .core
+            .installed_at_or_below(window.start)
+            .is_some_and(|view| !matches!(view.host._backing, WindowBacking::External));
+        if !owned {
+            return Ok(None);
+        }
         let extent = GpaExtent::new(window.start, window.end - window.start)
             .ok_or_else(|| TrapError::Hypervisor("soft window extent overflows".into()))?;
         let pin = match self.core.pin(ipa, len) {
