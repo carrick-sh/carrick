@@ -1510,6 +1510,11 @@ pub enum HandbackEvent<'a> {
     /// A native queue retained work without a live driver. Wake execution
     /// capacity through the scheduler control epoch, without a host task row.
     NativeQueued,
+    /// A native placement queued work on a live slot's zone run queue. The
+    /// zone demand on that slot's guest CPU changed: the host preemption
+    /// driver recomputes its fairness deadlines, so a host-loaded thread the
+    /// slot's executor runs yields to it within a slice (#4141).
+    ZoneDemandChanged,
     /// Deadline serving custody moved to the carrier's lifetime driver.
     NativeDeadlineChanged,
 }
@@ -1518,6 +1523,33 @@ pub type HandbackPublisher = Arc<dyn Fn(HandbackEvent<'_>) + Send + Sync>;
 
 static HANDBACK_PUBLISHER: parking_lot::RwLock<Option<HandbackPublisher>> =
     parking_lot::RwLock::new(None);
+
+/// The handback publisher of a carrier's scheduler: one implementation for
+/// every backend (HVF and soft A64 carried their own copies of this match
+/// until #4141). The scheduler serves each event
+/// ([`crate::kernel::scheduler::Scheduler::serve_handback_event`]); a moved
+/// native deadline also notifies the carrier's deadline driver
+/// (`deadline_changed`); a ready record also wakes `ready`, a carrier thread
+/// parked on its own handback (the soft A64 seat claim's first touch).
+pub fn carrier_handback_publisher(
+    scheduler: std::sync::Weak<crate::kernel::scheduler::Scheduler>,
+    deadline_changed: Option<Arc<dyn Fn() + Send + Sync>>,
+    ready: Option<Arc<crate::dispatch::carrier_loop::SingleCarrierHandbackWait>>,
+) -> HandbackPublisher {
+    Arc::new(move |event| {
+        if let (HandbackEvent::Ready(record), Some(ready)) = (event, ready.as_ref()) {
+            ready.notify_ready(record);
+        }
+        if let (HandbackEvent::NativeDeadlineChanged, Some(notify)) =
+            (event, deadline_changed.as_ref())
+        {
+            notify();
+        }
+        if let Some(scheduler) = scheduler.upgrade() {
+            scheduler.serve_handback_event(event);
+        }
+    })
+}
 
 /// Register the handback publisher of the carrier's current scheduler. Each
 /// start of the executor pool registers its own scheduler (a carrier may run
@@ -3054,7 +3086,9 @@ mod tests {
                 HandbackEvent::NativeQueued => {
                     seen_capacity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                HandbackEvent::DeferredCaptured(_) | HandbackEvent::NativeDeadlineChanged => {}
+                HandbackEvent::DeferredCaptured(_)
+                | HandbackEvent::ZoneDemandChanged
+                | HandbackEvent::NativeDeadlineChanged => {}
             }));
             // The guest venue (`deliver_completion`): defer what could not be
             // placed, then ring the venue slot's pending-host-work doorbell.

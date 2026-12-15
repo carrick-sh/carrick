@@ -4162,6 +4162,24 @@ impl Scheduler {
         Ok(true)
     }
 
+    /// Serve one zone handback event for this scheduler: the single
+    /// scheduler half of every carrier's handback publisher
+    /// ([`crate::el1_zone::carrier_handback_publisher`], #4141). A moved
+    /// native deadline is the carrier deadline driver's to serve, not the
+    /// scheduler's.
+    pub fn serve_handback_event(&self, event: crate::el1_zone::HandbackEvent<'_>) {
+        use crate::el1_zone::HandbackEvent;
+        match event {
+            HandbackEvent::DeferredCaptured(records) => {
+                let _ = self.kernel().auditors().zone_handbacks_captured(records);
+            }
+            HandbackEvent::Ready(record) => self.publish_zone_handback(record),
+            HandbackEvent::NativeQueued => self.poke_executor_control(),
+            HandbackEvent::ZoneDemandChanged => self.recompute_demand(),
+            HandbackEvent::NativeDeadlineChanged => {}
+        }
+    }
+
     /// Hand a zone record the host now owns back to its thread: its zone
     /// wait becomes ready and the thread runnable (or, if it is still
     /// running and about to settle, kicked so it settles promptly).

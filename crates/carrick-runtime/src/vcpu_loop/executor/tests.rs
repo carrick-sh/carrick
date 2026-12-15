@@ -9676,6 +9676,9 @@ fn serial_host_captured_service_after_self_affinity_and_futex_wakes_current_idle
         carrick_kernel::el1_zone::HandbackEvent::NativeQueued => {
             publish_scheduler.poke_executor_control()
         }
+        carrick_kernel::el1_zone::HandbackEvent::ZoneDemandChanged => {
+            publish_scheduler.recompute_demand()
+        }
     }));
     let mut backend = FakeFactory::default().create(&destination).unwrap();
     backend.idle_slot = Some(idle);

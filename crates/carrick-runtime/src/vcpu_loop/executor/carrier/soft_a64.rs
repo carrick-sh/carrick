@@ -224,36 +224,13 @@ impl<X: PoolExecutor> CarrierSeatFactory for SoftA64SeatFactory<X> {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone();
-            let slot_wake = Arc::clone(&wake_slot);
-            carrick_kernel::el1_zone::register_handback_publisher(Arc::new(move |event| {
-                if let carrick_kernel::el1_zone::HandbackEvent::Ready(record) = event {
-                    slot_wake.notify_ready(record);
-                }
-                if matches!(
-                    event,
-                    carrick_kernel::el1_zone::HandbackEvent::NativeDeadlineChanged
-                ) && let Some(notify) = deadline_notifier.as_ref()
-                {
-                    notify();
-                }
-                if let Some(scheduler) = scheduler.as_ref().and_then(std::sync::Weak::upgrade) {
-                    match event {
-                        carrick_kernel::el1_zone::HandbackEvent::DeferredCaptured(records) => {
-                            let _ = scheduler
-                                .kernel()
-                                .auditors()
-                                .zone_handbacks_captured(records);
-                        }
-                        carrick_kernel::el1_zone::HandbackEvent::Ready(record) => {
-                            scheduler.publish_zone_handback(record);
-                        }
-                        carrick_kernel::el1_zone::HandbackEvent::NativeQueued
-                        | carrick_kernel::el1_zone::HandbackEvent::NativeDeadlineChanged => {
-                            scheduler.poke_executor_control();
-                        }
-                    }
-                }
-            }));
+            carrick_kernel::el1_zone::register_handback_publisher(
+                carrick_kernel::el1_zone::carrier_handback_publisher(
+                    scheduler.unwrap_or_default(),
+                    deadline_notifier,
+                    Some(Arc::clone(&wake_slot)),
+                ),
+            );
         }
         Ok(SoftA64Seat {
             carrier: Some(carrier),
