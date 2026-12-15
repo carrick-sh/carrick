@@ -4111,7 +4111,7 @@ impl Scheduler {
         if self.queue.len() == 0 {
             let mut preemption = self.preemption.lock();
             for res in preemption.residencies.values_mut() {
-                if zone_queued_on_cpu(res.cpu) == 0 {
+                if zone_queued_on_cpu(self.kernel(), res.cpu) == 0 {
                     res.reasons.remove(PreemptionReasons::FAIRNESS);
                 }
             }
@@ -4657,6 +4657,7 @@ impl Scheduler {
 
     pub fn recompute_demand(&self) {
         recompute_demand_state(
+            self.kernel(),
             &self.queue.inner,
             &self.preemption,
             &self.preemption_condvar,
@@ -4664,16 +4665,17 @@ impl Scheduler {
     }
 }
 
-fn zone_queued_on_cpu(cpu: GuestCpuId) -> usize {
-    crate::el1_zone::zone().map_or(0, |zone| zone.queued_on_cpu(cpu.as_u32()))
+fn zone_queued_on_cpu(kernel: &Kernel, cpu: GuestCpuId) -> usize {
+    crate::el1_zone::zone_demand_on_cpu(kernel, cpu.as_u32())
 }
 
 pub(super) fn recompute_demand_state(
+    kernel: &Kernel,
     queue: &RunQueueInner,
     preemption_lock: &Mutex<PreemptionState>,
     preemption_condvar: &Condvar,
 ) {
-    if let Some(observation) = observe_demand(queue, preemption_lock) {
+    if let Some(observation) = observe_demand(kernel, queue, preemption_lock) {
         apply_demand(observation, preemption_lock, preemption_condvar);
     }
 }
@@ -4694,6 +4696,7 @@ struct DemandObservation {
 /// residency's verdict, outside the preemption lock. The observation's
 /// sequence is taken before any demand is read.
 fn observe_demand(
+    kernel: &Kernel,
     queue: &RunQueueInner,
     preemption_lock: &Mutex<PreemptionState>,
 ) -> Option<DemandObservation> {
@@ -4747,13 +4750,11 @@ fn observe_demand(
     // A thread the guest schedules waits on its slot's zone queue and never
     // as a host row: the zone's own count is its demand on that CPU, for the
     // host-loaded thread an executor runs there (#4125).
-    if let Some(zone) = crate::el1_zone::zone() {
-        for candidate in &sorted_candidates {
-            let queued = zone.queued_on_cpu(candidate.cpu.as_u32());
-            if queued > 0 {
-                matched_executors.insert(candidate.executor);
-                *candidate_backlog.entry(candidate.executor).or_insert(0) += queued;
-            }
+    for candidate in &sorted_candidates {
+        let queued = zone_queued_on_cpu(kernel, candidate.cpu);
+        if queued > 0 {
+            matched_executors.insert(candidate.executor);
+            *candidate_backlog.entry(candidate.executor).or_insert(0) += queued;
         }
     }
 
@@ -6007,7 +6008,7 @@ impl Scheduler {
             || preemption
                 .residencies
                 .values()
-                .any(|res| zone_queued_on_cpu(res.cpu) > 0)
+                .any(|res| zone_queued_on_cpu(self.kernel(), res.cpu) > 0)
     }
 
     pub fn snapshot_count(&self) -> u64 {
@@ -6023,7 +6024,7 @@ impl Scheduler {
         if !running.thread().affinity().is_allowed(running.guest_cpu()) {
             return true;
         }
-        let demand = self.queue.len() + zone_queued_on_cpu(running.guest_cpu());
+        let demand = self.queue.len() + zone_queued_on_cpu(self.kernel(), running.guest_cpu());
         self.preemption
             .lock()
             .should_preempt(&running.binding, demand)
@@ -6179,7 +6180,7 @@ impl Scheduler {
     }
 
     pub fn note_syscall_boundary(&self, running: &RunnableThread) {
-        if self.queue.len() == 0 && zone_queued_on_cpu(running.guest_cpu()) == 0 {
+        if self.queue.len() == 0 && zone_queued_on_cpu(self.kernel(), running.guest_cpu()) == 0 {
             let mut preemption = self.preemption.lock();
             if let Some(res) = preemption.residencies.get_mut(&running.binding.executor()) {
                 res.reasons.remove(PreemptionReasons::FAIRNESS);
@@ -11803,6 +11804,7 @@ mod tests {
             crate::el1_zone::with_test_zone(zone, || {
                 // A recompute observes no demand and pauses before applying.
                 let stale = crate::kernel::scheduler::observe_demand(
+                    scheduler.kernel(),
                     &scheduler.queue.inner,
                     &scheduler.preemption,
                 )
@@ -11826,6 +11828,92 @@ mod tests {
                     "a stale no-demand observation erased a newer deadline"
                 );
             });
+            drop(running);
+            scheduler.close();
+        }
+
+        /// #4142 review P0-2, one lane: on x86 CPL0 there is no
+        /// process-global zone; the guest schedules ring members on the
+        /// carrier-scoped zone the kernel's IPC owner binds. A member queued
+        /// on CPU 0's slot there is demand on CPU 0 exactly as on ARM: the
+        /// one neutral read (`el1_zone::zone_demand_on_cpu`) finds it, the
+        /// running leader's residency gets its fairness deadline, and the
+        /// preemption query sees it.
+        #[test]
+        fn a_carrier_zone_queued_member_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::{
+                CarrierZoneWake, OwedPasses, ParkedContextWords, SlotId as ZoneSlot, ZoneTables,
+            };
+            struct Carrier(&'static ZoneTables<ParkedContextWords>);
+            impl CarrierZoneWake<ParkedContextWords> for Carrier {
+                fn zone(&self) -> &ZoneTables<ParkedContextWords> {
+                    self.0
+                }
+                fn resched(&self, _: ZoneSlot) {}
+                fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                    None
+                }
+            }
+            const MM: u64 = 0x4142_2000;
+            let layout = std::alloc::Layout::new::<ZoneTables<ParkedContextWords>>();
+            // SAFETY: the shared zone ABI's empty state is all-zero; the
+            // fixture leaks it for the 'static carrier binding.
+            let zone: &'static ZoneTables<ParkedContextWords> =
+                unsafe { &*std::alloc::alloc_zeroed(layout).cast() };
+            let slot = ZoneSlot::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            let member = zone
+                .alloc_record(carrick_sched_core::ThreadIdentity {
+                    tid: 41_48,
+                    serial: 41_480,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            assert!(
+                zone.requeue_preempted(slot, member, &OwedPasses::new())
+                    .is_queued()
+            );
+
+            let (kernel, root) = bootstrap(14_148);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 48);
+            let owner = Arc::new(crate::el1_ipc::HostIpc::new(1 << 20).unwrap());
+            assert!(owner.bind_carrier_zone(Arc::new(Carrier(zone))).is_ok());
+            kernel.install_ipc_for_test(owner);
+            assert!(
+                crate::el1_zone::zone().is_none(),
+                "the CPL0 shape: no process-global zone"
+            );
+            assert_eq!(crate::el1_zone::zone_demand_on_cpu(&kernel, 0), 1);
+            assert_eq!(crate::el1_zone::zone_demand_on_cpu(&kernel, 1), 0);
+
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            scheduler.recompute_demand();
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "a member queued on the CPL0 carrier zone is demand on its CPU"
+            );
             drop(running);
             scheduler.close();
         }

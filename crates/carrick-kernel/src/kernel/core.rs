@@ -1677,6 +1677,29 @@ impl Kernel {
         })
     }
 
+    /// Threads queued on guest CPU `cpu`'s slots in this kernel's
+    /// carrier-scoped zone (x86 CPL0), or 0 with none bound. The ARM
+    /// process-global zone is read by [`crate::el1_zone::zone_demand_on_cpu`]
+    /// first; this is the same read on the CPL0 carrier's zone (#4142
+    /// review P0-2).
+    pub(crate) fn carrier_zone_queued_on_cpu(&self, cpu: u32) -> usize {
+        let owner = self.ipc.lock().clone();
+        owner
+            .as_ref()
+            .and_then(|owner| owner.carrier_zone())
+            .map_or(0, |carrier| carrier.zone().queued_on_cpu(cpu))
+    }
+
+    /// Whether any slot of this kernel's carrier-scoped zone (x86 CPL0)
+    /// holds a queued thread.
+    pub(crate) fn carrier_zone_has_queued(&self) -> bool {
+        let owner = self.ipc.lock().clone();
+        owner
+            .as_ref()
+            .and_then(|owner| owner.carrier_zone())
+            .is_some_and(|carrier| carrier.zone().has_queued())
+    }
+
     /// Settle the completions the ring deferred to this kernel's carrier
     /// zone (x86 CPL0), at the host boundary that consumed their doorbell.
     pub(crate) fn hand_back_carrier_completions(&self) {
