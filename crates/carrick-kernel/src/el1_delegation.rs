@@ -2001,10 +2001,16 @@ impl carrick_el1::substrate::file::UserCopy for HostPreparedRead {
     }
 }
 
-pub(crate) fn owner_prepare_action_after(
+pub(crate) fn owner_prepare_refusal(
+    error: carrick_guest_mem::MemoryPrepareError,
+) -> crate::dispatch::DispatchOutcome {
+    owner_prepare_refusal_after(error, 0)
+}
+
+pub(crate) fn owner_prepare_refusal_after(
     error: carrick_guest_mem::MemoryPrepareError,
     committed: u64,
-) -> Option<crate::dispatch::OwnerMemoryAction> {
+) -> crate::dispatch::DispatchOutcome {
     use carrick_guest_mem::MemoryPrepareError;
     if let MemoryPrepareError::Fault(fault) = &error {
         let (address, length) = match fault {
@@ -2022,45 +2028,33 @@ pub(crate) fn owner_prepare_action_after(
     }
     match error {
         MemoryPrepareError::OwnerWait(wait) => {
-            Some(crate::dispatch::OwnerMemoryAction::Wait { wait, committed })
+            crate::dispatch::DispatchOutcome::OwnerMemoryWait { wait, committed }
         }
         MemoryPrepareError::Physical(wait) => {
-            Some(crate::dispatch::OwnerMemoryAction::PhysicalWait { wait, committed })
+            crate::dispatch::DispatchOutcome::OwnerPhysicalWait { wait, committed }
         }
         MemoryPrepareError::Supply(carrick_guest_mem::MemorySupplyRequest::Metadata {
             observed,
             ..
-        }) => Some(crate::dispatch::OwnerMemoryAction::Wait {
+        }) => crate::dispatch::DispatchOutcome::OwnerMemoryWait {
             wait: observed,
             committed,
-        }),
+        },
         MemoryPrepareError::Supply(request) => {
-            Some(crate::dispatch::OwnerMemoryAction::Supply { request, committed })
+            crate::dispatch::DispatchOutcome::OwnerMemorySupply { request, committed }
         }
-        MemoryPrepareError::Fault(_) => None,
+        MemoryPrepareError::Fault(_) if committed > 0 => {
+            crate::dispatch::DispatchOutcome::Returned {
+                value: committed as i64,
+            }
+        }
+        MemoryPrepareError::Fault(_) => {
+            crate::dispatch::DispatchOutcome::errno(carrick_abi::LINUX_EFAULT)
+        }
         MemoryPrepareError::Limit(limit) => carrick_fatal!(
             "el1_delegation",
             "bounded owner copyout exceeded permit: {limit:?}"
         ),
-    }
-}
-
-pub(crate) fn owner_prepare_refusal(
-    error: carrick_guest_mem::MemoryPrepareError,
-) -> crate::dispatch::DispatchOutcome {
-    owner_prepare_refusal_after(error, 0)
-}
-
-pub(crate) fn owner_prepare_refusal_after(
-    error: carrick_guest_mem::MemoryPrepareError,
-    committed: u64,
-) -> crate::dispatch::DispatchOutcome {
-    match owner_prepare_action_after(error, committed) {
-        Some(action) => action.into_dispatch_outcome(),
-        None if committed > 0 => crate::dispatch::DispatchOutcome::Returned {
-            value: committed as i64,
-        },
-        None => crate::dispatch::DispatchOutcome::errno(carrick_abi::LINUX_EFAULT),
     }
 }
 

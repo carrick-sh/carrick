@@ -2666,8 +2666,8 @@ where
                     threads::CloneThreadSpawn::Errno(errno),
                 ));
             }
-            Err(threads::CloneTidCaptureError::Owner(outcome)) => {
-                return Ok(PersistentHvpatchCloneAttempt::OwnerMemory(outcome));
+            Err(threads::CloneTidCaptureError::Owner(action)) => {
+                return Ok(PersistentHvpatchCloneAttempt::OwnerMemory(action));
             }
         };
         let (task_key, thread_key, mm, expected_generation) =
@@ -2729,14 +2729,14 @@ where
                     threads::CloneThreadSpawn::Errno(crate::linux_abi::LINUX_EFAULT),
                 ));
             }
-            threads::CloneTidPublishOutcome::Owner(outcome) => {
+            threads::CloneTidPublishOutcome::Owner(action) => {
                 tid_outputs.rollback(memory).map_err(|error| {
                     RuntimeError::Configuration(format!(
                         "restore suspended HVPatch clone TID copyout: {error}"
                     ))
                 })?;
                 ops.abort(prepared_backend)?;
-                return Ok(PersistentHvpatchCloneAttempt::OwnerMemory(outcome));
+                return Ok(PersistentHvpatchCloneAttempt::OwnerMemory(action));
             }
         }
         if let Err(error) =
@@ -14420,5 +14420,398 @@ mod tests {
         root.thread()
             .exit_from_executor(claimed)
             .expect("retire control-woken vfork parent");
+    }
+
+    #[test]
+    fn serial_host_service_outcome_routes_owner_memory_actions_and_refuses_progress_overflow() {
+        use carrick_el1_abi::PortalGrantWindow;
+        use carrick_el1_linux::mm_portal::{
+            MmPortal,
+            test_support::{ROOT, Region, admit_notified, nodes},
+        };
+        use carrick_guest_mem::{
+            MemoryError, MemorySupplyRequest, OwnedMemoryWait, PhysicalMemoryWait,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug)]
+        struct PendingPhysical;
+
+        impl PhysicalMemoryWait for PendingPhysical {
+            fn is_ready(&self) -> bool {
+                false
+            }
+
+            fn enroll(
+                &self,
+                _wake: Arc<dyn Fn() + Send + Sync>,
+            ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+                (Box::new(()), false)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            SupplyReady,
+            SupplyOwnerWait,
+            SupplyPhysicalWait,
+            DirectOwnerWait,
+            DirectPhysicalWait,
+            ProgressOverflow,
+        }
+
+        let grant = MemorySupplyRequest::Grant(
+            PortalGrantWindow::decode([1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0])
+                .expect("valid test portal grant window"),
+        );
+        let physical = OwnedMemoryWait(Arc::new(PendingPhysical));
+
+        let cases = [
+            (Case::SupplyReady, 72_891),
+            (Case::SupplyOwnerWait, 72_892),
+            (Case::SupplyPhysicalWait, 72_893),
+            (Case::DirectOwnerWait, 72_894),
+            (Case::DirectPhysicalWait, 72_895),
+            (Case::ProgressOverflow, 72_896),
+        ];
+
+        for (case, seed) in cases {
+            let dispatcher = SyscallDispatcher::new();
+            let (runtime, scheduler, kernel, root, process, generation) =
+                test_carrier_graph_with_dispatcher!(seed, dispatcher);
+            let registration = scheduler
+                .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                .unwrap();
+            let region = Box::leak(Box::new(Region::new()));
+            let zone = region.zone();
+            let mm = admit_notified(region, root.shared().mm().id().raw(), ROOT, 1, 0);
+            let carrier = NonZeroU64::MIN;
+            assert!(region.portal_slots().bind_carrier(carrier));
+            let view = nodes(region);
+            let portal = MmPortal::new(carrier, region.table(), &zone.spaces, &view)
+                .with_zone(zone)
+                .unwrap();
+            let handle = portal.admitted_handle(mm, 0).unwrap();
+            assert!(zone.spaces.bind_selection(mm.raw()));
+            let wait = portal
+                .observe_wait(handle, carrick_el1_abi::PortalWaitCause::Selection)
+                .unwrap()
+                .unwrap();
+
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+            crate::host_globals_tests::with_test_zone(zone, || {
+                let tid = root.thread().registry_id();
+                let registry = Arc::new(ThreadRegistry::new(tid));
+                let futex = Arc::new(FutexTable::new());
+                let kicker: Arc<dyn VcpuRegistry> =
+                    Arc::new(carrick_hal::GenericVcpuRegistry::new());
+                let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&futex),
+                    Arc::new(NoopPlatformFutex),
+                    Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                    kernel.process_fork_barrier.clone(),
+                    kernel.crash_capture.clone(),
+                    Some(root.thread().clone()),
+                    Some(process.pid()),
+                    root.thread().key().tid,
+                    kernel.fatal_signal.current_generation(),
+                    tid,
+                    VcpuThreadRegistry::default(),
+                    kicker.clone(),
+                    carrick_hal::InGuestFlag::for_guest_thread(),
+                    1_000,
+                );
+                state.guest_execution = Some(
+                    kernel
+                        .dispatcher
+                        .enter_mm_executor_for_thread(
+                            Some(root.thread().clone()),
+                            kicker,
+                            tid,
+                            test_execution_slot(),
+                        )
+                        .unwrap(),
+                );
+                state.zone_mm = Some(mm.raw());
+                state.service_kernel_context = Some(root.retain_exact());
+
+                let mut engine = CrashCaptureTestEngine {
+                    exec_support: true,
+                    ..Default::default()
+                };
+                engine.guest_memory.insert(0x2800, vec![0_u8; 8]);
+                engine.guest_memory.insert(0x3000, b"WXYZ".to_vec());
+                let reporter = carrick_kernel::compat::CompatReporter::default();
+                let pipe_outcome = kernel
+                    .dispatcher
+                    .dispatch_threaded(
+                        &root,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::PIPE2.raw(),
+                            crate::compat::SyscallArgs([0x2800, 0, 0, 0, 0, 0]),
+                        ),
+                        &mut engine,
+                        &reporter,
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .unwrap();
+                assert_eq!(pipe_outcome, DispatchOutcome::Returned { value: 0 });
+                let pipe_fds = &engine.guest_memory[&0x2800];
+                let rfd = i32::from_le_bytes(pipe_fds[0..4].try_into().unwrap()) as u64;
+                let wfd = i32::from_le_bytes(pipe_fds[4..8].try_into().unwrap()) as u64;
+                let write_outcome = kernel
+                    .dispatcher
+                    .dispatch_threaded(
+                        &root,
+                        SyscallRequest::new(
+                            carrick_abi::syscall::nr::WRITE.raw(),
+                            crate::compat::SyscallArgs([wfd, 0x3000, 4, 0, 0, 0]),
+                        ),
+                        &mut engine,
+                        &reporter,
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .unwrap();
+                assert_eq!(write_outcome, DispatchOutcome::Returned { value: 4 });
+
+                let frame = carrick_hal::RawSyscall {
+                    current_guest_sp: None,
+                    number: carrick_abi::syscall::nr::READ,
+                    args: [rfd, 0x2000, 21, 0, 0, 0],
+                    guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                    native_number: carrick_abi::NativeNr(carrick_abi::syscall::nr::READ.raw()),
+                };
+                let request = SyscallRequest::from_raw(frame);
+                state.syscall_completion =
+                    SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                        PreparedSyscall {
+                            request,
+                            original_args: request.args,
+                        },
+                        root.retain_exact(),
+                        None,
+                    ));
+                let task = executor::tests::task_state(&root, seed as u64);
+                let binding = executor::tests::hvpatch_test_binding(&root, &task, seed as u64);
+                let mut snapshot = task.cpu;
+                let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
+                    unreachable!()
+                };
+                let cpu = Arc::make_mut(cpu);
+                cpu.asid_generation = process.asid_generation();
+                cpu.syscall_continuation =
+                    Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                        sequence: 1,
+                        state: 1,
+                        trap_kind: 1,
+                        response_action: 0,
+                        flags: 0,
+                        native_nr: carrick_abi::syscall::nr::READ.raw(),
+                        args: frame.args,
+                        x8: carrick_abi::syscall::nr::READ.raw(),
+                        resume_pc: 0x4004,
+                        spsr: 0,
+                        fp: 0,
+                        lr: 0,
+                        sp: 0x430000,
+                        esr: 0x15 << 26,
+                        return_value: 0,
+                        resume_x16: 0,
+                        resume_x17: 0,
+                    });
+                engine.snapshot_cpu = Some(snapshot);
+
+                let (initial_progress, outcome) = match case {
+                    Case::SupplyReady => {
+                        engine
+                            .supply_memory_outcomes
+                            .lock()
+                            .unwrap()
+                            .push_back(Ok(true));
+                        (
+                            10_u64,
+                            DispatchOutcome::OwnerMemorySupply {
+                                request: grant,
+                                committed: 7,
+                            },
+                        )
+                    }
+                    Case::SupplyOwnerWait => {
+                        engine
+                            .supply_memory_outcomes
+                            .lock()
+                            .unwrap()
+                            .push_back(Err(MemoryError::OwnerWait(wait)));
+                        (
+                            10_u64,
+                            DispatchOutcome::OwnerMemorySupply {
+                                request: grant,
+                                committed: 5,
+                            },
+                        )
+                    }
+                    Case::SupplyPhysicalWait => {
+                        engine
+                            .supply_memory_outcomes
+                            .lock()
+                            .unwrap()
+                            .push_back(Err(MemoryError::Physical(physical.clone())));
+                        (
+                            10_u64,
+                            DispatchOutcome::OwnerMemorySupply {
+                                request: grant,
+                                committed: 3,
+                            },
+                        )
+                    }
+                    Case::DirectOwnerWait => (
+                        10_u64,
+                        DispatchOutcome::OwnerMemoryWait { wait, committed: 4 },
+                    ),
+                    Case::DirectPhysicalWait => (
+                        10_u64,
+                        DispatchOutcome::OwnerPhysicalWait {
+                            wait: physical.clone(),
+                            committed: 6,
+                        },
+                    ),
+                    Case::ProgressOverflow => {
+                        engine
+                            .supply_memory_outcomes
+                            .lock()
+                            .unwrap()
+                            .push_back(Ok(true));
+                        (
+                            u64::MAX - 2,
+                            DispatchOutcome::OwnerMemorySupply {
+                                request: grant,
+                                committed: 10,
+                            },
+                        )
+                    }
+                };
+                state.owner_read_progress = initial_progress;
+
+                let mut job =
+                    suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+                let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+                assert_eq!(running.generation(), generation);
+                let need_resched = AtomicBool::new(false);
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: None,
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
+
+                let routed = job.route_outcome(&mut engine, &mut control, frame, outcome);
+                match case {
+                    Case::SupplyReady => {
+                        let exit = routed.expect("SupplyReady must succeed");
+                        assert!(
+                            matches!(exit, executor::ExecutorExit::Syscall),
+                            "expected Syscall exit after SupplyReady, got {exit:?}"
+                        );
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
+                        assert_eq!(engine.completed_syscalls, vec![21]);
+                        assert_eq!(
+                            engine.guest_memory.get(&0x2011).map(Vec::as_slice),
+                            Some(b"WXYZ".as_slice())
+                        );
+                        assert_eq!(job.state.owner_read_progress, 0);
+                    }
+                    Case::SupplyOwnerWait => {
+                        let exit = routed.expect("SupplyOwnerWait must park on owner");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone { .. }
+                        ));
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
+                        assert_eq!(job.state.owner_read_progress, 15);
+                    }
+                    Case::SupplyPhysicalWait => {
+                        let exit = routed.expect("SupplyPhysicalWait must park on physical");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::Blocked(
+                                carrick_kernel::kernel::objects::BlockedReason::HostWait
+                            )
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerPhysical(..)
+                        ));
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
+                        assert_eq!(job.state.owner_read_progress, 13);
+                    }
+                    Case::DirectOwnerWait => {
+                        let exit = routed.expect("DirectOwnerWait must park on owner");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone { .. }
+                        ));
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 0);
+                        assert_eq!(job.state.owner_read_progress, 14);
+                    }
+                    Case::DirectPhysicalWait => {
+                        let exit = routed.expect("DirectPhysicalWait must park on physical");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::Blocked(
+                                carrick_kernel::kernel::objects::BlockedReason::HostWait
+                            )
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerPhysical(..)
+                        ));
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 0);
+                        assert_eq!(job.state.owner_read_progress, 16);
+                    }
+                    Case::ProgressOverflow => {
+                        let err = routed.expect_err("progress overflow must fail closed");
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(ref msg))
+                                    if msg == "owner read progress overflow"
+                            ),
+                            "unexpected overflow error: {err:?}"
+                        );
+                        assert_eq!(
+                            engine.supply_memory_calls.load(Ordering::Acquire),
+                            0,
+                            "overflow refusal must happen before invoking supply_owner_memory"
+                        );
+                        assert_eq!(
+                            job.state.owner_read_progress, initial_progress,
+                            "overflow refusal must leave owner_read_progress byte-identical"
+                        );
+                        assert!(engine.completed_syscalls.is_empty());
+                    }
+                }
+                if let Ok(lease) = control.submission.take_execution_lease() {
+                    let _ = running.restore_lease(lease);
+                }
+                drop(runtime);
+            });
+        }
     }
 }
