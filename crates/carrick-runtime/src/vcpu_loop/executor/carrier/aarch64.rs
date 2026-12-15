@@ -38,19 +38,94 @@ pub(crate) fn zone_wait_return(
     }
 }
 
+/// How the call a handed-back record parked in ends when its thread
+/// resumes on a host executor (#4099). One rule for every host resume of a
+/// record's saved context: an ARM carrier's zone-wait resume (the HVF job
+/// and the soft A64 seat) and a born thread's first host entry
+/// ([`FirstEntryContext`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SyscallEnding {
+    /// The wait ended with this value: it is the call's return, and the
+    /// resume writes it to `x0` before the thread runs.
+    Return(i64),
+    /// The saved context already is what the thread resumes with: it ran
+    /// after its wait (`Resumed`), its saved PC sits at its `SVC` (a replay
+    /// keeps its original `x0..x5`), or an owner continuation finishes the
+    /// call.
+    AsSaved,
+}
+
+impl SyscallEnding {
+    /// The ending of a finished plain wait whose record handed back
+    /// `handback` with `result`, saved with `disposition` and at
+    /// `at_syscall`. A refused handback ([`zone_wait_return`]) is returned.
+    pub(crate) fn of_wait(
+        handback: Option<carrick_el1_abi::Handback>,
+        result: u64,
+        disposition: carrick_sched_core::object_wait::ResumeDisposition,
+        at_syscall: bool,
+    ) -> Result<Self, Option<carrick_el1_abi::Handback>> {
+        let value = zone_wait_return(handback, result)?;
+        Ok(match value {
+            Some(value)
+                if disposition
+                    == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
+                    && !at_syscall =>
+            {
+                Self::Return(value)
+            }
+            _ => Self::AsSaved,
+        })
+    }
+}
+
+/// A born thread's first host entry context (#4099): the saved context of
+/// its handed-back record with the ending of the call it parked in written
+/// ([`SyscallEnding`]). A birth EL1 ran in the ring may have parked in a
+/// wait (a timed futex) and been handed to the host by its wake: its saved
+/// `x0` is then still the call's first argument. The only way to the
+/// context is [`Self::of_record`], so a first entry never starts from a
+/// record context whose call has not ended.
+pub(crate) struct FirstEntryContext(carrick_el1_abi::ThreadCtx);
+
+impl FirstEntryContext {
+    /// The context `parked`'s thread starts from. A record holding custody,
+    /// or one whose handback is not a finished wait (a fresh birth's
+    /// `Resumed`, a `Service` or `Cancelled` handback, none), starts as saved.
+    pub(crate) fn of_record(parked: &carrick_el1_abi::ZoneRecord) -> Self {
+        // SAFETY: the caller holds the record's first-entry activation
+        // custody, so no other executor touches its saved context.
+        let mut ctx = unsafe { *parked.ctx_mut() };
+        if !parked.holds_custody()
+            && let Ok(SyscallEnding::Return(value)) = SyscallEnding::of_wait(
+                parked.handback(),
+                parked.result(),
+                parked.resume_disposition(),
+                ctx.saved_syscall_pc() == Some(carrick_sched_core::SavedSyscallPc::AtSyscall),
+            )
+        {
+            ctx.set_syscall_return(value as u64);
+        }
+        Self(ctx.native)
+    }
+
+    /// The EL0 registers the first entry loads.
+    pub(crate) const fn native(&self) -> &carrick_el1_abi::ThreadCtx {
+        &self.0
+    }
+}
+
 /// What a resumed zone wait finds in its record.
 pub(crate) enum ZoneWaitEnding<'a> {
     /// An object operation or a native service park is in custody with the
     /// thread: its owner settles it, and a wake value decides nothing.
     Custody(&'a carrick_el1_abi::ZoneRecord),
-    /// A finished plain wait: the value its call returns
-    /// ([`zone_wait_return`]), how the record resumes, and whether its saved
-    /// PC sits at `SVC` (`SavedSyscallPc::AtSyscall`, re-executing with its
-    /// original arguments rather than taking a wake return value in `x0`).
+    /// A finished plain wait: how its call ends ([`SyscallEnding`]: the
+    /// value the resume writes, or the saved context as it is) and how the
+    /// record resumes.
     Finished {
-        value: Option<i64>,
+        ending: SyscallEnding,
         disposition: carrick_sched_core::object_wait::ResumeDisposition,
-        at_syscall: bool,
     },
     /// The wait ended under `terminal_requested`: any custody token was taken
     /// out of the record and the record was freed so the caller can interrupt
@@ -105,17 +180,19 @@ pub(crate) fn zone_wait_ending(
     if parked.holds_custody() {
         return Ok(ZoneWaitEnding::Custody(parked));
     }
-    let value = zone_wait_return(parked.handback(), parked.result()).map_err(|handback| {
-        format!("zone resume of record {record:?} with handback {handback:?}")
-    })?;
     // SAFETY: `parked` is host-owned here (`zone.live(record)` authenticated
     // its host claim) and no other executor touches its saved context.
     let at_syscall = unsafe { parked.ctx_mut() }.saved_syscall_pc()
         == Some(carrick_sched_core::SavedSyscallPc::AtSyscall);
+    let disposition = parked.resume_disposition();
+    let ending =
+        SyscallEnding::of_wait(parked.handback(), parked.result(), disposition, at_syscall)
+            .map_err(|handback| {
+                format!("zone resume of record {record:?} with handback {handback:?}")
+            })?;
     Ok(ZoneWaitEnding::Finished {
-        value,
-        disposition: parked.resume_disposition(),
-        at_syscall,
+        ending,
+        disposition,
     })
 }
 

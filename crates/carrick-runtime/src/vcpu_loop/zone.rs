@@ -1747,8 +1747,9 @@ where
         .map_err(|error| RuntimeError::Configuration(format!("EL1 {error}")))?
         {
             executor::carrier::aarch64::ZoneWaitEnding::Finished {
-                value, disposition, ..
-            } => (value, disposition),
+                ending,
+                disposition,
+            } => (ending, disposition),
             executor::carrier::aarch64::ZoneWaitEnding::TerminalRetired { .. } => {
                 return Err(RuntimeError::Configuration(
                     "active EL1 zone wait resume returned TerminalRetired".to_owned(),
@@ -1814,9 +1815,10 @@ where
                 return Ok(executor::ExecutorExit::Syscall);
             }
         };
-        if disposition == carrick_sched_core::object_wait::ResumeDisposition::UserReturn
-            && let Some(value) = x0
-        {
+        // The wait's ending is the call's return (one rule with the soft A64
+        // seat and a born thread's first entry, #4099): a record saved at
+        // its `SVC` replays it with its original `x0`.
+        if let executor::carrier::aarch64::SyscallEnding::Return(value) = x0 {
             engine
                 .set_reg(carrick_hal::Reg::X(0), value as u64)
                 .map_err(|error| {
