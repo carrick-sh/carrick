@@ -768,11 +768,16 @@ struct DataAccessor {
 impl DataAccessor {
     /// The physical pieces of `[address, address + len)`, at most two.
     ///
-    /// When stage-1 translation is enabled (`SCTLR_EL1.M == 1`) and `align > 1`,
-    /// enforces Arm ARM B2.5.2 Device-memory alignment: if `address` is not
-    /// aligned to `align` and any touched page has `Stage1MemoryType::Device`,
-    /// returns `MemoryAccessError::Alignment` before any byte is read or
-    /// written.
+    /// Enforces Arm ARM D5.2.9 / B2.5.2 Device-memory alignment whenever
+    /// `align > 1`:
+    /// - When stage-1 translation is disabled (`SCTLR_EL1.M == 0`), data
+    ///   accesses have Device-nGnRnE memory type, so any misaligned access
+    ///   returns `MemoryAccessError::Alignment` before any byte is read or
+    ///   written.
+    /// - When stage-1 translation is enabled (`SCTLR_EL1.M == 1`), if `address`
+    ///   is not aligned to `align` and any touched page has
+    ///   `Stage1MemoryType::Device`, returns `MemoryAccessError::Alignment`
+    ///   before any byte is read or written.
     fn pieces_checked(
         &self,
         cpu: &CpuState,
@@ -782,15 +787,21 @@ impl DataAccessor {
         align: u64,
         access: LeafAccess,
     ) -> Result<([(u64, usize); 2], usize), MemoryAccessError> {
-        if !mmu::enabled(cpu) {
-            return Ok(([(address, len), (0, 0)], 1));
-        }
         let fault_access = if access == LeafAccess::Write {
             DataAccess::Write
         } else {
             DataAccess::Read
         };
         let misaligned = align > 1 && !address.is_multiple_of(align);
+        if !mmu::enabled(cpu) {
+            if misaligned {
+                return Err(MemoryAccessError::Alignment {
+                    access: fault_access,
+                    address: VirtualAddress(address),
+                });
+            }
+            return Ok(([(address, len), (0, 0)], 1));
+        }
         let first = (PAGE - (address & (PAGE - 1))) as usize;
         let (pa, mem_type) = mmu::translate_with_type(cpu, memory, address, access, self.class)?;
         if misaligned && mem_type.is_device() {

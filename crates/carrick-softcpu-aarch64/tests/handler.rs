@@ -712,12 +712,97 @@ fn strict_scalar_and_pair_alignment_fault_before_memory_or_writeback() {
     assert_eq!(r.run(0xa940_0820), Outcome::Continue);
     assert_eq!((r.pc(), r.get(0), r.get(2)), (PC + 4, 17, 19));
 
-    // The flat RAM model permits an ordinary unaligned load with A clear.
+    // With stage-1 translation disabled (M=0), data accesses have Device-nGnRnE
+    // memory type (DDI0487G.a D5.2.9 / B2.5.2): aligned accesses succeed with
+    // A=0, while unaligned accesses raise an Alignment fault even with A=0.
     r.cpu.el1.sctlr = Sctlr(0);
-    r.set(1, 0x10001);
-    r.memory.put(0x10001, 23);
+    r.set(1, 0x10008);
+    r.memory.put(0x10008, 23);
     assert_eq!(r.run(0xf940_0020), Outcome::Continue);
     assert_eq!((r.pc(), r.get(0)), (PC + 8, 23));
+}
+
+#[test]
+fn mmu_off_unaligned_scalar_pair_and_structure_raise_device_alignment_with_a_clear() {
+    // DDI0487G.a D5.2.9 / B2.5.2: when SCTLR_EL1.M == 0, data accesses are
+    // Device-nGnRnE and ALWAYS raise an Alignment fault if misaligned even when
+    // SCTLR_EL1.A == 0, leaving registers, writeback base, and RAM unchanged.
+    const SENTINEL: u64 = 0xdead_beef_cafe_babe;
+    const WRITE_VAL: u64 = 0x8123_4567_89ab_cdef;
+    const UNALIGNED: u64 = 0x10003;
+
+    // 1. Unaligned Scalar (2/4/8/16B, pre-index writeback), Pair (8/16B), and
+    //    Structure (element align 8B) all raise Alignment with M=0, A=0.
+    for (word, write, far_delta, name) in [
+        (0xf900_0020u32, true, 0u64, "str x0, [x1]"),
+        (0xf940_0020u32, false, 0u64, "ldr x0, [x1]"),
+        (0x7900_0020u32, true, 0u64, "strh w0, [x1]"),
+        (0x7940_0020u32, false, 0u64, "ldrh w0, [x1]"),
+        (0xb900_0020u32, true, 0u64, "str w0, [x1]"),
+        (0xb940_0020u32, false, 0u64, "ldr w0, [x1]"),
+        (0xf800_8c20u32, true, 8u64, "str x0, [x1, #8]!"),
+        (0xa900_0820u32, true, 0u64, "stp x0, x2, [x1]"),
+        (0xa940_0820u32, false, 0u64, "ldp x0, x2, [x1]"),
+        (0x3d80_003fu32, true, 0u64, "str q31, [x1]"),
+        (0x4c40_7c20u32, false, 0u64, "ld1 {v0.2d}, [x1]"),
+    ] {
+        let mut r = Rig::el1();
+        r.cpu.el1.sctlr = Sctlr(0); // M=0, A=0
+        r.memory.put(0x10000, SENTINEL);
+        r.memory.put(0x10008, SENTINEL);
+        r.memory.put(0x10010, SENTINEL);
+        r.set(0, WRITE_VAL);
+        r.set(1, UNALIGNED);
+        r.set(2, WRITE_VAL ^ 0x5555_5555_5555_5555);
+        r.cpu.vectors[0] = 0x1111_2222_3333_4444_5555_6666_7777_8888;
+        r.cpu.vectors[31] = u128::MAX;
+        assert_eq!(
+            r.run(word),
+            Outcome::Fault,
+            "{name}: unaligned MMU-off access (M=0, A=0) must raise Device Alignment fault"
+        );
+        assert_eq!(r.pc(), VBAR + 0x200, "{name}: vector");
+        assert_eq!(r.cpu.el1.elr, ProgramCounter(PC), "{name}: ELR");
+        assert_eq!(
+            r.cpu.el1.far,
+            VirtualAddress(UNALIGNED + far_delta),
+            "{name}: FAR"
+        );
+        assert_eq!(
+            r.cpu.el1.esr,
+            Syndrome(0x9600_0021 | (u64::from(write) << 6)),
+            "{name}: ESR must be Alignment abort"
+        );
+        assert_eq!(r.get(0), WRITE_VAL, "{name}: X0 must stay unchanged");
+        assert_eq!(r.get(1), UNALIGNED, "{name}: base/writeback must not run");
+        assert_eq!(
+            r.get(2),
+            WRITE_VAL ^ 0x5555_5555_5555_5555,
+            "{name}: X2 must stay unchanged"
+        );
+        assert_eq!(
+            r.cpu.vectors[0], 0x1111_2222_3333_4444_5555_6666_7777_8888,
+            "{name}: V0 must stay unchanged"
+        );
+        assert_eq!(r.memory.get(0x10000), SENTINEL, "{name}: RAM[0] changed");
+        assert_eq!(r.memory.get(0x10008), SENTINEL, "{name}: RAM[8] changed");
+        assert_eq!(r.memory.get(0x10010), SENTINEL, "{name}: RAM[16] changed");
+    }
+
+    // 2. Aligned Scalar/Pair accesses with M=0, A=0 still succeed cleanly.
+    let mut r = Rig::el1();
+    r.cpu.el1.sctlr = Sctlr(0);
+    r.set(0, WRITE_VAL);
+    r.set(1, 0x10008);
+    r.set(2, WRITE_VAL ^ 0x1111_1111_1111_1111);
+    assert_eq!(r.run(0xa900_0820), Outcome::Continue); // stp x0, x2, [x1]
+    assert_eq!(r.memory.get(0x10008), WRITE_VAL);
+    assert_eq!(r.memory.get(0x10010), WRITE_VAL ^ 0x1111_1111_1111_1111);
+    r.set(0, 0);
+    r.set(2, 0);
+    assert_eq!(r.run(0xa940_0820), Outcome::Continue); // ldp x0, x2, [x1]
+    assert_eq!(r.get(0), WRITE_VAL);
+    assert_eq!(r.get(2), WRITE_VAL ^ 0x1111_1111_1111_1111);
 }
 
 #[test]
@@ -870,9 +955,11 @@ fn el0_reads_virtual_cache_geometry_and_obeys_uct() {
 
 #[test]
 fn el0_vector_scalar_and_pair_memory_transfer_guest_bytes() {
-    // DDI0487G.a C6.2 LDR/STR and LDP/STP (SIMD&FP).
+    // DDI0487G.a C6.2 LDR/STR and LDP/STP (SIMD&FP), aligned in flat mode
+    // (`SCTLR_EL1.M == 0`, Device-nGnRnE; unaligned Normal RAM Q/D transfers
+    // are covered in `stage1::el0_unaligned_vector_scalar_and_pair_on_normal_ram`).
     let mut r = Rig::el0();
-    let a = 0x10_113;
+    let a = 0x10_110;
     r.set(0, a);
     r.memory.put(a, 0x0123_4567_89ab_cdef);
     r.memory.put(a + 8, 0xfedc_ba98_7654_3210);

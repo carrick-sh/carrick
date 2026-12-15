@@ -164,6 +164,25 @@ expect_killed M3d_handler_no_page2_device_align_stage1 \
     cargo test --locked -p carrick-softcpu-aarch64 --test stage1 -- --exact el0_unaligned_scalar_and_pair_to_device_memory_raise_alignment_with_a_clear
 restore
 
+# M3e: omit MMU-off (SCTLR_EL1.M == 0) Device-nGnRnE alignment check in DataAccessor::pieces_checked.
+replace_once crates/carrick-softcpu-aarch64/src/handler.rs \
+    "        if !mmu::enabled(cpu) {
+            if misaligned {
+                return Err(MemoryAccessError::Alignment {
+                    access: fault_access,
+                    address: VirtualAddress(address),
+                });
+            }
+            return Ok(([(address, len), (0, 0)], 1));
+        }" \
+    "        if !mmu::enabled(cpu) {
+            return Ok(([(address, len), (0, 0)], 1));
+        }"
+expect_killed M3e_handler_no_flat_device_align_handler \
+    "unaligned MMU-off access (M=0, A=0) must raise Device Alignment fault" \
+    cargo test --locked -p carrick-softcpu-aarch64 --test handler -- --exact mmu_off_unaligned_scalar_pair_and_structure_raise_device_alignment_with_a_clear
+restore
+
 # M4: drop unconditional alignment_miss on InlineMemory::AcquireRelease (LDAR/STLR).
 replace_once crates/carrick-softcpu-aarch64/src/translate.rs \
     "        let needs_align_check = matches!(op, InlineMemory::AcquireRelease(_)) || policy.align_check;" \
@@ -191,6 +210,47 @@ expect_killed M5_span_only_pair_unit \
 if [[ $IS_ARM64 -eq 1 ]]; then
     expect_killed M5_span_only_pair_arm64 \
         "cross" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split
+fi
+restore
+
+# M5b: pass LeafAccess::Read instead of `access` for page-2 translation in DataAccessor::pieces_checked (drops write-permission check on RO second page).
+replace_once crates/carrick-softcpu-aarch64/src/handler.rs \
+    "        let (next, next_type) = mmu::translate_with_type(
+            cpu,
+            memory,
+            address.wrapping_add(first as u64),
+            access,
+            self.class,
+        )?;" \
+    "        let (next, next_type) = mmu::translate_with_type(
+            cpu,
+            memory,
+            address.wrapping_add(first as u64),
+            LeafAccess::Read,
+            self.class,
+        )?;"
+expect_killed M5b_second_page_read_perm_stage1 \
+    "cross-page write into RO page 2 must fault with Permission" \
+    cargo test --locked -p carrick-softcpu-aarch64 --test stage1 -- --exact el0_unaligned_cross_page_write_into_ro_page_faults_without_partial_write
+if [[ $IS_ARM64 -eq 1 ]]; then
+    expect_killed M5b_second_page_read_perm_arm64 \
+        "RO page 2 write must fault with Permission" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split
+fi
+restore
+
+# M5c: omit full-pair pieces_checked pre-check before STP write (allows partial write to Page 1 before faulting on RO Page 2).
+replace_once crates/carrick-softcpu-aarch64/src/handler.rs \
+    "                // Both halves translate and pass Device alignment before either is written.
+                data.pieces_checked(cpu, memory, address, 2 * size, step, LeafAccess::Write)?;" \
+    "                // Mutant: omitted pre-check before first half."
+expect_killed M5c_pair_no_precheck_stage1 \
+    "must have zero partial write" \
+    cargo test --locked -p carrick-softcpu-aarch64 --test stage1 -- --exact el0_unaligned_cross_page_write_into_ro_page_faults_without_partial_write
+if [[ $IS_ARM64 -eq 1 ]]; then
+    expect_killed M5c_pair_no_precheck_arm64 \
+        "RO: page 1 must have zero partial write" \
         cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split
 fi
 restore
