@@ -143,6 +143,17 @@ fn hardware_tso_for_debug_from_env(requested: bool, disable: Option<&str>) -> bo
 // `carrick_kernel::run_result::…` and there is exactly one path to each type.
 use carrick_kernel::run_result::{RunResult, RuntimeError};
 
+pub fn run_static_elf_with_hvf(
+    path: impl AsRef<std::path::Path>,
+    max_traps: usize,
+) -> Result<RunResult, RuntimeError> {
+    run_static_elf_with_hvf_and_dispatcher(
+        path,
+        SyscallDispatcher::with_bridges(crate::platform_bridges()),
+        max_traps,
+    )
+}
+
 pub(crate) struct RunElfExecutionOptions<'a> {
     pub arm_ring_first: carrick_spec::ArmRingFirst,
     pub max_traps: usize,
