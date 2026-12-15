@@ -705,3 +705,282 @@ fn a_stock_holding_custody_refuses_a_new_carrier_on<T: ChildAddressTags>(mut f: 
     );
     assert_eq!(leaked, Vec::<u8>::new());
 }
+
+/// `admit` with the child admitted under owner incarnation `incarnation`.
+fn admit_incarnation<T: ChildAddressTags>(
+    f: &mut Fixture<T>,
+    child_mm: u64,
+    id: u8,
+    incarnation: u64,
+) -> (ForkStockLoan, PortalForkCompletion) {
+    let granted = loan(&mut f.stock, parent(), child_mm, 1, 1).unwrap();
+    let mut completion = completion(granted);
+    // SAFETY: test receipt for the exact admitted loan, under its own
+    // incarnation.
+    completion.child = unsafe {
+        El1MmHandle::from_admitted_owner(
+            CARRIER,
+            granted.request.child_mm,
+            NonZeroU64::new(incarnation).unwrap(),
+        )
+    };
+    let mut reserve = reservation(granted, completion);
+    let lease = f.lease(id);
+    let mut sink = f.sink();
+    f.stock
+        .reserve_custody(
+            parent(),
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(lease),
+            &mut sink,
+        )
+        .unwrap();
+    (granted, completion)
+}
+
+/// A retained-child exec commit names the exact child incarnation it
+/// retained. Its `PREDECESSOR_RETIRED` settlement, arriving after that child
+/// was retired and reclaimed and a newer child took the same MM, is refused
+/// `Stale` and changes nothing: the newer child is neither quarantined nor
+/// reclaimed, and its custody stays with it until teardown (#4137 confirming
+/// review P0-1).
+#[test]
+fn a_stale_borrowed_exec_commit_cannot_retire_a_newer_child() {
+    on_both_isas!(a_stale_borrowed_exec_commit_cannot_retire_a_newer_child_on);
+}
+
+fn a_stale_borrowed_exec_commit_cannot_retire_a_newer_child_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    use carrick_el1_abi::ExecCommitEffects;
+    let retired = ExecCommitEffects::COMPLETE.with(ExecCommitEffects::PREDECESSOR_RETIRED);
+    let (granted, first) = admit_incarnation(&mut f, 302, 1, 1);
+    f.commit(granted, first);
+    let lender = child_of(granted, 43);
+    let successor = successor(310);
+    let lease = f.lease(2);
+    let ExecCommit::Borrowed(commit) = f
+        .stock
+        .replace_for_exec_with_tables(
+            ExecPredecessorForm::RetainedChild,
+            lender,
+            successor,
+            page(0x90_0000),
+            lease,
+            Vec::new(),
+        )
+        .map_err(|(error, _)| error)
+        .unwrap()
+    else {
+        panic!("a retained child's exec owes no predecessor receipt");
+    };
+    retire(&mut f.stock, lender).unwrap();
+    let mut sink = f.sink();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    let (granted, second) = admit_incarnation(&mut f, 302, 3, 2);
+    f.commit(granted, second);
+    let refusals = f.stock.counters().retire_refusals;
+
+    let stale = f.stock.settle_borrowed_exec(commit, retired);
+
+    if let Ok(settlement) = stale {
+        // Spend the owed drain so the refusal below reports, not the token.
+        let _ = settlement.finish_drain::<()>(|| Ok(()));
+        panic!("a stale borrowed exec commit retired the newer child");
+    }
+    assert_eq!(
+        stale.err(),
+        Some(ForkStockServiceError::StaleExecution),
+        "a stale borrowed exec commit retired the newer child"
+    );
+    assert!(
+        !f.stock.is_quarantined(mm(302)),
+        "a stale borrowed exec commit quarantined the newer child"
+    );
+    assert_eq!(f.stock.counters().retire_refusals, refusals + 1);
+    assert_eq!(f.reclaim(true, &mut sink), Ok(0));
+    assert_eq!(
+        f.released(),
+        [(1, first.child, CustodyRetirement::Reclaimed)],
+        "the newer child's custody was released"
+    );
+    let (drained, released, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 2);
+    assert_eq!(
+        released,
+        [
+            (1, first.child, CustodyRetirement::Reclaimed),
+            (2, successor, CustodyRetirement::Teardown),
+            (3, second.child, CustodyRetirement::Teardown),
+        ]
+    );
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// `exec` whose address context names another MM than its binding.
+fn foreign_context(exec: GrantExecution) -> GrantExecution {
+    GrantExecution::new(
+        exec.cpu,
+        exec.binding,
+        AddressContext {
+            mm: MmGeneration::new(NonZeroU64::new(999).unwrap()),
+            ..exec.context
+        },
+    )
+}
+
+/// `exec` with no issued binding: the task key is zero.
+fn unissued(exec: GrantExecution) -> GrantExecution {
+    let mut binding = exec.binding;
+    binding.task = EntryTaskKey::from_raw(0);
+    GrantExecution::new(exec.cpu, binding, exec.context)
+}
+
+/// A child's retire is authority over its custody only from an issued
+/// binding of the child's MM whose address context runs that same MM, at
+/// the child's root and incarnation. A retire whose context names another
+/// MM, or whose binding is not issued, is refused `Stale` and changes
+/// nothing; the live child's own retire then reclaims it once (#4137
+/// confirming review P0-2).
+#[test]
+fn a_retire_from_a_foreign_context_or_unissued_binding_is_refused() {
+    on_both_isas!(a_retire_from_a_foreign_context_or_unissued_binding_is_refused_on);
+}
+
+fn a_retire_from_a_foreign_context_or_unissued_binding_is_refused_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+    let live = child_of(granted, 43);
+    let mut sink = f.sink();
+    for (why, wrong) in [
+        ("a foreign address context", foreign_context(live)),
+        ("an unissued binding", unissued(live)),
+    ] {
+        // The guest writes the wire words itself; the carrier never builds
+        // this record, so it carries whatever the guest names.
+        let mut record = NativeChildRetire {
+            words: [
+                NativeChildRetire::MAGIC,
+                wrong.binding.task.raw(),
+                wrong.binding.generation.raw(),
+                wrong.binding.mm.raw(),
+                wrong.binding.thread_generation.raw(),
+                wrong.context.root.address().raw(),
+                wrong.context.generation.raw().get(),
+                NativeChildRetire::PENDING,
+            ],
+        };
+        assert_eq!(
+            f.stock.retire_child(wrong, &mut record),
+            Err(ForkStockServiceError::StaleExecution),
+            "{why} retired the live child"
+        );
+        assert!(!f.stock.is_quarantined(mm(302)), "{why} quarantined it");
+        assert_eq!(f.reclaim(true, &mut sink), Ok(0), "{why}");
+        assert_eq!(f.released(), [], "{why} released the live custody");
+    }
+    retire(&mut f.stock, live).unwrap();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert_eq!(
+        f.released(),
+        [(1, completion.child, CustodyRetirement::Reclaimed)]
+    );
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// A child's exec predecessor authority is the same: an exec whose context
+/// names another MM, or whose binding is not issued, is refused and the
+/// child keeps its custody, its row and its MM; the live exec is then
+/// served (#4137 confirming review P0-2).
+#[test]
+fn an_exec_from_a_foreign_context_or_unissued_binding_is_refused() {
+    on_both_isas!(an_exec_from_a_foreign_context_or_unissued_binding_is_refused_on);
+}
+
+fn an_exec_from_a_foreign_context_or_unissued_binding_is_refused_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    let (granted, completion) = f.admit(302, 1);
+    f.commit(granted, completion);
+    let live = child_of(granted, 43);
+    let successor = successor(310);
+    for (id, why, wrong) in [
+        (2, "a foreign address context", foreign_context(live)),
+        (3, "an unissued binding", unissued(live)),
+    ] {
+        let lease = f.lease(id);
+        let refused = f
+            .stock
+            .replace_child_for_exec(wrong, successor, page(0x90_0000), lease);
+        let Err((error, mut lease)) = refused else {
+            panic!("{why} exec'd the live child");
+        };
+        lease.released = true;
+        assert_eq!(error, ForkStockServiceError::StaleExecution, "{why}");
+        assert_eq!(
+            f.stock.child_owner(mm(302)),
+            Some(completion.child),
+            "{why} moved the child"
+        );
+        assert_eq!(f.stock.child_owner(mm(310)), None, "{why} admitted it");
+    }
+    let lease = f.lease(4);
+    f.stock
+        .replace_child_for_exec(live, successor, page(0x90_0000), lease)
+        .map_err(|(error, _)| error)
+        .unwrap();
+    let mut sink = f.sink();
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 2);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// A stock that holds any custody keeps its carrier, arm by arm, each with
+/// no child committed: a pending loan, a lent lifecycle record, and a
+/// registered root. Each refusal changes nothing, and an empty stock still
+/// rebinds (#4137 confirming review P0-3).
+#[test]
+fn each_held_custody_alone_refuses_a_new_carrier() {
+    each_held_custody_alone_refuses_a_new_carrier_on(|| UntaggedRoots);
+    each_held_custody_alone_refuses_a_new_carrier_on(|| AsidAllocator::with_limit_for_tests(8));
+}
+
+fn each_held_custody_alone_refuses_a_new_carrier_on<T: ChildAddressTags>(tags: impl Fn() -> T) {
+    let fresh = || Fixture::new(tags());
+    let mut pending = fresh();
+    loan(&mut pending.stock, parent(), 302, 1, 1).unwrap();
+    let mut lent = fresh();
+    lent.stock
+        .lend_lifecycle(
+            parent(),
+            carrick_el1_abi::VforkBorrower::from_wire(0x8000_0003_7fff_fff1).unwrap(),
+            |_| true,
+        )
+        .unwrap();
+    let mut rooted = fresh();
+    // SAFETY: this fixture owns the issued root MM and its incarnation.
+    let root = unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(401), NonZeroU64::MIN) };
+    rooted.stock.register_root(root, page(0x70_0000)).unwrap();
+    for (why, mut held) in [
+        ("a pending loan", pending),
+        ("a lent lifecycle record", lent),
+        ("a registered root", rooted),
+    ] {
+        assert_eq!(held.stock.live_children(), 0, "{why}");
+        assert_eq!(
+            held.stock.set_carrier(OTHER_CARRIER),
+            Err(ForkStockServiceError::CustodyHeld),
+            "{why} let the stock take a new carrier"
+        );
+        assert_eq!(held.stock.carrier(), CARRIER, "{why} changed the carrier");
+    }
+    let mut empty = fresh();
+    assert_eq!(empty.stock.set_carrier(OTHER_CARRIER), Ok(()));
+    assert_eq!(empty.stock.carrier(), OTHER_CARRIER);
+}
