@@ -1,0 +1,4 @@
+test = "carrick_vmm_kvm::trap_engine::execve_tests::kvm_el1_boot_publishes_a_three_cpu_stamped_topology"
+reason = "#4085: trap_engine.rs held only the KvmTrapEngine type alias over KvmAarch64Engine and these 16 /dev/kvm aarch64 Aarch64EngineCore tests. With trap_engine.rs retired, this test moved verbatim into kvm_aarch64_engine::execve_tests beside KvmAarch64Engine."
+replaced_by = "carrick_vmm_kvm::kvm_aarch64_engine::execve_tests::kvm_el1_boot_publishes_a_three_cpu_stamped_topology"
+pr = 4143
