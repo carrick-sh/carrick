@@ -11476,6 +11476,127 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4142 review P0-3, the direct host object-wake placement: as
+        /// [`a_host_object_wake_queueing_a_ring_member_is_fairness_demand_on_its_cpu`],
+        /// with the slot in the guest (`enter_guest`). The host wake then
+        /// places the parked member straight onto the running slot's zone
+        /// queue inside the drain (`Placement::Placed`), never handing it
+        /// back, so `deliver_placement` never runs. That placement is demand
+        /// on the slot's CPU too: `complete_object_wake` must publish it, and
+        /// the leader's residency gets its deadline at once.
+        #[test]
+        fn a_host_object_wake_placing_on_a_running_slot_is_fairness_demand_on_its_cpu() {
+            use carrick_sched_core::OwedPasses;
+            use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken};
+            const MM: u64 = 0x4141_1000;
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot = carrick_el1_abi::SlotId::new(0);
+            zone.drive(slot, 1, &OwedPasses::new());
+            zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+            // The slot's vCPU runs in the guest with the member's open
+            // address space: a host wake places the member directly.
+            let space = zone.spaces.publish_closed(MM, 0x1000, 0x1000).unwrap();
+            zone.spaces.open(space);
+            zone.enter_guest(slot);
+            let completion =
+                |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                    '_,
+                    carrick_el1_abi::Aarch64ParkedContext,
+                >| crate::el1_zone::complete_object_wake(owned.zone(), owned);
+            let key = ObjectWaitKey::new(3, 43).unwrap();
+            zone.bind_object_wait_with_completion(key, &crate::el1_zone::HostLockWait, &completion)
+                .unwrap();
+            let ticket = zone
+                .admit_object_notification(key, &crate::el1_zone::HostLockWait, &completion)
+                .unwrap();
+            // The ring member parks on the object in the ring.
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 41_42,
+                    serial: 41_420,
+                    mm: MM,
+                    file_table: 9,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+            {
+                let guard = zone
+                    .object_wait_with_completion(key, &crate::el1_zone::HostLockWait, &completion)
+                    .unwrap();
+                guard
+                    .park(
+                        guard.snapshot(),
+                        member,
+                        OperationToken::new(441, 41).unwrap(),
+                    )
+                    .unwrap();
+            }
+
+            let (kernel, root) = bootstrap(14_143);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 43);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let executor = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            let running = scheduler.take(&executor).unwrap();
+            assert!(!scheduler.has_deadline(executor.id()), "uncontended");
+            let inner =
+                crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&scheduler), None, None);
+            let demand_events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let publisher: crate::el1_zone::HandbackPublisher = {
+                let demand_events = Arc::clone(&demand_events);
+                Arc::new(move |event| {
+                    if matches!(event, crate::el1_zone::HandbackEvent::ZoneDemandChanged) {
+                        demand_events.fetch_add(1, Ordering::AcqRel);
+                    }
+                    inner(event);
+                })
+            };
+            crate::el1_zone::with_test_handback_publisher(publisher, || {
+                crate::el1_zone::with_test_zone(zone, || {
+                    // The host leader's write notifies the object.
+                    ticket.publish(carrick_sched_core::Waker::Host, &completion);
+                });
+            });
+            assert_eq!(
+                zone.slot(slot).queued(),
+                1,
+                "the woken member was placed straight onto running slot 0's zone queue"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().host_queued,
+                0,
+                "no host-queued row stands for it"
+            );
+            assert_eq!(
+                demand_events.load(Ordering::Acquire),
+                1,
+                "the direct placement published its demand once"
+            );
+            assert!(
+                scheduler.has_deadline(executor.id()),
+                "a direct host placement on the leader's running slot is demand on its CPU"
+            );
+            drop(running);
+            scheduler.close();
+        }
+
         /// #4141, the EL1-wake doorbell boundary: a ring `clone` or EL1 wake on
         /// a host-loaded slot queues a native member onto that slot (`queued_own`)
         /// and rings the slot's `pending_host_work` doorbell without arming the
