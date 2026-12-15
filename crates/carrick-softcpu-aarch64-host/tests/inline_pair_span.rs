@@ -20,10 +20,10 @@ use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_mem::arch_sysregs::{MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP};
 use carrick_softcpu_aarch64::dispatch::{
-    Controls, DispatchCache, ExecuteBlock, HandoffRule, Report, RunControl, Stop, Tenure, run,
-    run_controlled,
+    Controls, DispatchCache, ExecuteBlock, HandoffRule, MemoryExitCause, Report, RunControl, Stop,
+    Tenure, run, run_controlled,
 };
-use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
+use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor, GuestMemory};
 use carrick_softcpu_aarch64::state::{
     CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackPointer, StackSelect,
     SystemValue, VirtualAddress,
@@ -31,6 +31,7 @@ use carrick_softcpu_aarch64::state::{
 use carrick_softcpu_aarch64::translate::BlockLimits;
 use carrick_softcpu_aarch64::{Gpr, OperandRegister};
 use carrick_softcpu_aarch64_host::{HostBlockRunner, HostError, SoftMemory};
+use carrick_softmmu::slow_path::Privilege;
 
 const PAGE: u64 = 4096;
 // Stage-1 tables (physical): L0, L1, L2, L3 covering VA 0..2 MiB.
@@ -947,5 +948,145 @@ fn inline_tlb_flushes_across_ttbr0_switch_and_between_runs_on_backing_or_permiss
         get_u64(&memory, DATA_C + DATA_OFF),
         0xfeed_face_cafe_beef,
         "RO DATA_C must remain unchanged"
+    );
+}
+
+/// #4098 native arm64 HostBlockRunner witness for `M5b`: entering a cold block
+/// on a second ALREADY code-tracked frame (`CODE2 != CODE`) while an unrelated
+/// writable inline entry (`DATA`) is populated must NOT spuriously exit
+/// `RunStep::MarkCodePage` or flush the populated inline read/write planes.
+#[test]
+fn cold_block_on_already_tracked_code_page_preserves_populated_inline_write_tlb() {
+    const CODE1: u64 = 0x1_0000;
+    const CODE2: u64 = 0x1_1000;
+    const DATA: u64 = 0x2_0000;
+    const DATA_OFF: u64 = 0x128;
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for pa in [
+        TABLES,
+        TABLES + PAGE,
+        TABLES + 2 * PAGE,
+        TABLES + 3 * PAGE,
+        CODE1,
+        CODE2,
+        DATA,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+    let table = |next: u64| next | 0b11;
+    let leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+    put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+    put(
+        &mut memory,
+        TABLES + PAGE,
+        &table(TABLES + 2 * PAGE).to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        TABLES + 2 * PAGE,
+        &table(TABLES + 3 * PAGE).to_le_bytes(),
+    );
+    let l3 = TABLES + 3 * PAGE;
+    for va in [CODE1, CODE2, DATA] {
+        put(&mut memory, l3 + 8 * (va / PAGE), &leaf(va).to_le_bytes());
+    }
+
+    // CODE1 (already code-tracked):
+    //   +0x00: str x4, [x10]   (cold write -> populates inline_write[DATA], +1 InlineWriteNoLoan)
+    //   +0x04: ldr x5, [x10]   (cold read  -> populates inline_read[DATA],  +1 InlineReadNoLoan)
+    //   +0x08: str x4, [x10]   (hot write  -> hits inline_write[DATA], 0 exits)
+    //   +0x0c: b CODE2         (+0xff4 -> jumps to cold block on already-tracked CODE2)
+    let code1_words: [u32; 4] = [
+        0xf900_0144, // str x4, [x10]
+        0xf940_0145, // ldr x5, [x10]
+        0xf900_0144, // str x4, [x10]
+        0x1400_03fd, // b +0xff4 (CODE2)
+    ];
+    for (idx, w) in code1_words.into_iter().enumerate() {
+        put(&mut memory, CODE1 + 4 * idx as u64, &w.to_le_bytes());
+    }
+
+    // CODE2 (already code-tracked, distinct frame from CODE1):
+    //   +0x00: str x6, [x10]   (MUST hit still-populated inline_write[DATA] -> 0 exits)
+    //   +0x04: ldr x7, [x10]   (MUST hit still-populated inline_read[DATA]  -> 0 exits)
+    //   +0x08: hvc #2
+    let code2_words: [u32; 3] = [
+        0xf900_0146, // str x6, [x10]
+        0xf940_0147, // ldr x7, [x10]
+        HVC_DONE,    // hvc #2
+    ];
+    for (idx, w) in code2_words.into_iter().enumerate() {
+        put(&mut memory, CODE2 + 4 * idx as u64, &w.to_le_bytes());
+    }
+
+    // Pre-mark both CODE1 and CODE2 as code-tracked while DATA remains writable RAM.
+    assert!(
+        memory.mark_code_page(FrameGpa::new(CODE1)).is_some(),
+        "CODE1 must be markable as code"
+    );
+    assert!(
+        memory.mark_code_page(FrameGpa::new(CODE2)).is_some(),
+        "CODE2 must be markable as code"
+    );
+    assert!(
+        memory.code_generation(FrameGpa::new(DATA)).is_none(),
+        "DATA must start as non-code writable RAM"
+    );
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(CODE1);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+    cpu.named.ttbr0 = SystemValue(TABLES);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+    set_x(&mut cpu, 4, 0x1111_2222_3333_4444);
+    set_x(&mut cpu, 6, 0x7777_8888_9999_aaaa);
+    set_x(&mut cpu, 10, DATA + DATA_OFF);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.inline_memory() && runner.retain_stage1());
+    let mut cache = DispatchCache::default();
+    let mut monitor = ExclusiveMonitor::default();
+    let control = RunControl::default();
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    let report = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        64,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut cache,
+    );
+    assert_eq!(provider_exit(&report), (CODE2 + 8, 2), "{report}");
+    assert_eq!(x(&cpu, 5), 0x1111_2222_3333_4444);
+    assert_eq!(x(&cpu, 7), 0x7777_8888_9999_aaaa);
+    assert_eq!(get_u64(&memory, DATA + DATA_OFF), 0x7777_8888_9999_aaaa);
+
+    let census = cache.memory_exit_census();
+    assert_eq!(
+        census.count(Privilege::Kernel, MemoryExitCause::InlineWriteNoLoan),
+        1,
+        "cold block on already-tracked CODE2 must NOT spuriously flush populated inline write TLB (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        census.count(Privilege::Kernel, MemoryExitCause::InlineReadNoLoan),
+        1,
+        "cold block on already-tracked CODE2 must NOT spuriously flush populated inline read TLB (by_class={:?})",
+        census.by_class()
+    );
+    assert_eq!(
+        report.work.memory_exits,
+        2,
+        "expected exactly 2 cold fills at CODE1 and 0 exits at already-tracked CODE2 (by_class={:?})",
+        census.by_class()
     );
 }

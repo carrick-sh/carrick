@@ -121,8 +121,8 @@ expect_killed M5b_already_code_spurious_flush_run_controlled \
     cargo test --locked -p carrick-softcpu-aarch64-host --lib -- --exact memory::tests::run_controlled_flushes_inline_write_tlb_before_marking_rwx_frame_as_code
 if [[ $(uname -s)/$(uname -m) == Linux/aarch64 ]]; then
     expect_killed M5b_already_code_spurious_flush_arm64 \
-        "6-page loop must hit direct-mapped SoftTlbPlane after cold fills" \
-        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact direct_mapped_inline_tlb_hits_across_six_pages_without_thrashing_and_flushes_on_tlbi
+        "cold block on already-tracked CODE2 must NOT spuriously flush populated inline write TLB" \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span -- --exact cold_block_on_already_tracked_code_page_preserves_populated_inline_write_tlb
 fi
 restore
 
