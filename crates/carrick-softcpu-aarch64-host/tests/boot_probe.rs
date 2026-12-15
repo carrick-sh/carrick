@@ -595,6 +595,7 @@ fn translated_memory_loop_walks_each_page_once() {
         cpu.pstate.el = ExceptionLevel::El1;
         cpu.pstate.sp = StackSelect::El1;
         cpu.pc = ProgramCounter(PC);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
         cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
         cpu.named.ttbr0 = SystemValue(LINUX_PAGE_TABLES_BASE);
         cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
@@ -1257,6 +1258,7 @@ fn marking_code_revokes_the_inline_store_loan() {
     cpu.pstate.el = ExceptionLevel::El1;
     cpu.pstate.sp = StackSelect::El1;
     cpu.pc = ProgramCounter(WRITER);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
     cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
     cpu.named.ttbr0 = SystemValue(LINUX_PAGE_TABLES_BASE);
     cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
