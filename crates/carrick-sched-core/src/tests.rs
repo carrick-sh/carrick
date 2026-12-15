@@ -8595,3 +8595,26 @@ fn exit_release_refuses_another_slots_home() {
     assert_eq!(zone.record(record).home(), Some(SLOT));
     assert!(zone.exit_release(SLOT).unwrap().vacates_home());
 }
+
+/// #4125: `queued_on_cpu` is the zone's own count of the threads waiting on
+/// the run queues of the slots bound to one guest CPU, and only those: a
+/// thread queued on another CPU's slot is not that CPU's demand, and an empty
+/// queue counts nothing.
+#[test]
+fn queued_on_cpu_counts_only_the_slots_bound_to_that_cpu() {
+    let zone = zone();
+    enter(&zone, SLOT, 0);
+    enter(&zone, OTHER, 1);
+    assert_eq!(zone.queued_on_cpu(0), 0);
+    assert_eq!(zone.queued_on_cpu(1), 0);
+    let a = park(&zone, 1, 0x1000);
+    let b = park(&zone, 2, 0x2000);
+    // Both slots run a thread, so each wake queues on its waker's own slot.
+    assert_eq!(wake(&zone, 0x1000, 1, Waker::El1 { slot: SLOT }), [a]);
+    assert_eq!(wake(&zone, 0x2000, 1, Waker::El1 { slot: OTHER }), [b]);
+    assert_eq!(zone.slot(SLOT).queued(), 1);
+    assert_eq!(zone.slot(OTHER).queued(), 1);
+    assert_eq!(zone.queued_on_cpu(0), 1, "CPU 0's slot holds one thread");
+    assert_eq!(zone.queued_on_cpu(1), 1, "CPU 1's slot holds one thread");
+    assert_eq!(zone.queued_on_cpu(2), 0, "no slot is bound to CPU 2");
+}
