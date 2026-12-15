@@ -3257,6 +3257,66 @@ fn soft_cpu_runs_dynamic_cpython_through_production_dispatch() {
     );
 }
 
+/// #4151: real CPython 3.12 `_xxinterpchannels` cross-thread send/recv with
+/// `time.sleep` (`clock_gettime(CLOCK_MONOTONIC)` + ring-served
+/// `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, ...)` while the main thread
+/// parks on a futex waiting for the worker). On `origin/main` this hung every
+/// time because Soft A64 zeroed `CNTVCT_EL0` at VM boot.
+#[test]
+#[ignore = "requires CARRICK_A64_PYTHON_ROOT and CARRICK_A64_ELF"]
+fn soft_cpu_runs_cpython_xxinterpchannels_thread_sleep() {
+    let _carrier_lock = lock_soft_carrier_test();
+    let el1_elf = std::fs::read(std::env::var_os("CARRICK_A64_ELF").expect("set CARRICK_A64_ELF"))
+        .expect("read the production EL1 ELF");
+    let root_dir = std::path::PathBuf::from(
+        std::env::var_os("CARRICK_A64_PYTHON_ROOT").expect("set CARRICK_A64_PYTHON_ROOT"),
+    );
+    let python = read_pinned_cpython(&FixtureRoot::new(root_dir.clone()));
+    let script = concat!(
+        "import _xxinterpchannels as ch, threading, time\n",
+        "cid = ch.create()\n",
+        "def worker():\n",
+        "    time.sleep(0.02)\n",
+        "    ch.send(cid, 'ok')\n",
+        "t = threading.Thread(target=worker)\n",
+        "t.start()\n",
+        "t.join()\n",
+        "val = ch.recv(cid)\n",
+        "ch.destroy(cid)\n",
+        "print(val)\n",
+    );
+    let config = carrick_softcpu_aarch64_host::SoftSingleProcessConfig {
+        elf_bytes: &python,
+        executable_path: CPYTHON_EXECUTABLE,
+        argv: vec![
+            CPYTHON_EXECUTABLE.as_bytes().to_vec(),
+            b"-c".to_vec(),
+            script.as_bytes().to_vec(),
+        ],
+        envp: vec![b"HOME=/tmp".to_vec()],
+        rootfs_dir: Some(&root_dir),
+        upper_dir: None,
+        workdir: None,
+        el1_elf_override: Some(&el1_elf),
+        max_syscalls: 8192,
+        stdio: carrick_kernel::dispatch::StdioMode::Captured,
+    };
+    let started = std::time::Instant::now();
+    let run = run_production_soft_root(&config)
+        .expect("CPython _xxinterpchannels thread sleep must complete through production dispatch");
+    let elapsed = started.elapsed();
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(
+        (run.exit_code, run.stdout.as_slice(), run.stderr.as_slice()),
+        (0, b"ok\n".as_slice(), b"".as_slice()),
+        "cpython _xxinterpchannels thread sleep failed after {elapsed:?}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(20),
+        "cpython thread sleep completed too early: {elapsed:?}"
+    );
+}
+
 /// Row witness (#1906): the pip parity row's commands, found the way
 /// `carrick debug soft-run` finds them (`rootfs_command`: the row's `PATH`,
 /// symlinks resolved inside the pinned `CARRICK_A64_PYTHON_ROOT`, and a `#!`

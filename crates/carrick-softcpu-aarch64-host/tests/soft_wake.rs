@@ -610,3 +610,146 @@ fn soft_retained_metadata_waits_out_the_running_vcpu_and_pins_beside_it() {
 fn engine_contended(access: &carrick_softcpu_aarch64_host::SoftRetainedMetadata) -> u64 {
     access.contended_stage2_borrows()
 }
+
+/// Independent host uptime monotonic clock oracle (nanoseconds, matching
+/// `carrick_host::clock::host_clock_uptime_ns` and host `CLOCK_MONOTONIC`
+/// dispatch in `carrick-kernel/src/dispatch/format_time.rs`).
+fn host_uptime_oracle_ns() -> u64 {
+    #[cfg(target_os = "macos")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME_RAW;
+    #[cfg(target_os = "freebsd")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_UPTIME;
+    #[cfg(not(any(target_os = "macos", target_os = "freebsd")))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid writable `timespec` owned by this frame.
+    let rc = unsafe { libc::clock_gettime(CLOCK, &mut ts) };
+    assert_eq!(rc, 0, "host uptime clock_gettime must succeed");
+    (ts.tv_sec as u64).wrapping_mul(1_000_000_000) + ts.tv_nsec as u64
+}
+
+/// #4151: Soft A64's virtual counter (`CNTVCT_EL0`) and `SoftVirtualClock`
+/// must share the host uptime monotonic epoch exposed by forwarded
+/// `clock_gettime(CLOCK_MONOTONIC)` (matching HVF and KVM ARM64's EPOCH
+/// INVARIANT), and bring-up must publish `ZoneTables::realtime_offset()`.
+///
+/// On `origin/main`, `SoftAarch64Vmm::bring_up_with_executor` zeroes
+/// `CNTVCT_EL0` at VM boot (`boot_count = soft_physical_count()`), so a
+/// ring-served `clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, host_now + dt)`
+/// (CPython `time.sleep`) computes `until_virtual_count(deadline) ≈ host_uptime`
+/// (~hours) instead of `dt`, and `zone.realtime_offset()` stays `None`.
+#[test]
+fn soft_bring_up_virtual_counter_matches_host_monotonic_uptime_and_publishes_realtime_offset() {
+    let _carrier_lock = lock_soft_carrier_test();
+    const DELAY: Duration = Duration::from_millis(40);
+    let wait = [
+        mrs(3, CNTVCT_EL0),
+        msr(CNTV_CVAL_EL0, 1),
+        msr(CNTV_CTL_EL0, 2),
+        A64_WFI,
+        mrs(4, CNTVCT_EL0),
+        mrs(5, ICC_IAR1_EL1),
+        A64_TBNZ_X4_B5_BACK3,
+        msr(CNTV_CTL_EL0, XZR),
+        msr(ICC_EOIR1_EL1, 5),
+        A64_HVC_IDLE,
+    ];
+    // Re-encode the spurious-IRQ retry branch targeting X5 (not X4) back 2 insns
+    // (`mrs x4`, `mrs x5`, `tbnz x5, #5, .-8`).
+    const A64_TBNZ_X5_B5_BACK2: u32 = 0x372f_ffc5;
+    let mut program = wait;
+    program[6] = A64_TBNZ_X5_B5_BACK2;
+    let end_pc = el1_idle_entry_va() + 4 * program.len() as u64;
+
+    let mut engine = bring_up_with_idle_wait(&program);
+    let clock = engine.vcpu().virtual_clock();
+
+    // 1. Virtual counter epoch must match host uptime monotonic clock.
+    let before = host_uptime_oracle_ns();
+    let vnow = clock.now().raw();
+    let after = host_uptime_oracle_ns();
+    assert!(
+        vnow >= before && vnow <= after,
+        "SoftVirtualClock::now() ({vnow} ns) must match host uptime monotonic clock [{before}, {after}] ns"
+    );
+
+    // 2. An absolute CLOCK_MONOTONIC deadline built from host clock_gettime
+    //    (CPython `time.sleep` path) must yield ~DELAY remaining, not +host_uptime.
+    let abs_deadline = host_uptime_oracle_ns()
+        .checked_add(u64::try_from(DELAY.as_nanos()).unwrap())
+        .unwrap();
+    let remaining = engine
+        .vcpu()
+        .until_virtual_count(abs_deadline)
+        .expect("host-uptime TIMER_ABSTIME deadline must be in soft counter range");
+    assert!(
+        remaining > Duration::ZERO && remaining <= DELAY + Duration::from_millis(5),
+        "until_virtual_count(host_uptime + {DELAY:?}) returned {remaining:?} (epoch drift!)"
+    );
+
+    // 3. Bring-up must publish the carrier-owned initial realtime offset into
+    //    `ZoneTables` (matching HVF and x86 CPL0).
+    let zone_ptr = engine
+        .backend()
+        .host_ptr(
+            carrick_el1_abi::EL1_ZONE_BASE,
+            core::mem::size_of::<carrick_el1_abi::ZoneTables>(),
+        )
+        .expect("booted soft carrier retains ZoneTables");
+    // SAFETY: `engine` owns the mapped zone and is stopped.
+    let zone = unsafe { &*zone_ptr.cast::<carrick_el1_abi::ZoneTables>() };
+    let realtime_off = zone
+        .realtime_offset()
+        .expect("soft A64 bring-up must publish ZoneTables::realtime_offset()");
+    let wall_now_ns = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("host wall clock after UNIX_EPOCH")
+            .as_nanos(),
+    )
+    .unwrap();
+    let computed_wall_ns = realtime_off.wrapping_add(host_uptime_oracle_ns());
+    let skew_ns = computed_wall_ns.abs_diff(wall_now_ns);
+    assert!(
+        skew_ns < 2_000_000_000,
+        "published ZoneTables::realtime_offset() ({realtime_off}) + uptime differs from wall clock by {skew_ns} ns"
+    );
+
+    // 4. Driving real guest `MRS CNTVCT_EL0` + `WFI` on the host-uptime
+    //    `TIMER_ABSTIME` compare value wakes on the virtual timer PPI in ~DELAY.
+    let started = Instant::now();
+    let cval = host_uptime_oracle_ns()
+        .checked_add(u64::try_from(DELAY.as_nanos()).unwrap())
+        .unwrap();
+    {
+        let vcpu = engine.vcpu_mut();
+        vcpu.set_reg(Reg::X(1), cval).unwrap();
+        vcpu.set_reg(Reg::X(2), 1).unwrap(); // ENABLE, IMASK clear
+        for n in [3, 4, 5] {
+            vcpu.set_reg(Reg::X(n), u64::MAX).unwrap();
+        }
+    }
+    let exits = run_idle_wait(&mut engine, end_pc);
+    let waited = started.elapsed();
+    let vcpu = engine.vcpu_mut();
+    let guest_before = vcpu.get_reg(Reg::X(3)).unwrap();
+    let guest_after = vcpu.get_reg(Reg::X(4)).unwrap();
+    let intid = vcpu.get_reg(Reg::X(5)).unwrap();
+    assert!(
+        guest_before >= before && guest_before <= cval,
+        "guest MRS CNTVCT_EL0 ({guest_before} ns) must match host uptime epoch (before={before}, cval={cval})"
+    );
+    assert_eq!(intid, GIC_VTIMER_INTID, "timer PPI must wake WFI");
+    assert!(
+        guest_after >= cval,
+        "woke at guest CNTVCT_EL0 {guest_after} before cval {cval}"
+    );
+    assert!(
+        waited >= DELAY && waited < Duration::from_secs(5),
+        "WFI on host-uptime TIMER_ABSTIME cval woke after {waited:?} (expected ~{DELAY:?}, exits={exits})"
+    );
+}
