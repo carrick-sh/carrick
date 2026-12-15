@@ -7,7 +7,7 @@ use crate::context::SoftCpuContext;
 use crate::decode::{CflowKind, DecodedInsn, InsnClass, SensitiveOp, classify};
 use crate::mmu::{
     SOFT_TLB_OFFSET_MASK, SOFT_TLB_PAGE_MASK, SOFT_TLB_PAGE_SIZE, SoftAccessKind, SoftMmuMemory,
-    SoftPageFault, is_canonical_va, translate_with_frame,
+    SoftPageFault, is_canonical_va, translate_with_frame_and_shift,
 };
 
 /// Architectural x86_64 instruction maximum length in bytes.
@@ -65,6 +65,7 @@ pub(crate) struct CodePage {
     pub frame: crate::mmu::AuthenticatedGpa,
     pub generation: u64,
     pub host_page: crate::mmu::HostVa,
+    pub leaf_shift: u8,
 }
 
 /// Planned basic block ready for [`crate::emit::emit_block`].
@@ -117,12 +118,14 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
             return Ok(());
         }
     }
-    let (generation, frame, host_page) = loop {
-        let (_, initial_frame) = translate_with_frame(ctx, mem, fetch_va, SoftAccessKind::Execute)
-            .map_err(|fault| BlockFetchFault::PageFault {
-                rip: fault_rip,
-                fault,
-            })?;
+    let (generation, frame, host_page, leaf_shift) = loop {
+        let (_, initial_frame, leaf_shift) =
+            translate_with_frame_and_shift(ctx, mem, fetch_va, SoftAccessKind::Execute).map_err(
+                |fault| BlockFetchFault::PageFault {
+                    rip: fault_rip,
+                    fault,
+                },
+            )?;
         let gen_before = {
             let requester = ctx.requester();
             mem.mark_code_page_for(initial_frame, Some(requester), &mut [])
@@ -141,19 +144,21 @@ fn fetch_code_chunk<M: SoftMmuMemory>(
         if let Some(host_page) = host_page_resolved
             && mem.code_generation(initial_frame) == gen_before
         {
-            break (gen_before, initial_frame, host_page);
+            break (gen_before, initial_frame, host_page, leaf_shift);
         }
     };
     if let Some(existing) = pages.iter_mut().find(|p| p.va.raw() == page_va) {
         existing.generation = generation;
         existing.frame = frame;
         existing.host_page = host_page;
+        existing.leaf_shift = leaf_shift;
     } else {
         pages.push(CodePage {
             va: crate::mmu::GuestVa::new(page_va),
             frame,
             generation,
             host_page,
+            leaf_shift,
         });
     }
     Ok(())

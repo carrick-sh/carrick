@@ -318,13 +318,22 @@ impl ExclusiveMonitor {
     }
 }
 
+/// Architectural `TLBI` operation together with its source register value `Xt`
+/// (Arm ARM D5.10.2: `VA[55:12]` in `[43:0]`, `ASID` in `[63:48]`, `TTL` in
+/// `[47:44]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TlbiNotice {
+    pub operation: TlbiOperation,
+    pub operand: u64,
+}
+
 /// Something the handler's owner must apply or decide; the instruction has
 /// retired unless stated otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
     /// HVC at EL1: Carrick's provider boundary. PC is the next instruction.
     ProviderExit(ProviderExit),
-    Tlbi(TlbiOperation),
+    Tlbi(TlbiNotice),
     Ic(IcOperation),
     /// The physical owner has invalidated the translated frame generation.
     IcFrame(FrameGpa),
@@ -505,8 +514,12 @@ pub fn execute(
             if cpu.pstate.el == ExceptionLevel::El0 || op.op1 != 0 {
                 return undefined(cpu);
             }
+            let xt = operand(cpu, op.rt);
             next(cpu);
-            Outcome::Event(Event::Tlbi(op.operation))
+            Outcome::Event(Event::Tlbi(TlbiNotice {
+                operation: op.operation,
+                operand: xt,
+            }))
         }
         Instruction::CensusGap(Decoded::AddressTranslate { op, xt }) => {
             // C5.3, Table C5-3: only the op1=0 AT aliases are available at EL1.

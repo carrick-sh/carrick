@@ -6,7 +6,7 @@
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
     self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRunMemory, MemoryFault,
-    Outcome,
+    Outcome, TlbiNotice,
 };
 use crate::mmu::{
     self, AccessClass, PermissionMode, Stage1Error, Stage1MemoryType, Stage1Registers,
@@ -21,8 +21,9 @@ use alloc::{sync::Arc, vec::Vec};
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 use carrick_softmmu::block_cache::{
-    BlockCache, BlockCacheL1Stats, ChainGeneration, ChainState, ChainTransition, CodeBytes,
-    CodeFootprint, ResidencyBudget, ResidencyCensus, ResidentBlocks, block_cache_l1_hash,
+    BlockCache, BlockCacheL1Stats, CodeBytes, CodeFootprint, DEFAULT_REGIME_SLOTS,
+    RegimeChainGeneration, RegimeChainState, RegimeChainTransition, ResidencyBudget,
+    ResidencyCensus, ResidentBlocks, SlotMask, block_cache_l1_hash,
 };
 use carrick_softmmu::physical_tlb::PhysicalTlb;
 use carrick_softmmu::slow_path::{
@@ -30,7 +31,7 @@ use carrick_softmmu::slow_path::{
 };
 use carrick_softmmu::{
     ExtentTableId, InlineReadLease, InlineReadTlbStorage, InlineWriteLease, InlineWriteTlbStorage,
-    ReadTlbView, WriteTlbView,
+    ReadTlbView, VaMatch, WriteTlbView,
 };
 use core::fmt;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -350,8 +351,20 @@ pub trait ExecuteBlock {
         false
     }
 
+    /// Select the active pooled translation-regime slot (`0..4`) for subsequent
+    /// [`Self::link_block`] and [`Self::execute_chain`] calls (#4038).
+    fn select_chain_slot(&mut self, _slot: usize) {}
+
+    /// Revoke all links in a single pooled translation-regime slot (`0..4`),
+    /// returning whether at least one link record was removed (#4036, #4038).
+    /// Defaults to [`Self::unlink`]`(None)` for single-slot executors.
+    fn unlink_slot(&mut self, _slot: usize) -> bool {
+        self.unlink(None)
+    }
+
     /// The dispatcher admits links only after checking the current execute
-    /// translation and code generation. All admitted links share one regime.
+    /// translation and code generation. All admitted links share the currently
+    /// selected regime slot.
     /// Returns `true` when a new or updated link record was written.
     fn link_block(&mut self, _resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
         false
@@ -555,6 +568,22 @@ fn absorbed(event: Event) -> bool {
     )
 }
 
+fn fetch_address_with_leaf(
+    cpu: &CpuState,
+    memory: &mut MeasuredMemory<'_, '_, '_>,
+    pc: ProgramCounter,
+) -> Result<(Gpa, u8), Stage1Error> {
+    if !mmu::enabled(cpu) {
+        return Ok((Gpa::new(pc.0), 12));
+    }
+    memory.translate_stage1_with_leaf(
+        cpu,
+        GuestVa::new(pc.0),
+        LeafAccess::Execute,
+        AccessClass::Ordinary,
+    )
+}
+
 fn fetch_address(
     cpu: &CpuState,
     memory: &mut impl GuestMemory,
@@ -745,7 +774,8 @@ fn classify_memory_exit(
         if !memory.retain_stage1 {
             return MemoryExitCause::InlineNoTlb;
         }
-        let bank = &memory.inline_banks[usize::from(el == ExceptionLevel::El1)];
+        let bank =
+            &memory.inline_banks[memory.active_inline_slot][usize::from(el == ExceptionLevel::El1)];
         if is_store {
             if monitor.is_open() {
                 return MemoryExitCause::InlineWriteMonitorOpen;
@@ -867,20 +897,88 @@ impl InlineBankLease<'_, '_> {
         *self.read_flushed_by_code_page = false;
         *self.write_flushed_by_code_page = false;
     }
+
+    fn evict_va(&mut self, va: GuestVa) {
+        let _ = self.read.evict_va(va, VaMatch::Low56);
+        let _ = self.write.evict_va(va, VaMatch::Low56);
+    }
 }
 
-type A64ChainIdentity = (ExtentTableId, Stage1Registers, bool);
-type A64ChainGeneration = ChainGeneration<A64ChainIdentity, BlockLimits>;
-type A64ChainState = ChainState<A64ChainIdentity, BlockLimits>;
+const A64_REGIME_SLOTS: usize = DEFAULT_REGIME_SLOTS;
+
+type A64ChainDomain = (Option<ExtentTableId>, bool);
+type A64ChainGeneration = RegimeChainGeneration<A64ChainDomain, Stage1Registers, BlockLimits>;
+type A64ChainState =
+    RegimeChainState<A64ChainDomain, Stage1Registers, BlockLimits, A64_REGIME_SLOTS>;
+
+fn unlink_executor_slots<X: ExecuteBlock>(
+    executor: &mut X,
+    mask: SlotMask<A64_REGIME_SLOTS>,
+) -> bool {
+    let mut removed = false;
+    for slot in mask.iter() {
+        removed |= executor.unlink_slot(slot);
+    }
+    removed
+}
+
+enum TlbiScope {
+    /// Single VA + ASID (`VAE1*`, `VALE1*`).
+    VaAsid {
+        va: GuestVa,
+        asid: u16,
+        broadcast: bool,
+    },
+    /// Single VA across all ASIDs (`VAAE1*`, `VAALE1*`).
+    VaAllAsid { va: GuestVa, broadcast: bool },
+    /// All non-global entries matching ASID (`ASIDE1*`).
+    Asid { asid: u16, broadcast: bool },
+    /// Global / whole-TLB invalidation (`VMALLE1*`, `ALLE1*`, etc.).
+    Global,
+}
+
+fn classify_tlbi(notice: TlbiNotice, tcr: u64) -> TlbiScope {
+    use crate::TlbiOperation as Op;
+    match notice.operation {
+        Op::Vae1 | Op::Vale1 => TlbiScope::VaAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: false,
+        },
+        Op::Vae1is | Op::Vae1os | Op::Vale1is | Op::Vale1os => TlbiScope::VaAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: true,
+        },
+        Op::Vaae1 | Op::Vaale1 => TlbiScope::VaAllAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            broadcast: false,
+        },
+        Op::Vaae1is | Op::Vaae1os | Op::Vaale1is | Op::Vaale1os => TlbiScope::VaAllAsid {
+            va: mmu::decode_tlbi_va(notice.operand),
+            broadcast: true,
+        },
+        Op::Aside1 => TlbiScope::Asid {
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: false,
+        },
+        Op::Aside1is | Op::Aside1os => TlbiScope::Asid {
+            asid: mmu::decode_tlbi_asid(notice.operand, tcr),
+            broadcast: true,
+        },
+        _ => TlbiScope::Global,
+    }
+}
 
 struct DispatchState<C> {
     context: Option<CacheContext>,
     blocks: BlockCache<BlockKey, Arc<ResidentBlock<C>>>,
     memory_exits: MemoryExitCensus,
-    tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType>,
+    tlb: PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
     tlb_epoch: Option<(ExtentTableId, u64)>,
-    /// Shared chain-lifecycle state machine (`carrick-softmmu`) governing
-    /// persistent `TargetTable` links across quanta and clean provider exits.
+    /// Shared multi-regime chain-lifecycle state machine (`carrick-softmmu`)
+    /// governing persistent `TargetTable` links across ASIDs, quanta, and
+    /// narrow `TLBI` maintenance (#4036, #4038).
     chain_state: A64ChainState,
 }
 
@@ -1137,10 +1235,10 @@ pub enum InlineSessionStep<'run, R> {
 /// }
 /// ```
 pub struct InlineRunSession<'c, 'a, 'run, C> {
-    // Declared before `memory` so both EL0/EL1 RAII inline TLB leases drop and
-    // flush every borrowed host pointer before the rank-2 run view is released
-    // (including on unwind).
-    inline_banks: [InlineBankLease<'c, 'run>; 2],
+    // Declared before `memory` so all pooled EL0/EL1 RAII inline TLB leases
+    // drop and flush every borrowed host pointer before the rank-2 run view is
+    // released (including on unwind).
+    inline_banks: [[InlineBankLease<'c, 'run>; 2]; A64_REGIME_SLOTS],
     state: &'c mut DispatchState<C>,
     memory: &'a mut (dyn InlineRunMemory<'run> + 'a),
     tried_mark_frame: Option<FrameGpa>,
@@ -1208,9 +1306,9 @@ pub struct InlineRunSession<'c, 'a, 'run, C> {
 /// ```
 pub struct DispatchCache<C> {
     state: DispatchState<C>,
-    /// Separate `EL0` (`[0]`) and `EL1` (`[1]`) direct-mapped inline RAM banks
-    /// so `SVC`/`ERET` transitions keep both privilege levels' hot pages resident.
-    inline_banks: [InlineBankStorage; 2],
+    /// Pooled `[regime_slot][el1]` direct-mapped inline RAM banks so up to 4
+    /// active ASIDs × EL0/EL1 (`SVC`/`ERET`) keep their hot pages resident.
+    inline_banks: [[InlineBankStorage; 2]; A64_REGIME_SLOTS],
 }
 
 impl<C> Default for DispatchCache<C> {
@@ -1228,9 +1326,11 @@ impl<C> DispatchCache<C> {
                 memory_exits: MemoryExitCensus::with_sites(),
                 tlb: PhysicalTlb::default(),
                 tlb_epoch: None,
-                chain_state: ChainState::Unbound,
+                chain_state: RegimeChainState::new(VaMatch::Low56),
             },
-            inline_banks: [InlineBankStorage::new(), InlineBankStorage::new()],
+            inline_banks: core::array::from_fn(|_| {
+                [InlineBankStorage::new(), InlineBankStorage::new()]
+            }),
         }
     }
 
@@ -1256,18 +1356,24 @@ impl<C> DispatchCache<C> {
     /// entries (must always hold outside an active run).
     #[must_use]
     pub fn inline_read_is_empty(&self) -> bool {
-        self.inline_banks.iter().all(|bank| bank.read.is_empty())
+        self.inline_banks
+            .iter()
+            .flatten()
+            .all(|bank| bank.read.is_empty())
     }
 
     /// Whether all write-side inline TLB storage banks hold zero borrowed
     /// entries (must always hold outside an active run).
     #[must_use]
     pub fn inline_write_is_empty(&self) -> bool {
-        self.inline_banks.iter().all(|bank| bank.write.is_empty())
+        self.inline_banks
+            .iter()
+            .flatten()
+            .all(|bank| bank.write.is_empty())
     }
 
-    /// Enter a rank-2 inline-memory session over `memory`, keeping EL0/EL1
-    /// inline TLB leases alive across repeated
+    /// Enter a rank-2 inline-memory session over `memory`, keeping pooled
+    /// EL0/EL1 inline TLB leases alive across repeated
     /// [`InlineRunSession::run_controlled`] quanta while automatically dropping
     /// and flushing all inline leases before invoking
     /// `GuestMemory::mark_code_page` on [`InlineSessionStep::MarkCodePage`].
@@ -1287,16 +1393,30 @@ impl<C> DispatchCache<C> {
         }
 
         let mut tried_mark_frame: Option<FrameGpa> = None;
-        let mut read_code_reload = [false; 2];
-        let mut write_code_reload = [false; 2];
+        let mut read_code_reload = [[false; 2]; A64_REGIME_SLOTS];
+        let mut write_code_reload = [[false; 2]; A64_REGIME_SLOTS];
         loop {
             let state = &mut self.state;
-            let [el0_storage, el1_storage] = &mut self.inline_banks;
+            let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut self.inline_banks;
             let (step, next_read_reload, next_write_reload) = memory.enter_inline_run(|run_mem| {
                 let mut session = InlineRunSession {
                     inline_banks: [
-                        el0_storage.lease(read_code_reload[0], write_code_reload[0]),
-                        el1_storage.lease(read_code_reload[1], write_code_reload[1]),
+                        [
+                            s0_0.lease(read_code_reload[0][0], write_code_reload[0][0]),
+                            s0_1.lease(read_code_reload[0][1], write_code_reload[0][1]),
+                        ],
+                        [
+                            s1_0.lease(read_code_reload[1][0], write_code_reload[1][0]),
+                            s1_1.lease(read_code_reload[1][1], write_code_reload[1][1]),
+                        ],
+                        [
+                            s2_0.lease(read_code_reload[2][0], write_code_reload[2][0]),
+                            s2_1.lease(read_code_reload[2][1], write_code_reload[2][1]),
+                        ],
+                        [
+                            s3_0.lease(read_code_reload[3][0], write_code_reload[3][0]),
+                            s3_1.lease(read_code_reload[3][1], write_code_reload[3][1]),
+                        ],
                     ],
                     state,
                     memory: run_mem,
@@ -1308,29 +1428,33 @@ impl<C> DispatchCache<C> {
                         ResolvedStep::MarkCodePage(request.frame)
                     }
                 };
-                let r_occ = [
-                    !session.inline_banks[0].read.is_empty()
-                        || *session.inline_banks[0].read_flushed_by_code_page,
-                    !session.inline_banks[1].read.is_empty()
-                        || *session.inline_banks[1].read_flushed_by_code_page,
-                ];
-                let w_occ = [
-                    !session.inline_banks[0].write.is_empty()
-                        || *session.inline_banks[0].write_flushed_by_code_page,
-                    !session.inline_banks[1].write.is_empty()
-                        || *session.inline_banks[1].write_flushed_by_code_page,
-                ];
+                let r_occ = core::array::from_fn(|slot| {
+                    [
+                        !session.inline_banks[slot][0].read.is_empty()
+                            || *session.inline_banks[slot][0].read_flushed_by_code_page,
+                        !session.inline_banks[slot][1].read.is_empty()
+                            || *session.inline_banks[slot][1].read_flushed_by_code_page,
+                    ]
+                });
+                let w_occ = core::array::from_fn(|slot| {
+                    [
+                        !session.inline_banks[slot][0].write.is_empty()
+                            || *session.inline_banks[slot][0].write_flushed_by_code_page,
+                        !session.inline_banks[slot][1].write.is_empty()
+                            || *session.inline_banks[slot][1].write_flushed_by_code_page,
+                    ]
+                });
                 drop(session);
                 (step, r_occ, w_occ)
             });
             match step {
                 ResolvedStep::Done(value) => return value,
                 ResolvedStep::MarkCodePage(frame) => {
-                    // All EL0/EL1 read and write inline TLB leases dropped and
-                    // flushed when `enter_inline_run` returned; `memory` is
-                    // mutably owned again. Always record `tried_mark_frame` so
-                    // a provider whose `code_generation` stays `None` cannot
-                    // livelock.
+                    // All pooled EL0/EL1 read and write inline TLB leases
+                    // dropped and flushed when `enter_inline_run` returned;
+                    // `memory` is mutably owned again. Always record
+                    // `tried_mark_frame` so a provider whose `code_generation`
+                    // stays `None` cannot livelock.
                     let _ = memory.mark_code_page(frame);
                     tried_mark_frame = Some(frame);
                     read_code_reload = next_read_reload;
@@ -1348,19 +1472,23 @@ impl<C> DispatchCache<C> {
         self.state.tlb.invalidate();
         self.state.tlb_epoch = None;
         self.state.chain_state.reset();
-        for bank in &mut self.inline_banks {
+        for bank in self.inline_banks.iter_mut().flatten() {
             bank.flush();
         }
     }
 }
 
 struct MeasuredMemory<'a, 'b, 'run> {
-    inline_banks: &'a mut [InlineBankLease<'b, 'run>; 2],
+    inline_banks: &'a mut [[InlineBankLease<'b, 'run>; 2]; A64_REGIME_SLOTS],
+    inline_stage1: [Option<Stage1Registers>; A64_REGIME_SLOTS],
+    inline_lru: [u64; A64_REGIME_SLOTS],
+    inline_lru_clock: u64,
+    active_inline_slot: usize,
     inner: &'a mut (dyn InlineRunMemory<'run> + 'a),
     walks: u64,
     retain_stage1: bool,
     inline_memory: bool,
-    tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType>,
+    tlb: &'a mut PhysicalTlb<Stage1Registers, PermissionMode, Stage1MemoryType, A64_REGIME_SLOTS>,
     code_writes: Option<Vec<FrameGpa>>,
     code_write_failed: bool,
 }
@@ -1378,26 +1506,84 @@ impl MeasuredMemory<'_, '_, '_> {
         )
     }
 
-    fn sync_inline_regime(&mut self, cpu: &CpuState) -> usize {
-        let idx = Self::bank_index(cpu);
+    fn next_inline_lru(&mut self) -> u64 {
+        self.inline_lru_clock = self.inline_lru_clock.wrapping_add(1);
+        self.inline_lru_clock
+    }
+
+    fn select_inline_slot(&mut self, regs: Stage1Registers) -> usize {
+        if self.inline_stage1[self.active_inline_slot] == Some(regs) {
+            self.inline_lru[self.active_inline_slot] = self.next_inline_lru();
+            return self.active_inline_slot;
+        }
+        if let Some(found) = self
+            .inline_stage1
+            .iter()
+            .position(|slot| *slot == Some(regs))
+        {
+            self.inline_lru[found] = self.next_inline_lru();
+            self.active_inline_slot = found;
+            return found;
+        }
+        let chosen = if let Some(free) = self.inline_stage1.iter().position(Option::is_none) {
+            free
+        } else {
+            let lru = self
+                .inline_lru
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &tick)| tick)
+                .map_or(0, |(idx, _)| idx);
+            self.inline_banks[lru][0].flush();
+            self.inline_banks[lru][1].flush();
+            lru
+        };
+        self.inline_stage1[chosen] = Some(regs);
+        self.inline_lru[chosen] = self.next_inline_lru();
+        self.active_inline_slot = chosen;
+        chosen
+    }
+
+    fn sync_inline_regime(&mut self, cpu: &CpuState) -> (usize, usize) {
         let key = Self::regime_key(cpu);
-        let bank = &mut self.inline_banks[idx];
+        let slot = self.select_inline_slot(key.0);
+        let el_idx = Self::bank_index(cpu);
+        let bank = &mut self.inline_banks[slot][el_idx];
         if *bank.regime != Some(key) {
             // Preserve `*bank.{read,write}_flushed_by_code_page` on initial
             // empty-bank entry (`bank.regime.is_none()`) so cross-bank
             // `MarkCodePage` reloads classify accurately; flush on any real
-            // regime switch (`Some(prev) != Some(key)`).
+            // permission-mode switch (`Some(prev) != Some(key)`).
             if bank.regime.is_some() {
                 bank.flush();
             }
             *bank.regime = Some(key);
         }
-        idx
+        (slot, el_idx)
     }
 
     fn flush_inline(&mut self) {
-        for bank in self.inline_banks.iter_mut() {
-            bank.flush_keeping_regime();
+        for slot_banks in self.inline_banks.iter_mut() {
+            for bank in slot_banks.iter_mut() {
+                bank.flush_keeping_regime();
+            }
+        }
+    }
+
+    fn evict_inline_va(&mut self, va: GuestVa) {
+        for slot_banks in self.inline_banks.iter_mut() {
+            for bank in slot_banks.iter_mut() {
+                bank.evict_va(va);
+            }
+        }
+    }
+
+    fn flush_inline_asid(&mut self, asid: u16) {
+        for (slot, regs) in self.inline_stage1.iter().enumerate() {
+            if regs.is_some_and(|r| r.asid() == asid) {
+                self.inline_banks[slot][0].flush_keeping_regime();
+                self.inline_banks[slot][1].flush_keeping_regime();
+            }
         }
     }
 
@@ -1410,12 +1596,95 @@ impl MeasuredMemory<'_, '_, '_> {
         if !self.inline_memory || !mmu::enabled(cpu) {
             return BlockMemory::empty();
         }
-        let idx = self.sync_inline_regime(cpu);
-        let bank = &self.inline_banks[idx];
+        let (slot, idx) = self.sync_inline_regime(cpu);
+        let bank = &self.inline_banks[slot][idx];
         BlockMemory::new(
             Some(bank.read.view()),
             (allow_write && !monitor.is_open()).then(|| bank.write.view()),
         )
+    }
+
+    fn translate_stage1_with_leaf_and_type(
+        &mut self,
+        cpu: &CpuState,
+        va: GuestVa,
+        access: LeafAccess,
+        class: AccessClass,
+    ) -> Result<(Gpa, Stage1MemoryType, u8), Stage1Error> {
+        let mode = PermissionMode::for_access(cpu, access, class);
+        let (pa, mem_type, leaf_shift) = if self.retain_stage1 {
+            if let Some((pa, mem_type, shift)) =
+                self.tlb
+                    .probe_with_leaf(Stage1Registers::for_cpu(cpu), va, access, mode)
+            {
+                (pa, mem_type, shift)
+            } else {
+                let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
+                let pa = Gpa::from_frame_gpa(leaf.output());
+                let mem_type = Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index());
+                let shift = mmu::leaf_shift(leaf.level());
+                let _ = self.tlb.fill_with_leaf(
+                    va,
+                    access,
+                    mode,
+                    pa,
+                    mem_type,
+                    shift,
+                    leaf.global(),
+                );
+                (pa, mem_type, shift)
+            }
+        } else {
+            let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
+            (
+                Gpa::from_frame_gpa(leaf.output()),
+                Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
+                mmu::leaf_shift(leaf.level()),
+            )
+        };
+        // Normal-only invariant: Device pages (`MAIR` `attr & 0xf0 == 0`) NEVER
+        // enter `SoftTlbPlane`, so every Device access (including unaligned
+        // loads/stores and `DC ZVA`) takes `handler.rs` and enforces Alignment.
+        if self.inline_memory && class == AccessClass::Ordinary && mem_type.is_normal() {
+            let (slot, idx) = self.sync_inline_regime(cpu);
+            let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
+            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));
+            match access {
+                LeafAccess::Read => {
+                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, false)
+                        && self.inline_banks[slot][idx]
+                            .read
+                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift)
+                            .is_some()
+                    {
+                        *self.inline_banks[slot][idx].read_flushed_by_code_page = false;
+                    }
+                }
+                LeafAccess::Write => {
+                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, true)
+                        && self.inline_banks[slot][idx]
+                            .write
+                            .install_pinned_with_leaf_shift(va_page, page, leaf_shift)
+                            .is_some()
+                    {
+                        *self.inline_banks[slot][idx].write_flushed_by_code_page = false;
+                    }
+                }
+                LeafAccess::Execute => {}
+            }
+        }
+        Ok((pa, mem_type, leaf_shift))
+    }
+
+    fn translate_stage1_with_leaf(
+        &mut self,
+        cpu: &CpuState,
+        va: GuestVa,
+        access: LeafAccess,
+        class: AccessClass,
+    ) -> Result<(Gpa, u8), Stage1Error> {
+        self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
+            .map(|(pa, _, shift)| (pa, shift))
     }
 }
 
@@ -1466,59 +1735,8 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         access: LeafAccess,
         class: AccessClass,
     ) -> Result<(Gpa, Stage1MemoryType), Stage1Error> {
-        let mode = PermissionMode::for_access(cpu, access, class);
-        let (pa, mem_type) = if self.retain_stage1 {
-            if let Some(hit) =
-                self.tlb
-                    .probe_with_attr(Stage1Registers::for_cpu(cpu), va, access, mode)
-            {
-                hit
-            } else {
-                let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
-                let pa = Gpa::from_frame_gpa(leaf.output());
-                let mem_type = Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index());
-                self.tlb.fill_with_attr(va, access, mode, pa, mem_type);
-                (pa, mem_type)
-            }
-        } else {
-            let leaf = mmu::walk(cpu, self, va.raw(), access, class)?;
-            (
-                Gpa::from_frame_gpa(leaf.output()),
-                Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
-            )
-        };
-        // Normal-only invariant: Device pages (`MAIR` `attr & 0xf0 == 0`) NEVER
-        // enter `SoftTlbPlane`, so every Device access (including unaligned
-        // loads/stores and `DC ZVA`) takes `handler.rs` and enforces Alignment.
-        if self.inline_memory && class == AccessClass::Ordinary && mem_type.is_normal() {
-            let idx = self.sync_inline_regime(cpu);
-            let va_page = GuestVa::new(va.raw() & !(CODE_PAGE_BYTES - 1));
-            let frame = FrameGpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1));
-            match access {
-                LeafAccess::Read => {
-                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, false)
-                        && self.inline_banks[idx]
-                            .read
-                            .install_pinned_4k(va_page, page)
-                            .is_some()
-                    {
-                        *self.inline_banks[idx].read_flushed_by_code_page = false;
-                    }
-                }
-                LeafAccess::Write => {
-                    if let Some(page) = self.inner.inline_ram_page_for_run(frame, true)
-                        && self.inline_banks[idx]
-                            .write
-                            .install_pinned_4k(va_page, page)
-                            .is_some()
-                    {
-                        *self.inline_banks[idx].write_flushed_by_code_page = false;
-                    }
-                }
-                LeafAccess::Execute => {}
-            }
-        }
-        Ok((pa, mem_type))
+        self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
+            .map(|(pa, mem_type, _)| (pa, mem_type))
     }
 
     fn record_stage1_walk(&mut self) {
@@ -1691,7 +1909,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             self.state.blocks.clear();
             self.state.tlb.invalidate();
             self.state.tlb_epoch = None;
-            for bank in self.inline_banks.iter_mut() {
+            for bank in self.inline_banks.iter_mut().flatten() {
                 bank.flush();
             }
             if chaining && executor.unlink(None) {
@@ -1712,7 +1930,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             let expected_epoch = persist_domain.map(|d| (d, entry_tlb_gen));
             if self.state.tlb_epoch != expected_epoch {
                 self.state.tlb.invalidate();
-                for bank in self.inline_banks.iter_mut() {
+                for bank in self.inline_banks.iter_mut().flatten() {
                     bank.flush();
                 }
                 self.state.tlb_epoch = expected_epoch;
@@ -1720,7 +1938,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
         } else if !resuming_mark_code {
             self.state.tlb.invalidate();
             self.state.tlb_epoch = None;
-            for bank in self.inline_banks.iter_mut() {
+            for bank in self.inline_banks.iter_mut().flatten() {
                 bank.flush();
             }
             if chaining && executor.unlink(None) {
@@ -1729,12 +1947,15 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             self.state.chain_state.reset();
         }
 
-        let mut local_chain_regime: Option<Stage1Registers> = None;
         let initial_undefined = cpu.undefined_el0_deliveries;
         let tried_mark_frame = self.tried_mark_frame;
 
         let mut measured = MeasuredMemory {
             inline_banks: &mut self.inline_banks,
+            inline_stage1: [None; A64_REGIME_SLOTS],
+            inline_lru: [0; A64_REGIME_SLOTS],
+            inline_lru_clock: 0,
+            active_inline_slot: 0,
             inner: self.memory,
             walks: 0,
             retain_stage1,
@@ -1798,8 +2019,8 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             // D5.8: an instruction abort on the block's first word is taken at
             // that PC; later words that fault end the block before them, and
             // fault as the first word of the next block.
-            let pa = match fetch_address(cpu, memory, cpu.pc) {
-                Ok(pa) => pa,
+            let (pa, fetch_leaf_shift) = match fetch_address_with_leaf(cpu, memory, cpu.pc) {
+                Ok(found) => found,
                 Err(Stage1Error::Abort(fault)) => match mmu::fault_exception(fault) {
                     Some(exception) => {
                         // A taken abort spends one budget step, so a vector that
@@ -1816,42 +2037,50 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 Err(_) => break RunStep::Done(Stop::Fetch(VirtualAddress(cpu.pc.0))),
             };
             let key = BlockKey::for_cpu(cpu);
+            let mut active_handle = None;
             if chaining {
-                if let Some(domain) = persist_domain
-                    && can_persist
-                {
+                let (domain, enabled, cur_code_epoch, cur_tlb_gen) = if can_persist {
                     let cur_code_epoch = memory.inner.code_epoch();
                     let cur_tlb_gen = memory.inner.tlb_generation();
-                    let generation = A64ChainGeneration {
-                        identity: (domain, key.registers, inline_memory),
-                        code_epoch: cur_code_epoch,
-                        tlb_generation: cur_tlb_gen,
-                        limits,
-                    };
-                    match chain_state.reconcile(cur_tlb_gen != 0, generation) {
-                        ChainTransition::Keep => {}
-                        ChainTransition::Bind => {
+                    ((persist_domain, inline_memory), cur_tlb_gen != 0, cur_code_epoch, cur_tlb_gen)
+                } else {
+                    ((None, inline_memory), true, 1, 1)
+                };
+                let was_empty = chain_state.occupied_count() == 0;
+                let generation = A64ChainGeneration {
+                    domain,
+                    regime: key.registers,
+                    code_epoch: cur_code_epoch,
+                    tlb_generation: cur_tlb_gen,
+                    limits,
+                };
+                match chain_state.reconcile(enabled, generation) {
+                    RegimeChainTransition::Active {
+                        handle,
+                        unlink,
+                        cause,
+                        reused_existing,
+                    } => {
+                        if !unlink.is_empty() && unlink_executor_slots(executor, unlink) {
+                            work.chain.record_link_drop(cause);
+                        } else if was_empty && !reused_existing {
                             // Fresh binding on this DispatchCache: clear any stale
                             // entries if the executor was previously used elsewhere.
                             let _ = executor.unlink(None);
                         }
-                        ChainTransition::DropAll(cause) => {
-                            if executor.unlink(None) {
-                                work.chain.record_link_drop(cause);
-                            }
-                        }
-                        ChainTransition::Disabled => {
-                            if executor.unlink(None) {
-                                work.chain.record_link_drop(Some(LinkDropCause::Off));
-                            }
+                        executor.select_chain_slot(handle.slot_index());
+                        active_handle = Some(handle);
+                    }
+                    RegimeChainTransition::DisabledDrop { unlink, cause } => {
+                        if unlink_executor_slots(executor, unlink) {
+                            work.chain.record_link_drop(Some(cause));
                         }
                     }
-                } else if local_chain_regime
-                    .replace(key.registers)
-                    .is_some_and(|previous| previous != key.registers)
-                    && executor.unlink(None)
-                {
-                    work.chain.record_link_drop(Some(LinkDropCause::Identity));
+                    RegimeChainTransition::Disabled => {
+                        if executor.unlink(None) {
+                            work.chain.record_link_drop(Some(LinkDropCause::Off));
+                        }
+                    }
                 }
             }
             let frame = Gpa::new(pa.raw() & !(CODE_PAGE_BYTES - 1)).to_frame_gpa();
@@ -1941,7 +2170,11 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     }
                 };
             if chaining
+                && let Some(handle) = active_handle
                 && let Some(resident) = resident
+                && chain_state
+                    .record_exec_page(handle, GuestVa::new(cpu.pc.0), fetch_leaf_shift)
+                    .is_ok()
                 && executor.link_block(resident)
             {
                 work.chain.record_link_written();
@@ -2048,6 +2281,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                         record_memory_exit(memory_exits, cpu.pstate.el, &i, cause);
                     }
                     cpu.pc = i.pc();
+                    let prev_code_epoch = memory.inner.code_epoch();
                     let outcome = handler::execute(cpu, monitor, memory, &i);
                     if let Some(frames) = &mut memory.code_writes {
                         let mut unlinked = false;
@@ -2059,10 +2293,13 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                         }
                         if core::mem::take(&mut memory.code_write_failed) && executor.unlink(None) {
                             work.chain.record_link_drop(Some(LinkDropCause::Code));
-                            unlinked = true;
+                            let _ = chain_state.invalidate_all();
+                            unlinked = false;
                         }
                         if unlinked {
-                            chain_state.advance_code_epoch(memory.inner.code_epoch());
+                            let new_code_epoch = memory.inner.code_epoch();
+                            let _ = chain_state
+                                .advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
                         }
                     }
                     match outcome {
@@ -2082,34 +2319,177 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                                 Event::Ic(_) => {
                                     work.code_flushes += 1;
                                     cache.clear();
+                                    let _ = chain_state.invalidate_all();
                                     if chaining && executor.unlink(None) {
                                         work.chain.record_link_drop(Some(LinkDropCause::Code));
                                     }
-                                    chain_state.advance_code_epoch(memory.inner.code_epoch());
                                 }
                                 Event::IcFrame(frame) if chaining => {
                                     if executor.unlink(Some(frame)) {
                                         work.chain.record_link_drop(Some(LinkDropCause::Code));
                                     }
-                                    chain_state.advance_code_epoch(memory.inner.code_epoch());
+                                    let new_code_epoch = memory.inner.code_epoch();
+                                    let _ = chain_state
+                                        .advance_code_epoch_checked(prev_code_epoch, new_code_epoch);
                                 }
-                                Event::Tlbi(_) => {
+                                Event::Tlbi(notice) => {
                                     work.tlb_invalidations += 1;
-                                    memory.inner.record_tlbi();
-                                    let new_tlb_gen = memory.inner.tlb_generation();
-                                    if chaining {
-                                        if executor.unlink(None) {
-                                            work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                                    match classify_tlbi(notice, cpu.el1.tcr.0) {
+                                        TlbiScope::VaAsid {
+                                            va,
+                                            asid,
+                                            broadcast,
+                                        } => {
+                                            let _ = memory.tlb.evict_va(va, VaMatch::Low56, |r| {
+                                                r.asid() == asid
+                                            });
+                                            memory.evict_inline_va(va);
+                                            if chaining {
+                                                // Invalidate EVERY pooled regime whose executable
+                                                // tracker covers `va` (covering both ASID-local and
+                                                // global `nG=0` code pages; 0 drops on data pages).
+                                                let mask = chain_state.invalidate_va(va, |_| true);
+                                                if unlink_executor_slots(executor, mask) {
+                                                    work.chain
+                                                        .record_link_drop(Some(LinkDropCause::Tlb));
+                                                }
+                                            }
+                                            if broadcast {
+                                                let prev_tlb_gen = memory.inner.tlb_generation();
+                                                memory.inner.record_tlbi();
+                                                let new_tlb_gen = memory.inner.tlb_generation();
+                                                let sole_bump = prev_tlb_gen != 0
+                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
+                                                if sole_bump {
+                                                    let _ = chain_state
+                                                        .advance_tlb_generation_checked(
+                                                            prev_tlb_gen,
+                                                            new_tlb_gen,
+                                                        );
+                                                    *tlb_epoch = persist_domain
+                                                        .map(|d| (d, new_tlb_gen));
+                                                } else {
+                                                    // Concurrent sibling TLBI or exhaustion: fail closed.
+                                                    memory.tlb.invalidate();
+                                                    memory.flush_inline();
+                                                    let mask = chain_state.invalidate_all();
+                                                    if chaining
+                                                        && unlink_executor_slots(executor, mask)
+                                                    {
+                                                        work.chain.record_link_drop(Some(
+                                                            LinkDropCause::Tlb,
+                                                        ));
+                                                    }
+                                                    *tlb_epoch = persist_domain.and_then(|d| {
+                                                        (new_tlb_gen != 0)
+                                                            .then_some((d, new_tlb_gen))
+                                                    });
+                                                }
+                                            }
                                         }
-                                        chain_state.advance_tlb_generation(new_tlb_gen);
+                                        TlbiScope::VaAllAsid { va, broadcast } => {
+                                            let _ =
+                                                memory.tlb.evict_va(va, VaMatch::Low56, |_| true);
+                                            memory.evict_inline_va(va);
+                                            if chaining {
+                                                let mask = chain_state.invalidate_va(va, |_| true);
+                                                if unlink_executor_slots(executor, mask) {
+                                                    work.chain
+                                                        .record_link_drop(Some(LinkDropCause::Tlb));
+                                                }
+                                            }
+                                            if broadcast {
+                                                let prev_tlb_gen = memory.inner.tlb_generation();
+                                                memory.inner.record_tlbi();
+                                                let new_tlb_gen = memory.inner.tlb_generation();
+                                                let sole_bump = prev_tlb_gen != 0
+                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
+                                                if sole_bump {
+                                                    let _ = chain_state
+                                                        .advance_tlb_generation_checked(
+                                                            prev_tlb_gen,
+                                                            new_tlb_gen,
+                                                        );
+                                                    *tlb_epoch = persist_domain
+                                                        .map(|d| (d, new_tlb_gen));
+                                                } else {
+                                                    memory.tlb.invalidate();
+                                                    memory.flush_inline();
+                                                    let mask = chain_state.invalidate_all();
+                                                    if chaining
+                                                        && unlink_executor_slots(executor, mask)
+                                                    {
+                                                        work.chain.record_link_drop(Some(
+                                                            LinkDropCause::Tlb,
+                                                        ));
+                                                    }
+                                                    *tlb_epoch = persist_domain.and_then(|d| {
+                                                        (new_tlb_gen != 0)
+                                                            .then_some((d, new_tlb_gen))
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        TlbiScope::Asid { asid, broadcast } => {
+                                            let _ = memory
+                                                .tlb
+                                                .evict_non_global_where(|r| r.asid() == asid);
+                                            memory.flush_inline_asid(asid);
+                                            if chaining {
+                                                let mask = chain_state
+                                                    .invalidate_where(|r| r.asid() == asid);
+                                                if unlink_executor_slots(executor, mask) {
+                                                    work.chain
+                                                        .record_link_drop(Some(LinkDropCause::Tlb));
+                                                }
+                                            }
+                                            if broadcast {
+                                                let prev_tlb_gen = memory.inner.tlb_generation();
+                                                memory.inner.record_tlbi();
+                                                let new_tlb_gen = memory.inner.tlb_generation();
+                                                let sole_bump = prev_tlb_gen != 0
+                                                    && new_tlb_gen == prev_tlb_gen.wrapping_add(1);
+                                                if sole_bump {
+                                                    let _ = chain_state
+                                                        .advance_tlb_generation_checked(
+                                                            prev_tlb_gen,
+                                                            new_tlb_gen,
+                                                        );
+                                                    *tlb_epoch = persist_domain
+                                                        .map(|d| (d, new_tlb_gen));
+                                                } else {
+                                                    memory.tlb.invalidate();
+                                                    memory.flush_inline();
+                                                    let mask = chain_state.invalidate_all();
+                                                    if chaining
+                                                        && unlink_executor_slots(executor, mask)
+                                                    {
+                                                        work.chain.record_link_drop(Some(
+                                                            LinkDropCause::Tlb,
+                                                        ));
+                                                    }
+                                                    *tlb_epoch = persist_domain.and_then(|d| {
+                                                        (new_tlb_gen != 0)
+                                                            .then_some((d, new_tlb_gen))
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        TlbiScope::Global => {
+                                            memory.inner.record_tlbi();
+                                            let new_tlb_gen = memory.inner.tlb_generation();
+                                            let _ = chain_state.invalidate_all();
+                                            if chaining && executor.unlink(None) {
+                                                work.chain
+                                                    .record_link_drop(Some(LinkDropCause::Tlb));
+                                            }
+                                            memory.tlb.invalidate();
+                                            memory.flush_inline();
+                                            *tlb_epoch = persist_domain.and_then(|d| {
+                                                (new_tlb_gen != 0).then_some((d, new_tlb_gen))
+                                            });
+                                        }
                                     }
-                                    // One local seat. A full flush also covers every
-                                    // cached 4 KiB subpage of a large stage-1 leaf.
-                                    memory.tlb.invalidate();
-                                    memory.flush_inline();
-                                    *tlb_epoch = persist_domain.and_then(|d| {
-                                        (new_tlb_gen != 0).then_some((d, new_tlb_gen))
-                                    });
                                 }
                                 _ => {}
                             }
@@ -2158,7 +2538,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     self.state.chain_state.reset();
                     self.state.tlb.invalidate();
                     self.state.tlb_epoch = None;
-                    for bank in self.inline_banks.iter_mut() {
+                    for bank in self.inline_banks.iter_mut().flatten() {
                         bank.flush();
                     }
                 }
@@ -2997,9 +3377,15 @@ mod tests {
             code_frame,
             code_marked: false,
         };
-        let mut bank_storages = [InlineBankStorage::new(), InlineBankStorage::new()];
-        let [el0_bank, el1_bank] = &mut bank_storages;
-        let mut bank_leases = [el0_bank.lease(false, false), el1_bank.lease(false, false)];
+        let mut bank_storages: [[InlineBankStorage; 2]; A64_REGIME_SLOTS] =
+            core::array::from_fn(|_| [InlineBankStorage::new(), InlineBankStorage::new()]);
+        let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut bank_storages;
+        let mut bank_leases = [
+            [s0_0.lease(false, false), s0_1.lease(false, false)],
+            [s1_0.lease(false, false), s1_1.lease(false, false)],
+            [s2_0.lease(false, false), s2_1.lease(false, false)],
+            [s3_0.lease(false, false), s3_1.lease(false, false)],
+        ];
         let mut tlb = PhysicalTlb::default();
         let mut cpu = el1();
         cpu.el1.sctlr = crate::state::Sctlr(1); // MMU enabled
@@ -3010,6 +3396,10 @@ mod tests {
         let mut view = handler::UnpinnedRunView(&mut inner);
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
+            inline_stage1: [None; A64_REGIME_SLOTS],
+            inline_lru: [0; A64_REGIME_SLOTS],
+            inline_lru_clock: 0,
+            active_inline_slot: 0,
             inner: &mut view,
             walks: 0,
             retain_stage1: true,
@@ -3018,12 +3408,12 @@ mod tests {
             code_writes: None,
             code_write_failed: false,
         };
-        mm.sync_inline_regime(&cpu);
-        mm.inline_banks[1]
+        let (slot0, _) = mm.sync_inline_regime(&cpu);
+        mm.inline_banks[slot0][1]
             .read
             .install_read_page_4k(ro_va, InlineReadPage::new(&ro_buf))
             .expect("install RO read");
-        mm.inline_banks[1]
+        mm.inline_banks[slot0][1]
             .write
             .install_write_page_4k(rw_va, InlineWritePage::new(&mut rw_buf))
             .expect("install RW write");
@@ -3148,15 +3538,25 @@ mod tests {
         let ro_va = GuestVa::new(0x40000);
         let rw_va = GuestVa::new(0x50000);
 
-        let mut bank_storages = [InlineBankStorage::new(), InlineBankStorage::new()];
-        let [el0_bank, el1_bank] = &mut bank_storages;
-        let mut bank_leases = [el0_bank.lease(false, false), el1_bank.lease(false, false)];
+        let mut bank_storages: [[InlineBankStorage; 2]; A64_REGIME_SLOTS] =
+            core::array::from_fn(|_| [InlineBankStorage::new(), InlineBankStorage::new()]);
+        let [[s0_0, s0_1], [s1_0, s1_1], [s2_0, s2_1], [s3_0, s3_1]] = &mut bank_storages;
+        let mut bank_leases = [
+            [s0_0.lease(false, false), s0_1.lease(false, false)],
+            [s1_0.lease(false, false), s1_1.lease(false, false)],
+            [s2_0.lease(false, false), s2_1.lease(false, false)],
+            [s3_0.lease(false, false), s3_1.lease(false, false)],
+        ];
         let mut tlb = PhysicalTlb::default();
         let mut flat = Flat::default();
         let monitor = ExclusiveMonitor::default();
         let mut view = handler::UnpinnedRunView(&mut flat);
         let mut mm = MeasuredMemory {
             inline_banks: &mut bank_leases,
+            inline_stage1: [None; A64_REGIME_SLOTS],
+            inline_lru: [0; A64_REGIME_SLOTS],
+            inline_lru_clock: 0,
+            active_inline_slot: 0,
             inner: &mut view,
             walks: 0,
             retain_stage1: true,
@@ -3177,42 +3577,43 @@ mod tests {
                 assert_eq!(
                     bm.read_tlb().unwrap().entry(SoftTlb::index_for(ro_va)),
                     SoftTlbEntry::INVALID,
-                    "{label}: regime switch must flush inline read plane"
+                    "{label}: regime switch must expose empty inline read plane"
                 );
                 assert_eq!(
                     bm.write_tlb().unwrap().entry(SoftTlb::index_for(rw_va)),
                     SoftTlbEntry::INVALID,
-                    "{label}: regime switch must flush inline write plane"
+                    "{label}: regime switch must expose empty inline write plane"
                 );
+                let active = mm.active_inline_slot;
                 assert!(
-                    mm.inline_banks[1].read.is_empty(),
+                    mm.inline_banks[active][1].read.is_empty(),
                     "{label}: read plane not empty"
                 );
                 assert!(
-                    mm.inline_banks[1].write.is_empty(),
+                    mm.inline_banks[active][1].write.is_empty(),
                     "{label}: write plane not empty"
                 );
             };
 
         // Case 1: EL1 -> EL0 -> EL1 keeps EL1's bank isolated and resident
         // while EL0 starts with its own empty bank (zero privilege crosstalk).
-        mm.sync_inline_regime(&cpu);
-        mm.inline_banks[1]
+        let (slot0, _) = mm.sync_inline_regime(&cpu);
+        mm.inline_banks[slot0][1]
             .read
             .install_read_page_4k(ro_va, InlineReadPage::new(&ro_buf))
             .expect("populate EL1 read");
-        mm.inline_banks[1]
+        mm.inline_banks[slot0][1]
             .write
             .install_write_page_4k(rw_va, InlineWritePage::new(rw_iter.next().unwrap()))
             .expect("populate EL1 write");
         assert!(
-            mm.inline_banks[1]
+            mm.inline_banks[slot0][1]
                 .read
                 .entry(SoftTlb::index_for(ro_va))
                 .is_valid()
         );
         assert!(
-            mm.inline_banks[1]
+            mm.inline_banks[slot0][1]
                 .write
                 .entry(SoftTlb::index_for(rw_va))
                 .is_valid()
@@ -3252,28 +3653,54 @@ mod tests {
             );
         }
 
-        // Case 2: TTBR0/ASID switch at EL1 flushes BOTH read and write planes.
+        // Case 2: TTBR0/ASID switch at EL1 isolates the new ASID into a clean
+        // pooled bank while keeping the previous ASID's bank resident on return.
         cpu.named.ttbr0 = crate::state::SystemValue((1u64 << 48) | 0x2000);
         assert_el1_both_flushed(&mut mm, &cpu, "TTBR0/ASID");
+        assert_ne!(
+            mm.active_inline_slot, slot0,
+            "new ASID must get its own pooled inline bank slot"
+        );
+        cpu.named.ttbr0 = crate::state::SystemValue(0x1000);
+        {
+            let bm_back = mm.inline_ram(&cpu, true, &monitor);
+            assert!(
+                bm_back
+                    .read_tlb()
+                    .unwrap()
+                    .entry(SoftTlb::index_for(ro_va))
+                    .is_valid(),
+                "returning to prior ASID must retain its warm pooled inline read plane"
+            );
+            assert!(
+                bm_back
+                    .write_tlb()
+                    .unwrap()
+                    .entry(SoftTlb::index_for(rw_va))
+                    .is_valid(),
+                "returning to prior ASID must retain its warm pooled inline write plane"
+            );
+        }
+        cpu.named.ttbr0 = crate::state::SystemValue((1u64 << 48) | 0x2000);
 
-        // Case 3: PAN toggle at EL1 flushes BOTH read and write planes.
-        mm.sync_inline_regime(&cpu);
-        mm.inline_banks[1]
+        // Case 3: PAN toggle at EL1 flushes BOTH read and write planes in-place.
+        let (slot1, _) = mm.sync_inline_regime(&cpu);
+        mm.inline_banks[slot1][1]
             .read
             .install_read_page_4k(ro_va, InlineReadPage::new(&ro_buf))
             .expect("populate EL1 read");
-        mm.inline_banks[1]
+        mm.inline_banks[slot1][1]
             .write
             .install_write_page_4k(rw_va, InlineWritePage::new(rw_iter.next().unwrap()))
             .expect("populate EL1 write");
         assert!(
-            mm.inline_banks[1]
+            mm.inline_banks[slot1][1]
                 .read
                 .entry(SoftTlb::index_for(ro_va))
                 .is_valid()
         );
         assert!(
-            mm.inline_banks[1]
+            mm.inline_banks[slot1][1]
                 .write
                 .entry(SoftTlb::index_for(rw_va))
                 .is_valid()
@@ -3334,6 +3761,10 @@ mod tests {
         cache.with_inline_session(&mut mem, |session| {
             let mm = MeasuredMemory {
                 inline_banks: &mut session.inline_banks,
+                inline_stage1: [None; A64_REGIME_SLOTS],
+                inline_lru: [0; A64_REGIME_SLOTS],
+                inline_lru_clock: 0,
+                active_inline_slot: 0,
                 inner: session.memory,
                 walks: 0,
                 retain_stage1: true,
@@ -3351,22 +3782,22 @@ mod tests {
                     classify_memory_exit(ExceptionLevel::El0, &str_insn, &mm, &monitor),
                     MemoryExitCause::InlineWriteNoLoan
                 );
-                mm.inline_banks[0]
+                mm.inline_banks[0][0]
                     .read
                     .install_read_page_4k(GuestVa::new(0x2_1000), InlineReadPage::new(&EL0_RO))
                     .expect("install EL0 read");
                 // Mark EL0 write bank as flushed by a prior code-page activation
                 // to verify carry-forward across consecutive MarkCodePage exits.
-                *mm.inline_banks[0].write_flushed_by_code_page = true;
+                *mm.inline_banks[0][0].write_flushed_by_code_page = true;
                 phase = 1;
                 InlineSessionStep::MarkCodePage(MarkCodePageRequest::new(vbar_frame))
             } else {
                 assert!(
-                    mm.inline_banks[0].read.is_empty(),
+                    mm.inline_banks[0][0].read.is_empty(),
                     "cross-bank MarkCodePage must drop and flush EL0 read bank"
                 );
                 assert!(
-                    mm.inline_banks[0].write.is_empty(),
+                    mm.inline_banks[0][0].write.is_empty(),
                     "cross-bank MarkCodePage must drop and flush EL0 write bank"
                 );
                 assert_eq!(
@@ -4028,6 +4459,14 @@ mod tests {
         }
         fn chain_blocks(&self) -> bool {
             true
+        }
+        fn select_chain_slot(&mut self, slot: usize) {
+            self.active_slot = slot;
+        }
+        fn unlink_slot(&mut self, slot: usize) -> bool {
+            let before = self.slots[slot].len();
+            self.slots[slot].clear();
+            before != 0
         }
         fn link_block(&mut self, resident: &Arc<ResidentBlock<Self::Code>>) -> bool {
             let pc = resident.prepared().0.guest().start().0;

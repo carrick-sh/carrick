@@ -560,9 +560,25 @@ fn tlbi_is_an_event_at_el1_and_undefined_at_el0() {
     let mut r = Rig::el1();
     assert_eq!(
         r.run(0xd508871f),
-        Outcome::Event(Event::Tlbi(TlbiOperation::Vmalle1))
+        Outcome::Event(Event::Tlbi(carrick_softcpu_aarch64::handler::TlbiNotice {
+            operation: TlbiOperation::Vmalle1,
+            operand: 0,
+        }))
     );
     assert_eq!(r.pc(), PC + 4);
+    // TLBI VAE1, X3 (0xd508_8723): must capture Xt (X3) accurately before advancing PC.
+    let tlbi_arg = (0x0012u64 << 48) | (0x0000_0000_0040_5000u64 >> 12);
+    r.cpu.write_operand(
+        carrick_softcpu_aarch64::OperandRegister::Gpr(Gpr::new(3).unwrap()),
+        RegisterValue(tlbi_arg),
+    );
+    assert_eq!(
+        r.run(0xd5088723),
+        Outcome::Event(Event::Tlbi(carrick_softcpu_aarch64::handler::TlbiNotice {
+            operation: TlbiOperation::Vae1,
+            operand: tlbi_arg,
+        }))
+    );
     let mut r = Rig::el0();
     assert_eq!(r.run(0xd508871f), Outcome::Fault);
     assert_eq!(r.cpu.el1.esr, Syndrome(0x0200_0000));
