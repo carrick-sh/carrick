@@ -11585,7 +11585,7 @@ fn portal_wait_cancellation(owner_edit: bool, broken_finish: bool) {
         let failure = resumed.as_ref().err().map(|cause| cause.reason);
         assert_eq!(
             failure,
-            Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined),
+            Some(carrick_core_abi::NativeRunFailureReason::ServiceQuarantinedOwnerWaitFinishBusy),
             "a resumed service's failed follow-on must leave through its own run failure"
         );
         return;
