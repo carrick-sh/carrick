@@ -1732,8 +1732,9 @@ enum CompletionAuthority<'a, C: EntryContext> {
 /// Whether a call has an in-ring family. ARM admits unported crossings;
 /// x86 admits every forwarding completion through its eight-crossing set.
 /// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
-/// ring-owned signal call under owed host work so ARM settles that work and
-/// rewinds to rerun in ring rather than forwarding the call to the host.
+/// ring-owned signal call (#4078) or thread/group exit (#2941) under owed
+/// host work, so either ISA settles that work and rewinds to rerun in ring
+/// rather than forwarding the call to a host that cannot serve it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
@@ -1875,9 +1876,10 @@ fn finish<'a, C: EntryContext + 'a>(
             return CompletionRoute::Served;
         }
     }
-    // A ring-owned signal call declined solely for owed host work never
-    // crosses to the host: settle the work through the shared rerun path so
-    // ARM rewinds onto `svc #0` and re-enters the ring owner once clear (#4078).
+    // A ring-owned signal or exit call declined solely for owed host work
+    // never crosses to the host: settle the work through the shared rerun
+    // path so the venue rewinds onto its syscall instruction and re-enters
+    // the ring owner once clear (#4078, #2941).
     if result == FamilyCompletion::Forward
         && run.forward_reason == ForwardReason::RingOwedWorkRerun
         && rerun_declined_for_work(true, pending)
@@ -2126,7 +2128,13 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 returned: None,
                 forward_reason: if family == Family::Unported {
                     ForwardReason::Unported
-                } else if matches!(family, Family::Signal(_)) {
+                } else if matches!(
+                    family,
+                    Family::Signal(_)
+                        | Family::Lifecycle(LifecycleCall::Exit | LifecycleCall::ExitGroup)
+                ) {
+                    // A ring-owned terminal is never a host crossing: the
+                    // carrier refuses a member's exit or group exit (#2941).
                     ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
