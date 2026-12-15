@@ -97,10 +97,6 @@ impl UserSlot {
     }
 }
 
-/// A retryable owner refusal: the editor is busy, or the output needs physical
-/// supply or a retained writer to drain. Nothing was written; the handler
-/// returns this outcome before its first side effect and the runtime parks,
-/// serves the dependency and redispatches the saved syscall.
 /// Typed owner-memory action extracted from a [`DispatchOutcome`],
 /// [`carrick_guest_mem::MemoryError`], or [`carrick_guest_mem::MemoryPrepareError`].
 ///
@@ -110,6 +106,7 @@ impl UserSlot {
 /// (#3948). Carriers service all three through one shared owner-memory driver
 /// rather than matching `DispatchOutcome::*` variants per backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use = "an owner-memory action must be serviced or parked before resuming the syscall"]
 pub enum OwnerMemoryAction {
     Supply {
         request: carrick_guest_mem::MemorySupplyRequest,
@@ -181,7 +178,9 @@ impl OwnerMemoryAction {
     /// Returns `None` for a guest write fault (after firing the internal write
     /// fault probe); panics via `carrick_fatal!` on permit-limit violations.
     pub fn from_prepare_error(error: carrick_guest_mem::MemoryPrepareError) -> Option<Self> {
-        crate::el1_delegation::owner_prepare_action_after(error, 0)
+        crate::el1_delegation::owner_prepare_refusal(error)
+            .into_owner_memory_action()
+            .ok()
     }
 
     /// Convert back into the corresponding [`DispatchOutcome`] variant.
@@ -198,9 +197,14 @@ impl OwnerMemoryAction {
     }
 }
 
+/// A retryable owner refusal: the editor is busy, or the output needs physical
+/// supply or a retained writer to drain. Nothing was written; the handler
+/// returns this outcome before its first side effect and the runtime parks,
+/// serves the dependency and redispatches the saved syscall.
+///
+/// Boxed: a refusal is the rare path, and the outcome is large.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use = "a refused copyout must be returned before any side effect"]
-/// Boxed: a refusal is the rare path, and the outcome is large.
 pub(crate) struct CopyoutRefusal(Box<DispatchOutcome>);
 
 impl DispatchOutcome {

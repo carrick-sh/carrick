@@ -995,23 +995,68 @@ mod clone_tid_output_tests {
                 17,
             )
         };
+        let grant_window = carrick_el1_abi::PortalGrantWindow::decode([
+            1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
+        ])
+        .expect("valid grant window");
+        let grant = carrick_guest_mem::MemorySupplyRequest::Grant(grant_window);
+        let metadata = carrick_guest_mem::MemorySupplyRequest::Metadata {
+            operation: grant_window.operation,
+            observed: wait,
+        };
+        #[derive(Debug)]
+        struct TestPhysicalWait;
+        impl carrick_guest_mem::PhysicalMemoryWait for TestPhysicalWait {
+            fn is_ready(&self) -> bool {
+                false
+            }
+            fn enroll(
+                &self,
+                _wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+            ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+                (Box::new(()), false)
+            }
+        }
+        let physical = carrick_guest_mem::OwnedMemoryWait(std::sync::Arc::new(TestPhysicalWait));
         let parent = 0x5000_u64;
         let child = 0x6000_u64;
 
-        let mut memory = PreparedPairMemory {
-            prepared: Some(Err(carrick_guest_mem::MemoryPrepareError::OwnerWait(wait))),
-        };
-        let mut tx = CloneTidOutputTransaction::capture(&memory, parent, child)
-            .expect("capture must succeed");
-        let CloneTidPublishOutcome::Owner(action) =
-            tx.publish_outcome(&mut memory, 41, ThreadId::synthetic_for_tests(101))
-        else {
-            panic!("OwnerWait prepare refusal must return Owner(OwnerMemoryAction::Wait)");
-        };
-        assert_eq!(
-            *action,
-            carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 }
-        );
+        for (prepare_err, expected) in [
+            (
+                carrick_guest_mem::MemoryPrepareError::OwnerWait(wait),
+                carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 },
+            ),
+            (
+                carrick_guest_mem::MemoryPrepareError::Supply(grant),
+                carrick_kernel::dispatch::OwnerMemoryAction::Supply {
+                    request: grant,
+                    committed: 0,
+                },
+            ),
+            (
+                carrick_guest_mem::MemoryPrepareError::Supply(metadata),
+                carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 },
+            ),
+            (
+                carrick_guest_mem::MemoryPrepareError::Physical(physical.clone()),
+                carrick_kernel::dispatch::OwnerMemoryAction::PhysicalWait {
+                    wait: physical,
+                    committed: 0,
+                },
+            ),
+        ] {
+            let mut memory = PreparedPairMemory {
+                prepared: Some(Err(prepare_err)),
+            };
+            let mut tx = CloneTidOutputTransaction::capture(&memory, parent, child)
+                .expect("capture must succeed");
+            let CloneTidPublishOutcome::Owner(action) =
+                tx.publish_outcome(&mut memory, 41, ThreadId::synthetic_for_tests(101))
+            else {
+                panic!("retryable prepare refusal must return Owner(OwnerMemoryAction)");
+            };
+            assert_eq!(*action, expected);
+        }
 
         let mut memory = PreparedPairMemory {
             prepared: Some(Err(carrick_guest_mem::MemoryPrepareError::Fault(

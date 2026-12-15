@@ -58,6 +58,7 @@ impl<D, R> OwnerWait<D, R> {
 /// [`carrick_kernel::dispatch::OwnerMemoryAction`] through progress accounting
 /// and optional host supply (#3948).
 #[derive(Debug, PartialEq, Eq)]
+#[must_use = "an owner-memory resolution must be resumed or parked"]
 pub(super) enum OwnerMemoryResolution {
     Ready,
     ParkOwner(carrick_el1_abi::PortalOwnerWait),
