@@ -1514,3 +1514,961 @@ fn chain_table_holds_8192_hot_blocks_without_thrashing() {
         report.work.chain.table_misses()
     );
 }
+
+/// #4078 Rank #1a arm64 native JIT witness:
+/// 1. Unaligned same-page `Scalar` (2/4/8B, with pre/post-index writeback) and
+///    `Pair` (8/16B) loads/stores execute inline when `SCTLR_EL1.A == 0` on
+///    Normal memory, preserving NZCV and taking only cold misses (`<= 2`).
+/// 2. `SCTLR_EL1.A == 1` still raises synchronous `Alignment` faults on
+///    already-warmed Normal RAM with memory and writeback unchanged.
+/// 3. **Normal memory only:** Device pages (`MAIR` `attr & 0xf0 == 0`) — both
+///    statically mapped and live-remapped via `MSR MAIR_EL1` — NEVER enter
+///    `SoftTlbPlane` and ALWAYS raise `Alignment` faults on unaligned accesses
+///    and `DC ZVA` even when `SCTLR_EL1.A == 0`.
+/// 4. **Exclusives & atomics** (`LDAR`, `STLR`, `LDXR`, `LDAXR`, `STXR`,
+///    `LDADD`) ALWAYS raise `Alignment` faults on warmed Normal RAM even when
+///    `SCTLR_EL1.A == 0`.
+/// 5. **Never split page-crossing accesses:** unaligned cross-page `Scalar`
+///    (2/4/8B) and `Pair` (8/16B) on warmed Page 1 cross cleanly onto a mapped
+///    non-adjacent Page 2, and fault cleanly with zero partial write and zero
+///    writeback when Page 2 is unmapped.
+#[test]
+fn unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split() {
+    const DEV_VA: u64 = 0x1_4000;
+    const DEV_PA: u64 = 0x6_4000;
+    const ITERS: u64 = 500;
+    const TEST_NZCV: u64 = 0xb000_0000; // N=1, Z=0, C=1, V=1
+    const SENTINEL_BYTE: u8 = 0x5a;
+    const SENTINEL_U64: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+
+    let b_ne = |back_words: i32| 0x5400_0001u32 | (((back_words as u32) & 0x7_ffff) << 5);
+    let make_stage1 = |page2_mapped: bool| -> SoftMemory {
+        let mut memory = SoftMemory::new().expect("physical inventory");
+        for pa in [
+            TABLES,
+            TABLES + PAGE,
+            TABLES + 2 * PAGE,
+            TABLES + 3 * PAGE,
+            CODE,
+            VBAR,
+            DEV_PA,
+        ] {
+            memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+        }
+        if page2_mapped {
+            memory
+                .stage2_mut()
+                .map_owned_anonymous(
+                    PAGE1_PA,
+                    PAGE2_PA - PAGE1_PA + PAGE,
+                    MemPerms {
+                        read: true,
+                        write: true,
+                        exec: true,
+                    },
+                    false,
+                )
+                .expect("spaced data frames");
+        } else {
+            memory.map_zero(FrameGpa::new(PAGE1_PA)).expect("page 1");
+            memory.map_zero(FrameGpa::new(PAGE2_PA)).expect("page 2");
+        }
+        let table = |next: u64| next | 0b11;
+        // AttrIndx 0 = Normal WB (0xff), AttrIndx 1 = Device-nGnRnE (0x00).
+        let leaf_normal = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11;
+        let leaf_device = |pa: u64| pa | (1 << 10) | (1 << 2) | 0b11;
+        put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+        put(
+            &mut memory,
+            TABLES + PAGE,
+            &table(TABLES + 2 * PAGE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            TABLES + 2 * PAGE,
+            &table(TABLES + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = TABLES + 3 * PAGE;
+        for (va, desc) in [
+            (CODE, leaf_normal(CODE)),
+            (VBAR, leaf_normal(VBAR)),
+            (PAGE1_VA, leaf_normal(PAGE1_PA)),
+            (DEV_VA, leaf_device(DEV_PA)),
+        ] {
+            put(&mut memory, l3 + 8 * (va / PAGE), &desc.to_le_bytes());
+        }
+        if page2_mapped {
+            put(
+                &mut memory,
+                l3 + 8 * (PAGE2_VA / PAGE),
+                &leaf_normal(PAGE2_PA).to_le_bytes(),
+            );
+        }
+        put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+        put(&mut memory, PAGE1_PA, &[FILL1; PAGE as usize]);
+        put(&mut memory, PAGE2_PA, &[FILL2; PAGE as usize]);
+        put(&mut memory, DEV_PA, &[SENTINEL_BYTE; PAGE as usize]);
+        memory
+    };
+    let make_cpu = |sctlr: u64, mair: u64| -> CpuState {
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(mair);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(sctlr);
+        cpu
+    };
+
+    // --- Part A: SCTLR_EL1.A == 0 on Normal RAM runs 500 unaligned same-page loops inline ---
+    {
+        let mut memory = make_stage1(false);
+        let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+        // Loop body:
+        //   0: msr nzcv, x10
+        //   1: strh w1, [x0]          (+1)
+        //   2: ldrh w4, [x0]
+        //   3: str  w1, [x14]         (+3)
+        //   4: ldr  w15, [x14]
+        //   5: str  x1, [x3, #8]!     (pre-index writeback on unaligned +5 -> +13)
+        //   6: ldr  x16, [x3], #-8    (post-index writeback back to +5)
+        //   7: stp  x1, x2, [x5]      (unaligned +33 pair store)
+        //   8: ldp  x6, x8, [x5]      (unaligned +33 pair load)
+        //   9: mrs  x11, nzcv
+        //  10: subs x12, x12, #1
+        //  11: b.ne -11
+        //  12: hvc #2
+        let words = [
+            0xd51b_420a, // msr nzcv, x10
+            0x7900_0001, // strh w1, [x0]
+            0x7940_0004, // ldrh w4, [x0]
+            0xb900_01c1, // str w1, [x14]
+            0xb940_01cf, // ldr w15, [x14]
+            0xf800_8c61, // str x1, [x3, #8]!
+            0xf85f_8470, // ldr x16, [x3], #-8
+            0xa900_08a1, // stp x1, x2, [x5]
+            0xa940_20a6, // ldp x6, x8, [x5]
+            0xd53b_420b, // mrs x11, nzcv
+            0xf100_058c, // subs x12, x12, #1
+            b_ne(-11),   // b.ne loop
+            HVC_DONE,
+        ];
+        for (idx, w) in words.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        set_x(&mut cpu, 0, PAGE1_VA + 1);
+        set_x(&mut cpu, 14, PAGE1_VA + 3);
+        set_x(&mut cpu, 3, PAGE1_VA + 5);
+        set_x(&mut cpu, 5, PAGE1_VA + 33);
+        set_x(&mut cpu, 1, X1);
+        set_x(&mut cpu, 2, X2);
+        set_x(&mut cpu, 10, TEST_NZCV);
+        set_x(&mut cpu, 12, ITERS);
+
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let mut cache = DispatchCache::default();
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            ITERS * 4,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(provider_exit(&report), (CODE + 4 * 12, 2), "{report}");
+        assert_eq!(x(&cpu, 12), 0);
+        assert_eq!(x(&cpu, 4), X1 & 0xffff, "unaligned LDRH mismatch");
+        assert_eq!(x(&cpu, 15), X1 & 0xffff_ffff, "unaligned LDR W mismatch");
+        assert_eq!(x(&cpu, 16), X1, "unaligned LDR X writeback mismatch");
+        assert_eq!(x(&cpu, 3), PAGE1_VA + 5, "pre/post writeback base mismatch");
+        assert_eq!(x(&cpu, 6), X1, "unaligned LDP first mismatch");
+        assert_eq!(x(&cpu, 8), X2, "unaligned LDP second mismatch");
+        assert_eq!(
+            x(&cpu, 11),
+            TEST_NZCV,
+            "unaligned inline ops must preserve guest NZCV"
+        );
+        assert_eq!(get_u64(&memory, PAGE1_PA + 13), X1);
+        assert_eq!(get_u64(&memory, PAGE1_PA + 33), X1);
+        assert_eq!(get_u64(&memory, PAGE1_PA + 41), X2);
+        let read_misses = cache
+            .memory_exit_census()
+            .count(Privilege::Kernel, MemoryExitCause::InlineReadMiss);
+        let write_misses = cache
+            .memory_exit_census()
+            .count(Privilege::Kernel, MemoryExitCause::InlineWriteMiss);
+        assert!(
+            read_misses <= 2 && write_misses <= 2,
+            "unaligned same-page Normal ops with A=0 must hit SoftTlbPlane inline (got inline_read_miss={read_misses}, inline_write_miss={write_misses})"
+        );
+    }
+
+    // --- Part B: SCTLR_EL1.A == 1 faults on warmed Normal RAM with state unchanged ---
+    for (word, write, far_delta, label) in [
+        (0xf940_0064u32, false, 0u64, "ldr x4, [x3]"),
+        (0xf900_0061u32, true, 0u64, "str x1, [x3]"),
+        (0xf800_8c61u32, true, 8u64, "str x1, [x3, #8]!"),
+        (0xa940_2066u32, false, 0u64, "ldp x6, x8, [x3]"),
+        (0xa900_0861u32, true, 0u64, "stp x1, x2, [x3]"),
+    ] {
+        let mut memory = make_stage1(false);
+        let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP | (1 << 1), MAIR_EL1_BOOTSTRAP);
+        // Warm BOTH read and write SoftTlbPlanes with aligned accesses first!
+        for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        set_x(&mut cpu, 0, PAGE1_VA);
+        set_x(&mut cpu, 7, PRIMER);
+        set_x(&mut cpu, 3, PAGE1_VA + 3);
+        set_x(&mut cpu, 1, X1);
+        set_x(&mut cpu, 2, X2);
+        set_x(&mut cpu, 4, PRIMER);
+        set_x(&mut cpu, 6, PRIMER);
+        set_x(&mut cpu, 8, PRIMER);
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            16,
+        );
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{label} with SCTLR_EL1.A=1 must trap to Alignment vector: {report}"
+        );
+        assert_eq!(cpu.el1.elr.0, CODE + 8, "{label}: ELR");
+        assert_eq!(cpu.el1.far.0, PAGE1_VA + 3 + far_delta, "{label}: FAR");
+        assert_eq!(
+            cpu.el1.esr.0,
+            0x9600_0021 | (u64::from(write) << 6),
+            "{label}: ESR must be Alignment abort"
+        );
+        assert_eq!(x(&cpu, 3), PAGE1_VA + 3, "{label}: writeback must not run");
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 8, 24),
+            vec![FILL1; 24],
+            "{label}: RAM must not change"
+        );
+    }
+
+    // --- Part C1: Device page (MAIR=0x00_ff, AttrIndx=1) warmed with aligned access ---
+    for (word, write, label) in [
+        (0xf940_0064u32, false, "device ldr x4, [x3]"),
+        (0xf900_0061u32, true, "device str x1, [x3]"),
+        (0xa940_2066u32, false, "device ldp x6, x8, [x3]"),
+        (0xa900_0861u32, true, "device stp x1, x2, [x3]"),
+        (0xd50b_7423u32, true, "device dc zva, x3"),
+    ] {
+        let mut memory = make_stage1(false);
+        let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), 0x00_ff);
+        // Warm aligned read & write on DEV_VA first — Device page must NOT enter SoftTlbPlane!
+        for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        set_x(&mut cpu, 0, DEV_VA);
+        set_x(&mut cpu, 7, PRIMER);
+        set_x(&mut cpu, 3, DEV_VA + 3);
+        set_x(&mut cpu, 1, X1);
+        set_x(&mut cpu, 2, X2);
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            16,
+        );
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{label} must fault on Device memory even with A=0: {report}"
+        );
+        assert_eq!(cpu.el1.far.0, DEV_VA + 3, "{label}: FAR");
+        assert_eq!(
+            cpu.el1.esr.0,
+            0x9600_0021 | (u64::from(write) << 6),
+            "{label}: ESR must be Alignment abort"
+        );
+        assert_eq!(
+            get_u64(&memory, DEV_PA + 8),
+            SENTINEL_U64,
+            "{label}: Device RAM past primer must not be modified"
+        );
+    }
+
+    // --- Part C2: Live MSR MAIR_EL1 Normal -> Device invalidates warmed SoftTlbPlane ---
+    for (word, label) in [
+        (0xf900_0061u32, "post-mair str x1, [x3]"),
+        (0xd50b_7423u32, "post-mair dc zva, x3"),
+    ] {
+        let mut memory = make_stage1(false);
+        let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+        // Warm PAGE1_VA as Normal RAM (aligned store -> populates INLINE_WRITE_TLB),
+        // then `msr mair_el1, x13` (0x00 -> Device!), then retry unaligned store / DC ZVA.
+        for (idx, w) in [
+            STR_X7_X0,
+            0xd518_a20d, // msr mair_el1, x13
+            word,
+            HVC_DONE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        set_x(&mut cpu, 0, PAGE1_VA);
+        set_x(&mut cpu, 7, PRIMER);
+        set_x(&mut cpu, 13, 0); // remap AttrIndx 0 from Normal (0xff) to Device (0x00)
+        set_x(&mut cpu, 3, PAGE1_VA + 19);
+        set_x(&mut cpu, 1, X1);
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            16,
+        );
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{label}: MSR MAIR_EL1 Normal->Device must flush stale inline loan and fault: {report}"
+        );
+        assert_eq!(cpu.el1.far.0, PAGE1_VA + 19, "{label}: FAR");
+        assert_eq!(cpu.el1.esr.0, 0x9600_0061, "{label}: ESR Alignment write");
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 16, 48),
+            vec![FILL1; 48],
+            "{label}: zero bytes modified after Normal->Device remap"
+        );
+    }
+
+    // --- Part D: Exclusives & atomics ALWAYS fault on misalignment on warmed Normal RAM ---
+    for (word, write, label) in [
+        (0xc8df_fc64u32, false, "ldar x4, [x3]"),
+        (0xc89f_fc61u32, true, "stlr x1, [x3]"),
+        (0xc85f_7c64u32, false, "ldxr x4, [x3]"),
+        (0xc85f_fc64u32, false, "ldaxr x4, [x3]"),
+        (0xc804_7c61u32, true, "stxr w4, x1, [x3]"),
+        (0xf821_0064u32, false, "ldadd x1, x4, [x3]"),
+    ] {
+        let mut memory = make_stage1(false);
+        let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+        // Warm BOTH read and write SoftTlbPlane first!
+        for (idx, w) in [STR_X7_X0, LDR_X7_X0, word, HVC_DONE]
+            .into_iter()
+            .enumerate()
+        {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        set_x(&mut cpu, 0, PAGE1_VA);
+        set_x(&mut cpu, 7, PRIMER);
+        set_x(&mut cpu, 3, PAGE1_VA + 19);
+        set_x(&mut cpu, 1, X1);
+        set_x(&mut cpu, 4, PRIMER);
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            16,
+        );
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{label} must still fault on misalignment with A=0 on warmed Normal RAM: {report}"
+        );
+        assert_eq!(cpu.el1.far.0, PAGE1_VA + 19, "{label}: FAR");
+        assert_eq!(
+            cpu.el1.esr.0,
+            0x9600_0021 | (u64::from(write) << 6),
+            "{label}: ESR must be Alignment abort"
+        );
+        assert_eq!(x(&cpu, 4), PRIMER, "{label}: X4 must not change");
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 16, 16),
+            vec![FILL1; 16],
+            "{label}: RAM must not change"
+        );
+    }
+
+    // --- Part E: Unaligned cross-page Scalar (2/4/8B) & Pair (16B) never split ---
+    for (word, is_write, start_off, span, wb_delta, label) in [
+        (0x7900_0061u32, true, 0xfffu64, 2usize, 0i64, "strh cross"),
+        (0x7940_0064u32, false, 0xfffu64, 2usize, 0i64, "ldrh cross"),
+        (0xb900_0061u32, true, 0xffdu64, 4usize, 0i64, "str w cross"),
+        (0xb940_0064u32, false, 0xffdu64, 4usize, 0i64, "ldr w cross"),
+        (0xf900_0061u32, true, 0xffbu64, 8usize, 0i64, "str x cross"),
+        (0xf940_0064u32, false, 0xffbu64, 8usize, 0i64, "ldr x cross"),
+        (
+            0xf800_8c61u32,
+            true,
+            0xffbu64 - 8,
+            8usize,
+            8i64,
+            "str x pre-index cross",
+        ),
+        (0xa900_0861u32, true, 0xff3u64, 16usize, 0i64, "stp x cross"),
+        (
+            0xa940_2066u32,
+            false,
+            0xff3u64,
+            16usize,
+            0i64,
+            "ldp x cross",
+        ),
+    ] {
+        let base_va = PAGE1_VA + start_off;
+        let effective_va = base_va.wrapping_add(wb_delta as u64);
+        let first_bytes = (PAGE - (effective_va - PAGE1_VA)) as usize;
+        let second_bytes = span - first_bytes;
+
+        // E1: Page 2 mapped at non-adjacent PAGE2_PA -> exact cross-page read/write!
+        {
+            let mut memory = make_stage1(true);
+            let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+            let primer = if is_write { STR_X7_X0 } else { LDR_X7_X0 };
+            for (idx, w) in [primer, word, HVC_DONE].into_iter().enumerate() {
+                put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+            }
+            set_x(&mut cpu, 0, PAGE1_VA);
+            set_x(&mut cpu, 7, PRIMER);
+            set_x(&mut cpu, 3, base_va);
+            set_x(&mut cpu, 1, X1);
+            set_x(&mut cpu, 2, X2);
+            let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+            let report = run(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                &mut runner,
+                BlockLimits::default(),
+                16,
+            );
+            assert_eq!(provider_exit(&report), (CODE + 8, 2), "{label} mapped");
+            assert_eq!(x(&cpu, 3), effective_va, "{label} mapped writeback");
+            if is_write {
+                let mut expected = Vec::with_capacity(span);
+                expected.extend_from_slice(&X1.to_le_bytes()[..span.min(8)]);
+                if span == 16 {
+                    expected.extend_from_slice(&X2.to_le_bytes());
+                }
+                assert_eq!(
+                    page_bytes(
+                        &memory,
+                        PAGE1_PA,
+                        effective_va - PAGE1_VA,
+                        first_bytes as u64
+                    ),
+                    expected[..first_bytes],
+                    "{label}: page 1 cross bytes"
+                );
+                assert_eq!(
+                    page_bytes(&memory, PAGE2_PA, 0, second_bytes as u64),
+                    expected[first_bytes..],
+                    "{label}: page 2 cross bytes"
+                );
+            } else {
+                let mut raw = vec![FILL1; first_bytes];
+                raw.extend(core::iter::repeat_n(FILL2, second_bytes));
+                if span == 16 {
+                    let lo = u64::from_le_bytes(raw[..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+                    assert_eq!(x(&cpu, 6), lo, "{label}: pair lo");
+                    assert_eq!(x(&cpu, 8), hi, "{label}: pair hi");
+                } else {
+                    let mut buf = [0u8; 8];
+                    buf[..span].copy_from_slice(&raw);
+                    assert_eq!(x(&cpu, 4), u64::from_le_bytes(buf), "{label}: scalar load");
+                }
+            }
+        }
+
+        // E2: Page 2 unmapped -> L3 Translation abort at PAGE2_VA, zero partial write, zero writeback!
+        {
+            let mut memory = make_stage1(false);
+            let mut cpu = make_cpu(SCTLR_EL1_BOOTSTRAP & !(1 << 1), MAIR_EL1_BOOTSTRAP);
+            let primer = if is_write { STR_X7_X0 } else { LDR_X7_X0 };
+            for (idx, w) in [primer, word, HVC_DONE].into_iter().enumerate() {
+                put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+            }
+            set_x(&mut cpu, 0, PAGE1_VA);
+            set_x(&mut cpu, 7, PRIMER);
+            set_x(&mut cpu, 3, base_va);
+            set_x(&mut cpu, 1, X1);
+            set_x(&mut cpu, 2, X2);
+            set_x(&mut cpu, 4, PRIMER);
+            set_x(&mut cpu, 6, PRIMER);
+            set_x(&mut cpu, 8, PRIMER);
+            let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+            let report = run(
+                &mut cpu,
+                &mut ExclusiveMonitor::default(),
+                &mut memory,
+                &mut runner,
+                BlockLimits::default(),
+                16,
+            );
+            assert_eq!(
+                provider_exit(&report),
+                (VBAR + 0x200, 3),
+                "{label} unmapped page 2 must fault: {report}"
+            );
+            assert_eq!(cpu.el1.far.0, PAGE2_VA, "{label}: FAR must be PAGE2_VA");
+            assert_eq!(
+                cpu.el1.esr.0,
+                0x9600_0007 | (u64::from(is_write) << 6),
+                "{label}: ESR must be L3 translation fault"
+            );
+            assert_eq!(
+                x(&cpu, 3),
+                base_va,
+                "{label}: base/writeback must stay untouched"
+            );
+            assert_eq!(
+                page_bytes(
+                    &memory,
+                    PAGE1_PA,
+                    effective_va - PAGE1_VA,
+                    first_bytes as u64
+                ),
+                vec![FILL1; first_bytes],
+                "{label}: page 1 must have zero partial write"
+            );
+            assert_eq!(
+                page_bytes(&memory, PAGE2_PA, 0, 16),
+                vec![FILL2; 16],
+                "{label}: unmapped page 2 backing untouched"
+            );
+        }
+    }
+}
+
+/// #4078 Rank #1a arm64 native JIT witness for inline `DC ZVA`:
+/// 1. Honours `DCZID_EL0.BS` (64 bytes): 500 `DC ZVA` iterations with
+///    unaligned `Xt` at both `EL1` and `EL0` (`DZE=1`) zero exact `[base, base+64)`
+///    without touching `base-1` or `base+64`, preserve `Xt` & NZCV, and incur
+///    `dc_zva` slow-path exits `<= 1`.
+/// 2. Honours `DCZID_EL0.DZP`: `EL0` with `SCTLR_EL1.DZE == 0` traps with
+///    `EC=0x18` (`0x6212_dc68`) without modifying RAM — even after `EL1` or
+///    earlier `EL0 (DZE=1)` warmed `INLINE_WRITE_TLB`.
+/// 3. Self-modifying code invalidation: `DC ZVA` targeting a translated &
+///    chained block invalidates `TargetTable` (`LinkDropCause::Code >= 1`) and
+///    executes the zeroed instruction (`0x0000_0000` -> `Undefined`), both for
+///    an initially code-tracked page and a page warmed as writable data before
+///    `MarkCodePage`.
+#[test]
+fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
+    const ITERS: u64 = 500;
+    const TEST_NZCV: u64 = 0xb000_0000;
+    const FILL_ZVA: u8 = 0x5a;
+    const SMC_VA: u64 = 0x3_0000;
+    const SMC2_VA: u64 = 0x3_1000;
+    const DC_ZVA_X3: u32 = 0xd50b_7423;
+    const DC_ZVA_XZR: u32 = 0xd50b_743f;
+    let b_ne = |back: i32| 0x5400_0001u32 | (((back as u32) & 0x7_ffff) << 5);
+
+    let make_mem = || -> SoftMemory {
+        let mut memory = SoftMemory::new().expect("physical inventory");
+        for pa in [
+            TABLES,
+            TABLES + PAGE,
+            TABLES + 2 * PAGE,
+            TABLES + 3 * PAGE,
+            CODE,
+            VBAR,
+            PAGE1_PA,
+            SMC_VA,
+            SMC2_VA,
+        ] {
+            memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+        }
+        let table = |next: u64| next | 0b11;
+        // EL0 + EL1 RWX Normal WB (AttrIndx 0 = 0xff, AP = 0b01 ALL_RW).
+        let leaf_all = |pa: u64| pa | (1 << 10) | (0b11 << 8) | (0b01 << 6) | 0b11;
+        put(&mut memory, TABLES, &table(TABLES + PAGE).to_le_bytes());
+        put(
+            &mut memory,
+            TABLES + PAGE,
+            &table(TABLES + 2 * PAGE).to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            TABLES + 2 * PAGE,
+            &table(TABLES + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = TABLES + 3 * PAGE;
+        for (va, pa) in [
+            (CODE, CODE),
+            (VBAR, VBAR),
+            (PAGE1_VA, PAGE1_PA),
+            (SMC_VA, SMC_VA),
+            (SMC2_VA, SMC2_VA),
+        ] {
+            put(
+                &mut memory,
+                l3 + 8 * (va / PAGE),
+                &leaf_all(pa).to_le_bytes(),
+            );
+        }
+        put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+        put(&mut memory, VBAR + 0x400, &HVC_VECTOR.to_le_bytes());
+        put(&mut memory, PAGE1_PA, &[FILL_ZVA; PAGE as usize]);
+        memory
+    };
+
+    // --- Part A: 500 DC ZVA loops at EL1 (DZE=0) and EL0 (DZE=1) run inline ---
+    for (el, sctlr_extra, privilege, label) in [
+        (ExceptionLevel::El1, 0u64, Privilege::Kernel, "EL1 DZE=0"),
+        (
+            ExceptionLevel::El0,
+            1u64 << 14, // DZE=1
+            Privilege::User,
+            "EL0 DZE=1",
+        ),
+    ] {
+        let mut memory = make_mem();
+        // Loop:
+        //   0: msr nzcv, x10
+        //   1: dc zva, x3
+        //   2: mrs x11, nzcv
+        //   3: subs x12, x12, #1
+        //   4: b.ne -4
+        //   5: svc #0 (EL0) or hvc #2 (EL1)
+        let stop_word = if el == ExceptionLevel::El0 {
+            0xd400_0001 // svc #0 -> traps to VBAR+0x400 (hvc #3)
+        } else {
+            HVC_DONE
+        };
+        let words = [
+            0xd51b_420a, // msr nzcv, x10
+            DC_ZVA_X3,   // dc zva, x3
+            0xd53b_420b, // mrs x11, nzcv
+            0xf100_058c, // subs x12, x12, #1
+            b_ne(-4),    // b.ne loop
+            stop_word,
+        ];
+        for (idx, w) in words.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = el;
+        cpu.pstate.sp = if el == ExceptionLevel::El1 {
+            StackSelect::El1
+        } else {
+            StackSelect::El0
+        };
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr((SCTLR_EL1_BOOTSTRAP & !(1 << 1)) | sctlr_extra);
+        // Unaligned Xt = PAGE1_VA + 0x80 + 0x27 -> must zero [0x80..0xc0) (64 bytes).
+        let unaligned_xt = PAGE1_VA + 0x80 + 0x27;
+        set_x(&mut cpu, 3, unaligned_xt);
+        set_x(&mut cpu, 10, TEST_NZCV);
+        set_x(&mut cpu, 12, ITERS);
+
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let mut cache = DispatchCache::default();
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            ITERS * 4,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        if el == ExceptionLevel::El0 {
+            assert_eq!(
+                provider_exit(&report),
+                (VBAR + 0x400, 3),
+                "{label}: {report}"
+            );
+            assert_eq!(cpu.el1.esr.0 >> 26, 0x15, "{label}: expected SVC #0 exit");
+        } else {
+            assert_eq!(provider_exit(&report), (CODE + 20, 2), "{label}: {report}");
+        }
+        assert_eq!(x(&cpu, 12), 0, "{label}: loop count");
+        assert_eq!(x(&cpu, 3), unaligned_xt, "{label}: Xt must be preserved");
+        assert_eq!(x(&cpu, 11), TEST_NZCV, "{label}: NZCV must be preserved");
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 0x80, 64),
+            vec![0u8; 64],
+            "{label}: [0x80..0xc0) (DCZID_EL0.BS=64B) must be zeroed"
+        );
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 0x7f, 1),
+            vec![FILL_ZVA],
+            "{label}: byte before 64B block must stay untouched"
+        );
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 0xc0, 1),
+            vec![FILL_ZVA],
+            "{label}: byte after 64B block must stay untouched"
+        );
+        let zva_exits = cache
+            .memory_exit_census()
+            .count(privilege, MemoryExitCause::DataCacheZero);
+        assert!(
+            zva_exits <= 1,
+            "{label}: 500 DC ZVA iterations must hit INLINE_WRITE_TLB after 1 cold fill (got dc_zva={zva_exits})"
+        );
+    }
+
+    // --- Part A2: DC ZVA, XZR on unmapped VA 0 faults cleanly with FAR=0 ---
+    {
+        let mut memory = make_mem();
+        for (idx, w) in [DC_ZVA_XZR, HVC_DONE].into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP & !(1 << 1));
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            8,
+        );
+        assert_eq!(provider_exit(&report), (VBAR + 0x200, 3), "{report}");
+        assert_eq!(cpu.el1.far.0, 0, "DC ZVA XZR fault must report FAR=0");
+        assert_eq!(
+            cpu.el1.esr.0, 0x9600_0047,
+            "expected L3 write translation fault for DC ZVA XZR"
+        );
+    }
+
+    // --- Part B: EL0 DZP=1 (DZE=0) traps EC=0x18 even after EL1 or EL0(DZE=1) warmed write TLB ---
+    {
+        let mut memory = make_mem();
+        // Run 1: EL0 with DZE=1 runs `dc zva, x3` at CODE+0 (warming EL0 INLINE_WRITE_TLB
+        // and caching the inline-DC-ZVA block for CODE+0!), then `svc #0`.
+        // Run 2: clear DZE=0 and re-enter CODE+0 at EL0 with refilled PAGE1_PA;
+        // BlockKey / chain identity MUST NOT reuse the DZE=1 block, and MUST trap EC=0x18!
+        for (idx, w) in [DC_ZVA_X3, 0xd400_0001u32].into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El0;
+        cpu.pstate.sp = StackSelect::El0;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr((SCTLR_EL1_BOOTSTRAP & !(1 << 1)) | (1 << 14)); // DZE=1
+        set_x(&mut cpu, 3, PAGE1_VA + 0x27);
+
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let mut cache = DispatchCache::default();
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let r1 = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(provider_exit(&r1), (VBAR + 0x400, 3), "{r1}");
+        assert_eq!(
+            cpu.el1.esr.0 >> 26,
+            0x15,
+            "first run with DZE=1 must reach SVC"
+        );
+        assert_eq!(page_bytes(&memory, PAGE1_PA, 0, 64), vec![0u8; 64]);
+
+        // Refill PAGE1_PA, clear SCTLR_EL1.DZE, and re-run the EXACT SAME PC at EL0.
+        put(&mut memory, PAGE1_PA, &[FILL_ZVA; 64]);
+        cpu.pstate.el = ExceptionLevel::El0;
+        cpu.pstate.sp = StackSelect::El0;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP & !(1 << 1) & !(1 << 14)); // DZE=0 -> DZP=1
+        let r2 = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(provider_exit(&r2), (VBAR + 0x400, 3), "{r2}");
+        assert_eq!(
+            cpu.el1.esr.0, 0x6212_dc68,
+            "EL0 DC ZVA with DZE=0 must trap with EC=0x18 SYS64 ISS"
+        );
+        assert_eq!(cpu.el1.elr.0, CODE);
+        assert_eq!(
+            page_bytes(&memory, PAGE1_PA, 0, 64),
+            vec![FILL_ZVA; 64],
+            "trapped EL0 DC ZVA must leave RAM untouched"
+        );
+    }
+
+    // --- Part C: Self-modifying code invalidation via DC ZVA ---
+    // Sub-case C1 (initially code-tracked) and C2 (warmed in INLINE_WRITE_TLB first,
+    // then executed via MarkCodePage, then zeroed by DC ZVA).
+    for (target_page, pre_warm_as_data, label) in [
+        (SMC_VA, false, "SMC initially code-tracked"),
+        (
+            SMC2_VA,
+            true,
+            "SMC pre-warmed as writable data before MarkCodePage",
+        ),
+    ] {
+        let mut memory = make_mem();
+        let target_fn = target_page + 0x40;
+        // Function at target_fn: `add x4, x4, #1; ret`
+        let fn_word0 = 0x9100_0484u32; // add x4, x4, #1
+        let fn_word1 = 0xd65f_03c0u32; // ret
+        if !pre_warm_as_data {
+            put(&mut memory, target_fn, &fn_word0.to_le_bytes());
+            put(&mut memory, target_fn + 4, &fn_word1.to_le_bytes());
+        }
+        // Main driver at CODE:
+        // If pre_warm_as_data:
+        //   dc zva, x3           (warms target_page into INLINE_WRITE_TLB!)
+        //   str x15, [x14]       (writes `add x4, x4, #1; ret` into target_fn)
+        // Common:
+        //   blr x14              (call 1 -> MarkCodePage + execute -> x4 == 1)
+        //   blr x14              (call 2 -> chained execution -> x4 == 2)
+        //   dc zva, x3           (zeroes [target_fn..target_fn+64) -> MUST invalidate!)
+        //   blr x14              (call 3 -> MUST fetch 0x0000_0000 -> Undefined!)
+        //   hvc #2
+        let mut driver = Vec::new();
+        if pre_warm_as_data {
+            driver.push(DC_ZVA_X3);
+            driver.push(0xf900_01cf); // str x15, [x14]
+        }
+        driver.extend([
+            0xd63f_01c0, // blr x14
+            0xd63f_01c0, // blr x14
+            DC_ZVA_X3,   // dc zva, x3
+            0xd63f_01c0, // blr x14
+            HVC_DONE,
+        ]);
+        for (idx, w) in driver.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * idx as u64, &w.to_le_bytes());
+        }
+        let mut cpu = CpuState::default();
+        cpu.pstate.el = ExceptionLevel::El1;
+        cpu.pstate.sp = StackSelect::El1;
+        cpu.pc = ProgramCounter(CODE);
+        cpu.el1.vbar = VirtualAddress(VBAR);
+        cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+        cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+        cpu.named.ttbr0 = SystemValue(TABLES);
+        cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP & !(1 << 1));
+        set_x(&mut cpu, 14, target_fn);
+        set_x(&mut cpu, 3, target_fn + 7); // unaligned inside target_fn's 64B line
+        set_x(&mut cpu, 4, 0);
+        set_x(
+            &mut cpu,
+            15,
+            u64::from(fn_word0) | (u64::from(fn_word1) << 32),
+        );
+
+        let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+        let mut cache = DispatchCache::default();
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut runner,
+            BlockLimits::default(),
+            64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            provider_exit(&report),
+            (VBAR + 0x200, 3),
+            "{label}: branching to DC-ZVA-zeroed code must take Undefined abort, not run stale block: {report}"
+        );
+        assert_eq!(
+            cpu.el1.esr.0 >> 26,
+            0x00,
+            "{label}: expected Unknown/Undefined exception (EC=0x00), got ESR={:#x}",
+            cpu.el1.esr.0
+        );
+        assert_eq!(
+            cpu.el1.elr.0, target_fn,
+            "{label}: Undefined ELR must be target_fn"
+        );
+        assert_eq!(
+            x(&cpu, 4),
+            2,
+            "{label}: third call must NOT execute stale cached `add x4, x4, #1`"
+        );
+        assert_eq!(
+            page_bytes(&memory, target_page, 0x40, 64),
+            vec![0u8; 64],
+            "{label}: zeroed code line must be all zeroes"
+        );
+        assert!(
+            report.work.chain.link_drops_for(LinkDropCause::Code) >= 1,
+            "{label}: DC ZVA to code page must drop TargetTable links with LinkDropCause::Code"
+        );
+    }
+}
