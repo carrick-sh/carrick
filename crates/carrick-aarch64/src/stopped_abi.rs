@@ -164,19 +164,30 @@ pub fn root_execution(
     )
 }
 
-/// Authenticate the exact released task on a stopped CPU independently of its
-/// former slot record. Every AArch64 carrier (HVF, soft) authenticates op 5
-/// (`PendingRetirement`) and ops 7/10 (`Retired`) crossings here.
-pub fn terminal_child_binding(
+/// Authenticate the exact released task on a stopped CPU in pending-retirement
+/// phase (op 5) independently of its former slot record.
+pub fn pending_retirement_child_binding(
     region: RetainedAbiRegion<'_>,
     cpu: carrick_guest_arch::CpuId,
-    phase: carrick_sched_core::TerminalPhase,
 ) -> Option<carrick_el1_abi::ExecutionBinding> {
     let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
     let (task, zone) = stopped_records(region, cpu)?;
     let binding = carrick_core::entry::binding(&task.execution, &task.mm);
     let source = carrick_el1_abi::BornInZoneSource { zone, slot };
-    carrick_core::entry::terminal_matches(binding, source, phase).then_some(binding)
+    carrick_core::entry::pending_retirement_matches(binding, source).then_some(binding)
+}
+
+/// Authenticate the exact released task on a stopped CPU in retired phase
+/// (ops 7 and 10) independently of its former slot record.
+pub fn retired_child_binding(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+) -> Option<carrick_el1_abi::ExecutionBinding> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
+    carrick_core::entry::retired_matches(binding, source).then_some(binding)
 }
 
 /// Queue head summary captured alongside a [`carrick_el1_abi::ArmEntryBindingFatal`] so

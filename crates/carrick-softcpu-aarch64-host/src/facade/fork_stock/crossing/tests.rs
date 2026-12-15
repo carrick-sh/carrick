@@ -555,8 +555,187 @@ impl carrick_core::mm::reservation::ReservationGeometry for SoftCrossingReservat
     }
 }
 
+struct TestReservationPolicy;
+
+impl carrick_core::mm::reservation::ReservationPolicy for TestReservationPolicy {
+    fn validates_layout(_layout: carrick_el1_abi::Layout) -> bool {
+        true
+    }
+    fn external_anonymous_aperture(
+        _layout: carrick_el1_abi::Layout,
+        _range: carrick_el1_abi::ReservationRange,
+        _user_end: u64,
+        _venue: carrick_el1_abi::AnonymousHintVenue,
+    ) -> bool {
+        false
+    }
+    fn active_value(_policy: carrick_el1_abi::ReservationPolicyPayload) -> u64 {
+        0
+    }
+    fn apply_value(_policy: &mut carrick_el1_abi::ReservationPolicyPayload, _value: u64) {}
+    fn admits_charges(
+        _policy: carrick_el1_abi::ReservationPolicyPayload,
+        _total: carrick_core::mm::reservation::Charges,
+        _removed: carrick_core::mm::reservation::Charges,
+        _added: carrick_core::mm::reservation::Charges,
+    ) -> Result<(), carrick_core::mm::reservation::Refusal> {
+        Ok(())
+    }
+    fn update_limits(
+        _policy: &mut carrick_el1_abi::ReservationPolicyPayload,
+        _address: u64,
+        _data: u64,
+    ) {
+    }
+    fn update_external_charges(
+        _policy: &mut carrick_el1_abi::ReservationPolicyPayload,
+        _address: u64,
+        _data: u64,
+    ) {
+    }
+    fn authenticates_maintenance(
+        _layout: carrick_el1_abi::Layout,
+        _request: carrick_el1_abi::ReservationRequest,
+        _pending_value: u64,
+    ) -> bool {
+        true
+    }
+    fn validates_attributes(
+        _node: &carrick_el1_abi::ReservationNodeData,
+        _set: carrick_el1_abi::ReservationNodeFlags,
+    ) -> bool {
+        true
+    }
+    fn inherits(_node: &carrick_el1_abi::ReservationNodeData) -> bool {
+        true
+    }
+    fn place<M: carrick_el1_abi::ReservationPolicyAccess>(
+        _root: &mut M,
+        placement: carrick_core::mm::reservation::Placement,
+        len: carrick_guest_arch::GuestLen,
+    ) -> Result<carrick_el1_abi::ReservationRange, carrick_core::mm::reservation::Refusal> {
+        let carrick_core::mm::reservation::Placement::Fixed(start) = placement else {
+            return Err(carrick_core::mm::reservation::Refusal::Invalid);
+        };
+        carrick_el1_abi::ReservationRange::new(start, start + len.raw())
+            .ok_or(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mmap<M: carrick_el1_abi::ReservationPolicyAccess>(
+        root: &mut M,
+        placement: carrick_core::mm::reservation::Placement,
+        len: carrick_guest_arch::GuestLen,
+        protection: carrick_el1_abi::ReservationProtection,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        let range = Self::place(root, placement, len)?;
+        root.propose(carrick_el1_abi::ReservationProposal {
+            range,
+            protection,
+            operation: carrick_el1_abi::ReservationOperation::Prepare,
+            result: carrick_guest_arch::UserVa::new(range.start()),
+            policy_value: carrick_guest_arch::UserVa::new(0),
+            require_coverage: false,
+            source: None,
+            flags: carrick_el1_abi::ReservationNodeFlags::ANONYMOUS,
+        })
+    }
+    fn mmap_private_file<M: carrick_el1_abi::ReservationPolicyAccess>(
+        _root: &mut M,
+        _placement: carrick_core::mm::reservation::Placement,
+        _len: carrick_guest_arch::GuestLen,
+        _protection: carrick_el1_abi::ReservationProtection,
+        _backing: carrick_el1_abi::HostBackingIdentity,
+        _sharing: carrick_el1_abi::FileMapSharing,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mremap<M: carrick_el1_abi::ReservationPolicyAccess>(
+        _root: &mut M,
+        _source: carrick_el1_abi::ReservationRange,
+        _new_len: carrick_guest_arch::GuestLen,
+        _target: carrick_core::mm::reservation::MoveTarget,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn brk<M: carrick_el1_abi::ReservationPolicyAccess>(
+        _root: &mut M,
+        _requested: carrick_guest_arch::UserVa,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn root_editable(_node: &carrick_el1_abi::ReservationNodeData) -> bool {
+        true
+    }
+    fn flags(node: &carrick_el1_abi::ReservationNodeData) -> carrick_el1_abi::ReservationNodeFlags {
+        carrick_el1_abi::ReservationNodeFlags::from_bits(u32::from(node.flags))
+            .unwrap_or(carrick_el1_abi::ReservationNodeFlags::ANONYMOUS)
+    }
+    fn protection(
+        node: &carrick_el1_abi::ReservationNodeData,
+    ) -> carrick_el1_abi::ReservationProtection {
+        carrick_el1_abi::ReservationProtection::from_bits(u64::from(node.prot))
+            .unwrap_or(carrick_el1_abi::ReservationProtection::READ_WRITE)
+    }
+    fn protection_ceiling(
+        node: &carrick_el1_abi::ReservationNodeData,
+    ) -> carrick_el1_abi::ReservationProtection {
+        Self::protection(node)
+    }
+    fn charged_data(_node: &carrick_el1_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charged_locked(_node: &carrick_el1_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charges_within(
+        _node: &carrick_el1_abi::ReservationNodeData,
+        _start: u64,
+        _end: u64,
+    ) -> carrick_core::mm::reservation::Charges {
+        carrick_core::mm::reservation::Charges::default()
+    }
+    fn mapping(
+        node: &carrick_el1_abi::ReservationNodeData,
+        generation: ReservationGeneration,
+    ) -> Result<carrick_core::mm::reservation::Mapping, carrick_core::mm::reservation::Refusal>
+    {
+        Ok(carrick_core::mm::reservation::Mapping {
+            range: carrick_el1_abi::ReservationRange::new(node.start, node.end)
+                .ok_or(carrick_core::mm::reservation::Refusal::Invalid)?,
+            protection: Self::protection(node),
+            anonymous: true,
+            flags: Self::flags(node),
+            generation,
+            host_backing: None,
+        })
+    }
+    fn same_mapping(
+        node: &carrick_el1_abi::ReservationNodeData,
+        other: &carrick_el1_abi::ReservationNodeData,
+    ) -> bool {
+        node.prot == other.prot && node.flags == other.flags
+    }
+    fn charges_data(
+        _flags: carrick_el1_abi::ReservationNodeFlags,
+        _protection: carrick_el1_abi::ReservationProtection,
+    ) -> bool {
+        false
+    }
+}
+
+fn test_reservation_layout() -> carrick_el1_abi::Layout {
+    carrick_el1_abi::Layout {
+        heap: carrick_el1_abi::ReservationRange::new(0x1000, 0x10_0000).unwrap(),
+        arena: carrick_el1_abi::ReservationRange::new(0x10_0000, 0x100_0000).unwrap(),
+        policy: carrick_el1_abi::ReservationPolicyPayload::new([0; 5]),
+    }
+}
+
 type TestSharedReservations = carrick_core::mm::reservation::SharedReservations<
-    carrick_personality_linux::mm::LinuxReservationPolicy,
+    TestReservationPolicy,
     SoftCrossingReservationGeometry,
 >;
 
@@ -582,7 +761,6 @@ fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owe
     use carrick_guest_arch::{
         AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa, SlotId,
     };
-    use carrick_personality_linux::mm::LinuxReservationLayout;
     use carrick_sched_core::ExecutionSlot;
     use carrick_sched_core::spaces::notification::{
         SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
@@ -681,15 +859,7 @@ fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owe
             .add(EL1_RESERVATIONS_OFFSET as usize)
             .cast::<RetiredReservationTable>()
     };
-    let layout = LinuxReservationLayout {
-        heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
-        arena: ReservationRange::new(0x10_0000, 0x100_0000).unwrap(),
-        brk: 0x1000,
-        address_limit: u64::MAX,
-        data_limit: u64::MAX,
-        external_address_bytes: 0,
-        external_data_bytes: 0,
-    };
+    let layout = test_reservation_layout();
     let deliver = |_: &carrick_el1_abi::ZoneTables,
                    _: carrick_sched_core::Waker,
                    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
@@ -1439,7 +1609,6 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
     use carrick_guest_arch::{
         AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa, SlotId,
     };
-    use carrick_personality_linux::mm::LinuxReservationLayout;
     use carrick_sched_core::spaces::notification::{
         SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
     };
@@ -1528,15 +1697,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
             .add(EL1_RESERVATIONS_OFFSET as usize)
             .cast::<RetiredReservationTable>()
     };
-    let layout = LinuxReservationLayout {
-        heap: ReservationRange::new(0x1000, 0x10_0000).unwrap(),
-        arena: ReservationRange::new(0x10_0000, 0x100_0000).unwrap(),
-        brk: 0x1000,
-        address_limit: u64::MAX,
-        data_limit: u64::MAX,
-        external_address_bytes: 0,
-        external_data_bytes: 0,
-    };
+    let layout = test_reservation_layout();
     let deliver = |_: &carrick_el1_abi::ZoneTables,
                    _: carrick_sched_core::Waker,
                    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<

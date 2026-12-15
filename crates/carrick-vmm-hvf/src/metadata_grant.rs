@@ -78,18 +78,6 @@ pub trait NativeWaitChannelWake: std::fmt::Debug + Send + Sync {
     fn wake(&self, mm: carrick_el1_abi::EntryMmKey, address: core::num::NonZeroU64) -> Option<u32>;
 }
 
-/// Authenticate the exact released task, independently of its former record.
-/// The CPU is synchronously stopped; a new slot entry invalidates this custody.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn terminal_child_binding(
-    custody: &crate::trap::CarrierVmCustody,
-    cpu: carrick_guest_arch::CpuId,
-    phase: carrick_sched_core::TerminalPhase,
-) -> Option<carrick_el1_abi::ExecutionBinding> {
-    let region = retained_abi_region(custody)?;
-    carrick_aarch64::stopped_abi::terminal_child_binding(region, cpu, phase)
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn service_terminal_operation(
     custody: &Arc<crate::trap::CarrierVmCustody>,
@@ -105,15 +93,13 @@ fn service_terminal_operation(
     if !request_has_live_vm(custody, generation) || expected_cpu != u64::from(cpu.raw()) {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
-    let Some(binding) = terminal_child_binding(
-        custody,
-        cpu,
+    let Some(binding) = retained_abi_region(custody).and_then(|region| {
         if retired {
-            carrick_sched_core::TerminalPhase::Retired
+            carrick_aarch64::stopped_abi::retired_child_binding(region, cpu)
         } else {
-            carrick_sched_core::TerminalPhase::PendingRetirement
-        },
-    ) else {
+            carrick_aarch64::stopped_abi::pending_retirement_child_binding(region, cpu)
+        }
+    }) else {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     if retired {

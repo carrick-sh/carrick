@@ -581,11 +581,7 @@ pub unsafe fn serve_child_reclaim<
     if args[2] != u64::from(cpu.raw()) {
         return Ok(denied);
     }
-    let Some(binding) = crate::stopped_abi::terminal_child_binding(
-        region,
-        cpu,
-        carrick_sched_core::TerminalPhase::Retired,
-    ) else {
+    let Some(binding) = crate::stopped_abi::retired_child_binding(region, cpu) else {
         return Ok(denied);
     };
     let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
@@ -637,13 +633,7 @@ pub fn serve_wait_channel_wake(
     if args[2] != u64::from(cpu.raw()) {
         return denied;
     }
-    if crate::stopped_abi::terminal_child_binding(
-        region,
-        cpu,
-        carrick_sched_core::TerminalPhase::Retired,
-    )
-    .is_none()
-    {
+    if crate::stopped_abi::retired_child_binding(region, cpu).is_none() {
         return denied;
     }
     let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
@@ -701,11 +691,7 @@ pub fn serve_child_retire(
     if args[1] != u64::from(cpu.raw()) {
         return Ok(denied);
     }
-    let Some(binding) = crate::stopped_abi::terminal_child_binding(
-        region,
-        cpu,
-        carrick_sched_core::TerminalPhase::PendingRetirement,
-    ) else {
+    let Some(binding) = crate::stopped_abi::pending_retirement_child_binding(region, cpu) else {
         return Ok(denied);
     };
     let Some((task, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
