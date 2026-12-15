@@ -3541,6 +3541,9 @@ pub enum SyscallFrameSource {
     SchedulerSavedReplay = 7,
     HostIpcReplay = 8,
     FutexErrorReturn = 9,
+    /// #4099 diagnostics: a scheduler switch-in loaded a futex frame and
+    /// applied no result to it.
+    UnresultedFutexResume = 10,
 }
 impl SyscallFrameSource {
     pub const fn label(self) -> &'static str {
@@ -3554,6 +3557,7 @@ impl SyscallFrameSource {
             Self::SchedulerSavedReplay => "scheduler-saved-replay",
             Self::HostIpcReplay => "host-ipc-replay",
             Self::FutexErrorReturn => "futex-error-return",
+            Self::UnresultedFutexResume => "unresulted-futex-resume",
         }
     }
     fn from_code(code: u64) -> Option<Self> {
@@ -3567,6 +3571,7 @@ impl SyscallFrameSource {
             7 => Self::SchedulerSavedReplay,
             8 => Self::HostIpcReplay,
             9 => Self::FutexErrorReturn,
+            10 => Self::UnresultedFutexResume,
             _ => return None,
         })
     }
@@ -3960,6 +3965,32 @@ impl Counters {
         ]);
     }
 
+    /// #4099 diagnostics: a switch-in loaded a futex frame and applied no
+    /// result to it. `why` packs the record id, its raw handback after the
+    /// selection, the resume action code and the record's flags.
+    pub fn record_unresulted_futex_resume(&self, frame: &TrapFrame, why: [u64; 6]) {
+        if frame.x[8] != carrick_syscall_abi::nr::FUTEX.raw() {
+            return;
+        }
+        self.publish_syscall_frame([
+            SyscallFrameSource::UnresultedFutexResume as u64,
+            frame.x[8],
+            frame.elr,
+            frame.slot,
+            why[0],
+            why[1],
+            why[2],
+            why[3],
+            frame.x[0],
+            frame.x[1],
+            frame.x[2],
+            frame.x[3],
+            why[4],
+            why[5],
+            frame.esr,
+        ]);
+    }
+
     /// The final ARM native refusal owns the actual errno 38 decision but has
     /// no execution binding parameter. Zero identity fields mean unavailable.
     pub fn record_futex_refusal(&self, frame: &TrapFrame) {
@@ -3999,6 +4030,25 @@ impl Counters {
             let source = SyscallFrameSource::from_code(word(1)).map_or("unknown", |s| s.label());
             if word(1) == SyscallFrameSource::FutexErrorReturn as u64 {
                 Self::write_futex_error_sample(output, sample, row)?;
+                continue;
+            }
+            if word(1) == SyscallFrameSource::UnresultedFutexResume as u64 {
+                writeln!(
+                    output,
+                    "unresulted-futex-resume sample={sample} pc={:#x} slot={} record={} handback={} resume={} flags={:#x} x0..x3=[{:#x},{:#x},{:#x},{:#x}] saved_pc_word={:#x} selected_result={:#x}",
+                    word(3),
+                    word(4),
+                    word(5),
+                    word(6),
+                    word(7),
+                    word(8),
+                    word(9),
+                    word(10),
+                    word(11),
+                    word(12),
+                    word(13),
+                    word(14),
+                )?;
                 continue;
             }
 
