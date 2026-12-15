@@ -349,3 +349,94 @@ fn a_misaligned_record_is_invalid_and_untouched_on_every_route() {
         }
     }
 }
+
+/// The shared ARM step a settled loan's release goes through: it publishes
+/// only the authenticated parent's `PendingEdit`, in the zone of the
+/// crossing's own region, and delivers through the carrier's wake. A parent
+/// whose notifications are not admitted has no live source: nothing is
+/// published and the step answers `false`. Another MM's `PendingEdit` and
+/// the parent's other causes never move.
+#[test]
+fn publish_settled_releases_only_the_parents_pending_edit_on_a_live_source() {
+    use carrick_sched_core::spaces::notification::SpaceWaitCause;
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = stopped_lane(&mut storage);
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: the test owns the whole region for its lifetime.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let sibling_ttbr = (9 << 48) | 0xb_0000;
+    let sibling = zone
+        .spaces
+        .publish_closed(7, sibling_ttbr, sibling_ttbr)
+        .unwrap();
+    zone.spaces.open(sibling);
+    let execution = crate::stopped_abi::stopped_execution(region, cpu, TTBR0).unwrap();
+    let (address, _) = stack_record(CPU);
+    // SAFETY: the test's stack stands stopped; this row takes no record view.
+    let stopped = unsafe { StoppedForkCrossing::new(region, cpu, address, u64::from(CPU), TTBR0) };
+    let delivered = core::cell::Cell::new(0u32);
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+        delivered.set(delivered.get() + 1);
+    };
+
+    assert!(
+        !stopped.publish_settled(execution, &deliver),
+        "a parent with no live notification source was published"
+    );
+    assert_eq!(
+        delivered.get(),
+        0,
+        "an unpublished release delivered a wake"
+    );
+
+    let admit = |mm: u64| {
+        zone.space_entry(core::num::NonZeroU64::new(mm).unwrap())
+            .unwrap()
+            .admit_notifications(
+                core::num::NonZeroU64::MIN,
+                &carrick_sched_core::BoundedSpin(0),
+                &|effects| {
+                    let _ = effects.defer_handbacks();
+                },
+            )
+            .unwrap();
+    };
+    admit(5);
+    admit(7);
+    let lease = |mm: u64| {
+        zone.space_entry(core::num::NonZeroU64::new(mm).unwrap())
+            .and_then(|entry| entry.live_notifications().ok())
+            .unwrap()
+    };
+    let observe = |mm: u64, cause| {
+        let source = lease(mm);
+        (source.key(cause), source.observe(cause))
+    };
+    let still = |mm: u64, (key, snapshot)| lease(mm).still_at(key, snapshot);
+    let pending = observe(5, SpaceWaitCause::PendingEdit);
+    let reservations = observe(5, SpaceWaitCause::Reservations);
+    let sibling_pending = observe(7, SpaceWaitCause::PendingEdit);
+
+    assert!(
+        stopped.publish_settled(execution, &deliver),
+        "the parent's live source was not published"
+    );
+    assert_eq!(
+        delivered.get(),
+        1,
+        "the release did not deliver through the carrier's wake exactly once"
+    );
+    assert!(!still(5, pending), "the parent's PendingEdit did not move");
+    assert!(still(5, reservations), "the parent's Reservations moved");
+    assert!(
+        still(7, sibling_pending),
+        "a sibling MM's PendingEdit moved"
+    );
+}
