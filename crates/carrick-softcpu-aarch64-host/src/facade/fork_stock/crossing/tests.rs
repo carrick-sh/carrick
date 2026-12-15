@@ -893,3 +893,159 @@ fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owe
     let (abort_word, _) = carrier.cross(ForkStockSettlement::abort(loan4));
     assert_eq!(abort_word, METADATA_GRANT_SUCCESS);
 }
+
+/// Op-3 `Descriptor` on soft's production crossing entry
+/// (`service_soft_fork_stock`): authenticates the stopped child execution
+/// through `ChildIncarnation`, refuses a wrong generation or wrong incarnation
+/// (`DENIED`, leaving the pending reply untouched), settles the exact pending
+/// `PortalGrantSlot` transaction (`SUCCESS`, consuming the pending reply), and
+/// refuses a replay of the spent settlement (`DENIED`).
+#[test]
+fn soft_op3_descriptor_settles_authenticated_child_reply_and_refuses_stale_or_foreign() {
+    use carrick_el1_abi::{
+        NativeDescriptorSettlement, PortalGrantSlot, PortalGrantWindow, ReservationIncarnation,
+        ReservationProtection, ReservationRange,
+    };
+    use carrick_guest_arch::{FrameGpa, RootGpa};
+    use carrick_hal::fork_stock::NoTableLedger;
+
+    let mut carrier = carrier();
+    let loan = carrier.loan();
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let completion = carrier.completion(loan);
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let child_ttbr0 = (u64::from(loan.asid.expect("loan granted an ASID").raw()) << 48)
+        | child_root.address().raw();
+    let child_owner = completion.child;
+    let reply_gen = NonZeroU64::new(7).unwrap();
+    let wrong_gen = NonZeroU64::new(9).unwrap();
+
+    // Switch CPU 0's stopped lane to run CHILD_MM under child_ttbr0.
+    // SAFETY: zeroed EL1 region owned by this test's stage 2.
+    unsafe { test_lane::stopped_lane(carrier.region, CPU, CHILD_MM, child_ttbr0) };
+
+    // Place a zeroed PortalGrantSlot inside bootstrap metadata and stage an
+    // inherited prepared-page reply for FRAME's VA through the neutral stock.
+    let slot_va = EL1_REGION_BASE + EL1_BOOTSTRAP_METADATA_OFFSET + 0x2000;
+    let slot_ptr = carrier.at::<PortalGrantSlot>(slot_va);
+    // SAFETY: aligned bootstrap metadata range inside the mapped EL1 region.
+    unsafe { slot_ptr.write(PortalGrantSlot::new()) };
+    let slot_ref: &PortalGrantSlot = unsafe { &*slot_ptr };
+    let fault_va = 0x7f00_0000_0000 + (FRAME & 0xffff_f000);
+    let window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: child_owner.carrier(),
+            mm: child_owner.mm(),
+            incarnation: child_owner.incarnation(),
+            sequence: reply_gen,
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    let txn = carrier.stock.with_owner_mut(|owner| {
+        owner
+            .stage_native_prepared_reply(
+                &mut NoTableLedger,
+                child_owner,
+                child_root,
+                slot_ref,
+                window,
+            )
+            .expect("stage prepared reply")
+            .expect("inherited frame produced a descriptor txn")
+    });
+    assert_eq!(txn.id.generation, reply_gen);
+
+    let cross_child = |carrier: &mut Carrier, record: NativeDescriptorSettlement| {
+        let va = Carrier::record_va();
+        // SAFETY: CPU 0's stack in the mapped EL1 region.
+        unsafe { carrier.at::<NativeDescriptorSettlement>(va).write(record) };
+        let word = service_soft_fork_stock(
+            &mut carrier.stage2,
+            &carrier.aperture,
+            &carrier.stock,
+            CpuId::new(CPU),
+            KernelVa::new(va),
+            u64::from(CPU),
+            child_ttbr0,
+        )
+        .expect("descriptor crossing serves without carrier fault");
+        // SAFETY: as above.
+        (word, unsafe {
+            carrier.at::<NativeDescriptorSettlement>(va).read()
+        })
+    };
+
+    let slot_kva = KernelVa::new(slot_va);
+
+    // Negative row 1: wrong generation is refused DENIED and leaves pending reply intact.
+    let mut bad_gen = NativeDescriptorSettlement::EMPTY;
+    bad_gen
+        .initialize(child_owner, wrong_gen, slot_kva)
+        .unwrap();
+    let (word, mut out) = cross_child(&mut carrier, bad_gen);
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "wrong generation descriptor settlement must be refused DENIED (not INVALID)"
+    );
+    assert_eq!(out.take(child_owner, wrong_gen, slot_kva), Some(Err(())));
+
+    // Negative row 2: mismatched incarnation is refused DENIED and leaves pending reply intact.
+    // SAFETY: test constructs a mismatched incarnation handle to assert refusal.
+    let foreign_owner = unsafe {
+        El1MmHandle::from_admitted_owner(
+            child_owner.carrier(),
+            child_owner.mm(),
+            NonZeroU64::new(99).unwrap(),
+        )
+    };
+    let mut bad_inc = NativeDescriptorSettlement::EMPTY;
+    bad_inc
+        .initialize(foreign_owner, reply_gen, slot_kva)
+        .unwrap();
+    let (word, mut out) = cross_child(&mut carrier, bad_inc);
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "wrong incarnation descriptor settlement must be refused DENIED"
+    );
+    assert_eq!(out.take(foreign_owner, reply_gen, slot_kva), Some(Err(())));
+
+    // Positive row: exact owner + generation + slot settles cleanly (withdrawing
+    // the unclaimed prepared reply) and answers SUCCESS.
+    let mut good = NativeDescriptorSettlement::EMPTY;
+    good.initialize(child_owner, reply_gen, slot_kva).unwrap();
+    let (word, mut out) = cross_child(&mut carrier, good);
+    assert_eq!(
+        word, METADATA_GRANT_SUCCESS,
+        "authenticated child descriptor settlement must succeed"
+    );
+    assert_eq!(out.take(child_owner, reply_gen, slot_kva), Some(Ok(())));
+
+    // Negative row 3: replaying the spent settlement is refused DENIED.
+    let mut replay = NativeDescriptorSettlement::EMPTY;
+    replay.initialize(child_owner, reply_gen, slot_kva).unwrap();
+    let (word, mut out) = cross_child(&mut carrier, replay);
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "replayed descriptor settlement must be refused DENIED"
+    );
+    assert_eq!(out.take(child_owner, reply_gen, slot_kva), Some(Err(())));
+
+    // Drain at teardown so the committed child returns its frame pin cleanly.
+    let Carrier {
+        mut stage2,
+        mut stock,
+        ..
+    } = carrier;
+    assert_eq!(stock.drain_at_teardown(&mut stage2), 1);
+}
