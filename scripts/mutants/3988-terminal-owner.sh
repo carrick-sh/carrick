@@ -161,7 +161,11 @@ for mutant in "$@"; do
     esac
     case "$mutant" in
         M-bypass-idle-settle) detail='the SIGKILL fixture must settle an idle root exit' ;;
-        M-no-lane-verdict) detail='idle-vCPU root exit: root exit owner .* is not a live host thread|the idle lane must apply the ring' ;;
+        # Without the lane's verdict the pool hands the crossing to a host
+        # owner: with ring-owned births there is none (OwnerGone); with a
+        # host-born exiting member, no loop top takes the verdict any more, so
+        # the woken owner resumes the record the crossing already retired.
+        M-no-lane-verdict) detail='idle-vCPU root exit: root exit owner .* is not a live host thread|the idle lane must apply the ring|zone resume: record .* is gone' ;;
         M-no-maintenance-root) detail='the idle root exit must restore the maintenance TTBR0' ;;
     esac
     rc=0
