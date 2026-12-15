@@ -1,0 +1,4 @@
+test = "carrick_softcpu_aarch64_host::facade::owner_fork::tests::soft_unmap_refuses_to_cut_part_of_a_pinned_window_and_changes_nothing"
+reason = "#4128: a fork pin now isolates its span into a window of its own, so a cut beside a pinned page succeeds instead of being refused. The refusal survives only for a cut through part of a span one pin names; the replacement keeps that negative row, with nothing changed, and adds the cut beside the span."
+replaced_by = "carrick_softcpu_aarch64_host::facade::owner_fork::tests::soft_unmap_refuses_to_cut_part_of_a_pinned_multi_page_span_and_changes_nothing"
+pr = 4131
