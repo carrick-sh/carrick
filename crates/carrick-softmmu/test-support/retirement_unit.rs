@@ -1485,3 +1485,41 @@ fn code_epoch_bumps_on_write_clear_and_extent_removal() {
         }
     }
 }
+
+#[test]
+fn extent_epoch_exhaustion_makes_table_terminal_instead_of_wrapping() {
+    let mut table = ExtentTable::new().expect("fresh domain");
+    let rec_a = ExtentRecord::new(
+        FrameGpa::new(0x10_0000),
+        crate::PAGE_SIZE_4K,
+        OwnerGeneration::FIRST,
+    );
+    let rec_b = ExtentRecord::new(
+        FrameGpa::new(0x20_0000),
+        crate::PAGE_SIZE_4K,
+        OwnerGeneration::FIRST,
+    );
+    assert!(table.install(rec_a));
+    table.set_epochs_for_test(u64::MAX, 0);
+    assert!(
+        !table.install(rec_b),
+        "overflowing placement_epoch must refuse"
+    );
+    assert!(
+        table.is_terminal(),
+        "overflowing placement_epoch must make table terminal"
+    );
+
+    let mut table2 = ExtentTable::new().expect("fresh domain 2");
+    assert!(table2.install(rec_a));
+    table2.set_epochs_for_test(1, u64::MAX);
+    assert_eq!(
+        table2.remove(FrameGpa::new(0x10_0000), None).err(),
+        Some(ExtentEditError::Exhausted),
+        "overflowing retirement_epoch must return Exhausted"
+    );
+    assert!(
+        table2.is_terminal(),
+        "overflowing retirement_epoch must make table terminal"
+    );
+}

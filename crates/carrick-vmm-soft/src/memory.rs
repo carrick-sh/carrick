@@ -22,7 +22,9 @@ use carrick_softcpu_x86::{
     ApicCluster, ExtentRecord, ExtentTable, FrameGpa, LinearPlacement, MmioHoles, OwnerGeneration,
     RootGpa, SoftMmuMemory,
 };
-use carrick_softmmu::{HostWriteError, PAGE_SIZE_4K, PlacementSegment};
+use carrick_softmmu::{
+    ExtentEpoch, ExtentRefresh, ExtentViewCursor, HostWriteError, PAGE_SIZE_4K, PlacementSegment,
+};
 use carrick_x86_cpl0_host::carrier_memory::{BackingExtent, CarrierMemoryIo, CarrierMemoryRegion};
 use carrick_x86_cpl0_host::cpl0_boot::retained_slots::RetainedCarrierSlots;
 use carrick_x86_cpl0_host::cpl0_boot::{ProductionCpuFactory, fail};
@@ -168,7 +170,7 @@ impl SoftVm {
         Ok(())
     }
 
-    fn sync_extents(&self) -> Result<bool, TrapError> {
+    fn sync_extents(&self) -> Result<ExtentEpoch, TrapError> {
         let _sync_guard = self
             .sync_lock
             .lock()
@@ -181,7 +183,7 @@ impl SoftVm {
                 .ok_or_else(|| fail("soft slots changed without retained backing publication"))?;
             let seq = slots.retained_seq;
             if seq <= slots.published_seq {
-                return Ok(false);
+                return Ok(self.with_extents(ExtentTable::epoch));
             }
             let mut retired = Vec::new();
             let mut kept_bases = BTreeSet::new();
@@ -213,7 +215,7 @@ impl SoftVm {
         let changed = !retired_bases.is_empty() || !to_install.is_empty();
         if !changed {
             self.slots().published_seq = seq;
-            return Ok(false);
+            return Ok(self.with_extents(ExtentTable::epoch));
         }
 
         for base in retired_bases {
@@ -235,7 +237,7 @@ impl SoftVm {
             placement: SoftCarrierMemory::placement_for(&retained)?,
             _retained: retained,
         });
-        {
+        let epoch = {
             let mut extents = self.extents.write().unwrap_or_else(PoisonError::into_inner);
             for region in &to_install {
                 SoftCarrierMemory::install_extent(&mut extents, region)?;
@@ -244,12 +246,13 @@ impl SoftVm {
                 .placement
                 .write()
                 .unwrap_or_else(PoisonError::into_inner) = Some(next_placement);
-        }
+            extents.epoch()
+        };
 
         let mut slots = self.slots();
         slots.published_extents = next_published;
         slots.published_seq = seq;
-        Ok(true)
+        Ok(epoch)
     }
 }
 
@@ -322,6 +325,7 @@ impl CarrierMemoryIo for SoftVm {
 /// [`ExtentTable`] invalidation domain.
 pub struct SoftCarrierMemory {
     vm: SoftVm,
+    extent_cursor: ExtentViewCursor,
     last_host_write_seq: u64,
 }
 
@@ -331,10 +335,11 @@ impl SoftCarrierMemory {
     }
 
     pub fn new(vm: &SoftVm, root: u64) -> Result<Self, TrapError> {
-        let _ = vm.sync_extents()?;
+        let epoch = vm.sync_extents()?;
         let last_host_write_seq = vm.slots().host_write_seq;
         let mut memory = Self {
             vm: vm.clone(),
+            extent_cursor: ExtentViewCursor::at(epoch),
             last_host_write_seq,
         };
         memory.admit_root(root)?;
@@ -380,11 +385,14 @@ impl SoftCarrierMemory {
         }
     }
 
-    /// Refresh the published slot snapshot while the vCPU is stopped. Keep
-    /// the same shared invalidation domain and frame code generations across
-    /// reuse.
-    pub fn refresh(&mut self) -> Result<bool, TrapError> {
-        self.vm.sync_extents()
+    /// Refresh the published slot snapshot while the vCPU is stopped and
+    /// advance this view's independent [`ExtentViewCursor`]. Keep the same
+    /// shared invalidation domain and frame code generations across reuse.
+    pub fn refresh(&mut self) -> Result<ExtentRefresh, TrapError> {
+        let epoch = self.vm.sync_extents()?;
+        self.extent_cursor
+            .observe(epoch)
+            .map_err(|error| fail(format!("soft extent cursor: {error:?}")))
     }
 
     /// Invalidate every host-written page recorded after this view's cursor.
@@ -582,7 +590,9 @@ mod tests {
                 .is_err(),
             "a GPA past the last registered slot stays unplaced"
         );
-        assert!(!memory.refresh().expect("an unchanged refresh"));
+        let unchanged = memory.refresh().expect("an unchanged refresh");
+        assert!(!unchanged.placement_changed());
+        assert!(!unchanged.invalidated_existing());
     }
 
     #[test]
@@ -617,7 +627,9 @@ mod tests {
 
         // Retire the child slot: the root slot stays registered unchanged.
         publish(&vm, [(0, slot(0, ROOT_GPA, &mut root_host, &root_backing))]);
-        assert!(memory.refresh().expect("refresh retires the slot"));
+        let retired = memory.refresh().expect("refresh retires the slot");
+        assert!(retired.placement_changed());
+        assert!(retired.invalidated_existing());
         assert!(
             memory.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_none()),
             "the retired slot's extent must be removed"
@@ -649,7 +661,9 @@ mod tests {
                 ),
             ],
         );
-        assert!(memory.refresh().expect("refresh installs the replacement"));
+        let installed = memory.refresh().expect("refresh installs the replacement");
+        assert!(installed.placement_changed());
+        assert!(!installed.invalidated_existing());
         assert!(memory.with_extents(|e| e.lookup_span(CHILD_GPA, 4096).is_some()));
         let fresh = [0xc3_u8; 8];
         memory
@@ -712,8 +726,9 @@ mod tests {
         let refresh_done = Arc::new(AtomicBool::new(false));
         let refresh_done_bg = Arc::clone(&refresh_done);
         let handle = std::thread::spawn(move || {
-            let changed = view0.refresh().expect("refresh retires child");
-            assert!(changed);
+            let refresh = view0.refresh().expect("refresh retires child");
+            assert!(refresh.placement_changed());
+            assert!(refresh.invalidated_existing());
             refresh_done_bg.store(true, Ordering::Release);
             view0
         });
@@ -759,7 +774,9 @@ mod tests {
                 ),
             ],
         );
-        assert!(view0.refresh().expect("refresh installs replacement"));
+        let installed = view0.refresh().expect("refresh installs replacement");
+        assert!(installed.placement_changed());
+        assert!(!installed.invalidated_existing());
         let auth = view1
             .with_extents(|e| e.authenticate_frame(FrameGpa::new(CHILD_GPA), BOOT_GENERATION))
             .expect("authenticate replacement gpa");
@@ -893,8 +910,7 @@ mod tests {
             use carrick_x86::{X86Reg, X86Vcpu as _};
             let view = SoftCarrierMemory::new(&vm, pml4).expect("soft view");
             let cpuid = soft_cpuid_for(apic_id);
-            let mut machine =
-                SoftMachine::new(view, Box::new(cpuid.clone())).expect("soft machine");
+            let mut machine = SoftMachine::new(view, Box::new(cpuid)).expect("soft machine");
             {
                 let mut boot = crate::cpu::SoftBootVcpu::new(machine.context_mut(), &cpuid);
                 boot.set_gpr(X86Reg::Cr3, pml4).expect("cr3");
@@ -1002,6 +1018,71 @@ mod tests {
             runner0.machine().context().tlb_flush_generation() > gen0_retire,
             "runner0 must ALSO flush SoftTlb on retirement even after sibling runner1 refreshed first"
         );
+        // After retirement, runner0 must NOT hit a stale SoftTlb entry for CHILD_GPA.
+        {
+            let (cpu, mem) = runner0.machine_mut().parts_mut();
+            let res = translate_va(cpu.context_mut(), mem, CHILD_GPA, SoftAccessKind::Read);
+            assert!(
+                res.is_err(),
+                "retired CHILD_GPA must not hit stale SoftTlb in runner0: {res:?}"
+            );
+        }
+
+        // 3b. In-place slot replacement at CHILD_GPA (one publish swaps backing host):
+        // first re-install child_host so both vCPUs cache it, then swap to replacement_host
+        // in one publish, with sibling runner1 refreshing FIRST.
+        let mut replacement_host = Box::new(HostPages::<1>([[0xee; 4096]; 1]));
+        let replacement_backing = Arc::new(
+            BackingExtent::private(FrameGpa::new(CHILD_GPA), 4096).expect("replacement backing"),
+        );
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (1, slot(1, CHILD_GPA, &mut child_host, &child_backing)),
+                (2, slot(2, EXTRA_A_GPA, &mut extra_a_host, &extra_a_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+            ],
+        );
+        runner0.refresh_memory().expect("runner0 reinstall child");
+        runner1.refresh_memory().expect("runner1 reinstall child");
+        for runner in [&mut runner0, &mut runner1] {
+            let (cpu, mem) = runner.machine_mut().parts_mut();
+            let ptr = translate_va(cpu.context_mut(), mem, CHILD_GPA, SoftAccessKind::Read)
+                .expect("re-warm CHILD_GPA");
+            assert_eq!(ptr as usize, child_host.0[0].as_ptr() as usize);
+        }
+        let gen0_swap = runner0.machine().context().tlb_flush_generation();
+        let gen1_swap = runner1.machine().context().tlb_flush_generation();
+        publish(
+            &vm,
+            [
+                (0, slot(0, ROOT_GPA, &mut root_host, &root_backing)),
+                (
+                    1,
+                    slot(1, CHILD_GPA, &mut replacement_host, &replacement_backing),
+                ),
+                (2, slot(2, EXTRA_A_GPA, &mut extra_a_host, &extra_a_backing)),
+                (3, slot(3, EXTRA_B_GPA, &mut extra_b_host, &extra_b_backing)),
+            ],
+        );
+        runner1.refresh_memory().expect("runner1 swap first");
+        runner0.refresh_memory().expect("runner0 swap second");
+        assert!(runner1.machine().context().tlb_flush_generation() > gen1_swap);
+        assert!(
+            runner0.machine().context().tlb_flush_generation() > gen0_swap,
+            "in-place slot replacement must flush runner0 SoftTlb even after runner1 refreshed first"
+        );
+        {
+            let (cpu, mem) = runner0.machine_mut().parts_mut();
+            let ptr = translate_va(cpu.context_mut(), mem, CHILD_GPA, SoftAccessKind::Read)
+                .expect("runner0 resolves replacement backing");
+            assert_eq!(
+                ptr as usize,
+                replacement_host.0[0].as_ptr() as usize,
+                "runner0 must resolve replacement host backing, never stale child_host"
+            );
+        }
 
         // 4. Retirement followed by a pure disjoint addition before runner0 refreshes:
         // the later addition must NOT mask the unseen retirement from runner0.

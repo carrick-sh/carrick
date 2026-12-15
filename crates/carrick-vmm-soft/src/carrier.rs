@@ -333,7 +333,7 @@ impl SoftRunner {
 
     pub(crate) fn refresh_memory(&mut self) -> Result<(), TrapError> {
         let (cpu, memory) = self.machine.parts_mut();
-        if memory.refresh()? {
+        if memory.refresh()?.invalidated_existing() {
             // Includes the execute plane. Cached blocks re-authenticate
             // the mapped frame and its code generation on their next entry.
             cpu.context_mut().flush_tlb();

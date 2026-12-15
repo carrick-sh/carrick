@@ -2076,4 +2076,246 @@ mod aarch64_seam {
         ));
         Ok(())
     }
+
+    /// #4117 ARM witness on the shared `carrick-softmmu` `ExtentTable` +
+    /// `ExtentViewCursor` seam: two independent cursors observe disjoint
+    /// additions (`placement_changed && !invalidated_existing`), removals
+    /// (`placement_changed && invalidated_existing`), and a removal masked by a
+    /// subsequent addition; foreign and stale epochs are refused without
+    /// mutating cursor state.
+    #[test]
+    fn aarch64_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs()
+    -> Result<(), PlacementError> {
+        use carrick_softmmu::ExtentCursorError;
+
+        let mut mem = arm_memory()?;
+        let root = root_gpa(L0);
+        let el0 = context(Aarch64El::El0, Aarch64AccessClass::Ordinary, false);
+        let gen1 = generation(1);
+
+        let mut cursor0 = mem.extents().view_cursor();
+        let mut cursor1 = mem.extents().view_cursor();
+        let initial_epoch = mem.extents().epoch();
+
+        // 1. Disjoint addition (F4_GPA) resolves via Aarch64Walker and reports
+        // placement_changed=true, invalidated_existing=false to BOTH cursors
+        // regardless of observation order.
+        assert!(mem.install_extent(FrameGpa::new(F4_GPA), PAGE_SIZE_4K, gen1));
+        assert!(matches!(
+            resolve_leaf(&Aarch64Walker, &mem, root, &el0, va(1, 6, 0), Access::Read),
+            Ok(ResolvedLeaf::Ram { frame_gpa, .. }) if frame_gpa.raw() == F4_GPA
+        ));
+        let r1 = cursor1.sync_with(mem.extents()).expect("cursor1 add");
+        let r0 = cursor0.sync_with(mem.extents()).expect("cursor0 add");
+        assert!(r1.placement_changed() && !r1.invalidated_existing());
+        assert!(r0.placement_changed() && !r0.invalidated_existing());
+        let noop = cursor0.sync_with(mem.extents()).expect("cursor0 noop");
+        assert!(!noop.placement_changed() && !noop.invalidated_existing());
+
+        // 2. Negative witness: stale earlier epoch from the SAME table is
+        // refused and leaves cursor state unchanged.
+        let seen_before_stale = cursor0.seen();
+        assert_eq!(
+            cursor0.observe(initial_epoch),
+            Err(ExtentCursorError::StaleEpoch),
+            "stale earlier epoch must be refused"
+        );
+        assert_eq!(cursor0.seen(), seen_before_stale);
+
+        // 3. Negative witness: epoch from a cloned (distinct-identity) table is
+        // refused as ForeignTable and leaves cursor state unchanged.
+        let clone_table = mem.extents().try_clone().expect("clone table");
+        let seen_before_foreign = cursor0.seen();
+        assert_eq!(
+            cursor0.sync_with(&clone_table),
+            Err(ExtentCursorError::ForeignTable {
+                expected: mem.extents().identity(),
+                observed: clone_table.identity(),
+            }),
+            "epoch from another ExtentTable must be refused"
+        );
+        assert_eq!(cursor0.seen(), seen_before_foreign);
+
+        // 4. Removal of F4_GPA retires it and reports invalidated_existing=true
+        // to BOTH cursors even after cursor1 observes first.
+        let retirement = mem
+            .extents_mut()
+            .remove(FrameGpa::new(F4_GPA), None)
+            .expect("remove F4")
+            .expect("F4 existed");
+        let completion = retirement.pending.try_complete().expect("complete");
+        mem.extents_mut().reclaim(&completion);
+        assert!(matches!(
+            resolve_leaf(&Aarch64Walker, &mem, root, &el0, va(1, 6, 0), Access::Read),
+            Err(LeafResolveError::UnauthenticatedExtent { .. })
+        ));
+        let rem1 = cursor1.sync_with(mem.extents()).expect("cursor1 remove");
+        let rem0 = cursor0.sync_with(mem.extents()).expect("cursor0 remove");
+        assert!(rem1.placement_changed() && rem1.invalidated_existing());
+        assert!(rem0.placement_changed() && rem0.invalidated_existing());
+
+        // 5. Removal of F1_GPA followed by a pure disjoint addition of F4_GPA
+        // before cursor0 observes: cursor0 must STILL observe invalidated_existing.
+        let ret_f1 = mem
+            .extents_mut()
+            .remove(FrameGpa::new(F1_GPA), None)
+            .expect("remove F1")
+            .expect("F1 existed");
+        let comp_f1 = ret_f1.pending.try_complete().expect("complete F1");
+        mem.extents_mut().reclaim(&comp_f1);
+        let _ = cursor1
+            .sync_with(mem.extents())
+            .expect("cursor1 sees remove");
+        assert!(mem.install_extent(FrameGpa::new(F4_GPA), PAGE_SIZE_4K, gen1));
+        let add_only_c1 = cursor1.sync_with(mem.extents()).expect("cursor1 sees add");
+        assert!(add_only_c1.placement_changed() && !add_only_c1.invalidated_existing());
+        let masked_c0 = cursor0
+            .sync_with(mem.extents())
+            .expect("cursor0 observes removal+add");
+        assert!(
+            masked_c0.placement_changed() && masked_c0.invalidated_existing(),
+            "a later disjoint addition must not mask an earlier unseen removal"
+        );
+        Ok(())
+    }
+}
+
+/// #4117 x86 witness on the shared `carrick-softmmu` `ExtentTable` +
+/// `ExtentViewCursor` seam driving `HardwareWalker` / `SoftWalker`.
+#[test]
+fn x86_extent_view_cursors_track_additions_removals_and_refuse_foreign_or_stale_epochs()
+-> Result<(), PlacementError> {
+    use carrick_softmmu::ExtentCursorError;
+
+    let mut mem = VecGuestMemory::with_holes(TEST_SPAN_BYTES, MmioHoles::x86_default())?;
+    let gen1 = generation(1);
+    for gpa in [PML4_A_GPA, PDPT_A_GPA, PD_A_GPA, PT_A_GPA, F1_GPA] {
+        assert!(mem.install_extent(FrameGpa::new(gpa), PAGE_SIZE_4K, gen1));
+    }
+    assert!(
+        mem.extents_mut()
+            .set_root_generation(root_gpa(PML4_A_GPA), gen1)
+    );
+    mem.set(PML4_A_GPA, 0, PDPT_A_GPA | PRESENT | WRITE | USER);
+    mem.set(PDPT_A_GPA, 0, PD_A_GPA | PRESENT | WRITE | USER);
+    mem.set(PD_A_GPA, 0, PT_A_GPA | PRESENT | WRITE | USER);
+    mem.set(PT_A_GPA, 0, F1_GPA | PRESENT | WRITE | USER);
+    mem.set(PT_A_GPA, 1, F2_GPA | PRESENT | WRITE | USER);
+
+    let mut cursor0 = mem.extents().view_cursor();
+    let mut cursor1 = mem.extents().view_cursor();
+    let initial = mem.extents().epoch();
+    let mut tlb0 = SoftTlb::new();
+    let mut walker = SoftWalker::new();
+    let mode = CpuAccessMode::ring3();
+    let va_f1 = GuestVa::new(0x0000);
+    let va_f2 = GuestVa::new(0x1000);
+
+    // Warm F1 in tlb0.
+    assert!(matches!(
+        walker.walk_and_fill(
+            &mut mem,
+            &mut tlb0,
+            root_gpa(PML4_A_GPA),
+            va_f1,
+            Access::Read,
+            mode
+        ),
+        Ok(WalkOutcome::Ram(_))
+    ));
+    // Pure disjoint install of F2: both cursors see placement_changed only.
+    assert!(mem.install_extent(FrameGpa::new(F2_GPA), PAGE_SIZE_4K, gen1));
+    let r1 = cursor1.sync_with(mem.extents()).expect("cursor1 add");
+    let r0 = cursor0.sync_with(mem.extents()).expect("cursor0 add");
+    assert!(r1.placement_changed() && !r1.invalidated_existing());
+    assert!(r0.placement_changed() && !r0.invalidated_existing());
+    assert!(matches!(
+        walker.walk_and_fill(
+            &mut mem,
+            &mut tlb0,
+            root_gpa(PML4_A_GPA),
+            va_f2,
+            Access::Read,
+            mode
+        ),
+        Ok(WalkOutcome::Ram(_))
+    ));
+
+    // Negative witnesses: stale epoch and foreign table are refused unchanged.
+    let seen = cursor0.seen();
+    assert_eq!(cursor0.observe(initial), Err(ExtentCursorError::StaleEpoch));
+    assert_eq!(cursor0.seen(), seen);
+    let foreign = ExtentTable::new().expect("foreign table");
+    assert_eq!(
+        cursor0.sync_with(&foreign),
+        Err(ExtentCursorError::ForeignTable {
+            expected: mem.extents().identity(),
+            observed: foreign.identity(),
+        })
+    );
+    assert_eq!(cursor0.seen(), seen);
+
+    // Live replacement of F1 bumps retirement_epoch for both cursors, and
+    // reclaim of the deferred replacement bumps placement_epoch only.
+    let gen2 = generation(2);
+    let ret = mem
+        .extents_mut()
+        .replace(
+            ExtentRecord::new(FrameGpa::new(F1_GPA), PAGE_SIZE_4K, gen2),
+            None,
+        )
+        .expect("replace F1")
+        .expect("F1 live");
+    let rep1 = cursor1.sync_with(mem.extents()).expect("cursor1 replace");
+    let rep0 = cursor0.sync_with(mem.extents()).expect("cursor0 replace");
+    assert!(rep1.placement_changed() && rep1.invalidated_existing());
+    assert!(rep0.placement_changed() && rep0.invalidated_existing());
+    let comp = ret.pending.try_complete().expect("complete replace");
+    let reclaimed = mem.extents_mut().reclaim(&comp);
+    assert_eq!(reclaimed.published, 1);
+    let pub0 = cursor0
+        .sync_with(mem.extents())
+        .expect("cursor0 deferred publish");
+    assert!(pub0.placement_changed() && !pub0.invalidated_existing());
+
+    // Root-generation replacement and removal both advance retirement_epoch.
+    let root_rep = mem
+        .extents_mut()
+        .replace_root_generation(root_gpa(PML4_A_GPA), gen2, None)
+        .expect("replace root")
+        .expect("root live");
+    let rrep0 = cursor0
+        .sync_with(mem.extents())
+        .expect("cursor0 root replace");
+    assert!(rrep0.placement_changed() && rrep0.invalidated_existing());
+    let root_rep_comp = root_rep.pending.try_complete().expect("complete root rep");
+    mem.extents_mut().reclaim(&root_rep_comp);
+
+    let root_ret = mem
+        .extents_mut()
+        .remove_root_generation(root_gpa(PML4_A_GPA), None)
+        .expect("remove root")
+        .expect("root existed");
+    let root_comp = root_ret.pending.try_complete().expect("complete root");
+    mem.extents_mut().reclaim(&root_comp);
+    let rr0 = cursor0
+        .sync_with(mem.extents())
+        .expect("cursor0 root remove");
+    assert!(rr0.placement_changed() && rr0.invalidated_existing());
+
+    // Fresh `replace` on an unmapped base bumps placement_epoch only.
+    assert!(
+        mem.extents_mut()
+            .replace(
+                ExtentRecord::new(FrameGpa::new(F4_GPA), PAGE_SIZE_4K, gen2),
+                None
+            )
+            .expect("fresh replace F4")
+            .is_none()
+    );
+    let fresh_rep = cursor0
+        .sync_with(mem.extents())
+        .expect("cursor0 fresh replace");
+    assert!(fresh_rep.placement_changed() && !fresh_rep.invalidated_existing());
+    Ok(())
 }
