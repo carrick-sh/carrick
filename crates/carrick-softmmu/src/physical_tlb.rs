@@ -355,7 +355,10 @@ impl<Regime: Eq, Mode: Copy + Eq, Attr: Copy, const SLOTS: usize>
     /// Evict all non-global (`global == false`) translations in every pooled
     /// regime matching `matches_regime` (`TLBI ASIDE1*`, #4038), preserving
     /// global (`nG == 0`) entries and all non-matching regimes.
-    pub fn evict_non_global_where(&mut self, mut matches_regime: impl FnMut(&Regime) -> bool) -> usize {
+    pub fn evict_non_global_where(
+        &mut self,
+        mut matches_regime: impl FnMut(&Regime) -> bool,
+    ) -> usize {
         let mut evicted = 0usize;
         for bank in &mut self.banks {
             let Some(regime) = bank.regime.as_ref() else {
@@ -402,7 +405,11 @@ mod tests {
 
         // All 4 regimes hit simultaneously with strict isolation.
         for asid in [1u16, 2, 3, 4, 2, 1, 4, 3] {
-            let expected = (Gpa::new(u64::from(asid) * 0x10_0000 + 0x234), asid as u8, 12);
+            let expected = (
+                Gpa::new(u64::from(asid) * 0x10_0000 + 0x234),
+                asid as u8,
+                12,
+            );
             assert_eq!(
                 tlb.probe_with_leaf(asid, shared_va, LeafAccess::Read, 1),
                 Some(expected)
@@ -421,10 +428,22 @@ mod tests {
             12,
             false
         ));
-        assert_eq!(tlb.probe(1, shared_va, LeafAccess::Read, 1), Some(Gpa::new(0x10_0234)));
-        assert_eq!(tlb.probe(3, shared_va, LeafAccess::Read, 1), Some(Gpa::new(0x30_0234)));
-        assert_eq!(tlb.probe(4, shared_va, LeafAccess::Read, 1), Some(Gpa::new(0x40_0234)));
-        assert_eq!(tlb.probe(5, shared_va, LeafAccess::Read, 1), Some(Gpa::new(0x50_0234)));
+        assert_eq!(
+            tlb.probe(1, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x10_0234))
+        );
+        assert_eq!(
+            tlb.probe(3, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x30_0234))
+        );
+        assert_eq!(
+            tlb.probe(4, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x40_0234))
+        );
+        assert_eq!(
+            tlb.probe(5, shared_va, LeafAccess::Read, 1),
+            Some(Gpa::new(0x50_0234))
+        );
         assert_eq!(
             tlb.probe(2, shared_va, LeafAccess::Read, 1),
             None,
@@ -513,12 +532,16 @@ mod tests {
         );
 
         // 3. Evicting a different 4 KiB subpage of the 2 MiB leaf evicts va_2m_sub.
-        assert_eq!(tlb.evict_va(va_2m_other_sub, VaMatch::Low56, |&a| a == 1), 1);
+        assert_eq!(
+            tlb.evict_va(va_2m_other_sub, VaMatch::Low56, |&a| a == 1),
+            1
+        );
         assert_eq!(tlb.probe(1, va_2m_sub, LeafAccess::Execute, 0), None);
 
         // 4. Low56 eviction with untagged VA evicts the TBI-tagged entry.
         assert_eq!(
-            tlb.evict_va(GuestVa::new(0x0000_0000_0004_0000), VaMatch::Low56, |&a| a == 1),
+            tlb.evict_va(GuestVa::new(0x0000_0000_0004_0000), VaMatch::Low56, |&a| a
+                == 1),
             1
         );
         assert_eq!(tlb.probe(1, va_tbi_tagged, LeafAccess::Read, 0), None);

@@ -133,6 +133,14 @@ vm_free = [
   "carrick-softmmu::retirement::tests::extent_epoch_exhaustion_makes_table_terminal_instead_of_wrapping",
   "carrick-vmm-soft::memory::tests::soft_runner_refresh_memory_is_order_independent_across_siblings",
   "carrick-vmm-soft::soft_hello::production_ring_resumes_after_retiring_a_child_slot",
+  "carrick-softmmu::tlb::layout_pin_tests::soft_tlb_multi_regime_pcid_tagging_never_collides_and_repacks_on_wraparound (#4038: SoftTlb 6-bit regime tagging, global G=1 preservation, and wraparound repacking without hitting TLB_TAG_INVALID)",
+  "carrick-softmmu::tlb::layout_pin_tests::soft_tlb_narrow_evict_va_queues_pages_and_overflows_fail_closed (#4036: SoftTlb pending narrow VA eviction queue and fail-closed overflow into global_flush_generation)",
+  "carrick-softmmu::block_cache::tests::regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation (#4036/#4038: shared RegimeChainState stale-generation refusal, validate-then-mutate, checked +1 epoch advance, and narrow exec-page invalidation)",
+  "carrick-softmmu::block_cache::tests::regime_chain_state_lru_evicts_and_drops_all_on_domain_or_epoch_change (#4038: RegimeChainState multi-regime pooling, LRU eviction, and fail-closed global drop)",
+  "carrick-softcpu-x86::softcpu_apic_timer::invlpg_data_page_drops_zero_links_while_code_page_invalidates (#4036: x86 SoftMachine production witness for narrow data vs code INVLPG)",
+  "carrick-softcpu-x86::softcpu_apic_timer::pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va (#4038: x86 SoftMachine production witness for CR4.PCIDE=1 NOFLUSH=1 pooled CR3 switches and NOFLUSH=0 per-PCID flush)",
+  "carrick-softcpu-x86::softcpu_apic_timer::smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids (#4036/#4038: x86 SoftMachine production witness for aliased RW SMC and shared code INVLPG across pooled PCIDs)",
+  "carrick-softcpu-x86::softcpu_apic_timer::narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction (#4036/#4038: x86 SoftMachine production witness for 2 MiB code-leaf subpage INVLPG, multi-page block second-page INVLPG, and 5-PCID LRU rotation)",
 ]
 
 [bindings.unresolved]

@@ -47,6 +47,15 @@ vm_free = [
   "carrick-softcpu-aarch64-host::inline_pair_span::unaligned_same_page_inline_memory_enforces_a_bit_normal_only_atomics_and_no_page_split (#4078: arm64 HostBlockRunner production witness for inline unaligned Normal RAM, SCTLR_EL1.A, Device/MAIR, atomics/exclusives, and cross-page atomicity)",
   "carrick-softcpu-aarch64-host::inline_pair_span::unaligned_cross_page_write_into_ro_page_faults_without_partial_write (#4078: arm64 HostBlockRunner production witness for cross-page RW->RO L3 Permission fault with zero partial write and zero writeback)",
   "carrick-softcpu-aarch64-host::inline_pair_span::inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code (#4078: arm64 HostBlockRunner production witness for inline DC ZVA BS/DZP and self-modifying code invalidation)",
+  "carrick-softmmu::tlb::layout_pin_tests::inline_lease_narrow_evict_va_handles_4k_2m_and_low56_tbi_while_preserving_other_slots (#4036: narrow inline read/write VA eviction across 4 KiB, 2 MiB, and TBI Low56 while preserving untouched slots)",
+  "carrick-softmmu::physical_tlb::tests::multi_regime_physical_tlb_pools_asids_isolates_same_va_and_lru_evicts (#4038: multi-regime PhysicalTlb ASID pooling, isolation, and LRU eviction)",
+  "carrick-softmmu::physical_tlb::tests::narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages (#4036: PhysicalTlb narrow VA eviction across global nG=0, 2 MiB/1 GiB leaves, and Low56 TBI)",
+  "carrick-softmmu::block_cache::tests::regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation (#4036/#4038: shared RegimeChainState stale-generation refusal, validate-then-mutate, checked +1 epoch advance, and narrow exec-page invalidation)",
+  "carrick-softmmu::block_cache::tests::regime_chain_state_lru_evicts_and_drops_all_on_domain_or_epoch_change (#4038: RegimeChainState multi-regime pooling, LRU eviction, and fail-closed global drop)",
+  "carrick-softcpu-aarch64::dispatch::tests::narrow_data_tlbi_vae1_drops_zero_links_while_code_tlbi_invalidates (#4036: AArch64 production run_controlled witness for narrow data vs code TLBI VAE1)",
+  "carrick-softcpu-aarch64::dispatch::tests::asid_ttbr0_switches_drop_zero_identity_links_and_isolate_same_va (#4038: AArch64 production run_controlled witness for pooled ASID TTBR0 switches)",
+  "carrick-softcpu-aarch64::dispatch::tests::smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf (#4036/#4038: AArch64 production run_controlled witness for aliased RW SMC across ASIDs, global nG=0 code TLBI VAE1, TTBR1 sign-extension, 2 MiB subpage TLBI VAE1, TLBI ASIDE1 isolation, TLBI VMALLE1 global clear, and 5-ASID LRU eviction)",
+  "carrick-softcpu-aarch64-host::inline_pair_span::native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids (#4036/#4038: native ARM64 HostBlockRunner witness for narrow TLBI VAE1/ASIDE1/VMALLE1, pooled ASIDs across Stop::Budget quanta, and aliased RW SMC across ASIDs)",
 ]
 
 [bindings.unresolved]

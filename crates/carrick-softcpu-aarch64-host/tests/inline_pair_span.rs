@@ -2663,3 +2663,758 @@ fn inline_dc_zva_honours_dczid_bs_dzp_and_invalidates_translated_code() {
         );
     }
 }
+
+/// #4036 + #4038 native ARM64 JIT (`HostBlockRunner` + `SoftMemory`) witness:
+/// 1. Narrow data `TLBI VAE1` drops zero native `TargetTable` links and keeps
+///    untouched data pages warm inline, while code-page `TLBI VAE1` invalidates.
+/// 2. Pooled ASID 1 <-> ASID 2 (`MSR TTBR0_EL1`) survives `Stop::Budget` quanta
+///    inside `with_inline_session` with zero identity/TLB drops, native
+///    `TargetTable` hits, warm pooled inline banks, and strict VA isolation.
+/// 3. Self-modifying code via a pre-warmed aliased RW mapping (`ALIAS_RW_VA` ->
+///    `SHARED_CODE_PA`) mapped RX in BOTH ASID 1 and ASID 2 invalidates native
+///    JIT links in BOTH ASIDs without `TLBI`.
+/// 4. Shared global (`nG=0`) code page narrow `TLBI VAE1` in ASID 1 ONLY
+///    invalidates BOTH ASID 1 and ASID 2.
+/// 5. `TLBI ASIDE1` on ASID 1 isolates ASID 2's warm banks, and `TLBI VMALLE1`
+///    clears all pooled slots.
+#[test]
+fn native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids() {
+    const ROOT_A: u64 = 0x10_0000;
+    const ROOT_B: u64 = 0x11_0000;
+    const TRAMP_VA: u64 = 0x2_0000;
+    const P1_WORK_VA: u64 = 0x2_1000;
+    const P1_WORK_PA_NEW: u64 = 0x2_2000;
+    const WORK_VA: u64 = 0x2_3000;
+    const WORK_PA_A: u64 = 0x2_3000;
+    const WORK_PA_B: u64 = 0x2_4000;
+    const WORK_PA_A2: u64 = 0x2_5000;
+    const WORK_PA_B2: u64 = 0x2_6000;
+    const DATA_VA: u64 = 0x2_7000;
+    const DATA_PA_A: u64 = 0x2_7000;
+    const DATA_PA_B: u64 = 0x2_8000;
+    const DATA_PA_A2: u64 = 0x2_9000;
+    const KEEP_DATA_VA: u64 = 0x2_a000;
+    const KEEP_PA: u64 = 0x2_a000;
+    const SHARED_CODE_VA: u64 = 0x2_b000;
+    const SHARED_CODE_PA: u64 = 0x2_b000;
+    const SHARED_CODE_PA_NEW: u64 = 0x2_c000;
+    const ALIAS_RW_VA: u64 = 0x2_d000;
+    const TCR_4K_16B_ASID: u64 = 16 | (16 << 16) | (0b10 << 30) | (1 << 36);
+
+    let table = |next: u64| next | 0b11;
+    let global_leaf = |pa: u64| pa | (1 << 10) | (0b11 << 8) | 0b11; // nG=0
+    let ng_leaf = |pa: u64| pa | (1 << 11) | (1 << 10) | (0b11 << 8) | 0b11; // nG=1
+    let b_rel = |from: u64, to: u64| -> u32 {
+        let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+        0x1400_0000 | ((words as u32) & 0x03ff_ffff)
+    };
+    let b_ne_rel = |from: u64, to: u64| -> u32 {
+        let words = ((to.wrapping_sub(from) as i64) >> 2) as i32;
+        0x5400_0001 | (((words as u32) & 0x7_ffff) << 5)
+    };
+    let movz_x =
+        |rd: u32, imm16: u16| -> u32 { 0xd280_0000 | (u32::from(imm16) << 5) | (rd & 0x1f) };
+
+    let mut memory = SoftMemory::new().expect("physical inventory");
+    for base in [ROOT_A, ROOT_B] {
+        for off in 0..4u64 {
+            memory
+                .map_zero(FrameGpa::new(base + off * PAGE))
+                .expect("table frame");
+        }
+    }
+    for pa in [
+        VBAR,
+        TRAMP_VA,
+        P1_WORK_VA,
+        P1_WORK_PA_NEW,
+        WORK_PA_A,
+        WORK_PA_B,
+        WORK_PA_A2,
+        WORK_PA_B2,
+        DATA_PA_A,
+        DATA_PA_B,
+        DATA_PA_A2,
+        KEEP_PA,
+        SHARED_CODE_PA,
+        SHARED_CODE_PA_NEW,
+    ] {
+        memory.map_zero(FrameGpa::new(pa)).expect("fixture frame");
+    }
+
+    let install_root = |memory: &mut SoftMemory, root: u64, entries: &[(u64, u64)]| {
+        put(memory, root, &table(root + PAGE).to_le_bytes());
+        put(memory, root + PAGE, &table(root + 2 * PAGE).to_le_bytes());
+        put(
+            memory,
+            root + 2 * PAGE,
+            &table(root + 3 * PAGE).to_le_bytes(),
+        );
+        let l3 = root + 3 * PAGE;
+        for &(va, desc) in entries {
+            put(memory, l3 + 8 * ((va >> 12) & 0x1ff), &desc.to_le_bytes());
+        }
+    };
+    let set_l3 = |memory: &mut SoftMemory, root: u64, va: u64, desc: u64| {
+        let l3 = root + 3 * PAGE;
+        put(memory, l3 + 8 * ((va >> 12) & 0x1ff), &desc.to_le_bytes());
+    };
+    let put_words = |memory: &mut SoftMemory, pa: u64, words: &[u32]| {
+        for (i, &w) in words.iter().enumerate() {
+            put(memory, pa + 4 * i as u64, &w.to_le_bytes());
+        }
+    };
+
+    install_root(
+        &mut memory,
+        ROOT_A,
+        &[
+            (VBAR, global_leaf(VBAR)),
+            (TRAMP_VA, global_leaf(TRAMP_VA)),
+            (P1_WORK_VA, ng_leaf(P1_WORK_VA)),
+            (WORK_VA, ng_leaf(WORK_PA_A)),
+            (DATA_VA, ng_leaf(DATA_PA_A)),
+            (KEEP_DATA_VA, ng_leaf(KEEP_PA)),
+            (SHARED_CODE_VA, global_leaf(SHARED_CODE_PA)),
+            (ALIAS_RW_VA, ng_leaf(SHARED_CODE_PA)),
+        ],
+    );
+    install_root(
+        &mut memory,
+        ROOT_B,
+        &[
+            (VBAR, global_leaf(VBAR)),
+            (TRAMP_VA, global_leaf(TRAMP_VA)),
+            (WORK_VA, ng_leaf(WORK_PA_B)),
+            (DATA_VA, ng_leaf(DATA_PA_B)),
+            (KEEP_DATA_VA, ng_leaf(KEEP_PA)),
+            (SHARED_CODE_VA, global_leaf(SHARED_CODE_PA)),
+        ],
+    );
+
+    put(
+        &mut memory,
+        DATA_PA_A,
+        &0xaaaa_1111_0000_0001u64.to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        DATA_PA_A2,
+        &0xaaaa_2222_0000_0002u64.to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        DATA_PA_B,
+        &0xbbbb_1111_0000_0003u64.to_le_bytes(),
+    );
+    put(
+        &mut memory,
+        KEEP_PA,
+        &0xcccc_3333_0000_0004u64.to_le_bytes(),
+    );
+    put(&mut memory, VBAR + 0x200, &HVC_VECTOR.to_le_bytes());
+
+    // TRAMP_VA + 0x00 (Phase 1 narrow TLBI VAE1 loop):
+    //   +0x00: tlbi vae1, x15; ldr x2, [x11]; ldr x3, [x12]; b P1_WORK_VA
+    put_words(
+        &mut memory,
+        TRAMP_VA,
+        &[
+            0xd508_872f, // tlbi vae1, x15
+            0xf940_0162, // ldr x2, [x11]
+            0xf940_0183, // ldr x3, [x12]
+            b_rel(TRAMP_VA + 0x0c, P1_WORK_VA),
+        ],
+    );
+    put_words(
+        &mut memory,
+        P1_WORK_VA,
+        &[
+            movz_x(4, 0x111),
+            0xf100_0421, // subs x1, x1, #1
+            b_ne_rel(P1_WORK_VA + 8, TRAMP_VA),
+            HVC_DONE,
+        ],
+    );
+    put_words(
+        &mut memory,
+        P1_WORK_PA_NEW,
+        &[
+            movz_x(4, 0x112),
+            0xf100_0421,
+            b_ne_rel(P1_WORK_VA + 8, TRAMP_VA),
+            HVC_DONE,
+        ],
+    );
+
+    // TRAMP_VA + 0x40 (Phase 2 pooled ASID 1 <-> ASID 2 loop):
+    //   +0x40: msr ttbr0_el1, x10; isb; ldr x5, [x11]; b WORK_VA (returns to +0x50)
+    //   +0x50: add x4, x2, #0; msr ttbr0_el1, x12; isb; ldr x7, [x11]; b WORK_VA (returns to +0x64? No: use separate single-ASID entry at +0x80!)
+    // Better: single-ASID call via +0x40:
+    //   +0x40: msr ttbr0_el1, x10; isb; ldr x5, [x11]; b WORK_VA
+    //   +0x50: subs x1, x1, #1; b.ne +0x48; hvc #2
+    // And two-ASID alternating loop at +0x60 (uses WORK_VA + 0 for ASID 1 -> +0x70, WORK_VA + 8 for ASID 2 -> +0x80):
+    //   +0x60: msr ttbr0_el1, x10; isb; ldr x5, [x11]; b WORK_VA
+    //   +0x70: msr ttbr0_el1, x12; isb; ldr x7, [x11]; b WORK_VA+8
+    //   +0x80: subs x1, x1, #1; b.ne +0x60; hvc #2
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0x40,
+        &[
+            0xd518_200a, // msr ttbr0_el1, x10
+            0xd503_3fdf, // isb
+            0xf940_0165, // ldr x5, [x11]
+            b_rel(TRAMP_VA + 0x4c, WORK_VA + 0x10),
+            0xf100_0421, // +0x50: subs x1, x1, #1
+            b_ne_rel(TRAMP_VA + 0x54, TRAMP_VA + 0x48),
+            HVC_DONE,
+        ],
+    );
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0x60,
+        &[
+            0xd518_200a, // msr ttbr0_el1, x10 (ASID 1)
+            0xd503_3fdf,
+            0xf940_0165, // ldr x5, [x11]
+            b_rel(TRAMP_VA + 0x6c, WORK_VA),
+            0xd518_200c, // +0x70: msr ttbr0_el1, x12 (ASID 2)
+            0xd503_3fdf,
+            0xf940_0167, // ldr x7, [x11]
+            b_rel(TRAMP_VA + 0x7c, WORK_VA + 8),
+            0xf100_0421, // +0x80: subs x1, x1, #1
+            b_ne_rel(TRAMP_VA + 0x84, TRAMP_VA + 0x60),
+            HVC_DONE,
+        ],
+    );
+    // WORK_PA_A / B / A2 / B2:
+    //   +0x00: movz x4, #tag; b TRAMP_VA+0x70
+    //   +0x08: movz x6, #tag; b TRAMP_VA+0x80
+    //   +0x10: movz x2, #tag; b TRAMP_VA+0x50
+    for &(pa, tag) in &[
+        (WORK_PA_A, 0x211u16),
+        (WORK_PA_B, 0x222),
+        (WORK_PA_A2, 0x711),
+        (WORK_PA_B2, 0x722),
+    ] {
+        put_words(
+            &mut memory,
+            pa,
+            &[
+                movz_x(4, tag),
+                b_rel(WORK_VA + 4, TRAMP_VA + 0x70),
+                movz_x(6, tag),
+                b_rel(WORK_VA + 0x0c, TRAMP_VA + 0x80),
+                movz_x(2, tag),
+                b_rel(WORK_VA + 0x14, TRAMP_VA + 0x50),
+            ],
+        );
+    }
+
+    // TRAMP_VA + 0xa0 (Phase 3/4 shared code & aliased SMC):
+    //   +0xa0: str x20, [x13, #0x100]; hvc #2  (pre-warm ALIAS_RW_VA inline write loan BEFORE MarkCodePage!)
+    //   +0xb0: msr ttbr0_el1, x10; isb; b SHARED_CODE_VA
+    //   +0xbc: subs x1, x1, #1; b.ne +0xb8; hvc #2
+    //   +0xd0: msr ttbr0_el1, x10; isb; str w14, [x13]; b SHARED_CODE_VA
+    //   +0xe0: msr ttbr0_el1, x10; isb; tlbi vae1, x15; b SHARED_CODE_VA
+    //   +0xf0: tlbi aside1, x15; hvc #2
+    //   +0xf8: tlbi vmalle1; hvc #2
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0xa0,
+        &[
+            0xf900_81b4, // str x20, [x13, #0x100] (imm12 = 0x100/8 = 0x20 -> 0x20<<10 = 0x8000, Rn=13=0x1a0, Rt=20=0x14)
+            HVC_DONE,
+        ],
+    );
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0xb0,
+        &[
+            0xd518_200a,
+            0xd503_3fdf,
+            b_rel(TRAMP_VA + 0xb8, SHARED_CODE_VA),
+            0xf100_0421, // +0xbc: subs x1, x1, #1
+            b_ne_rel(TRAMP_VA + 0xc0, TRAMP_VA + 0xb8),
+            HVC_DONE,
+        ],
+    );
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0xd0,
+        &[
+            0xd518_200a,
+            0xd503_3fdf,
+            0xb900_01ae, // str w14, [x13]
+            b_rel(TRAMP_VA + 0xdc, SHARED_CODE_VA),
+        ],
+    );
+    put_words(
+        &mut memory,
+        TRAMP_VA + 0xe0,
+        &[
+            0xd518_200a,
+            0xd503_3fdf,
+            0xd508_872f, // tlbi vae1, x15
+            b_rel(TRAMP_VA + 0xec, SHARED_CODE_VA),
+        ],
+    );
+    put_words(&mut memory, TRAMP_VA + 0xf0, &[0xd508_874f, HVC_DONE]);
+    put_words(&mut memory, TRAMP_VA + 0xf8, &[0xd508_871f, HVC_DONE]);
+
+    put_words(
+        &mut memory,
+        SHARED_CODE_PA,
+        &[movz_x(2, 0x444), b_rel(SHARED_CODE_VA + 4, TRAMP_VA + 0xbc)],
+    );
+    put_words(
+        &mut memory,
+        SHARED_CODE_PA_NEW,
+        &[movz_x(2, 0x666), b_rel(SHARED_CODE_VA + 4, TRAMP_VA + 0xbc)],
+    );
+
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.el1.vbar = VirtualAddress(VBAR);
+    cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+    cpu.el1.tcr = SystemValue(TCR_4K_16B_ASID);
+    cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+    cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+
+    let mut runner = HostBlockRunner::new().expect("Linux arm64 host runner");
+    assert!(runner.chain_blocks() && runner.inline_memory() && runner.retain_stage1());
+    let mut cache = DispatchCache::default();
+    let mut monitor = ExclusiveMonitor::default();
+    let control = RunControl::default();
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+    #[derive(Clone, Copy)]
+    struct Totals {
+        tlb_drops: u64,
+        id_drops: u64,
+        code_drops: u64,
+        walks: u64,
+        mem_exits: u64,
+        hits: u64,
+    }
+    let run_session = |memory: &mut SoftMemory,
+                       cpu: &mut CpuState,
+                       monitor: &mut ExclusiveMonitor,
+                       runner: &mut HostBlockRunner,
+                       cache: &mut DispatchCache<_>,
+                       tenure: &mut Tenure,
+                       quantum: u64|
+     -> Totals {
+        let mut t = Totals {
+            tlb_drops: 0,
+            id_drops: 0,
+            code_drops: 0,
+            walks: 0,
+            mem_exits: 0,
+            hits: 0,
+        };
+        let mut remaining = quantum;
+        cache.with_inline_session(memory, |session| {
+            loop {
+                match session.run_controlled(
+                    cpu,
+                    monitor,
+                    runner,
+                    BlockLimits::default(),
+                    remaining,
+                    Controls {
+                        control: &control,
+                        tenure,
+                    },
+                ) {
+                    SessionRun::MarkCodePage {
+                        request,
+                        blocks,
+                        work,
+                    } => {
+                        t.tlb_drops += work.chain.link_drops_for(LinkDropCause::Tlb);
+                        t.id_drops += work.chain.link_drops_for(LinkDropCause::Identity);
+                        t.code_drops += work.chain.link_drops_for(LinkDropCause::Code);
+                        t.walks += work.stage1_walks;
+                        t.mem_exits += work.memory_exits;
+                        t.hits += work.chain.table_hits();
+                        remaining = remaining.saturating_sub(blocks).max(1);
+                        return InlineSessionStep::MarkCodePage(request);
+                    }
+                    SessionRun::Finished(report) => {
+                        t.tlb_drops += report.work.chain.link_drops_for(LinkDropCause::Tlb);
+                        t.id_drops += report.work.chain.link_drops_for(LinkDropCause::Identity);
+                        t.code_drops += report.work.chain.link_drops_for(LinkDropCause::Code);
+                        t.walks += report.work.stage1_walks;
+                        t.mem_exits += report.work.memory_exits;
+                        t.hits += report.work.chain.table_hits();
+                        match report.stop {
+                            Stop::Budget => {
+                                remaining = quantum;
+                                continue;
+                            }
+                            Stop::Event {
+                                event: Event::ProviderExit(hvc),
+                                ..
+                            } if hvc.immediate.value() == 2 => return InlineSessionStep::Done(t),
+                            other => panic!("unexpected stop={other:?} pc={:#x}", cpu.pc.0),
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    // Phase 1: 20 iterations of narrow data `TLBI VAE1 DATA_VA` on native JIT.
+    cpu.pc = ProgramCounter(TRAMP_VA);
+    set_x(&mut cpu, 1, 20);
+    set_x(&mut cpu, 11, DATA_VA);
+    set_x(&mut cpu, 12, KEEP_DATA_VA);
+    set_x(&mut cpu, 15, (1u64 << 48) | (DATA_VA >> 12));
+    let t1 = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(x(&cpu, 2), 0xaaaa_1111_0000_0001);
+    assert_eq!(x(&cpu, 3), 0xcccc_3333_0000_0004);
+    assert_eq!(x(&cpu, 4), 0x111);
+    assert_eq!(
+        t1.tlb_drops, 0,
+        "native JIT data-page TLBI VAE1 must drop zero chain links"
+    );
+    assert!(
+        t1.hits >= 30,
+        "native TargetTable must stay hot across 20 data TLBI VAE1s (hits={})",
+        t1.hits
+    );
+    assert!(
+        t1.walks <= 26,
+        "data-page TLBI VAE1 must not flush untouched pages from PhysicalTlb (walks={})",
+        t1.walks
+    );
+    // Remap DATA_VA -> DATA_PA_A2: narrow data TLBI observes it with 0 drops.
+    set_l3(&mut memory, ROOT_A, DATA_VA, ng_leaf(DATA_PA_A2));
+    cpu.pc = ProgramCounter(TRAMP_VA);
+    set_x(&mut cpu, 1, 1);
+    let t1b = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(x(&cpu, 2), 0xaaaa_2222_0000_0002);
+    assert_eq!(t1b.tlb_drops, 0);
+    // Code-page TLBI VAE1 on P1_WORK_VA invalidates native JIT links!
+    set_l3(&mut memory, ROOT_A, P1_WORK_VA, ng_leaf(P1_WORK_PA_NEW));
+    cpu.pc = ProgramCounter(TRAMP_VA);
+    set_x(&mut cpu, 1, 1);
+    set_x(&mut cpu, 15, (1u64 << 48) | (P1_WORK_VA >> 12));
+    let t1c = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(
+        x(&cpu, 4),
+        0x112,
+        "code-page TLBI VAE1 must run remapped native JIT code"
+    );
+    assert!(
+        t1c.tlb_drops >= 1,
+        "code-page TLBI VAE1 must drop native TargetTable links"
+    );
+
+    // Phase 2: 20 cycles alternating ASID 1 <-> ASID 2 across `Stop::Budget` quanta (quantum = 8).
+    cpu.pc = ProgramCounter(TRAMP_VA + 0x60);
+    set_x(&mut cpu, 1, 20);
+    set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 11, DATA_VA);
+    set_x(&mut cpu, 12, (2u64 << 48) | ROOT_B);
+    let t2 = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        8,
+    );
+    assert_eq!(x(&cpu, 4), 0x211);
+    assert_eq!(x(&cpu, 5), 0xaaaa_2222_0000_0002);
+    assert_eq!(x(&cpu, 6), 0x222);
+    assert_eq!(x(&cpu, 7), 0xbbbb_1111_0000_0003);
+    assert_eq!(
+        t2.id_drops, 0,
+        "pooled ASID 1 <-> ASID 2 must drop zero identity links"
+    );
+    assert_eq!(
+        t2.tlb_drops, 0,
+        "pooled ASID 1 <-> ASID 2 must drop zero TLB links"
+    );
+    assert!(
+        t2.hits >= 50,
+        "pooled native TargetTable banks must chain across ASID switches and quanta (hits={})",
+        t2.hits
+    );
+    assert!(
+        t2.mem_exits <= 6,
+        "pooled ASID inline banks must stay warm across Stop::Budget quanta (mem_exits={})",
+        t2.mem_exits
+    );
+
+    // Phase 3: Pre-warm ALIAS_RW_VA inline write loan BEFORE SHARED_CODE_VA runs,
+    // then warm SHARED_CODE_VA in BOTH ASID 1 and ASID 2, then SMC via ALIAS_RW_VA in ASID 1!
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xa0);
+    cpu.named.ttbr0 = SystemValue((1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 13, ALIAS_RW_VA);
+    set_x(&mut cpu, 20, 0xdead_beef_cafe_1234);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    // Warm SHARED_CODE_VA in ASID 1 and ASID 2.
+    for &(ttbr0, label) in &[
+        ((1u64 << 48) | ROOT_A, "ASID 1"),
+        ((2u64 << 48) | ROOT_B, "ASID 2"),
+    ] {
+        cpu.pc = ProgramCounter(TRAMP_VA + 0xb0);
+        set_x(&mut cpu, 10, ttbr0);
+        set_x(&mut cpu, 1, 4);
+        let _ = run_session(
+            &mut memory,
+            &mut cpu,
+            &mut monitor,
+            &mut runner,
+            &mut cache,
+            &mut tenure,
+            64,
+        );
+        assert_eq!(x(&cpu, 2), 0x444, "{label} warm SHARED_CODE_VA");
+    }
+    // Patch SHARED_CODE_PA via ALIAS_RW_VA in ASID 1 (NO TLBI, NO IC!).
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xd0);
+    set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 13, ALIAS_RW_VA);
+    set_x(&mut cpu, 14, u64::from(movz_x(2, 0x555)));
+    set_x(&mut cpu, 1, 1);
+    let t3 = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(
+        x(&cpu, 2),
+        0x555,
+        "ASID 1 must execute SMC patched via ALIAS_RW_VA"
+    );
+    assert!(
+        t3.code_drops >= 1,
+        "aliased SMC must drop native links with LinkDropCause::Code"
+    );
+    // Switch to ASID 2 with NO TLBI: MUST also execute 0x555!
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xb0);
+    set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+    set_x(&mut cpu, 1, 3);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(
+        x(&cpu, 2),
+        0x555,
+        "ASID 2 native TargetTable must ALSO unlink on aliased SMC in ASID 1"
+    );
+
+    // Phase 4: Shared global (`nG=0`) code page narrow `TLBI VAE1` in ASID 1 ONLY -> invalidates BOTH ASIDs!
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xb0);
+    set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 1, 3);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    let code_epoch_before = memory.code_epoch();
+    set_l3(
+        &mut memory,
+        ROOT_A,
+        SHARED_CODE_VA,
+        global_leaf(SHARED_CODE_PA_NEW),
+    );
+    set_l3(
+        &mut memory,
+        ROOT_B,
+        SHARED_CODE_VA,
+        global_leaf(SHARED_CODE_PA_NEW),
+    );
+    assert_eq!(memory.code_epoch(), code_epoch_before);
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xe0);
+    set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 15, (1u64 << 48) | (SHARED_CODE_VA >> 12));
+    set_x(&mut cpu, 1, 1);
+    let t4 = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(x(&cpu, 2), 0x666);
+    assert!(t4.tlb_drops >= 1);
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xb0);
+    set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+    set_x(&mut cpu, 1, 1);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(
+        x(&cpu, 2),
+        0x666,
+        "ASID 2 must ALSO invalidate global (nG=0) SHARED_CODE_VA after ASID 1 narrow TLBI VAE1"
+    );
+
+    // Phase 5: `TLBI ASIDE1` on ASID 1 isolates ASID 2, then `TLBI VMALLE1` clears all!
+    // Re-warm WORK_VA (+0x10 entry) in ASID 1 and ASID 2.
+    for &(ttbr0, expected) in &[
+        ((1u64 << 48) | ROOT_A, 0x211u64),
+        ((2u64 << 48) | ROOT_B, 0x222),
+    ] {
+        cpu.pc = ProgramCounter(TRAMP_VA + 0x40);
+        set_x(&mut cpu, 10, ttbr0);
+        set_x(&mut cpu, 11, DATA_VA);
+        set_x(&mut cpu, 1, 3);
+        let _ = run_session(
+            &mut memory,
+            &mut cpu,
+            &mut monitor,
+            &mut runner,
+            &mut cache,
+            &mut tenure,
+            64,
+        );
+        assert_eq!(x(&cpu, 2), expected);
+    }
+    let code_epoch_before = memory.code_epoch();
+    set_l3(&mut memory, ROOT_A, WORK_VA, ng_leaf(WORK_PA_A2));
+    set_l3(&mut memory, ROOT_B, WORK_VA, ng_leaf(WORK_PA_B2));
+    assert_eq!(memory.code_epoch(), code_epoch_before);
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xf0); // tlbi aside1, x15 (ASID 1 only)
+    set_x(&mut cpu, 15, 1u64 << 48);
+    let t5a = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert!(t5a.tlb_drops >= 1, "TLBI ASIDE1 must drop ASID 1 links");
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0x40);
+    set_x(&mut cpu, 10, (1u64 << 48) | ROOT_A);
+    set_x(&mut cpu, 1, 1);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(x(&cpu, 2), 0x711, "TLBI ASIDE1 must invalidate ASID 1");
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0x40);
+    set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+    set_x(&mut cpu, 1, 1);
+    let t5b = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(
+        x(&cpu, 2),
+        0x222,
+        "TLBI ASIDE1 on ASID 1 must leave ASID 2 warm"
+    );
+    assert_eq!(
+        t5b.walks, 0,
+        "ASID 2 must suffer zero walks after ASID 1 TLBI ASIDE1"
+    );
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0xf8); // tlbi vmalle1
+    let t5c = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert!(
+        t5c.tlb_drops >= 1,
+        "TLBI VMALLE1 must clear remaining warm slots"
+    );
+
+    cpu.pc = ProgramCounter(TRAMP_VA + 0x40);
+    set_x(&mut cpu, 10, (2u64 << 48) | ROOT_B);
+    set_x(&mut cpu, 1, 1);
+    let _ = run_session(
+        &mut memory,
+        &mut cpu,
+        &mut monitor,
+        &mut runner,
+        &mut cache,
+        &mut tenure,
+        64,
+    );
+    assert_eq!(x(&cpu, 2), 0x722, "TLBI VMALLE1 must invalidate ASID 2");
+}

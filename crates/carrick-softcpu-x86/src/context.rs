@@ -608,8 +608,10 @@ pub struct SoftCpuContext {
     identity: ContextIdentity,
     /// Regimes invalidated or LRU-evicted by `MOV CR3` with `CR4.PCIDE == 1`
     /// awaiting consumption by [`crate::cpu::SoftCpu`] (#4038).
-    pending_regime_invalidations:
-        [Option<(carrick_softmmu::SoftTlbRegimeKey, carrick_softmmu::slow_path::LinkDropCause)>; 8],
+    pending_regime_invalidations: [Option<(
+        carrick_softmmu::SoftTlbRegimeKey,
+        carrick_softmmu::slow_path::LinkDropCause,
+    )>; 8],
     pending_regime_invalidations_len: u8,
 }
 

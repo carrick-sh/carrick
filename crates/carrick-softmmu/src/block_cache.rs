@@ -29,13 +29,13 @@
 //! work (kicks, interrupts, timers): [`CHAIN_QUANTUM`] is that bound for
 //! every soft CPU.
 
+use crate::slow_path::LinkDropCause;
+use crate::tlb::VaMatch;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 use carrick_guest_arch::GuestVa;
-use crate::slow_path::LinkDropCause;
-use crate::tlb::VaMatch;
 use core::cell::Cell;
 use core::marker::PhantomData;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -1679,8 +1679,7 @@ impl<D: Copy + Eq, R: Copy + Eq, L: Copy + Eq, const SLOTS: usize>
             let prev_active = self
                 .active
                 .and_then(|h| self.slots[h.slot.index()].as_ref());
-            let code_changed =
-                prev_active.is_some_and(|s| s.code_epoch != generation.code_epoch);
+            let code_changed = prev_active.is_some_and(|s| s.code_epoch != generation.code_epoch);
             let tlb_changed =
                 prev_active.is_some_and(|s| s.tlb_generation != generation.tlb_generation);
             let limits_changed = prev_active.is_some_and(|s| s.limits != generation.limits);
@@ -2874,7 +2873,10 @@ mod tests {
         assert!(!tracker.intersects_va(GuestVa::new(0x0000_0000_0060_0000)));
 
         // Exceeding 4 KiB capacity flips overflowed=true (fail closed for every VA).
-        assert_eq!(tracker.record(GuestVa::new(0x0000_0000_0009_0000), 12), Ok(()));
+        assert_eq!(
+            tracker.record(GuestVa::new(0x0000_0000_0009_0000), 12),
+            Ok(())
+        );
         assert!(tracker.is_overflowed());
         assert!(
             tracker.intersects_va(data_page),
@@ -2888,9 +2890,8 @@ mod tests {
 
     #[test]
     fn regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation()
-    {
-        let mut state: RegimeChainState<u64, u16, u32, 4> =
-            RegimeChainState::new(VaMatch::Low56);
+     {
+        let mut state: RegimeChainState<u64, u16, u32, 4> = RegimeChainState::new(VaMatch::Low56);
         let gen_for = |domain, regime, code_epoch, tlb_generation, limits| RegimeChainGeneration {
             domain,
             regime,
@@ -2948,7 +2949,10 @@ mod tests {
             state.record_exec_page(h2, data_page, 17),
             Err(RecordExecPageError::InvalidLeafShift(17))
         );
-        assert_eq!(state, snapshot, "refused record_exec_page must leave state byte-identical");
+        assert_eq!(
+            state, snapshot,
+            "refused record_exec_page must leave state byte-identical"
+        );
 
         // Switching back to ASID 1 reuses existing slot with zero drops and exact handle!
         let h1_again = match state.reconcile(true, gen_for(1, 1, 10, 5, 1)) {
@@ -2976,7 +2980,10 @@ mod tests {
         let before_adv = state.clone();
         assert!(!state.advance_tlb_generation_checked(5, 7));
         assert!(!state.advance_tlb_generation_checked(5, 0));
-        assert_eq!(state, before_adv, "refused advance must leave state byte-identical");
+        assert_eq!(
+            state, before_adv,
+            "refused advance must leave state byte-identical"
+        );
         // Exact +1 bump advances both surviving slots (5 -> 6).
         assert!(state.advance_tlb_generation_checked(5, 6));
 
@@ -3008,8 +3015,7 @@ mod tests {
 
     #[test]
     fn regime_chain_state_lru_evicts_and_drops_all_on_domain_or_epoch_change() {
-        let mut state: RegimeChainState<u64, u16, u32, 4> =
-            RegimeChainState::new(VaMatch::Full64);
+        let mut state: RegimeChainState<u64, u16, u32, 4> = RegimeChainState::new(VaMatch::Full64);
         let gen_for = |d, r, c, t, l| RegimeChainGeneration {
             domain: d,
             regime: r,

@@ -589,7 +589,11 @@ impl InlinePlaneStorage {
         let bit = 1u64 << (index & 63);
         if (self.occupied_bits[word] & bit) != 0 {
             self.occupied_bits[word] &= !bit;
-            if let Some(pos) = self.occupied.iter().position(|&slot| usize::from(slot) == index) {
+            if let Some(pos) = self
+                .occupied
+                .iter()
+                .position(|&slot| usize::from(slot) == index)
+            {
                 self.occupied.swap_remove(pos);
             }
         }
@@ -601,9 +605,7 @@ impl InlinePlaneStorage {
         let mut evicted = 0usize;
         let direct = SoftTlb::index_for(va);
         let direct_entry = self.plane.entry(direct);
-        if direct_entry.is_valid()
-            && match_kind.covers(direct_entry.va_page(), va.raw(), 12)
-        {
+        if direct_entry.is_valid() && match_kind.covers(direct_entry.va_page(), va.raw(), 12) {
             self.clear_occupied_index(direct);
             evicted += 1;
         }
@@ -1409,26 +1411,22 @@ impl SoftTlb {
         }
 
         // 3. Miss: pick a free slot, or LRU-evict the oldest pooled slot.
-        let (slot_idx, evicted_regime) = if let Some(free) =
-            self.regime_slots.iter().position(Option::is_none)
-        {
-            (free, None)
-        } else {
-            let lru_idx = self
-                .regime_slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, slot)| slot.map_or(0, |s| s.last_used))
-                .map_or(0, |(idx, _)| idx);
-            (lru_idx, self.regime_slots[lru_idx].map(|s| s.key))
-        };
-        let is_initial_empty =
-            self.active_regime.is_none() && self.regime_slots.iter().all(Option::is_none);
-        let tag = if is_initial_empty && no_flush {
-            self.active_regime_tag
-        } else {
-            self.alloc_regime_tag(Some(slot_idx))
-        };
+        let (slot_idx, evicted_regime) =
+            if let Some(free) = self.regime_slots.iter().position(Option::is_none) {
+                (free, None)
+            } else {
+                let lru_idx = self
+                    .regime_slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.map_or(0, |s| s.last_used))
+                    .map_or(0, |(idx, _)| idx);
+                (lru_idx, self.regime_slots[lru_idx].map(|s| s.key))
+            };
+        // Always allocate a fresh tag on a miss (never reuse boot tag 0), so
+        // pre-`select_regime` translations filled under tag 0 can never alias
+        // the first `MOV CR3` with `NOFLUSH == 1`.
+        let tag = self.alloc_regime_tag(Some(slot_idx));
         let lru = self.next_regime_lru();
         self.regime_slots[slot_idx] = Some(SoftTlbRegimeSlot {
             key,
@@ -1995,12 +1993,36 @@ mod layout_pin_tests {
         let h2 = HostVa::from_ptr(0x2000_0000usize as *const u8);
         let h3 = HostVa::from_ptr(0x3000_0000usize as *const u8);
 
-        let r1 = SoftTlbRegimeKey { root_gpa: 0x1000, pcid: 1 };
-        let r2 = SoftTlbRegimeKey { root_gpa: 0x2000, pcid: 2 };
+        let r1 = SoftTlbRegimeKey {
+            root_gpa: 0x1000,
+            pcid: 1,
+        };
+        let r2 = SoftTlbRegimeKey {
+            root_gpa: 0x2000,
+            pcid: 2,
+        };
+
+        // Pre-populate boot tag 0 BEFORE the first `select_regime`: the first
+        // `NOFLUSH=1` switch to `r1` must allocate a fresh tag (`!= 0`) and
+        // never alias pre-existing boot translations.
+        tlb.fill_plane_with_leaf_info(Access::Read, va_a, mode, h3, PAGE_SIZE_4K, false);
+        assert_eq!(
+            tlb.probe_readonly(va_a, 8, Access::Read, mode),
+            Some(h3.raw())
+        );
 
         let o1 = tlb.select_regime(r1, true, false);
         assert!(!o1.hit);
+        assert_ne!(
+            o1.tag, 0,
+            "first select_regime must not reuse boot tag 0 when pre-switch entries may exist"
+        );
         assert!(o1.tag <= TLB_MAX_REGIME_TAG);
+        assert_eq!(
+            tlb.probe_readonly(va_a, 8, Access::Read, mode),
+            None,
+            "PCID 1 must never alias pre-select_regime boot tag 0 entries"
+        );
         tlb.fill_plane_with_leaf_info(Access::Read, va_a, mode, h1, PAGE_SIZE_4K, false);
         tlb.fill_plane_with_leaf_info(Access::Read, va_b, mode, h3, PAGE_SIZE_4K, true);
 
@@ -2010,7 +2032,10 @@ mod layout_pin_tests {
         assert_ne!(o1.tag, o2.tag);
         assert_eq!(tlb.probe_readonly(va_a, 8, Access::Read, mode), None);
         tlb.fill_plane_with_leaf_info(Access::Read, va_a, mode, h2, PAGE_SIZE_4K, false);
-        assert_eq!(tlb.probe_readonly(va_a, 8, Access::Read, mode), Some(h2.raw()));
+        assert_eq!(
+            tlb.probe_readonly(va_a, 8, Access::Read, mode),
+            Some(h2.raw())
+        );
 
         // Switch back to PCID 1 with NOFLUSH=1: hit=true, global_flush_generation unchanged,
         // non-colliding va_b is STILL warm (va_a shared slot index in direct-mapped plane).
@@ -2019,7 +2044,10 @@ mod layout_pin_tests {
         assert!(o1_again.hit);
         assert_eq!(o1_again.tag, o1.tag);
         assert_eq!(tlb.global_flush_generation(), ggen);
-        assert_eq!(tlb.probe_readonly(va_b, 8, Access::Read, mode), Some(h3.raw()));
+        assert_eq!(
+            tlb.probe_readonly(va_b, 8, Access::Read, mode),
+            Some(h3.raw())
+        );
         // va_a was overwritten by PCID 2's tag in direct-mapped slot -> MUST miss for PCID 1!
         assert_eq!(tlb.probe_readonly(va_a, 8, Access::Read, mode), None);
 
@@ -2028,7 +2056,10 @@ mod layout_pin_tests {
         let o1_flush = tlb.select_regime(r1, false, true);
         assert!(o1_flush.flushed_target);
         assert_eq!(tlb.probe_readonly(va_a, 8, Access::Read, mode), None);
-        assert_eq!(tlb.probe_readonly(va_b, 8, Access::Read, mode), Some(h3.raw()));
+        assert_eq!(
+            tlb.probe_readonly(va_b, 8, Access::Read, mode),
+            Some(h3.raw())
+        );
 
         // Cycle 200 distinct PCIDs to exercise 6-bit tag wraparound & repacking.
         for i in 10u16..210 {
@@ -2039,7 +2070,10 @@ mod layout_pin_tests {
             let out = tlb.select_regime(key, true, false);
             assert!(out.tag <= TLB_MAX_REGIME_TAG, "tag must never reach 63");
             let tag = tlb.tag_for_active(GuestVa::new(0xffff_ffff_ffff_f000), mode);
-            assert_ne!(tag, TLB_TAG_INVALID, "valid tag must never equal TLB_TAG_INVALID");
+            assert_ne!(
+                tag, TLB_TAG_INVALID,
+                "valid tag must never equal TLB_TAG_INVALID"
+            );
         }
     }
 
@@ -2060,7 +2094,10 @@ mod layout_pin_tests {
         assert_eq!(tlb.flush_generation(), f0 + 3);
         let drained = tlb.drain_pending_va_evictions();
         assert!(!drained.overflowed());
-        assert_eq!(drained.pages(), &[GuestVa::new(0x1_0000), GuestVa::new(0x2_0000)]);
+        assert_eq!(
+            drained.pages(),
+            &[GuestVa::new(0x1_0000), GuestVa::new(0x2_0000)]
+        );
         assert!(tlb.drain_pending_va_evictions().is_empty());
 
         // Exceeding SOFT_TLB_PENDING_VA_CAP must fail closed by bumping global_flush_generation!
@@ -2091,10 +2128,16 @@ mod layout_pin_tests {
         // Validate-then-mutate: invalid shift refused without installing.
         // SAFETY: stack buffers outlive `lease`.
         let bad_loan = unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(&page_keep)) };
-        assert_eq!(lease.install_pinned_with_leaf_shift(va_keep, bad_loan, 16), None);
+        assert_eq!(
+            lease.install_pinned_with_leaf_shift(va_keep, bad_loan, 16),
+            None
+        );
         assert!(lease.is_empty());
 
-        let install = |lease: &mut InlineReadLease<'_, '_>, va: GuestVa, buf: &[u8; PAGE_SIZE_4K_USIZE], shift: u8| {
+        let install = |lease: &mut InlineReadLease<'_, '_>,
+                       va: GuestVa,
+                       buf: &[u8; PAGE_SIZE_4K_USIZE],
+                       shift: u8| {
             // SAFETY: caller ensures `buf` outlives `lease`.
             let loan = unsafe { InlineRamPage::from_pinned_read_only(NonNull::from(buf)) };
             lease

@@ -987,9 +987,7 @@ impl SoftCpu {
         // (`NOFLUSH=0` or LRU eviction) before reconciling the active regime.
         let (pending_regimes, pending_regime_len) = self.ctx.drain_pending_regime_invalidations();
         for (evicted_regime, cause) in pending_regimes[..pending_regime_len].iter().flatten() {
-            let mask = self
-                .chain_state
-                .invalidate_where(|r| *r == *evicted_regime);
+            let mask = self.chain_state.invalidate_where(|r| *r == *evicted_regime);
             self.unlink_chain_slots(mask, Some(*cause));
         }
 

@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# Single-site removal mutants for #4036 + #4038 (shared `carrick-softmmu`
+# narrow executable-page invalidation + multi-regime ASID/PCID `SoftTlb`,
+# `PhysicalTlb`, and `RegimeChainState` wired into both x86 and AArch64 soft
+# CPUs).
+#
+# Refuses a dirty working tree, restores all mutated files on EXIT/INT/TERM,
+# and requires EVERY removal mutant to make its production-entry witness RED.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+    echo "4078-softmmu-narrow-invalidation-and-multi-regime: refusing a dirty tree" >&2
+    exit 2
+fi
+
+files=(
+    crates/carrick-softmmu/src/block_cache.rs
+    crates/carrick-softmmu/src/physical_tlb.rs
+    crates/carrick-softcpu-x86/src/cpu.rs
+    crates/carrick-softcpu-x86/src/mmu.rs
+    crates/carrick-softcpu-x86/src/privileged.rs
+    crates/carrick-softcpu-x86/src/block.rs
+    crates/carrick-softcpu-aarch64/src/handler.rs
+    crates/carrick-softcpu-aarch64/src/mmu.rs
+    crates/carrick-softcpu-aarch64/src/dispatch.rs
+    crates/carrick-softcpu-aarch64-host/src/lib.rs
+)
+
+log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4078-softmmu-mutants.XXXXXX)}
+mkdir -p "$log_dir"
+arch=$(uname -m)
+
+restore() {
+    git restore --source=HEAD -- "${files[@]}"
+}
+trap restore EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+replace_once() {
+    local file=$1 old=$2 new=$3
+    python3 - "$file" "$old" "$new" <<'PY'
+import sys
+path, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(path, "r", encoding="utf-8") as f:
+    src = f.read()
+count = src.count(old)
+if count != 1:
+    sys.stderr.write(f"ERROR: expected 1 match in {path}, found {count} for:\n{old}\n")
+    sys.exit(2)
+with open(path, "w", encoding="utf-8") as f:
+    f.write(src.replace(old, new, 1))
+PY
+}
+
+expect_red() {
+    local id=$1 file=$2 old=$3 new=$4
+    shift 4
+    echo "=== [$id] mutating $file ==="
+    replace_once "$file" "$old" "$new"
+    local log="$log_dir/${id}.log"
+    set +e
+    "$@" > "$log" 2>&1
+    local ec=$?
+    set -e
+    restore
+    if [[ $ec -eq 0 ]]; then
+        echo "SURVIVED [$id]: witness stayed GREEN after removing mechanism! See $log" >&2
+        tail -n 25 "$log" >&2
+        exit 1
+    fi
+    local assertion
+    assertion=$(grep -m1 -E 'panicked at|assertion|FAILED' "$log" || true)
+    echo "KILLED [$id] (exit=$ec): $assertion"
+}
+
+echo "Running #4036/#4038 removal mutants on arch=$arch (logs in $log_dir)"
+
+# --- Shared neutral carrick-softmmu mutants (both x86_64 and aarch64) ---
+
+expect_red M9_physical_tlb_global_evict \
+    crates/carrick-softmmu/src/physical_tlb.rs \
+    '&& (entry.global || regime_matches)
+                    && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)' \
+    '&& regime_matches
+                    && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)' \
+    cargo test --locked -p carrick-softmmu --lib narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages
+
+expect_red M10_stale_handle_and_validate_then_mutate \
+    crates/carrick-softmmu/src/block_cache.rs \
+    'if !self.is_current_handle(handle) {
+            return Err(RecordExecPageError::StaleHandle);
+        }' \
+    'if false && !self.is_current_handle(handle) {
+            return Err(RecordExecPageError::StaleHandle);
+        }' \
+    cargo test --locked -p carrick-softmmu --lib regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation
+
+expect_red M11_checked_tlb_gen_plus_one \
+    crates/carrick-softmmu/src/block_cache.rs \
+    'if previous_gen == 0 || new_gen == 0 || new_gen != previous_gen.wrapping_add(1) {
+            return false;
+        }' \
+    'if previous_gen == 0 || new_gen == 0 {
+            return false;
+        }' \
+    cargo test --locked -p carrick-softmmu --lib regime_chain_state_enforces_stale_handle_refusal_validate_then_mutate_and_narrow_invalidation
+
+# --- AArch64 soft CPU dispatcher mutants (both x86_64 and aarch64) ---
+
+expect_red M6_a64_tlbi_operand_capture \
+    crates/carrick-softcpu-aarch64/src/handler.rs \
+    'Outcome::Event(Event::Tlbi(TlbiNotice {
+                operation: op.operation,
+                operand: xt,
+            }))' \
+    'Outcome::Event(Event::Tlbi(TlbiNotice {
+                operation: op.operation,
+                operand: 0,
+            }))' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib narrow_data_tlbi_vae1_drops_zero_links_while_code_tlbi_invalidates
+
+expect_red M7_a64_ttbr1_sign_extension \
+    crates/carrick-softcpu-aarch64/src/mmu.rs \
+    'let canonical = (((va_56 as i64) << 8) >> 8) as u64;' \
+    'let canonical = va_56;' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf
+
+expect_red M7b_a64_2mib_leaf_shift \
+    crates/carrick-softcpu-aarch64/src/mmu.rs \
+    'Aarch64Level::L2 => 21,' \
+    'Aarch64Level::L2 => 12,' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf
+
+expect_red M8_a64_narrow_tlbi_chain_invalidate \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    '// global `nG=0` code pages; 0 drops on data pages).
+                                                let mask = chain_state.invalidate_va(va, |_| true);
+                                                if unlink_executor_slots(executor, mask) {' \
+    '// mutant: skip narrow VaAsid chain_state invalidation
+                                                let _ = va;
+                                                let mask = SlotMask::<A64_REGIME_SLOTS>::empty();
+                                                if unlink_executor_slots(executor, mask) {' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib narrow_data_tlbi_vae1_drops_zero_links_while_code_tlbi_invalidates
+
+expect_red M8b_a64_tlbi_aside1_eviction \
+    crates/carrick-softcpu-aarch64/src/dispatch.rs \
+    'let _ = memory
+                                                .tlb
+                                                .evict_non_global_where(|r| r.asid() == asid);' \
+    'let _ = asid;' \
+    cargo test --locked -p carrick-softcpu-aarch64 --lib smc_aliased_mapping_shared_code_tlbi_ttbr1_sign_ext_and_2mib_leaf
+
+# --- x86_64 soft CPU JIT mutants (x86_64 host only) ---
+
+if [[ "$arch" == "x86_64" ]]; then
+    expect_red M1_x86_narrow_invlpg_chain_invalidate \
+        crates/carrick-softcpu-x86/src/cpu.rs \
+        'for &va in pending_vas.pages() {
+                let mask = self.chain_state.invalidate_va(va, |_| true);' \
+        'for &_va in pending_vas.pages() {
+                let mask = carrick_softmmu::SlotMask::<X86_REGIME_SLOTS>::empty();' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer invlpg_data_page_drops_zero_links_while_code_page_invalidates
+
+    expect_red M2_x86_record_exec_page \
+        crates/carrick-softcpu-x86/src/cpu.rs \
+        'block.plan.code_pages.iter().all(|page| {
+                self.chain_state
+                    .record_exec_page(handle, page.va, page.leaf_shift)
+                    .is_ok()
+            })' \
+        '{ let _ = handle; true }' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer invlpg_data_page_drops_zero_links_while_code_page_invalidates
+
+    expect_red M3_x86_2mib_leaf_shift \
+        crates/carrick-softcpu-x86/src/mmu.rs \
+        'leaf_shift_from_bytes(resolved.leaf.size),' \
+        '12,' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer narrow_invlpg_handles_2mib_code_leaf_multipage_block_and_lru_pcid_eviction
+
+    expect_red M4_x86_pcid_noflush_zero_flush \
+        crates/carrick-softcpu-x86/src/privileged.rs \
+        'let no_flush = pcide && (val & (1 << 63)) != 0;' \
+        'let no_flush = pcide;' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va
+
+    expect_red M5_x86_aliased_smc_write_plane_flush \
+        crates/carrick-softcpu-x86/src/block.rs \
+        'ctx.tlb.flush_write_plane();' \
+        '// mutant: skip write-plane flush on code page activation' \
+        cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids
+fi
+
+# --- Native Linux ARM64 HostBlockRunner JIT mutants (aarch64 host only) ---
+
+if [[ "$arch" == "aarch64" ]]; then
+    expect_red M12a_a64_host_all_slot_smc_unlink \
+        crates/carrick-softcpu-aarch64-host/src/lib.rs \
+        'for slot_banks in self.links.iter_mut().flatten() {' \
+        'for slot_banks in self.links[self.active_slot].iter_mut() {' \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids
+
+    expect_red M12b_a64_host_unlink_slot \
+        crates/carrick-softcpu-aarch64-host/src/lib.rs \
+        'fn unlink_slot(&mut self, slot: usize) -> bool {
+        let Some(el_banks) = self.links.get_mut(slot).and_then(Option::as_mut) else {' \
+        'fn unlink_slot(&mut self, _slot: usize) -> bool {
+        return false;
+        #[allow(unreachable_code)]
+        let Some(el_banks) = self.links.get_mut(0).and_then(Option::as_mut) else {' \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids
+
+    expect_red M12c_a64_inline_va_evict \
+        crates/carrick-softcpu-aarch64/src/dispatch.rs \
+        'fn evict_inline_va(&mut self, va: GuestVa) {
+        for slot_banks in self.inline_banks.iter_mut() {
+            for bank in slot_banks.iter_mut() {
+                bank.evict_va(va);
+            }
+        }
+    }' \
+        'fn evict_inline_va(&mut self, _va: GuestVa) {}' \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids
+
+    expect_red M12d_a64_inline_pool_persists_across_quanta \
+        crates/carrick-softcpu-aarch64/src/dispatch.rs \
+        'let mut measured = MeasuredMemory {
+            inline_banks: &mut self.inline_banks,
+            inline_pool: &mut self.inline_pool,' \
+        'self.inline_pool.reset();
+        let mut measured = MeasuredMemory {
+            inline_banks: &mut self.inline_banks,
+            inline_pool: &mut self.inline_pool,' \
+        cargo test --locked -p carrick-softcpu-aarch64-host --test inline_pair_span native_a64_narrow_tlbi_asid_pooling_and_aliased_smc_across_asids
+fi
+
+echo "ALL #4036/#4038 removal mutants KILLED on arch=$arch!"
