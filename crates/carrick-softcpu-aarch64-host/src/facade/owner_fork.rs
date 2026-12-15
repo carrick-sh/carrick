@@ -148,6 +148,10 @@ impl SoftStage2 {
         }
         let extent = GpaExtent::new(window.start, window.end - window.start)
             .ok_or_else(|| TrapError::Hypervisor("soft window extent overflows".into()))?;
+        // Every fallible step comes before the pin is minted, so no error
+        // here can drop one (#4120 review P2).
+        let record_len = usize::try_from(extent.len().get())
+            .map_err(|_| TrapError::Hypervisor("soft window exceeds usize".into()))?;
         let pin = match self.core.pin(ipa, len) {
             Ok(pin) => pin,
             Err(PinRefusal::EmptyRange | PinRefusal::NoLiveExtent | PinRefusal::Overruns(_)) => {
@@ -162,8 +166,7 @@ impl SoftStage2 {
         let record = OwnerForkRecordSnapshot {
             record_id: CarrierStage2RecordId(pin.extent().token()),
             ipa: extent.ipa(),
-            len: usize::try_from(extent.len().get())
-                .map_err(|_| TrapError::Hypervisor("soft window exceeds usize".into()))?,
+            len: record_len,
             host_addr: window.host.as_ptr() as usize,
             perms: carrick_aarch64::stage2::stage2_perms_bits(window.default_perms),
             logical_owner_generation: None,
@@ -304,6 +307,12 @@ unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_> {
 
     fn upgrade_native_owner(&self, _ipa: u64, _generation: u64) -> Option<SoftNativeOwner> {
         None
+    }
+
+    /// A pin no retention kept ends here, under the stage-2 borrow this
+    /// backend holds for its crossing (#4120 review P0).
+    fn release_pin(&self, pin: SoftFramePin) {
+        OwnerForkPinRelease::release_pin(&mut **self.stage2.borrow_mut(), pin);
     }
 
     fn publish_user_executable(&self, ipa: u64, len: u64) -> Result<(), PageTableError> {

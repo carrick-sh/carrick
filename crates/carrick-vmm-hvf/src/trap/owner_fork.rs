@@ -180,6 +180,12 @@ unsafe impl OwnerForkPhysicalBackend for HvfOwnerForkBackend {
             .and_then(std::sync::Weak::upgrade)
     }
 
+    /// HVF's pin is a ledger record pin that releases itself through its
+    /// ledger's own lock on drop, so a pin no retention kept is dropped.
+    fn release_pin(&self, pin: Self::Pin) {
+        drop(pin);
+    }
+
     fn publish_user_executable(
         &self,
         ipa: u64,

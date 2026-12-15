@@ -125,6 +125,51 @@ pub trait OwnerForkPinRelease<P> {
     fn release_pin(&mut self, pin: P);
 }
 
+/// The pins one retention has taken so far, each beside its mapping (#4120
+/// review P0). A retention pushes every pin here the moment
+/// [`OwnerForkPhysicalBackend::retain_extent`] mints it, before it checks
+/// anything about it. Only [`PinFunnel::keep`], on the path that returns a
+/// [`ForkPhysicalRetention`], takes them out; every other exit (an
+/// `Ok(None)` refusal, an `Err`, a `?`) drops the funnel, and the drop hands
+/// each pin back to the backend through
+/// [`OwnerForkPhysicalBackend::release_pin`]. So no early return can lose a
+/// pin, including one added later.
+struct PinFunnel<'c, C: OwnerForkPhysicalBackend> {
+    backend: &'c C,
+    frames: Vec<(C::Pin, C::Mapping)>,
+}
+
+impl<'c, C: OwnerForkPhysicalBackend> PinFunnel<'c, C> {
+    fn new(backend: &'c C) -> Self {
+        Self {
+            backend,
+            frames: Vec::new(),
+        }
+    }
+
+    /// Hold one freshly minted pin until the retention keeps or refuses it.
+    fn hold(&mut self, pin: C::Pin, mapping: C::Mapping) -> &(C::Pin, C::Mapping) {
+        self.frames.push((pin, mapping));
+        let last = self.frames.len() - 1;
+        &self.frames[last]
+    }
+
+    /// The pins the returned retention keeps, in the order they were taken.
+    fn keep(mut self) -> Vec<(C::Pin, C::Mapping)> {
+        core::mem::take(&mut self.frames)
+    }
+}
+
+impl<C: OwnerForkPhysicalBackend> Drop for PinFunnel<'_, C> {
+    fn drop(&mut self) {
+        // As `ForkPhysicalRetention::release`: the view goes before its pin.
+        for (pin, mapping) in self.frames.drain(..) {
+            drop(mapping);
+            self.backend.release_pin(pin);
+        }
+    }
+}
+
 /// Retention receipt type produced by a [`ForkPhysicalCustody`] for backend `C`.
 pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
     B,
@@ -176,6 +221,7 @@ pub type BackendForkPhysicalRetention<B, C> = ForkPhysicalRetention<
 ///         Ok(None)
 ///     }
 ///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn release_pin(&self, _: ()) {}
 ///     fn publish_user_executable(
 ///         &self,
 ///         _: u64,
@@ -206,6 +252,15 @@ pub unsafe trait OwnerForkPhysicalBackend {
 
     /// Upgrade any live native-frame backing owner for `(ipa, generation)`.
     fn upgrade_native_owner(&self, ipa: u64, generation: u64) -> Option<Self::NativeOwner>;
+
+    /// Take back a pin [`Self::retain_extent`] minted that no retention
+    /// keeps: the retention that took it was refused or failed before it
+    /// could return it (#4120 review P0). Every such pin comes back here,
+    /// through [`ForkPhysicalCustody`]'s pin funnel, on every exit path. A
+    /// backend whose pin releases itself on drop drops it; one whose pin is
+    /// a linear lease with no `Drop` release (soft A64) ends it under the
+    /// carrier borrow the backend holds.
+    fn release_pin(&self, pin: Self::Pin);
 
     /// Publish `[ipa, ipa + len)` for user instruction execution after a
     /// structural control copy.
@@ -245,6 +300,7 @@ pub unsafe trait OwnerForkPhysicalBackend {
 ///     _brand: core::marker::PhantomData,
 /// };
 /// ```
+#[must_use = "a fork retention ends only through its sealed release"]
 pub struct ForkPhysicalRetention<B: OwnerForkBrand, P, M, N> {
     selected: PortalForkCustody,
     _frames: Vec<(P, M)>,
@@ -365,6 +421,24 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 ///     NativeChildPhysical::empty(seal)
 /// }
 /// ```
+///
+/// It is `#[must_use]` (#4120 review P1): a custody dropped without its
+/// sealed release leaks every linear pin it holds on a backend whose pins
+/// have no `Drop` release, so discarding one is refused where lints deny:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// use carrick_aarch64::owner_fork::{NativeChildPhysical, OwnerForkBrand};
+/// enum Carrier {}
+/// struct Seal;
+/// unsafe impl OwnerForkBrand for Carrier {
+///     type Seal = Seal;
+/// }
+/// fn discard() {
+///     NativeChildPhysical::<Carrier, (), (), ()>::empty(&Seal);
+/// }
+/// ```
+#[must_use = "a child custody ends only through its sealed release"]
 pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
     inherited: Vec<ForkPhysicalRetention<B, P, M, N>>,
     sources: carrick_hal::fork_stock::ForkHostBackingCustody,
@@ -609,6 +683,7 @@ impl<B: OwnerForkBrand, P, M, N> core::fmt::Debug for NativeChildPhysical<B, P, 
 ///         Ok(None)
 ///     }
 ///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn release_pin(&self, _: ()) {}
 ///     fn publish_user_executable(
 ///         &self,
 ///         _: u64,
@@ -659,6 +734,7 @@ impl<B: OwnerForkBrand, P, M, N> core::fmt::Debug for NativeChildPhysical<B, P, 
 ///         Ok(None)
 ///     }
 ///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn release_pin(&self, _: ()) {}
 ///     fn publish_user_executable(
 ///         &self,
 ///         _: u64,
@@ -709,6 +785,7 @@ impl<B: OwnerForkBrand, P, M, N> core::fmt::Debug for NativeChildPhysical<B, P, 
 ///         Ok(None)
 ///     }
 ///     fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> { None }
+///     fn release_pin(&self, _: ()) {}
 ///     fn publish_user_executable(
 ///         &self,
 ///         _: u64,
@@ -757,7 +834,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
             return Ok(None);
         };
         let mut cursor = ipa;
-        let mut frames = Vec::new();
+        let mut frames = PinFunnel::new(&self.backend);
         let mut native_owners = Vec::new();
         while cursor < end {
             let Some(RetainedOwnerForkExtent {
@@ -768,6 +845,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
             else {
                 return Ok(None);
             };
+            let (_, mapping) = frames.hold(pin, mapping);
             if record.host_addr != mapping.host_base() as usize || cursor < record.ipa {
                 return Ok(None);
             }
@@ -783,7 +861,6 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
                 native_owners.push(owner);
             }
             cursor = bound.min(end);
-            frames.push((pin, mapping));
         }
         Ok(Some(ForkPhysicalRetention {
             selected: PortalForkCustody::Frame {
@@ -792,7 +869,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkPhysicalCustody<B, C> {
                 len,
                 shared: false,
             },
-            _frames: frames,
+            _frames: frames.keep(),
             _native_owners: native_owners,
             source: None,
             _brand: PhantomData,
@@ -827,7 +904,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                     return Ok(None);
                 };
                 let mut cursor = ipa;
-                let mut frames = Vec::new();
+                let mut frames = PinFunnel::new(&self.backend);
                 let mut native_owners = Vec::new();
                 while cursor < end {
                     let Some(RetainedOwnerForkExtent {
@@ -838,6 +915,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                     else {
                         return Ok(None);
                     };
+                    let (_, mapping) = frames.hold(pin, mapping);
                     if record.host_addr != mapping.host_base() as usize || cursor < record.ipa {
                         return Ok(None);
                     }
@@ -854,11 +932,10 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                         native_owners.push(owner);
                     }
                     cursor = bound.min(end);
-                    frames.push((pin, mapping));
                 }
                 Ok(Some(ForkPhysicalRetention {
                     selected,
-                    _frames: frames,
+                    _frames: frames.keep(),
                     _native_owners: native_owners,
                     source: None,
                     _brand: PhantomData,
@@ -886,22 +963,25 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 {
                     return Ok(None);
                 }
+                let mut frames = PinFunnel::new(&self.backend);
                 let Some(RetainedOwnerForkExtent {
-                    pin: source_pin,
-                    mapping: source_mapping,
+                    pin,
+                    mapping,
                     record: source_record,
                 }) = self.backend.retain_extent(source_ipa, len)?
                 else {
                     return Ok(None);
                 };
+                let source_host = frames.hold(pin, mapping).1.host_base();
                 let Some(RetainedOwnerForkExtent {
-                    pin: destination_pin,
-                    mapping: destination_mapping,
+                    pin,
+                    mapping,
                     record: destination_record,
                 }) = self.backend.retain_extent(destination_ipa, len)?
                 else {
                     return Ok(None);
                 };
+                let destination_host = frames.hold(pin, mapping).1.host_base();
                 if source_record.record_id == destination_record.record_id {
                     return Ok(None);
                 }
@@ -919,8 +999,8 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 else {
                     return Ok(None);
                 };
-                if source_record.host_addr != source_mapping.host_base() as usize
-                    || destination_record.host_addr != destination_mapping.host_base() as usize
+                if source_record.host_addr != source_host as usize
+                    || destination_record.host_addr != destination_host as usize
                     || source_ipa < source_record.ipa
                     || source_end > source_record_end
                     || destination_ipa < destination_record.ipa
@@ -942,12 +1022,14 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                 // lie strictly within their respective `[record.ipa, record.ipa + record.len)`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        source_mapping.host_base().add(source_offset),
-                        destination_mapping.host_base().add(destination_offset),
+                        source_host.add(source_offset),
+                        destination_host.add(destination_offset),
                         len,
                     );
                 }
-                destination_mapping.mark_icache_dirty(destination_offset, len);
+                frames.frames[1]
+                    .1
+                    .mark_icache_dirty(destination_offset, len);
                 if executable {
                     self.backend
                         .publish_user_executable(destination_ipa, len as u64)
@@ -961,10 +1043,7 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                     selected,
                     source: None,
                     _native_owners: Vec::new(),
-                    _frames: vec![
-                        (source_pin, source_mapping),
-                        (destination_pin, destination_mapping),
-                    ],
+                    _frames: frames.keep(),
                     _brand: PhantomData,
                 }))
             }
@@ -1247,6 +1326,8 @@ mod tests {
             self.native_upgrades.fetch_add(1, Ordering::SeqCst);
             Some((ipa, generation))
         }
+
+        fn release_pin(&self, _: u64) {}
 
         fn publish_user_executable(
             &self,
@@ -1727,6 +1808,8 @@ mod tests {
                 None
             }
 
+            fn release_pin(&self, _: u64) {}
+
             fn publish_user_executable(
                 &self,
                 _ipa: u64,
@@ -1795,5 +1878,241 @@ mod tests {
             resolver.publish_user_executable(ipa, 0x1000),
             Err(carrick_mmu_core::aarch64::PageTableError::GuestOwnsLiveDescriptors)
         );
+    }
+
+    /// What [`LedgerBackend`] answers for the page at one IPA.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Answer {
+        Pin,
+        Absent,
+        Fail,
+        WrongHost,
+    }
+
+    /// A backend that mints a distinct pin per `retain_extent` and keeps
+    /// the set it has minted and not taken back, so a witness can tell a
+    /// kept pin from a lost one (#4120 review P0). Every page is one 4 KiB
+    /// record; `same_record` makes every record one id.
+    struct LedgerBackend {
+        carrier: NonZeroU64,
+        pages: Vec<(u64, Arc<VecArena>, Answer)>,
+        same_record: bool,
+        publish_fails: bool,
+        next: AtomicUsize,
+        live: parking_lot::Mutex<Vec<u64>>,
+    }
+
+    impl LedgerBackend {
+        fn new(base: u64, answers: &[Answer]) -> Self {
+            Self {
+                carrier: NonZeroU64::new(9).unwrap(),
+                pages: answers
+                    .iter()
+                    .enumerate()
+                    .map(|(n, answer)| {
+                        let ipa = base + n as u64 * 0x1000;
+                        (ipa, VecArena::new(ipa, 0x40 + n as u8, 0x1000), *answer)
+                    })
+                    .collect(),
+                same_record: false,
+                publish_fails: false,
+                next: AtomicUsize::new(0x51),
+                live: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn live(&self) -> Vec<u64> {
+            self.live.lock().clone()
+        }
+    }
+
+    // SAFETY: test-only; every record is one live `VecArena` whose host base
+    // is the mapping's, except `WrongHost`, which the custody must refuse.
+    unsafe impl OwnerForkPhysicalBackend for LedgerBackend {
+        type Pin = u64;
+        type Mapping = Arc<VecArena>;
+        type NativeOwner = ();
+
+        fn transfer_carrier(&self) -> NonZeroU64 {
+            self.carrier
+        }
+
+        fn retain_extent(
+            &self,
+            ipa: u64,
+            len: u64,
+        ) -> Result<Option<RetainedOwnerForkExtent<u64, Arc<VecArena>>>, TrapError> {
+            let Some((base, arena, answer)) = self
+                .pages
+                .iter()
+                .find(|(base, _, _)| ipa >= *base && ipa + len <= base + 0x1000)
+            else {
+                return Ok(None);
+            };
+            match answer {
+                Answer::Absent => return Ok(None),
+                Answer::Fail => return Err(TrapError::Hypervisor("retain failed".into())),
+                Answer::Pin | Answer::WrongHost => {}
+            }
+            let pin = self.next.fetch_add(1, Ordering::SeqCst) as u64;
+            self.live.lock().push(pin);
+            let host = arena.ptr_raw() as usize;
+            Ok(Some(RetainedOwnerForkExtent {
+                pin,
+                mapping: Arc::clone(arena),
+                record: OwnerForkRecordSnapshot {
+                    record_id: carrick_core_abi::mm::custody::CarrierStage2RecordId(
+                        if self.same_record { 1 } else { *base },
+                    ),
+                    ipa: *base,
+                    len: 0x1000,
+                    host_addr: if *answer == Answer::WrongHost {
+                        host + 0x1000
+                    } else {
+                        host
+                    },
+                    perms: 7,
+                    logical_owner_generation: None,
+                },
+            }))
+        }
+
+        fn upgrade_native_owner(&self, _: u64, _: u64) -> Option<()> {
+            None
+        }
+
+        fn release_pin(&self, pin: u64) {
+            let mut live = self.live.lock();
+            let at = live
+                .iter()
+                .position(|held| *held == pin)
+                .expect("a pin the backend never minted, or released twice");
+            live.remove(at);
+        }
+
+        fn publish_user_executable(
+            &self,
+            _: u64,
+            _: u64,
+        ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+            if self.publish_fails {
+                Err(carrick_mmu_core::aarch64::PageTableError::BadAddress)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// The venue a kept retention releases into: the same ledger.
+    struct LedgerVenue<'b>(&'b LedgerBackend);
+
+    impl OwnerForkPinRelease<u64> for LedgerVenue<'_> {
+        fn release_pin(&mut self, pin: u64) {
+            OwnerForkPhysicalBackend::release_pin(self.0, pin);
+        }
+    }
+
+    const LEDGER_BASE: u64 = 0x0000_0004_8000_0000;
+
+    fn ledger_custody(backend: LedgerBackend) -> ForkPhysicalCustody<TestBrand, LedgerBackend> {
+        ForkPhysicalCustody::new(&TestSeal, backend, Arc::new(|_, _| None))
+    }
+
+    fn frame(len: u64) -> PortalForkCustody {
+        PortalForkCustody::Frame {
+            va: 0x7f00_0000_0000,
+            ipa: LEDGER_BASE,
+            len,
+            shared: false,
+        }
+    }
+
+    /// #4120 review P0: a retention refused or failed after it pinned
+    /// hands every pin it took back to the backend, on every early exit of
+    /// `retain` (`Frame` and `StructuralCopy`) and
+    /// `retain_published_exec_mapping`; a kept one keeps them all until its
+    /// sealed release.
+    #[test]
+    fn fork_physical_custody_hands_back_every_pin_it_does_not_keep() {
+        use Answer::{Absent, Fail, Pin, WrongHost};
+        let request = sample_request(9, LEDGER_BASE + 0x10_0000);
+
+        // A `Frame` row whose third page is absent, fails, or names another
+        // host base: the first two pins come back.
+        for (third, refused) in [(Absent, true), (Fail, false), (WrongHost, true)] {
+            let custody = ledger_custody(LedgerBackend::new(LEDGER_BASE, &[Pin, Pin, third]));
+            match custody.retain(request, frame(0x3000)) {
+                Ok(None) => assert!(refused),
+                Err(_) => assert!(!refused),
+                Ok(Some(_)) => panic!("a row with a bad page was retained"),
+            }
+            assert_eq!(
+                custody.backend(&TestSeal).live(),
+                Vec::<u64>::new(),
+                "a refused Frame row kept a pin"
+            );
+            let published = custody.retain_published_exec_mapping(
+                &TestSeal,
+                0x7f00_0000_0000,
+                LEDGER_BASE,
+                0x3000,
+            );
+            assert!(!matches!(published, Ok(Some(_))));
+            assert_eq!(
+                custody.backend(&TestSeal).live(),
+                Vec::<u64>::new(),
+                "a refused exec mapping kept a pin"
+            );
+        }
+
+        // A structural copy whose destination is absent, or that names one
+        // record twice, or whose executable publication fails.
+        let copy = |executable| PortalForkCustody::StructuralCopy {
+            source_ipa: LEDGER_BASE,
+            destination_ipa: LEDGER_BASE + 0x1000,
+            len: 0x1000,
+            executable,
+        };
+        let request = sample_request(9, LEDGER_BASE + 0x1000);
+        let custody = ledger_custody(LedgerBackend::new(LEDGER_BASE, &[Pin, Absent]));
+        assert!(matches!(custody.retain(request, copy(false)), Ok(None)));
+        assert_eq!(
+            custody.backend(&TestSeal).live(),
+            Vec::<u64>::new(),
+            "a copy without a destination kept its source pin"
+        );
+        let mut backend = LedgerBackend::new(LEDGER_BASE, &[Pin, Pin]);
+        backend.same_record = true;
+        let custody = ledger_custody(backend);
+        assert!(matches!(custody.retain(request, copy(false)), Ok(None)));
+        assert_eq!(
+            custody.backend(&TestSeal).live(),
+            Vec::<u64>::new(),
+            "a copy over one record kept its pins"
+        );
+        let mut backend = LedgerBackend::new(LEDGER_BASE, &[Pin, Pin]);
+        backend.publish_fails = true;
+        let custody = ledger_custody(backend);
+        assert!(custody.retain(request, copy(true)).is_err());
+        assert_eq!(
+            custody.backend(&TestSeal).live(),
+            Vec::<u64>::new(),
+            "a copy whose publication failed kept its pins"
+        );
+
+        // A kept row keeps every pin it took until its sealed release.
+        let custody = ledger_custody(LedgerBackend::new(LEDGER_BASE, &[Pin, Pin, Pin]));
+        let kept = custody
+            .retain(sample_request(9, LEDGER_BASE + 0x10_0000), frame(0x3000))
+            .unwrap()
+            .expect("a whole row is retained");
+        let backend = custody.backend(&TestSeal);
+        assert_eq!(
+            backend.live(),
+            vec![0x51, 0x52, 0x53],
+            "a kept row lost a pin"
+        );
+        kept.release(&TestSeal, &mut LedgerVenue(backend));
+        assert_eq!(backend.live(), Vec::<u64>::new());
     }
 }
