@@ -328,7 +328,8 @@ pub(crate) fn is_root_slot_pool_enabled() -> bool {
     }
 }
 
-pub(crate) const ROOT_SLOT_SIZE: usize = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
+pub(crate) const ROOT_SLOT_SIZE: usize =
+    carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
 
 /// Query the configured size of the root slot pool in bytes.
 ///
