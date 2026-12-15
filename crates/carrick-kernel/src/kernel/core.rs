@@ -643,6 +643,15 @@ pub struct Kernel {
     #[cfg(all(debug_assertions, feature = "schedule-hooks"))]
     schedule_hooks: super::schedule::Hooks,
     ipc: Mutex<Option<Arc<crate::el1_ipc::HostIpc>>>,
+    /// Lock-free cache of `ipc` once initialized so preemption queries
+    /// (`need_resched`, `should_preempt`, `observe_demand`) can read the
+    /// carrier-scoped zone without acquiring `ipc` under `preemption` (#4142).
+    ipc_once: std::sync::OnceLock<Arc<crate::el1_ipc::HostIpc>>,
+    /// The carrier scheduler currently driven by a [`PreemptionDriver`] for
+    /// this kernel. Per-kernel (not process-global), so concurrent CPL0
+    /// carriers deliver `WORK_PORT` zone-demand notices only to their own
+    /// scheduler (#4142 review P0-2).
+    zone_demand_scheduler: Mutex<Option<std::sync::Weak<super::scheduler::Scheduler>>>,
     domain: Arc<KernelDomain>,
     registry: Registry,
     ids: IdRegistry,
@@ -1680,12 +1689,12 @@ impl Kernel {
     /// Threads queued on guest CPU `cpu`'s slots in this kernel's
     /// carrier-scoped zone (x86 CPL0), or 0 with none bound. The ARM
     /// process-global zone is read by [`crate::el1_zone::zone_demand_on_cpu`]
-    /// first; this is the same read on the CPL0 carrier's zone (#4142
+    /// first; this is the same read on the CPL0 carrier's zone, lock-free
+    /// so `need_resched` takes no extra lock under `preemption` (#4142
     /// review P0-2).
     pub(crate) fn carrier_zone_queued_on_cpu(&self, cpu: u32) -> usize {
-        let owner = self.ipc.lock().clone();
-        owner
-            .as_ref()
+        self.ipc_once
+            .get()
             .and_then(|owner| owner.carrier_zone())
             .map_or(0, |carrier| carrier.zone().queued_on_cpu(cpu))
     }
@@ -1693,11 +1702,48 @@ impl Kernel {
     /// Whether any slot of this kernel's carrier-scoped zone (x86 CPL0)
     /// holds a queued thread.
     pub(crate) fn carrier_zone_has_queued(&self) -> bool {
-        let owner = self.ipc.lock().clone();
-        owner
-            .as_ref()
+        self.ipc_once
+            .get()
             .and_then(|owner| owner.carrier_zone())
             .is_some_and(|carrier| carrier.zone().has_queued())
+    }
+
+    /// Bind this kernel's live preemption-driven scheduler so carrier-zone
+    /// host-work boundaries (`el1_delegation::deliver_boundary_wakes`)
+    /// recompute fairness demand on THIS kernel's scheduler (#4142 P0-2).
+    pub(crate) fn attach_zone_demand_scheduler(
+        &self,
+        scheduler: std::sync::Weak<super::scheduler::Scheduler>,
+    ) {
+        *self.zone_demand_scheduler.lock() = Some(scheduler);
+    }
+
+    /// Clear this kernel's bound scheduler only if it still names `scheduler`,
+    /// so a retiring scheduler never clears a successor binding.
+    pub(crate) fn detach_zone_demand_scheduler(&self, scheduler: &super::scheduler::Scheduler) {
+        let mut slot = self.zone_demand_scheduler.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), std::ptr::from_ref(scheduler)))
+        {
+            *slot = None;
+        }
+    }
+
+    /// Recompute fairness demand on this kernel's bound scheduler, or fall
+    /// back to the process-global handback publisher when no per-kernel
+    /// preemption driver is attached.
+    pub(crate) fn notify_zone_demand_changed(&self) {
+        let target = self
+            .zone_demand_scheduler
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(scheduler) = target {
+            scheduler.recompute_demand();
+        } else {
+            crate::el1_zone::notify_zone_demand_changed();
+        }
     }
 
     /// Settle the completions the ring deferred to this kernel's carrier
@@ -1722,6 +1768,7 @@ impl Kernel {
             crate::el1_ipc::IpcLimits::ZONE,
             self.fd_ceiling(),
         )?);
+        let _ = self.ipc_once.set(Arc::clone(&owner));
         *ipc = Some(Arc::clone(&owner));
         Ok(owner)
     }
@@ -1731,6 +1778,7 @@ impl Kernel {
     pub(crate) fn install_ipc_for_test(&self, owner: Arc<crate::el1_ipc::HostIpc>) {
         let mut ipc = self.ipc.lock();
         assert!(ipc.is_none(), "the kernel already has an IPC authority");
+        let _ = self.ipc_once.set(Arc::clone(&owner));
         *ipc = Some(owner);
     }
     /// The execution backend's host-signal bridge this kernel was booted with.
@@ -1935,6 +1983,8 @@ impl Kernel {
             shared_futex: bootstrap.shared_futex,
             fd_ceiling,
             ipc: Mutex::new(None),
+            ipc_once: std::sync::OnceLock::new(),
+            zone_demand_scheduler: Mutex::new(None),
             hvpatch_child_token_issuer,
             hvpatch_child_token_verifier,
             observations: Mutex::new(observations),

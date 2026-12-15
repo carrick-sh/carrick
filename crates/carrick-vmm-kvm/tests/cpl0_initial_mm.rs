@@ -14565,3 +14565,60 @@ fn physical_idle_peer_post_arm_probe_claims_host_work_without_guest_wait() {
         false,
     );
 }
+
+/// #4142 review P0-2: real KVM x86 production-pool witness that a ring-owned
+/// sibling queued on CPU 0's slot in the CPL0 retained carrier zone reaches
+/// the host scheduler's fairness preemption through the shared neutral read
+/// (`zone_demand_on_cpu`) and the `WORK_PORT` boundary notice
+/// (`el1_delegation::deliver_boundary_wakes`).
+///
+/// The guest opens `/dev/null` before `clone` (so any host forward happens
+/// while zone demand is 0), clones a sibling onto pinned CPU 0, closes the
+/// delegated fd in ring (ringing `WORK_PORT` with no forwarded syscall), and
+/// both threads spin in ring for 40 ms (10x the host 4 ms quantum). With the
+/// neutral carrier-zone read and boundary notice intact, `PreemptionDriver`
+/// fires host fairness preemption on the real KVM vCPU (`settled_runnable_count >= 1`).
+#[test]
+fn kvm_carrier_zone_queued_member_preempts_host_loaded_leader_through_neutral_demand() {
+    let elf = native_exit_fixture("native_zone_demand_preemption.S");
+    // Native oracle: verify the fixture exits 42 on host Linux.
+    let dir = tempfile::tempdir().expect("zone demand oracle dir");
+    let oracle = dir.path().join("native_zone_demand_preemption");
+    carrick_test_support::executable::write_executable_mode(&oracle, &elf, 0o700);
+    let native = std::process::Command::new("timeout")
+        .arg("10")
+        .arg(&oracle)
+        .status()
+        .expect("run native zone demand oracle");
+    assert_eq!(native.code(), Some(42), "native oracle: {native:?}");
+
+    let outcome = try_run_pool_fixture_with_root_affinity(&elf, 256, ROOT_AFFINITY_LOADED)
+        .expect("KVM production pool run for CPL0 carrier-zone demand");
+    assert_eq!(outcome.teardown_death, None);
+    assert_eq!(
+        outcome.run.exit_code,
+        42,
+        "guest exited unexpectedly; stderr={}",
+        String::from_utf8_lossy(&outcome.run.stderr)
+    );
+    assert!(
+        outcome.run.stderr.is_empty(),
+        "unexpected guest stderr: {}",
+        String::from_utf8_lossy(&outcome.run.stderr)
+    );
+    let witness = outcome
+        .run
+        .report
+        .execution_witness
+        .as_ref()
+        .expect("execution witness");
+    assert_eq!(
+        witness.host_forwards, 0,
+        "no forwarded syscall may run; close must ring WORK_PORT in ring: {witness:?}"
+    );
+    assert!(
+        outcome.settled_runnable_count >= 1,
+        "a ring member queued on the CPL0 retained carrier zone must trigger host fairness preemption (settled_runnable_count=0, witness={witness:?}, zone={:?})",
+        outcome.physical.capture_physical_state().zone_census
+    );
+}

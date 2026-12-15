@@ -164,9 +164,10 @@ fn deliver_boundary_wakes(
         // that chain too, or its records stay `Transferring` (#2928).
         kernel.hand_back_carrier_completions();
         // The CPL0 carrier zone's EL1 wakes and births ring this doorbell
-        // the same way: recompute its demand too (#4142 review P0-2).
+        // the same way: recompute demand on THIS kernel's scheduler too
+        // (#4142 review P0-2).
         if zone_tables().is_none() && kernel.carrier_zone_has_queued() {
-            crate::el1_zone::notify_zone_demand_changed();
+            kernel.notify_zone_demand_changed();
         }
         if let Some(zone) = zone_tables() {
             // EL1 defers an object-wait completion it could not place to the
