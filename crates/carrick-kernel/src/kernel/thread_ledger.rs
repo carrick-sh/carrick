@@ -1544,6 +1544,85 @@ mod tests {
         ReservedHeadroom,
     }
 
+    /// #4124 (P2 of #4114): the neutral owner, the lifecycle page, decides
+    /// whether a host member's raw exit is the process's last. A ring birth
+    /// on a ring-stocked page never folds into the host graph, yet it is a
+    /// live member: the host leader's routed raw exit retires that thread
+    /// only, leaving the process live for the ring member's own exit
+    /// status. The host graph's thread count is not the authority.
+    #[test]
+    fn host_leader_exit_beside_a_ring_birth_is_nonfinal() {
+        let (kernel, root) = bootstrap(9_870);
+        // A host sibling stocks the leader's page, then leaves: the graph
+        // holds only the leader.
+        let host_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_871),
+                None,
+            )
+            .unwrap();
+        kernel.exit_thread(&host_sibling, None).unwrap();
+        let page = root.thread().control_lease().lifecycle();
+        assert_eq!(page.live(), 1, "only the leader is live before the ring birth");
+        // The ring's native stock owner admits the page (#4114 option A):
+        // from here its births never announce to the host ledger.
+        page.admit_ring_stock();
+        // EL1's clone: claim stock, then record the birth on the page.
+        let (_entry, _tid, record_birth) = staged_abi_birth(&kernel, &root);
+        record_birth();
+        assert_eq!(page.live(), 2, "the ring birth is a live member");
+        let participants = root
+            .task()
+            .thread_exit_participants(root.thread().key())
+            .unwrap();
+        assert!(
+            !participants.permits_nonfinal_exit(),
+            "the host graph has not folded the ring birth"
+        );
+
+        let retired = kernel.exit_thread(&root, None);
+        assert!(
+            retired.is_ok(),
+            "the leader's exit beside a live ring member retires the thread, \
+             not the process: {retired:?}"
+        );
+        assert!(!root.exact_thread_is_live(), "the leader's host thread retired");
+        assert!(
+            kernel.task_is_live(root.task().key().id),
+            "the process stays live for its ring member"
+        );
+        assert_eq!(page.live(), 1, "the ring member is the last live member");
+    }
+
+    /// The refusal the page keeps: a host leader whose page holds no other
+    /// live member is the process's last thread, and its routed exit is
+    /// refused unchanged.
+    #[test]
+    fn host_leader_exit_with_no_other_live_member_is_the_last_thread() {
+        let (kernel, root) = bootstrap(9_875);
+        let host_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_876),
+                None,
+            )
+            .unwrap();
+        kernel.exit_thread(&host_sibling, None).unwrap();
+        let page = root.thread().control_lease().lifecycle();
+        assert_eq!(page.live(), 1);
+        assert!(matches!(
+            kernel.exit_thread(&root, None),
+            Err(KernelOperationError::LastThreadRequiresTaskExit(tid))
+                if tid == root.thread().key().tid
+        ));
+        assert!(root.exact_thread_is_live(), "a refused exit retires nothing");
+        assert!(kernel.task_is_live(root.task().key().id));
+        assert_eq!(page.live(), 1, "a refused exit leaves the page unchanged");
+    }
+
     #[test]
     fn prepared_parent_exit_preserves_late_abi_birth_in_live_child() {
         parent_exit_membership_interleaving(ParentExitMembershipWindow::Birth);
