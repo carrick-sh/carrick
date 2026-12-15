@@ -1936,23 +1936,19 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             );
             return Ok(ForkStockReply::DENIED);
         }
-        let result = stock.loan(&mut ledger, execution, exchange, |life| {
-            // SAFETY: the stock's lifecycle extent is the read-write extent
-            // `install_fork_lifecycle` mapped, which `custody` retains for
-            // the carrier's life; this crossing holds the stock's exclusion
-            // over the loan's record for as long as it uses the window.
-            unsafe {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-            }
-        });
-        if let Err(refusal) = result {
-            report_stock_refusal(
-                exchange.request().map(|r| (r.binding, r.context)),
-                Some(execution),
-                &format!("{refusal:?}"),
-            );
-        }
-        Ok(ForkStockReply::answered(result.is_ok()))
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // (`install_fork_lifecycle`) and its table arenas read-write for the
+        // carrier's life, and this crossing holds the stock's lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_loan(
+                &mut stock.owner,
+                &mut ledger,
+                custody.ledger(),
+                execution,
+                exchange,
+            )
+        };
+        Ok(ForkStockReply::answered(accepted))
     }
 
     fn descriptor(
@@ -2007,53 +2003,38 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         }
         let executable = inherited.executable();
         let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-        let result = stock.owner.reserve_custody(
-            execution,
-            settlement,
-            |pages| {
-                pages.iter().all(|page| {
-                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
-                        custody.ledger(),
-                        page.address(),
+        // SAFETY: `custody`'s ledger retains the stock's loaned table arenas
+        // read-write, and this crossing holds the stock's lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_reserve(
+                &mut stock.owner,
+                custody.ledger(),
+                execution,
+                settlement,
+                |request, address, count| {
+                    retain_fork_custody_rows(
+                        custody,
+                        region,
+                        execution.context,
+                        request,
+                        address,
+                        count,
+                        ForkParentSources {
+                            inherited,
+                            root_state: parent_root_state.clone(),
+                        },
                     )
-                    .is_ok()
-                })
-            },
-            |pages| {
-                // SAFETY: the stock checks only its own loaned tables,
-                // installed read-write in arenas `custody` retains, before
-                // any published MM can reach them.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
-                }
-            },
-            |request, address, count| {
-                retain_fork_custody_rows(
-                    custody,
-                    region,
-                    execution.context,
-                    request,
-                    address,
-                    count,
-                    ForkParentSources {
-                        inherited,
-                        root_state: parent_root_state.clone(),
-                    },
-                )
-                .map(|rows| {
-                    let mut physical = crate::trap::native_child_physical(rows);
-                    if let Some(executable) = executable {
-                        physical.sources_mut().bind_executable(executable);
-                    }
-                    physical
-                })
-            },
-            &mut sink,
-        );
-        if let Err(refusal) = &result {
-            report_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
-        }
-        let accepted = result.is_ok();
+                    .map(|rows| {
+                        let mut physical = crate::trap::native_child_physical(rows);
+                        if let Some(executable) = executable {
+                            physical.sources_mut().bind_executable(executable);
+                        }
+                        physical
+                    })
+                },
+                &mut sink,
+            )
+        };
         if accepted {
             stock.take_root_executable(execution);
         }
@@ -2078,54 +2059,22 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
         let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-        let accepted = match stock.owner.settle(
-            &mut ledger,
-            execution,
-            settlement,
-            |pages| {
-                pages.iter().all(|page| {
-                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
-                        custody.ledger(),
-                        page.address(),
-                    )
-                    .is_ok()
-                })
-            },
-            |pages| {
-                // SAFETY: the stock checks only its own loaned tables,
-                // installed read-write in arenas `custody` retains, before
-                // any published MM can reach them.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
-                }
-            },
-            |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-                .is_some_and(|window| window.clear(life))
-            },
-            &mut sink,
-        ) {
-            Ok(()) => {
-                stock.take_root_executable(execution);
-                true
-            }
-            Err(error) => {
-                settlement.refuse(
-                    if error == carrick_hal::fork_stock::ForkStockServiceError::StaleExecution {
-                        ForkStockRefusal::Stale
-                    } else {
-                        ForkStockRefusal::Invalid
-                    },
-                );
-                false
-            }
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // and table arenas read-write, and this crossing holds the stock's
+        // lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_settle(
+                &mut stock.owner,
+                &mut ledger,
+                custody.ledger(),
+                execution,
+                settlement,
+                &mut sink,
+            )
         };
+        if accepted {
+            stock.take_root_executable(execution);
+        }
         Ok(ForkStockReply::answered(accepted))
     }
 
@@ -2195,7 +2144,8 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
             ));
         }
         self.stock
-            .lend_lifecycle(execution, borrower, |life| {
+            .owner
+            .lend_lifecycle_qualified(execution, borrower, |life| {
                 // SAFETY: the stock's lifecycle extent is the read-write extent
                 // `install_fork_lifecycle` mapped, which `custody` retains for
                 // the carrier's life; this crossing holds the stock's exclusion
