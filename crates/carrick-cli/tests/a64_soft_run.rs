@@ -533,6 +533,24 @@ fn soft_run_live_thread_births_within_the_initial_stock() {
     );
 }
 
+/// #4114: 24 live thread births, past the root's lifecycle page. Every
+/// leaf stays alive on the gate, so the births cannot reuse an entry: the
+/// pool must grow past the page's own `THREAD_POOL_ENTRIES` and the root
+/// joins all 24: stdout `S`, exit 42, as on Linux. Red on main: the ARM
+/// root's page is stocked by the host ledger, which never links a segment
+/// (#2751), so the first clone past the page finds it `Unstockable`, its
+/// rerun is a host-issued Forward, and the soft venue counts it ENOSYS
+/// (exit 91; stdout names the clone, `C008`, and its errno, `E038`).
+#[test]
+fn soft_run_live_thread_births_restock_the_pool() {
+    assert_thread_fixture(
+        "a64_live_thread_births.c",
+        "live_births",
+        b"S\n",
+        "24 live soft A64 thread births did not all run and join",
+    );
+}
+
 /// #3901: `exit_group` ends the process beside a worker that spins in user
 /// code and never parks: stdout `G`, exit 42. Exit 91 on main (the thread
 /// `clone` is refused).
