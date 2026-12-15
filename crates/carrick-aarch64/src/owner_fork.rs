@@ -432,7 +432,8 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// ```
     ///
     /// It is released once: the release consumes the custody, so no pin it
-    /// held can go back to the carrier twice:
+    /// held can go back to the carrier twice (the binding is `mut`, so only
+    /// the move refuses the second call):
     ///
     /// ```compile_fail,E0382
     /// use carrick_aarch64::owner_fork::{
@@ -447,7 +448,7 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// impl OwnerForkPinRelease<()> for Venue {
     ///     fn release_pin(&mut self, _: ()) {}
     /// }
-    /// fn twice(custody: NativeChildPhysical<Carrier, (), (), ()>, seal: &CarrierSeal) {
+    /// fn twice(mut custody: NativeChildPhysical<Carrier, (), (), ()>, seal: &CarrierSeal) {
     ///     custody.release(seal, &mut Venue);
     ///     custody.release(seal, &mut Venue);
     /// }
