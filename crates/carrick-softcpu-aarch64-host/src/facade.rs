@@ -924,6 +924,14 @@ impl SoftAperture {
     }
 }
 
+impl MetadataExtentResolver for SoftAperture {
+    type Pin = SoftMetadataPin;
+
+    fn pin(&self, extent: MetadataExtent) -> Result<Self::Pin, MetadataResolutionError> {
+        SoftAperture::pin(self, extent)
+    }
+}
+
 impl Drop for SoftAperture {
     /// End the aperture's generation: every retained lease comes back and
     /// drops here (a pin holds its own clone of the backing).
@@ -3198,6 +3206,7 @@ where
                         // this carrier's stock under the run's borrow.
                         let reply = fork_stock::service_soft_fork_stock(
                             &mut stage2,
+                            &stage2_owner.aperture,
                             &stage2_owner.fork_stock,
                             SOFT_CPU,
                             carrick_guest_arch::KernelVa::new(self.read_gpr(1)?),

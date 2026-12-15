@@ -15,22 +15,26 @@
 //! - soft keeps no separate table ledger ([`NoTableLedger`]).
 //!
 //! A settled loan publishes the parent's `PendingEdit` release through the
-//! shared ARM step ([`StoppedForkCrossing::publish_settled`]).
+//! shared ARM step ([`StoppedForkCrossing::publish_settled`]), and a loan
+//! while the stock holds a quarantined child reclaims through the shared
+//! ARM step ([`carrick_aarch64::fork_crossing::reclaim_fork_stock`]).
 //!
-//! Not yet served on soft, each answered as an unrouted crossing with no
-//! custody step: the descriptor settlement and a loan while the stock holds
-//! a quarantined child (its reclaim). The carrier profile keeps
-//! `ProcessFork::Refused` until they are, so no guest reaches them.
+//! Not yet served on soft, answered as an unrouted crossing with no custody
+//! step: the descriptor settlement. The carrier profile keeps
+//! `ProcessFork::Refused` until all fork crossings are live, so no guest
+//! reaches them.
 
 use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
-use carrick_aarch64::fork_crossing::{ForkStockReply, StoppedForkCrossing, retain_custody_rows};
+use carrick_aarch64::fork_crossing::{
+    ForkStockReply, StoppedForkCrossing, reclaim_fork_stock, retain_custody_rows,
+};
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
-use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
 use carrick_el1_abi::{
     AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, ForkCapacityResource,
-    ForkStockRefusal, VforkBorrower, VforkLifecycleKind,
+    ForkStockRefusal, ReservationMm, VforkBorrower, VforkLifecycleKind,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::fork_stock::crossing::{
@@ -47,13 +51,16 @@ use super::{SoftForkStock, SoftForkStockState, SoftTableArena};
 use crate::facade::owner_fork::{
     SOFT_OWNER_FORK_SEAL, SoftCrossingStage2, SoftOwnerForkBackend, SoftOwnerForkBrand,
 };
-use crate::facade::{SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, SoftStage2};
+use crate::facade::{
+    SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, SoftAperture, SoftStage2, soft_carrier_broken,
+};
 
 /// Serve one op-3 crossing of the stopped soft vCPU `cpu`, whose record is
 /// at kernel `address` on its EL1 stack, under the stage-2 borrow the run
 /// loop holds. The answer is the X0 word.
 pub(crate) fn service_soft_fork_stock(
     stage2: &mut SoftStage2,
+    aperture: &SoftAperture,
     stock: &SoftForkStock,
     cpu: CpuId,
     address: KernelVa,
@@ -72,6 +79,7 @@ pub(crate) fn service_soft_fork_stock(
     };
     let mut crossing = SoftForkStockCrossing {
         stage2: SoftCrossingStage2::new(stage2),
+        aperture,
         stock,
         region,
         // SAFETY: this crossing stopped `cpu` synchronously and serves it to
@@ -85,6 +93,7 @@ pub(crate) fn service_soft_fork_stock(
 
 struct SoftForkStockCrossing<'c, 's> {
     stage2: SoftCrossingStage2<'s>,
+    aperture: &'c SoftAperture,
     stock: &'c SoftForkStock,
     /// The stopped CPU's retained EL1 region, for the custody rows a reserve
     /// reads beside its wire record (never the record itself).
@@ -164,13 +173,46 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
     }
 
     fn loan(&mut self, execution: GrantExecution) -> Result<ForkStockReply, TrapError> {
+        let region = self.region;
+        let cpu = self.stopped.cpu();
         let Some(exchange) = self.stopped.exchange() else {
             return Ok(ForkStockReply::INVALID);
         };
+        let Some(active) = ReservationMm::new(execution.binding.mm.raw()) else {
+            return Ok(ForkStockReply::DENIED);
+        };
+        let Some((_, zone)) = stopped_records(region, cpu) else {
+            return Ok(ForkStockReply::DENIED);
+        };
         let mut state = self.stock.lock();
-        if state.owner.has_quarantine() {
-            // The quarantined child's reclaim is not served on soft yet.
-            return Ok(self.stopped.unrouted());
+        let inventory = state.inventory();
+        // SAFETY: the crossing's stage 2 retains the stock's lifecycle extent
+        // and table arenas read-write until the carrier drops (the boot
+        // install), and this crossing holds the stock's lock.
+        let stage2 = &self.stage2;
+        let reclaimed = unsafe {
+            reclaim_fork_stock(
+                &mut state.owner,
+                &mut NoTableLedger,
+                stage2,
+                self.aperture,
+                inventory.as_deref(),
+                region,
+                zone,
+                active.into(),
+                &mut &*stage2,
+            )
+        };
+        match reclaimed {
+            Ok(_) => {}
+            Err(ForkStockServiceError::BrokenRelease(broken)) => soft_carrier_broken(format_args!(
+                "soft fork quarantine release found a broken invariant at {}",
+                broken.site()
+            )),
+            Err(_) => {
+                exchange.refuse(ForkStockRefusal::Inventory);
+                return Ok(ForkStockReply::DENIED);
+            }
         }
         let controlled = Self::ensure_control(&mut state, &self.stage2);
         if controlled.is_err() {

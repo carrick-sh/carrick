@@ -128,6 +128,14 @@ struct SoftForkStockState {
     lifecycle: Option<(MetadataExtent, HostVa)>,
 }
 
+impl SoftForkStockState {
+    pub(super) fn inventory(&self) -> Option<Arc<dyn carrick_hal::PhysicalFrameInventory>> {
+        self.backing
+            .as_ref()
+            .map(|backing| Arc::clone(&backing.resources().inventory))
+    }
+}
+
 /// One soft carrier's native fork stock and its ASID allocator.
 pub(crate) struct SoftForkStock {
     state: Mutex<SoftForkStockState>,

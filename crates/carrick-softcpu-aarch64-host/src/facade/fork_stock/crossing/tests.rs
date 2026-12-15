@@ -39,7 +39,7 @@ const FRAME_BYTES: [u8; 8] = 0xc3a5_9e37_0f1e_2d4b_u64.to_le_bytes();
 
 struct Carrier {
     stage2: SoftStage2,
-    _aperture: SoftAperture,
+    aperture: SoftAperture,
     stock: SoftForkStock,
     region: *mut u8,
 }
@@ -79,7 +79,7 @@ fn carrier() -> Carrier {
         .expect("tag the parent frame");
     Carrier {
         stage2,
-        _aperture: aperture,
+        aperture,
         stock,
         region,
     }
@@ -131,6 +131,7 @@ impl Carrier {
         unsafe { self.at::<T>(va).write(record) };
         let word = service_soft_fork_stock(
             &mut self.stage2,
+            &self.aperture,
             &self.stock,
             CpuId::new(CPU),
             KernelVa::new(va),
@@ -628,7 +629,7 @@ fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owe
         .expect("tag the parent frame");
     let mut carrier = Carrier {
         stage2,
-        _aperture: aperture,
+        aperture,
         stock,
         region,
     };
@@ -886,7 +887,7 @@ fn soft_op3_loan_reclaims_quarantined_child_only_after_unpublish_and_settles_owe
     assert!(
         carrier
             .stock
-            .with_owner(&carrier._aperture, |owner, _| !owner.has_quarantine()),
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine()),
         "quarantine remained non-empty after reclaim"
     );
     let (abort_word, _) = carrier.cross(ForkStockSettlement::abort(loan4));
