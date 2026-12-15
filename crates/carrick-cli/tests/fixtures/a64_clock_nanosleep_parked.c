@@ -15,14 +15,20 @@
  *   3. TIMER_ABSTIME CLOCK_MONOTONIC (`clock_gettime(CLOCK_MONOTONIC) + 20 ms`,
  *      the exact CPython `time.sleep` syscall sequence)
  *   4. TIMER_ABSTIME CLOCK_REALTIME (`clock_gettime(CLOCK_REALTIME) + 20 ms`)
- *
- * On `origin/main` soft A64 zeroed `CNTVCT_EL0` at VM boot while forwarding
- * `clock_gettime(CLOCK_MONOTONIC)` to host monotonic uptime, so case 3 parked
- * for +host_uptime (~hours) and stalled until killed.
+ *   5. TIMER_ABSTIME CLOCK_MONOTONIC against a host-dispatched monotonic
+ *      deadline (`clock_gettime(CLOCK_MONOTONIC_COARSE) + 20 ms`): under
+ *      `--features syscall-shim`, `clock_gettime(CLOCK_MONOTONIC)` is answered
+ *      by the EL1 `el1_clock` fast path from `CNTVCT_EL0`, whereas
+ *      `CLOCK_MONOTONIC_COARSE` bypasses `el1_clock` and reads host monotonic
+ *      uptime via `SyscallDispatcher`. If `CNTVCT_EL0` starts at a private 0
+ *      epoch (M1/M2), case 5 parks in ring for +host_uptime (~hours) and stalls
+ *      until killed (matching CPython's host-dispatched `clock_gettime` + ring
+ *      `clock_nanosleep` stall in #4151).
  *
  * Expected stdout "T\n", exit 42 (as on Linux).
  * Failure codes: 91 clone failed, 92 clock_gettime failed, 93..96 sleep case
- * 1..4 failed or returned early, 97 root join failed, 98 write failed.
+ * 1..4 failed or returned early, 97 root join failed, 98 write failed,
+ * 99 cross-clock monotonic epoch case 5 failed.
  */
 
 typedef unsigned long u64;
@@ -36,6 +42,7 @@ struct timespec {
 
 #define CLOCK_REALTIME 0UL
 #define CLOCK_MONOTONIC 1UL
+#define CLOCK_MONOTONIC_COARSE 6UL
 #define TIMER_ABSTIME 1UL
 #define FUTEX_WAIT_PRIVATE 128UL
 #define FUTEX_WAKE_PRIVATE 129UL
@@ -150,6 +157,25 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     run_sleep_case(CLOCK_REALTIME, 0, 94);
     run_sleep_case(CLOCK_MONOTONIC, TIMER_ABSTIME, 95);
     run_sleep_case(CLOCK_REALTIME, TIMER_ABSTIME, 96);
+
+    /* Case 5: absolute CLOCK_MONOTONIC sleep against a host-dispatched
+     * CLOCK_MONOTONIC_COARSE deadline (bypasses EL1 `el1_clock` fast path).
+     * Proves CNTVCT_EL0 and host CLOCK_MONOTONIC share the same uptime epoch. */
+    i64 before_coarse = read_clock_ns(CLOCK_MONOTONIC_COARSE);
+    i64 deadline = before_coarse + SLEEP_NS;
+    struct timespec abs_req = ns_to_timespec(deadline);
+    i64 abs_r;
+    do {
+        abs_r = sys4(115, CLOCK_MONOTONIC, TIMER_ABSTIME, (u64)&abs_req, 0);
+    } while (abs_r == -4);
+    if (abs_r != 0) {
+        exit_group(99);
+    }
+    i64 after_coarse = read_clock_ns(CLOCK_MONOTONIC_COARSE);
+    i64 after_mono = read_clock_ns(CLOCK_MONOTONIC);
+    if (after_coarse < before_coarse || after_mono < deadline || after_mono < after_coarse) {
+        exit_group(99);
+    }
 
     __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
     sys4(98, (u64)&done, FUTEX_WAKE_PRIVATE, 1, 0);

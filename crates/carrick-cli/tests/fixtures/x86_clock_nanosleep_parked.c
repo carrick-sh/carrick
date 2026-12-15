@@ -24,6 +24,7 @@ struct timespec {
 
 #define CLOCK_REALTIME 0L
 #define CLOCK_MONOTONIC 1L
+#define CLOCK_MONOTONIC_COARSE 6L
 #define TIMER_ABSTIME 1L
 #define FUTEX_WAIT_PRIVATE 128L
 #define FUTEX_WAKE_PRIVATE 129L
@@ -114,6 +115,24 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
     run_sleep_case(CLOCK_MONOTONIC, 0, 93);
     run_sleep_case(CLOCK_REALTIME, 0, 94);
     run_sleep_case(CLOCK_MONOTONIC, TIMER_ABSTIME, 95);
+
+    /* Case 5: absolute CLOCK_MONOTONIC sleep against CLOCK_MONOTONIC_COARSE
+     * deadline, verifying both clocks share one monotonic epoch. */
+    i64 before_coarse = read_clock_ns(CLOCK_MONOTONIC_COARSE);
+    i64 deadline = before_coarse + SLEEP_NS;
+    struct timespec abs_req = ns_to_timespec(deadline);
+    i64 abs_r;
+    do {
+        abs_r = sc(230, CLOCK_MONOTONIC, TIMER_ABSTIME, (i64)&abs_req, 0, 0, 0);
+    } while (abs_r == -4);
+    if (abs_r != 0) {
+        exit_group(99);
+    }
+    i64 after_coarse = read_clock_ns(CLOCK_MONOTONIC_COARSE);
+    i64 after_mono = read_clock_ns(CLOCK_MONOTONIC);
+    if (after_coarse < before_coarse || after_mono < deadline || after_mono < after_coarse) {
+        exit_group(99);
+    }
 
     /* Case 4: TIMER_ABSTIME CLOCK_REALTIME (0 on Linux, -ENOSYS on x86 #1981). */
     i64 before_rt = read_clock_ns(CLOCK_REALTIME);

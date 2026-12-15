@@ -2311,24 +2311,41 @@ fn soft_run_streams_stdout_and_stderr_before_guest_exit() {
 }
 
 /// #4151: a ring-owned worker thread calling `clock_nanosleep` (relative and
-/// `TIMER_ABSTIME`, `CLOCK_MONOTONIC` and `CLOCK_REALTIME`) while every other
-/// thread is parked on an untimed futex must wake at its deadline and finish
-/// cleanly (stdout `T\n`, exit 42). On `origin/main` soft A64 zeroes
-/// `CNTVCT_EL0` at VM boot while forwarding `clock_gettime(CLOCK_MONOTONIC)` to
-/// host uptime, so `TIMER_ABSTIME` on `CLOCK_MONOTONIC` (CPython `time.sleep`)
-/// parks for +host_uptime (~hours) and stalls until killed.
+/// `TIMER_ABSTIME`, `CLOCK_MONOTONIC` and `CLOCK_REALTIME`, plus an absolute
+/// `CLOCK_MONOTONIC` deadline taken from host-dispatched
+/// `CLOCK_MONOTONIC_COARSE`) while every other thread is parked on an untimed
+/// futex must wake at its deadline and finish cleanly (stdout `T\n`, exit 42).
+/// Under `--features syscall-shim`, `clock_gettime(CLOCK_MONOTONIC)` is served
+/// by the EL1 `el1_clock` fast path from `CNTVCT_EL0`, while
+/// `CLOCK_MONOTONIC_COARSE` forwards to `SyscallDispatcher` (host monotonic
+/// uptime). On `origin/main` (or under removal mutants M1/M2), soft A64 zeroes
+/// `CNTVCT_EL0` at VM boot, so taking an absolute deadline from host monotonic
+/// time (as CPython's host-dispatched `time.sleep` does) parks in ring for
+/// +host_uptime (~hours) and stalls until killed.
 #[test]
 fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
     let started = std::time::Instant::now();
-    let _record = assert_thread_fixture(
+    let record = assert_thread_fixture(
         "a64_clock_nanosleep_parked.c",
         "clock_nanosleep_parked",
         b"T\n",
         "ring-served clock_nanosleep (rel/abs MONOTONIC/REALTIME) with root parked did not wake",
     );
+    println!("clock_nanosleep_parked summary: {record}");
+    let forwarded_clock_nanosleep = forwarded_syscall_count(&record, 115);
+    assert_eq!(
+        forwarded_clock_nanosleep, 1,
+        "only TIMER_ABSTIME CLOCK_REALTIME (#1981) may forward clock_nanosleep(115); \
+         relative MONOTONIC/REALTIME and both TIMER_ABSTIME CLOCK_MONOTONIC cases must be served in ring: {record}"
+    );
+    let forwarded_clock_gettime = forwarded_syscall_count(&record, 113);
+    assert!(
+        forwarded_clock_gettime >= 6,
+        "expected >= 6 forwarded clock_gettime(113) calls (4 CLOCK_REALTIME + 2 host-dispatched CLOCK_MONOTONIC_COARSE), got {forwarded_clock_gettime}: {record}"
+    );
     assert!(
         started.elapsed() >= Duration::from_millis(80),
-        "four 20 ms clock_nanosleep cases finished too early: {:?}",
+        "five 20 ms clock_nanosleep cases finished too early: {:?}",
         started.elapsed()
     );
 }
