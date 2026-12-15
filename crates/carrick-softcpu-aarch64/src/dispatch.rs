@@ -1269,7 +1269,7 @@ pub struct InlineRunSession<'c, 'a, 'run, C> {
 }
 
 /// Compiled code, stage-1 [`PhysicalTlb`], EL0/EL1 inline TLB storage, and
-/// shared [`ChainState`] kept across [`run_controlled`] calls and
+/// shared [`RegimeChainState`] kept across [`run_controlled`] calls and
 /// [`Self::with_inline_session`] quanta.
 ///
 /// Code, stage-1 translations, and native chain links persist across quanta and
