@@ -93,12 +93,36 @@ pub trait ForkCustodySink<C> {
     fn release(&mut self, retired: RetiredCustody<C>);
 }
 
-/// The sink of a backend whose custody releases itself when dropped.
+/// A custody whose drop is its whole release: nothing it holds outlives it.
 ///
 /// HVF's record pins release through their ledger's own mutex, and x86's
-/// custody is shared host-backing handles. Naming this sink at a call is the
-/// backend's statement that a drop is its release. A backend whose custody
-/// holds linear pins supplies its own sink.
+/// custody is shared host-backing handles. A custody holding linear pins
+/// (soft A64's frame pins, which only a sealed release over the stage 2
+/// ends) must not implement this: its stock then cannot take
+/// [`DropReleases`], and its backend supplies its own sink.
+pub trait ReleasesOnDrop {}
+
+impl ReleasesOnDrop for () {}
+
+impl ReleasesOnDrop for super::ForkHostBackingCustody {}
+
+/// A shared host-backing handle releases its share when dropped.
+impl ReleasesOnDrop for std::sync::Arc<dyn super::HostBackingRetention> {}
+
+/// A collection releases on drop when every custody in it does.
+impl<C: ReleasesOnDrop> ReleasesOnDrop for Vec<C> {}
+
+/// The sink of a backend whose custody releases itself when dropped
+/// ([`ReleasesOnDrop`]). Naming it at a call is the backend's statement that
+/// a drop is its release. A custody that does not release on drop cannot
+/// use it:
+///
+/// ```compile_fail,E0277
+/// use carrick_hal::fork_stock::{DropReleases, ForkCustodySink};
+/// struct LinearPin;
+/// fn sink_for_linear_pins(sink: &mut impl ForkCustodySink<LinearPin>) {}
+/// sink_for_linear_pins(&mut DropReleases::new(core::num::NonZeroU64::MIN));
+/// ```
 #[derive(Debug)]
 pub struct DropReleases {
     carrier: NonZeroU64,
@@ -110,7 +134,7 @@ impl DropReleases {
     }
 }
 
-impl<C> ForkCustodySink<C> for DropReleases {
+impl<C: ReleasesOnDrop> ForkCustodySink<C> for DropReleases {
     fn carrier(&self) -> NonZeroU64 {
         self.carrier
     }

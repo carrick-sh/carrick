@@ -464,6 +464,7 @@ pub(crate) mod tests {
                 self.finalized.store(acquired.is_some(), Ordering::SeqCst);
             }
         }
+        impl carrick_hal::fork_stock::ReleasesOnDrop for PhysicalPin {}
 
         let custody = Arc::new(CarrierVmCustody::new());
         let directory = Arc::new(parking_lot::Mutex::new(()));

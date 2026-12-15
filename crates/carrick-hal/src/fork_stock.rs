@@ -4661,7 +4661,9 @@ pub mod crossing;
 mod custody_sink;
 pub mod frame_venue;
 mod lifecycle_loan;
-pub use custody_sink::{CustodyRetirement, DropReleases, ForkCustodySink, RetiredCustody};
+pub use custody_sink::{
+    CustodyRetirement, DropReleases, ForkCustodySink, ReleasesOnDrop, RetiredCustody,
+};
 pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
 
 #[cfg(test)]

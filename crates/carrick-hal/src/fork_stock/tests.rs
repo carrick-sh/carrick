@@ -22,6 +22,7 @@ fn committed_child_retains_physical_custody_through_quarantine() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct PhysicalPin(Arc<AtomicUsize>, ForkHostBackingCustody);
+    impl ReleasesOnDrop for PhysicalPin {}
     impl Drop for PhysicalPin {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -136,6 +137,7 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
         id: u8,
         drops: Arc<AtomicUsize>,
     }
+    impl ReleasesOnDrop for PhysicalPin {}
     impl Drop for PhysicalPin {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
@@ -591,6 +593,7 @@ fn committed_child_weak_pin_venue_drops_carrier_without_reclaim_and_releases_on_
 
     #[derive(Debug)]
     struct WeakCarrierPin(Weak<CarrierFixture>);
+    impl ReleasesOnDrop for WeakCarrierPin {}
 
     impl Drop for WeakCarrierPin {
         fn drop(&mut self) {
@@ -887,7 +890,7 @@ fn absent(mm: ReservationMm) -> Option<SlotAbsence> {
     SlotAbsence::scan(mm, [])
 }
 
-pub(super) fn reclaim<T: ChildAddressTags, C>(
+pub(super) fn reclaim<T: ChildAddressTags, C: ReleasesOnDrop>(
     stock: &mut ForkStock<T, C>,
     safe: impl Fn(ReservationMm) -> bool,
     cleared: &RefCell<Vec<RootGpa>>,
@@ -2716,6 +2719,7 @@ fn reserve_custody_refuses_retired_munmap_backing_and_rolls_back_earlier_pins() 
 
     #[derive(Debug)]
     struct PhysicalPin(Arc<AtomicUsize>);
+    impl ReleasesOnDrop for PhysicalPin {}
     impl Drop for PhysicalPin {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -2805,6 +2809,7 @@ fn admitted_custody_token_drops_reserved_pins_on_abort_and_consumes_infallibly_o
 
     #[derive(Debug)]
     struct PhysicalPin(Arc<AtomicUsize>);
+    impl ReleasesOnDrop for PhysicalPin {}
     impl Drop for PhysicalPin {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -5190,6 +5195,9 @@ fn native_fork_stock_install_refuses_a_malformed_arena_or_extent_and_installs_no
     assert_eq!(owner.table_stock().len(), 1);
     assert_eq!(owner.lifecycle_stock().len(), 1);
 }
+
+// A test-only custody that releases on drop: a count of pins.
+impl ReleasesOnDrop for Option<u64> {}
 
 /// The custody sink of a test stock whose custody releases itself on drop.
 fn sink() -> DropReleases {

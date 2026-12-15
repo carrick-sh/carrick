@@ -24,6 +24,10 @@ unsafe impl OwnerForkBrand for HvfOwnerForkBrand {
     type Seal = HvfOwnerForkSeal;
 }
 
+// HVF's fork pins are ledger record pins that release through the ledger's
+// own mutex when dropped, so its child custody may take `DropReleases`.
+impl carrick_hal::fork_stock::ReleasesOnDrop for HvfOwnerForkBrand {}
+
 const HVF_OWNER_FORK_SEAL: HvfOwnerForkSeal = HvfOwnerForkSeal { _private: () };
 
 const _: () = {
