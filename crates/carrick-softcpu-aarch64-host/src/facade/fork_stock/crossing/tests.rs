@@ -19,6 +19,8 @@ use carrick_el1_abi::{
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::MemPerms;
 use carrick_hal::fork_stock::GrantExecution;
+use carrick_sched_core::object_wait::{ObjectWaitKey, ObjectWaitSnapshot};
+use carrick_sched_core::spaces::notification::SpaceWaitCause;
 
 use super::super::tests::{UnusedInventory, resources};
 use super::super::{SoftForkStock, SoftForkTables};
@@ -371,4 +373,111 @@ fn soft_op3_vfork_lifecycle_loan_lends_returns_once_and_refuses_a_spent_return()
         "the refused return changed the stock"
     );
     assert!(matches!(again.take_lend(), Some(Ok(_))));
+}
+
+/// A sibling MM the zone publishes beside the parent, with its own root.
+const SIBLING_MM: u64 = 7;
+const SIBLING_TTBR0: u64 = (9 << 48) | 0xb_0000;
+
+impl Carrier {
+    fn zone(&self) -> &carrick_el1_abi::ZoneTables {
+        // SAFETY: the zone record of the EL1 region this carrier's stage 2
+        // keeps mapped; every field is atomic.
+        unsafe {
+            &*self
+                .region
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        }
+    }
+
+    /// Admit `mm`'s space notifications, as the ring does before any of its
+    /// callers can park on one of the MM's release causes.
+    fn admit_notifications(&self, mm: u64) {
+        self.zone()
+            .space_entry(NonZeroU64::new(mm).unwrap())
+            .expect("the MM's published space")
+            .admit_notifications(
+                NonZeroU64::MIN,
+                &carrick_sched_core::BoundedSpin(0),
+                &|effects| {
+                    let _ = effects.defer_handbacks();
+                },
+            )
+            .expect("admit the MM's notifications");
+    }
+
+    /// What a parker probing `mm`'s `cause` observed now: the key it would
+    /// park on and the snapshot its recheck compares.
+    fn observe(&self, mm: u64, cause: SpaceWaitCause) -> (ObjectWaitKey, ObjectWaitSnapshot) {
+        let lease = self
+            .zone()
+            .space_entry(NonZeroU64::new(mm).unwrap())
+            .and_then(|entry| entry.live_notifications().ok())
+            .expect("the MM's live notifications");
+        (lease.key(cause), lease.observe(cause))
+    }
+
+    /// Whether a parker that observed `observed` on `mm` would still park:
+    /// no release of that cause was published since.
+    fn still_at(&self, mm: u64, observed: (ObjectWaitKey, ObjectWaitSnapshot)) -> bool {
+        self.zone()
+            .space_entry(NonZeroU64::new(mm).unwrap())
+            .and_then(|entry| entry.live_notifications().ok())
+            .expect("the MM's live notifications")
+            .still_at(observed.0, observed.1)
+    }
+}
+
+/// The settled loan no longer names the parent: a settlement doorbell the
+/// ring refused `ForkLoanPending` parks on the parent MM's `PendingEdit`
+/// release (#1369 slice 3, L1), so the soft settlement publishes exactly
+/// that release. A parker that observed the parent's `PendingEdit` before
+/// the settle re-probes after it; the parent's other causes and a sibling
+/// MM's `PendingEdit` stay where they were. A settle the stock refuses (a
+/// spent abort) publishes nothing.
+#[test]
+fn soft_op3_settle_publishes_the_parents_pending_edit_release_once() {
+    let mut carrier = carrier();
+    let zone = carrier.zone();
+    let sibling = zone
+        .spaces
+        .publish_closed(SIBLING_MM, SIBLING_TTBR0, SIBLING_TTBR0)
+        .unwrap();
+    zone.spaces.open(sibling);
+    carrier.admit_notifications(PARENT_MM);
+    carrier.admit_notifications(SIBLING_MM);
+    let loan = carrier.loan();
+    let parent_pending = carrier.observe(PARENT_MM, SpaceWaitCause::PendingEdit);
+    let parent_editor = carrier.observe(PARENT_MM, SpaceWaitCause::Editor);
+    let sibling_pending = carrier.observe(SIBLING_MM, SpaceWaitCause::PendingEdit);
+
+    let (word, _) = carrier.cross(ForkStockSettlement::abort(loan));
+
+    assert_eq!(word, METADATA_GRANT_SUCCESS, "the abort did not settle");
+    assert!(
+        !carrier.still_at(PARENT_MM, parent_pending),
+        "the settlement published no PendingEdit release on the parent: \
+         a doorbell parked on it would never re-probe"
+    );
+    assert!(
+        carrier.still_at(PARENT_MM, parent_editor),
+        "the settlement published the parent's Editor release"
+    );
+    assert!(
+        carrier.still_at(SIBLING_MM, sibling_pending),
+        "the settlement published a sibling MM's PendingEdit release"
+    );
+
+    let settled = carrier.observe(PARENT_MM, SpaceWaitCause::PendingEdit);
+    let (word, _) = carrier.cross(ForkStockSettlement::abort(loan));
+
+    assert_eq!(
+        word, METADATA_GRANT_ERR_DENIED,
+        "a spent abort settled twice"
+    );
+    assert!(
+        carrier.still_at(PARENT_MM, settled),
+        "a refused settle published the parent's PendingEdit release"
+    );
 }
