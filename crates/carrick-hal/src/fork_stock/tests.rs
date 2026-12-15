@@ -4795,3 +4795,183 @@ fn root_executable_seeds_bind_execution_and_retire_only_the_matching_mm() {
     seeds.seed(other, None);
     assert!(seeds.is_empty());
 }
+
+/// The one native fork-stock install every ARM carrier drives (#4102
+/// L6a-2): HVF backs its arenas at stage 2, soft A64 in its windows.
+#[test]
+fn native_fork_stock_installs_once_backs_every_arena_and_refuses_a_different_install() {
+    const ARENA_BYTES: usize = 4 * 4096;
+    let first_arena = 0x9a_0000_0000;
+    let second_arena = 0x9a_0020_0000;
+    let tables = std::sync::Arc::new(TestTableReservation(vec![
+        page(first_arena),
+        page(second_arena),
+    ]));
+    let inventory: std::sync::Arc<dyn crate::PhysicalFrameInventory> =
+        std::sync::Arc::new(DummyInventory);
+    let resources = || NativeForkStockResources {
+        tables: tables.clone(),
+        inventory: std::sync::Arc::clone(&inventory),
+    };
+    let lifecycle_base = carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + 0x10_0000;
+    let extent =
+        || -> Result<(u64, u64), &'static str> { Ok((lifecycle_base, 2 * LIFECYCLE_SLOT_STRIDE)) };
+    let new_owner = || ForkStock::<UntaggedRoots>::new(CARRIER, None, UntaggedRoots);
+
+    let mut owner = new_owner();
+    let mut installed = None;
+    let backed = RefCell::new(Vec::new());
+    let back = |root: RootGpa| -> Result<u64, &'static str> {
+        backed.borrow_mut().push(root.address().raw());
+        Ok(root.address().raw())
+    };
+    install_native_fork_stock(
+        &mut owner,
+        &mut installed,
+        resources(),
+        ARENA_BYTES,
+        back,
+        extent,
+        carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+    )
+    .expect("first install");
+    assert_eq!(*backed.borrow(), [first_arena, second_arena]);
+    let mut expected: Vec<u64> = (0..4)
+        .map(|n| first_arena + n * 4096)
+        .chain((0..4).map(|n| second_arena + n * 4096))
+        .collect();
+    let mut stocked: Vec<u64> = owner
+        .table_stock()
+        .iter()
+        .map(|page| page.address().raw())
+        .collect();
+    expected.sort_unstable();
+    stocked.sort_unstable();
+    assert_eq!(stocked, expected);
+    assert_eq!(
+        owner
+            .lifecycle_stock()
+            .iter()
+            .map(|life| life.page.raw())
+            .collect::<Vec<_>>(),
+        [lifecycle_base, lifecycle_base + LIFECYCLE_SLOT_STRIDE]
+    );
+
+    // The same resources again: a no-op that backs nothing.
+    install_native_fork_stock(
+        &mut owner,
+        &mut installed,
+        resources(),
+        ARENA_BYTES,
+        back,
+        extent,
+        carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+    )
+    .expect("an identical second install is a no-op");
+    assert_eq!(
+        backed.borrow().len(),
+        2,
+        "an identical install backed again"
+    );
+    assert_eq!(owner.table_stock().len(), 8);
+
+    // Different resources: refused, the installed stock unchanged.
+    let foreign = NativeForkStockResources {
+        tables: std::sync::Arc::new(TestTableReservation(vec![page(0x9a_0040_0000)])),
+        inventory: std::sync::Arc::clone(&inventory),
+    };
+    assert_eq!(
+        install_native_fork_stock(
+            &mut owner,
+            &mut installed,
+            foreign,
+            ARENA_BYTES,
+            back,
+            extent,
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+        ),
+        Err(NativeForkInstallError::AlreadyInstalled)
+    );
+    assert_eq!(backed.borrow().len(), 2);
+    assert_eq!(owner.table_stock().len(), 8);
+}
+
+#[test]
+fn native_fork_stock_install_installs_nothing_when_the_carrier_cannot_back_it() {
+    const ARENA_BYTES: usize = 4096;
+    let tables = std::sync::Arc::new(TestTableReservation(vec![
+        page(0x9a_0000_0000),
+        page(0x9a_0020_0000),
+    ]));
+    let inventory: std::sync::Arc<dyn crate::PhysicalFrameInventory> =
+        std::sync::Arc::new(DummyInventory);
+    let resources = || NativeForkStockResources {
+        tables: tables.clone(),
+        inventory: std::sync::Arc::clone(&inventory),
+    };
+    let live = std::sync::Arc::new(());
+    let lifecycle_base = carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + 0x10_0000;
+
+    // The second arena's backing fails: the first one's drops, nothing installs.
+    let mut owner = ForkStock::<UntaggedRoots>::new(CARRIER, None, UntaggedRoots);
+    let mut installed = None;
+    let mut calls = 0;
+    assert_eq!(
+        install_native_fork_stock(
+            &mut owner,
+            &mut installed,
+            resources(),
+            ARENA_BYTES,
+            |_| {
+                calls += 1;
+                if calls == 2 {
+                    Err("second arena")
+                } else {
+                    Ok(std::sync::Arc::clone(&live))
+                }
+            },
+            || Ok((lifecycle_base, LIFECYCLE_SLOT_STRIDE)),
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+        ),
+        Err(NativeForkInstallError::Backend("second arena"))
+    );
+    assert!(installed.is_none());
+    assert!(owner.table_stock().is_empty());
+    assert_eq!(
+        std::sync::Arc::strong_count(&live),
+        1,
+        "a backed arena outlived the refusal"
+    );
+
+    // The lifecycle extent fails after every arena is backed: the same.
+    assert_eq!(
+        install_native_fork_stock(
+            &mut owner,
+            &mut installed,
+            resources(),
+            ARENA_BYTES,
+            |_| Ok(std::sync::Arc::clone(&live)),
+            || Err("lifecycle extent"),
+            carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+        ),
+        Err(NativeForkInstallError::Backend("lifecycle extent"))
+    );
+    assert!(installed.is_none());
+    assert!(owner.table_stock().is_empty());
+    assert!(owner.lifecycle_stock().is_empty());
+    assert_eq!(std::sync::Arc::strong_count(&live), 1);
+
+    // Then a working carrier installs into the untouched owner.
+    install_native_fork_stock(
+        &mut owner,
+        &mut installed,
+        resources(),
+        ARENA_BYTES,
+        |_| Ok::<_, &str>(std::sync::Arc::clone(&live)),
+        || Ok((lifecycle_base, LIFECYCLE_SLOT_STRIDE)),
+        carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
+    )
+    .expect("install after the refusals");
+    assert_eq!(owner.table_stock().len(), 2);
+    assert_eq!(std::sync::Arc::strong_count(&live), 3);
+}

@@ -1903,6 +1903,79 @@ impl NativeForkStockResources {
             && std::sync::Arc::ptr_eq(&self.inventory, &other.inventory)
     }
 }
+/// A carrier's installed native fork stock backing: the resources it was
+/// installed from and each table arena's carrier backing owner, retained
+/// until the stock ends. [`install_native_fork_stock`] builds the only value.
+#[derive(Debug)]
+pub struct NativeForkBacking<A> {
+    resources: NativeForkStockResources,
+    _arenas: Vec<A>,
+}
+
+/// Install a carrier's native fork stock exactly once, the one install
+/// every ARM carrier runs (#4102 L6a-2): an identical second install is a
+/// no-op and a different one is refused, each arena is backed and sliced
+/// into its table pages, and the lifecycle records are laid out in the
+/// extent the carrier maps. A carrier supplies only the mechanics:
+/// `back_arena` gives one `arena_bytes` arena its backing, and
+/// `lifecycle_extent` maps the lifecycle extent and answers its kernel VA
+/// base and length inside the aperture at `metadata_base`. Nothing is
+/// installed unless every step succeeds; backed arenas drop with the error.
+pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
+    owner: &mut ForkStock<T, C>,
+    installed: &mut Option<NativeForkBacking<A>>,
+    resources: NativeForkStockResources,
+    arena_bytes: usize,
+    mut back_arena: impl FnMut(RootGpa) -> Result<A, E>,
+    lifecycle_extent: impl FnOnce() -> Result<(u64, u64), E>,
+    metadata_base: u64,
+) -> Result<(), NativeForkInstallError<E>> {
+    if let Some(existing) = installed.as_ref() {
+        return if existing.resources.matches(&resources) {
+            Ok(())
+        } else {
+            Err(NativeForkInstallError::AlreadyInstalled)
+        };
+    }
+    let mut arenas = Vec::new();
+    let mut tables = Vec::new();
+    for root in resources.tables.arenas() {
+        arenas.push(back_arena(*root).map_err(NativeForkInstallError::Backend)?);
+        for offset in (0..arena_bytes).step_by(4096) {
+            tables.push(
+                RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                    root.address().raw() + offset as u64,
+                ))
+                .ok_or(NativeForkInstallError::Layout)?,
+            );
+        }
+    }
+    let (base, len) = lifecycle_extent().map_err(NativeForkInstallError::Backend)?;
+    let lifecycles = lifecycle_slots(metadata_base, base, len / LIFECYCLE_SLOT_STRIDE)
+        .ok_or(NativeForkInstallError::Layout)?;
+    owner
+        .install(tables, TableReserve::EMPTY, lifecycles)
+        .map_err(NativeForkInstallError::Stock)?;
+    *installed = Some(NativeForkBacking {
+        resources,
+        _arenas: arenas,
+    });
+    Ok(())
+}
+
+/// Why [`install_native_fork_stock`] refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NativeForkInstallError<E> {
+    /// A different stock is already installed on this carrier.
+    AlreadyInstalled,
+    /// An arena page or the lifecycle extent does not lay out.
+    Layout,
+    /// The carrier could not back an arena or map the lifecycle extent.
+    Backend(E),
+    /// The stock owner refused the tables or records.
+    Stock(ForkStockServiceError),
+}
+
 impl core::fmt::Debug for NativeForkStockResources {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter

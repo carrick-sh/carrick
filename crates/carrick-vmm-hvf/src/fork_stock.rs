@@ -100,14 +100,12 @@ pub struct ForkStockHostCustody {
     root_executables: carrick_hal::fork_stock::RootExecutableSeeds,
     pub(crate) owner: ForkStock<AsidAllocator, NativeChildPhysical>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    backing: Option<NativeForkBacking>,
+    backing: Option<
+        carrick_hal::fork_stock::NativeForkBacking<
+            std::sync::Arc<crate::trap::StructuralBackingOwner>,
+        >,
+    >,
     run_failure: carrick_core_abi::NativeRunFailureConsumer,
-}
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-#[derive(Debug)]
-struct NativeForkBacking {
-    _arenas: Vec<std::sync::Arc<crate::trap::StructuralBackingOwner>>,
-    resources: carrick_hal::fork_stock::NativeForkStockResources,
 }
 
 impl ForkStockHostCustody {
@@ -131,25 +129,23 @@ impl ForkStockHostCustody {
     ) -> Result<(), carrick_hal::TrapError> {
         use carrick_hal::TrapError;
         let fail = |message: &str| TrapError::Hypervisor(message.into());
+        use carrick_hal::fork_stock::NativeForkInstallError;
         let pool = custody.root_slot_pool();
-        let mut stock = custody.fork_stock.lock();
-        if let Some(existing) = stock.backing.as_ref() {
-            if existing.resources.matches(&resources) {
-                return Ok(());
-            }
-            return Err(fail("native fork stock already installed"));
-        }
-        let mut arenas = Vec::new();
-        let mut tables = Vec::new();
-        let roots = resources.tables.arenas();
-        for root in roots {
-            let epoch = crate::trap::next_structural_epoch()?;
-            let base = root.address().raw();
-            let len = crate::frame_pool::ROOT_SLOT_SIZE;
-            let perms =
-                carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWriteExec);
-            let mut lease = crate::trap::GlobalFrameStage2Lease::fixed(base, len as u64);
-            let owner =
+        let mut guard = custody.fork_stock.lock();
+        let stock = &mut *guard;
+        let len = crate::frame_pool::ROOT_SLOT_SIZE;
+        carrick_hal::fork_stock::install_native_fork_stock(
+            &mut stock.owner,
+            &mut stock.backing,
+            resources,
+            len,
+            |root| {
+                let epoch = crate::trap::next_structural_epoch()?;
+                let base = root.address().raw();
+                let perms = carrick_aarch64::stage2::stage2_perms_bits(
+                    carrick_hal::MemPerms::ReadWriteExec,
+                );
+                let mut lease = crate::trap::GlobalFrameStage2Lease::fixed(base, len as u64);
                 if let Some(arena) = pool.as_ref().and_then(|pool| pool.allocate_slot_at(base)) {
                     // The shared owner can populate every page, so pool recycling
                     // must clear the whole arena rather than a host-observed prefix.
@@ -157,7 +153,7 @@ impl ForkStockHostCustody {
                     lease.mark_pre_mapped();
                     crate::trap::StructuralBackingOwner::new_pooled_root_in(
                         custody, arena, lease, perms, epoch, base, len,
-                    )?
+                    )
                 } else {
                     // Same retained structural backing used by host roots outside
                     // the optional pre-map (including its existing =0 opt-out).
@@ -176,40 +172,27 @@ impl ForkStockHostCustody {
                     lease.mark_mapped();
                     crate::trap::StructuralBackingOwner::new_in(
                         custody, mapping, lease, perms, epoch, base, len,
-                    )?
-                };
-            for offset in (0..len).step_by(4096) {
-                tables.push(
-                    RootGpa::page_aligned(FrameGpa::new(base + offset as u64))
-                        .ok_or_else(|| fail("unaligned fork arena"))?,
-                );
-            }
-            arenas.push(owner);
-        }
-        let generation = custody
-            .live_generation()
-            .ok_or_else(|| fail("native fork stock has no live carrier"))?;
-        let extent = crate::metadata_grant::install_fork_lifecycle(custody, generation)
-            .map_err(|error| fail(&format!("native fork lifecycle extent: {error:?}")))?;
-        let lifecycles = carrick_hal::fork_stock::lifecycle_slots(
+                    )
+                }
+            },
+            || {
+                let generation = custody
+                    .live_generation()
+                    .ok_or_else(|| fail("native fork stock has no live carrier"))?;
+                let extent = crate::metadata_grant::install_fork_lifecycle(custody, generation)
+                    .map_err(|error| fail(&format!("native fork lifecycle extent: {error:?}")))?;
+                Ok((extent.base(), extent.len()))
+            },
             carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE,
-            extent.base(),
-            extent.len() / carrick_hal::fork_stock::LIFECYCLE_SLOT_STRIDE,
         )
-        .ok_or_else(|| fail("native fork lifecycle extent layout"))?;
-        stock
-            .owner
-            .install(
-                tables,
-                carrick_hal::fork_stock::TableReserve::EMPTY,
-                lifecycles,
-            )
-            .map_err(|error| fail(&format!("native fork stock install: {error:?}")))?;
-        stock.backing = Some(NativeForkBacking {
-            resources,
-            _arenas: arenas,
-        });
-        Ok(())
+        .map_err(|error| match error {
+            NativeForkInstallError::AlreadyInstalled => fail("native fork stock already installed"),
+            NativeForkInstallError::Layout => fail("native fork stock layout"),
+            NativeForkInstallError::Backend(error) => error,
+            NativeForkInstallError::Stock(error) => {
+                fail(&format!("native fork stock install: {error:?}"))
+            }
+        })
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
