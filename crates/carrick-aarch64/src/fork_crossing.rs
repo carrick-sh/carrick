@@ -84,6 +84,92 @@ pub fn fork_custody_in_retained_region(offset: usize, bytes: usize) -> bool {
             .is_some_and(|end| end <= carrick_el1_abi::EL1_REGION_SIZE as usize)
 }
 
+/// Retain the parent's custody rows a `Reserve` names (op 3, #4102 L6a-2
+/// PR 3): `count` [`carrick_el1_abi::PortalForkCustody`] rows at kernel
+/// `address`, in the retained bootstrap metadata and heap of `region` or in
+/// one retained dynamic metadata mapping of `venue`, each retained through
+/// `custody`. Every AArch64 carrier's reserve walks its rows here; until
+/// this slice HVF walked them in `retain_fork_custody_rows`.
+///
+/// A refusal is `Invalid` for a malformed array or row and `Inventory` for a
+/// row the carrier cannot retain. Every retention taken before a refusal
+/// goes to `give_back`, in order, so a carrier whose retentions hold linear
+/// pins (soft A64) returns each one under the borrow its crossing holds; a
+/// carrier whose retentions release on drop passes `drop`.
+pub fn retain_custody_rows<F: crate::fork::ForkCustody>(
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    region: RetainedAbiRegion<'_>,
+    request: carrick_el1_abi::PortalForkRequest,
+    address: carrick_guest_arch::KernelVa,
+    count: u64,
+    custody: &F,
+    mut give_back: impl FnMut(F::Retention),
+) -> Result<Vec<F::Retention>, ForkStockRefusal> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let count = usize::try_from(count).map_err(|_| ForkStockRefusal::Invalid)?;
+    let row_bytes = core::mem::size_of::<[u64; 4]>();
+    let bytes = count
+        .checked_mul(row_bytes)
+        .ok_or(ForkStockRefusal::Invalid)?;
+    if !address
+        .raw()
+        .is_multiple_of(core::mem::align_of::<[u64; 4]>() as u64)
+    {
+        return Err(ForkStockRefusal::Invalid);
+    }
+    let rows = if address.raw() >= carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE {
+        let (host, base, _) = venue
+            .retained_metadata(address, bytes)
+            .ok_or(ForkStockRefusal::Invalid)?;
+        let offset =
+            usize::try_from(address.raw() - base).map_err(|_| ForkStockRefusal::Invalid)?;
+        // SAFETY: the venue answered one retained mapping covering the whole
+        // custody array.
+        unsafe { host.as_ptr().add(offset).cast::<[u64; 4]>() }
+    } else {
+        let offset = address
+            .raw()
+            .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|offset| fork_custody_in_retained_region(*offset, bytes))
+            .ok_or(ForkStockRefusal::Invalid)?;
+        region
+            .record_ptr::<[u64; 4]>(offset)
+            .ok_or(ForkStockRefusal::Invalid)?
+    };
+    if !rows
+        .addr()
+        .is_multiple_of(core::mem::align_of::<[u64; 4]>())
+    {
+        return Err(ForkStockRefusal::Invalid);
+    }
+    let mut retained = Vec::new();
+    if retained.try_reserve_exact(count).is_err() {
+        return Err(ForkStockRefusal::NoMemory);
+    }
+    for index in 0..count {
+        // SAFETY: the synchronous stopped-CPU crossing exclusively retains
+        // the aligned array in the checked retained region or dynamic
+        // metadata mapping.
+        let words = unsafe { *rows.add(index) };
+        let refusal = match carrick_el1_abi::PortalForkCustody::decode(words) {
+            None => ForkStockRefusal::Invalid,
+            Some(selected) => match custody.retain(request, selected) {
+                Ok(Some(row)) => {
+                    retained.push(row);
+                    continue;
+                }
+                Ok(None) | Err(_) => ForkStockRefusal::Inventory,
+            },
+        };
+        retained.into_iter().for_each(&mut give_back);
+        return Err(refusal);
+    }
+    Ok(retained)
+}
+
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
 /// of words every bit pattern of which is valid, so a view of guest bytes
 /// as one is sound. Sealed: no other type is read off a stopped stack here.

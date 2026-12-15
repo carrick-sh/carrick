@@ -1621,60 +1621,10 @@ fn retain_fork_custody_rows(
     count: u64,
     sources: ForkParentSources,
 ) -> Result<Vec<crate::trap::ForkPhysicalRetention>, ForkStockRefusal> {
-    use carrick_aarch64::fork::ForkCustody;
     let ForkParentSources {
         inherited,
         root_state: parent_root_state,
     } = sources;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let Ok(count) = usize::try_from(count) else {
-        return Err(ForkStockRefusal::Invalid);
-    };
-    let row_bytes = core::mem::size_of::<[u64; 4]>();
-    let Some(bytes) = count.checked_mul(row_bytes) else {
-        return Err(ForkStockRefusal::Invalid);
-    };
-    if !address
-        .raw()
-        .is_multiple_of(core::mem::align_of::<[u64; 4]>() as u64)
-    {
-        return Err(ForkStockRefusal::Invalid);
-    }
-    let rows = if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
-        let (host, base, _) =
-            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
-                custody.ledger(),
-                address,
-                bytes,
-            )
-            .ok_or(ForkStockRefusal::Invalid)?;
-        let offset =
-            usize::try_from(address.raw() - base).map_err(|_| ForkStockRefusal::Invalid)?;
-        // SAFETY: the common metadata venue checked the entire custody array.
-        unsafe { host.as_ptr().add(offset).cast::<[u64; 4]>() }
-    } else {
-        let offset = address
-            .raw()
-            .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|offset| fork_custody_in_retained_region(*offset, bytes))
-            .ok_or(ForkStockRefusal::Invalid)?;
-        region
-            .record_ptr::<[u64; 4]>(offset)
-            .ok_or(ForkStockRefusal::Invalid)?
-    };
-    if !rows
-        .addr()
-        .is_multiple_of(core::mem::align_of::<[u64; 4]>())
-    {
-        return Err(ForkStockRefusal::Invalid);
-    }
-    let mut retained = Vec::new();
-    if retained.try_reserve_exact(count).is_err() {
-        return Err(ForkStockRefusal::NoMemory);
-    }
     // The exact live root owns the dispatcher byte-source handles. Frame
     // inventory IDs describe resident mappings and cannot authenticate them.
     // A root parent's dispatcher handles are its host task state's; a native
@@ -1708,20 +1658,17 @@ fn retain_fork_custody_rows(
         },
     );
     let physical = crate::trap::ForkPhysicalCustody::new(Arc::clone(custody), source);
-    for index in 0..count {
-        // SAFETY: the synchronous stopped-CPU crossing exclusively retains the
-        // aligned array in the checked fixed region or dynamic metadata grant.
-        let words = unsafe { *rows.add(index) };
-        let Some(selected) = carrick_el1_abi::PortalForkCustody::decode(words) else {
-            return Err(ForkStockRefusal::Invalid);
-        };
-        let pin = match physical.retain(request, selected) {
-            Ok(Some(pin)) => pin,
-            Ok(None) | Err(_) => return Err(ForkStockRefusal::Inventory),
-        };
-        retained.push(pin);
-    }
-    Ok(retained)
+    // HVF's record pins release through their ledger's own mutex: a
+    // retention handed back on a refusal releases on drop.
+    carrick_aarch64::fork_crossing::retain_custody_rows(
+        custody.ledger(),
+        region,
+        request,
+        address,
+        count,
+        &physical,
+        drop,
+    )
 }
 
 /// Apply the neutral stock owner's verdicts in a live loan, an authenticated

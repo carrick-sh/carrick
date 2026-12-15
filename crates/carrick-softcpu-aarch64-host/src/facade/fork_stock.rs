@@ -34,7 +34,7 @@ use carrick_hal::fork_stock::{
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
 
-use super::owner_fork::{SoftChildPhysical, SoftCustodySink};
+use super::owner_fork::{SoftChildPhysical, SoftCrossingStage2};
 use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap, soft_carrier_broken};
 
 /// Table arenas a soft carrier stocks for native forks: the bound HVF uses.
@@ -202,8 +202,8 @@ impl SoftForkStock {
             &mut state.owner,
             ForkStock::new(carrier, None, self.asids.clone()),
         );
-        let mut sink = SoftCustodySink::new(stage2);
-        match stock.drain_custody(&mut sink) {
+        let crossing = SoftCrossingStage2::new(stage2);
+        match stock.drain_custody(&mut &crossing) {
             Ok(released) => released,
             // The sink is the stage 2's own carrier's, which the stock was
             // made for: a refusal is a broken invariant.
@@ -302,6 +302,9 @@ impl SoftForkStock {
         })
     }
 }
+
+mod crossing;
+pub(crate) use crossing::service_soft_fork_stock;
 
 #[cfg(test)]
 impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {

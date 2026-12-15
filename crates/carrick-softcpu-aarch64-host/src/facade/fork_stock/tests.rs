@@ -197,7 +197,7 @@ mod teardown {
 
     use crate::facade::ExclusiveStage2;
     use crate::facade::owner_fork::{
-        SOFT_OWNER_FORK_SEAL, SoftOwnerForkBackend, SoftOwnerForkBrand,
+        SOFT_OWNER_FORK_SEAL, SoftCrossingStage2, SoftOwnerForkBackend, SoftOwnerForkBrand,
     };
 
     const PARENT_MM: u64 = 2;
@@ -294,9 +294,10 @@ mod teardown {
             child_tables_used: 4096,
             parent_tables_used: 0,
         };
+        let crossing = SoftCrossingStage2::new(stage2);
         let row = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
             &SOFT_OWNER_FORK_SEAL,
-            SoftOwnerForkBackend::new(stage2),
+            SoftOwnerForkBackend::new(&crossing),
             Arc::new(|_, _| None),
         )
         .retain(
@@ -326,7 +327,7 @@ mod teardown {
                     |_| true,
                     |_| true,
                     |_, _, _| Ok(custody),
-                    &mut SoftCustodySink::new(stage2),
+                    &mut &SoftCrossingStage2::new(stage2),
                 )
                 .map(|_| ())
                 .expect("admit the child's custody");

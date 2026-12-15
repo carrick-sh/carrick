@@ -708,13 +708,6 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the soft op-3 reserve retains its custody through this backend from L6a-2 PR 3 (#4102)"
-    )
-)]
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -2867,6 +2860,7 @@ where
             Handoff,
             Wfi(Option<std::time::Instant>),
             CheckRootExit,
+            ForkStock,
             CurrentElPanic {
                 x0: u64,
                 source_line: u64,
@@ -3020,6 +3014,9 @@ where
                                 }
                                 Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_ROOT_EXIT => {
                                     return InlineSessionStep::Done(SessionOutcome::CheckRootExit);
+                                }
+                                Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_FORK_STOCK => {
+                                    return InlineSessionStep::Done(SessionOutcome::ForkStock);
                                 }
                                 Ok(_) => {
                                     // Single-process soft bring-up does not run a dynamic
@@ -3195,6 +3192,20 @@ where
                             Some(exit) => return Ok(exit),
                             None => quanta += 1,
                         }
+                    }
+                    SessionOutcome::ForkStock => {
+                        // The ring's fork-stock crossing (op 3), served on
+                        // this carrier's stock under the run's borrow.
+                        let reply = fork_stock::service_soft_fork_stock(
+                            &mut stage2,
+                            &stage2_owner.fork_stock,
+                            SOFT_CPU,
+                            carrick_guest_arch::KernelVa::new(self.read_gpr(1)?),
+                            self.read_gpr(2)?,
+                            self.cpu.named.ttbr0.0,
+                        )?;
+                        self.write_gpr(0, reply)?;
+                        quanta += 1;
                     }
                     SessionOutcome::CurrentElPanic {
                         x0,

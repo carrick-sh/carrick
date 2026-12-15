@@ -1,0 +1,289 @@
+//! The soft carrier's fork-stock crossing, op 3 (#4102 L6a-2 PR 3).
+//!
+//! The order, the authentication and the settlement's release are the
+//! shared protocol's
+//! ([`serve_fork_stock_crossing`](carrick_hal::fork_stock::crossing::serve_fork_stock_crossing));
+//! the stopped CPU's records are the AArch64 half every ARM carrier shares
+//! ([`StoppedForkCrossing`]); the loan, reserve and settle custody steps are
+//! the neutral `serve_loan`, `serve_reserve` and `serve_settle` HVF also
+//! drives, and the parent's custody rows go through the one AArch64 row
+//! funnel ([`retain_custody_rows`]). Soft supplies only its mechanics:
+//!
+//! - the stage 2 the crossing borrows ([`SoftCrossingStage2`]) is the frame
+//!   venue, the pin source and the custody sink, one use at a time;
+//! - a control window is one 2 MiB stage-2 window in the soft alias range,
+//!   mapped when the stock has none (HVF leases global-frame IPA);
+//! - soft keeps no separate table ledger ([`NoTableLedger`]).
+//!
+//! Not yet served on soft, each answered as an unrouted crossing with no
+//! custody step: the descriptor settlement, a borrowing vfork child's
+//! lifecycle loan, and a loan while the stock holds a quarantined child
+//! (its reclaim). The carrier profile keeps `ProcessFork::Refused` until
+//! they are, so no guest reaches them.
+
+use std::sync::Arc;
+
+use carrick_aarch64::fork_crossing::{ForkStockReply, StoppedForkCrossing, retain_custody_rows};
+use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
+use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+use carrick_el1_abi::{
+    AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, ForkCapacityResource,
+    VforkLifecycleKind,
+};
+use carrick_guest_arch::{CpuId, KernelVa};
+use carrick_hal::fork_stock::crossing::{
+    ForkStockCrossing, ForkStockRoute, SettlementKind, serve_fork_stock_crossing, serve_loan,
+    serve_reserve, serve_settle,
+};
+use carrick_hal::fork_stock::{GrantExecution, NoTableLedger};
+use carrick_hal::{MemPerms, TrapError};
+
+use super::{SoftForkStock, SoftForkStockState, SoftTableArena};
+use crate::facade::owner_fork::{
+    SOFT_OWNER_FORK_SEAL, SoftCrossingStage2, SoftOwnerForkBackend, SoftOwnerForkBrand,
+};
+use crate::facade::{SOFT_ALIAS_GPA_BASE, SOFT_ALIAS_GPA_LIMIT, SoftStage2};
+
+/// Serve one op-3 crossing of the stopped soft vCPU `cpu`, whose record is
+/// at kernel `address` on its EL1 stack, under the stage-2 borrow the run
+/// loop holds. The answer is the X0 word.
+pub(crate) fn service_soft_fork_stock(
+    stage2: &mut SoftStage2,
+    stock: &SoftForkStock,
+    cpu: CpuId,
+    address: KernelVa,
+    requested_cpu: u64,
+    ttbr0: u64,
+) -> Result<u64, TrapError> {
+    let len = usize::try_from(EL1_REGION_SIZE)
+        .map_err(|_| TrapError::Hypervisor("EL1 region exceeds usize".into()))?;
+    let Some(base) = stage2.host_ptr(EL1_REGION_BASE, len) else {
+        return Ok(ForkStockReply::INVALID.word());
+    };
+    // SAFETY: the borrowed stage 2 retains the initialized EL1 region for
+    // the whole crossing, and its only vCPU is stopped at this crossing.
+    let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
+        return Ok(ForkStockReply::INVALID.word());
+    };
+    let mut crossing = SoftForkStockCrossing {
+        stage2: SoftCrossingStage2::new(stage2),
+        stock,
+        region,
+        // SAFETY: this crossing stopped `cpu` synchronously and serves it to
+        // completion before the CPU resumes; `region` retains its EL1
+        // region, and nothing else reads the wire record at `address`
+        // while the crossing serves it.
+        stopped: unsafe { StoppedForkCrossing::new(region, cpu, address, requested_cpu, ttbr0) },
+    };
+    serve_fork_stock_crossing(&mut crossing).map(ForkStockReply::word)
+}
+
+struct SoftForkStockCrossing<'c, 's> {
+    stage2: SoftCrossingStage2<'s>,
+    stock: &'c SoftForkStock,
+    /// The stopped CPU's retained EL1 region, for the custody rows a reserve
+    /// reads beside its wire record (never the record itself).
+    region: RetainedAbiRegion<'c>,
+    stopped: StoppedForkCrossing<'c>,
+}
+
+impl SoftForkStock {
+    /// Give the stock a control window when it has none: one 2 MiB stage-2
+    /// window, aligned to its size, at the lowest free address of the soft
+    /// alias range, read-write-execute as HVF maps its control windows. The
+    /// window lives until the carrier's stage 2 drops, as the table arenas
+    /// do. A refusal maps nothing.
+    fn ensure_control_capacity(
+        state: &mut SoftForkStockState,
+        stage2: &mut SoftStage2,
+    ) -> Result<(), TrapError> {
+        if !state.owner.needs_control_capacity() {
+            return Ok(());
+        }
+        let Some(backing) = state.backing.as_mut() else {
+            return Err(TrapError::Hypervisor(
+                "soft fork stock not installed".into(),
+            ));
+        };
+        let len = AARCH64_KERNEL_CONTROL_SIZE;
+        let mut cursor = SOFT_ALIAS_GPA_BASE.next_multiple_of(len);
+        let base = loop {
+            let found = stage2
+                .allocate_free_gpa(cursor, SOFT_ALIAS_GPA_LIMIT, len)
+                .ok_or_else(|| TrapError::Hypervisor("soft fork control window: no room".into()))?;
+            if found.is_multiple_of(len) {
+                break found;
+            }
+            cursor = found.next_multiple_of(len);
+        };
+        let rwx = MemPerms {
+            read: true,
+            write: true,
+            exec: true,
+        };
+        stage2.map_owned_anonymous(base, len, rwx, true)?;
+        if let Err(error) = state.owner.provide_arm_control_capacity(base) {
+            stage2.unmap_stage2(base, len)?;
+            return Err(TrapError::Hypervisor(format!(
+                "soft fork control install: {error:?}"
+            )));
+        }
+        let arena =
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(base))
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft fork control window alignment".into())
+                })?;
+        backing.retain_arena(SoftTableArena { _arena: arena });
+        Ok(())
+    }
+}
+
+impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
+    type Error = TrapError;
+    type Served = ForkStockReply;
+
+    fn execution(&mut self) -> Result<Option<GrantExecution>, TrapError> {
+        Ok(self.stopped.execution())
+    }
+
+    fn tag(&mut self) -> Result<Option<u64>, TrapError> {
+        Ok(self.stopped.tag())
+    }
+
+    fn unrouted(&mut self, _: Option<u64>) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.unrouted())
+    }
+
+    fn unauthenticated(&mut self, route: ForkStockRoute) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.refuse_unauthenticated(route))
+    }
+
+    fn loan(&mut self, execution: GrantExecution) -> Result<ForkStockReply, TrapError> {
+        let Some(exchange) = self.stopped.exchange() else {
+            return Ok(ForkStockReply::INVALID);
+        };
+        let mut state = self.stock.lock();
+        if state.owner.has_quarantine() {
+            // The quarantined child's reclaim is not served on soft yet.
+            return Ok(self.stopped.unrouted());
+        }
+        let controlled = Self::ensure_control(&mut state, &self.stage2);
+        if controlled.is_err() {
+            // Counted and named like every capacity refusal (#3012).
+            let _ =
+                state
+                    .owner
+                    .refuse_capacity(exchange, ForkCapacityResource::Control, execution.cpu);
+            return Ok(ForkStockReply::DENIED);
+        }
+        // SAFETY: the crossing's stage 2 retains the stock's lifecycle extent
+        // and table arenas read-write until the carrier drops (the boot
+        // install), and this crossing holds the stock's lock.
+        let accepted = unsafe {
+            serve_loan(
+                &mut state.owner,
+                &mut NoTableLedger,
+                &self.stage2,
+                execution,
+                exchange,
+            )
+        };
+        Ok(ForkStockReply::answered(accepted))
+    }
+
+    fn descriptor(&mut self, _: GrantExecution) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.unrouted())
+    }
+
+    fn reserve(&mut self, execution: GrantExecution) -> Result<ForkStockReply, TrapError> {
+        let region = self.region;
+        let Some(settlement) = self.stopped.settlement() else {
+            return Ok(ForkStockReply::INVALID);
+        };
+        let stage2 = &self.stage2;
+        let mut state = self.stock.lock();
+        // SAFETY: as in `loan`.
+        let accepted = unsafe {
+            serve_reserve(
+                &mut state.owner,
+                stage2,
+                execution,
+                settlement,
+                |request, address, count| {
+                    let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
+                        &SOFT_OWNER_FORK_SEAL,
+                        SoftOwnerForkBackend::new(stage2),
+                        // Soft maps no host byte source a child must retain.
+                        Arc::new(|_, _| None),
+                    );
+                    let backend = custody.backend(&SOFT_OWNER_FORK_SEAL);
+                    let rows = retain_custody_rows(
+                        stage2,
+                        region,
+                        request,
+                        address,
+                        count,
+                        &custody,
+                        |row| row.release(&SOFT_OWNER_FORK_SEAL, &mut &*backend),
+                    )?;
+                    Ok(NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, rows))
+                },
+                &mut &*stage2,
+            )
+        };
+        Ok(ForkStockReply::answered(accepted))
+    }
+
+    /// The record is served in place, so it must still name the routed
+    /// settlement when the custody step reads it.
+    fn settle(
+        &mut self,
+        execution: GrantExecution,
+        kind: SettlementKind,
+    ) -> Result<ForkStockReply, TrapError> {
+        if self.stopped.tag().and_then(ForkStockRoute::decode) != Some(ForkStockRoute::Settle(kind))
+        {
+            return Ok(ForkStockReply::INVALID);
+        }
+        let Some(settlement) = self.stopped.settlement() else {
+            return Ok(ForkStockReply::INVALID);
+        };
+        let stage2 = &self.stage2;
+        let mut state = self.stock.lock();
+        // SAFETY: as in `loan`.
+        let accepted = unsafe {
+            serve_settle(
+                &mut state.owner,
+                &mut NoTableLedger,
+                stage2,
+                execution,
+                settlement,
+                &mut &*stage2,
+            )
+        };
+        Ok(ForkStockReply::answered(accepted))
+    }
+
+    fn vfork_lifecycle(
+        &mut self,
+        _: GrantExecution,
+        _: VforkLifecycleKind,
+    ) -> Result<ForkStockReply, TrapError> {
+        Ok(self.stopped.unrouted())
+    }
+
+    /// Soft has one vCPU, and the parent it serves is the one stopped here:
+    /// no other CPU waits on this settlement's release.
+    fn publish_settled(&mut self, _: GrantExecution, _: &ForkStockReply) -> Result<(), TrapError> {
+        Ok(())
+    }
+}
+
+impl SoftForkStockCrossing<'_, '_> {
+    fn ensure_control(
+        state: &mut SoftForkStockState,
+        stage2: &SoftCrossingStage2<'_>,
+    ) -> Result<(), TrapError> {
+        SoftForkStock::ensure_control_capacity(state, &mut stage2.stage2())
+    }
+}
