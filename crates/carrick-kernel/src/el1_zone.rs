@@ -535,6 +535,12 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
     {
         kick_slot(slot);
     }
+    // A host wake that placed a thread straight onto a running slot never
+    // reaches `deliver_placement`: publish its demand here, after the
+    // placement and its SGI (#4142 review P0-3).
+    if effects.host_placed {
+        notify_zone_demand_changed();
+    }
 }
 
 /// Host object-wait wake delivery for carriers that claim native-service
