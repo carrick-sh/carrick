@@ -174,6 +174,7 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
         let mut reserve =
             carrick_el1_abi::ForkStockSettlement::reserve(loan, done, KernelVa::new(0x1000), 0)
                 .unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         stock
             .owner
             .reserve_custody(
@@ -182,9 +183,11 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
                 |_| true,
                 |_| true,
                 |_, _, _| Ok(crate::trap::empty_native_child_physical()),
+                &mut sink,
             )
             .unwrap();
         let mut commit = carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, done).unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         stock
             .owner
             .settle(
@@ -194,6 +197,7 @@ fn native_exclusion_reclaims_a_full_table_of_exited_fork_holders() {
                 |_| true,
                 |_| true,
                 |_| true,
+                &mut sink,
             )
             .unwrap();
         let mut child = test_execution(42 + index, 1, child_mm);

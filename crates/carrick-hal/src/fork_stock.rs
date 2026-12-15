@@ -381,6 +381,10 @@ pub enum ForkStockServiceError {
     /// A retired MM's release can't finish yet; the wait names what reruns
     /// it. The predecessor stays owed, with nothing else changed.
     ReleaseNotNow(ReleaseWait),
+    /// The custody sink releases into another carrier's memory. Refused
+    /// before anything moves: a broken invariant of the backend, never
+    /// contention.
+    ForeignCustodySink,
 }
 
 /// Per-child address-space tag. AArch64 tags every forked root with a
@@ -947,6 +951,23 @@ fn release_mm_memory(
     )
 }
 
+/// Insert a custody record under a key its caller proved vacant before it
+/// moved anything. A live record, and the custody it holds, is never
+/// overwritten: an occupied key is a broken invariant that ends the carrier.
+fn insert_vacant<K: Ord + core::fmt::Debug, V>(map: &mut BTreeMap<K, V>, key: K, value: V) {
+    match map.entry(key) {
+        std::collections::btree_map::Entry::Vacant(slot) => {
+            slot.insert(value);
+        }
+        std::collections::btree_map::Entry::Occupied(live) => {
+            unreachable!(
+                "custody record {:?} is live; its caller proved it vacant",
+                live.key()
+            )
+        }
+    }
+}
+
 /// Ordered key of one MM in carrier custody.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct MmKey(NonZeroU64);
@@ -1037,7 +1058,8 @@ enum ExecPredecessorPhysical<C> {
     /// shared child-release closure must not see it; #874 tracks retaining
     /// and releasing its root frame/residency owner explicitly.
     Root,
-    Child(C),
+    /// A stock child's custody, keyed by the owner it served.
+    Child(carrick_el1_abi::El1MmHandle, C),
 }
 
 /// Which MM an exec replaces: one this stock holds (a fork child's, or a
@@ -3196,8 +3218,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 tag: ChildTag::bind(successor_tag, successor_mm),
                 physical: successor_physical,
             };
-            let replaced = self.children.insert(successor_key, successor_child);
-            debug_assert!(replaced.is_none());
+            insert_vacant(&mut self.children, successor_key, successor_child);
             if !successor_tables.is_empty() {
                 self.committed_tables
                     .insert(successor_key, successor_tables);
@@ -3226,7 +3247,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     predecessor.lifecycle,
                     predecessor.control,
                     Some(predecessor.tag),
-                    ExecPredecessorPhysical::Child(predecessor.physical),
+                    ExecPredecessorPhysical::Child(predecessor.owner, predecessor.physical),
                 )
             } else {
                 if !root_predecessor {
@@ -3252,8 +3273,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             tag: ChildTag::bind(successor_tag, successor_mm),
             physical: successor_physical,
         };
-        let replaced = self.children.insert(successor_key, successor_child);
-        debug_assert!(replaced.is_none());
+        insert_vacant(&mut self.children, successor_key, successor_child);
         if !successor_tables.is_empty() {
             self.committed_tables
                 .insert(successor_key, successor_tables);
@@ -3266,8 +3286,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             physical: predecessor_physical,
             released: false,
         };
-        let replaced = self.exec_predecessors.insert(sequence, pending);
-        debug_assert!(replaced.is_none());
+        insert_vacant(&mut self.exec_predecessors, sequence, pending);
         self.next_exec_predecessor = next;
         Ok(ExecCommit::Replaced(ExecPredecessorReceipt {
             sequence,
@@ -3329,6 +3348,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// act on a later MM that recycled either numeric identity. A release
     /// that answers "not now" keeps the receipt owed (`ReleaseNotNow`); a
     /// broken one is `BrokenRelease`, which the venue must make fatal.
+    ///
+    /// Once settled, the predecessor's custody goes to `sink`
+    /// ([`CustodyRetirement::ExecPredecessor`]); a refusal keeps it owed.
     pub fn settle_exec_predecessor(
         &mut self,
         ledger: &mut impl ForkTableLedger,
@@ -3336,7 +3358,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         absence: SlotAbsence,
         mut clear_tables: impl FnMut(&[RootGpa]) -> bool,
         mut release: impl FnMut(&C, &SlotAbsence) -> ReleaseOutcome,
+        sink: &mut impl ForkCustodySink<C>,
     ) -> Result<(), ForkStockServiceError> {
+        self.admit_sink(sink)?;
+        // Decoded before the record leaves the map: a malformed receipt
+        // refuses with the predecessor still owed.
+        let successor_key =
+            MmKey::of(receipt.successor).ok_or(ForkStockServiceError::InvalidRecord)?;
         let Some(mut pending) = self.exec_predecessors.remove(&receipt.sequence) else {
             return Err(ForkStockServiceError::StaleExecution);
         };
@@ -3345,14 +3373,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             && absence.mm() == receipt.predecessor
             && self
                 .children
-                .get(&MmKey::of(receipt.successor).ok_or(ForkStockServiceError::InvalidRecord)?)
+                .get(&successor_key)
                 .is_some_and(|child| child.tag.tag() == receipt.successor_tag);
         if !exact {
             self.exec_predecessors.insert(receipt.sequence, pending);
             return Err(ForkStockServiceError::StaleExecution);
         }
         if !pending.released {
-            if let ExecPredecessorPhysical::Child(physical) = &pending.physical {
+            if let ExecPredecessorPhysical::Child(_, physical) = &pending.physical {
                 let stopped = match release(physical, &absence) {
                     ReleaseOutcome::Done => None,
                     ReleaseOutcome::NotNow(wait) => {
@@ -3387,7 +3415,13 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !returned {
             self.wake_if_exhausted();
         }
-        drop(pending.physical);
+        if let ExecPredecessorPhysical::Child(owner, physical) = pending.physical {
+            sink.release(RetiredCustody::new(
+                owner,
+                CustodyRetirement::ExecPredecessor,
+                physical,
+            ));
+        }
         Ok(())
     }
 
@@ -3981,7 +4015,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             carrick_guest_arch::KernelVa,
             u64,
         ) -> Result<C, ForkStockRefusal>,
+        sink: &mut impl ForkCustodySink<C>,
     ) -> Result<&AdmittedForkCustody<C>, ForkStockRefusal> {
+        if self.admit_sink(sink).is_err() {
+            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
+        }
         let loan = match self.settlement_loan(execution) {
             Ok(loan) => loan,
             Err(ForkStockServiceError::StaleExecution) => {
@@ -4004,6 +4042,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let Some((completion, custody_va, count)) = settlement.reservation(loan) else {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         };
+        // Refused before retention: an answered record could not accept the
+        // custody retained below.
+        if settlement.is_answered() {
+            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
+        }
         let (child_key, parent_key, child_used, parent_used) =
             match self.validate_completion(execution, completion, is_resolvable, is_clean) {
                 Ok(validated) => validated,
@@ -4021,26 +4064,46 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             Ok(physical) => physical,
             Err(refusal) => return Err(self.refuse_settlement(settlement, refusal)),
         };
-        if !settlement.accept(loan) {
+        // Past retention every refusal hands the custody to the sink: the
+        // checks above make these unreachable, and none may drop it.
+        let vacant = self
+            .pending
+            .get(index)
+            .is_some_and(|pending| pending.admitted.is_none());
+        if !vacant || !settlement.accept(loan) {
+            sink.release(RetiredCustody::new(
+                completion.child,
+                CustodyRetirement::Refused,
+                physical,
+            ));
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         }
-        if index >= self.pending.len() {
-            return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
+        match self.pending.get_mut(index) {
+            Some(pending) if pending.admitted.is_none() => {
+                Ok(pending.admitted.insert(AdmittedForkCustody {
+                    loan_id: loan.id,
+                    child_key,
+                    parent_key,
+                    child_used,
+                    parent_used,
+                    completion,
+                    physical,
+                }))
+            }
+            _ => {
+                sink.release(RetiredCustody::new(
+                    completion.child,
+                    CustodyRetirement::Refused,
+                    physical,
+                ));
+                Err(ForkStockRefusal::Invalid)
+            }
         }
-        let Some(pending) = self.pending.get_mut(index) else {
-            return Err(ForkStockRefusal::Invalid);
-        };
-        Ok(pending.admitted.insert(AdmittedForkCustody {
-            loan_id: loan.id,
-            child_key,
-            parent_key,
-            child_used,
-            parent_used,
-            completion,
-            physical,
-        }))
     }
 
+    /// Commit `admitted` into `children`. The caller proved its key vacant
+    /// (`commit_admitted`), and the entry is taken vacant again here: a live
+    /// child's custody is never overwritten.
     fn consume_admitted(
         &mut self,
         ledger: &mut impl ForkTableLedger,
@@ -4053,7 +4116,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .parent_tables
             .drain(admitted.parent_used..)
             .collect();
-        self.children.insert(
+        insert_vacant(
+            &mut self.children,
             admitted.child_key,
             CommittedChild {
                 owner: admitted.completion.child,
@@ -4111,7 +4175,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .get(index)
             .and_then(|pending| pending.admitted.as_ref())
             .is_some_and(|admitted| {
-                admitted.loan_id == loan.id && admitted.completion == completion
+                admitted.loan_id == loan.id
+                    && admitted.completion == completion
+                    && !self.children.contains_key(&admitted.child_key)
             });
         if !admitted_matches || !settlement.accept(loan) {
             return Err(ForkStockServiceError::InvalidRecord);
@@ -4135,7 +4201,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// `is_resolvable` proves the host can reach each loaned page,
     /// `is_clean` that pages returning to stock are zero, and
     /// `clear_lifecycle` clears an aborted lifecycle record the guest may
-    /// already have initialized.
+    /// already have initialized. An abort hands the admitted custody, if
+    /// any, to `sink` ([`CustodyRetirement::Aborted`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn settle(
         &mut self,
         ledger: &mut impl ForkTableLedger,
@@ -4144,7 +4212,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         is_resolvable: impl Fn(&[RootGpa]) -> bool,
         is_clean: impl Fn(&[RootGpa]) -> bool,
         clear_lifecycle: impl FnOnce(ForkLifecycleLoan) -> bool,
+        sink: &mut impl ForkCustodySink<C>,
     ) -> Result<(), ForkStockServiceError> {
+        self.admit_sink(sink)?;
         let loan = self.settlement_loan(execution)?;
         let index = self
             .pending_index(execution)
@@ -4172,8 +4242,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             if index >= self.pending.len() {
                 return Err(ForkStockServiceError::NoPendingLoan);
             }
-            let pending = self.pending.swap_remove(index);
-            drop(pending.admitted);
+            let mut pending = self.pending.swap_remove(index);
+            if let Some(admitted) = pending.admitted.take() {
+                sink.release(RetiredCustody::new(
+                    admitted.completion.child,
+                    CustodyRetirement::Aborted,
+                    admitted.physical,
+                ));
+            }
             for page in &pending.child_tables {
                 ledger.give_back(*page, loan.request.child_mm);
             }
@@ -4243,7 +4319,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// deferred (counted, still quarantined, retried at the next drain).
     /// Only a broken invariant is an error: a release that answers `Broken`
     /// (`BrokenRelease`), or a quarantined MM with neither a committed child
-    /// nor borrowed parent tables.
+    /// nor borrowed parent tables. Each reclaimed child's custody goes to
+    /// `sink` ([`CustodyRetirement::Reclaimed`]).
+    #[allow(clippy::too_many_arguments)]
     pub fn reclaim(
         &mut self,
         ledger: &mut impl ForkTableLedger,
@@ -4252,7 +4330,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         mut clear_tables: impl FnMut(&[RootGpa]) -> bool,
         mut clear_lifecycle: impl FnMut(ForkLifecycleLoan) -> bool,
         mut release: impl FnMut(&SlotAbsence) -> ReleaseOutcome,
+        sink: &mut impl ForkCustodySink<C>,
     ) -> Result<usize, ForkStockServiceError> {
+        self.admit_sink(sink)?;
         let active = execution.into().active.and_then(MmKey::of);
         let lent_lenders = self.lent_lenders();
         let mut deferred_lenders = 0u64;
@@ -4363,6 +4443,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     self.controls.push(control);
                 }
                 self.counters.returned_children = self.counters.returned_children.saturating_add(1);
+                sink.release(RetiredCustody::new(
+                    child.owner,
+                    CustodyRetirement::Reclaimed,
+                    child.physical,
+                ));
             }
             self.quarantine.remove(&key);
             reclaimed += 1;
@@ -4371,6 +4456,60 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             self.wake_if_exhausted();
         }
         Ok(reclaimed)
+    }
+
+    /// Refuse a sink that releases into another carrier's memory, before
+    /// anything moves.
+    fn admit_sink(&self, sink: &impl ForkCustodySink<C>) -> Result<(), ForkStockServiceError> {
+        if sink.carrier() == self.carrier {
+            Ok(())
+        } else {
+            Err(ForkStockServiceError::ForeignCustodySink)
+        }
+    }
+
+    /// The carrier is ending: hand every custody the stock still holds to
+    /// `sink` ([`CustodyRetirement::Teardown`]), each exactly once. Pending
+    /// admissions, committed and quarantined children and owed exec
+    /// predecessors all release; nothing else in the stock changes, and the
+    /// stock must not serve a crossing again. A backend whose custody holds
+    /// linear pins calls this before its memory is destroyed. Returns how
+    /// many custodies it released.
+    pub fn drain_custody(
+        &mut self,
+        sink: &mut impl ForkCustodySink<C>,
+    ) -> Result<usize, ForkStockServiceError> {
+        self.admit_sink(sink)?;
+        let mut released = 0;
+        for pending in &mut self.pending {
+            if let Some(admitted) = pending.admitted.take() {
+                sink.release(RetiredCustody::new(
+                    admitted.completion.child,
+                    CustodyRetirement::Teardown,
+                    admitted.physical,
+                ));
+                released += 1;
+            }
+        }
+        for child in core::mem::take(&mut self.children).into_values() {
+            sink.release(RetiredCustody::new(
+                child.owner,
+                CustodyRetirement::Teardown,
+                child.physical,
+            ));
+            released += 1;
+        }
+        for predecessor in core::mem::take(&mut self.exec_predecessors).into_values() {
+            if let ExecPredecessorPhysical::Child(owner, physical) = predecessor.physical {
+                sink.release(RetiredCustody::new(
+                    owner,
+                    CustodyRetirement::Teardown,
+                    physical,
+                ));
+                released += 1;
+            }
+        }
+        Ok(released)
     }
 
     /// The container root exited: retire any child entry and quarantine any
@@ -4508,8 +4647,10 @@ impl RootExecutableSeeds {
 }
 
 pub mod crossing;
+mod custody_sink;
 pub mod frame_venue;
 mod lifecycle_loan;
+pub use custody_sink::{CustodyRetirement, DropReleases, ForkCustodySink, RetiredCustody};
 pub use lifecycle_loan::{BorrowedExecSettlements, LentLifecycleGrant, LifecycleLoanId};
 
 #[cfg(test)]

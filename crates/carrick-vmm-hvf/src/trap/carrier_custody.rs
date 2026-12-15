@@ -4236,6 +4236,8 @@ mod carrier_vm_custody_tests {
                         .expect("reserve settlement");
                 {
                     let mut stock = custody.fork_stock.lock();
+                    let mut sink =
+                        carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
                     stock
                         .owner
                         .reserve_custody(
@@ -4244,6 +4246,7 @@ mod carrier_vm_custody_tests {
                             |_| true,
                             |_| true,
                             |_, _, _| Ok(crate::trap::native_child_physical(vec![retained])),
+                            &mut sink,
                         )
                         .expect("reserve custody");
                     let mut commit =

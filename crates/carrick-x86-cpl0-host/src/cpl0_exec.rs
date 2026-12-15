@@ -2230,6 +2230,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         },
                     )
                 },
+                &mut carrick_hal::fork_stock::DropReleases::new(self.fork_stock.carrier()),
             );
             match settled {
                 Ok(()) => {}

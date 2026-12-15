@@ -512,6 +512,7 @@ pub(crate) mod tests {
             0,
         )
         .unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.carrier());
         stock
             .reserve_custody(
                 parent,
@@ -525,10 +526,12 @@ pub(crate) mod tests {
                         finalized: Arc::clone(&finalized),
                     })
                 },
+                &mut sink,
             )
             .unwrap();
         let mut commit =
             carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, completion).unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.carrier());
         stock
             .settle(
                 &mut fork_table_accounting(&custody),
@@ -537,6 +540,7 @@ pub(crate) mod tests {
                 |_| true,
                 |_| true,
                 |_| true,
+                &mut sink,
             )
             .unwrap();
         let mut child = test_execution(42, 1, 302);
@@ -557,6 +561,7 @@ pub(crate) mod tests {
             crate::trap::El1FrameGrantObserver::new(&other_custody).snapshot()
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.carrier());
         let reclaimed = stock
             .reclaim(
                 &mut fork_table_accounting(&custody),
@@ -565,6 +570,7 @@ pub(crate) mod tests {
                 |_| true,
                 |_| true,
                 |_| carrick_core_abi::mm::ReleaseOutcome::Done,
+                &mut sink,
             )
             .unwrap();
         terminal.join().unwrap();
@@ -658,6 +664,7 @@ pub(crate) mod tests {
         let mut reserve =
             carrick_el1_abi::ForkStockSettlement::reserve(loan, done, KernelVa::new(0x1000), 0)
                 .unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         stock
             .owner
             .reserve_custody(
@@ -666,9 +673,11 @@ pub(crate) mod tests {
                 |_| true,
                 |_| true,
                 |_, _, _| Ok(crate::trap::empty_native_child_physical()),
+                &mut sink,
             )
             .unwrap();
         let mut commit = carrick_el1_abi::ForkStockSettlement::commit_reserved(loan, done).unwrap();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         stock
             .owner
             .settle(
@@ -678,6 +687,7 @@ pub(crate) mod tests {
                 |_| true,
                 |_| true,
                 |_| true,
+                &mut sink,
             )
             .unwrap();
         stock.owner.child_root(mm).unwrap()

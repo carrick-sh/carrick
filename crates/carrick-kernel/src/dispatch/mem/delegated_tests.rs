@@ -1028,6 +1028,7 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
                 }
                 Ok(retained)
             },
+            &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
         )
         .map(|_| ());
     assert!(
@@ -1154,6 +1155,7 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
                         .ok_or(ForkStockRefusal::Inventory)?,
                 ])
             },
+            &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
         )
         .unwrap();
     let mut descendant_commit =
@@ -1195,6 +1197,7 @@ fn post_exec_native_fork_reserves_loaded_image_source_custody() {
             clean,
             |_| bytes.iter().all(|byte| *byte == 0),
             |_| carrick_core_abi::mm::ReleaseOutcome::Done,
+            &mut carrick_hal::fork_stock::DropReleases::new(stock.carrier()),
         )
         .unwrap();
     assert!(stock.child_root(request.child_mm).is_none());

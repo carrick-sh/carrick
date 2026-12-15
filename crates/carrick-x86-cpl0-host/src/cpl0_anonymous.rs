@@ -1654,6 +1654,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                         },
                     )
                 },
+                &mut carrick_hal::fork_stock::DropReleases::new(self.fork_stock.carrier()),
             )
             .map(|_| ())
             // A release that answers "not now", or a refused clear or tag
@@ -2343,7 +2344,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                             }
                         }
                         Ok(inherited_sources)
-                    },
+                    }, &mut carrick_hal::fork_stock::DropReleases::new(self.fork_stock.carrier()),
                 )
                 .is_err()
         };
@@ -2461,6 +2462,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 |pages| tables_resolve(memory, pages),
                 |pages| tables_are_zero(memory, pages),
                 |lifecycle| window.clear(lifecycle),
+                &mut carrick_hal::fork_stock::DropReleases::new(self.fork_stock.carrier()),
             )
             .map_err(|e: ForkStockServiceError| fail(format!("physical fork settlement: {e:?}")))?;
         if is_abort && had_admitted {

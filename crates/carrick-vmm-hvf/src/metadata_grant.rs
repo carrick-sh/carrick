@@ -373,6 +373,7 @@ fn settle_native_exec_predecessor(
     let settled = {
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         stock.owner.settle_exec_predecessor(
             &mut ledger,
             receipt,
@@ -393,6 +394,7 @@ fn settle_native_exec_predecessor(
                     absence,
                 )
             },
+            &mut sink,
         )
     };
     if let Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) = settled {
@@ -1747,6 +1749,7 @@ fn reclaim_fork_stock(
         .view()
         .ok_or(ForkStockServiceError::InvalidRecord)?;
     let returns = retained_reservations(region).ok_or(ForkStockServiceError::InvalidRecord)?;
+    let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
     let reclaimed = stock.owner.reclaim(
         ledger,
         execution,
@@ -1786,6 +1789,7 @@ fn reclaim_fork_stock(
                 absence,
             )
         },
+        &mut sink,
     );
     // A broken invariant ends the run here, once for every caller, never a
     // refusal the guest sees or a deferral the next drain retries (#3132).
@@ -2002,6 +2006,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             inherited.bind_executable(Arc::clone(executable));
         }
         let executable = inherited.executable();
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         let result = stock.owner.reserve_custody(
             execution,
             settlement,
@@ -2043,6 +2048,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                     physical
                 })
             },
+            &mut sink,
         );
         if let Err(refusal) = &result {
             report_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
@@ -2071,6 +2077,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         };
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
         let accepted = match stock.owner.settle(
             &mut ledger,
             execution,
@@ -2102,6 +2109,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
                 }
                 .is_some_and(|window| window.clear(life))
             },
+            &mut sink,
         ) {
             Ok(()) => {
                 stock.take_root_executable(execution);
