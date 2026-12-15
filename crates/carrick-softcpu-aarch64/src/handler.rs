@@ -11,7 +11,7 @@
 use crate::exception::{
     DataAccess, Exception, ExceptionOutcome, ProviderExit, WaitInstruction, eret, take_exception,
 };
-use crate::mmu::{self, AccessClass, Stage1Error};
+use crate::mmu::{self, AccessClass, Stage1Error, Stage1MemoryType};
 use crate::state::{
     CpuState, DC_ZVA_BYTES, ExceptionLevel, InterruptMasks, ProgramCounter, RegisterValue,
     StackSelect, SystemAccessException, SystemValue, VirtualAddress,
@@ -150,6 +150,29 @@ pub trait GuestMemory {
         false
     }
 
+    /// Translate a single-page access with stage 1 enabled, retaining its
+    /// `MAIR_EL1`-selected [`Stage1MemoryType`]. The dispatcher wrapper may
+    /// reuse successful walks within the current run and install `Normal`
+    /// pages into `SoftTlbPlane`.
+    #[doc(hidden)]
+    fn translate_stage1_with_type(
+        &mut self,
+        cpu: &CpuState,
+        va: GuestVa,
+        access: LeafAccess,
+        class: AccessClass,
+    ) -> Result<(Gpa, Stage1MemoryType), Stage1Error>
+    where
+        Self: Sized,
+    {
+        mmu::walk(cpu, self, va.raw(), access, class).map(|leaf| {
+            (
+                Gpa::from_frame_gpa(leaf.output()),
+                Stage1MemoryType::from_mair(cpu.el1.mair.0, leaf.attr_index()),
+            )
+        })
+    }
+
     /// Translate a single-page access with stage 1 enabled. The dispatcher
     /// wrapper may reuse successful walks within the current run.
     #[doc(hidden)]
@@ -163,7 +186,8 @@ pub trait GuestMemory {
     where
         Self: Sized,
     {
-        mmu::walk(cpu, self, va.raw(), access, class).map(|leaf| Gpa::from_frame_gpa(leaf.output()))
+        self.translate_stage1_with_type(cpu, va, access, class)
+            .map(|(pa, _)| pa)
     }
 
     /// Observe an attempted hardware-format stage-1 walk, including faults.
@@ -636,26 +660,22 @@ fn finish_memory(cpu: &mut CpuState, result: Result<Option<()>, MemoryAccessErro
 
 /// DC ZVA translates the operand as a store and zeros a single aligned block.
 /// At 64 bytes the block cannot straddle this profile's 4 KiB translation.
+/// Routing through `mmu::translate_with_type` reuses `PhysicalTlb` and warms
+/// `INLINE_WRITE_TLB` for writable Normal non-code pages while still rejecting
+/// Device memory and flat mode (`SCTLR_EL1.M == 0`) with `Alignment`.
 fn dc_zva(
     cpu: &CpuState,
     memory: &mut impl GuestMemory,
     address: u64,
 ) -> Result<(), MemoryAccessError> {
-    // When translation is disabled the baseline data memory type is Device.
-    let (pa, device) = if mmu::enabled(cpu) {
-        let leaf = mmu::walk(
-            cpu,
-            memory,
-            address,
-            LeafAccess::Write,
-            AccessClass::Ordinary,
-        )?;
-        let attributes = (cpu.el1.mair.0 >> (8 * leaf.attr_index())) as u8;
-        (leaf.output().raw(), attributes & 0xf0 == 0)
-    } else {
-        (address, true)
-    };
-    if device {
+    let (pa, mem_type) = mmu::translate_with_type(
+        cpu,
+        memory,
+        address,
+        LeafAccess::Write,
+        AccessClass::Ordinary,
+    )?;
+    if !mem_type.is_normal() {
         return Err(MemoryAccessError::Alignment {
             access: DataAccess::Write,
             address: VirtualAddress(address),
@@ -747,30 +767,55 @@ struct DataAccessor {
 
 impl DataAccessor {
     /// The physical pieces of `[address, address + len)`, at most two.
-    fn pieces(
+    ///
+    /// When stage-1 translation is enabled (`SCTLR_EL1.M == 1`) and `align > 1`,
+    /// enforces Arm ARM B2.5.2 Device-memory alignment: if `address` is not
+    /// aligned to `align` and any touched page has `Stage1MemoryType::Device`,
+    /// returns `MemoryAccessError::Alignment` before any byte is read or
+    /// written.
+    fn pieces_checked(
         &self,
         cpu: &CpuState,
         memory: &mut impl GuestMemory,
         address: u64,
         len: usize,
+        align: u64,
         access: LeafAccess,
     ) -> Result<([(u64, usize); 2], usize), MemoryAccessError> {
         if !mmu::enabled(cpu) {
             return Ok(([(address, len), (0, 0)], 1));
         }
+        let fault_access = if access == LeafAccess::Write {
+            DataAccess::Write
+        } else {
+            DataAccess::Read
+        };
+        let misaligned = align > 1 && !address.is_multiple_of(align);
         let first = (PAGE - (address & (PAGE - 1))) as usize;
-        let pa = mmu::translate(cpu, memory, address, access, self.class)?;
+        let (pa, mem_type) = mmu::translate_with_type(cpu, memory, address, access, self.class)?;
+        if misaligned && mem_type.is_device() {
+            return Err(MemoryAccessError::Alignment {
+                access: fault_access,
+                address: VirtualAddress(address),
+            });
+        }
         if len <= first {
             return Ok(([(pa, len), (0, 0)], 1));
         }
         // FAR for a second-page fault is the lowest address it touches.
-        let next = mmu::translate(
+        let (next, next_type) = mmu::translate_with_type(
             cpu,
             memory,
             address.wrapping_add(first as u64),
             access,
             self.class,
         )?;
+        if misaligned && next_type.is_device() {
+            return Err(MemoryAccessError::Alignment {
+                access: fault_access,
+                address: VirtualAddress(address),
+            });
+        }
         if next == pa.wrapping_add(first as u64) {
             return Ok(([(pa, len), (0, 0)], 1));
         }
@@ -786,7 +831,7 @@ impl DataAccessor {
     ) -> Result<u64, MemoryAccessError> {
         let mut bytes = [0; 8];
         let n = usize::from(size.bytes());
-        self.read(cpu, memory, address, &mut bytes[..n])?;
+        self.read_checked(cpu, memory, address, &mut bytes[..n], 1)?;
         Ok(u64::from_le_bytes(bytes))
     }
 
@@ -798,22 +843,25 @@ impl DataAccessor {
         size: MemorySize,
         value: u64,
     ) -> Result<(), MemoryAccessError> {
-        self.write(
+        self.write_checked(
             cpu,
             memory,
             address,
             &value.to_le_bytes()[..usize::from(size.bytes())],
+            1,
         )
     }
 
-    fn read(
+    fn read_checked(
         &self,
         cpu: &CpuState,
         memory: &mut impl GuestMemory,
         address: u64,
         bytes: &mut [u8],
+        align: u64,
     ) -> Result<(), MemoryAccessError> {
-        let (pieces, count) = self.pieces(cpu, memory, address, bytes.len(), LeafAccess::Read)?;
+        let (pieces, count) =
+            self.pieces_checked(cpu, memory, address, bytes.len(), align, LeafAccess::Read)?;
         let mut at = 0;
         for &(pa, len) in &pieces[..count] {
             memory.read(VirtualAddress(pa), &mut bytes[at..at + len])?;
@@ -822,14 +870,16 @@ impl DataAccessor {
         Ok(())
     }
 
-    fn write(
+    fn write_checked(
         &self,
         cpu: &CpuState,
         memory: &mut impl GuestMemory,
         address: u64,
         bytes: &[u8],
+        align: u64,
     ) -> Result<(), MemoryAccessError> {
-        let (pieces, count) = self.pieces(cpu, memory, address, bytes.len(), LeafAccess::Write)?;
+        let (pieces, count) =
+            self.pieces_checked(cpu, memory, address, bytes.len(), align, LeafAccess::Write)?;
         let mut at = 0;
         for &(pa, len) in &pieces[..count] {
             memory.write(VirtualAddress(pa), &bytes[at..at + len])?;
@@ -955,7 +1005,7 @@ fn structure_access(
         class: AccessClass::Ordinary,
     };
     if access == DataAccess::Read {
-        data.read(cpu, memory, address, &mut buffer[..len])?;
+        data.read_checked(cpu, memory, address, &mut buffer[..len], element as u64)?;
     }
     for register in 0..register_count {
         let index = (usize::from(m.first.number()) + register) % cpu.vectors.len();
@@ -990,7 +1040,7 @@ fn structure_access(
         }
     }
     if access == DataAccess::Write {
-        data.write(cpu, memory, address, &buffer[..len])?;
+        data.write_checked(cpu, memory, address, &buffer[..len], element as u64)?;
     }
     match m.writeback {
         StructureWriteback::None => {}
@@ -1061,16 +1111,18 @@ fn memory_operation(
                 check_alignment(address, u64::from(m.size.bytes()), access)?;
             }
             let size = usize::from(m.size.bytes());
+            let align = u64::from(m.size.bytes());
             if access == DataAccess::Write {
-                data.write(
+                data.write_checked(
                     cpu,
                     memory,
                     address,
                     &register_bytes(cpu, m.register)[..size],
+                    align,
                 )?;
             } else {
                 let mut bytes = [0; 16];
-                data.read(cpu, memory, address, &mut bytes[..size])?;
+                data.read_checked(cpu, memory, address, &mut bytes[..size], align)?;
                 set_memory_register(cpu, m.register, bytes, m.size, m.operation);
             }
             if let Some((base, value)) = writeback {
@@ -1096,20 +1148,27 @@ fn memory_operation(
             let size = usize::from(p.size.bytes());
             let next_address = address.wrapping_add(step);
             if access == DataAccess::Write {
-                // Both halves translate before either is written.
-                data.pieces(cpu, memory, address, 2 * size, LeafAccess::Write)?;
-                data.write(cpu, memory, address, &register_bytes(cpu, p.first)[..size])?;
-                data.write(
+                // Both halves translate and pass Device alignment before either is written.
+                data.pieces_checked(cpu, memory, address, 2 * size, step, LeafAccess::Write)?;
+                data.write_checked(
+                    cpu,
+                    memory,
+                    address,
+                    &register_bytes(cpu, p.first)[..size],
+                    step,
+                )?;
+                data.write_checked(
                     cpu,
                     memory,
                     next_address,
                     &register_bytes(cpu, p.second)[..size],
+                    step,
                 )?;
             } else {
                 let mut first = [0; 16];
                 let mut second = [0; 16];
-                data.read(cpu, memory, address, &mut first[..size])?;
-                data.read(cpu, memory, next_address, &mut second[..size])?;
+                data.read_checked(cpu, memory, address, &mut first[..size], step)?;
+                data.read_checked(cpu, memory, next_address, &mut second[..size], step)?;
                 set_memory_register(cpu, p.first, first, p.size, p.operation);
                 set_memory_register(cpu, p.second, second, p.size, p.operation);
             }

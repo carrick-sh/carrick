@@ -31,13 +31,59 @@ pub enum AccessClass {
     Unprivileged,
 }
 
+/// Architectural stage-1 memory type selected by `MAIR_EL1[AttrIndx]`
+/// (Arm ARM DDI0487G.a D13.2.97, B2.5.2).
+///
+/// Only `Normal` memory permits unaligned ordinary accesses when
+/// `SCTLR_EL1.A == 0`, permits `DC ZVA`, and may enter `SoftTlbPlane` inline
+/// RAM loans. `Device` memory (`MAIR` byte `attr & 0xf0 == 0`) always raises
+/// an `Alignment` fault on unaligned accesses or `DC ZVA` and never enters
+/// `SoftTlbPlane`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage1MemoryType {
+    Normal,
+    Device,
+}
+
+impl Stage1MemoryType {
+    /// Classify a single 8-bit `MAIR_EL1` attribute byte (`attr & 0xf0 == 0`
+    /// selects Device memory; any non-zero upper nibble selects Normal memory).
+    #[must_use]
+    pub const fn from_mair_attr(attr: u8) -> Self {
+        if attr & 0xf0 == 0 {
+            Self::Device
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// Classify a stage-1 leaf's `AttrIndx` (`0..=7`) against `MAIR_EL1`.
+    #[must_use]
+    pub const fn from_mair(mair: u64, attr_index: u8) -> Self {
+        let attr = (mair >> (8 * (attr_index & 7))) as u8;
+        Self::from_mair_attr(attr)
+    }
+
+    #[must_use]
+    pub const fn is_normal(self) -> bool {
+        matches!(self, Self::Normal)
+    }
+
+    #[must_use]
+    pub const fn is_device(self) -> bool {
+        matches!(self, Self::Device)
+    }
+}
+
 /// The raw stage-1 register set. Both TTBRs include their ASID fields,
-/// and TCR selects the active ASID and address geometry.
+/// TCR selects the active ASID and address geometry, SCTLR carries M/A/DZE,
+/// and MAIR selects Normal vs Device memory types per `AttrIndx`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Stage1Registers {
     ttbrs: [u64; 2],
     tcr: u64,
     sctlr: u64,
+    mair: u64,
 }
 
 impl Stage1Registers {
@@ -46,6 +92,7 @@ impl Stage1Registers {
             ttbrs: [cpu.named.ttbr0.0, cpu.named.ttbr1.0],
             tcr: cpu.el1.tcr.0,
             sctlr: cpu.el1.sctlr.0,
+            mair: cpu.el1.mair.0,
         }
     }
 }
@@ -121,6 +168,24 @@ impl<M: GuestMemory> LiveDescriptorWords for PhysicalWords<'_, M> {
 }
 
 /// Translate one access at `va` (which must not cross a 4 KiB page) for the
+/// current EL, PSTATE.PAN/UAO and `class`. Returns the physical address and
+/// its stage-1 memory type (`Device` when `SCTLR_EL1.M == 0`, D5.2.9).
+pub fn translate_with_type(
+    cpu: &CpuState,
+    memory: &mut impl GuestMemory,
+    va: u64,
+    access: LeafAccess,
+    class: AccessClass,
+) -> Result<(u64, Stage1MemoryType), Stage1Error> {
+    if !enabled(cpu) {
+        return Ok((va, Stage1MemoryType::Device));
+    }
+    memory
+        .translate_stage1_with_type(cpu, GuestVa::new(va), access, class)
+        .map(|(pa, mem_type)| (pa.raw(), mem_type))
+}
+
+/// Translate one access at `va` (which must not cross a 4 KiB page) for the
 /// current EL, PSTATE.PAN/UAO and `class`. Returns the physical address.
 pub fn translate(
     cpu: &CpuState,
@@ -129,12 +194,7 @@ pub fn translate(
     access: LeafAccess,
     class: AccessClass,
 ) -> Result<u64, Stage1Error> {
-    if !enabled(cpu) {
-        return Ok(va);
-    }
-    memory
-        .translate_stage1(cpu, GuestVa::new(va), access, class)
-        .map(|pa| pa.raw())
+    translate_with_type(cpu, memory, va, access, class).map(|(pa, _)| pa)
 }
 
 /// D13.2.103 `PAR_EL1` bit 11 is RES1 in both 64-bit formats (`F=0` and `F=1`).
@@ -204,7 +264,8 @@ pub(crate) fn address_translate(
                 // D5.5 / D13.2.103: Device memory and Normal Inner+Outer
                 // Non-cacheable (0x44) are effectively Outer Shareable (0b10);
                 // reserved descriptor SH=0b01 behaves as Non-shareable (0b00).
-                let sh = if attr & 0xf0 == 0 || attr == 0x44 {
+                let sh = if Stage1MemoryType::from_mair_attr(attr as u8).is_device() || attr == 0x44
+                {
                     PAR_SH_OUTER
                 } else if raw_sh == 0b01 {
                     0
