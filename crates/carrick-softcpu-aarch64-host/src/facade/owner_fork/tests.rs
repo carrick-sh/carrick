@@ -328,4 +328,28 @@ fn soft_fork_retention_refuses_a_window_whose_bytes_another_owner_frees() {
     stage2.unmap_stage2(PINNED, GUEST_PAGE_BYTES).unwrap();
     assert!(free(&stage2, PINNED));
     drop(backing);
+
+    // A shared file alias the host maps read-only is never pinned either.
+    use std::os::fd::AsRawFd;
+    let file = tempfile::tempfile().expect("a backing file");
+    file.set_len(GUEST_PAGE_BYTES)
+        .expect("size the backing file");
+    stage2
+        .map_file_alias(
+            UNPINNED,
+            GUEST_PAGE_BYTES,
+            crate::facade::FileAliasSpec {
+                raw_fd: file.as_raw_fd(),
+                offset: 0,
+                host_prot: libc::PROT_READ,
+                sharing: carrick_hal::HostAliasSharing::Shared,
+                perms: rw,
+            },
+        )
+        .expect("map a read-only shared alias");
+    assert!(stage2.has_mapped_frame(FrameGpa::new(UNPINNED)));
+    assert!(
+        fork_custody(&mut stage2, UNPINNED).is_none(),
+        "a read-only shared alias was pinned"
+    );
 }
