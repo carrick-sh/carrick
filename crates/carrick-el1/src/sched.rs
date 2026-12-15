@@ -907,27 +907,6 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
             .store(ctx.native.x[0], Ordering::Relaxed);
         if let Some(result) = result {
             frame.x[0] = result;
-        } else {
-            // #4099 diagnostics: a futex frame loaded with no result.
-            self.counters.record_unresulted_futex_resume(
-                frame,
-                [
-                    u64::from(record.raw()),
-                    rec.handback().map_or(0, |handback| handback as u64),
-                    match resumed {
-                        ResumeAction::NoPending => 1,
-                        ResumeAction::RetrySavedSyscall => 2,
-                        ResumeAction::RetrySyscall => 3,
-                        ResumeAction::Returned(_) => 4,
-                        ResumeAction::Left => 5,
-                    },
-                    u64::from(rec.service_parked())
-                        | u64::from(rec.has_object_operation()) << 1
-                        | u64::from(rec.is_native_owned()) << 2,
-                    ctx.saved_syscall_pc_word().stored(),
-                    selected_result.unwrap_or(u64::MAX),
-                ],
-            );
         }
         if zone.slot(slot).queued() != 0 {
             zone.slot(slot).restart_slice(self.cpu.now());
