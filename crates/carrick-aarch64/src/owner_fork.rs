@@ -446,6 +446,15 @@ pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
     rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
 }
 
+/// A child's custody releases on drop exactly when its carrier's brand says
+/// its pins do: HVF's record pins release through their ledger's own mutex.
+/// Soft A64's brand does not: its linear pins need the sealed release, so
+/// its stock takes its own sink, never `DropReleases`.
+impl<B: OwnerForkBrand + carrick_hal::fork_stock::ReleasesOnDrop, P, M, N>
+    carrick_hal::fork_stock::ReleasesOnDrop for NativeChildPhysical<B, P, M, N>
+{
+}
+
 impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// A child's custody over the rows its fork retained.
     ///

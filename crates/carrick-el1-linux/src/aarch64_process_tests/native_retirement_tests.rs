@@ -18,6 +18,9 @@ pub(super) struct PhysicalChild {
     pub inherited: Vec<carrick_el1_abi::PortalForkCustody>,
     pub supplied: Option<carrick_hal::physical_grants::NativePhysicalGrants<SupplyBacking>>,
 }
+
+// Its record pin releases through its venue when dropped.
+impl carrick_hal::fork_stock::ReleasesOnDrop for PhysicalChild {}
 impl carrick_hal::physical_grants::NativeSupplyCustody for PhysicalChild {
     type Backing = SupplyBacking;
     fn supplied(
