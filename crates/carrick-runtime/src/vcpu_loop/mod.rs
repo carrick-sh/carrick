@@ -4653,12 +4653,12 @@ pub(crate) mod tests {
             carrick_sched_core::SlotId::new(1),
         )
         .lower(index);
-        let threads::CloneTidPublishOutcome::Owner(outcome) = suspended else {
+        let threads::CloneTidPublishOutcome::Owner(action) = suspended else {
             panic!("closed gate must suspend");
         };
         assert_eq!(
-            *outcome,
-            DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
+            *action,
+            carrick_kernel::dispatch::OwnerMemoryAction::Wait { wait, committed: 0 }
         );
         rollback.unwrap();
         assert_eq!(engine.guest_memory[&parent], 11i32.to_ne_bytes());
