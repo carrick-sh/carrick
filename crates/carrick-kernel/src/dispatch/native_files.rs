@@ -277,6 +277,10 @@ enum Served {
         Arc<dyn carrick_hal::fork_stock::HostBackingRetention>,
         carrick_core_abi::host_file::MapSourceReply,
     ),
+    /// The call would block on a host descriptor (e.g. implicit host stdin):
+    /// enrolled in the shared `HostReadinessReactor`, awaiting notification
+    /// past this sampled host-readiness queue revision.
+    HostReadyWait(u64),
     Refused,
 }
 
@@ -658,7 +662,7 @@ impl SyscallDispatcher {
                 super::net::native::NetServed::Refused => Served::Refused,
             }
         } else {
-            match owner.with_pinned_host_resource(table, fd::Fd(header.fd), |resource| {
+            match owner.with_pinned_host_description(table, fd::Fd(header.fd), |resource, flags| {
                 match host_root.and_then(|root| self.host_root_projection(root, header, resource)) {
                     Some(description) => self.serve_native_open_file(
                         header,
@@ -667,10 +671,13 @@ impl SyscallDispatcher {
                         view.output_capacity(),
                     ),
                     None => self.serve_native_resource(
+                        owner,
                         header,
                         resource,
+                        flags.nonblock,
                         view.input(),
                         view.output_capacity(),
+                        waiter,
                     ),
                 }
             }) {
@@ -686,6 +693,12 @@ impl SyscallDispatcher {
         let (result, output, retained_source) = match served {
             Served::Reply(result, output) => (result, output, None),
             Served::Source(source, reply) => (0, reply.encode().to_vec(), Some(source)),
+            Served::HostReadyWait(revision) => {
+                return Ok(NativeHostFileServed {
+                    retained_source: None,
+                    host_ready_wait: Some(revision),
+                });
+            }
             Served::Refused => return Err(NativeHostFileRefusal),
         };
         view.reply(result, &output)
@@ -797,7 +810,7 @@ impl SyscallDispatcher {
             return Served::errno(carrick_abi::LINUX_EINVAL);
         }
         match owner.with_pinned_host_resource(table, fd::Fd(header.fd), |resource| {
-            self.serve_native_resource(header, resource, &[], capacity)
+            self.serve_native_resource(owner, header, resource, false, &[], capacity, None)
         }) {
             Ok(served) => served,
             Err(PinnedHostResourceError::BadFd) => Served::errno(carrick_abi::LINUX_EBADF),
@@ -1005,15 +1018,30 @@ impl SyscallDispatcher {
         None
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native resource dispatch carries host-readiness waiter and open flags"
+    )]
     fn serve_native_resource(
         &self,
+        owner: &Arc<HostIpc>,
         header: HostFileHeader,
         resource: &HostResource,
+        nonblock: bool,
         input: &[u8],
         capacity: usize,
+        waiter: Option<carrick_el1_abi::RecordRef>,
     ) -> Served {
         if let Some(stdio) = resource.downcast_ref::<ImplicitHostStdio>() {
-            return self.serve_native_stdio(header, stdio.fd.0, input);
+            return self.serve_native_stdio(
+                owner,
+                header,
+                stdio.fd.0,
+                nonblock,
+                input,
+                capacity,
+                waiter,
+            );
         }
         if let Some(file) = resource.downcast_ref::<NativeOpenFile>() {
             return self.serve_native_open_file(header, &file.description, input, capacity);
@@ -1030,6 +1058,12 @@ impl SyscallDispatcher {
                         },
                     ),
                     None => Served::Refused,
+                },
+                HostFileOp::Read => match file.retain_io() {
+                    Some(lease) if duplicated_stdio_stream(lease.description()) == Some(0) => {
+                        self.serve_native_stdio(owner, header, 0, nonblock, input, capacity, waiter)
+                    }
+                    _ => Served::Refused,
                 },
                 // A root that saved and restored a stdio stream through the
                 // host (`fcntl(1, F_DUPFD)`, `dup3`) leaves its children a
@@ -1048,7 +1082,15 @@ impl SyscallDispatcher {
                 | HostFileOp::Statx => match file.retain_io() {
                     Some(lease) => match duplicated_stdio_stream(lease.description()) {
                         Some(stream) if header.op == HostFileOp::Write => {
-                            self.serve_native_stdio(header, stream, input)
+                            self.serve_native_stdio(
+                                owner,
+                                header,
+                                stream,
+                                nonblock,
+                                input,
+                                capacity,
+                                waiter,
+                            )
                         }
                         _ => self.serve_native_open_file(
                             header,
@@ -1067,7 +1109,20 @@ impl SyscallDispatcher {
 
     /// The run's own implicit stdio streams: the code the root's implicit
     /// stdio descriptors run.
-    fn serve_native_stdio(&self, header: HostFileHeader, fd: i32, input: &[u8]) -> Served {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "native stdio dispatch carries host-readiness waiter and open flags"
+    )]
+    fn serve_native_stdio(
+        &self,
+        owner: &Arc<HostIpc>,
+        header: HostFileHeader,
+        fd: i32,
+        nonblock: bool,
+        input: &[u8],
+        capacity: usize,
+        waiter: Option<carrick_el1_abi::RecordRef>,
+    ) -> Served {
         match header.op {
             HostFileOp::Pwrite => Served::errno(carrick_abi::LINUX_ESPIPE),
             HostFileOp::Fsync => Served::errno(carrick_abi::LINUX_EINVAL),
@@ -1085,6 +1140,9 @@ impl SyscallDispatcher {
                 Some(_) => Served::errno(carrick_abi::LINUX_EBADF),
                 None => Served::errno(carrick_abi::LINUX_EINVAL),
             },
+            HostFileOp::Read if fd == 0 => {
+                self.serve_native_stdin_read(owner, nonblock, capacity, waiter)
+            }
             HostFileOp::Write => match fd {
                 1 | 2 => Served::value(outcome_result(
                     self.fs_view().write_or_defer_stdio_sink(fd, input),
@@ -1098,8 +1156,96 @@ impl SyscallDispatcher {
             }
             // lseek on an implicit stdio stream is a pipe/tty seek.
             HostFileOp::Lseek => Served::errno(carrick_abi::LINUX_ESPIPE),
-            // Blocking host reads move to the owned carrier waiter (slice 3).
             _ => Served::Refused,
+        }
+    }
+
+    /// Non-blocking probe + `HostReadinessReactor` wait for a native member's
+    /// `read(0, ...)` on implicit host stdin (#4118). Never blocks a carrier
+    /// thread: when empty and blocking, samples the member's host-readiness
+    /// revision before probing, enrols a dup of the host descriptor on the
+    /// shared `HostReadinessReactor`, and returns `Served::HostReadyWait`.
+    fn serve_native_stdin_read(
+        &self,
+        owner: &Arc<HostIpc>,
+        nonblock: bool,
+        capacity: usize,
+        waiter: Option<carrick_el1_abi::RecordRef>,
+    ) -> Served {
+        let cancel_waiter = || {
+            if let Some(record) = waiter {
+                self.kernel_binding
+                    .read()
+                    .kernel()
+                    .host_readiness()
+                    .cancel(record);
+            }
+        };
+        let Some(super::fs::state::StdioReadiness::Host(host_fd)) =
+            self.fs_view().stdio_readiness(0)
+        else {
+            return Served::Refused;
+        };
+        if capacity == 0 {
+            cancel_waiter();
+            return Served::Reply(0, Vec::new());
+        }
+        // Sample before the non-blocking readiness probe so a level-triggered
+        // notification arriving after this check advances the member's queue
+        // revision and reruns its park without losing the wake.
+        let revision = waiter
+            .filter(|_| !nonblock)
+            .and_then(|record| owner.host_ready_revision(record));
+        let revents = super::net::host_fd_poll_revents(host_fd.raw(), carrick_abi::LINUX_POLLIN);
+        if (revents & carrick_abi::LINUX_POLLNVAL) != 0 {
+            cancel_waiter();
+            return Served::errno(carrick_abi::LINUX_EBADF);
+        }
+        let ready_mask =
+            carrick_abi::LINUX_POLLIN | carrick_abi::LINUX_POLLHUP | carrick_abi::LINUX_POLLERR;
+        if (revents & ready_mask) != 0 {
+            let mut buf = vec![0u8; capacity];
+            // SAFETY: `host_fd` is the carrier's live stdin fd and `poll(0)`
+            // just reported readable, hangup, or error so a single read will
+            // not block.
+            let n = unsafe { libc::read(host_fd.raw(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n >= 0 {
+                buf.truncate(n as usize);
+                cancel_waiter();
+                return Served::Reply(n as i64, buf);
+            }
+            let errno = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if errno != libc::EAGAIN && errno != libc::EWOULDBLOCK {
+                cancel_waiter();
+                return Served::errno(crate::host_to_linux_errno(errno));
+            }
+        }
+        if nonblock {
+            cancel_waiter();
+            return Served::errno(carrick_abi::LINUX_EAGAIN);
+        }
+        let (Some(record), Some(revision)) = (waiter, revision) else {
+            return Served::Refused;
+        };
+        // SAFETY: `host_fd` is a valid live host descriptor; duplicate it so
+        // the reactor owns its own lifetime.
+        let Ok(dup) = (unsafe { std::os::fd::BorrowedFd::borrow_raw(host_fd.raw()) })
+            .try_clone_to_owned()
+        else {
+            return Served::Refused;
+        };
+        let interests = [crate::host_readiness::HostReadinessInterest {
+            source: self.fs_view().stdin_readiness_source(),
+            fd: std::os::fd::AsFd::as_fd(&dup),
+            events: libc::POLLIN,
+        }];
+        let reactor = Arc::clone(self.kernel_binding.read().kernel().host_readiness());
+        if owner.watch_host_ready(&reactor, record, &interests, None) {
+            Served::HostReadyWait(revision)
+        } else {
+            Served::Refused
         }
     }
 
@@ -9576,5 +9722,315 @@ mod tests {
             at += reclen;
         }
         names
+    }
+
+    /// #4118 P0 (Bug A, `last_sibling_raw_exit`): when a host leader on a
+    /// ring-stocked lifecycle page raw-exits beside a live ring-owned sibling,
+    /// the surviving sibling's `HostFile` crossing (`write(1)`) still resolves
+    /// `HostRootResources::snapshot()` through the exact live task and its
+    /// retained dead leader. Non-ring-stocked tasks, mismatched leader
+    /// generations, and exited tasks are refused.
+    #[test]
+    fn host_root_resources_survives_retired_leader_only_for_live_ring_stocked_task() {
+        use carrick_el1_abi::Lifecycle as _;
+
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let fixture = fixture_with_owner(
+            SyscallDispatcher::with_rootfs(rootfs),
+            Some(lower),
+            |context| context.kernel().ipc().unwrap(),
+        );
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let kernel = Arc::clone(root.kernel());
+        let resources = super::super::resources::HostRootResources::capture(&root);
+
+        let thread_plan = crate::kernel::ClonePlan::from_flags(
+            carrick_abi::LinuxCloneFlags::THREAD
+                | carrick_abi::LinuxCloneFlags::SIGHAND
+                | carrick_abi::LinuxCloneFlags::VM,
+        )
+        .expect("thread plan");
+
+        // Clone and retire one host sibling so the task has a populated
+        // lifecycle page, then admit ring stock and publish one live ring birth.
+        let host_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan.clone(),
+                carrick_hal::ThreadId::synthetic_for_tests(41_181),
+                None,
+            )
+            .unwrap();
+        let stale_sibling_resources =
+            super::super::resources::HostRootResources::capture(&host_sibling);
+        kernel.exit_thread(&host_sibling, None).unwrap();
+
+        let page = root.thread().control_lease().lifecycle();
+        page.admit_ring_stock();
+        // Record one live ring birth on the lifecycle page so the host leader's
+        // raw exit retires only the leader thread and keeps the task live.
+        page.thread_born().expect("ring birth must increment live count");
+        assert_eq!(page.live(), 2, "leader + ring birth are live");
+
+        // Leader retires via non-last raw exit; task remains live for the ring member.
+        kernel.exit_thread(&root, None).unwrap();
+        assert!(!root.exact_thread_is_live());
+        assert!(kernel.task_is_live(root.task().key().id));
+
+        // Production entry: surviving ring member writes "S\n" to fd 1 through
+        // `serve_host_root_file(&resources, ...)`.
+        let mut write_rec = record(fixture.table, HostFileOp::Write, 1, [0; 4], b"S\n", 0);
+        fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut write_rec, None)
+            .unwrap_or_else(|err| {
+                panic!("ring member write(1) must succeed past host leader raw exit: {err:?}")
+            });
+        assert_eq!(host_file::reply(&write_rec).unwrap().result, 2);
+        assert_eq!(fixture.dispatcher.stdout(), b"S\n");
+
+        // Negative 1: a different retired thread's key (not the task's dead_leader)
+        // must be refused.
+        let mut wrong_leader = record(fixture.table, HostFileOp::Write, 1, [0; 4], b"X\n", 0);
+        assert!(
+            matches!(
+                fixture
+                    .dispatcher
+                    .serve_host_root_file(&stale_sibling_resources, &mut wrong_leader, None),
+                Err(NativeHostFileRefusal)
+            ),
+            "a non-leader retired thread key must not reuse dead_leader resources"
+        );
+        assert_eq!(fixture.dispatcher.stdout(), b"S\n");
+
+        // Negative 2: a non-ring-stocked task whose leader retires beside a
+        // host sibling must refuse `HostRootResources::snapshot()`.
+        let (other_kernel, other_root) =
+            crate::kernel::continuation::test_support::bootstrap(41_182);
+        let other_sibling = other_kernel
+            .clone_thread(
+                &other_root,
+                thread_plan,
+                carrick_hal::ThreadId::synthetic_for_tests(41_183),
+                None,
+            )
+            .unwrap();
+        let other_resources = super::super::resources::HostRootResources::capture(&other_root);
+        assert!(!other_root.thread().control_lease().lifecycle().ring_stocked());
+        other_kernel.exit_thread(&other_root, None).unwrap();
+        assert!(
+            other_resources.snapshot().is_err(),
+            "non-ring-stocked dead leader must be refused"
+        );
+        drop(other_sibling);
+
+        // Negative 3: once the task itself exits, `serve_host_root_file` refuses.
+        kernel
+            .exit_task(
+                root.task().key().id,
+                crate::kernel::LinuxWaitStatus::exited(79),
+                None,
+            )
+            .unwrap();
+        let mut after_exit = record(fixture.table, HostFileOp::Write, 1, [0; 4], b"Z\n", 0);
+        assert!(
+            matches!(
+                fixture
+                    .dispatcher
+                    .serve_host_root_file(&resources, &mut after_exit, None),
+                Err(NativeHostFileRefusal)
+            ),
+            "exited task must refuse HostRootResources"
+        );
+    }
+
+    /// #4118 P0 (Bug B, `terminal_owner_sigkill` & `terminal_owner_non_object`):
+    /// a ring-owned member reading implicit host stdin (`fd 0`) does not get
+    /// `-ENOSYS` and never blocks a carrier thread: when empty and blocking, it
+    /// enrolls on the shared `HostReadinessReactor` and returns `host_ready_wait`;
+    /// with `O_NONBLOCK` it answers `-EAGAIN`; without a waiter it refuses;
+    /// when bytes arrive the reactor notifies its queue and the rerun returns
+    /// the bytes; on EOF it returns 0 immediately.
+    #[test]
+    fn native_implicit_stdin_read_waits_on_host_readiness_then_reads_and_eof() {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        struct LocalCarrierZone {
+            zone: &'static carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+        }
+        impl carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>
+            for LocalCarrierZone
+        {
+            fn zone(
+                &self,
+            ) -> &carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords> {
+                self.zone
+            }
+            fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
+            fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
+                None
+            }
+        }
+
+        let lower = rootfs();
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(lower.path()).unwrap();
+        let fixture = fixture_with_owner(
+            SyscallDispatcher::with_rootfs(rootfs),
+            Some(lower),
+            |context| context.kernel().ipc().unwrap(),
+        );
+        let root = fixture.dispatcher.capture_one_task_context().unwrap();
+        let kernel = Arc::clone(root.kernel());
+        let resources = super::super::resources::HostRootResources::capture(&root);
+
+        let wait_service = crate::kernel::continuation::CarrierWaitService::new(Arc::new(
+            crate::kernel::Scheduler::new(Arc::clone(&kernel)),
+        ));
+        wait_service.serve_host_readiness();
+
+        let layout = std::alloc::Layout::new::<
+            carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+        >();
+        // SAFETY: the shared zone ABI's empty state is all-zero; test-only allocation.
+        let zone = unsafe {
+            &*std::alloc::alloc_zeroed(layout)
+                .cast::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>()
+        };
+        let carrier_zone = Arc::new(LocalCarrierZone { zone });
+        let waiter_id = carrier_zone
+            .zone
+            .alloc_record(carrick_sched_core::ThreadIdentity {
+                mm: root.shared().mm().id().raw(),
+                tid: 41_189,
+                serial: 2,
+                generation: 2,
+                file_table: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .expect("allocate waiter record");
+        let waiter = carrick_el1_abi::RecordRef {
+            id: waiter_id,
+            incarnation: carrier_zone.zone.record(waiter_id).incarnation(),
+        };
+        assert!(fixture.owner.bind_carrier_zone(carrier_zone).is_ok());
+
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (pipe_read, pipe_write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        fixture.dispatcher.fs_view().set_stdin_host_fd_for_test(pipe_read);
+
+        // Negative: empty blocking read with no authenticated waiter refuses
+        // rather than blocking a carrier thread.
+        let mut no_waiter = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        assert!(
+            matches!(
+                fixture
+                    .dispatcher
+                    .serve_host_root_file(&resources, &mut no_waiter, None),
+                Err(NativeHostFileRefusal)
+            ),
+            "blocking stdin read without waiter must refuse instead of blocking"
+        );
+
+        // Blocking read on empty pipe enrolls on HostReadinessReactor and returns
+        // host_ready_wait without blocking.
+        let mut wait_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        let served = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut wait_rec, Some(waiter))
+            .unwrap_or_else(|err| {
+                panic!("blocking stdin read with waiter must arm host_ready_wait: {err:?}")
+            });
+        let initial_rev = served
+            .host_ready_wait
+            .expect("empty stdin pipe must return host_ready_wait");
+        assert!(host_file::reply(&wait_rec).is_none());
+        assert_eq!(kernel.host_readiness().enrolled(), 1);
+
+        // O_NONBLOCK read on empty pipe answers -EAGAIN immediately and cancels prior wait.
+        let [authority, index, generation] = fixture.table;
+        let table = fd::TableId::from_raw(fd::RawTableId {
+            authority,
+            index,
+            generation,
+        });
+        fixture.owner.set_host_nonblock(table, fd::Fd(0), true).unwrap();
+        let mut nonblock_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        let nonblock_served = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut nonblock_rec, Some(waiter))
+            .unwrap_or_else(|err| {
+                panic!("O_NONBLOCK stdin read must succeed with -EAGAIN: {err:?}")
+            });
+        assert!(nonblock_served.host_ready_wait.is_none());
+        assert_eq!(
+            host_file::reply(&nonblock_rec).unwrap().result,
+            carrick_abi::LINUX_EAGAIN.guest_retval()
+        );
+        fixture.owner.set_host_nonblock(table, fd::Fd(0), false).unwrap();
+
+        // Re-arm blocking wait, then write one byte to the pipe and observe the
+        // reactor notifying the member's host-readiness queue.
+        let mut armed_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        let armed = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut armed_rec, Some(waiter))
+            .unwrap_or_else(|err| panic!("re-arm blocking stdin read: {err:?}"));
+        let armed_rev = armed.host_ready_wait.unwrap();
+        assert_eq!(armed_rev, initial_rev);
+        assert_eq!(kernel.host_readiness().enrolled(), 1);
+
+        assert_eq!(
+            unsafe { libc::write(pipe_write.as_raw_fd(), b"R".as_ptr().cast(), 1) },
+            1
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while kernel.host_readiness().enrolled() != 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(
+            kernel.host_readiness().enrolled(),
+            0,
+            "HostReadinessReactor must fire when stdin pipe becomes readable"
+        );
+        assert_ne!(
+            fixture.owner.host_ready_revision(waiter),
+            Some(armed_rev),
+            "reactor firing must advance member's host-readiness queue revision"
+        );
+
+        // Rerun returns the byte immediately.
+        let mut ready_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        let ready = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut ready_rec, Some(waiter))
+            .unwrap_or_else(|err| panic!("ready stdin read: {err:?}"));
+        assert!(ready.host_ready_wait.is_none());
+        let reply = host_file::reply(&ready_rec).unwrap();
+        assert_eq!((reply.result, reply.output), (1, b"R".as_slice()));
+
+        // Zero-length read returns 0 immediately even on an empty pipe.
+        let mut zero_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 0);
+        let zero = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut zero_rec, Some(waiter))
+            .unwrap_or_else(|err| panic!("zero-length stdin read: {err:?}"));
+        assert!(zero.host_ready_wait.is_none());
+        assert_eq!(host_file::reply(&zero_rec).unwrap().result, 0);
+
+        // EOF (writer closed) returns 0 immediately without waiting.
+        drop(pipe_write);
+        let mut eof_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
+        let eof = fixture
+            .dispatcher
+            .serve_host_root_file(&resources, &mut eof_rec, Some(waiter))
+            .unwrap_or_else(|err| panic!("EOF stdin read: {err:?}"));
+        assert!(eof.host_ready_wait.is_none());
+        let eof_reply = host_file::reply(&eof_rec).unwrap();
+        assert_eq!((eof_reply.result, eof_reply.output), (0, b"".as_slice()));
     }
 }

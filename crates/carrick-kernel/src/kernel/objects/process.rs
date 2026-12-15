@@ -368,6 +368,11 @@ pub struct TaskShared {
     mm: Arc<Mm>,
     sighand: Arc<Sighand>,
     pending_signals: Arc<TaskPendingSignals>,
+    /// The lifecycle page for which host-blocked members have already been
+    /// dispatched their `Closing` terminal wakes (shared across loaded and
+    /// idle exits on every backend, #4118).
+    native_closing_wakes_dispatched:
+        parking_lot::Mutex<Option<crate::kernel::objects::ThreadLifecycleLease>>,
 }
 
 impl TaskShared {
@@ -376,6 +381,7 @@ impl TaskShared {
             mm,
             sighand,
             pending_signals: Arc::new(TaskPendingSignals::new()),
+            native_closing_wakes_dispatched: parking_lot::Mutex::new(None),
         }
     }
 
@@ -407,6 +413,7 @@ impl TaskShared {
             mm,
             sighand,
             pending_signals: Arc::new(parent.pending_signals.for_fork()),
+            native_closing_wakes_dispatched: parking_lot::Mutex::new(None),
         })
     }
 
@@ -440,7 +447,26 @@ impl TaskShared {
                 &caller.sighand,
             )),
             pending_signals: Arc::clone(&caller.pending_signals),
+            native_closing_wakes_dispatched: parking_lot::Mutex::new(None),
         })
+    }
+
+    /// Claim the single host-side `Closing` cancellation wake pass for `page`.
+    /// Returns `true` once per lifecycle page address; subsequent callers on
+    /// loaded or idle exits across any executor observe `false`.
+    pub fn claim_native_closing_wakes(
+        &self,
+        page: &crate::kernel::objects::ThreadLifecycleLease,
+    ) -> bool {
+        let mut dispatched = self.native_closing_wakes_dispatched.lock();
+        if dispatched
+            .as_ref()
+            .is_some_and(|owned| owned.page_address() == page.page_address())
+        {
+            return false;
+        }
+        *dispatched = Some(page.clone());
+        true
     }
 
     pub fn mm(&self) -> Arc<Mm> {
