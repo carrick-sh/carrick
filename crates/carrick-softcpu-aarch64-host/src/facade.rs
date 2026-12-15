@@ -575,7 +575,38 @@ impl WindowBacking {
 struct WindowHost {
     default_perms: MemPerms,
     shared: bool,
+    access: HostAccess,
     _backing: WindowBacking,
+}
+
+/// What the host may do with one window's bytes, which decides what the fork
+/// frame venue answers for it (#4110 review): the venue names only bytes a
+/// fork stock can read and write.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HostAccess {
+    /// Host-readable and writable bytes this carrier owns: an anonymous
+    /// window, a private file view, or a shared file alias mapped
+    /// `PROT_READ | PROT_WRITE`. The only windows `frame_host` answers.
+    ReadWrite,
+    /// Retained ABI storage mapped into the EL1 dynamic metadata aperture
+    /// (`map_retained_metadata`), read-write. The only windows
+    /// `retained_metadata` answers.
+    RetainedMetadata,
+    /// Bytes the venue never answers: a shared file alias mapped without
+    /// read or write, or external memory another owner maps and frees.
+    Opaque,
+}
+
+impl HostAccess {
+    /// A shared file alias's access from its host protection.
+    fn of_shared_alias(host_prot: libc::c_int) -> Self {
+        let rw = libc::PROT_READ | libc::PROT_WRITE;
+        if host_prot & rw == rw {
+            Self::ReadWrite
+        } else {
+            Self::Opaque
+        }
+    }
 }
 
 // SAFETY: `WindowHost` owns an isolated `mmap` or caller-pinned shared window
@@ -590,6 +621,7 @@ struct Stage2Window {
     host: NonNull<u8>,
     default_perms: MemPerms,
     shared: bool,
+    access: HostAccess,
 }
 
 /// The soft carrier's one answer to a broken invariant of its records: a
@@ -941,7 +973,7 @@ impl SoftStage2 {
         // SAFETY: the aperture record made below keeps `backing`, and with it
         // the range, until `retire_retained_metadata` unmaps this exact window
         // or the carrier drops.
-        unsafe { self.map_external_stage2(gpa, host, len, rw, true) }
+        unsafe { self.map_external_window(gpa, host, len, rw, true, HostAccess::RetainedMetadata) }
             .map_err(|_| MetadataResolutionError::Busy)?;
         let id = match aperture.record(extent, host, backing) {
             Ok(id) => id,
@@ -988,6 +1020,7 @@ impl SoftStage2 {
             host: NonNull::new(view.host_addr as *mut u8)?,
             default_perms: view.host.default_perms,
             shared: view.host.shared,
+            access: view.host.access,
         };
         if len == 0 {
             (gpa <= window.end).then_some(window)
@@ -1135,6 +1168,7 @@ impl SoftStage2 {
             WindowHost {
                 default_perms: perms,
                 shared,
+                access: HostAccess::ReadWrite,
                 _backing: backing,
             },
         )?;
@@ -1201,11 +1235,22 @@ impl SoftStage2 {
 
 // SAFETY: an installed window's `WindowHost` keeps its host backing mapped
 // over exactly the window's GPA range until the window is unmapped or the
-// carrier drops. `frame_host` answers only a span one installed window
-// covers; `retained_metadata` answers only a whole window inside the EL1
-// dynamic metadata aperture, which EL1 maps identity (kernel VA = GPA).
+// carrier drops. `frame_host` answers only a non-empty span one installed
+// `HostAccess::ReadWrite` window covers (bytes this carrier owns, host
+// readable and writable); `retained_metadata` answers only a whole
+// `HostAccess::RetainedMetadata` window inside the EL1 dynamic metadata
+// aperture, which EL1 maps identity (kernel VA = GPA). Opaque windows (a
+// shared alias without read and write, or external memory another owner
+// frees) are never answered.
 unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for SoftStage2 {
     fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<NonNull<u8>> {
+        if len == 0 {
+            return None;
+        }
+        let window = self.window_for_range(frame.raw(), len)?;
+        if window.access != HostAccess::ReadWrite {
+            return None;
+        }
         NonNull::new(self.host_ptr(frame.raw(), len)?)
     }
 
@@ -1214,7 +1259,13 @@ unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for SoftStage2 
         address: carrick_guest_arch::KernelVa,
         len: usize,
     ) -> Option<(NonNull<u8>, u64, usize)> {
+        if len == 0 {
+            return None;
+        }
         let window = self.window_for_range(address.raw(), len)?;
+        if window.access != HostAccess::RetainedMetadata {
+            return None;
+        }
         let span = usize::try_from(window.end.checked_sub(window.start)?).ok()?;
         carrick_aarch64::carrier_custody::el1_dynamic_metadata_holds(window.start, span)
             .then_some((window.host, window.start, span))
@@ -1320,12 +1371,17 @@ impl SoftStage2 {
         let base = NonNull::new(raw.cast::<u8>())
             .ok_or_else(|| TrapError::Hypervisor("file mmap returned null".to_owned()))?;
         let backing = WindowBacking::from_owned_mmap(base, mapped_len);
+        let access = match sharing {
+            HostAliasSharing::Shared => HostAccess::of_shared_alias(host_prot),
+            HostAliasSharing::Private => HostAccess::ReadWrite,
+        };
         self.install_window(
             extent,
             base,
             WindowHost {
                 default_perms: perms,
                 shared,
+                access,
                 _backing: backing,
             },
         )?;
@@ -1346,6 +1402,26 @@ impl SoftStage2 {
         perms: MemPerms,
         shared: bool,
     ) -> Result<(), TrapError> {
+        // SAFETY: the caller's contract is this function's.
+        unsafe { self.map_external_window(gpa, host, len, perms, shared, HostAccess::Opaque) }
+    }
+
+    /// [`Self::map_external_stage2`] with the window's host access.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Self::map_external_stage2`]; and for
+    /// [`HostAccess::RetainedMetadata`], `host` is readable and writable
+    /// retained ABI storage.
+    unsafe fn map_external_window(
+        &mut self,
+        gpa: u64,
+        host: NonNull<u8>,
+        len: u64,
+        perms: MemPerms,
+        shared: bool,
+        access: HostAccess,
+    ) -> Result<(), TrapError> {
         let guest_len = self
             .geometry
             .align_up_guest(len)
@@ -1363,6 +1439,7 @@ impl SoftStage2 {
             WindowHost {
                 default_perms: perms,
                 shared,
+                access,
                 _backing: WindowBacking::External,
             },
         )?;
@@ -1513,6 +1590,7 @@ impl SoftStage2 {
             let (old_ptr, old_host) = self.take_window(extent)?;
             let default_perms = old_host.default_perms;
             let shared = old_host.shared;
+            let access = old_host.access;
             let SplitBacking { left, right } = old_host._backing.split_and_drop(
                 old_ptr,
                 guest_len,
@@ -1533,6 +1611,7 @@ impl SoftStage2 {
                         WindowHost {
                             default_perms,
                             shared,
+                            access,
                             _backing: left_backing,
                         },
                     )
@@ -1556,6 +1635,7 @@ impl SoftStage2 {
                         WindowHost {
                             default_perms,
                             shared,
+                            access,
                             _backing: right_backing,
                         },
                     )
@@ -5172,7 +5252,9 @@ mod tests {
         ];
         stage2.write_gpa_bytes(gpa + 0x1fff, &[0x81]).unwrap();
         stage2.write_gpa_bytes(gpa + 0x2fff, &[0x18]).unwrap();
-        assert!(!tables_clean(&stage2, &tables));
+        // SAFETY (every hygiene call below): read-write test frames in a
+        // window this stage 2 owns, which nothing else touches.
+        assert!(!unsafe { tables_clean(&stage2, &tables) });
         let unmapped = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(gpa + len)).unwrap();
         // SAFETY: test frames nothing else uses.
         assert!(!unsafe { clear_tables(&stage2, &[tables[0], unmapped]) });
@@ -5181,7 +5263,153 @@ mod tests {
         assert_eq!(byte, [0x81], "a frame was cleared beside an unmapped one");
         // SAFETY: as above.
         assert!(unsafe { clear_tables(&stage2, &tables) });
-        assert!(tables_clean(&stage2, &tables));
+        assert!(unsafe { tables_clean(&stage2, &tables) });
+        assert_eq!(
+            stage2.frame_host(FrameGpa::new(gpa + len), 0),
+            None,
+            "an empty span one past the window was answered"
+        );
+    }
+
+    /// Host memory for an external window, unmapped when dropped.
+    #[derive(Debug)]
+    struct TestHostPages {
+        base: NonNull<u8>,
+        len: usize,
+    }
+
+    impl TestHostPages {
+        fn new(len: usize) -> Self {
+            // SAFETY: a fresh private anonymous mapping.
+            let raw = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(raw, libc::MAP_FAILED);
+            Self {
+                base: NonNull::new(raw.cast()).unwrap(),
+                len,
+            }
+        }
+    }
+
+    // SAFETY: the mapping is owned by this value alone and only handed out
+    // as a raw base.
+    unsafe impl Send for TestHostPages {}
+    // SAFETY: as above; the value holds no interior state.
+    unsafe impl Sync for TestHostPages {}
+
+    impl Drop for TestHostPages {
+        fn drop(&mut self) {
+            // SAFETY: the mapping `new` made, unmapped once.
+            unsafe { libc::munmap(self.base.as_ptr().cast(), self.len) };
+        }
+    }
+
+    // SAFETY: a private anonymous mapping of `len` bytes, live until drop.
+    unsafe impl RetainedMetadataBacking for TestHostPages {
+        fn host_base(&self) -> carrick_guest_mem::HostVa {
+            carrick_guest_mem::HostVa::new(self.base.as_ptr() as usize)
+        }
+        fn mapped_len(&self) -> usize {
+            self.len
+        }
+    }
+
+    /// Review of #4111 (P0-1): the venue answers only bytes a fork stock can
+    /// read and write. A shared file alias mapped without read and write, an
+    /// external window another owner frees, or an ordinary window in the
+    /// aperture is never answered.
+    #[test]
+    fn soft_frame_venue_never_answers_a_window_the_stock_cannot_read_and_write() {
+        use carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE;
+        use carrick_guest_arch::KernelVa;
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+        use std::os::fd::AsRawFd;
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let file = tempfile::tempfile().expect("a backing file");
+        let len = 4 * GUEST_PAGE_BYTES;
+        file.set_len(len).expect("size the backing file");
+        let alias = |host_prot| FileAliasSpec {
+            raw_fd: file.as_raw_fd(),
+            offset: 0,
+            host_prot,
+            sharing: HostAliasSharing::Shared,
+            perms: rw_perms(),
+        };
+        let pool = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let rows = [
+            (pool, libc::PROT_READ | libc::PROT_WRITE, true),
+            (pool + 0x10_0000, libc::PROT_READ, false),
+            (pool + 0x20_0000, libc::PROT_NONE, false),
+            (pool + 0x30_0000, libc::PROT_WRITE, false),
+        ];
+        for (gpa, host_prot, answered) in rows {
+            stage2
+                .map_file_alias(gpa, len, alias(host_prot))
+                .expect("map a shared file alias");
+            assert_eq!(
+                stage2
+                    .frame_host(FrameGpa::new(gpa + 0x1000), 4096)
+                    .is_some(),
+                answered,
+                "a shared alias mapped {host_prot:#x} was answered: {}",
+                !answered
+            );
+        }
+
+        // Inside the aperture: neither a read-only alias nor an ordinary
+        // owned window is retained metadata.
+        let read_only = EL1_DYNAMIC_METADATA_BASE + 0x40_0000;
+        stage2
+            .map_file_alias(read_only, len, alias(libc::PROT_READ))
+            .expect("map a read-only alias in the aperture");
+        assert_eq!(stage2.retained_metadata(KernelVa::new(read_only), 64), None);
+        let owned = EL1_DYNAMIC_METADATA_BASE + 0x50_0000;
+        stage2
+            .map_owned_anonymous(owned, len, rw_perms(), false)
+            .expect("map an owned window in the aperture");
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(owned), 64),
+            None,
+            "an ordinary window in the aperture was taken for retained metadata"
+        );
+
+        // External memory another owner frees is never a table frame.
+        let pages = TestHostPages::new(len as usize);
+        let external = pool + 0x40_0000;
+        // SAFETY: `pages` outlives the window, which is unmapped below.
+        unsafe { stage2.map_external_stage2(external, pages.base, len, rw_perms(), true) }
+            .expect("map an external window");
+        assert_eq!(stage2.frame_host(FrameGpa::new(external), 4096), None);
+        stage2.unmap_stage2(external, len).unwrap();
+        drop(pages);
+
+        // Retained ABI storage mapped through the production path is.
+        let aperture = SoftAperture::new().expect("an aperture");
+        let storage = Arc::new(TestHostPages::new(len as usize));
+        let host = storage.base;
+        let extent = stage2
+            .map_retained_metadata(&aperture, storage)
+            .expect("map retained metadata");
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(extent.base() + 0x80), 64),
+            Some((host, extent.base(), len as usize))
+        );
+        assert_eq!(
+            stage2.retained_metadata(KernelVa::new(extent.base() + len), 0),
+            None,
+            "an empty span one past the extent was answered"
+        );
+        stage2
+            .retire_retained_metadata(&aperture, extent)
+            .expect("retire the retained metadata");
     }
 
     #[test]
@@ -5194,14 +5422,34 @@ mod tests {
         let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
         let life = ForkLifecycleLoan::ARM_DEFAULT;
         let len = 16 * GUEST_PAGE_BYTES;
-        let host = stage2
-            .map_owned_anonymous(life.page.raw(), len, rw_perms(), false)
-            .expect("map a lifecycle window");
+        // Retained storage at the loan's page and at each bound row, mapped
+        // as `map_retained_metadata` maps it, at a chosen GPA.
+        let storage = [
+            TestHostPages::new(len as usize),
+            TestHostPages::new(0x10000),
+            TestHostPages::new(0x10000),
+        ];
+        let host = storage[0].base;
+        // SAFETY: `storage` outlives `stage2`, which is dropped first below.
+        unsafe {
+            stage2.map_external_window(
+                life.page.raw(),
+                host,
+                len,
+                rw_perms(),
+                true,
+                HostAccess::RetainedMetadata,
+            )
+        }
+        .expect("map a lifecycle window");
         assert_eq!(
             stage2.retained_metadata(KernelVa::new(life.page.raw() + 0x80), 64),
             Some((host, life.page.raw(), len as usize))
         );
-        let window = lifecycle_window(&stage2, life).expect("the loan's record is retained");
+        // SAFETY: the window's storage is read-write, outlives every use of
+        // the window, and nothing else touches it.
+        let window =
+            unsafe { lifecycle_window(&stage2, life) }.expect("the loan's record is retained");
         stage2
             .write_gpa_bytes(life.page.raw() + 0x28, &[0x5e])
             .unwrap();
@@ -5211,23 +5459,43 @@ mod tests {
 
         // A window straddling the aperture's end, and one below it.
         let straddle = EL1_DYNAMIC_METADATA_BASE + EL1_DYNAMIC_METADATA_SIZE - 0x8000;
-        stage2
-            .map_owned_anonymous(straddle, 0x10000, rw_perms(), false)
-            .expect("map a straddling window");
+        // SAFETY: as above.
+        unsafe {
+            stage2.map_external_window(
+                straddle,
+                storage[1].base,
+                0x10000,
+                rw_perms(),
+                true,
+                HostAccess::RetainedMetadata,
+            )
+        }
+        .expect("map a straddling window");
         assert_eq!(
             stage2.retained_metadata(KernelVa::new(straddle), 64),
             None,
             "a window straddling the aperture's end was answered"
         );
         let below = EL1_DYNAMIC_METADATA_BASE - 0x10_0000;
-        stage2
-            .map_owned_anonymous(below, 0x10000, rw_perms(), false)
-            .expect("map a window below the aperture");
+        // SAFETY: as above.
+        unsafe {
+            stage2.map_external_window(
+                below,
+                storage[2].base,
+                0x10000,
+                rw_perms(),
+                true,
+                HostAccess::RetainedMetadata,
+            )
+        }
+        .expect("map a window below the aperture");
         assert_eq!(
             stage2.retained_metadata(KernelVa::new(below), 64),
             None,
             "a window below the aperture was answered"
         );
+        drop(stage2);
+        drop(storage);
     }
 
     fn stage2_with_granule(host_backing_granule: u64) -> SoftStage2 {

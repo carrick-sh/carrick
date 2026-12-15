@@ -4975,3 +4975,117 @@ fn native_fork_stock_install_installs_nothing_when_the_carrier_cannot_back_it() 
     assert_eq!(owner.table_stock().len(), 2);
     assert_eq!(std::sync::Arc::strong_count(&live), 3);
 }
+
+/// Review of #4111 (P0-2): every malformed install is refused with nothing
+/// backed or installed, and the stock owner's own refusal surfaces as
+/// `Stock`.
+#[test]
+fn native_fork_stock_install_refuses_a_malformed_arena_or_extent_and_installs_nothing() {
+    let inventory: std::sync::Arc<dyn crate::PhysicalFrameInventory> =
+        std::sync::Arc::new(DummyInventory);
+    let resources = |arenas: Vec<RootGpa>| NativeForkStockResources {
+        tables: std::sync::Arc::new(TestTableReservation(arenas)),
+        inventory: std::sync::Arc::clone(&inventory),
+    };
+    let metadata = carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE;
+    let lifecycle_base = metadata + 0x10_0000;
+    let whole = || Ok::<_, &str>((lifecycle_base, LIFECYCLE_SLOT_STRIDE));
+    let arena = 0x9a_0000_0000;
+    let top = page(u64::MAX & !0xfff);
+    let live = std::sync::Arc::new(());
+    let backed = RefCell::new(0);
+    let back = |_: RootGpa| -> Result<std::sync::Arc<()>, &'static str> {
+        *backed.borrow_mut() += 1;
+        Ok(std::sync::Arc::clone(&live))
+    };
+
+    // (arena bytes, arenas, lifecycle extent): each malformed.
+    let cases: [(usize, Vec<RootGpa>, (u64, u64)); 5] = [
+        (
+            4096 + 1,
+            vec![page(arena)],
+            (lifecycle_base, LIFECYCLE_SLOT_STRIDE),
+        ),
+        (
+            0,
+            vec![page(arena)],
+            (lifecycle_base, LIFECYCLE_SLOT_STRIDE),
+        ),
+        (
+            2 * 4096,
+            vec![page(arena), top],
+            (lifecycle_base, LIFECYCLE_SLOT_STRIDE),
+        ),
+        (
+            4096,
+            vec![page(arena)],
+            (lifecycle_base, LIFECYCLE_SLOT_STRIDE - 1),
+        ),
+        (4096, vec![page(arena)], (0xdead_beef, 0)),
+    ];
+    for (arena_bytes, arenas, extent) in cases {
+        let mut owner = ForkStock::<UntaggedRoots>::new(CARRIER, None, UntaggedRoots);
+        let mut installed = None;
+        let before = *backed.borrow();
+        assert_eq!(
+            install_native_fork_stock(
+                &mut owner,
+                &mut installed,
+                resources(arenas.clone()),
+                arena_bytes,
+                back,
+                || Ok(extent),
+                metadata,
+            ),
+            Err(NativeForkInstallError::Malformed),
+            "{arena_bytes:#x} bytes over {arenas:?} with extent {extent:x?} installed"
+        );
+        assert!(installed.is_none());
+        assert!(owner.table_stock().is_empty());
+        assert!(owner.lifecycle_stock().is_empty());
+        if extent.1 >= LIFECYCLE_SLOT_STRIDE {
+            assert_eq!(*backed.borrow(), before, "a malformed arena was backed");
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&live),
+            1,
+            "a backing outlived the refusal"
+        );
+    }
+
+    // Two arenas naming the same pages: the stock owner refuses them, and
+    // nothing is installed.
+    let mut owner = ForkStock::<UntaggedRoots>::new(CARRIER, None, UntaggedRoots);
+    let mut installed = None;
+    assert_eq!(
+        install_native_fork_stock(
+            &mut owner,
+            &mut installed,
+            resources(vec![page(arena), page(arena)]),
+            4096,
+            back,
+            whole,
+            metadata,
+        ),
+        Err(NativeForkInstallError::Stock(
+            ForkStockServiceError::InvalidRecord
+        ))
+    );
+    assert!(installed.is_none());
+    assert!(owner.table_stock().is_empty());
+    assert_eq!(std::sync::Arc::strong_count(&live), 1);
+
+    // The same owner then takes a well-formed install.
+    install_native_fork_stock(
+        &mut owner,
+        &mut installed,
+        resources(vec![page(arena)]),
+        4096,
+        back,
+        whole,
+        metadata,
+    )
+    .expect("a well-formed install after the refusals");
+    assert_eq!(owner.table_stock().len(), 1);
+    assert_eq!(owner.lifecycle_stock().len(), 1);
+}
