@@ -306,7 +306,7 @@ mod macos_helper_stubs {
             target_arch = "aarch64"
         ))]
         let image = {
-            type KvmArch = <carrick_vmm_kvm::KvmTrapEngine as carrick_hal::ThreadedEngine>::Arch;
+            type KvmArch = <carrick_vmm_kvm::KvmAarch64Engine as carrick_hal::ThreadedEngine>::Arch;
             let linux_page_size = dispatcher.linux_page_size();
             match super::with_vmm_vdso_for_dispatcher::<KvmArch>(
                 raw,

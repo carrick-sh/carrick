@@ -415,7 +415,7 @@ impl GuestRamKvmExt for GuestRam {
         use carrick_hal::GuestArch as _;
         ram.write_gpa(
             LINUX_EL0_TRAMPOLINE_BASE,
-            &<crate::trap_engine::KvmTrapEngine as carrick_hal::ThreadedEngine>::Arch::entry_trampoline_bytes(),
+            &<crate::kvm_aarch64_engine::KvmAarch64Engine as carrick_hal::ThreadedEngine>::Arch::entry_trampoline_bytes(),
         )?;
         let image_carries_stage1 = image
             .regions()
@@ -582,7 +582,7 @@ pub(crate) fn program_sysregs(vcpu: &mut KvmVcpu, image: &AddressSpace) -> Resul
     // edit point). Free function, so name the engine explicitly.
     use carrick_hal::GuestArch as _;
     let boot =
-        <crate::trap_engine::KvmTrapEngine as carrick_hal::ThreadedEngine>::Arch::bootstrap_sysregs(
+        <crate::kvm_aarch64_engine::KvmAarch64Engine as carrick_hal::ThreadedEngine>::Arch::bootstrap_sysregs(
         );
     vcpu.set_sys_reg(SysReg::Mair, boot.mair_el1)?;
     // TCR_EL1: identical bootstrap value to the HVF path. T0SZ=
