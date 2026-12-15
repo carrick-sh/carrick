@@ -1403,7 +1403,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
         EL1_DYNAMIC_METADATA_BASE, EL1_DYNAMIC_METADATA_SIZE, ForkLifecycleLoan,
     };
     use carrick_guest_arch::KernelVa;
-    use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+    use carrick_hal::fork_stock::frame_venue::{ForkFrameVenue, lifecycle_window};
 
     let life = ForkLifecycleLoan::ARM_DEFAULT;
     let record_base = life.page.raw();
@@ -1419,9 +1419,8 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
             backed_spec(generation, record_base, backing.host(), true),
         )
         .expect("register a dynamic metadata record");
-    let window = ledger
-        .lifecycle_window(life)
-        .expect("a record inside the aperture holds the loan");
+    let window =
+        lifecycle_window(&ledger, life).expect("a record inside the aperture holds the loan");
     assert!(window.is_zero(life));
     // SAFETY: the backing buffer is the record's host span.
     unsafe { (backing.host() as *mut u8).add(0x10).write(0x9c) };
@@ -1429,7 +1428,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
     assert!(window.clear(life));
     assert!(window.is_zero(life));
     assert_eq!(
-        ledger.retained_dynamic_metadata(life.page, 64),
+        ledger.retained_metadata(life.page, 64),
         Some((
             core::ptr::NonNull::new(backing.host() as *mut u8).unwrap(),
             record_base,
@@ -1444,7 +1443,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
         controls: life.controls,
     };
     assert!(
-        ledger.lifecycle_window(skewed).is_none(),
+        lifecycle_window(&ledger, skewed).is_none(),
         "a malformed loan was answered"
     );
 
@@ -1459,7 +1458,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
         )
         .expect("register a straddling record");
     assert_eq!(
-        straddling.retained_dynamic_metadata(KernelVa::new(straddle), 64),
+        straddling.retained_metadata(KernelVa::new(straddle), 64),
         None,
         "a record straddling the aperture's end was answered"
     );
@@ -1474,7 +1473,7 @@ fn ledger_lifecycle_window_is_a_whole_record_inside_the_dynamic_metadata_apertur
     )
     .expect("register a record below the aperture");
     assert_eq!(
-        low.retained_dynamic_metadata(KernelVa::new(below), 64),
+        low.retained_metadata(KernelVa::new(below), 64),
         None,
         "a record below the aperture was answered"
     );

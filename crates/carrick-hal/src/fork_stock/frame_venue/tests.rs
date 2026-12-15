@@ -8,7 +8,10 @@ use super::*;
 use core::cell::UnsafeCell;
 
 const BASE: u64 = 0x8_0000_0000;
-const FRAMES: usize = 3;
+/// The kernel VA of the buffer as retained metadata: a lifecycle loan's page
+/// and controls fit in it at the ARM default offsets.
+const META: u64 = carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + 0x4000;
+const FRAMES: usize = 4;
 const BYTES: usize = FRAMES * TABLE_FRAME_BYTES;
 
 #[repr(C, align(4096))]
@@ -19,6 +22,8 @@ struct Frames(UnsafeCell<[u8; BYTES]>);
 struct BufferVenue {
     frames: Box<Frames>,
     holes: Vec<u64>,
+    /// Whether the buffer also answers as retained metadata at `META`.
+    metadata: bool,
 }
 
 impl BufferVenue {
@@ -26,6 +31,7 @@ impl BufferVenue {
         Self {
             frames: Box::new(Frames(UnsafeCell::new([0; BYTES]))),
             holes: Vec::new(),
+            metadata: true,
         }
     }
     fn base(&self) -> *mut u8 {
@@ -65,8 +71,17 @@ unsafe impl ForkFrameVenue for BufferVenue {
         }
         NonNull::new(self.base().wrapping_add(offset))
     }
-    fn lifecycle_window(&self, _: ForkLifecycleLoan) -> Option<LifecycleWindow> {
-        None
+    fn retained_metadata(
+        &self,
+        address: KernelVa,
+        len: usize,
+    ) -> Option<(NonNull<u8>, u64, usize)> {
+        // The whole buffer is one retained metadata mapping at `META`.
+        let offset = address.raw().checked_sub(META)?;
+        if !self.metadata || offset.checked_add(len as u64)? > BYTES as u64 {
+            return None;
+        }
+        Some((NonNull::new(self.base())?, META, BYTES))
     }
 }
 
@@ -138,5 +153,44 @@ fn physical_ptr_answers_only_a_complete_aligned_object() {
     assert_eq!(
         physical_ptr::<u64>(&venue, FrameGpa::new(BASE - 8)),
         Err(ForkStockServiceError::MemoryAccessFailed)
+    );
+}
+
+#[test]
+fn lifecycle_window_answers_only_a_well_formed_loan_inside_retained_metadata() {
+    let mut venue = BufferVenue::new();
+    let life = ForkLifecycleLoan::ARM_DEFAULT;
+    assert_eq!(life.page.raw(), META);
+
+    let window = lifecycle_window(&venue, life).expect("a well-formed loan in retained metadata");
+    assert!(window.is_zero(life));
+    // A byte of the loan's page, then a byte of its first control slot.
+    venue.set(0, 0x18, 0x6d);
+    assert!(!window.is_zero(life));
+    assert!(window.clear(life));
+    let controls = usize::try_from(life.controls.raw() - META).unwrap();
+    venue.set(
+        controls / TABLE_FRAME_BYTES,
+        controls % TABLE_FRAME_BYTES,
+        0xd6,
+    );
+    assert!(!window.is_zero(life));
+    assert!(window.clear(life));
+    assert!(window.is_zero(life));
+
+    // A loan whose page is not 16 KiB aligned, though the mapping covers it.
+    let skewed = ForkLifecycleLoan {
+        page: KernelVa::new(life.page.raw() + 0x1000),
+        controls: life.controls,
+    };
+    assert!(
+        lifecycle_window(&venue, skewed).is_none(),
+        "a malformed loan was answered"
+    );
+
+    venue.metadata = false;
+    assert!(
+        lifecycle_window(&venue, life).is_none(),
+        "a loan outside retained metadata was answered"
     );
 }

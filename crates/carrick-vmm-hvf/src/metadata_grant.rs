@@ -1641,9 +1641,12 @@ fn retain_fork_custody_rows(
         return Err(ForkStockRefusal::Invalid);
     }
     let rows = if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
-        let (host, base, _) = custody
-            .ledger()
-            .retained_dynamic_metadata(address, bytes)
+        let (host, base, _) =
+            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
+                custody.ledger(),
+                address,
+                bytes,
+            )
             .ok_or(ForkStockRefusal::Invalid)?;
         let offset =
             usize::try_from(address.raw() - base).map_err(|_| ForkStockRefusal::Invalid)?;
@@ -1765,11 +1768,8 @@ fn reclaim_fork_stock(
             unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages) }
         },
         |life| {
-            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
-                custody.ledger(),
-                life,
-            )
-            .is_some_and(|window| window.clear(life))
+            carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                .is_some_and(|window| window.clear(life))
         },
         |absence| {
             carrick_hal::fork_stock::release_unpublished_child_mm(
@@ -1927,10 +1927,7 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             return Ok(ForkStockReply::DENIED);
         }
         let result = stock.loan(&mut ledger, execution, exchange, |life| {
-            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
-                custody.ledger(),
-                life,
-            )
+            carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
         });
         if let Err(refusal) = result {
             report_stock_refusal(
@@ -1958,7 +1955,6 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
     ) -> Result<ForkStockReply, TrapError> {
-        use crate::fork_stock::ForkStockHostCustody;
         let custody = self.custody;
         let region = self.region;
         let Some(settlement) = self.stopped.settlement() else {
@@ -2046,7 +2042,6 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         execution: carrick_hal::fork_stock::GrantExecution,
         kind: carrick_hal::fork_stock::crossing::SettlementKind,
     ) -> Result<ForkStockReply, TrapError> {
-        use crate::fork_stock::ForkStockHostCustody;
         use carrick_hal::fork_stock::crossing::ForkStockRoute;
         let custody = self.custody;
         if self.tag()?.and_then(ForkStockRoute::decode) != Some(ForkStockRoute::Settle(kind)) {
@@ -2072,11 +2067,8 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             },
             |pages| carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages),
             |life| {
-                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
-                    custody.ledger(),
-                    life,
-                )
-                .is_some_and(|window| window.clear(life))
+                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                    .is_some_and(|window| window.clear(life))
             },
         ) {
             Ok(()) => {
@@ -2164,10 +2156,7 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         }
         self.stock
             .lend_lifecycle(execution, borrower, |life| {
-                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
-                    custody.ledger(),
-                    life,
-                )
+                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
             })
             .inspect_err(|refusal| {
                 report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
@@ -2184,11 +2173,8 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         self.stock
             .owner
             .return_lent_lifecycle_named(raw, execution, borrower, |life| {
-                carrick_hal::fork_stock::frame_venue::ForkFrameVenue::lifecycle_window(
-                    custody.ledger(),
-                    life,
-                )
-                .is_some_and(|window| window.clear(life))
+                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
+                    .is_some_and(|window| window.clear(life))
             })
     }
 }

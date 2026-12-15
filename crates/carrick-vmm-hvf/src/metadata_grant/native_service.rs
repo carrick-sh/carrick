@@ -1760,9 +1760,12 @@ fn retain_exec_payload(
     }
 
     let address = carrick_guest_arch::KernelVa::new(address);
-    let (_, base, extent_len) = custody
-        .ledger()
-        .retained_dynamic_metadata(address, len)
+    let (_, base, extent_len) =
+        carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
+            custody.ledger(),
+            address,
+            len,
+        )
         .ok_or_else(|| stale())?;
     let generation = custody.live_generation().ok_or_else(|| stale())?;
     let pin = {
@@ -2079,10 +2082,12 @@ pub(super) fn retain_ring_record<T>(
             None,
         ));
     }
-    let (_, base, len) = custody
-        .ledger()
-        .retained_dynamic_metadata(address, size)
-        .ok_or(RingRecordMiss::Absent)?;
+    let (_, base, len) = carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
+        custody.ledger(),
+        address,
+        size,
+    )
+    .ok_or(RingRecordMiss::Absent)?;
     let offset = usize::try_from(
         address
             .raw()
@@ -2553,10 +2558,12 @@ mod intake_tests {
         );
         assert!(address.raw() >= carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE);
         assert!(
-            custody
-                .ledger()
-                .retained_dynamic_metadata(address, core::mem::size_of::<ThreadControlSlot>())
-                .is_none(),
+            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
+                custody.ledger(),
+                address,
+                core::mem::size_of::<ThreadControlSlot>()
+            )
+            .is_none(),
             "a bootstrap-arena control is in no granted extent: the old intake's miss"
         );
         // SAFETY: this fixture retains the aligned entire region.
