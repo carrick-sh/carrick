@@ -960,8 +960,8 @@ fn zone_seat_idle_service_is_finished_by_the_pool_with_the_schedulers_kernel() {
 /// #4123 (P1 of #4114): a root exit that crosses on the idle zone seat is
 /// the ring's verdict, and the carrier lane applies it as the run's terminal.
 /// No host thread owns it: each crossing below names an exiting member, in
-/// turn, that is a ring-owned birth beside a parked host leader (no host
-/// thread), the host leader itself, and a member of a process with no host
+/// turn, that is the host leader itself, a ring-owned birth beside the parked
+/// host leader (no host thread), and a member of a process with no host
 /// member left. Every one publishes the ring's exact status once, keeps the
 /// executor serving, settles the slot, and wakes and owes nothing to a host
 /// thread, the parked leader and a vfork child sharing the MM included. On
@@ -1007,15 +1007,17 @@ fn zone_seat_idle_root_exit_publishes_the_ring_verdict_without_a_host_owner() {
         thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(MEMBER_SERIAL + 1),
     };
     let crossings = [
-        (
-            ring_member,
-            root.shared().mm().id().address_space(),
-            carrick_sched_core::process::TerminationStatus::exited(61),
-        ),
+        // The leader's own crossing first: a lane that also handed it to the
+        // pool would wake the leader and owe it the terminal.
         (
             exit_binding(&root),
             root.shared().mm().id().address_space(),
             carrick_sched_core::process::TerminationStatus::signaled(11, true),
+        ),
+        (
+            ring_member,
+            root.shared().mm().id().address_space(),
+            carrick_sched_core::process::TerminationStatus::exited(61),
         ),
         (
             hostless,
