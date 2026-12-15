@@ -1,0 +1,4 @@
+test = "carrick_kernel::kernel::operations::exit::tests::thread_exit_participants_require_an_exact_survivor"
+reason = "#4124 (P2 of #4114): deleted with the code it covered. Task::thread_exit_participants and ThreadExitParticipants were the host graph's own last-thread count, a second authority beside the lifecycle page's membership floor; a ring birth on a ring-stocked page never folds into the host graph, so that count refused a host leader's non-last exit and the run ended with the leader's code. The page now decides finality alone; the replacement witnesses both arms through Kernel::exit_thread."
+replaced_by = "carrick_kernel::kernel::thread_ledger::tests::host_leader_exit_beside_a_ring_birth_is_nonfinal"
+pr = 4134
