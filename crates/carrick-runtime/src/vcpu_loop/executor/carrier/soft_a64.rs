@@ -1649,46 +1649,35 @@ impl SoftA64ExitService {
         }
     }
 
+    /// Tally a plain zone wait this seat resumes, for the stall report
+    /// (#4099): by the value its ending applies (`None`: a `Resumed`
+    /// handback, whose record context is taken as already complete), with
+    /// the last unvalued resume's record and its saved pc, x8 and x0.
+    fn tally_zone_wait_resume(
+        &self,
+        record: carrick_el1_abi::RecordRef,
+        value: Option<i64>,
+        resumed: &carrick_hal::threaded::Aarch64TaskCpuStateV1,
+    ) -> Result<(), TrapError> {
+        self.report(|tally| match value {
+            Some(value) => *tally.zone_wait_resumes.entry(value).or_default() += 1,
+            None => {
+                tally.zone_wait_resumes_unvalued += 1;
+                tally.last_unvalued_resume = Some([
+                    u64::from(record.id.raw()),
+                    resumed.pc,
+                    resumed.gprs[8],
+                    resumed.gprs[0],
+                ]);
+            }
+        })
+    }
+
     /// A zone-parked thread holds the seat again after its record came
     /// back to the host: its EL0 registers are the record's, over the image
     /// the binding kept, and the wait's ending is its return value (or, for
     /// IPC custody, the shared [`crate::vcpu_loop::zone::resume_ipc_operation`]
     /// + [`crate::vcpu_loop::zone::drive_ipc_route`] path used by HVF).
-    /// Tally a plain zone wait this seat resumes, by its record's handback,
-    /// for the stall report (#4099): a `Resumed` handback applies no value,
-    /// so its saved pc, x8 and x0 are kept too.
-    fn tally_zone_wait_resume(
-        &self,
-        zone: &carrick_el1_abi::ZoneTables,
-        record: carrick_el1_abi::RecordRef,
-    ) -> Result<(), TrapError> {
-        let Some(parked) = zone.live(record) else {
-            return Ok(());
-        };
-        if parked.holds_custody() {
-            return Ok(());
-        }
-        let Some(handback) = parked.handback() else {
-            return Ok(());
-        };
-        // SAFETY: `zone.live(record)` authenticated this executor's host
-        // ownership of the record; this read-only copy of its saved
-        // registers races no other owner.
-        let ctx = unsafe { parked.ctx_mut() };
-        let words = [
-            u64::from(record.id.raw()),
-            ctx.native.pc,
-            ctx.native.x[8],
-            ctx.native.x[0],
-        ];
-        self.report(|tally| {
-            *tally.zone_wait_resumes.entry(handback as u32).or_default() += 1;
-            if handback == carrick_el1_abi::Handback::Resumed {
-                tally.last_unvalued_resume = Some(words);
-            }
-        })
-    }
-
     fn resume_zone_wait<X: PoolExecutor>(
         &mut self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1709,7 +1698,6 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("a soft A64 zone resume without zone tables".into())
         })?;
-        self.tally_zone_wait_resume(zone, record)?;
         let ending =
             super::aarch64::zone_wait_ending(zone, record, super::aarch64::ZoneWaitResume::Active)
                 .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?;
@@ -1732,6 +1720,7 @@ impl SoftA64ExitService {
                 disposition,
                 at_syscall,
             } => {
+                self.tally_zone_wait_resume(record, value, &resumed)?;
                 // A record saved at `SVC` (`SavedSyscallPc::AtSyscall`) is
                 // re-executing the syscall with its original `x0..x5`
                 // arguments, never taking a wake return value in `x0`.
@@ -3899,13 +3888,13 @@ fn stalled(
     // Never block the report on a stuck executor holding the tally.
     let resumes = match report.tally.try_lock() {
         Ok(tally) => format!(
-            "{:?}, {:#x?}",
-            tally.zone_wait_resumes, tally.last_unvalued_resume
+            "valued {:?}, unvalued {}, last unvalued {:#x?}",
+            tally.zone_wait_resumes, tally.zone_wait_resumes_unvalued, tally.last_unvalued_resume
         ),
         Err(_) => "busy".to_owned(),
     };
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nzone-wait resumes (handback, count), last unvalued (record, pc, x8, x0): {}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nzone-wait resumes (value: count), last unvalued (record, pc, x8, x0): {}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
