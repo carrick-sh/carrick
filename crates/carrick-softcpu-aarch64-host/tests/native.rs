@@ -820,10 +820,12 @@ fn el0_simd_register_offset_pair_and_literal_match_native() {
             0x3dc0_0001, // ldr q1, [x0]
             0xad81_0400, // stp q0, q1, [x0, #32]!
             0xacc1_0c02, // ldp q2, q3, [x0], #32
-            0x9c00_0084, // ldr q4, .+16
+            0x9c00_00c4, // ldr q4, .+24 (16-byte aligned literal at +48)
             0xad02_0d02, // stp q2, q3, [x8, #64]
             0x3d80_1904, // str q4, [x8, #96]
             0xd65f_03c0, // ret
+            0xd503_201f, // nop (align literal pool to 16 bytes)
+            0xd503_201f, // nop
             0x5060_7080,
             0x1020_3040,
             0x5566_7788,
@@ -839,11 +841,13 @@ fn el0_simd_register_offset_pair_and_literal_match_native() {
     let mut memory = Flat::default();
     memory.put(DATA + 16, &input[1].to_le_bytes());
     memory.put(DATA + 32, &[0; 32]);
+    // Flat mode (SCTLR_EL1.M == 0) is Device-nGnRnE (Arm ARM B2.5.2), so a
+    // 16-byte `ldr q` literal target must be 16-byte aligned (`CODE + 32`).
     memory.put(
-        CODE + 28,
+        CODE + 32,
         &0x1122_3344_5566_7788_1020_3040_5060_7080u128.to_le_bytes(),
     );
-    memory.put_words(CODE, &[0x3ce1_7800, 0xad81_0400, 0xacc1_0c02, 0x9c00_0084]);
+    memory.put_words(CODE, &[0x3ce1_7800, 0xad81_0400, 0xacc1_0c02, 0x9c00_00a4]);
     let (report, _) = run_at(&mut cpu, &mut memory);
     assert_eq!(
         report.stop,
