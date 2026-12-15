@@ -1324,7 +1324,6 @@ impl<const SLOTS: usize> Default for SlotMask<SLOTS> {
 }
 
 impl<const SLOTS: usize> SlotMask<SLOTS> {
-    #[must_use]
     pub const fn empty() -> Self {
         Self {
             slots: [false; SLOTS],
