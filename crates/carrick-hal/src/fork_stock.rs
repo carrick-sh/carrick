@@ -1957,21 +1957,35 @@ pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
             Err(NativeForkInstallError::AlreadyInstalled)
         };
     }
-    let mut arenas = Vec::new();
+    // Slice every arena into whole table pages before backing any: a
+    // malformed arena (empty, not a whole number of pages, or running past
+    // the end of the address space) backs nothing.
+    const TABLE_PAGE: usize = 4096;
+    if arena_bytes == 0 || !arena_bytes.is_multiple_of(TABLE_PAGE) {
+        return Err(NativeForkInstallError::Malformed);
+    }
     let mut tables = Vec::new();
     for root in resources.tables.arenas() {
-        arenas.push(back_arena(*root).map_err(NativeForkInstallError::Backend)?);
-        for offset in (0..arena_bytes).step_by(4096) {
+        for offset in (0..arena_bytes).step_by(TABLE_PAGE) {
+            let page = root
+                .address()
+                .raw()
+                .checked_add(offset as u64)
+                .ok_or(NativeForkInstallError::Malformed)?;
             tables.push(
-                RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
-                    root.address().raw() + offset as u64,
-                ))
-                .ok_or(NativeForkInstallError::Malformed)?,
+                RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(page))
+                    .ok_or(NativeForkInstallError::Malformed)?,
             );
         }
     }
+    let mut arenas = Vec::new();
+    for root in resources.tables.arenas() {
+        arenas.push(back_arena(*root).map_err(NativeForkInstallError::Backend)?);
+    }
     let (base, len) = lifecycle_extent().map_err(NativeForkInstallError::Backend)?;
+    // An extent too small for one record holds no well-formed record.
     let lifecycles = lifecycle_slots(metadata_base, base, len / LIFECYCLE_SLOT_STRIDE)
+        .filter(|lifecycles| !lifecycles.is_empty())
         .ok_or(NativeForkInstallError::Malformed)?;
     owner
         .install(tables, TableReserve::EMPTY, lifecycles)
@@ -1985,8 +1999,10 @@ pub fn install_native_fork_stock<T: ChildAddressTags, C, A, E>(
 pub enum NativeForkInstallError<E> {
     /// A different stock is already installed on this carrier.
     AlreadyInstalled,
-    /// An arena page or the lifecycle extent is malformed: an unaligned
-    /// table page, or an extent that holds no well-formed record.
+    /// An arena or the lifecycle extent is malformed, and nothing was
+    /// installed: an arena that is empty, not a whole number of table
+    /// pages, or runs past the address space (refused before any arena is
+    /// backed), or an extent that holds no well-formed record.
     Malformed,
     /// The carrier could not back an arena or map the lifecycle extent.
     Backend(E),
