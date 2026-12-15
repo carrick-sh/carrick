@@ -3177,11 +3177,7 @@ mod tests {
         );
         assert_eq!(zone.queued_on_cpu(1), 0);
 
-        carrier
-            .zone
-            .as_mut()
-            .expect("soft zone")
-            .vacate_task_slot();
+        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(
             zone.slot(SOFT_ZONE_SLOT).bound_cpu(),
             Some(0),
@@ -3206,11 +3202,7 @@ mod tests {
         // Updating `bound_cpu` (as `SoftA64Seat::note_bound_cpu` does) moves
         // the published CPU on the next idle/load boundary; `None` unbinds it.
         carrier.set_bound_cpu(Some(carrick_hal::GuestCpuId::new(2)));
-        carrier
-            .zone
-            .as_mut()
-            .expect("soft zone")
-            .vacate_task_slot();
+        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), Some(2));
         assert_eq!(zone.queued_on_cpu(2), 1);
         assert_eq!(zone.queued_on_cpu(0), 0);
@@ -3224,11 +3216,7 @@ mod tests {
         assert_eq!(zone.queued_on_cpu(2), 1);
 
         carrier.set_bound_cpu(None);
-        carrier
-            .zone
-            .as_mut()
-            .expect("soft zone")
-            .vacate_task_slot();
+        carrier.zone.as_mut().expect("soft zone").vacate_task_slot();
         assert_eq!(zone.slot(SOFT_ZONE_SLOT).bound_cpu(), None);
         assert_eq!(zone.queued_on_cpu(0), 0);
         assert_eq!(zone.queued_on_cpu(2), 0);
