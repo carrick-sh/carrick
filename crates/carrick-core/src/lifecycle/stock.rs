@@ -68,18 +68,25 @@ pub enum StockAdmission {
     Changed,
 }
 
+/// Whether every entry of `page` is still `Vacant`: no other owner has
+/// stocked, claimed or born into it, so a root stock may own the page.
+pub fn fresh_root_page(page: &impl Lifecycle) -> Result<(), super::TransitionError> {
+    for index in 0..page.entry_count() {
+        let (_, state) = page
+            .state(index)
+            .ok_or(super::TransitionError::NoSuchEntry)?;
+        if state != super::EntryState::Vacant {
+            return Err(super::TransitionError::WrongState(state));
+        }
+    }
+    Ok(())
+}
+
 impl<I> StockEntries<I> {
     /// Root admission may issue stock only on a page with no borrowed pool
     /// identity. Fork-child pages instead retain their existing leader entry.
     pub fn for_fresh_root(page: &impl Lifecycle) -> Result<Self, super::TransitionError> {
-        for index in 0..page.entry_count() {
-            let (_, state) = page
-                .state(index)
-                .ok_or(super::TransitionError::NoSuchEntry)?;
-            if state != super::EntryState::Vacant {
-                return Err(super::TransitionError::WrongState(state));
-            }
-        }
+        fresh_root_page(page)?;
         Ok(Self::default())
     }
 
