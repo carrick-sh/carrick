@@ -11772,6 +11772,183 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4141: once a ring member sits on CPU 0's zone queue with zero host
+        /// rows, every scheduler fairness query (`need_resched`,
+        /// `note_syscall_boundary`, `should_preempt`, `fail_runnable_exact`)
+        /// must count `ZoneTables::queued_on_cpu(cpu)` on CPU 0 — and must not
+        /// spuriously keep or trigger fairness on CPU 1, whose zone queue is
+        /// empty.
+        #[test]
+        fn a_zone_queued_thread_keeps_fairness_and_preempts_at_syscall_boundary_on_its_cpu() {
+            use crate::kernel::scheduler::preemption::{
+                ManualClock, MonotonicClock, PreemptionReasons,
+            };
+            let _region = ZoneRegion::new();
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            let slot0 = carrick_el1_abi::SlotId::new(0);
+            let slot1 = carrick_el1_abi::SlotId::new(1);
+            let passes = carrick_sched_core::OwedPasses::new();
+            zone.drive(slot0, 1, &passes);
+            zone.publish_slot(slot0, 0, Some(0), 0, &passes);
+            zone.drive(slot1, 2, &passes);
+            zone.publish_slot(slot1, 0, Some(1), 0, &passes);
+
+            let member = zone
+                .alloc_record(carrick_el1_abi::ThreadIdentity {
+                    tid: 14_149,
+                    serial: 14_149,
+                    mm: 7,
+                    file_table: 0,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1 << 0,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                })
+                .unwrap();
+            assert!(zone.requeue_preempted(slot0, member, &passes).is_queued());
+            assert_eq!(zone.queued_on_cpu(0), 1);
+            assert_eq!(zone.queued_on_cpu(1), 0);
+
+            let (kernel, root) = bootstrap(14_146);
+            root.thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            let peer_cpu1 = sibling(&kernel, &root, 14_147);
+            peer_cpu1
+                .thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(1)));
+            let doomed = sibling(&kernel, &root, 14_148);
+            doomed
+                .thread()
+                .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+            publish(&root, 46);
+            publish(&peer_cpu1, 47);
+            publish(&doomed, 48);
+
+            let clock = Arc::new(ManualClock::new(std::time::Instant::now()));
+            let scheduler = Arc::new(Scheduler::new_with_policy_and_clock(
+                Arc::clone(&kernel),
+                Arc::new(GuestCpuPolicy::new(2)),
+                Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            ));
+            let exec0 = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            let exec1 = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(1)),
+                    false,
+                )
+                .unwrap();
+            scheduler.make_runnable(root.thread().key()).unwrap();
+            scheduler.make_runnable(peer_cpu1.thread().key()).unwrap();
+            let running0 = scheduler.take(&exec0).unwrap();
+            let running1 = scheduler.take(&exec1).unwrap();
+            assert_eq!(scheduler.queued_len(), 0);
+
+            crate::el1_zone::with_test_zone(zone, || {
+                // 1. `need_resched` reflects live zone demand on CPU 0.
+                assert!(
+                    scheduler.need_resched(),
+                    "need_resched must see zone-queued demand on CPU 0's residency"
+                );
+
+                // 2. Recompute arms a fairness deadline for CPU 0, not CPU 1;
+                // advancing past the quantum sets FAIRNESS on CPU 0 only.
+                scheduler.recompute_demand();
+                assert!(scheduler.has_deadline(exec0.id()));
+                assert!(!scheduler.has_deadline(exec1.id()));
+                let quantum = scheduler
+                    .binding_residency(exec0.id())
+                    .unwrap()
+                    .budget
+                    .quantum();
+                clock.advance(quantum);
+                let due = scheduler.poll_due_preemption_requests();
+                assert_eq!(due.len(), 1);
+                assert_eq!(due[0].binding.executor(), exec0.id());
+
+                // 3. `note_syscall_boundary` keeps FAIRNESS on CPU 0 and clears
+                // it on CPU 1 (which has no host or zone queue demand).
+                assert!(scheduler.set_preemption_reason(exec1.id(), PreemptionReasons::FAIRNESS));
+                scheduler.note_syscall_boundary(&running0);
+                scheduler.note_syscall_boundary(&running1);
+                assert!(
+                    scheduler
+                        .binding_residency(exec0.id())
+                        .unwrap()
+                        .reasons
+                        .contains(PreemptionReasons::FAIRNESS),
+                    "syscall boundary must not drop FAIRNESS while CPU 0's zone queue is non-empty"
+                );
+                assert!(
+                    !scheduler
+                        .binding_residency(exec1.id())
+                        .unwrap()
+                        .reasons
+                        .contains(PreemptionReasons::FAIRNESS),
+                    "syscall boundary must still clear FAIRNESS on uncontended CPU 1"
+                );
+
+                // 4. `should_preempt` answers true on CPU 0 (both via FAIRNESS
+                // and via elapsed quantum alone) and false on uncontended CPU 1.
+                assert!(
+                    scheduler.should_preempt(&running0),
+                    "should_preempt must honour FAIRNESS for zone demand on CPU 0"
+                );
+                assert!(scheduler.set_preemption_reason(exec1.id(), PreemptionReasons::FAIRNESS));
+                assert!(
+                    !scheduler.should_preempt(&running1),
+                    "should_preempt must not preempt CPU 1 with zero demand on CPU 1"
+                );
+                assert!(scheduler.clear_preemption_reason(exec0.id(), PreemptionReasons::FAIRNESS));
+                assert!(
+                    scheduler.should_preempt(&running0),
+                    "should_preempt must honour elapsed quantum for zone demand on CPU 0"
+                );
+
+                // 5. `fail_runnable_exact` draining the host queue to 0 keeps
+                // FAIRNESS on CPU 0 (zone-queued) and clears it on CPU 1 (empty).
+                scheduler.make_runnable(doomed.thread().key()).unwrap();
+                let doomed_gen = doomed.thread().execution_state().generation().unwrap();
+                assert!(scheduler.set_preemption_reason(exec0.id(), PreemptionReasons::FAIRNESS));
+                assert!(scheduler.set_preemption_reason(exec1.id(), PreemptionReasons::FAIRNESS));
+                scheduler
+                    .fail_runnable_exact(
+                        doomed.thread().key(),
+                        doomed_gen,
+                        crate::kernel::objects::ExecutionFailure::SnapshotRestoreFailed,
+                    )
+                    .unwrap();
+                assert_eq!(scheduler.queued_len(), 0);
+                assert!(
+                    scheduler
+                        .binding_residency(exec0.id())
+                        .unwrap()
+                        .reasons
+                        .contains(PreemptionReasons::FAIRNESS),
+                    "draining host queue must not clear FAIRNESS on CPU 0 while zone work waits"
+                );
+                assert!(
+                    !scheduler
+                        .binding_residency(exec1.id())
+                        .unwrap()
+                        .reasons
+                        .contains(PreemptionReasons::FAIRNESS),
+                    "draining host queue must clear FAIRNESS on uncontended CPU 1"
+                );
+            });
+
+            drop(running0);
+            drop(running1);
+            scheduler.close();
+        }
+
         /// #4026 review P0-1, the zone control claim: a control wake inside
         /// the seat handoff window claims the parked record for the host and
         /// latches Ready, but the thread is not claimable until its
