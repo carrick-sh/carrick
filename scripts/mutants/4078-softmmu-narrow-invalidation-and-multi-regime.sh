@@ -17,10 +17,10 @@ fi
 files=(
     crates/carrick-softmmu/src/block_cache.rs
     crates/carrick-softmmu/src/physical_tlb.rs
+    crates/carrick-softmmu/src/tlb.rs
     crates/carrick-softcpu-x86/src/cpu.rs
     crates/carrick-softcpu-x86/src/mmu.rs
     crates/carrick-softcpu-x86/src/privileged.rs
-    crates/carrick-softcpu-x86/src/block.rs
     crates/carrick-softcpu-aarch64/src/handler.rs
     crates/carrick-softcpu-aarch64/src/mmu.rs
     crates/carrick-softcpu-aarch64/src/dispatch.rs
@@ -93,6 +93,15 @@ expect_red M9_physical_tlb_global_evict \
     '&& regime_matches
                     && match_kind.covers(entry.guest_page.raw(), va.raw(), 12)' \
     cargo test --locked -p carrick-softmmu --lib narrow_evict_va_handles_global_large_pages_and_low56_tbi_while_preserving_other_pages
+
+expect_red M9b_soft_tlb_boot_tag0_isolation \
+    crates/carrick-softmmu/src/tlb.rs \
+    '// Always allocate a fresh tag on a miss (never reuse boot tag 0), so
+        // pre-`select_regime` translations filled under tag 0 can never alias
+        // the first `MOV CR3` with `NOFLUSH == 1`.
+        let tag = self.alloc_regime_tag(Some(slot_idx));' \
+    'let tag = if self.active_regime.is_none() && no_flush { self.active_regime_tag } else { self.alloc_regime_tag(Some(slot_idx)) };' \
+    cargo test --locked -p carrick-softmmu --lib soft_tlb_multi_regime_pcid_tagging_never_collides_and_repacks_on_wraparound
 
 expect_red M10_stale_handle_and_validate_then_mutate \
     crates/carrick-softmmu/src/block_cache.rs \
@@ -192,10 +201,10 @@ if [[ "$arch" == "x86_64" ]]; then
         'let no_flush = pcide;' \
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer pcid_noflush_cr3_switches_drop_zero_links_and_isolate_same_va
 
-    expect_red M5_x86_aliased_smc_write_plane_flush \
-        crates/carrick-softcpu-x86/src/block.rs \
-        'ctx.tlb.flush_write_plane();' \
-        '// mutant: skip write-plane flush on code page activation' \
+    expect_red M5_x86_aliased_smc_code_epoch_sweep \
+        crates/carrick-softmmu/src/block_cache.rs \
+        'let c = bound.code_epoch != generation.code_epoch;' \
+        'let c = false;' \
         cargo test --locked -p carrick-softcpu-x86 --test softcpu_apic_timer smc_aliased_mapping_and_shared_code_invlpg_invalidate_across_pcids
 fi
 
