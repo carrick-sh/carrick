@@ -223,7 +223,7 @@ fn soft_a64_binding_loads_and_saves_its_image_through_the_engine() {
         seat.audit_boundary().is_err(),
         "a loaded seat holds its task"
     );
-    assert!(seat.can_save_loaded_leader(task).expect("loaded"));
+    assert!(seat.leader_save_point(task).expect("loaded").is_saveable());
 
     seat.engine_mut()
         .expect("the seat engine")
@@ -361,9 +361,7 @@ fn soft_a64_seat_refuses_a_task_it_does_not_hold() {
             .err()
             .map(|e| e.to_string()),
         seat.reset_for_shutdown(other).err().map(|e| e.to_string()),
-        seat.can_save_loaded_leader(other)
-            .err()
-            .map(|e| e.to_string()),
+        seat.leader_save_point(other).err().map(|e| e.to_string()),
         binding
             .save_image(&mut seat, other)
             .err()
@@ -372,7 +370,11 @@ fn soft_a64_seat_refuses_a_task_it_does_not_hold() {
         let refused = refused.expect("a foreign task's operation was served");
         assert!(refused.contains("refused"), "{refused}");
     }
-    assert!(seat.can_save_loaded_leader(task).expect("still loaded"));
+    assert!(
+        seat.leader_save_point(task)
+            .expect("still loaded")
+            .is_saveable()
+    );
     seat.reset_for_shutdown(task).expect("the held task resets");
     assert!(seat.audit_boundary().is_ok());
 }

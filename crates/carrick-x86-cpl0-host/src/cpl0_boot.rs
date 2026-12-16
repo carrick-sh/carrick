@@ -6173,6 +6173,150 @@ pub struct ProductionPhysicalCapture {
     pub unavailable: Vec<String>,
 }
 
+/// Which x86 CPL0 stack a stopped loaded leader stands on (#2991).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StoppedCpl0Stack {
+    /// Ring 3 user space (`CS.RPL == 3`): reloadable save point.
+    UserMode,
+    /// Per-CPU TSS `RSP0` fault stack (`fault_active != 0` or `RSP` in
+    /// `[fault_stack_base, fault_stack_top]`): transient, non-saveable.
+    FaultStack,
+    /// Per-CPU IST emergency stack (`RSP` in `[ist_stack_base, ist_stack_top]`):
+    /// transient, non-saveable.
+    IstStack,
+    /// Ring 0 before/after `swapgs` (`GS_BASE != binding.self_address`):
+    /// transient, non-saveable.
+    SyscallPrologue,
+    /// Per-task private CPL0 kernel stack (`RSP` in
+    /// `(private_stack_base, private_stack_end]`): reloadable save point.
+    PrivateStack,
+    /// Ring 0 with `RSP` outside every known per-CPU or private stack: fail loud.
+    OutsideKnownStacks,
+}
+
+/// Pure classifier of a stopped x86 CPL0 leader's stack identity (#2991).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure register + exact stack-bound classifier for hosted unit coverage"
+)]
+pub(crate) const fn classify_stopped_cpl0_stack(
+    cs: u64,
+    rsp: u64,
+    gs_base: u64,
+    binding_self_address: u64,
+    fault_active: u64,
+    fault_stack_base: u64,
+    fault_stack_top: u64,
+    ist_stack_base: u64,
+    ist_stack_top: u64,
+    private_stack_base: u64,
+    private_stack_end: u64,
+) -> StoppedCpl0Stack {
+    if (cs & 3) == 3 {
+        return StoppedCpl0Stack::UserMode;
+    }
+    if fault_active != 0 || (rsp >= fault_stack_base && rsp <= fault_stack_top) {
+        return StoppedCpl0Stack::FaultStack;
+    }
+    if rsp >= ist_stack_base && rsp <= ist_stack_top {
+        return StoppedCpl0Stack::IstStack;
+    }
+    if gs_base != binding_self_address {
+        return StoppedCpl0Stack::SyscallPrologue;
+    }
+    if rsp > private_stack_base && rsp <= private_stack_end {
+        return StoppedCpl0Stack::PrivateStack;
+    }
+    StoppedCpl0Stack::OutsideKnownStacks
+}
+
+#[cfg(test)]
+#[test]
+fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
+    const KERNEL_CS: u64 = 0x08;
+    const USER_CS: u64 = 0x23;
+    const BINDING_GS: u64 = 0xffff_8000_0001_0000;
+    const USER_GS: u64 = 0x0000_7f00_0000_0800;
+    const FAULT_BASE: u64 = 0xffff_8000_0002_0000;
+    const FAULT_TOP: u64 = 0xffff_8000_0002_4000;
+    const IST_BASE: u64 = 0xffff_8000_0002_5000;
+    const IST_TOP: u64 = 0xffff_8000_0002_9000;
+    const PRIV_BASE: u64 = 0xffff_8000_0003_0000;
+    const PRIV_END: u64 = 0xffff_8000_0003_8000;
+
+    let classify = |cs, rsp, gs_base, fault_active| {
+        classify_stopped_cpl0_stack(
+            cs,
+            rsp,
+            gs_base,
+            BINDING_GS,
+            fault_active,
+            FAULT_BASE,
+            FAULT_TOP,
+            IST_BASE,
+            IST_TOP,
+            PRIV_BASE,
+            PRIV_END,
+        )
+    };
+
+    // Ring 3 is always a save point regardless of RSP or user GS_BASE.
+    assert_eq!(
+        classify(USER_CS, 0x7fff_ffff_f000, USER_GS, 0),
+        StoppedCpl0Stack::UserMode
+    );
+    // Fault stack by active flag even after RSP switches onto private stack.
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_END - 0x40, BINDING_GS, 1),
+        StoppedCpl0Stack::FaultStack
+    );
+    // Fault stack by RSP at inclusive bounds even if fault_active is 0 (e.g. before prologue sets it).
+    assert_eq!(
+        classify(KERNEL_CS, FAULT_TOP - 40, USER_GS, 0),
+        StoppedCpl0Stack::FaultStack
+    );
+    assert_eq!(
+        classify(KERNEL_CS, FAULT_BASE, BINDING_GS, 0),
+        StoppedCpl0Stack::FaultStack
+    );
+    assert_eq!(
+        classify(KERNEL_CS, FAULT_TOP, BINDING_GS, 0),
+        StoppedCpl0Stack::FaultStack
+    );
+    // IST stack at inclusive bounds.
+    assert_eq!(
+        classify(KERNEL_CS, IST_BASE, BINDING_GS, 0),
+        StoppedCpl0Stack::IstStack
+    );
+    assert_eq!(
+        classify(KERNEL_CS, IST_TOP, USER_GS, 0),
+        StoppedCpl0Stack::IstStack
+    );
+    // Ring 0 syscall entry/exit before/after swapgs.
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_END - 0x20, USER_GS, 0),
+        StoppedCpl0Stack::SyscallPrologue
+    );
+    // Private per-task kernel stack: (PRIV_BASE, PRIV_END].
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_END, BINDING_GS, 0),
+        StoppedCpl0Stack::PrivateStack
+    );
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_BASE + 8, BINDING_GS, 0),
+        StoppedCpl0Stack::PrivateStack
+    );
+    // Lower guard page boundary and unrelated Ring 0 RSPs fail loud.
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_BASE, BINDING_GS, 0),
+        StoppedCpl0Stack::OutsideKnownStacks
+    );
+    assert_eq!(
+        classify(KERNEL_CS, PRIV_END + 8, BINDING_GS, 0),
+        StoppedCpl0Stack::OutsideKnownStacks
+    );
+}
+
 pub struct ProductionCpuLease<M: CarrierCpuIo, Mem: CarrierMemoryIo = M> {
     native_entropy: NativeEntropyService,
     cpu: CarrierCpu<M>,
@@ -6700,36 +6844,149 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         Ok(binding.task())
     }
 
-    /// Whether a reschedule may save the host root lease here: the loaded
-    /// CPU stands on the lease's root ([`CarrierCpu::can_save_loaded`]), in
-    /// user mode or in CPL0 supervisor code, and the CPL0 execution issued on
-    /// this slot is the lease's own leader thread. A `CLONE_THREAD` member
-    /// sharing the root, a forked child or the maintenance root never stands
-    /// in for the leader's saved image (#2962). Every save the executor
-    /// starts for a reschedule, after a kick or after a completed crossing,
-    /// checks this one rule.
-    pub fn can_save_loaded_leader(
+    /// Classify which stack a stopped CPL0 leader stands on (#2991).
+    fn classify_slot_stack(
+        custody: &Cpl0HostCustody<Mem>,
+        slot: carrick_guest_arch::CpuId,
+        io: &M,
+    ) -> Result<(StoppedCpl0Stack, u64, u64, u64), TrapError> {
+        let cs = io.read_sys_reg(X86SysReg::Cs)?;
+        let rsp = io.get_reg(X86Reg::Rsp)?;
+        let gs_base = io.read_sys_reg(X86SysReg::GsBase)?;
+        let binding = custody.binding(slot);
+        let fault_active = binding.fault_active.load(Ordering::Acquire);
+        let index = u64::from(slot.raw());
+        let fault_gpa =
+            carrick_x86::fault_slot_gpa(carrick_x86::fault_stack_base(LAYOUT), index)
+                .map_err(|error| fail(format!("fault stack GPA for slot {index}: {error}")))?;
+        let fault_base = DIRECT_VA + fault_gpa;
+        let fault_top = fault_base + 4096;
+        let ist_base = DIRECT_VA + IST_STACK_BASE + index * 4096;
+        let ist_top = ist_base + 4096;
+        let private_end = binding
+            .kernel_stack
+            .checked_add(carrick_el1_abi::X86_CPL0_KERNEL_STACK_TOP_RESERVE)
+            .ok_or_else(|| fail("CPL0 stack top overflow"))?;
+        let private_base = private_end
+            .checked_sub(carrick_el1_abi::X86_CPL0_KERNEL_STACK_SIZE)
+            .ok_or_else(|| fail("CPL0 stack base underflow"))?;
+        let stack = classify_stopped_cpl0_stack(
+            cs,
+            rsp,
+            gs_base,
+            binding.self_address,
+            fault_active,
+            fault_base,
+            fault_top,
+            ist_base,
+            ist_top,
+            private_base,
+            private_end,
+        );
+        Ok((stack, cs, rsp, gs_base))
+    }
+
+    /// Whether a reschedule may save the host root lease here (#2962, #2991):
+    /// the loaded CPU stands on the lease's root (`CarrierCpu::can_save_loaded`),
+    /// the CPL0 execution issued on this slot is the lease's own leader thread,
+    /// and the stopped CPU is at a reloadable save point (`UserMode` or
+    /// `PrivateStack`) rather than on the per-CPU TSS `RSP0` fault stack
+    /// (`fault_active != 0` or `rsp` in `fault_stack`), an IST stack, or a
+    /// Ring 0 `swapgs` prologue/epilogue.
+    pub fn leader_save_point(
         &self,
         task: carrick_guest_arch::TaskIdentity,
-    ) -> Result<bool, TrapError> {
+    ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+        use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
+
         if !self.cpu.can_save_loaded(task)? {
-            return Ok(false);
+            return Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::OffLeaderContext,
+            ));
         }
         let Some(slot) = self.physical_slot() else {
-            return Ok(true);
+            return Ok(LeaderSavePoint::Saveable);
         };
         let custody = self
             ._custody
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         let Some(initial) = custody.initial_task else {
-            return Ok(true);
+            return Ok(LeaderSavePoint::Saveable);
         };
         let current = custody.task(slot);
         let binding = carrick_core::entry::binding(&current.execution, &current.mm);
-        Ok(binding.issued()
+        let is_leader = binding.issued()
             && binding.task == carrick_el1_abi::EntryTaskKey::from_raw(initial.thread.tid)
-            && binding.mm.raw() == initial.mm.raw().get())
+            && binding.mm.raw() == initial.mm.raw().get();
+        if !is_leader {
+            return Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::OffLeaderContext,
+            ));
+        }
+        let (stack, cs, rsp, gs_base) = self
+            .cpu
+            .with_stopped_io_ref(task, |io| Self::classify_slot_stack(&custody, slot, io))?;
+        match stack {
+            StoppedCpl0Stack::UserMode | StoppedCpl0Stack::PrivateStack => {
+                Ok(LeaderSavePoint::Saveable)
+            }
+            StoppedCpl0Stack::FaultStack => Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::FaultStack,
+            )),
+            StoppedCpl0Stack::IstStack => Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::IstStack,
+            )),
+            StoppedCpl0Stack::SyscallPrologue => Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::SyscallPrologue,
+            )),
+            StoppedCpl0Stack::OutsideKnownStacks => Err(fail(format!(
+                "stopped CPL0 leader on slot {} outside known stacks (cs={cs:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
+                slot.raw()
+            ))),
+        }
+    }
+
+    /// Arm a deferred reschedule kick before re-entering a transient
+    /// non-saveable CPL0 window (`FaultStack`, `IstStack`, `SyscallPrologue`):
+    /// mark `pending_host_kick` on this slot and submit a LAPIC `RESCHED_VECTOR`
+    /// MSI. Because `#PF`, IST, and `swapgs` prologue run with `RFLAGS.IF = 0`,
+    /// the LAPIC holds `RESCHED_VECTOR` pending in IRR until `iretq`/`sysretq`
+    /// restores Ring 3 `IF = 1`, surfacing immediately with zero polling (#2991).
+    pub fn enrol_deferred_reschedule_kick(
+        &mut self,
+        task: carrick_guest_arch::TaskIdentity,
+        _reason: carrick_hal::carrier::stop::TransientSaveReason,
+    ) -> Result<(), TrapError> {
+        if !self.cpu.can_save_loaded(task)? {
+            return Ok(());
+        }
+        let Some(slot) = self.physical_slot() else {
+            return Ok(());
+        };
+        let custody = self
+            ._custody
+            .lock()
+            .map_err(|_| fail("physical custody poisoned"))?;
+        custody.task(slot).linux.mark_pending_host_kick();
+        let routes_ptr = custody
+            .ram
+            .host_ptr(
+                META_GPA + ROUTES_OFFSET,
+                core::mem::size_of::<PublishedApicIds>(),
+            )
+            .ok_or_else(|| fail("deferred reschedule kick APIC route table absent"))?;
+        // SAFETY: `PublishedApicIds` lives in retained guest RAM for the VM's
+        // lifetime and is populated with atomic operations only.
+        let routes = unsafe { &*routes_ptr.cast::<PublishedApicIds>() };
+        let slot_id = SlotId::from_index(slot.raw() as usize).ok_or_else(|| {
+            fail(format!(
+                "deferred reschedule kick slot {} out of range",
+                slot.raw()
+            ))
+        })?;
+        let vm = custody._vm.clone_vm();
+        anonymous_owner::signal_resched(routes, &*vm, slot_id)
     }
 
     pub fn save_kernel_stack(
@@ -6744,9 +7001,19 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         self.cpu.with_stopped_io(task, |io| {
-            let rsp = io.get_reg(X86Reg::Rsp)?;
-            if rsp < DIRECT_VA {
-                return Ok(None);
+            let (stack, cs, rsp, gs_base) = Self::classify_slot_stack(&custody, slot, io)?;
+            match stack {
+                StoppedCpl0Stack::UserMode => return Ok(None),
+                StoppedCpl0Stack::PrivateStack => {}
+                StoppedCpl0Stack::FaultStack
+                | StoppedCpl0Stack::IstStack
+                | StoppedCpl0Stack::SyscallPrologue
+                | StoppedCpl0Stack::OutsideKnownStacks => {
+                    return Err(fail(format!(
+                        "refused to save CPL0 kernel stack on {stack:?} (slot={}, cs={cs:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
+                        slot.raw()
+                    )));
+                }
             }
             let end = custody
                 .binding(slot)
