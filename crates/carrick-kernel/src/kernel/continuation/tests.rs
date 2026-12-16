@@ -10986,7 +10986,7 @@ fn terminal_cancel_and_control_quantum_on_unready_continuation() {
         .expect("terminal cancel must produce a CancellationReceipt");
     assert_eq!(receipt.cause, CancellationCause::ThreadExit);
     assert!(lease.blocked_continuation().is_none());
-    let _ = thread.exit_from_executor(lease).unwrap();
+    thread.exit_from_executor(lease).unwrap();
 
     // 2. Running-edge wake_control during BlockedContinuation settlement must
     //    preserve BlockedReason::HostWait on the resulting control_quantum, and
@@ -11043,5 +11043,5 @@ fn terminal_cancel_and_control_quantum_on_unready_continuation() {
     let _ = lease2
         .cancel_blocked_continuation_for_terminal(CancellationCause::ThreadExit, false)
         .unwrap();
-    let _ = thread2.exit_from_executor(lease2).unwrap();
+    thread2.exit_from_executor(lease2).unwrap();
 }
