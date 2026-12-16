@@ -837,8 +837,7 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_core::mm::reservation::{AbsentFileSourceAnswer, answer_absent_file_source};
-        use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+        use carrick_core::mm::reservation::AbsentFileSourceAnswer;
         let custody = Arc::clone(&self.custody);
         let handle = self.request().identity.birth.mm;
         let region = retained_abi_region(&custody).ok_or_else(|| stale())?;
@@ -847,34 +846,26 @@ impl NativeService {
             carrick_guest_arch::CpuId::new(u32::from(self.slot.raw())),
         )
         .ok_or_else(|| stale())?;
-        let table = super::retained_reservations(region).ok_or_else(|| stale())?;
-        let bootstrap = region
-            .record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)
-            .and_then(core::ptr::NonNull::new)
-            .ok_or_else(|| stale())?;
         let resolver = super::HostMetadataExtentResolver {
             custody: &custody,
             generation: custody.live_generation().ok_or_else(|| stale())?,
         };
-        let release = SpaceReleaseVenue {
+        let deliver_host =
+            |zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+             effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >| deliver(zone, carrick_sched_core::Waker::Host, effects);
+        match carrick_aarch64::fork_crossing::answer_arm_absent_file_source(
+            region,
             zone,
-            waker: carrick_sched_core::Waker::Host,
-            deliver: SpaceWakeDelivery::Function(deliver),
-        };
-        // SAFETY: `bootstrap` aliases the retained carrier region's whole
-        // bootstrap metadata arena, mapped for this stopped service;
-        // `resolver` pins this live carrier generation's dynamic extents; and
-        // `stopped_records` borrowed `zone` from the retained custody that
-        // authenticated this service's exact carrier and MM handle.
-        match unsafe {
-            answer_absent_file_source(table, release, handle, &resolver, bootstrap, window)
-        } {
-            Ok(AbsentFileSourceAnswer::Rerun(_raced)) => self.complete(true),
-            Ok(AbsentFileSourceAnswer::Wait(wait)) => self.complete_wait(wait),
-            Err(kind) => Err(TrapError::Hypervisor(format!(
-                "{} ({})",
-                kind.domain, kind.code
-            ))),
+            handle,
+            &resolver,
+            &deliver_host,
+            window,
+        )? {
+            AbsentFileSourceAnswer::Rerun(_raced) => self.complete(true),
+            AbsentFileSourceAnswer::Wait(wait) => self.complete_wait(wait),
         }
     }
     /// Reserve delivery against cancellation before making the physical reply
@@ -1264,9 +1255,6 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_sched_core::spaces::notification::{
-            SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
-        };
         if let Some(selection) = self.cow {
             use carrick_core_abi::service::ServiceFaultSupply;
             use carrick_observability::probes::HvpatchNativeFaultPhase;
@@ -1321,137 +1309,138 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
         )
         .ok_or_else(|| stale())?;
         let handle = self.request().identity.birth.mm;
-        let entry = zone
-            .space_entry(core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?)
-            .ok_or_else(|| stale())?;
-        let source = entry
-            .notifications(handle.incarnation())
-            .map_err(|_| stale())?;
-        use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
-        use carrick_sched_core::refusal::{
-            Attempt, ContentionSource, Refusal, ReleaseCause, Settled,
-        };
-        let access = SpaceAccess::notified(SpaceReleaseVenue {
+        let deliver_host =
+            |zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+             effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >| deliver(zone, carrick_sched_core::Waker::Host, effects);
+        let pool_opt = carrick_el1_abi::cow_grant_pool_host();
+        let outcome = carrick_aarch64::fork_crossing::with_arm_mm_excluded_contending(
+            region,
             zone,
-            waker: carrick_sched_core::Waker::Host,
-            deliver: SpaceWakeDelivery::Function(deliver),
-        });
-        let index = zone.spaces.find(handle.mm().raw()).ok_or_else(|| stale())?;
-        let exclusion =
-            match source.contend(
-                || match access.try_exclude_editor(index, handle.mm().raw()) {
-                    Ok(exclusion) => Ok(exclusion),
-                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Busy) => Err(
-                        Attempt::Contended(ReleaseCause::Space(SpaceWaitCause::Editor)),
-                    ),
-                    Err(carrick_sched_core::spaces::notification::ExclusionRefusal::Stale) => {
-                        Err(Attempt::<()>::Settled(Settled::Invariant(
-                            carrick_sched_core::refusal::InvariantKind {
-                                domain: "native_service_exclusion",
-                                code: 1,
-                            },
-                        )))
-                    }
-                },
-            ) {
-                Ok(exclusion) => exclusion,
-                Err(Refusal::Contended(ticket)) => {
-                    // SAFETY: stopped_records borrowed this zone from the retained
-                    // custody that authenticated this service's exact carrier.
-                    let authority =
-                        unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
-                    let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
-                    return self.complete_wait(wait);
-                }
-                Err(Refusal::Invariant(_)) => return Err(stale()),
-                Err(Refusal::Guest(())) => return self.refuse(),
-            };
-        // Every exclusion settles the MM's COW completions, then its owed
-        // returns (#1369 slice 3, #1482 P0-3); a skipped or contended
-        // settlement leaves them owed.
-        super::settle_native_exclusion(&custody, exclusion.proof())?;
-        let pool = carrick_el1_abi::cow_grant_pool_host().ok_or_else(|| stale())?;
-        let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.is_quarantined(handle.mm())
-        {
-            return self.refuse();
-        }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
-        let inventory = stock.inventory().ok_or_else(|| stale())?;
-        settle_native_cow_grants(&custody, &mut stock, handle, root, pool, exclusion.proof())?;
-        // A first write into an armed block needs one grant carrying its split
-        // tables (#2276); a page write refills table-less grants.
-        let split_tables = native_cow_fault_split(&custody, root, window.fault_page).unwrap_or(0);
-        let refill = if pool
-            .ready(handle.mm().raw())
-            .any(|grant| grant.serves(split_tables))
-        {
-            0
-        } else if split_tables == 0 {
-            carrick_hal::physical_grants::NativePhysicalGrants::<
-                crate::fork_stock::NativeFrameBacking,
-            >::REFILL_GRANTS
-        } else {
-            1
-        };
-        // Row 7 decides whether this carrier issues guest COW grants at all.
-        // Admission pins HVF's stamp to `GuestGrant`, so a refill without the
-        // record's permission is a broken invariant, never a guest errno.
-        let admission = if refill == 0 {
-            None
-        } else {
-            Some(carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| stale())?)
-        };
-        let owner = carrick_hal::GuestFrameOwner {
-            native_mm: carrick_guest_arch::MmGeneration::new(
-                core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
-            ),
-            root_generation: carrick_guest_arch::ContextGeneration::new(handle.incarnation()),
-        };
-        {
-            for _ in 0..refill {
-                let (_, ipa, generation) = crate::trap::allocate_grant_compound(
-                    &custody,
-                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
-                )?;
-                let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
-                    carrier: Arc::downgrade(&custody),
-                    ipa,
-                    generation,
-                    length: carrick_el1_abi::COW_GRANT_SIZE,
-                    retained_owner: Default::default(),
-                });
-                custody
-                    .native_frame_backings
-                    .lock()
-                    .insert((ipa, generation), Arc::downgrade(&retained));
-                let tables = if split_tables == 0 {
-                    carrick_el1_abi::CowSplitTables::NONE
-                } else {
-                    stock
-                        .owner
-                        .reserve_native_cow_split_tables(
-                            &mut crate::fork_stock::fork_table_accounting(&custody),
-                            handle,
-                            root,
-                            ipa,
-                            split_tables,
-                        )
-                        .map_err(|_| stale())?
+            custody.ledger(),
+            &custody.return_settlement,
+            handle,
+            &deliver_host,
+            |excluded| {
+                pool_opt.map_or(Ok(()), |pool| {
+                    crate::trap::settle_cow_completions(&custody, pool, excluded)
+                })
+            },
+            |excluded| {
+                let Some(active) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
+                    return Ok(());
                 };
-                let physical = stock
+                let mut stock = custody.fork_stock.lock();
+                let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
+                super::reclaim_fork_stock(
+                    &custody,
+                    &mut stock,
+                    &mut ledger,
+                    region,
+                    zone,
+                    active.into(),
+                )
+                .map(|_| ())
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
+                })
+            },
+            |mm| {
+                let stock = custody.fork_stock.lock();
+                let root = stock
                     .owner
-                    .child_physical_mut(handle.mm(), root)
-                    .ok_or_else(|| stale())?;
-                let (grants, rollback) =
+                    .child_root(mm)
+                    .filter(|_| !stock.owner.is_quarantined(mm))?;
+                Some((root, stock.owner.loan_names(mm)))
+            },
+            |excluded| {
+                let pool = pool_opt.ok_or_else(|| stale())?;
+                let mut stock = custody.fork_stock.lock();
+                if stock.owner.child_owner(handle.mm()) != Some(handle)
+                    || stock.owner.is_quarantined(handle.mm())
+                {
+                    return Ok(None);
+                }
+                let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
+                let inventory = stock.inventory().ok_or_else(|| stale())?;
+                settle_native_cow_grants(&custody, &mut stock, handle, root, pool, excluded)?;
+                // A first write into an armed block needs one grant carrying its split
+                // tables (#2276); a page write refills table-less grants.
+                let split_tables =
+                    native_cow_fault_split(&custody, root, window.fault_page).unwrap_or(0);
+                let refill = if pool
+                    .ready(handle.mm().raw())
+                    .any(|grant| grant.serves(split_tables))
+                {
+                    0
+                } else if split_tables == 0 {
+                    carrick_hal::physical_grants::NativePhysicalGrants::<
+                        crate::fork_stock::NativeFrameBacking,
+                    >::REFILL_GRANTS
+                } else {
+                    1
+                };
+                // Row 7 decides whether this carrier issues guest COW grants at all.
+                // Admission pins HVF's stamp to `GuestGrant`, so a refill without the
+                // record's permission is a broken invariant, never a guest errno.
+                let admission = if refill == 0 {
+                    None
+                } else {
+                    Some(carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| stale())?)
+                };
+                let owner = carrick_hal::GuestFrameOwner {
+                    native_mm: carrick_guest_arch::MmGeneration::new(
+                        core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
+                    ),
+                    root_generation: carrick_guest_arch::ContextGeneration::new(
+                        handle.incarnation(),
+                    ),
+                };
+                {
+                    for _ in 0..refill {
+                        let (_, ipa, generation) = crate::trap::allocate_grant_compound(
+                            &custody,
+                            carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
+                        )?;
+                        let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
+                            carrier: Arc::downgrade(&custody),
+                            ipa,
+                            generation,
+                            length: carrick_el1_abi::COW_GRANT_SIZE,
+                            retained_owner: Default::default(),
+                        });
+                        custody
+                            .native_frame_backings
+                            .lock()
+                            .insert((ipa, generation), Arc::downgrade(&retained));
+                        let tables = if split_tables == 0 {
+                            carrick_el1_abi::CowSplitTables::NONE
+                        } else {
+                            stock
+                                .owner
+                                .reserve_native_cow_split_tables(
+                                    &mut crate::fork_stock::fork_table_accounting(&custody),
+                                    handle,
+                                    root,
+                                    ipa,
+                                    split_tables,
+                                )
+                                .map_err(|_| stale())?
+                        };
+                        let physical = stock
+                            .owner
+                            .child_physical_mut(handle.mm(), root)
+                            .ok_or_else(|| stale())?;
+                        let (grants, rollback) =
                     carrick_hal::physical_grants::NativePreparedSupplyCustody::prepared_supply(
                         physical, owner,
                     );
-                if grants.owner() != owner || grants.failed() || rollback.failed() {
-                    return Err(stale());
-                }
-                let published =
+                        if grants.owner() != owner || grants.failed() || rollback.failed() {
+                            return Err(stale());
+                        }
+                        let published =
                     carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
                         Arc::clone(&rollback),
                         Arc::clone(&inventory),
@@ -1466,32 +1455,40 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                             staged.with_backing(retained),
                             pool,
                             admission.ok_or_else(stale)?,
-                            exclusion.proof(),
+                            excluded,
                             tables,
                         )
                     });
-                if let Err(error) = published {
-                    if !tables.is_empty() {
-                        stock
-                            .owner
-                            .cancel_native_cow_split_tables(
-                                &mut crate::fork_stock::fork_table_accounting(&custody),
-                                handle,
-                                ipa,
-                            )
-                            .map_err(|_| stale())?;
+                        if let Err(error) = published {
+                            if !tables.is_empty() {
+                                stock
+                                    .owner
+                                    .cancel_native_cow_split_tables(
+                                        &mut crate::fork_stock::fork_table_accounting(&custody),
+                                        handle,
+                                        ipa,
+                                    )
+                                    .map_err(|_| stale())?;
+                            }
+                            return Err(error);
+                        }
                     }
-                    return Err(error);
                 }
+                let supplied = pool
+                    .ready(window.operation.mm.raw())
+                    .any(|grant| grant.serves(split_tables));
+                Ok(Some(supplied))
+            },
+        )?;
+        match outcome {
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait(wait) => {
+                self.complete_wait(wait)
+            }
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(None) => self.refuse(),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(Some(supplied)) => {
+                self.complete(supplied)
             }
         }
-        let supplied = pool
-            .ready(window.operation.mm.raw())
-            .any(|grant| grant.serves(split_tables));
-        drop(stock);
-        drop(exclusion);
-        drop(source);
-        self.complete(supplied)
     }
 }
 #[track_caller]
@@ -1849,8 +1846,8 @@ pub(crate) fn settle_native_cow(
 }
 
 /// Settle one live child's USED grants under its exclusion, then the split
-/// tables their repoints linked (#2276): the linked prefix joins the child's
-/// table custody and the rest returns to fork stock.
+/// tables their repoints linked (#2276), through the shared neutral
+/// [`carrick_hal::fork_stock::ForkStock::settle_native_cow_grants`].
 fn settle_native_cow_grants(
     custody: &crate::trap::CarrierVmCustody,
     stock: &mut crate::fork_stock::ForkStockHostCustody,
@@ -1859,57 +1856,23 @@ fn settle_native_cow_grants(
     pool: &carrick_el1_abi::CowGrantPool,
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
 ) -> Result<usize, TrapError> {
-    let physical = stock
-        .owner
-        .child_physical_mut(owner.mm(), root)
-        .ok_or_else(|| stale())?;
-    let Some(grants) = physical.supplied() else {
-        return if pool.has_completions_for(owner.mm().raw()) {
-            Err(stale())
-        } else {
-            Ok(0)
-        };
-    };
-    let settled = grants.settle(pool, excluded)?;
-    for completion in &settled {
-        stock
-            .owner
-            .settle_native_cow_split_tables(
-                &mut crate::fork_stock::fork_table_accounting(custody),
-                owner,
-                completion,
-            )
-            .map_err(|_| stale())?;
-    }
-    Ok(settled.len())
+    stock.owner.settle_native_cow_grants(
+        &mut crate::fork_stock::fork_table_accounting(custody),
+        owner,
+        root,
+        pool,
+        excluded,
+    )
 }
 
-/// Tables the first EL1 COW write at `va` in a live child must link: the
-/// live terminal is an EL1-private, COW-armed, Linux-writable page or block.
+/// Tables the first EL1 COW write at `va` in a live child must link, through
+/// the shared ARM walker [`carrick_aarch64::fork_crossing::arm_cow_fault_split`].
 fn native_cow_fault_split(
     custody: &crate::trap::CarrierVmCustody,
     root: carrick_guest_arch::RootGpa,
     va: u64,
 ) -> Option<usize> {
-    use carrick_mmu_core::aarch64::descriptor_txn::guest_cow::{
-        is_guest_cow_write_leaf, split_tables_for_level,
-    };
-    let mut table = root.address().raw();
-    for (level, shift) in [39u64, 30, 21, 12].into_iter().enumerate() {
-        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
-            custody.ledger(),
-            carrick_guest_arch::FrameGpa::new(table + ((va >> shift) & 511) * 8),
-        )
-        .ok()?;
-        // SAFETY: retained stock tables and exact owner exclusion, atomic word.
-        let descriptor = unsafe { &*pointer }.load(Ordering::Acquire);
-        if level == 3 || descriptor & 3 != 3 {
-            return is_guest_cow_write_leaf(level, descriptor)
-                .then(|| split_tables_for_level(level));
-        }
-        table = descriptor & 0x0000_ffff_ffff_f000;
-    }
-    None
+    carrick_aarch64::fork_crossing::arm_cow_fault_split(custody.ledger(), root, va)
 }
 
 /// Consume the exact reply-slot receipt while the native child still owns its
@@ -1921,100 +1884,68 @@ pub(super) fn settle_native_descriptor_reply(
     execution: carrick_hal::fork_stock::GrantExecution,
     settlement: &mut carrick_el1_abi::NativeDescriptorSettlement,
 ) -> Result<bool, TrapError> {
-    let accepted = (|| -> Result<bool, TrapError> {
-        let Some((owner, generation, reply_address)) = settlement.request() else {
-            return Ok(false);
-        };
-        if execution.binding.mm.raw() != owner.mm().raw() {
-            return Ok(false);
-        }
-        let Ok((reply, _pin)) =
-            retain_reply::<carrick_el1_abi::PortalGrantSlot>(custody, region, reply_address)
-        else {
-            return Ok(false);
-        };
-        // SAFETY: retain_reply pins the complete aligned slot until settlement.
-        let reply = unsafe { reply.as_ref() };
-        let Some(window) = reply.window() else {
-            return Ok(false);
-        };
-        if window.operation.carrier != owner.carrier()
-            || window.operation.mm != owner.mm()
-            || window.operation.incarnation != owner.incarnation()
-            || window.operation.sequence != generation
-        {
-            return Ok(false);
-        }
-        // A root publication belongs to the exact same producer as synchronous
-        // transfer. Match its retained window, reply and root before consulting
-        // child stock; an unknown receipt never releases physical custody.
-        let mut ledger = custody.native_root_replies.lock();
-        if let Some(index) = ledger.entries.iter().position(|entry| {
-            entry.identity.birth.mm == owner
-                && entry.root == execution.context.root
-                && entry.reply == reply_address
-                && entry.window == window
-                && entry.identity.birth.thread == execution.binding.thread_generation
-        }) {
-            let entry = &mut ledger.entries[index];
-            let txn = *entry.grant.transaction();
-            let Some((receipt, trace)) = reply.inspect_receipt_with_trace(window, &txn) else {
-                // Terminal cancellation may skip applying a delivered reply.
-                // Only confirmed withdrawal proves no descriptor was claimed;
-                // unknown visibility keeps the complete grant in this ledger.
-                if !reply.withdraw(window, &txn) {
-                    return Ok(false);
+    carrick_aarch64::fork_crossing::serve_descriptor_settlement::<
+        carrick_hal::asid::AsidAllocator,
+        crate::fork_stock::NativeChildPhysical,
+        HostMetadataExtentPin,
+    >(
+        execution,
+        settlement,
+        |reply_address| {
+            let (ptr, pin) =
+                retain_reply::<carrick_el1_abi::PortalGrantSlot>(custody, region, reply_address)
+                    .ok()?;
+            // SAFETY: `retain_reply` pinned the complete aligned atomic slot
+            // for the duration of this synchronous crossing.
+            unsafe { carrick_aarch64::fork_crossing::RetainedRingRead::new(ptr, pin) }
+        },
+        |owner, reply_address, window, reply| {
+            // A root publication belongs to the exact same producer as synchronous
+            // transfer. Match its retained window, reply and root before consulting
+            // child stock; an unknown receipt never releases physical custody.
+            let mut ledger = custody.native_root_replies.lock();
+            if let Some(index) = ledger.entries.iter().position(|entry| {
+                entry.identity.birth.mm == owner
+                    && entry.root == execution.context.root
+                    && entry.reply == reply_address
+                    && entry.window == window
+                    && entry.identity.birth.thread == execution.binding.thread_generation
+            }) {
+                let entry = &mut ledger.entries[index];
+                let txn = *entry.grant.transaction();
+                let Some((receipt, trace)) = reply.inspect_receipt_with_trace(window, &txn) else {
+                    if !reply.withdraw(window, &txn) {
+                        return Ok(Some(false));
+                    }
+                    let unpublished = ledger.entries.swap_remove(index);
+                    drop(ledger);
+                    drop(unpublished);
+                    return Ok(Some(true));
+                };
+                entry.grant.settle(&receipt, trace)?;
+                if reply.take_receipt(window, &txn) != Some(receipt) {
+                    return Err(stale());
                 }
-                let unpublished = ledger.entries.swap_remove(index);
+                let settled = ledger.entries.swap_remove(index);
                 drop(ledger);
-                drop(unpublished);
-                return Ok(true);
-            };
-            // settle validates the full transaction digest and refuses unknown
-            // visibility. Keep the row through physical/table settlement and
-            // reply acknowledgment; no bare generation can retire its grant.
-            entry.grant.settle(&receipt, trace)?;
-            if reply.take_receipt(window, &txn) != Some(receipt) {
-                return Err(stale());
+                drop(settled);
+                return Ok(Some(true));
             }
-            let settled = ledger.entries.swap_remove(index);
-            drop(ledger);
-            drop(settled);
-            return Ok(true);
-        }
-        drop(ledger);
-        let mut stock = custody.fork_stock.lock();
-        if !stock.owner.child_execution_matches(execution, owner) {
-            return Ok(false);
-        }
-        let Some(txn) = stock
-            .owner
-            .child_physical_mut(owner.mm(), execution.context.root)
-            .and_then(|physical| physical.supplied_grants())
-            .and_then(|grants| grants.pending_backing_reply(reply, generation))
-        else {
-            return Ok(false);
-        };
-        settle_backing_and_tables(
-            custody,
-            &mut stock,
-            owner,
-            execution.context.root,
-            reply,
-            &txn,
-        )
-    })();
-    match accepted {
-        Ok(true) => Ok(settlement.accept()),
-        Ok(false) => {
-            settlement.refuse();
-            Ok(false)
-        }
-        Err(error) => {
-            settlement.refuse();
-            Err(error)
-        }
-    }
+            Ok(None)
+        },
+        |owner, generation, reply| {
+            let mut stock = custody.fork_stock.lock();
+            let mut table_ledger = crate::fork_stock::fork_table_accounting(custody);
+            stock.owner.settle_child_descriptor_reply(
+                &mut table_ledger,
+                execution,
+                owner,
+                generation,
+                reply,
+                |backing| backing.release_unused(),
+            )
+        },
+    )
 }
 
 /// The shared physical owner authenticates the outcome and owns rollback.

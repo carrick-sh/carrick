@@ -425,6 +425,29 @@ pub fn terminal_entry(walk: [u64; 4]) -> (usize, u64) {
     (3, 0)
 }
 
+/// Output IPA of a valid leaf reached by a serialized AArch64 stage-1 walk
+/// (`walk` from [`walk_descriptors_host`]) for `va`, or `None` if the walk
+/// stopped at an invalid descriptor or non-leaf L0 table.
+#[must_use]
+pub fn walk_output_ipa(walk: [u64; 4], va: u64) -> Option<u64> {
+    let (level, descriptor) = terminal_entry(walk);
+    if descriptor & VALID == 0 {
+        return None;
+    }
+    match level {
+        1 if descriptor & TYPE_BITS == TYPE_BLOCK => {
+            Some((descriptor & 0x0000_FFFF_C000_0000) | (va & 0x3FFF_FFFF))
+        }
+        2 if descriptor & TYPE_BITS == TYPE_BLOCK => {
+            Some((descriptor & 0x0000_FFFF_FFE0_0000) | (va & 0x001F_FFFF))
+        }
+        3 if descriptor & TYPE_BITS == TYPE_TABLE_OR_PAGE => {
+            Some((descriptor & PA_MASK_TABLE) | (va & 0xFFF))
+        }
+        _ => None,
+    }
+}
+
 /// Whether `descriptor` is a valid (present) stage-1 descriptor.
 pub const fn descriptor_is_valid(descriptor: u64) -> bool {
     descriptor & VALID != 0
@@ -14927,5 +14950,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn walk_output_ipa_resolves_l1_l2_blocks_l3_pages_and_refuses_invalid() {
+        let tbl = 0x1000 | TYPE_TABLE_OR_PAGE;
+        let va = 0x0000_7fff_8123_4567;
+        // L1 1 GiB block.
+        let l1_desc = 0x0000_0004_8000_0000 | TYPE_BLOCK | ACCESS_FLAG;
+        assert_eq!(
+            walk_output_ipa([tbl, l1_desc, 0, 0], va),
+            Some(0x0000_0004_8000_0000 | (va & 0x3FFF_FFFF))
+        );
+        // L2 2 MiB block.
+        let l2_desc = 0x0000_0005_0140_0000 | TYPE_BLOCK | ACCESS_FLAG;
+        assert_eq!(
+            walk_output_ipa([tbl, tbl, l2_desc, 0], va),
+            Some(0x0000_0005_0140_0000 | (va & 0x001F_FFFF))
+        );
+        // L3 4 KiB page (with high attribute bits set to ensure PA mask strips them).
+        let l3_desc = (0x0000_0008_4321_9000 | TYPE_TABLE_OR_PAGE | ACCESS_FLAG)
+            | (1u64 << 54)
+            | (1u64 << 55);
+        assert_eq!(
+            walk_output_ipa([tbl, tbl, tbl, l3_desc], va),
+            Some(0x0000_0008_4321_9567)
+        );
+        // Invalid leaf and non-leaf L0 block are refused.
+        assert_eq!(walk_output_ipa([tbl, tbl, tbl, 0], va), None);
+        assert_eq!(walk_output_ipa([0x1000 | TYPE_BLOCK, 0, 0, 0], va), None);
     }
 }

@@ -65,7 +65,6 @@ const NR_SHMGET: u64 = 194;
 const NR_SHMAT: u64 = 196;
 const NR_BRK: u64 = 214;
 const NR_MUNMAP: u64 = 215;
-const NR_CLONE: u64 = 220;
 const NR_EXECVE: u64 = 221;
 const NR_MMAP: u64 = 222;
 const NR_MPROTECT: u64 = 226;
@@ -4124,50 +4123,6 @@ fn soft_single_process_munmap_carrier_windows_and_holes_keep_carrier_alive() {
     assert_eq!(
         run.terminating_fault, None,
         "guest must not fault after munmap of carrier windows or holes"
-    );
-}
-
-#[test]
-fn soft_carrier_refuses_process_fork_with_counted_enosys_from_capability_record() {
-    let _test_guard = lock_soft_carrier_test();
-    let elf = build_witness_elf(&[A64_SVC_0, A64_SVC_0], &[]);
-    let mailbox = Arc::new(AtomicPtr::new(null_mut()));
-    let returns = Arc::new(Mutex::new(Vec::new()));
-    // `clone(SIGCHLD, 0, 0, 0, 0)` requests a process fork (no CLONE_THREAD).
-    // With `ProcessFork::Refused` in the carrier capability record, the soft
-    // runner must return counted `-ENOSYS` instead of failing the run on
-    // `DispatchOutcome::Fork`.
-    let executor = SequenceHvc2Executor {
-        mailbox: Arc::clone(&mailbox),
-        calls: vec![
-            (NR_CLONE, [carrick_abi::LINUX_SIGCHLD as u64, 0, 0, 0, 0, 0]),
-            (NR_EXIT_GROUP, [0; 6]),
-        ],
-        returns: Arc::clone(&returns),
-        next_seq: 1,
-    };
-    let config = SoftSingleProcessConfig::new(&elf, "/fork-refusal");
-
-    let run = common::run_pool(&config, executor, |engine| {
-        install_hvc2_bridge(engine, &mailbox)
-    })
-    .expect("ProcessFork::Refused must return counted ENOSYS, not fail the run");
-
-    assert_eq!(
-        run.exit_code, 0,
-        "guest must exit cleanly after fork ENOSYS"
-    );
-    let got = returns.lock().expect("returns lock").clone();
-    assert_eq!(
-        got,
-        vec![carrick_abi::LINUX_ENOSYS.guest_retval()],
-        "process fork on soft carrier must return -ENOSYS"
-    );
-    assert_eq!(run.reply_census.runner_refused, 1);
-    assert!(
-        run.counted_enosys.contains(&(NR_CLONE, "clone", 1)),
-        "counted_enosys must record the refused fork clone: {:?}",
-        run.counted_enosys
     );
 }
 

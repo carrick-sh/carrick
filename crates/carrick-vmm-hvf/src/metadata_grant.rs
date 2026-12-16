@@ -11,7 +11,7 @@ pub use native_service::NativeService;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) use native_service::settle_native_cow;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use return_settlement::{settle_native_exclusion, settle_native_exclusion_in};
+pub(crate) use return_settlement::settle_native_exclusion_in;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub type NativeExecParts = carrick_hal::native_exec::NativeExecParts<crate::trap::GuestMappingPlan>;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -60,8 +60,6 @@ pub(crate) use carrick_aarch64::stopped_abi::{
     RetainedAbiRegion, abi_stack_ptr, abi_stack_record, root_stack_record, stopped_execution,
     stopped_records,
 };
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) use carrick_hal::fork_stock::crossing::report_fork_stock_refusal as report_stock_refusal;
 
 /// Runtime-owned handback venue for an already enrolled parent wait.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -80,25 +78,6 @@ pub trait NativeWaitChannelWake: std::fmt::Debug + Send + Sync {
     fn wake(&self, mm: carrick_el1_abi::EntryMmKey, address: core::num::NonZeroU64) -> Option<u32>;
 }
 
-/// Authenticate the exact released task, independently of its former record.
-/// The CPU is synchronously stopped; a new slot entry invalidates this custody.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn terminal_child_binding(
-    custody: &crate::trap::CarrierVmCustody,
-    cpu: carrick_guest_arch::CpuId,
-    phase: carrick_sched_core::TerminalPhase,
-) -> Option<carrick_el1_abi::ExecutionBinding> {
-    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
-    let region = retained_abi_region(custody)?;
-    let (task, zone) = stopped_records(region, cpu)?;
-    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
-    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
-    if !carrick_core::entry::terminal_matches(binding, source, phase) {
-        return None;
-    }
-    Some(binding)
-}
-
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn service_terminal_operation(
     custody: &Arc<crate::trap::CarrierVmCustody>,
@@ -108,234 +87,146 @@ fn service_terminal_operation(
     args: [u64; 3],
     ttbr0: u64,
 ) -> Result<[u64; 4], TrapError> {
-    use carrick_el1_abi::{GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_DENIED, NativeChildRetire};
-    let retired = op != GRANT_OP_CHILD_RETIRE;
-    let expected_cpu = if retired { args[2] } else { args[1] };
-    if !request_has_live_vm(custody, generation) || expected_cpu != u64::from(cpu.raw()) {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    }
-    let Some(binding) = terminal_child_binding(
-        custody,
-        cpu,
-        if retired {
-            carrick_sched_core::TerminalPhase::Retired
-        } else {
-            carrick_sched_core::TerminalPhase::PendingRetirement
-        },
-    ) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+    use carrick_el1_abi::{
+        GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_DENIED,
     };
-    if retired {
-        let Some(zone) = carrick_el1_abi::zone_tables() else {
-            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-        };
-        let idle = zone.spaces.idle_ttbr();
-        if idle == 0
-            || (ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
-                != (idle & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK)
-        {
-            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-        }
-        if op == carrick_el1_abi::GRANT_OP_CHILD_RECLAIM {
-            if args[0] != binding.mm.raw() {
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            }
-            let root = |raw| {
-                carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
-                    raw & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
-                ))
-            };
-            let execution = root(ttbr0).zip(root(idle)).and_then(|(live, idle)| {
-                carrick_hal::fork_stock::ReclaimExecution::maintenance_root(live, idle)
-            });
-            let Some(execution) = execution else {
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            let Some(region) = retained_abi_region(custody) else {
-                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-            };
-            let mut stock = custody.fork_stock.lock();
-            let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-            return Ok(
-                match reclaim_fork_stock(custody, &mut stock, &mut ledger, region, zone, execution)
-                {
-                    Ok(count) => [METADATA_GRANT_SUCCESS, count as u64, 0, 0],
-                    Err(_) => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
-                },
-            );
-        }
-        let Some(address) = core::num::NonZeroU64::new(args[1]) else {
-            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-        };
-        let wake = custody.native_wait_channel_wake.lock().clone();
-        return Ok(
-            match wake
-                .and_then(|wake| wake.wake(carrick_el1_abi::EntryMmKey::from_raw(args[0]), address))
-            {
-                Some(count) => [METADATA_GRANT_SUCCESS, u64::from(count), 0, 0],
-                None => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
-            },
-        );
+    if !request_has_live_vm(custody, generation) {
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
-    // Pending retirement still needs the live child-root capability. Terminal
-    // wakes use only the slot's exact execution receipt, which survives reclaim.
     let Some(region) = retained_abi_region(custody) else {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
-    let Some((task, _)) = stopped_records(region, cpu) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    let Some(execution) = (|| {
-        let mm = carrick_el1_abi::ReservationMm::new(binding.mm.raw())?;
-        let stock = custody.fork_stock.lock();
-        if stock.owner.is_quarantined(mm) {
-            return None;
-        }
-        let context = carrick_guest_arch::AddressContext {
-            root: stock.owner.child_root(mm)?,
-            mm: carrick_guest_arch::MmGeneration::new(core::num::NonZeroU64::new(mm.raw())?),
-            generation: task.root_generation()?,
+    if op == GRANT_OP_CHILD_RECLAIM {
+        let Some(live_generation) = custody.live_generation() else {
+            return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
         };
-        Some(crate::fork_stock::GrantExecution::new(
-            cpu, binding, context,
-        ))
-    })() else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    if execution.context.root.address().raw()
-        != ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK
-    {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+        let mut stock = custody.fork_stock.lock();
+        let inventory = stock.inventory();
+        let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        let resolver = HostMetadataExtentResolver {
+            custody,
+            generation: live_generation,
+        };
+        let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
+        // SAFETY: `custody.ledger()` retains the stock's read-write table
+        // arenas and lifecycle extent under `stock`'s lock.
+        return Ok(
+            match unsafe {
+                carrick_aarch64::fork_crossing::serve_child_reclaim(
+                    &mut stock.owner,
+                    &mut ledger,
+                    custody.ledger(),
+                    &resolver,
+                    inventory.as_deref(),
+                    region,
+                    cpu,
+                    args,
+                    ttbr0,
+                    &mut sink,
+                )
+            } {
+                Ok(reply) => reply,
+                Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) => {
+                    broken_release_ends_the_carrier("fork quarantine", broken);
+                }
+                Err(_) => [METADATA_GRANT_ERR_DENIED, 0, 0, 0],
+            },
+        );
     }
-    let Some(pointer) = retained_abi_region(custody).and_then(|region| {
-        abi_stack_ptr::<NativeChildRetire>(region, cpu, carrick_guest_arch::KernelVa::new(args[0]))
-    }) else {
-        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-    };
-    // Settle USED while the exact root still exists, then release unused pool
-    // records. Physical bytes remain with ForkStock until neutral reclamation.
-    let Some((_, zone)) = stopped_records(region, cpu) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
+    if op != GRANT_OP_CHILD_RETIRE {
+        let wake = custody.native_wait_channel_wake.lock().clone();
+        return Ok(carrick_aarch64::fork_crossing::serve_wait_channel_wake(
+            region,
+            cpu,
+            args,
+            ttbr0,
+            |mm, address| wake.as_ref().and_then(|wake| wake.wake(mm, address)),
+        ));
+    }
     let Some(wake) = custody.native_wait_channel_wake.lock().clone() else {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     };
     let deliver = |zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-                   _: carrick_sched_core::Waker,
                    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
         '_,
         carrick_el1_abi::Aarch64ParkedContext,
     >| wake.complete_mm_wake(zone, effects);
-    let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
-        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
-            zone,
-            waker: carrick_sched_core::Waker::Host,
-            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
-                &deliver,
-            ),
+    carrick_aarch64::fork_crossing::serve_child_retire(
+        region,
+        custody.ledger(),
+        &custody.return_settlement,
+        cpu,
+        args,
+        ttbr0,
+        &deliver,
+        |execution, retire| {
+            custody
+                .fork_stock
+                .lock()
+                .owner
+                .authenticate_child_retire(execution, retire)
         },
-    );
-    let Some(index) = zone.spaces.find(binding.mm.raw()) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    let Ok(exclusion) = access.try_exclude_editor(index, binding.mm.raw()) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    // Every exclusion settles COW, then owed returns, through the one
-    // sequence (#1482 P0-3); unused pool records are released after.
-    // A failed settlement is a broken invariant: a named fatal with its
-    // values, never a denied retirement the EL1 answers with an anonymous
-    // panic (#3312).
-    settle_native_exclusion(custody, exclusion.proof())?;
-    if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
-        pool.release_mm(exclusion.proof());
-    }
-    drop(exclusion);
-    // SAFETY: the synchronous crossing retains the caller's aligned wire record.
-    let retire = unsafe { &mut *pointer };
-    let successor_mm = carrick_el1_abi::ReservationMm::new(binding.mm.raw());
-    let predecessor_receipt = successor_mm.and_then(|successor| {
-        custody
-            .native_exec_predecessors
-            .lock()
-            .iter()
-            .copied()
-            .find(|receipt| receipt.successor() == successor)
-    });
-    if predecessor_receipt
-        .is_some_and(|receipt| !settle_native_exec_predecessor(custody, region, zone, receipt))
-    {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    }
-    // An adopted exec whose successor retires before its settlement leaves
-    // the exec owner unsettled.
-    if let Some(successor) = successor_mm {
-        custody
-            .native_exec_preparations
-            .lock()
-            .abandon_settling(successor);
-    }
-    if custody
-        .fork_stock
-        .lock()
-        .owner
-        .retire_child(execution, retire)
-        .is_err()
-    {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    }
-    let Some(zone) = carrick_el1_abi::zone_tables() else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    let Some(slot) = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize) else {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    };
-    let identity = carrick_sched_core::ThreadIdentity {
-        tid: execution.binding.task.raw(),
-        generation: execution.binding.generation.raw(),
-        mm: execution.binding.mm.raw(),
-        serial: execution.binding.thread_generation.raw(),
-        ..Default::default()
-    };
-    if !zone.accept_terminal(slot, identity) {
-        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-    }
-    Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn resolve_custody_residency(
-    custody: &crate::trap::CarrierVmCustody,
-    region: RetainedAbiRegion<'_>,
-) -> Option<Box<carrick_el1_abi::ResolvedResidencyTable<HostMetadataExtentPin>>> {
-    let pointer = region.record_ptr::<carrick_el1_abi::FrameGrantResidencyTable>(
-        carrick_el1_abi::EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize,
-    )?;
-    let bootstrap_host =
-        region.record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)?;
-    let bootstrap_host = core::ptr::NonNull::new(bootstrap_host)?;
-    let generation = custody.live_generation()?;
-    let resolver = HostMetadataExtentResolver {
-        custody,
-        generation,
-    };
-    let mut resolved = Box::new(carrick_el1_abi::ResolvedResidencyTable::new());
-    // SAFETY: `pointer` and `bootstrap_host` belong to this retained carrier
-    // region, and `resolver` pins any dynamic extents for the live generation.
-    unsafe {
-        resolved
-            .refresh(
-                &*pointer,
-                &resolver,
-                Some((
-                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE,
-                    carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE as usize,
-                    bootstrap_host,
-                )),
+        |_region, _auth, excluded| {
+            if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
+                crate::trap::settle_cow_completions(custody, pool, excluded)?;
+                pool.release_mm(excluded);
+            }
+            Ok(())
+        },
+        |excluded| {
+            let (Some(zone), Some(active)) = (
+                carrick_el1_abi::zone_tables(),
+                carrick_el1_abi::ReservationMm::new(excluded.key()),
+            ) else {
+                return Ok(());
+            };
+            let mut stock = custody.fork_stock.lock();
+            let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+            reclaim_fork_stock(
+                custody,
+                &mut stock,
+                &mut ledger,
+                region,
+                zone,
+                active.into(),
             )
-            .ok()?;
-    }
-    Some(resolved)
+            .map(|_| ())
+            .map_err(|error| {
+                TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
+            })
+        },
+        |region, zone, auth| {
+            let successor_mm =
+                carrick_el1_abi::ReservationMm::new(auth.execution().binding.mm.raw());
+            let predecessor_receipt = successor_mm.and_then(|successor| {
+                custody
+                    .native_exec_predecessors
+                    .lock()
+                    .iter()
+                    .copied()
+                    .find(|receipt| receipt.successor() == successor)
+            });
+            if predecessor_receipt.is_some_and(|receipt| {
+                !settle_native_exec_predecessor(custody, region, zone, receipt)
+            }) {
+                return false;
+            }
+            if let Some(successor) = successor_mm {
+                custody
+                    .native_exec_preparations
+                    .lock()
+                    .abandon_settling(successor);
+            }
+            true
+        },
+        |auth, retire| {
+            custody
+                .fork_stock
+                .lock()
+                .owner
+                .commit_authenticated_child_retire(auth, retire)
+        },
+    )
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -345,63 +236,42 @@ fn settle_native_exec_predecessor(
     zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
     receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
 ) -> bool {
-    use carrick_hal::fork_stock::SlotAbsence;
-    let predecessor = receipt.predecessor();
-    if zone.spaces.find(predecessor.raw()).is_some() {
-        return false;
-    }
-    let Some(absence) = SlotAbsence::scan(
-        predecessor,
-        (0..carrick_sched_core::ZONE_SLOTS)
-            .filter_map(carrick_guest_arch::SlotId::from_index)
-            .map(|slot| zone.installed_space(slot)),
-    ) else {
+    let Some(generation) = custody.live_generation() else {
         return false;
     };
     let Some(inventory) = custody.fork_stock.lock().inventory() else {
         return false;
     };
-    let Some(resolved_residency) = resolve_custody_residency(custody, region) else {
-        return false;
-    };
-    let Some(residency) = resolved_residency.view() else {
-        return false;
-    };
-    let Some(returns) = retained_reservations(region) else {
-        return false;
+    let resolver = HostMetadataExtentResolver {
+        custody,
+        generation,
     };
     let settled = {
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
         let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-        stock.owner.settle_exec_predecessor(
-            &mut ledger,
-            receipt,
-            absence,
-            |pages| {
-                // SAFETY: the stock owner issues only quarantined tables of a
-                // retired MM after every slot published its absence.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages)
-                }
-            },
-            |_, absence| {
-                carrick_hal::fork_stock::release_unpublished_child_mm(
-                    &zone.spaces,
-                    &*inventory,
-                    &residency,
-                    returns,
-                    absence,
-                )
-            },
-            &mut sink,
-        )
+        // SAFETY: all stock table pages belong to `custody.ledger()`.
+        unsafe {
+            carrick_aarch64::fork_crossing::settle_arm_exec_predecessor(
+                &mut stock.owner,
+                &mut ledger,
+                custody.ledger(),
+                &mut sink,
+                &resolver,
+                &*inventory,
+                region,
+                zone,
+                receipt,
+            )
+        }
     };
-    if let Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) = settled {
-        broken_release_ends_the_carrier("exec predecessor", broken);
-    }
-    if settled.is_err() {
-        return false;
+    match settled {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) => {
+            broken_release_ends_the_carrier("exec predecessor", broken);
+        }
+        Err(_) => return false,
     }
     let mut receipts = custody.native_exec_predecessors.lock();
     let Some(index) = receipts.iter().position(|candidate| *candidate == receipt) else {
@@ -1621,60 +1491,10 @@ fn retain_fork_custody_rows(
     count: u64,
     sources: ForkParentSources,
 ) -> Result<Vec<crate::trap::ForkPhysicalRetention>, ForkStockRefusal> {
-    use carrick_aarch64::fork::ForkCustody;
     let ForkParentSources {
         inherited,
         root_state: parent_root_state,
     } = sources;
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let Ok(count) = usize::try_from(count) else {
-        return Err(ForkStockRefusal::Invalid);
-    };
-    let row_bytes = core::mem::size_of::<[u64; 4]>();
-    let Some(bytes) = count.checked_mul(row_bytes) else {
-        return Err(ForkStockRefusal::Invalid);
-    };
-    if !address
-        .raw()
-        .is_multiple_of(core::mem::align_of::<[u64; 4]>() as u64)
-    {
-        return Err(ForkStockRefusal::Invalid);
-    }
-    let rows = if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
-        let (host, base, _) =
-            carrick_hal::fork_stock::frame_venue::ForkFrameVenue::retained_metadata(
-                custody.ledger(),
-                address,
-                bytes,
-            )
-            .ok_or(ForkStockRefusal::Invalid)?;
-        let offset =
-            usize::try_from(address.raw() - base).map_err(|_| ForkStockRefusal::Invalid)?;
-        // SAFETY: the common metadata venue checked the entire custody array.
-        unsafe { host.as_ptr().add(offset).cast::<[u64; 4]>() }
-    } else {
-        let offset = address
-            .raw()
-            .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
-            .and_then(|offset| usize::try_from(offset).ok())
-            .filter(|offset| fork_custody_in_retained_region(*offset, bytes))
-            .ok_or(ForkStockRefusal::Invalid)?;
-        region
-            .record_ptr::<[u64; 4]>(offset)
-            .ok_or(ForkStockRefusal::Invalid)?
-    };
-    if !rows
-        .addr()
-        .is_multiple_of(core::mem::align_of::<[u64; 4]>())
-    {
-        return Err(ForkStockRefusal::Invalid);
-    }
-    let mut retained = Vec::new();
-    if retained.try_reserve_exact(count).is_err() {
-        return Err(ForkStockRefusal::NoMemory);
-    }
     // The exact live root owns the dispatcher byte-source handles. Frame
     // inventory IDs describe resident mappings and cannot authenticate them.
     // A root parent's dispatcher handles are its host task state's; a native
@@ -1708,25 +1528,22 @@ fn retain_fork_custody_rows(
         },
     );
     let physical = crate::trap::ForkPhysicalCustody::new(Arc::clone(custody), source);
-    for index in 0..count {
-        // SAFETY: the synchronous stopped-CPU crossing exclusively retains the
-        // aligned array in the checked fixed region or dynamic metadata grant.
-        let words = unsafe { *rows.add(index) };
-        let Some(selected) = carrick_el1_abi::PortalForkCustody::decode(words) else {
-            return Err(ForkStockRefusal::Invalid);
-        };
-        let pin = match physical.retain(request, selected) {
-            Ok(Some(pin)) => pin,
-            Ok(None) | Err(_) => return Err(ForkStockRefusal::Inventory),
-        };
-        retained.push(pin);
-    }
-    Ok(retained)
+    // HVF's record pins release through their ledger's own mutex: a
+    // retention handed back on a refusal releases on drop.
+    carrick_aarch64::fork_crossing::retain_custody_rows(
+        custody.ledger(),
+        region,
+        request,
+        address,
+        count,
+        &physical,
+        drop,
+    )
 }
 
 /// Apply the neutral stock owner's verdicts in a live loan, an authenticated
-/// terminal maintenance-root, or a settlement-exclusion venue. This supplies mechanics;
-/// release-once, hygiene, tag retirement and pin disposal stay with ForkStock.
+/// terminal maintenance-root, or a settlement-exclusion venue, through the
+/// shared AArch64 quarantine reclaim in `carrick_aarch64::fork_crossing`.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn reclaim_fork_stock(
     custody: &crate::trap::CarrierVmCustody,
@@ -1736,61 +1553,35 @@ fn reclaim_fork_stock(
     zone: &carrick_el1_abi::ZoneTables,
     execution: carrick_hal::fork_stock::ReclaimExecution,
 ) -> Result<usize, carrick_hal::fork_stock::ForkStockServiceError> {
-    use carrick_hal::fork_stock::{ForkStockServiceError, SlotAbsence};
+    use carrick_hal::fork_stock::ForkStockServiceError;
     if !stock.owner.has_quarantine() {
         return Ok(0);
     }
-    let inventory = stock
-        .inventory()
-        .ok_or(ForkStockServiceError::OccupancyUnavailable)?;
-    let resolved_residency =
-        resolve_custody_residency(custody, region).ok_or(ForkStockServiceError::InvalidRecord)?;
-    let residency = resolved_residency
-        .view()
+    let generation = custody
+        .live_generation()
         .ok_or(ForkStockServiceError::InvalidRecord)?;
-    let returns = retained_reservations(region).ok_or(ForkStockServiceError::InvalidRecord)?;
+    let resolver = HostMetadataExtentResolver {
+        custody,
+        generation,
+    };
+    let inventory = stock.inventory();
     let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-    let reclaimed = stock.owner.reclaim(
-        ledger,
-        execution,
-        |mm| {
-            // The shared guest owner frees this entry only after root retirement.
-            if zone.spaces.find(mm.raw()).is_some() {
-                return None;
-            }
-            SlotAbsence::scan(
-                mm,
-                (0..carrick_sched_core::ZONE_SLOTS)
-                    .filter_map(carrick_guest_arch::SlotId::from_index)
-                    .map(|slot| zone.installed_space(slot)),
-            )
-        },
-        |pages| {
-            // SAFETY: the stock owner issues only quarantined tables of a
-            // retired MM after every slot published its absence.
-            unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(custody.ledger(), pages) }
-        },
-        |life| {
-            // SAFETY: the stock's lifecycle extent is the read-write extent
-            // `install_fork_lifecycle` mapped, which `custody` retains for
-            // the carrier's life; this crossing holds the stock's exclusion
-            // over the loan's record for as long as it uses the window.
-            unsafe {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-            }
-            .is_some_and(|window| window.clear(life))
-        },
-        |absence| {
-            carrick_hal::fork_stock::release_unpublished_child_mm(
-                &zone.spaces,
-                &*inventory,
-                &residency,
-                returns,
-                absence,
-            )
-        },
-        &mut sink,
-    );
+    // SAFETY: `custody`'s ledger retains the stock's lifecycle extent and
+    // table arenas read-write for the carrier's life, and this caller holds
+    // the stock's exclusion.
+    let reclaimed = unsafe {
+        carrick_aarch64::fork_crossing::reclaim_fork_stock(
+            &mut stock.owner,
+            ledger,
+            custody.ledger(),
+            &resolver,
+            inventory.as_deref(),
+            region,
+            zone,
+            execution,
+            &mut sink,
+        )
+    };
     // A broken invariant ends the run here, once for every caller, never a
     // refusal the guest sees or a deferral the next drain retries (#3132).
     if let Err(ForkStockServiceError::BrokenRelease(broken)) = reclaimed {
@@ -1812,22 +1603,6 @@ fn broken_release_ends_the_carrier(
         "{release} release found a broken invariant at {}",
         broken.site()
     )
-}
-
-/// The guest's shared reservation table in the retained carrier region,
-/// where a retired MM's root leaves its owed returns for the MM's release
-/// receipt ([`carrick_hal::fork_stock::release_child_mm`]).
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn retained_reservations(
-    region: RetainedAbiRegion<'_>,
-) -> Option<&carrick_el1::memory::reservations::SharedReservations> {
-    let pointer = region.record_ptr::<carrick_el1::memory::reservations::SharedReservations>(
-        carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
-    )?;
-    // SAFETY: the zero-valid reservation table the guest initializes in the
-    // retained carrier mapping; every field is atomic or guarded by its
-    // owner's root lock, and settlement touches only retired MMs' slots.
-    Some(unsafe { &*pointer })
 }
 
 /// Native stock crossings retain an ABI stack, not a physical inventory row.
@@ -1936,23 +1711,19 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
             );
             return Ok(ForkStockReply::DENIED);
         }
-        let result = stock.loan(&mut ledger, execution, exchange, |life| {
-            // SAFETY: the stock's lifecycle extent is the read-write extent
-            // `install_fork_lifecycle` mapped, which `custody` retains for
-            // the carrier's life; this crossing holds the stock's exclusion
-            // over the loan's record for as long as it uses the window.
-            unsafe {
-                carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-            }
-        });
-        if let Err(refusal) = result {
-            report_stock_refusal(
-                exchange.request().map(|r| (r.binding, r.context)),
-                Some(execution),
-                &format!("{refusal:?}"),
-            );
-        }
-        Ok(ForkStockReply::answered(result.is_ok()))
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // (`install_fork_lifecycle`) and its table arenas read-write for the
+        // carrier's life, and this crossing holds the stock's lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_loan(
+                &mut stock.owner,
+                &mut ledger,
+                custody.ledger(),
+                execution,
+                exchange,
+            )
+        };
+        Ok(ForkStockReply::answered(accepted))
     }
 
     fn descriptor(
@@ -2007,53 +1778,38 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         }
         let executable = inherited.executable();
         let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-        let result = stock.owner.reserve_custody(
-            execution,
-            settlement,
-            |pages| {
-                pages.iter().all(|page| {
-                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
-                        custody.ledger(),
-                        page.address(),
+        // SAFETY: `custody`'s ledger retains the stock's loaned table arenas
+        // read-write, and this crossing holds the stock's lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_reserve(
+                &mut stock.owner,
+                custody.ledger(),
+                execution,
+                settlement,
+                |request, address, count| {
+                    retain_fork_custody_rows(
+                        custody,
+                        region,
+                        execution.context,
+                        request,
+                        address,
+                        count,
+                        ForkParentSources {
+                            inherited,
+                            root_state: parent_root_state.clone(),
+                        },
                     )
-                    .is_ok()
-                })
-            },
-            |pages| {
-                // SAFETY: the stock checks only its own loaned tables,
-                // installed read-write in arenas `custody` retains, before
-                // any published MM can reach them.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
-                }
-            },
-            |request, address, count| {
-                retain_fork_custody_rows(
-                    custody,
-                    region,
-                    execution.context,
-                    request,
-                    address,
-                    count,
-                    ForkParentSources {
-                        inherited,
-                        root_state: parent_root_state.clone(),
-                    },
-                )
-                .map(|rows| {
-                    let mut physical = crate::trap::native_child_physical(rows);
-                    if let Some(executable) = executable {
-                        physical.sources_mut().bind_executable(executable);
-                    }
-                    physical
-                })
-            },
-            &mut sink,
-        );
-        if let Err(refusal) = &result {
-            report_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
-        }
-        let accepted = result.is_ok();
+                    .map(|rows| {
+                        let mut physical = crate::trap::native_child_physical(rows);
+                        if let Some(executable) = executable {
+                            physical.sources_mut().bind_executable(executable);
+                        }
+                        physical
+                    })
+                },
+                &mut sink,
+            )
+        };
         if accepted {
             stock.take_root_executable(execution);
         }
@@ -2078,54 +1834,22 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         let mut stock = custody.fork_stock.lock();
         let mut ledger = crate::fork_stock::fork_table_accounting(custody);
         let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
-        let accepted = match stock.owner.settle(
-            &mut ledger,
-            execution,
-            settlement,
-            |pages| {
-                pages.iter().all(|page| {
-                    carrick_hal::fork_stock::frame_venue::physical_ptr::<[u8; 4096]>(
-                        custody.ledger(),
-                        page.address(),
-                    )
-                    .is_ok()
-                })
-            },
-            |pages| {
-                // SAFETY: the stock checks only its own loaned tables,
-                // installed read-write in arenas `custody` retains, before
-                // any published MM can reach them.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::tables_clean(custody.ledger(), pages)
-                }
-            },
-            |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-                .is_some_and(|window| window.clear(life))
-            },
-            &mut sink,
-        ) {
-            Ok(()) => {
-                stock.take_root_executable(execution);
-                true
-            }
-            Err(error) => {
-                settlement.refuse(
-                    if error == carrick_hal::fork_stock::ForkStockServiceError::StaleExecution {
-                        ForkStockRefusal::Stale
-                    } else {
-                        ForkStockRefusal::Invalid
-                    },
-                );
-                false
-            }
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // and table arenas read-write, and this crossing holds the stock's
+        // lock.
+        let accepted = unsafe {
+            carrick_hal::fork_stock::crossing::serve_settle(
+                &mut stock.owner,
+                &mut ledger,
+                custody.ledger(),
+                execution,
+                settlement,
+                &mut sink,
+            )
         };
+        if accepted {
+            stock.take_root_executable(execution);
+        }
         Ok(ForkStockReply::answered(accepted))
     }
 
@@ -2149,24 +1873,18 @@ impl carrick_hal::fork_stock::crossing::ForkStockCrossing for HvfForkStockCrossi
         ))
     }
 
-    /// The settled loan no longer names the parent: a settlement doorbell
-    /// refused `ForkLoanPending` waits for exactly this `PendingEdit`
-    /// release (#1369 slice 3, L1). Published with the fork stock released.
+    /// The settled loan's `PendingEdit` release on the parent, through the
+    /// shared ARM step, with the runtime's installed wake venue. Published
+    /// with the fork stock released.
     fn publish_settled(
         &mut self,
         execution: carrick_hal::fork_stock::GrantExecution,
         _: &ForkStockReply,
     ) -> Result<(), TrapError> {
-        if let (Some(zone), Some(parent)) = (
-            carrick_el1_abi::zone_tables(),
-            carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw()),
-        ) {
-            return_settlement::publish_space_release(
-                self.custody,
-                zone,
-                parent,
-                carrick_sched_core::spaces::notification::SpaceWaitCause::PendingEdit,
-            );
+        if let Some(wake) = self.custody.native_wait_channel_wake.lock().clone() {
+            self.stopped.publish_settled(execution, &|zone, effects| {
+                wake.complete_mm_wake(zone, effects)
+            });
         }
         Ok(())
     }
@@ -2194,19 +1912,17 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
                 carrick_el1_abi::ForkCapacityResource::Control,
             ));
         }
-        self.stock
-            .lend_lifecycle(execution, borrower, |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-            })
-            .inspect_err(|refusal| {
-                report_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
-            })
+        // SAFETY: `custody`'s ledger retains the stock's lifecycle extent
+        // (`install_fork_lifecycle`) read-write for the carrier's life, and
+        // this crossing holds the stock's lock.
+        unsafe {
+            carrick_hal::fork_stock::crossing::serve_vfork_lend(
+                &mut self.stock.owner,
+                custody.ledger(),
+                execution,
+                borrower,
+            )
+        }
     }
 
     fn give_back(
@@ -2215,19 +1931,16 @@ impl carrick_hal::fork_stock::crossing::VforkLifecycleStock for HvfVforkStock<'_
         execution: carrick_hal::fork_stock::GrantExecution,
         borrower: carrick_el1_abi::VforkBorrower,
     ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
-        let custody = self.custody;
-        self.stock
-            .owner
-            .return_lent_lifecycle_named(raw, execution, borrower, |life| {
-                // SAFETY: the stock's lifecycle extent is the read-write extent
-                // `install_fork_lifecycle` mapped, which `custody` retains for
-                // the carrier's life; this crossing holds the stock's exclusion
-                // over the loan's record for as long as it uses the window.
-                unsafe {
-                    carrick_hal::fork_stock::frame_venue::lifecycle_window(custody.ledger(), life)
-                }
-                .is_some_and(|window| window.clear(life))
-            })
+        // SAFETY: as in `lend`.
+        unsafe {
+            carrick_hal::fork_stock::crossing::serve_vfork_return(
+                &mut self.stock.owner,
+                self.custody.ledger(),
+                raw,
+                execution,
+                borrower,
+            )
+        }
     }
 }
 
@@ -2245,11 +1958,26 @@ fn service_native_cow_supply(
     let Some(region) = region else {
         return Ok(denied);
     };
-    if claimed_cpu != u64::from(cpu.raw()) {
-        return Ok(denied);
-    }
-    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-        return Ok(denied);
+    let decision = {
+        let stock = custody.fork_stock.lock();
+        carrick_aarch64::fork_crossing::classify_native_cow_supply(
+            &stock.owner,
+            region,
+            cpu,
+            ttbr0,
+            address,
+            claimed_cpu,
+            |_execution, handle| custody.guest_cow_state(handle.mm().raw()).ok().flatten(),
+        )
+    };
+    let (execution, _handle, window, state) = match decision {
+        carrick_aarch64::fork_crossing::CowSupplyDecision::NativeChild => {
+            return Ok([carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]);
+        }
+        carrick_aarch64::fork_crossing::CowSupplyDecision::Root(authenticated) => {
+            authenticated.into_parts()
+        }
+        carrick_aarch64::fork_crossing::CowSupplyDecision::Denied => return Ok(denied),
     };
     let Some(pointer) = region.record_ptr::<carrick_el1_abi::MmPortalSlots>(
         carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize,
@@ -2263,30 +1991,6 @@ fn service_native_cow_supply(
         return Ok(denied);
     };
     let mm = execution.binding.mm.raw();
-    let Some((_, window)) = slot.pending_cow_fault_selection(mm, address) else {
-        return Ok(denied);
-    };
-    if slots.carrier() != Some(window.operation.carrier)
-        || window.operation.carrier != custody.transfer_carrier
-        || window.fault_page != address & !4095
-    {
-        return Ok(denied);
-    }
-    // A native (ring-forked) child has no host task state: the native fault
-    // service supplies its pages at a service boundary, as it does the
-    // child's own writes (#2976). Only a root has the authority below.
-    let state = match custody.mm_authority(window.operation.mm) {
-        crate::trap::MmAuthority::Root(state) => state,
-        // The selection must name this live child's exact owner.
-        crate::trap::MmAuthority::NativeChild(owner)
-            if owner.carrier() == window.operation.carrier
-                && owner.incarnation() == window.operation.incarnation =>
-        {
-            return Ok([carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]);
-        }
-        crate::trap::MmAuthority::NativeChild(_) => return Ok(denied),
-        crate::trap::MmAuthority::Refused => return Ok(denied),
-    };
     // Row 7 of the carrier record decides whether this carrier issues guest
     // COW grants. Admission pins HVF's stamp to `GuestGrant`, so a record
     // withholding it is a broken invariant, never a denied (EFAULT) copy.
@@ -2335,30 +2039,34 @@ fn service_root_fork_seed(
     claimed_cpu: u64,
     ttbr0: u64,
 ) -> [u64; 4] {
-    let refused = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    if claimed_cpu != u64::from(cpu.raw())
-        || !request_has_live_vm(custody, generation)
-        || stopped_execution(region, cpu, ttbr0).is_none()
-    {
-        return refused;
+    if !request_has_live_vm(custody, generation) {
+        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
     }
-    let Ok((record, _pin)) = native_service::retain_reply::<carrick_core_abi::service::RootForkSeed>(
-        custody, region, address,
-    ) else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    // SAFETY: retain_reply pins the complete aligned ring-owned record, which
-    // the stopped CPU exclusively retains through this synchronous crossing.
-    let record = unsafe { &mut *record.as_ptr() };
-    let Some(capability) = record.requested() else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    match custody.native_exec_services.resolve(capability) {
-        Ok(service) if service.root_fork_seed(record) => {
-            let executable = service.root_executable_seed();
-            let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-                return refused;
-            };
+    carrick_aarch64::fork_crossing::serve_root_fork_seed(
+        region,
+        cpu,
+        address,
+        claimed_cpu,
+        ttbr0,
+        |record_address| {
+            let (ptr, pin) =
+                native_service::retain_reply::<carrick_core_abi::service::RootForkSeed>(
+                    custody,
+                    region,
+                    record_address,
+                )
+                .ok()?;
+            // SAFETY: `retain_reply` pinned the complete aligned ring-owned
+            // `RootForkSeed` exclusively owned by this synchronously stopped CPU.
+            unsafe { carrick_aarch64::fork_crossing::RetainedRingWrite::new(ptr, pin) }
+        },
+        |capability, record| {
+            let service = custody.native_exec_services.resolve(capability).ok()?;
+            service
+                .root_fork_seed(record)
+                .then(|| service.root_executable_seed())
+        },
+        |execution, executable| {
             let mut stock = custody.fork_stock.lock();
             stock.take_root_executable(execution);
             if let Some(executable) = executable {
@@ -2368,10 +2076,8 @@ fn service_root_fork_seed(
                     stock.seed_root_executable(execution, Some(executable));
                 }
             }
-            [METADATA_GRANT_SUCCESS, 0, 0, 0]
-        }
-        _ => refused,
-    }
+        },
+    )
 }
 
 /// Consume one exact prepared exec receipt for the stopped predecessor. The
@@ -2388,164 +2094,63 @@ fn service_native_exec_adopt(
     claimed_cpu: u64,
     ttbr0: u64,
 ) -> Result<[u64; 4], TrapError> {
-    let refused = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    if claimed_cpu != u64::from(cpu.raw()) || !request_has_live_vm(custody, generation) {
-        return Ok(refused);
+    if !request_has_live_vm(custody, generation) {
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
-    let Some(pointer) = abi_stack_ptr::<carrick_el1_abi::NativeExecAdoption>(region, cpu, address)
-    else {
-        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-    };
-    // SAFETY: the stopped CPU exclusively retains its aligned crossing record.
-    let request = unsafe { &mut *pointer };
-    let Some(request) = request.claim() else {
-        return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
-    };
-    let receipt = request.receipt();
-    let manifest_address = request.manifest();
-    // #3799: the ring's loan table decided whether a vfork borrower may
-    // still hold an owned predecessor. The stock applies it.
-    let predecessor_custody = request.predecessor();
-    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-        request.refuse();
-        return Ok(refused);
-    };
-    let (manifest, _manifest_pin) = match native_service::retain_reply::<
-        carrick_core_abi::service::ExecSuccessorManifest,
-    >(custody, region, manifest_address)
-    {
-        Ok(retained) => retained,
-        Err(_) => {
-            request.refuse();
-            return Ok(refused);
-        }
-    };
-    // SAFETY: retain_reply pins the complete aligned ring-owned record through
-    // this synchronous crossing.
-    let manifest = unsafe { manifest.as_ref() };
-    let Some(successor) = custody.validate_native_exec_preparation(receipt, manifest, execution)
-    else {
-        request.refuse();
-        return Ok(refused);
-    };
-    let Some((_, zone)) = stopped_records(region, cpu) else {
-        request.refuse();
-        return Ok(refused);
-    };
-    let Some(index) = zone.spaces.find(successor.successor_mm.raw()) else {
-        request.refuse();
-        return Ok(refused);
-    };
-    let expected_ttbr = (u64::from(successor.asid.raw()) << 48) | successor.root.address().raw();
-    if !zone.spaces.bind_initial_root(
-        index,
-        successor.successor_mm.raw(),
-        expected_ttbr,
-        expected_ttbr,
-    ) || zone
-        .spaces
-        .closed_grant(index, successor.successor_mm.raw())
-        .is_none_or(|grant| grant.ttbr0 != expected_ttbr || grant.ttbr1 != expected_ttbr)
-    {
-        request.refuse();
-        return Ok(refused);
-    }
-    let Some((prepared, consumed_successor)) =
-        custody.take_native_exec_preparation(receipt, manifest, execution)
-    else {
-        request.refuse();
-        return Ok(refused);
-    };
-    if consumed_successor != successor {
-        request.refuse();
-        return Ok(refused);
-    }
-    let (physical, asid) = prepared.consume();
-    // SAFETY: the ring's reservation/retirement owner chooses and publishes
-    // this exact closed successor incarnation before crossing. The host
-    // intentionally trusts that ring-owned choice, as it does for the fork
-    // completion precedent in `fork_stock`: the sealed manifest binds the
-    // chosen incarnation to both this receipt and the stopped predecessor,
-    // while the checks above authenticate the host-retained root, ASID, and
-    // MM key rather than independently inventing a second incarnation.
-    let successor_handle = unsafe {
-        carrick_el1_abi::El1MmHandle::from_admitted_owner(
-            custody.transfer_carrier,
-            successor.successor_mm,
-            successor.root_generation,
-        )
-    };
-    let predecessor = {
-        let mut stock = custody.fork_stock.lock();
-        let predecessor_mm = carrick_core_abi::ReservationMm::new(execution.binding.mm.raw());
-        // #3799 step 7: a borrowing vfork child's predecessor is its
-        // lender's MM. The stock's own loan record says so; the commit
-        // moves only the lent record to the successor and owes no
-        // predecessor settlement.
-        if let Some((id, borrower)) = stock.owner.lifecycle_loan_of(execution) {
-            let replaced = stock.owner.replace_borrowed_for_exec_with_tag(
-                id,
-                borrower,
+    carrick_aarch64::fork_crossing::serve_exec_adopt(
+        region,
+        cpu,
+        address,
+        claimed_cpu,
+        ttbr0,
+        custody.transfer_carrier,
+        |manifest_address| {
+            let (ptr, pin) = native_service::retain_reply::<
+                carrick_core_abi::service::ExecSuccessorManifest,
+            >(custody, region, manifest_address)
+            .ok()?;
+            // SAFETY: `retain_reply` pinned the complete aligned ring-owned
+            // manifest for the duration of this synchronous crossing.
+            unsafe { carrick_aarch64::fork_crossing::RetainedRingRead::new(ptr, pin) }
+        },
+        |receipt, manifest, execution| {
+            custody.validate_native_exec_preparation(receipt, manifest, execution)
+        },
+        |execution, successor_handle, predecessor_custody| {
+            custody.fork_stock.lock().owner.validate_exec_replacement(
                 execution,
                 successor_handle,
-                successor.root,
-                asid,
-                physical,
-            );
-            // The settlement ledger is taken with the stock released, as
-            // the owned branch below takes its predecessor rows.
-            drop(stock);
-            return match replaced {
-                Ok(commit) => {
-                    custody.native_borrowed_execs.lock().adopt((), commit);
-                    request.accept();
-                    Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
-                }
-                Err((_error, _physical)) => {
-                    request.refuse();
-                    Ok(refused)
-                }
-            };
-        }
-        let child = predecessor_mm
-            .and_then(|mm| stock.owner.child_owner(mm))
-            .is_some();
-        let replaced = if child {
-            stock.owner.replace_child_for_exec_with_tag(
-                execution,
-                successor_handle,
-                successor.root,
-                asid,
-                physical,
                 predecessor_custody,
             )
-        } else {
-            stock.owner.replace_root_for_exec_with_tag(
-                execution,
-                successor_handle,
-                successor.root,
-                asid,
-                physical,
-                predecessor_custody,
-            )
-        };
-        match replaced {
-            Ok(carrick_hal::fork_stock::ExecCommit::Replaced(receipt)) => receipt,
-            Ok(carrick_hal::fork_stock::ExecCommit::Borrowed(commit)) => {
-                drop(stock);
-                custody.native_borrowed_execs.lock().adopt((), commit);
-                request.accept();
-                return Ok([METADATA_GRANT_SUCCESS, 0, 0, 0]);
-            }
-            Err((_error, _physical)) => {
-                request.refuse();
-                return Ok(refused);
-            }
-        }
-    };
-    custody.native_exec_predecessors.lock().push(predecessor);
-    request.accept();
-    Ok([METADATA_GRANT_SUCCESS, 0, 0, 0])
+        },
+        |receipt, manifest, execution| {
+            custody.take_native_exec_preparation(receipt, manifest, execution)
+        },
+        |receipt| {
+            custody
+                .native_exec_preparations
+                .lock()
+                .abort_adopted_refusal(receipt);
+        },
+        |execution, successor_handle, root, asid, physical, predecessor_custody| {
+            let mut stock = custody.fork_stock.lock();
+            stock
+                .owner
+                .replace_execution_for_exec_with_tag(
+                    execution,
+                    successor_handle,
+                    root,
+                    asid,
+                    physical,
+                    predecessor_custody,
+                )
+                .map_err(|(_error, physical)| Box::new(physical))
+        },
+        |receipt| custody.native_exec_predecessors.lock().push(receipt),
+        |commit| custody.native_borrowed_execs.lock().adopt((), commit),
+        drop,
+        |physical, _asid| drop(physical),
+    )
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2558,32 +2163,18 @@ fn service_native_exec_cancel(
     claimed_cpu: u64,
     ttbr0: u64,
 ) -> [u64; 4] {
-    let refused = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    if claimed_cpu != u64::from(cpu.raw()) || !request_has_live_vm(custody, generation) {
-        return refused;
+    if !request_has_live_vm(custody, generation) {
+        return [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
     }
-    let Some(pointer) =
-        abi_stack_ptr::<carrick_el1_abi::NativeExecCancellation>(region, cpu, address)
-    else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    // SAFETY: the stopped CPU exclusively retains its aligned crossing record.
-    let request = unsafe { &mut *pointer };
-    let Some(receipt) = request.request() else {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    };
-    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-        request.refuse();
-        return refused;
-    };
-    if !custody.cancel_native_exec_preparation(receipt, execution) {
-        request.refuse();
-        return refused;
-    }
-    if !request.accept() {
-        return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
-    }
-    [METADATA_GRANT_SUCCESS, 0, 0, 0]
+    carrick_aarch64::fork_crossing::serve_exec_cancel(
+        region,
+        cpu,
+        address,
+        claimed_cpu,
+        ttbr0,
+        |receipt, execution| custody.cancel_native_exec_preparation(receipt, execution),
+        drop,
+    )
 }
 
 /// Release the exact predecessor retained by native exec after the ring has
@@ -2603,94 +2194,65 @@ fn service_native_exec_settle(
     effects_raw: u64,
     ttbr0: u64,
 ) -> Result<[u64; 4], TrapError> {
-    let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
-    if claimed_cpu != u64::from(cpu.raw()) || !request_has_live_vm(custody, generation) {
-        return Ok(denied);
+    if !request_has_live_vm(custody, generation) {
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
-    let Some(predecessor) = carrick_el1_abi::ReservationMm::new(predecessor_raw) else {
-        return Ok(denied);
-    };
-    let Some(successor) = carrick_el1_abi::ReservationMm::new(successor_raw) else {
-        return Ok(denied);
-    };
-    let Some(effects) = carrick_el1_abi::ExecCommitEffects::from_bits(effects_raw) else {
-        return Ok(denied);
-    };
-    let Some(execution) = stopped_execution(region, cpu, ttbr0) else {
-        return Ok(denied);
-    };
-    if execution.binding.mm.raw() != successor.raw()
-        || execution.context.mm.raw().get() != successor.raw()
-    {
-        return Ok(denied);
-    }
-    let Some((_, zone)) = stopped_records(region, cpu) else {
-        return Ok(denied);
-    };
-    let receipt = {
-        let receipts = custody.native_exec_predecessors.lock();
-        receipts.iter().copied().find(|receipt| {
-            receipt.predecessor() == predecessor && receipt.successor() == successor
-        })
-    };
-    let Some(receipt) = receipt else {
-        // #3799 step 7: a borrowed exec settles with nothing to release.
-        // Only the exact lender and successor its adoption recorded do.
-        let mut borrowed = custody.native_borrowed_execs.lock();
-        if !borrowed.owes(&(), predecessor, successor) {
-            return Ok(denied);
-        }
-        if custody
-            .route_native_exec_settlement(predecessor, successor, effects)
-            .is_none()
-        {
-            return Ok(denied);
-        }
-        let spent = borrowed.settle(&(), predecessor, successor);
-        // The stock is taken with the settlement ledger released. The
-        // ring's verdict for a retained predecessor (#3799) is applied by
-        // the shared stock: its neutral `BorrowedExecSettlement` decides
-        // whether a quarantine drain is owed, and HVF supplies only its
-        // venue's drain mechanics under the same error policy as x86.
-        drop(borrowed);
-        if let Some(commit) = spent {
-            let mut stock = custody.fork_stock.lock();
-            let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
-                return Ok(denied);
-            };
-            settlement.finish_drain(|| {
-                let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-                    .ok_or_else(|| {
-                        TrapError::Hypervisor("borrowed exec settlement without active mm".into())
-                    })?;
-                let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-                reclaim_fork_stock(
-                    custody,
-                    &mut stock,
-                    &mut ledger,
-                    region,
-                    zone,
-                    active.into(),
-                )
-                .map(|_| ())
-                .map_err(|error| {
-                    TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
-                })
-            })?;
-        }
-        return Ok([METADATA_GRANT_SUCCESS, 0, 0, 0]);
-    };
-    if custody
-        .route_native_exec_settlement(predecessor, successor, effects)
-        .is_none()
-    {
-        return Ok(denied);
-    }
-    Ok(
-        if settle_native_exec_predecessor(custody, region, zone, receipt) {
-            [METADATA_GRANT_SUCCESS, 0, 0, 0]
-        } else {
-            denied
+    carrick_aarch64::fork_crossing::serve_exec_settle(
+        region,
+        cpu,
+        predecessor_raw,
+        successor_raw,
+        claimed_cpu,
+        effects_raw,
+        ttbr0,
+        |predecessor, successor| {
+            let receipts = custody.native_exec_predecessors.lock();
+            receipts.iter().copied().find(|receipt| {
+                receipt.predecessor() == predecessor && receipt.successor() == successor
+            })
+        },
+        |predecessor, successor, effects| {
+            custody.route_native_exec_settlement(predecessor, successor, effects)
+        },
+        |zone, receipt| settle_native_exec_predecessor(custody, region, zone, receipt),
+        |zone, execution, predecessor, successor, effects, route| {
+            let mut borrowed = custody.native_borrowed_execs.lock();
+            if !borrowed.owes(&(), predecessor, successor) {
+                return Ok(false);
+            }
+            if route(predecessor, successor, effects).is_none() {
+                return Ok(false);
+            }
+            let spent = borrowed.settle(&(), predecessor, successor);
+            drop(borrowed);
+            if let Some(commit) = spent {
+                let mut stock = custody.fork_stock.lock();
+                let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
+                    return Ok(false);
+                };
+                settlement.finish_drain(|| {
+                    let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+                        .ok_or_else(|| {
+                            TrapError::Hypervisor(
+                                "borrowed exec settlement without active mm".into(),
+                            )
+                        })?;
+                    let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+                    reclaim_fork_stock(
+                        custody,
+                        &mut stock,
+                        &mut ledger,
+                        region,
+                        zone,
+                        active.into(),
+                    )
+                    .map(|_| ())
+                    .map_err(|error| {
+                        TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
+                    })
+                })?;
+            }
+            Ok(true)
         },
     )
 }

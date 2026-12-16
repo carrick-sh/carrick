@@ -391,7 +391,37 @@ impl PreparedNativeExecSuccessor {
     ) {
         (self.physical, self.asid.publish())
     }
+}
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl
+    carrick_aarch64::fork_crossing::ArmPreparedExecSuccessor<crate::fork_stock::NativeChildPhysical>
+    for PreparedNativeExecSuccessor
+{
+    fn root(&self) -> carrick_guest_arch::RootGpa {
+        self.root()
+    }
+
+    fn entry(&self) -> u64 {
+        self.entry()
+    }
+
+    fn stack_pointer(&self) -> u64 {
+        self.stack_pointer()
+    }
+
+    fn consume(
+        self,
+    ) -> (
+        crate::fork_stock::NativeChildPhysical,
+        carrick_hal::asid::AsidGeneration,
+    ) {
+        self.consume()
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+impl PreparedNativeExecSuccessor {
     #[cfg(test)]
     pub(crate) fn installed_cancel_fixture(
         custody: &std::sync::Arc<CarrierVmCustody>,

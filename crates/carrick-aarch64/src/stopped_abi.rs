@@ -39,6 +39,37 @@ impl<'a> RetainedAbiRegion<'a> {
             .is_multiple_of(core::mem::align_of::<T>())
             .then_some(pointer.cast())
     }
+
+    /// The guest's shared reservation table in the retained carrier region,
+    /// where a retired MM's root leaves its owed returns for the MM's release
+    /// receipt ([`carrick_hal::fork_stock::release_unpublished_child_mm`]).
+    ///
+    /// Returns the policy- and geometry-neutral
+    /// [`carrick_core::mm::reservation::RetiredReservationTable`] view, whose
+    /// layout and `LAYOUT_HASH` are identical to the EL1 reservation table and
+    /// which exposes only whole-MM retired-return settlement and lock-free
+    /// inspection.
+    pub fn retired_reservations(
+        self,
+    ) -> Option<&'a carrick_core::mm::reservation::RetiredReservationTable> {
+        let pointer = self.record_ptr::<carrick_core::mm::reservation::RetiredReservationTable>(
+            carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+        )?;
+        // SAFETY: the zero-valid reservation table in the retained EL1 region;
+        // every field is atomic or guarded by its owner's root lock, and
+        // whole-MM settlement touches only retired MMs' deferred-return slots.
+        Some(unsafe { &*pointer })
+    }
+
+    /// The guest's shared COW grant pool in the retained carrier region.
+    pub fn cow_grant_pool(self) -> Option<&'a carrick_el1_abi::CowGrantPool> {
+        let pointer = self.record_ptr::<carrick_el1_abi::CowGrantPool>(
+            carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET as usize,
+        )?;
+        // SAFETY: zero-valid atomic `CowGrantPool` at its fixed ABI offset in
+        // the retained EL1 region for `'a`.
+        Some(unsafe { &*pointer })
+    }
 }
 
 /// Read only a complete aligned terminal record on the stopped CPU's ABI stack.
@@ -143,6 +174,32 @@ pub fn root_execution(
     )
 }
 
+/// Authenticate the exact released task on a stopped CPU in pending-retirement
+/// phase (op 5) independently of its former slot record.
+pub fn pending_retirement_child_binding(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+) -> Option<carrick_el1_abi::ExecutionBinding> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
+    carrick_core::entry::pending_retirement_matches(binding, source).then_some(binding)
+}
+
+/// Authenticate the exact released task on a stopped CPU in retired phase
+/// (ops 7 and 10) independently of its former slot record.
+pub fn retired_child_binding(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+) -> Option<carrick_el1_abi::ExecutionBinding> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
+    carrick_core::entry::retired_matches(binding, source).then_some(binding)
+}
+
 /// Queue head summary captured alongside a [`carrick_el1_abi::ArmEntryBindingFatal`] so
 /// post-mortem reports show what was queued behind the stopped CPU.
 #[derive(Clone, Copy, Debug)]
@@ -239,6 +296,66 @@ pub fn entry_binding_fatal_context(
         head_needs_host: zone.head_needs_host(slot),
         head,
     })
+}
+
+/// Test support: a retained EL1 region showing one stopped lane, for the
+/// crossings every AArch64 carrier serves (the shared rows here and each
+/// carrier's own rows over its real stage 2).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_lane {
+    #![allow(clippy::unwrap_used)]
+    use core::sync::atomic::Ordering;
+
+    /// The stopped lane's task, snapshot generation, thread generation and
+    /// root context generation.
+    pub const TASK: u64 = 41;
+    pub const SNAPSHOT: u64 = 11;
+    pub const THREAD: u64 = 101;
+    pub const ROOT_GENERATION: u64 = 77;
+
+    /// Make the zeroed EL1 region at `region` show CPU `cpu` running MM
+    /// `mm`'s issued root under `ttbr0`: the zone publishes and installs
+    /// the MM's open space on the CPU's slot, and the CPU's current-task
+    /// record names task [`TASK`] at its generations.
+    ///
+    /// # Safety
+    ///
+    /// `region` is the base of a zeroed, 16-byte-aligned EL1 region of
+    /// `EL1_REGION_SIZE` bytes that the caller exclusively owns.
+    pub unsafe fn stopped_lane(region: *mut u8, cpu: u32, mm: u64, ttbr0: u64) {
+        // SAFETY: the caller's zeroed retained ABI storage; all zone fields
+        // accept zero.
+        let zone = unsafe {
+            &*region
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let slot = carrick_guest_arch::SlotId::new(cpu as u8);
+        let space = zone.spaces.publish_closed(mm, ttbr0, ttbr0).unwrap();
+        zone.spaces.open(space);
+        zone.drive(slot, mm, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, mm, Some(3), 1, &carrick_sched_core::OwedPasses::new());
+        zone.enter_guest(slot);
+        zone.install_space(slot, mm).unwrap();
+        let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+            + cpu as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
+        // SAFETY: the zeroed current-task record of `cpu`'s slot.
+        let task = unsafe {
+            &*region
+                .add(task_offset)
+                .cast::<carrick_el1_abi::CurrentTask>()
+        };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(TASK as i32),
+            carrick_el1_abi::SnapshotGeneration::from_raw(SNAPSHOT),
+            1,
+        );
+        task.mm.key.store(mm, Ordering::Release);
+        task.mm.thread_generation.store(THREAD, Ordering::Release);
+        task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+            core::num::NonZeroU64::new(ROOT_GENERATION).unwrap(),
+        ));
+    }
 }
 
 #[cfg(test)]

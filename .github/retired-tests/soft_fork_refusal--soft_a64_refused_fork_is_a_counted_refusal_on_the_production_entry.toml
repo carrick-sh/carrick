@@ -1,0 +1,4 @@
+test = "soft_fork_refusal::soft_a64_refused_fork_is_a_counted_refusal_on_the_production_entry"
+reason = "#4102 (L6a-2 PR 3): SoftAarch64Vmm::PROFILE leaves ProcessFork::Refused and CowSupply::HostOnly for ProcessFork::Native and CowSupply::GuestGrant, serving native process fork, COW, and child exec through the shared ARM crossings."
+replaced_by = "a64_soft_run::soft_run_fork_child_writes_cow_and_parent_waits"
+pr = 4145

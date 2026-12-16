@@ -495,14 +495,13 @@ impl CarrierVmCustody {
         carrick_core_abi::service::ExecSuccessorManifestView,
     )> {
         let mut owner = self.native_exec_preparations.lock();
-        let (claim, _) = owner.sealed(receipt)?;
-        let view = manifest.open(claim.identity(), receipt)?;
-        if !claim.names_execution(self.transfer_carrier, execution) {
-            return None;
-        }
-        let predecessor = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())?;
-        let adoption = owner.adopt(receipt, predecessor).ok()?;
-        Some((adoption.data, view))
+        carrick_aarch64::fork_crossing::arm_take_exec_preparation(
+            &mut owner,
+            self.transfer_carrier,
+            receipt,
+            manifest,
+            execution,
+        )
     }
 
     pub(crate) fn validate_native_exec_preparation(
@@ -512,36 +511,27 @@ impl CarrierVmCustody {
         execution: carrick_hal::fork_stock::GrantExecution,
     ) -> Option<carrick_core_abi::service::ExecSuccessorManifestView> {
         let owner = self.native_exec_preparations.lock();
-        let (claim, prepared) = owner.sealed(receipt)?;
-        let view = manifest.open(claim.identity(), receipt)?;
-        if !claim.names_execution(self.transfer_carrier, execution)
-            || prepared.root() != view.root
-            || prepared.entry() != view.entry.raw()
-            || prepared.stack_pointer() != view.stack_pointer.raw()
-        {
-            return None;
-        }
-        Some(view)
+        carrick_aarch64::fork_crossing::arm_validate_exec_preparation(
+            &owner,
+            self.transfer_carrier,
+            receipt,
+            manifest,
+            execution,
+        )
     }
 
     pub(crate) fn cancel_native_exec_preparation(
         &self,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         execution: carrick_hal::fork_stock::GrantExecution,
-    ) -> bool {
+    ) -> Option<crate::trap::PreparedNativeExecSuccessor> {
         let mut owner = self.native_exec_preparations.lock();
-        if !owner
-            .sealed(receipt)
-            .is_some_and(|(claim, _)| claim.predecessor_is(self.transfer_carrier, execution))
-        {
-            return false;
-        }
-        let Ok((prepared, _, _)) = owner.cancel(receipt) else {
-            return false;
-        };
-        drop(owner);
-        drop(prepared);
-        true
+        carrick_aarch64::fork_crossing::arm_cancel_exec_preparation(
+            &mut owner,
+            self.transfer_carrier,
+            receipt,
+            execution,
+        )
     }
 
     /// Route the ring's settlement through the exec owner. Every HVF lane
@@ -552,17 +542,13 @@ impl CarrierVmCustody {
         successor: carrick_el1_abi::ReservationMm,
         effects: carrick_el1_abi::ExecCommitEffects,
     ) -> Option<carrick_hal::exec_owner::SettledExec> {
-        use carrick_hal::exec_owner::{ExecSettleLane, ExecSettlement};
-        match self.native_exec_preparations.lock().settle(
+        let mut owner = self.native_exec_preparations.lock();
+        carrick_aarch64::fork_crossing::arm_route_exec_settlement(
+            &mut owner,
             predecessor,
             successor,
             effects,
-            ExecSettleLane::RootCustody,
-        ) {
-            Ok(ExecSettlement::Child(settled)) => Some(settled),
-            Ok(ExecSettlement::Root(root)) => Some(root.consume()),
-            Ok(ExecSettlement::NotHere) | Err(_) => None,
-        }
+        )
     }
 
     /// Apply the exec owner's carrier-exit verdict (#2799): retire every row

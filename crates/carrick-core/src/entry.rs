@@ -534,6 +534,26 @@ pub fn terminal_matches<C: EntryContext>(
     )
 }
 
+/// Whether `binding` matches a stopped lane in `PendingRetirement` phase.
+pub fn pending_retirement_matches<C: EntryContext>(
+    binding: ExecutionBinding,
+    source: BornInZoneSource<'_, C>,
+) -> bool {
+    terminal_matches(
+        binding,
+        source,
+        carrick_sched_core::TerminalPhase::PendingRetirement,
+    )
+}
+
+/// Whether `binding` matches a stopped lane in `Retired` phase.
+pub fn retired_matches<C: EntryContext>(
+    binding: ExecutionBinding,
+    source: BornInZoneSource<'_, C>,
+) -> bool {
+    terminal_matches(binding, source, carrick_sched_core::TerminalPhase::Retired)
+}
+
 /// A compact-context receipt cannot authorize a second entry turn.
 /// ```compile_fail
 /// use carrick_core::entry::handoff_born_in_zone;

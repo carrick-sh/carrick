@@ -122,7 +122,7 @@ impl carrick_el1_abi::OwedReturnRetirement for FixtureOwedReturns<'_> {
     ) -> Result<Self::Prepared, Self::Error> {
         let mut terminals = Vec::new();
         for owed in request.iter() {
-            carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::ArmAnonymousDecode>(
+            carrick_el1::memory::owed_retired_terminals::<carrick_mmu_core::owner_mmu::Aarch64Mmu>(
                 &|pa| self.words.load(pa).ok(),
                 self.root.address().raw(),
                 owed.range.start(),

@@ -549,20 +549,12 @@ fn every_native_exclusion_site_settles_owed_returns() {
             None,
         ),
         (
+            "carrick-aarch64/src/fork_crossing.rs",
+            Some("settle_arm_exclusion("),
+        ),
+        (
             "carrick-x86-cpl0-host/src/cpl0_return_settlement.rs",
             Some("self.settle_excluded("),
-        ),
-        (
-            "carrick-vmm-hvf/src/metadata_grant.rs",
-            Some("settle_native_exclusion(custody, exclusion.proof())"),
-        ),
-        (
-            "carrick-vmm-hvf/src/metadata_grant/native_service.rs",
-            Some("settle_native_exclusion(&custody, exclusion.proof())"),
-        ),
-        (
-            "carrick-vmm-hvf/src/metadata_grant/return_settlement.rs",
-            Some("settle_native_exclusion(custody, exclusion.proof())"),
         ),
     ];
     fn walk(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {

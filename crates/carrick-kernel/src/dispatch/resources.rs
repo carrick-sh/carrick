@@ -193,6 +193,41 @@ impl NativeFsAuthority {
     }
 }
 
+/// Weak handle to a live root thread's filesystem context for op-14
+/// (`GRANT_OP_ROOT_FORK_SEED`) crossings owned by a carrier engine whose
+/// teardown outlives the root dispatcher and EL1 aperture (e.g. soft A64).
+///
+/// Holding only a `Weak` thread reference guarantees the carrier engine never
+/// extends `FileTable` or IPC-binding lifetimes past aperture retirement,
+/// while still reading the root's live `FsContext` across `chdir`/`chroot`
+/// and refusing a recycled thread identity.
+#[derive(Clone)]
+pub struct WeakHostRootForkSeed {
+    thread: std::sync::Weak<crate::kernel::objects::Thread>,
+    key: crate::kernel::objects::ThreadKey,
+}
+
+impl WeakHostRootForkSeed {
+    pub fn capture(context: &crate::kernel::KernelContext) -> Self {
+        Self {
+            thread: Arc::downgrade(context.thread()),
+            key: context.thread().key(),
+        }
+    }
+
+    pub fn seed_fork(&self, record: &mut carrick_core_abi::service::RootForkSeed) -> bool {
+        let Some(thread) = self.thread.upgrade() else {
+            return false;
+        };
+        if thread.key() != self.key {
+            return false;
+        }
+        thread
+            .fs_context()
+            .with_cwd_and_root(|cwd, root| record.serve(cwd.as_bytes(), root.map(str::as_bytes)))
+    }
+}
+
 /// Host-owned resources of a root whose execution has moved to the ring.
 ///
 /// This custody deliberately exposes neither a host descriptor table nor an
