@@ -11972,6 +11972,127 @@ mod tests {
             scheduler.close();
         }
 
+        /// #4142: `should_preempt` fires when `elapsed >= quantum` even before
+        /// the preemption timer thread posts `PreemptionReasons::FAIRNESS`
+        /// (`r.reasons == PreemptionReasons::empty()`). `refresh_fairness_slice_for_signal`
+        /// must re-anchor that elapsed-quantum fairness bounce, while refusing
+        /// an unexpired empty-reason residency and any non-`FAIRNESS` reason
+        /// (`CONTROL`, `SIGNAL`) with zero state mutation.
+        #[test]
+        fn signal_slice_refresh_reanchors_elapsed_quantum_without_posted_fairness_reason() {
+            use super::RecordingKick;
+            use crate::kernel::scheduler::{ManualClock, MonotonicClock, PreemptionReasons};
+            use std::time::{Duration, Instant};
+
+            let clock = Arc::new(ManualClock::new(Instant::now()));
+            let (kernel, root) = bootstrap(14_151);
+            publish(&root, 51);
+            let scheduler = Arc::new(Scheduler::new_with_policy_and_clock(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+                Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            ));
+            scheduler
+                .attach_preemption_driver()
+                .expect("attach preemption driver");
+            let reg = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .expect("register executor");
+            let exec_id = reg.id();
+            let need_resched = std::sync::atomic::AtomicBool::new(false);
+            scheduler
+                .make_runnable(root.thread().key())
+                .expect("make root runnable");
+            let running = scheduler.take(&reg).expect("claim root");
+            let quantum = scheduler
+                .binding_residency(exec_id)
+                .expect("residency")
+                .budget
+                .quantum();
+
+            // Negative control 1: unexpired residency with empty reasons must
+            // refuse refresh without mutating ticket or refresh count.
+            let initial_ticket = scheduler
+                .binding_residency(exec_id)
+                .expect("residency")
+                .ticket;
+            assert!(
+                !scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "unexpired empty-reason residency must refuse signal slice refresh"
+            );
+            assert_eq!(
+                scheduler
+                    .binding_residency(exec_id)
+                    .expect("residency")
+                    .ticket,
+                initial_ticket,
+                "refused refresh must leave residency ticket unchanged"
+            );
+
+            // Advance past quantum WITHOUT posting PreemptionReasons::FAIRNESS.
+            clock.advance(quantum + Duration::from_millis(1));
+            assert!(
+                scheduler
+                    .preemption
+                    .lock()
+                    .should_preempt(&running.binding, 1),
+                "elapsed >= quantum must trigger should_preempt even with empty reasons"
+            );
+
+            // Negative control 2: elapsed quantum with a non-FAIRNESS reason
+            // (`SIGNAL`) must still refuse and leave ticket untouched.
+            scheduler
+                .preemption
+                .lock()
+                .add_preemption_reason(exec_id, PreemptionReasons::SIGNAL);
+            assert!(
+                !scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "non-FAIRNESS reason must refuse even when quantum elapsed"
+            );
+            assert_eq!(
+                scheduler
+                    .binding_residency(exec_id)
+                    .expect("residency")
+                    .ticket,
+                initial_ticket
+            );
+            scheduler
+                .preemption
+                .lock()
+                .clear_preemption_reason(exec_id, PreemptionReasons::SIGNAL);
+
+            // Positive case: elapsed quantum with empty reasons refreshes the
+            // fairness slice and clears should_preempt.
+            need_resched.store(true, Ordering::Release);
+            assert!(
+                scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "elapsed-quantum residency with empty reasons must refresh fairness slice"
+            );
+            assert!(!need_resched.load(Ordering::Acquire));
+            assert!(
+                !scheduler
+                    .preemption
+                    .lock()
+                    .should_preempt(&running.binding, 1),
+                "refreshed fairness slice must clear elapsed should_preempt"
+            );
+            assert_ne!(
+                scheduler
+                    .binding_residency(exec_id)
+                    .expect("residency")
+                    .ticket,
+                initial_ticket
+            );
+
+            drop(running);
+            scheduler.detach_preemption_driver();
+            scheduler.close();
+        }
+
         /// #4142 review P0-4: a demand observation that read no demand, and
         /// applies only after a newer observation armed the leader's
         /// deadline for a zone-queued member, must not cancel that deadline.
