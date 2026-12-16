@@ -1194,13 +1194,73 @@ where
     }
 }
 
+/// Private proof that an AArch64 MM's EL1 editor is excluded AND its COW
+/// completions, retired fork holders, and owed returns have already been
+/// settled through the module-private concrete [`ArmExclusion`] venue (#4170).
+///
+/// Module-private and non-`Copy`/non-`Clone`: external crates cannot name it,
+/// clone it, or forge one with a no-op `ExclusionSettlement` venue.
+#[must_use]
+struct SettledArmExclusion<'a> {
+    exclusion: carrick_sched_core::spaces::notification::SpaceExclusion<
+        'a,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+}
+
+impl SettledArmExclusion<'_> {
+    fn proof(&self) -> &carrick_sched_core::ExcludedEditor<'_> {
+        self.exclusion.proof()
+    }
+}
+
+#[derive(Debug)]
+enum ArmExclusionError<E> {
+    Refused(carrick_sched_core::spaces::notification::ExclusionRefusal),
+    Settlement(E),
+}
+
+/// The one AArch64 editor-exclusion site in this crate: excludes `key` on
+/// `index` and runs [`carrick_hal::return_settlement::settle_cow_then_returns`]
+/// over the module-private concrete [`ArmExclusion`] venue before returning
+/// [`SettledArmExclusion`]. Any settlement error drops `exclusion`, lowering
+/// the gate before returning.
+fn try_settled_arm_exclusion<'a, V, C, R, L>(
+    access: carrick_sched_core::spaces::notification::SpaceAccess<
+        'a,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+    index: carrick_sched_core::spaces::SpaceIndex,
+    key: u64,
+    venue: &mut ArmExclusion<'_, V, C, R, L>,
+) -> Result<
+    (
+        SettledArmExclusion<'a>,
+        Option<carrick_hal::return_settlement::PauseSettlement>,
+    ),
+    ArmExclusionError<carrick_hal::TrapError>,
+>
+where
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+{
+    let exclusion = access
+        .try_exclude_editor(index, key)
+        .map_err(ArmExclusionError::Refused)?;
+    let settled = carrick_hal::return_settlement::settle_cow_then_returns(venue, exclusion.proof())
+        .map_err(ArmExclusionError::Settlement)?;
+    Ok((SettledArmExclusion { exclusion }, settled))
+}
+
 /// Settle one excluded AArch64 MM's COW completions (`settle_cow`), retired
 /// holders (`reclaim_retired`), and — when `zone_state` provides a live
 /// retained ABI region + zone and `child_root_and_loan` identifies a live
 /// native child — its ring-owned owed returns through
 /// [`carrick_hal::return_settlement::settle_cow_then_returns`] (#1482 P0-3).
-/// Every editor exclusion in this module routes through
-/// [`carrick_hal::return_settlement::try_settled_exclusion`]; passing
+/// Every editor exclusion in this module routes through the module-private
+/// `try_settled_arm_exclusion` over the concrete `ArmExclusion` venue; passing
 /// `zone_state = None` still settles COW completions and retired holders (for
 /// VM-free root settlement).
 #[allow(clippy::too_many_arguments)]
@@ -1243,11 +1303,63 @@ where
 /// Contend for exclusive editor access on `handle`'s MM space in `zone` using
 /// the shared `ContentionSource` ("not now" returns `ArmExcludedOutcome::Wait`,
 /// never an errno or fatal), settle COW completions, retired holders, and owed
-/// returns atomically via [`carrick_hal::return_settlement::try_settled_exclusion`],
-/// run `f` under `&ExcludedEditor`, and release the exclusion (delivering any
-/// woken space waiters).
+/// returns atomically via the module-private `try_settled_arm_exclusion` over
+/// the concrete `ArmExclusion` venue, run `f` under `&ExcludedEditor`, and
+/// release the exclusion (delivering any woken space waiters).
 ///
 /// The single ARM editor-exclusion owner shared by HVF and soft A64 (#4145 P0-3, P0-8).
+///
+/// External crates cannot mint a settled exclusion with a no-op
+/// `ExclusionSettlement` venue: `SettledArmExclusion`, `ArmExclusion`, and
+/// `try_settled_arm_exclusion` are module-private (`E0603`), and `carrick-hal`
+/// exposes no open-trait `try_settled_exclusion` constructor (`E0432`):
+///
+/// ```compile_fail,E0603
+/// use carrick_aarch64::fork_crossing::{SettledArmExclusion, try_settled_arm_exclusion};
+/// use carrick_hal::return_settlement::{CowSettled, ExclusionSettlement};
+/// use carrick_sched_core::spaces::SpaceIndex;
+/// use carrick_sched_core::spaces::notification::SpaceAccess;
+/// struct Noop;
+/// impl ExclusionSettlement for Noop {
+///     type Error = ();
+///     type Returns = ();
+///     fn settle_cow_completions(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>) -> Result<(), ()> { Ok(()) }
+///     fn reclaim_retired_holders(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>) -> Result<(), ()> { Ok(()) }
+///     fn settle_owed_returns(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>, _: &CowSettled<'_>) -> Result<(), ()> { Ok(()) }
+/// }
+/// fn forge<'a>(
+///     access: SpaceAccess<'a, carrick_el1_abi::Aarch64ParkedContext>,
+///     index: SpaceIndex,
+///     key: u64,
+/// ) -> Option<SettledArmExclusion<'a>> {
+///     let _ = try_settled_arm_exclusion(access, index, key, &mut Noop);
+///     None
+/// }
+/// ```
+///
+/// ```compile_fail,E0432
+/// use carrick_hal::return_settlement::{
+///     CowSettled, ExclusionSettlement, SettledSpaceExclusion, try_settled_exclusion,
+/// };
+/// use carrick_sched_core::spaces::SpaceIndex;
+/// use carrick_sched_core::spaces::notification::SpaceAccess;
+/// struct Noop;
+/// impl ExclusionSettlement for Noop {
+///     type Error = ();
+///     type Returns = ();
+///     fn settle_cow_completions(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>) -> Result<(), ()> { Ok(()) }
+///     fn reclaim_retired_holders(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>) -> Result<(), ()> { Ok(()) }
+///     fn settle_owed_returns(&mut self, _: &carrick_sched_core::ExcludedEditor<'_>, _: &CowSettled<'_>) -> Result<(), ()> { Ok(()) }
+/// }
+/// fn forge<'a>(
+///     access: SpaceAccess<'a>,
+///     index: SpaceIndex,
+///     key: u64,
+/// ) -> Option<SettledSpaceExclusion<'a>> {
+///     let _ = try_settled_exclusion(access, index, key, &mut Noop);
+///     None
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn with_arm_mm_excluded_contending<R>(
     region: RetainedAbiRegion<'_>,
@@ -1274,7 +1386,6 @@ pub fn with_arm_mm_excluded_contending<R>(
     f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
 ) -> Result<ArmExcludedOutcome<R>, carrick_hal::TrapError> {
     use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
-    use carrick_hal::return_settlement::{SettledExclusionError, try_settled_exclusion};
     use carrick_sched_core::refusal::{
         Attempt, ContentionSource, InvariantKind, Refusal, ReleaseCause, Settled,
     };
@@ -1310,18 +1421,18 @@ pub fn with_arm_mm_excluded_contending<R>(
         child_root_and_loan: Some(child_root_and_loan),
     };
     let exclusion = match source.contend(|| {
-        match try_settled_exclusion(access, index, handle.mm().raw(), &mut settlement) {
+        match try_settled_arm_exclusion(access, index, handle.mm().raw(), &mut settlement) {
             Ok((exclusion, _)) => Ok(exclusion),
-            Err(SettledExclusionError::Refused(ExclusionRefusal::Busy)) => Err(Attempt::Contended(
+            Err(ArmExclusionError::Refused(ExclusionRefusal::Busy)) => Err(Attempt::Contended(
                 ReleaseCause::Space(SpaceWaitCause::Editor),
             )),
-            Err(SettledExclusionError::Refused(ExclusionRefusal::Stale)) => {
+            Err(ArmExclusionError::Refused(ExclusionRefusal::Stale)) => {
                 Err(Attempt::Settled(Settled::Invariant(InvariantKind {
                     domain: "arm_native_service_exclusion",
                     code: 1,
                 })))
             }
-            Err(SettledExclusionError::Settlement(error)) => {
+            Err(ArmExclusionError::Settlement(error)) => {
                 Err(Attempt::Settled(Settled::Guest(error)))
             }
         }
@@ -1469,27 +1580,20 @@ where
                 reclaim_retired: Some(&reclaim_retired),
                 child_root_and_loan: Some(&child_root_and_loan),
             };
-            match carrick_hal::return_settlement::try_settled_exclusion(
-                access,
-                index,
-                target.raw(),
-                &mut settlement,
-            ) {
+            match try_settled_arm_exclusion(access, index, target.raw(), &mut settlement) {
                 Ok((exclusion, settled)) => {
                     drop(exclusion);
                     Ok(settled.unwrap_or(PauseSettlement::answer(
                         SettlementDoorbellReply::Reservations,
                     )))
                 }
-                Err(carrick_hal::return_settlement::SettledExclusionError::Refused(
-                    ExclusionRefusal::Busy,
-                )) => Ok(PauseSettlement::answer(SettlementDoorbellReply::Editor)),
-                Err(carrick_hal::return_settlement::SettledExclusionError::Refused(
-                    ExclusionRefusal::Stale,
-                )) => Ok(PauseSettlement::answer(SettlementDoorbellReply::Stale)),
-                Err(carrick_hal::return_settlement::SettledExclusionError::Settlement(error)) => {
-                    Err(error)
+                Err(ArmExclusionError::Refused(ExclusionRefusal::Busy)) => {
+                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Editor))
                 }
+                Err(ArmExclusionError::Refused(ExclusionRefusal::Stale)) => {
+                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Stale))
+                }
+                Err(ArmExclusionError::Settlement(error)) => Err(error),
             }
         })
     };
