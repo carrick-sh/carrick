@@ -312,7 +312,15 @@ impl carrick_core::mm::cow::OwnerCowMmu for X86CowMmu {
         if plan_descriptor_txn(words, &txn, root).is_err() {
             return false;
         }
-        carrick_mmu_core::x86::copy_window::validate_cow_copy_window(words, root).is_ok()
+        // `build_exec_successor` maps the vfork-shared predecessor MM's
+        // `COW_COPY_WINDOW_BASE` under `X86_COPY_WINDOW_LOCK` without holding
+        // `SpaceEditor`. Validate under the same leaf lock (matching
+        // `with_copy_aliases` below) so a concurrent exec build never makes
+        // `plan_cow_repoint` observe a live copy-window PTE as `Contended` and
+        // turn a sibling's valid COW fault into `CowDecline::Refused` (#4009).
+        with_x86_copy_window_lock(|| {
+            carrick_mmu_core::x86::copy_window::validate_cow_copy_window(words, root).is_ok()
+        })
     }
 
     fn with_copy_aliases<
@@ -1770,5 +1778,305 @@ mod x86_cow_tests {
         });
         assert_eq!(words.load(ROOT + 12288).unwrap(), 0);
         assert_eq!(words.load(ROOT + 12288 + 8).unwrap(), 0);
+    }
+
+    /// #4009: production `resolve_guest_cow::<X86CowMmu, _>` must serialize its
+    /// `plan_cow_repoint -> validate_cow_copy_window` check with a concurrent
+    /// `exec_build` copy-window user on the same vfork-shared MM. Without
+    /// `with_x86_copy_window_lock` around `validate_cow_copy_window`, the
+    /// planner reads the live copy-window PTE, returns `false`, and turns a
+    /// valid sibling COW write into `GuestCowOutcome::Declined(CowDecline::Refused)`
+    /// (`FaultVerdict::CowRefused` -> `BrokenReason::FaultSupplyCowRefused` ->
+    /// port `0xcc`).
+    #[test]
+    fn x86_cow_resolve_serializes_plan_with_concurrent_exec_copy_window() {
+        use carrick_core::mm::cow::{
+            CowCopyWindow, GuestCowOutcome, GuestCowVenue, resolve_guest_cow,
+        };
+        use carrick_el1_abi::{CowGrantPool, FrameGrantResidencyTable};
+        use carrick_guest_arch::{FrameGpa, RootGpa, UserVa};
+        use carrick_mmu_core::aarch64::SubstrateGpa;
+        use carrick_mmu_core::x86::copy_window::{
+            COW_COPY_WINDOW_BASE, provision_cow_copy_window, with_copy_window_frames,
+        };
+        use carrick_mmu_core::x86::descriptor_txn::{
+            Access, BackingIdentity, COW, MAY_WRITE, NX, PRIVATE, USER, translate,
+        };
+        use core::num::NonZeroU64;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Mutex, mpsc};
+
+        const MM_KEY: u64 = 77;
+        const STACK_VA: u64 = 0x4001_f000;
+        const STACK_FAR: u64 = 0x4001_fff8;
+        const COW_LEAF_PA: u64 = ROOT + 0x4000 + ((STACK_VA >> 12) & 511) * 8;
+        const COPY_PT0_PA: u64 = ROOT + 0x22_000;
+
+        struct HandshakeWords {
+            image: Mutex<BTreeMap<u64, u64>>,
+            leaf_reads: AtomicUsize,
+            plan_entered: Mutex<Option<mpsc::Sender<()>>>,
+            pt0_observed_nonzero: AtomicBool,
+        }
+        impl LiveDescriptorWords for HandshakeWords {
+            fn load(&self, pa: u64) -> Result<u64, DescriptorRefusal> {
+                let value = self.image.lock().unwrap().get(&pa).copied().unwrap_or(0);
+                if pa == COW_LEAF_PA {
+                    let count = self.leaf_reads.fetch_add(1, Ordering::AcqRel) + 1;
+                    // 1st read is `classify_cow_write`; 2nd read is `plan_descriptor_txn`
+                    // immediately before `validate_cow_copy_window`.
+                    if count == 2
+                        && let Some(tx) = self.plan_entered.lock().unwrap().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                }
+                if pa == COPY_PT0_PA && value != 0 {
+                    self.pt0_observed_nonzero.store(true, Ordering::Release);
+                }
+                Ok(value)
+            }
+            fn compare_exchange(
+                &self,
+                pa: u64,
+                old: u64,
+                new: u64,
+            ) -> Result<bool, DescriptorRefusal> {
+                let mut image = self.image.lock().unwrap();
+                if image.get(&pa).copied().unwrap_or(0) != old {
+                    return Ok(false);
+                }
+                image.insert(pa, new);
+                Ok(true)
+            }
+            fn store_unlinked(&self, pa: u64, value: u64) -> Result<(), DescriptorRefusal> {
+                self.image.lock().unwrap().insert(pa, value);
+                Ok(())
+            }
+            fn publish_barrier(&self) {}
+            fn invalidate_range(&self, _va: u64, _len: u64) {}
+        }
+
+        let root = RootGpa::page_aligned(FrameGpa::new(ROOT)).unwrap();
+        let copy_tables = [
+            RootGpa::page_aligned(FrameGpa::new(ROOT + 0x20_000)).unwrap(),
+            RootGpa::page_aligned(FrameGpa::new(ROOT + 0x21_000)).unwrap(),
+            RootGpa::page_aligned(FrameGpa::new(COPY_PT0_PA)).unwrap(),
+        ];
+
+        for round in 0..20u64 {
+            let words = HandshakeWords {
+                image: Mutex::new(BTreeMap::from([
+                    (
+                        ROOT + ((STACK_VA >> 39) & 511) * 8,
+                        (ROOT + 0x1000) | PRESENT | WRITE | USER,
+                    ),
+                    (
+                        ROOT + 0x1000 + ((STACK_VA >> 30) & 511) * 8,
+                        (ROOT + 0x2000) | PRESENT | WRITE | USER,
+                    ),
+                    (
+                        ROOT + 0x2000 + ((STACK_VA >> 21) & 511) * 8,
+                        (ROOT + 0x4000) | PRESENT | WRITE | USER,
+                    ),
+                    (
+                        COW_LEAF_PA,
+                        SOURCE | PRESENT | USER | NX | COW | PRIVATE | MAY_WRITE,
+                    ),
+                ])),
+                leaf_reads: AtomicUsize::new(0),
+                plan_entered: Mutex::new(None),
+                pt0_observed_nonzero: AtomicBool::new(false),
+            };
+            provision_cow_copy_window(&words, root, copy_tables).unwrap();
+
+            let pool = CowGrantPool::new();
+            let id = NonZeroU64::new(round + 1).unwrap();
+            pool.publish(
+                MM_KEY,
+                DESTINATION,
+                BackingIdentity {
+                    frame_id: id,
+                    mapping_id: id,
+                    owner_generation: id,
+                    inventory_revision: id,
+                },
+            )
+            .unwrap();
+            let residency = Box::new(FrameGrantResidencyTable::new());
+
+            let (window_live_tx, window_live_rx) = mpsc::channel::<()>();
+            let (plan_entered_tx, plan_entered_rx) = mpsc::channel::<()>();
+            *words.plan_entered.lock().unwrap() = Some(plan_entered_tx);
+
+            let words_ref = &words;
+            let (cow_outcome, copies) = std::thread::scope(|scope| {
+                let exec_holder = scope.spawn(move || {
+                    let result = super::with_x86_copy_window_lock(|| {
+                        with_copy_window_frames(
+                            words_ref,
+                            root,
+                            Some(FrameGpa::new(SOURCE + 0x2000)),
+                            Some(FrameGpa::new(DESTINATION + 0x2000)),
+                            |_, _| {
+                                window_live_tx.send(()).unwrap();
+                                // Wait until the sibling COW fault has reached
+                                // `plan_descriptor_txn`, then yield while the
+                                // copy-window PTEs are live so an unlocked
+                                // `validate_cow_copy_window` deterministically
+                                // observes `COPY_PT0_PA != 0`.
+                                plan_entered_rx
+                                    .recv_timeout(std::time::Duration::from_secs(5))
+                                    .unwrap();
+                                for _ in 0..64 {
+                                    if words_ref.pt0_observed_nonzero.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    std::thread::yield_now();
+                                }
+                            },
+                        )
+                    });
+                    assert_eq!(result, Ok(()));
+                });
+
+                window_live_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                let mut copies = 0usize;
+                let venue = GuestCowVenue::<X86CowMmu, _> {
+                    words: &words,
+                    root: SubstrateGpa(ROOT),
+                    pool: &pool,
+                    residency: &residency,
+                    copy_window: CowCopyWindow::target(&words, SubstrateGpa(ROOT)),
+                    publish_executable: None,
+                };
+                let outcome = resolve_guest_cow(
+                    &venue,
+                    MM_KEY,
+                    STACK_FAR,
+                    |from, to| {
+                        assert_eq!(
+                            (from, to),
+                            (COW_COPY_WINDOW_BASE, COW_COPY_WINDOW_BASE + 4096)
+                        );
+                        copies += 1;
+                    },
+                    || {},
+                );
+                exec_holder.join().unwrap();
+                (outcome, copies)
+            });
+
+            assert!(
+                matches!(cow_outcome, Ok(GuestCowOutcome::Resolved(_))),
+                "round {round}: concurrent exec copy-window must serialize with COW plan, not decline: {cow_outcome:?}"
+            );
+            assert!(
+                !words.pt0_observed_nonzero.load(Ordering::Acquire),
+                "round {round}: plan_cow_repoint read non-zero copy-window PTE while exec_build held X86_COPY_WINDOW_LOCK"
+            );
+            assert_eq!(copies, 1);
+            assert_eq!(
+                translate(&words, root, UserVa::new(STACK_FAR), Access::Write, true),
+                Ok(FrameGpa::new(DESTINATION + 0xff8))
+            );
+            assert_eq!(words.load(COPY_PT0_PA).unwrap(), 0);
+            assert_eq!(words.load(COPY_PT0_PA + 8).unwrap(), 0);
+        }
+    }
+
+    /// Negative witness: with `X86_COPY_WINDOW_LOCK` unheld, a genuinely stuck
+    /// non-zero copy-window PTE must still cause `resolve_guest_cow` to refuse
+    /// without copying or modifying the guest leaf, and abandon its grant.
+    #[test]
+    fn x86_cow_resolve_refuses_stuck_copy_window_when_lock_unheld() {
+        use carrick_core::mm::cow::{
+            CowCopyWindow, GuestCowOutcome, GuestCowVenue, resolve_guest_cow,
+        };
+        use carrick_el1_abi::{CowDecline, CowGrantPool, FrameGrantResidencyTable};
+        use carrick_guest_arch::{FrameGpa, RootGpa, UserVa};
+        use carrick_mmu_core::aarch64::SubstrateGpa;
+        use carrick_mmu_core::x86::copy_window::provision_cow_copy_window;
+        use carrick_mmu_core::x86::descriptor_txn::{
+            Access, BackingIdentity, COW, FaultClass, MAY_WRITE, NX, PRIVATE, USER, translate_leaf,
+        };
+        use core::num::NonZeroU64;
+
+        const MM_KEY: u64 = 78;
+        const STACK_VA: u64 = 0x4001_f000;
+        const STACK_FAR: u64 = 0x4001_fff8;
+        const COPY_PT0_PA: u64 = ROOT + 0x22_000;
+
+        let words = Words::new();
+        words.map(
+            STACK_VA,
+            SOURCE,
+            PRESENT | USER | NX | COW | PRIVATE | MAY_WRITE,
+        );
+        let root = RootGpa::page_aligned(FrameGpa::new(ROOT)).unwrap();
+        let copy_tables = [
+            RootGpa::page_aligned(FrameGpa::new(ROOT + 0x20_000)).unwrap(),
+            RootGpa::page_aligned(FrameGpa::new(ROOT + 0x21_000)).unwrap(),
+            RootGpa::page_aligned(FrameGpa::new(COPY_PT0_PA)).unwrap(),
+        ];
+        provision_cow_copy_window(&words, root, copy_tables).unwrap();
+        // Inject a stuck non-zero copy-window PTE with no lock holder.
+        words
+            .image
+            .borrow_mut()
+            .insert(COPY_PT0_PA, (SOURCE + 0x2000) | PRESENT | NX);
+
+        let id = NonZeroU64::new(9).unwrap();
+        let backing = BackingIdentity {
+            frame_id: id,
+            mapping_id: id,
+            owner_generation: id,
+            inventory_revision: id,
+        };
+        assert!(
+            !X86CowMmu::plan_cow_repoint(
+                &words,
+                ROOT,
+                carrick_core::mm::cow::CowRepointOp {
+                    mm_key: MM_KEY,
+                    grant_epoch: 1,
+                    va: STACK_VA,
+                    len: 4096,
+                    old_ipa: SOURCE,
+                    new_ipa: DESTINATION,
+                    backing,
+                    tables: Default::default(),
+                },
+            ),
+            "plan_cow_repoint must still refuse a stuck non-idle copy-window PTE when lock is unheld"
+        );
+        let pool = CowGrantPool::new();
+        pool.publish(MM_KEY, DESTINATION, backing).unwrap();
+        let residency = Box::new(FrameGrantResidencyTable::new());
+        let mut copies = 0usize;
+        let venue = GuestCowVenue::<X86CowMmu, _> {
+            words: &words,
+            root: SubstrateGpa(ROOT),
+            pool: &pool,
+            residency: &residency,
+            copy_window: CowCopyWindow::target(&words, SubstrateGpa(ROOT)),
+            publish_executable: None,
+        };
+        let outcome = resolve_guest_cow(&venue, MM_KEY, STACK_FAR, |_, _| copies += 1, || {});
+        assert_eq!(outcome, Ok(GuestCowOutcome::Declined(CowDecline::Refused)));
+        assert_eq!(copies, 0);
+        assert_eq!(
+            translate_leaf(&words, root, UserVa::new(STACK_FAR), Access::Write, true)
+                .map(|leaf| leaf.output),
+            Err(FaultClass::CowWrite),
+            "refused plan must leave the guest leaf COW-armed and unchanged"
+        );
+        // The claimed grant must have been abandoned back to the pool.
+        assert!(
+            pool.claim(MM_KEY, 0).is_some(),
+            "refused plan must abandon the claimed COW grant"
+        );
     }
 }
