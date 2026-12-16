@@ -12046,8 +12046,9 @@ fn serial_host_first_entry_replays_a_park_saved_at_its_svc() {
     );
 }
 
-/// #4099: a birth whose park an owner continuation finishes keeps its
-/// saved context: the owner, not the first entry, ends the call.
+/// #4099/#4157: a birth whose park an owner continuation finishes keeps its
+/// saved `x0` AND rewinds its `AfterSyscall` PC to the `SVC` instruction via
+/// `host_resume`, so the resumed thread re-enters its owner continuation.
 #[test]
 fn serial_host_first_entry_leaves_an_owner_continuation_as_saved() {
     let frames = first_entry_frames(19_958, |zone, id, mm| {
@@ -12067,8 +12068,927 @@ fn serial_host_first_entry_leaves_an_owner_continuation_as_saved() {
     });
     assert_eq!(
         frames,
+        [(
+            FIRST_ENTRY_PARKED_PC - carrick_guest_arch::AARCH64_SVC_LEN,
+            98,
+            FIRST_ENTRY_GATE
+        )],
+        "an owner continuation after SVC must rewind to its SVC and keep original x0"
+    );
+}
+
+/// #4157: an owner continuation already saved at its `SVC` (`AtSyscall`) is
+/// never double-rewound at first host entry and keeps its original `x0`.
+#[test]
+fn serial_host_first_entry_owner_continuation_at_syscall_does_not_double_rewind() {
+    let frames = first_entry_frames(19_960, |zone, id, mm| {
+        // SAFETY: the record is unpublished; this party owns it, and its
+        // owner continuation is published before the park.
+        unsafe {
+            zone.record(id)
+                .publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
+        }
+        park_first_entry_birth_on_gate(zone, id, mm, carrick_sched_core::SavedSyscallPc::AtSyscall);
+        wake_first_entry_birth(zone, mm)
+    });
+    assert_eq!(
+        frames,
         [(FIRST_ENTRY_PARKED_PC, 98, FIRST_ENTRY_GATE)],
-        "an owner continuation's first entry must start as saved"
+        "an owner continuation already at its SVC must not double-rewind"
+    );
+}
+
+/// #4157: the `ServiceHead::FirstEntry` arm of `probe_zone_runnable` (the exact
+/// queue-take path used by HVF and Soft A64) rewinds an `OwnerContinuation(Syscall)`
+/// birth with an asymmetric 48-bit PC and EL0 NZCV flags, and installs the rewound
+/// `pc`/`trap_pc`/`elr_el1` and original `x0` into the shared
+/// `ProcessThreadCpuReservation::for_born` image used by both ARM carriers.
+#[test]
+fn serial_host_first_entry_service_head_rewinds_owner_continuation_into_carrier_birth() {
+    let (kernel, root) = bootstrap(19_961);
+    root.thread().set_affinity(CpuAffinity::all(1));
+    let mm = root.shared().mm().id();
+    let GuestCpuState::Aarch64V1(base_cpu) = test_guest_cpu_state(0x7100) else {
+        panic!("AArch64 fixture");
+    };
+    let mut base_cpu = (*base_cpu).clone();
+    base_cpu.mm_generation = mm.raw();
+    base_cpu.asid_generation = mm.raw();
+    let template = crate::vcpu_loop::thread_adoption::ProcessThreadCpuTemplate::capture(
+        &root,
+        MigratableTaskState {
+            cpu: GuestCpuState::from_aarch64_v1(base_cpu),
+            mm,
+            asid_generation: mm.raw(),
+        },
+    )
+    .expect("capture process thread CPU template");
+    let adopted_state = Arc::new(parking_lot::Mutex::new(None::<MigratableTaskState>));
+    let script: BirthAdoptionScript = {
+        let kernel_ref = Arc::clone(&kernel);
+        let root_task_id = root.task().key().id;
+        let adopted_state = Arc::clone(&adopted_state);
+        Arc::new(move |key, frame, before_publish| {
+            let ctx = kernel_ref
+                .context(root_task_id, key.tid)
+                .map_err(|e| e.to_string())?;
+            let state = template
+                .reserve()
+                .for_born(&ctx, frame)
+                .map_err(|e| e.to_string())?;
+            super::super::thread_adoption::publish_after_retirement(key, before_publish, || {
+                *adopted_state.lock() = Some(state);
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+        })
+    };
+    let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+    let key = sibling.thread().key();
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let region =
+        carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+    // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+    let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+        &*region
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let slot = carrick_sched_core::SlotId::new(0);
+    let identity = carrick_el1_abi::ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+        serial: key.serial.raw(),
+        mm: mm.raw(),
+        file_table: sibling.resources().files().id().raw(),
+        generation: 0,
+        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+        affinity: 1,
+        lifecycle_page: 1,
+        control_slot: 1,
+    };
+    let high_pc = 0x0000_aaaa_c0de_41fc_u64;
+    let el0_nzcv = 0x6000_0000_u64;
+    let passes = carrick_sched_core::OwedPasses::new();
+    zone.drive(slot, 1, &passes);
+    zone.publish_slot(slot, identity.mm, None, 0, &passes);
+    zone.enter_guest(slot);
+    let space = zone
+        .spaces
+        .publish_closed(identity.mm, 0x1000, 0x1000)
+        .unwrap();
+    zone.spaces.open(space);
+    zone.install_space(slot, identity.mm).unwrap();
+    let id = zone.alloc_record(identity).unwrap();
+    // SAFETY: record is unpublished; this test owns its context.
+    unsafe {
+        let rec = zone.record(id);
+        rec.publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
+        let ctx = rec.ctx_mut();
+        ctx.replace_saved_pc(high_pc, carrick_sched_core::SavedSyscallPc::AfterSyscall);
+        ctx.native.pstate = el0_nzcv;
+        ctx.native.x[8] = 98;
+        ctx.native.x[0] = FIRST_ENTRY_GATE;
+        ctx.native.x[1] = 128;
+    }
+    assert!(zone.requeue_preempted(slot, id, &passes).is_queued());
+    let record = zone.record_ref(id);
+    let registration = scheduler
+        .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
+        .unwrap();
+    crate::host_globals_tests::with_test_zone(zone, || {
+        super::probe_zone_runnable(&scheduler, zone, slot, &registration)
+            .unwrap_or_else(|_| panic!("ServiceHead first-entry probe failed"));
+    });
+    scheduler.unregister_executor(&registration).unwrap();
+    assert!(
+        zone.live(record).is_none(),
+        "ServiceHead adoption must retire the zone record"
+    );
+    let state = adopted_state
+        .lock()
+        .take()
+        .expect("ServiceHead must adopt the born thread");
+    let GuestCpuState::Aarch64V1(cpu) = state.cpu else {
+        panic!("AArch64 born state");
+    };
+    let expected_pc = high_pc - carrick_guest_arch::AARCH64_SVC_LEN;
+    assert_eq!(
+        cpu.pc, expected_pc,
+        "ServiceHead birth must rewind pc to SVC"
+    );
+    assert_eq!(cpu.trap_pc, expected_pc);
+    assert_eq!(cpu.elr_el1, expected_pc);
+    assert_eq!(cpu.pstate, el0_nzcv);
+    assert_eq!(cpu.gprs[0], FIRST_ENTRY_GATE);
+    assert_eq!(cpu.gprs[8], 98);
+}
+
+/// #4157: negative witness — `OwnerContinuation(OwnerEntry::Exception)` is
+/// refused at first host entry on BOTH `PendingAdoption` and `ServiceHead`
+/// arms, leaves the thread unadopted and its saved context byte-identical, and
+/// releases `FirstEntryActivation` custody back to `Claim::FirstEntryHost`
+/// rather than stranding `Claim::Activating`.
+#[test]
+fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_custody() {
+    for (arm, pid) in [
+        (FirstEntryArm::PendingAdoption, 19_962),
+        (FirstEntryArm::ServiceHead, 19_963),
+    ] {
+        let (kernel, root) = bootstrap(pid);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let frames = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let script: BirthAdoptionScript = {
+            let frames = Arc::clone(&frames);
+            Arc::new(move |key, frame, before_publish| {
+                frames.lock().push((frame.pc, frame.x[8], frame.x[0]));
+                super::super::thread_adoption::publish_after_retirement(key, before_publish, || {
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())
+            })
+        };
+        let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let region =
+            carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+        // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+        let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+            &*region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let mm = sibling.shared().mm().id().raw();
+        let slot = carrick_sched_core::SlotId::new(0);
+        let identity = carrick_el1_abi::ThreadIdentity {
+            tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+            serial: key.serial.raw(),
+            mm,
+            file_table: sibling.resources().files().id().raw(),
+            generation: 0,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 1,
+            control_slot: 1,
+        };
+        let passes = carrick_sched_core::OwedPasses::new();
+        let (record, saved_before) = match arm {
+            FirstEntryArm::PendingAdoption => {
+                let id = zone.alloc_record(identity).unwrap();
+                // SAFETY: unpublished record owned by this test.
+                let before = unsafe {
+                    let rec = zone.record(id);
+                    rec.publish_owner_continuation(
+                        carrick_sched_core::object_wait::OwnerEntry::Exception,
+                    );
+                    let ctx = rec.ctx_mut();
+                    ctx.replace_saved_pc(
+                        FIRST_ENTRY_PARKED_PC,
+                        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+                    );
+                    ctx.native.x[8] = 98;
+                    ctx.native.x[0] = FIRST_ENTRY_GATE;
+                    *ctx
+                };
+                let seq = zone.next_seq(id);
+                let guard = zone.futex_bucket(mm, FIRST_ENTRY_GATE);
+                zone.enqueue(
+                    &guard,
+                    id,
+                    seq,
+                    mm,
+                    FIRST_ENTRY_GATE,
+                    u32::MAX,
+                    FIRST_ENTRY_WAKE_INDEX,
+                )
+                .unwrap();
+                zone.publish_park(id, seq);
+                drop(guard);
+                let record = zone.record_ref(id);
+                assert_eq!(
+                    zone.claim_for_host(
+                        record,
+                        Some(seq),
+                        carrick_el1_abi::Handback::Control,
+                        &carrick_kernel::el1_zone::HostLockWait,
+                        &|owned| {
+                            carrick_sched_core::LockWait::complete_object_wake(
+                                &carrick_kernel::el1_zone::HostLockWait,
+                                owned.zone(),
+                                owned,
+                            )
+                        },
+                        &passes,
+                    ),
+                    carrick_el1_abi::HostClaim::Claimed
+                );
+                crate::vcpu_loop::zone::owe_adoption(record);
+                (record, before)
+            }
+            FirstEntryArm::ServiceHead => {
+                zone.drive(slot, 1, &passes);
+                zone.publish_slot(slot, mm, None, 0, &passes);
+                zone.enter_guest(slot);
+                let space = zone.spaces.publish_closed(mm, 0x1000, 0x1000).unwrap();
+                zone.spaces.open(space);
+                zone.install_space(slot, mm).unwrap();
+                let id = zone.alloc_record(identity).unwrap();
+                // SAFETY: unpublished record owned by this test.
+                let before = unsafe {
+                    let rec = zone.record(id);
+                    rec.publish_owner_continuation(
+                        carrick_sched_core::object_wait::OwnerEntry::Exception,
+                    );
+                    let ctx = rec.ctx_mut();
+                    ctx.replace_saved_pc(
+                        FIRST_ENTRY_PARKED_PC,
+                        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+                    );
+                    ctx.native.x[8] = 98;
+                    ctx.native.x[0] = FIRST_ENTRY_GATE;
+                    *ctx
+                };
+                assert!(zone.requeue_preempted(slot, id, &passes).is_queued());
+                (zone.record_ref(id), before)
+            }
+        };
+        let registration = scheduler
+            .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
+            .unwrap();
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            super::probe_zone_runnable(&scheduler, zone, slot, &registration)
+        });
+        scheduler.unregister_executor(&registration).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(super::NextError::Fatal(ref why))
+                    if why.contains("owned zone continuation cannot resume on host")
+            ),
+            "{arm:?}: OwnerEntry::Exception must be refused at first entry"
+        );
+        assert!(
+            frames.lock().is_empty(),
+            "{arm:?}: refused exception owner must not adopt"
+        );
+        assert!(
+            sibling.thread().execution_state().generation().is_none(),
+            "{arm:?}: refused thread must remain unadopted"
+        );
+        assert!(
+            zone.live(record).is_some(),
+            "{arm:?}: refused record must not be retired"
+        );
+        assert_eq!(
+            zone.record(record.id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "{arm:?}: refusal must release Claim::Activating back to Claim::FirstEntryHost"
+        );
+        // SAFETY: record is host-owned in this single-threaded test.
+        let saved_after = unsafe { *zone.record(record.id).ctx_mut() };
+        assert_eq!(
+            saved_after, saved_before,
+            "{arm:?}: refused first entry must leave saved context byte-identical"
+        );
+    }
+}
+
+/// #4157: negative witness — every invalid `OwnerContinuation(Syscall)` register
+/// frame (zero PC, PC underflowing to zero after rewind, misaligned PC, non-EL0
+/// `pstate`, or corrupt `saved_syscall_pc` word) is refused at first host entry,
+/// leaves the thread unadopted and saved context unchanged, and releases
+/// `FirstEntryActivation` custody back to `Claim::FirstEntryHost`.
+#[test]
+fn serial_host_first_entry_refuses_invalid_owner_continuation_pc_pstate_and_position() {
+    use carrick_guest_arch::SavedSyscallPcWord;
+    use carrick_sched_core::SavedSyscallPc::{AfterSyscall, AtSyscall};
+
+    let high_pc = 0x0000_aaaa_c0de_41fc_u64;
+    let valid_after = SavedSyscallPcWord::new(AfterSyscall);
+    let valid_at = SavedSyscallPcWord::new(AtSyscall);
+    let corrupt_word = SavedSyscallPcWord::from_stored(0x00de_ad00);
+
+    for (pid, label, pc, pstate, word, expected_msg) in [
+        (
+            19_964,
+            "zero pc at syscall",
+            0,
+            0,
+            valid_at,
+            "owned zone continuation cannot resume on host",
+        ),
+        (
+            19_965,
+            "pc underflow to zero after rewind",
+            carrick_guest_arch::AARCH64_SVC_LEN,
+            0,
+            valid_after,
+            "owned zone continuation cannot resume on host",
+        ),
+        (
+            19_966,
+            "misaligned pc",
+            high_pc + 2,
+            0,
+            valid_after,
+            "owned zone continuation cannot resume on host",
+        ),
+        (
+            19_967,
+            "non-EL0 pstate",
+            high_pc,
+            0x3c5,
+            valid_after,
+            "owned zone continuation cannot resume on host",
+        ),
+        (
+            19_968,
+            "corrupt saved_syscall_pc word",
+            high_pc,
+            0,
+            corrupt_word,
+            "corrupt syscall position",
+        ),
+    ] {
+        let (kernel, root) = bootstrap(pid);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let frames = Arc::new(parking_lot::Mutex::new(Vec::<(u64, u64, u64)>::new()));
+        let script: BirthAdoptionScript = {
+            let frames = Arc::clone(&frames);
+            Arc::new(move |key, frame, before_publish| {
+                frames.lock().push((frame.pc, frame.x[8], frame.x[0]));
+                super::super::thread_adoption::publish_after_retirement(key, before_publish, || {
+                    Ok(())
+                })
+                .map_err(|error| error.to_string())
+            })
+        };
+        let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let region =
+            carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+        // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+        let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+            &*region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let mm = sibling.shared().mm().id().raw();
+        let id = zone
+            .alloc_record(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm,
+                file_table: sibling.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        // SAFETY: unpublished record owned by this test.
+        let saved_before = unsafe {
+            let rec = zone.record(id);
+            rec.publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
+            let ctx = rec.ctx_mut();
+            ctx.replace_saved_pc_word(pc, word);
+            ctx.native.pstate = pstate;
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = FIRST_ENTRY_GATE;
+            *ctx
+        };
+        let guard = zone.futex_bucket(mm, FIRST_ENTRY_GATE);
+        let seq = zone.next_seq(id);
+        zone.enqueue(
+            &guard,
+            id,
+            seq,
+            mm,
+            FIRST_ENTRY_GATE,
+            u32::MAX,
+            FIRST_ENTRY_WAKE_INDEX,
+        )
+        .unwrap();
+        zone.publish_park(id, seq);
+        drop(guard);
+        let record = wake_first_entry_birth(zone, mm);
+        let registration = scheduler
+            .register_executor(Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default()))))
+            .unwrap();
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            crate::vcpu_loop::zone::owe_adoption(record);
+            super::probe_zone_runnable(
+                &scheduler,
+                zone,
+                carrick_sched_core::SlotId::new(0),
+                &registration,
+            )
+        });
+        scheduler.unregister_executor(&registration).unwrap();
+        assert!(
+            matches!(
+                outcome,
+                Err(super::NextError::Fatal(ref why)) if why.contains(expected_msg)
+            ),
+            "{label}: expected Fatal containing {expected_msg:?}"
+        );
+        assert!(frames.lock().is_empty(), "{label}: must not adopt");
+        assert!(
+            sibling.thread().execution_state().generation().is_none(),
+            "{label}: thread must remain unadopted"
+        );
+        assert_eq!(
+            zone.record(record.id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "{label}: refusal must release Claim::Activating back to Claim::FirstEntryHost"
+        );
+        // SAFETY: record is host-owned in this single-threaded test.
+        let saved_after = unsafe { *zone.record(record.id).ctx_mut() };
+        assert_eq!(saved_after, saved_before, "{label}: saved context mutated");
+    }
+}
+
+/// #4157: every early return in `adopt_born_record` while holding
+/// `FirstEntryActivation` releases custody back to `Claim::FirstEntryHost`
+/// instead of stranding `Claim::Activating`, and an error *after* `before_publish`
+/// retired the record leaves the record retired without erroring on release.
+#[test]
+fn adopt_born_record_early_returns_release_activation_custody() {
+    let make_zone = || -> &'static carrick_el1_abi::ZoneTables {
+        let region =
+            carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+        // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+        unsafe {
+            &*region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        }
+    };
+
+    // 1. Missing host thread key (tid == 0).
+    {
+        let (kernel, _root) = bootstrap(19_969);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: 0,
+                serial: 0,
+                mm: 1,
+                file_table: 1,
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone.claim_current_first_entry_activation(record).unwrap();
+        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        assert!(matches!(
+            outcome,
+            Err(super::NextError::Fatal(ref why)) if why.contains("no host thread key")
+        ));
+        assert_eq!(
+            zone.record(id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "missing host thread key must release Claim::Activating"
+        );
+    }
+
+    // 2. NoHostThread (uncancelled): still fails closed AND releases custody.
+    {
+        let (kernel, _root) = bootstrap(19_970);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: 19_978,
+                serial: 919_978,
+                mm: 1,
+                file_table: 1,
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone.claim_current_first_entry_activation(record).unwrap();
+        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        assert!(matches!(
+            outcome,
+            Err(super::NextError::Fatal(ref why)) if why.contains("no host thread")
+        ));
+        assert_eq!(
+            zone.record(id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "NoHostThread fail-closed must release Claim::Activating"
+        );
+    }
+
+    // 3. Factory returns Err BEFORE calling before_publish: custody released.
+    {
+        let (kernel, root) = bootstrap(19_971);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let script: BirthAdoptionScript = Arc::new(|_key, _frame, _before_publish| {
+            Err("simulated pre-retire adoption failure".into())
+        });
+        let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm: sibling.shared().mm().id().raw(),
+                file_table: sibling.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone.claim_current_first_entry_activation(record).unwrap();
+        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        assert!(matches!(
+            outcome,
+            Err(super::NextError::Fatal(ref why)) if why.contains("simulated pre-retire")
+        ));
+        assert_eq!(
+            zone.record(id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "pre-retire factory Err must release Claim::Activating"
+        );
+    }
+
+    // 4. Factory returns Err AFTER calling before_publish: record stays retired.
+    {
+        let (kernel, root) = bootstrap(19_972);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let script: BirthAdoptionScript = Arc::new(|_key, _frame, before_publish| {
+            before_publish()?;
+            Err("simulated post-retire adoption failure".into())
+        });
+        let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm: sibling.shared().mm().id().raw(),
+                file_table: sibling.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone.claim_current_first_entry_activation(record).unwrap();
+        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        assert!(matches!(
+            outcome,
+            Err(super::NextError::Fatal(ref why)) if why.contains("simulated post-retire")
+        ));
+        assert!(
+            zone.live(record).is_none(),
+            "post-retire factory Err must leave the record retired"
+        );
+    }
+
+    // 5. Factory returns Ok(()) WITHOUT calling before_publish: fails closed AND releases custody.
+    {
+        let (kernel, root) = bootstrap(19_973);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let script: BirthAdoptionScript = Arc::new(|_key, _frame, _before_publish| Ok(()));
+        let sibling = abi_born_sibling_adopting(&kernel, &root, Some(script));
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm: sibling.shared().mm().id().raw(),
+                file_table: sibling.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone.claim_current_first_entry_activation(record).unwrap();
+        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        assert!(matches!(
+            outcome,
+            Err(super::NextError::Fatal(ref why)) if why.contains("omitted retirement")
+        ));
+        assert_eq!(
+            zone.record(id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "omitted retirement must release Claim::Activating"
+        );
+    }
+}
+
+/// #4157: two live worker threads racing `probe_zone_runnable` over two live
+/// born `OwnerContinuation(Syscall)` threads (`AfterSyscall` and `AtSyscall`)
+/// plus one refused `OwnerEntry::Exception` born thread on the same zone adopt
+/// each valid birth exactly once with its exact PC and `x0`, and leave the
+/// refused birth in `Claim::FirstEntryHost`.
+#[test]
+fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_contention() {
+    use std::sync::Barrier;
+
+    let (kernel, root) = bootstrap(19_974);
+    root.thread().set_affinity(CpuAffinity::all(2));
+    let adopted = Arc::new(parking_lot::Mutex::new(Vec::<(ThreadKey, u64, u64)>::new()));
+    let script: BirthAdoptionScript = {
+        let adopted = Arc::clone(&adopted);
+        Arc::new(move |key, frame, before_publish| {
+            super::super::thread_adoption::publish_after_retirement(key, before_publish, || {
+                adopted.lock().push((key, frame.pc, frame.x[0]));
+                Ok(())
+            })
+            .map_err(|error| error.to_string())
+        })
+    };
+    let sib_after = abi_born_sibling_adopting(&kernel, &root, Some(script));
+    let sib_at = abi_born_sibling_published(&kernel, &root);
+    let sib_exc = abi_born_sibling_published(&kernel, &root);
+    let scheduler = Arc::new(Scheduler::new(kernel));
+    let region =
+        carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+    // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+    let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+        &*region
+            .as_ptr()
+            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let mm = root.shared().mm().id().raw();
+    let alloc_and_park = |sib: &KernelContext,
+                          entry: carrick_sched_core::object_wait::OwnerEntry,
+                          pc: u64,
+                          position: carrick_sched_core::SavedSyscallPc,
+                          gate: u64|
+     -> carrick_el1_abi::RecordRef {
+        let key = sib.thread().key();
+        let id = zone
+            .alloc_record(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm,
+                file_table: sib.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 0b11,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        // SAFETY: unpublished record owned by this test.
+        unsafe {
+            let rec = zone.record(id);
+            rec.publish_owner_continuation(entry);
+            let ctx = rec.ctx_mut();
+            ctx.replace_saved_pc(pc, position);
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = gate;
+        }
+        let guard = zone.futex_bucket(mm, gate);
+        let seq = zone.next_seq(id);
+        zone.enqueue(&guard, id, seq, mm, gate, u32::MAX, FIRST_ENTRY_WAKE_INDEX)
+            .unwrap();
+        zone.publish_park(id, seq);
+        drop(guard);
+        let record = zone.record_ref(id);
+        assert_eq!(
+            zone.claim_for_host(
+                record,
+                Some(seq),
+                carrick_el1_abi::Handback::Control,
+                &carrick_kernel::el1_zone::HostLockWait,
+                &|owned| {
+                    carrick_sched_core::LockWait::complete_object_wake(
+                        &carrick_kernel::el1_zone::HostLockWait,
+                        owned.zone(),
+                        owned,
+                    )
+                },
+                &carrick_sched_core::OwedPasses::new(),
+            ),
+            carrick_el1_abi::HostClaim::Claimed
+        );
+        record
+    };
+
+    let pc_after = 0x0000_aaaa_c0de_41fc_u64;
+    let pc_at = 0x0000_bbbb_c0de_5200_u64;
+    let gate_after = FIRST_ENTRY_GATE;
+    let gate_at = FIRST_ENTRY_GATE + 0x100;
+    let gate_exc = FIRST_ENTRY_GATE + 0x200;
+
+    let rec_after = alloc_and_park(
+        &sib_after,
+        carrick_sched_core::object_wait::OwnerEntry::Syscall,
+        pc_after,
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        gate_after,
+    );
+    let rec_at = alloc_and_park(
+        &sib_at,
+        carrick_sched_core::object_wait::OwnerEntry::Syscall,
+        pc_at,
+        carrick_sched_core::SavedSyscallPc::AtSyscall,
+        gate_at,
+    );
+    let rec_exc = alloc_and_park(
+        &sib_exc,
+        carrick_sched_core::object_wait::OwnerEntry::Exception,
+        pc_after,
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        gate_exc,
+    );
+
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let total_exc_refusals: usize = std::thread::scope(|scope| {
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for (slot_idx, order) in [
+            (0usize, [rec_after, rec_at, rec_exc]),
+            (1usize, [rec_at, rec_after, rec_exc]),
+        ] {
+            let scheduler = Arc::clone(&scheduler);
+            let barrier = Arc::clone(&barrier);
+            let share = host_globals.share();
+            handles.push(scope.spawn(move || {
+                crate::host_globals_tests::with_shared_test_zone(share, zone, || {
+                    let reg = scheduler
+                        .register_executor(Arc::new(WorkerKick::new(Arc::new(
+                            ReceiptLog::default(),
+                        ))))
+                        .unwrap();
+                    barrier.wait();
+                    let mut exc_refusals = 0usize;
+                    for rec in order {
+                        crate::vcpu_loop::zone::owe_adoption(rec);
+                        let res = super::probe_zone_runnable(
+                            &scheduler,
+                            zone,
+                            carrick_sched_core::SlotId::new(slot_idx as u8),
+                            &reg,
+                        );
+                        if rec == rec_exc {
+                            match res {
+                                Err(super::NextError::Fatal(why))
+                                    if why.contains(
+                                        "owned zone continuation cannot resume on host",
+                                    ) =>
+                                {
+                                    exc_refusals += 1;
+                                }
+                                Ok(_) => {
+                                    // Lost the race while the peer briefly held Claim::Activating;
+                                    // must never have adopted `sib_exc`.
+                                }
+                                Err(super::NextError::Fatal(why)) => {
+                                    panic!("unexpected fatal error on rec_exc: {why}")
+                                }
+                                Err(super::NextError::Queue(err)) => {
+                                    panic!("unexpected queue error on rec_exc: {err:?}")
+                                }
+                                Err(super::NextError::CarrierClosing) => {
+                                    panic!("unexpected CarrierClosing on rec_exc")
+                                }
+                            }
+                        } else {
+                            match res {
+                                Ok(_) => {}
+                                Err(super::NextError::Fatal(why)) => {
+                                    panic!("valid owner continuation fatal: {why}")
+                                }
+                                Err(super::NextError::Queue(err)) => {
+                                    panic!("valid owner continuation queue error: {err:?}")
+                                }
+                                Err(super::NextError::CarrierClosing) => {
+                                    panic!("valid owner continuation CarrierClosing")
+                                }
+                            }
+                        }
+                    }
+                    scheduler.unregister_executor(&reg).unwrap();
+                    exc_refusals
+                })
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker joined"))
+            .sum()
+    });
+    drop(host_globals);
+    assert!(
+        total_exc_refusals >= 1,
+        "at least one racing worker must observe the exception owner refusal"
+    );
+
+    let mut got = adopted.lock().clone();
+    got.sort_by_key(|(k, _, _)| k.tid.raw());
+    let mut expected = vec![
+        (
+            sib_after.thread().key(),
+            pc_after - carrick_guest_arch::AARCH64_SVC_LEN,
+            gate_after,
+        ),
+        (sib_at.thread().key(), pc_at, gate_at),
+    ];
+    expected.sort_by_key(|(k, _, _)| k.tid.raw());
+    assert_eq!(
+        got, expected,
+        "each valid owner continuation must be adopted once with its exact PC and x0"
+    );
+    assert!(zone.live(rec_after).is_none());
+    assert!(zone.live(rec_at).is_none());
+    assert!(
+        zone.live(rec_exc).is_some(),
+        "refused exception record must remain live"
+    );
+    assert_eq!(
+        zone.record(rec_exc.id).claim(),
+        carrick_el1_abi::Claim::FirstEntryHost {
+            incarnation: rec_exc.incarnation,
+        },
+        "refused exception record must not remain stranded in Claim::Activating"
     );
 }
 
