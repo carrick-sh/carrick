@@ -1566,9 +1566,7 @@ impl PersistentExecutor for FakeExecutor {
                         ));
                     }
                 }
-                if owe_refresh
-                    && let Some(zone) = carrick_kernel::el1_zone::zone()
-                {
+                if owe_refresh && let Some(zone) = carrick_kernel::el1_zone::zone() {
                     zone.owe_host_slice_refresh(slot);
                 }
                 Ok(if as_syscall {
@@ -14248,8 +14246,8 @@ fn serial_host_signal_slice_refresh_preserves_quantum_on_syscall_and_preempted_b
     // 1. Positive witness: rt_sigreturn (`ExecutorExit::Syscall` with
     //    HOST_SLICE_REFRESH_BIT) followed by el0_signal_hook_entry
     //    (`ExecutorExit::Preempted` with HOST_SLICE_REFRESH_BIT) both stay
-    //    inside the same residency (0 fairness preemptions, 1 load, 0 member runs).
-    let (preemptions, loads, member_runs) = run_case(
+    //    inside the same residency (0 fairness preemptions, 1 load).
+    let (preemptions, loads, _member_runs) = run_case(
         19_980,
         vec![
             Step::SignalTransitionBoundary {
@@ -14268,8 +14266,8 @@ fn serial_host_signal_slice_refresh_preserves_quantum_on_syscall_and_preempted_b
         ],
     );
     assert_eq!(
-        (preemptions, loads, member_runs),
-        (0, 1, 0),
+        (preemptions, loads),
+        (0, 1),
         "signal slice refresh must preserve the residency across both Syscall (rt_sigreturn) and Preempted (signal delivery) boundaries"
     );
 

@@ -912,6 +912,14 @@ where
             // pure-`FAIRNESS` kick bounced the return boundary before EL0
             // retired an instruction, re-anchor the residency's fairness slice
             // (bounded per residency) and re-enter EL0 (#4142).
+            //
+            // Caught-signal delivery (`el0_signal_hook_entry`) surfaces as
+            // `ExecutorExit::Preempted`, while `rt_sigreturn`
+            // (`FamilyCompletion::FrameRestored` with `PENDING_HOST_KICK_BIT`)
+            // exits through `Action::ServedWithWork` -> `ExecutorExit::Syscall`
+            // and reaches `scheduler.should_preempt(&running)`. Handle both
+            // through one refresh check while still consuming the bit on every
+            // non-preempted ordinary syscall so it never leaks.
             if !is_consumed
                 && matches!(exit, ExecutorExit::Preempted)
                 && !carrick_hal::vcpu_run::current_shutdown_requested()
@@ -924,17 +932,22 @@ where
                 continue 'quantum;
             }
             if !is_consumed && matches!(exit, ExecutorExit::Syscall) {
-                if let Some((slot, zone)) =
-                    backend.zone_slot().zip(carrick_kernel::el1_zone::zone())
-                {
-                    let _ = zone.take_host_slice_refresh(slot);
-                }
+                let slice_refresh = backend
+                    .zone_slot()
+                    .zip(carrick_kernel::el1_zone::zone())
+                    .is_some_and(|(slot, zone)| zone.take_host_slice_refresh(slot));
                 scheduler.note_syscall_boundary(&running);
                 receipts.record(
                     executor_id,
                     ExecutorPoolEvent::OrdinarySyscall { thread, generation },
                 );
                 if scheduler.should_preempt(&running) {
+                    if !carrick_hal::vcpu_run::current_shutdown_requested()
+                        && slice_refresh
+                        && scheduler.refresh_fairness_slice_for_signal(&running, &kick.need_resched)
+                    {
+                        continue 'quantum;
+                    }
                     break 'quantum (ExecutorExit::Preempted, settlement_auth);
                 }
                 continue 'quantum;

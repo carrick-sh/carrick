@@ -1947,9 +1947,11 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
     let task = task_for(101);
     let counters = counters();
 
-    // Part 1: a host-loaded slot bound to the neutral scheduler (`bound_cpu =
-    // Some(0)`, `current = None`) delegates fairness preemption to the neutral
-    // scheduler (#4141) and does not arm a competing EL1 slice timer.
+    // Part 1: a standalone slot without a host fairness owner still arms EL1's
+    // slice timer; once a neutral host scheduler takes ownership
+    // (`set_host_fairness_owner(true)` on a `bound_cpu = Some(0)`,
+    // `current = None` slot, #4141/#4142), EL1 delegates fairness preemption to
+    // the neutral scheduler and does not arm a competing slice timer.
     {
         let zone = zone();
         host_publish(&zone, SLOT, MM, Some(0), 0);
@@ -1968,9 +1970,28 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
         }
         .serve_irq(&mut frame);
         assert_eq!(action, carrick_el1_abi::Action::Served);
+        assert!(
+            cpu.timer.is_some(),
+            "standalone slot without a host fairness owner must keep EL1's slice timer"
+        );
+
+        zone.set_host_fairness_owner(true);
+        let (mut owned_frame, mut owned_cpu) = live(0xA, 0x1000, FUTEX_WAKE_PRIVATE, 1);
+        owned_cpu.pending.push_back(GIC_RESCHED_INTID);
+        let owned_action = Sched {
+            handoff: None,
+            zone: &zone,
+            slot: SLOT,
+            task: &task,
+            cpu: &mut owned_cpu,
+            user: &HardwareUserWord,
+            counters,
+        }
+        .serve_irq(&mut owned_frame);
+        assert_eq!(owned_action, carrick_el1_abi::Action::Served);
         assert_eq!(
-            cpu.timer, None,
-            "host-loaded scheduler slot must not arm a competing EL1 slice timer"
+            owned_cpu.timer, None,
+            "host-loaded scheduler slot with host fairness owner must not arm a competing EL1 slice timer"
         );
     }
 
