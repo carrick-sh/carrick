@@ -968,39 +968,16 @@ fn publish_one_ready_grant(pool: &carrick_el1_abi::CowGrantPool, mm: u64, ipa: u
 /// retained EL1 region or global `ZoneTables`).
 #[test]
 fn settle_arm_exclusion_runs_cow_and_reclaim_without_zone_state() {
-    use carrick_sched_core::spaces::notification::{
-        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
-    };
-
-    let mut storage = carrick_test_support::TestEl1Region::zeroed();
-    let ptr = stopped_lane(&mut storage);
-    let cpu = carrick_guest_arch::CpuId::new(CPU);
-    // SAFETY: test owns the region exclusively.
-    let region =
-        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
-    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
-    let index = zone.spaces.find(5).unwrap();
-    let deliver = |_: &carrick_el1_abi::ZoneTables,
-                   _: carrick_sched_core::Waker,
-                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-        '_,
-        carrick_el1_abi::Aarch64ParkedContext,
-    >| {
-        let _ = effects.defer_handbacks();
-    };
-    let exclusion = SpaceAccess::notified(SpaceReleaseVenue {
-        zone,
-        waker: carrick_sched_core::Waker::Host,
-        deliver: SpaceWakeDelivery::Captured(&deliver),
-    })
-    .try_exclude_editor(index, 5)
-    .unwrap();
+    let spaces = carrick_sched_core::AddressSpaces::new();
+    let index = spaces.publish_closed(5, TTBR0, TTBR0).unwrap();
+    spaces.open(index);
+    let excluded = spaces.raise_and_wait_for_editor(index, || {});
     let lock = carrick_hal::return_settlement::SettlementLock::new();
     let mut cow_key = None;
     let mut reclaim_key = None;
     let mut loan_looked_up = false;
     let settled = settle_arm_exclusion(
-        exclusion.proof(),
+        &excluded,
         None,
         &NoVenue,
         &lock,
