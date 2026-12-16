@@ -178,6 +178,8 @@ fn service_failure_from_errno(errno: LinuxErrno) -> carrick_core_abi::service::S
 /// Prepared successor image, lazy ELF reservation data, and retained
 /// executable identity for a native forked child's `execve`.
 pub(crate) struct PreparedNativeExec {
+    #[allow(dead_code)]
+    // HVF builds GuestMappingPlan before finish_prepared_native_exec; non-HVF carriers read this field
     pub(crate) address_space: AddressSpace,
     pub(crate) successor: carrick_kernel::dispatch::NativeSuccessorImage,
     pub(crate) executable: std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>,
