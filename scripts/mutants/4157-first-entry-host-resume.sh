@@ -68,7 +68,7 @@ run_runtime_tests "$log_dir/baseline.log" \
     host_birth_without_a_host_thread \
     residency::tests \
     zone_wait_return_tests
-echo "baseline 28 focused witnesses: ok"
+echo "baseline focused witnesses: ok"
 
 if (( repeat > 0 )); then
     start_load
@@ -155,6 +155,17 @@ elif name == 'M5-omit-host-resume-in-shared-helper':
     })?;"""
     after = """    let _ = parked.resume_disposition();
     let mut native = ctx.native;"""
+elif name == 'M6-omit-stale-record-custody-consume':
+    p = Path(executor_path)
+    before = """        let Some(live) = zone.live(record) else {
+            if let Some(remaining) = custody.take() {
+                let _ = zone.release_first_entry_activation(remaining);
+            }
+            return Ok(false);
+        };"""
+    after = """        let Some(live) = zone.live(record) else {
+            return Ok(false);
+        };"""
 else:
     raise SystemExit(f'unknown mutant {name}')
 
@@ -186,7 +197,8 @@ if (( $# == 0 )); then
         M2-unconditional-rewind-ignoring-position \
         M3-omit-adopt-custody-release-funnel \
         M4-omit-host-resume-in-residency \
-        M5-omit-host-resume-in-shared-helper
+        M5-omit-host-resume-in-shared-helper \
+        M6-omit-stale-record-custody-consume
 fi
 
 for mutant in "$@"; do
@@ -253,6 +265,11 @@ for mutant in "$@"; do
             expect_red "$mutant" shared-residency-refusals \
                 "exception owner: materialize_zone_in must refuse" \
                 a_materialized_owner_continuation_refuses_invalid_disposition_pc_pstate_and_position
+            ;;
+        M6-omit-stale-record-custody-consume)
+            expect_red "$mutant" stale-incarnation-ok-false \
+                "stale incarnation must return Ok(false), not Fatal" \
+                adopt_born_record_early_returns_release_activation_custody
             ;;
     esac
 done
