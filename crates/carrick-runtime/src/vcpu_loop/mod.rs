@@ -2576,7 +2576,7 @@ where
         // is unchanged: the authority mutex is a leaf
         // (`frame_inventory.rs` never calls out while holding it).
         let published = commit.map_or(Ok(()), |commit| {
-            apply_alias_frame_inventory(kernel_context, commit)
+            apply_hvpatch_alias_frame_inventory(kernel_context, commit, &registry)
         });
         drop(registry);
         if let Err(error) = published {
@@ -2747,6 +2747,19 @@ fn require_non_blocking_split(
             "{context}: {blocking:?}"
         ))),
     }
+}
+
+/// Publish a backend-staged HVPatch alias [`carrick_hal::FrameInventoryCommit`]
+/// while proving by type that the caller holds a live
+/// [`crate::fork_quiesce::FrameRegistryGuard`].
+///
+/// Releasing the registry guard before publication is a compile error (`E0382`).
+fn apply_hvpatch_alias_frame_inventory(
+    context: &KernelContext,
+    commit: carrick_hal::FrameInventoryCommit<()>,
+    _registry: &crate::fork_quiesce::FrameRegistryGuard<'_>,
+) -> Result<(), carrick_kernel::kernel::FrameInventoryError> {
+    apply_alias_frame_inventory(context, commit)
 }
 
 pub(crate) struct PendingSignalAction {

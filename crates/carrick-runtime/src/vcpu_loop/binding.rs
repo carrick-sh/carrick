@@ -11985,6 +11985,16 @@ mod tests {
     #[test]
     fn alias_install_publishes_inventory_before_releasing_the_topology_lock() {
         let source = include_str!("mod.rs");
+        let (_, helper_sig) = source
+            .split_once("fn apply_hvpatch_alias_frame_inventory(")
+            .expect("apply_hvpatch_alias_frame_inventory helper exists");
+        let (helper_sig, _) = helper_sig
+            .split_once(") -> Result<(), carrick_kernel::kernel::FrameInventoryError>")
+            .expect("apply_hvpatch_alias_frame_inventory signature ends with Result");
+        assert!(
+            helper_sig.contains("_registry: &crate::fork_quiesce::FrameRegistryGuard<'_>"),
+            "apply_hvpatch_alias_frame_inventory must require a live FrameRegistryGuard reference"
+        );
         let arm = source
             .split("fn install_hvpatch_host_alias(")
             .nth(1)
@@ -11993,6 +12003,13 @@ mod tests {
             .split("\n    pub(super) fn complete_returned(")
             .next()
             .expect("the alias-install helper ends before complete_returned");
+        assert!(
+            !arm.contains("acquire_topology_lock("),
+            "install_hvpatch_host_alias must not acquire the carrier topology lock"
+        );
+        let acquire = arm
+            .find("FrameRegistryGuard::acquire(")
+            .expect("the arm acquires the leaf FrameRegistryGuard");
         // Anchor after the backend commit is taken: the failed-install
         // rollback above it drops the lock too, and must not satisfy this.
         let tail = arm
@@ -12000,11 +12017,18 @@ mod tests {
             .nth(1)
             .expect("the arm takes the backend alias commit");
         let publish = tail
-            .find("apply_alias_frame_inventory(kernel_context, commit)")
-            .expect("the arm publishes the alias inventory");
+            .find("apply_hvpatch_alias_frame_inventory(kernel_context, commit, &registry)")
+            .expect("the arm publishes the alias inventory under &registry");
         let release = tail
             .find("drop(registry);")
             .expect("the arm releases the registry guard after the commit is taken");
+        let take_offset = arm
+            .find("engine.take_alias_inventory()")
+            .expect("the arm takes the backend alias commit");
+        assert!(
+            acquire < take_offset + publish,
+            "FrameRegistryGuard::acquire must precede alias inventory publication"
+        );
         assert!(
             publish < release,
             "alias inventory publication must complete under the leaf registry guard"
