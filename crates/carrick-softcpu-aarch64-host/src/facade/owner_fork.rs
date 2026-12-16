@@ -50,12 +50,15 @@ use core::num::NonZeroU64;
 use std::ptr::NonNull;
 
 use carrick_aarch64::owner_fork::{
-    OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend, OwnerForkPinRelease,
-    OwnerForkRecordSnapshot, RetainedOwnerForkExtent,
+    NativeChildPhysical, OwnerForkBrand, OwnerForkMappingView, OwnerForkPhysicalBackend,
+    OwnerForkPinRelease, OwnerForkRecordSnapshot, RetainedOwnerForkExtent,
 };
 use carrick_core::mm::own::{CarrierId, GpaExtent, Pin, PinRefusal, Refused};
 use carrick_core::mm::retirement::CarrierStage2RecordId;
+use carrick_guest_arch::{FrameGpa, KernelVa};
 use carrick_hal::TrapError;
+use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+use carrick_hal::fork_stock::{ForkCustodySink, RetiredCustody};
 use carrick_mmu_core::aarch64::PageTableError;
 
 use super::{
@@ -138,10 +141,47 @@ unsafe impl OwnerForkMappingView for SoftWindowView {
     fn mark_icache_dirty(&self, _offset: usize, _len: usize) {}
 }
 
-/// The soft carrier never has a native-frame owner to upgrade: its frames
-/// live in its windows.
+/// One backing window supplied to a soft native child (anonymous/COW fault or
+/// native exec). Retiring it checks both the exact window and its extent token
+/// so a stale owner never touches a recycled window at the same IPA.
 #[derive(Debug)]
-pub(crate) enum SoftNativeOwner {}
+pub(crate) struct SoftNativeOwner {
+    window: GpaExtent,
+    extent_token: u64,
+}
+
+impl SoftNativeOwner {
+    #[allow(dead_code)]
+    pub(crate) fn new(window: GpaExtent, extent_token: u64) -> Self {
+        Self {
+            window,
+            extent_token,
+        }
+    }
+
+    /// Release an unused supplied backing window in `stage2`. Matches both
+    /// `window` and `extent_token` so a recycled successor at the same IPA is
+    /// never touched. Active pins defer unmap (`RetainUntilMmRetirement`).
+    pub(crate) fn release_unused_in(
+        &self,
+        stage2: &mut SoftStage2,
+    ) -> Result<carrick_hal::physical_grants::PhysicalGrantRelease, TrapError> {
+        let Some(live) = stage2.core.live_extent_at(self.window.ipa()) else {
+            return Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released);
+        };
+        if live.extent != self.window || live.id.token() != self.extent_token {
+            return Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released);
+        }
+        match stage2.retire_window(self.window)? {
+            super::WindowRetirement::Unmapped { .. } => {
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released)
+            }
+            super::WindowRetirement::Deferred => {
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement)
+            }
+        }
+    }
+}
 
 impl SoftStage2 {
     /// Pin `[ipa, ipa + len)` for a fork's custody, with a view of its bytes
@@ -385,6 +425,79 @@ impl WindowBacking {
     }
 }
 
+/// One soft fork child's physical custody: the parent frames its fork
+/// pinned, each a [`SoftFramePin`] beside a view of its window. The soft
+/// stock holds one per child MM (#4102 L6a-2 PR 3), and only the soft sink
+/// ends one.
+pub(crate) type SoftChildPhysical =
+    NativeChildPhysical<SoftOwnerForkBrand, SoftFramePin, SoftWindowView, SoftNativeOwner>;
+
+/// The stage 2 one soft fork crossing (or the carrier's teardown) borrows,
+/// shared by the neutral steps it serves: their frame-venue reads
+/// ([`ForkFrameVenue`]), the parent pins a reserve retains, and the custody
+/// releases the neutral stock decides
+/// (`carrick_hal::fork_stock::ForkCustodySink`). Each use borrows the stage
+/// 2 for its own call only: a neutral step reads its venue, retains and
+/// releases one after another, never nested. A soft custody holds linear
+/// pins, so it never names `DropReleases`: this is its only sink, and every
+/// pin it ends goes back to the core under this borrow, through the sealed
+/// [`NativeChildPhysical::release`].
+pub(crate) struct SoftCrossingStage2<'s> {
+    stage2: RefCell<&'s mut SoftStage2>,
+}
+
+impl<'s> SoftCrossingStage2<'s> {
+    pub(crate) fn new(stage2: &'s mut SoftStage2) -> Self {
+        Self {
+            stage2: RefCell::new(stage2),
+        }
+    }
+
+    /// The borrowed stage 2, for one mechanics step of the crossing.
+    pub(crate) fn stage2(&self) -> core::cell::RefMut<'_, &'s mut SoftStage2> {
+        self.stage2.borrow_mut()
+    }
+}
+
+// SAFETY: every answer is the borrowed `SoftStage2`'s own (its
+// `ForkFrameVenue` contract), read under a borrow of this crossing's stage 2.
+unsafe impl ForkFrameVenue for SoftCrossingStage2<'_> {
+    fn frame_host(&self, frame: FrameGpa, len: usize) -> Option<NonNull<u8>> {
+        self.stage2.borrow().frame_host(frame, len)
+    }
+
+    fn retained_metadata(
+        &self,
+        address: KernelVa,
+        len: usize,
+    ) -> Option<(NonNull<u8>, u64, usize)> {
+        self.stage2.borrow().retained_metadata(address, len)
+    }
+}
+
+impl ForkCustodySink<SoftChildPhysical> for &SoftCrossingStage2<'_> {
+    /// The stage 2's own carrier: the identity its stock was made for
+    /// (`SoftForkStock::new`) and its owner-fork backend transfers under.
+    fn carrier(&self) -> NonZeroU64 {
+        self.stage2.borrow().core.carrier().raw()
+    }
+
+    fn release(&mut self, retired: RetiredCustody<SoftChildPhysical>) {
+        let mut stage2 = self.stage2.borrow_mut();
+        retired.into_custody().release_with_backings(
+            &SOFT_OWNER_FORK_SEAL,
+            &mut **stage2,
+            |stage2, backing| {
+                if let Err(error) = backing.release_unused_in(stage2) {
+                    soft_carrier_broken(format_args!(
+                        "soft fork custody failed to release supplied window {:?}: {error:?}",
+                        backing.window
+                    ));
+                }
+            },
+        );
+    }
+}
 /// The neutral custody hands each pin it ends to the stage 2 its caller
 /// holds. A pin the core refuses here was not this carrier's, which no
 /// custody under the soft seal can hold: a broken invariant.
@@ -400,20 +513,26 @@ impl OwnerForkPinRelease<SoftFramePin> for SoftStage2 {
     }
 }
 
-/// The soft carrier's owner-fork backend for one crossing: it borrows the
-/// stage 2 the crossing holds, so every pin is taken under that borrow.
-pub(crate) struct SoftOwnerForkBackend<'s> {
-    stage2: RefCell<&'s mut SoftStage2>,
+/// The soft carrier's owner-fork backend for one crossing: it shares the
+/// stage 2 the crossing borrows, so every pin is taken under that borrow.
+pub(crate) struct SoftOwnerForkBackend<'c, 's> {
+    stage2: &'c SoftCrossingStage2<'s>,
     carrier: CarrierId,
 }
 
-impl<'s> SoftOwnerForkBackend<'s> {
-    pub(crate) fn new(stage2: &'s mut SoftStage2) -> Self {
-        let carrier = stage2.core.carrier();
-        Self {
-            stage2: RefCell::new(stage2),
-            carrier,
-        }
+impl<'c, 's> SoftOwnerForkBackend<'c, 's> {
+    pub(crate) fn new(stage2: &'c SoftCrossingStage2<'s>) -> Self {
+        let carrier = stage2.stage2.borrow().core.carrier();
+        Self { stage2, carrier }
+    }
+}
+
+/// A retention the row funnel hands back before its custody was admitted
+/// returns its pins through the backend that minted them, under the
+/// crossing's borrow of the stage 2.
+impl OwnerForkPinRelease<SoftFramePin> for &SoftOwnerForkBackend<'_, '_> {
+    fn release_pin(&mut self, pin: SoftFramePin) {
+        OwnerForkPhysicalBackend::release_pin(*self, pin);
     }
 }
 
@@ -423,7 +542,7 @@ impl<'s> SoftOwnerForkBackend<'s> {
 // the whole window. The pin keeps the window installed and its backing alive
 // until it is released. Distinct record ids are distinct extents, and
 // windows never overlap in GPA or host bytes.
-unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_> {
+unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_, '_> {
     type Pin = SoftFramePin;
     type Mapping = SoftWindowView;
     type NativeOwner = SoftNativeOwner;
@@ -437,21 +556,21 @@ unsafe impl OwnerForkPhysicalBackend for SoftOwnerForkBackend<'_> {
         ipa: u64,
         len: u64,
     ) -> Result<Option<RetainedOwnerForkExtent<SoftFramePin, SoftWindowView>>, TrapError> {
-        self.stage2.borrow_mut().pin_frame(ipa, len)
+        self.stage2.stage2().pin_frame(ipa, len)
     }
 
     fn upgrade_native_owner(&self, _ipa: u64, _generation: u64) -> Option<SoftNativeOwner> {
         None
     }
 
-    /// A pin no retention kept ends here, under the stage-2 borrow this
-    /// backend holds for its crossing (#4120 review P0).
+    /// A pin no retention kept ends here, under the crossing's borrow of
+    /// the stage 2 (#4120 review P0).
     fn release_pin(&self, pin: SoftFramePin) {
-        OwnerForkPinRelease::release_pin(&mut **self.stage2.borrow_mut(), pin);
+        OwnerForkPinRelease::release_pin(&mut **self.stage2.stage2(), pin);
     }
 
     fn publish_user_executable(&self, ipa: u64, len: u64) -> Result<(), PageTableError> {
-        self.stage2.borrow_mut().publish_user_executable(ipa, len)
+        self.stage2.stage2().publish_user_executable(ipa, len)
     }
 }
 

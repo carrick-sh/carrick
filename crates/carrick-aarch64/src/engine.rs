@@ -3097,13 +3097,29 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// unmapped VA.
     fn syscall_buffer_ipa(&self, va: GuestVa, len: usize) -> Option<Gpa> {
         let raw = va.raw();
-        if !carrick_mem::memory::needs_stage1_translation(raw, len as u64) {
-            return Some(Gpa::new(raw));
+        if carrick_mem::memory::needs_stage1_translation(raw, len as u64) {
+            return self
+                .page_tables
+                .with_manager(|mgr| mgr.translate(raw))
+                .flatten()
+                .map(Gpa::new);
         }
-        self.page_tables
-            .with_manager(|mgr| mgr.translate(raw))
-            .flatten()
-            .map(Gpa::new)
+        // On a carrier whose EL1 supplies guest COW grants (`CowSupply::GuestGrant`),
+        // EL1 COW repoints private root leaves (stack, .data/.bss, private mmaps)
+        // directly in the live stage-1 tables (including parent tables allocated
+        // from fork stock on mixed-block splits) to a replacement COW grant IPA
+        // (`ipa != va`). Walk the live tables so host syscall reads/writes hit
+        // the active backing rather than stale pre-COW identity memory, keeping
+        // high-VA aliases excluded (their backend windows are keyed by VA).
+        if !carrick_mem::memory::is_high_va(raw)
+            && V::PROFILE.policies.cow_supply
+                == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant
+            && let Some((_, walk)) = self.diagnostic_fault_page_tables(raw)
+            && let Some(ipa) = carrick_mmu_core::aarch64::walk_output_ipa(walk, raw)
+        {
+            return Some(Gpa::new(ipa));
+        }
+        Some(Gpa::new(raw))
     }
 
     /// Enforce permission transitions served by guest EL1 on host-side syscall
@@ -6779,11 +6795,22 @@ impl<V: Aarch64Vmm> ThreadedEngine for Aarch64EngineCore<V> {
         // bytes rather than the software model, which is the whole point of
         // this walk.
         let host = self.page_table_host_ptr(root, size)?;
-        // SAFETY: `host_ptr` resolved a complete live mapping of `size` bytes
-        // whose byte offset 0 is the PA `root`, and this frame holds the engine
-        // borrow for the duration of the walk.
+        // SAFETY: `page_table_host_ptr` resolves a complete live mapping of
+        // `size` bytes at `root` (and 4 KiB live table pages for any
+        // non-contiguous child table, such as a fork-stock parent table below
+        // `root` or an extension arena above it), and this frame holds the
+        // engine borrow for the duration of the walk.
         Some((ttbr, unsafe {
-            carrick_mmu_core::aarch64::walk_descriptors_host(host.cast_const(), size, root, far)
+            carrick_mmu_core::aarch64::walk_descriptors_host_with(
+                host.cast_const(),
+                size,
+                root,
+                far,
+                |table_pa| {
+                    self.page_table_host_ptr(table_pa, 4096)
+                        .map(|ptr| ptr.cast_const())
+                },
+            )
         }))
     }
 

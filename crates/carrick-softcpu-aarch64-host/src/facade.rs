@@ -708,13 +708,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the soft op-3 reserve retains its custody through this backend from L6a-2 PR 3 (#4102)"
-    )
-)]
+pub use fork_stock::SoftNativeExecImage;
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -852,7 +846,7 @@ impl SoftAperture {
     /// Pin the live retained mapping covering guest range
     /// `address..address + len` with the required alignment, returning the
     /// pinned host pointer to `address` and its backing pin.
-    fn pin_range(
+    pub(crate) fn pin_range(
         &self,
         address: u64,
         len: usize,
@@ -928,6 +922,14 @@ impl SoftAperture {
         };
         Self::unmap(&mut core, window);
         Ok((window, released.lease))
+    }
+}
+
+impl MetadataExtentResolver for SoftAperture {
+    type Pin = SoftMetadataPin;
+
+    fn pin(&self, extent: MetadataExtent) -> Result<Self::Pin, MetadataResolutionError> {
+        SoftAperture::pin(self, extent)
     }
 }
 
@@ -1271,6 +1273,153 @@ impl SoftStage2 {
         Ok(base)
     }
 
+    /// Allocate and map one 2 MiB-aligned stage-1 table pool slot after the
+    /// reserved fork-stock arenas, returning its root GPA, host pointer, and
+    /// exact linear `SoftNativeOwner` token.
+    pub(crate) fn allocate_table_pool_slot_with_owner(
+        &mut self,
+    ) -> Result<
+        (
+            carrick_guest_arch::RootGpa,
+            NonNull<u8>,
+            owner_fork::SoftNativeOwner,
+        ),
+        TrapError,
+    > {
+        let arena = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let pool_start = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+            + (fork_stock::SOFT_FORK_TABLE_ARENAS as u64) * arena;
+        let pool_end = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+            + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE;
+        let mut cursor = pool_start.next_multiple_of(arena);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, pool_end, arena)
+                .ok_or_else(|| TrapError::Hypervisor("soft stage-1 table pool exhausted".into()))?;
+            if found.is_multiple_of(arena) {
+                break found;
+            }
+            cursor = found.next_multiple_of(arena);
+        };
+        let root =
+            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)).ok_or_else(|| {
+                TrapError::Hypervisor("soft stage-1 table pool slot unaligned".into())
+            })?;
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let host = self.map_owned_anonymous(base, arena, rw, true)?;
+        let Some(live) = self.core.live_extent_at(base) else {
+            let _ = self.unmap_stage2(base, arena);
+            return Err(TrapError::Hypervisor(
+                "soft stage-1 table pool slot missing live extent".into(),
+            ));
+        };
+        Ok((
+            root,
+            host,
+            owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
+        ))
+    }
+
+    /// Allocate and map one owned backing window of `len` bytes aligned to
+    /// `align` inside the soft alias arena below the stage-1 table pool,
+    /// returning its host pointer, GPA, and linear [`owner_fork::SoftNativeOwner`] token.
+    pub(crate) fn allocate_owned_backing_aligned(
+        &mut self,
+        len: u64,
+        align: u64,
+        perms: MemPerms,
+    ) -> Result<(NonNull<u8>, u64, owner_fork::SoftNativeOwner), TrapError> {
+        let align = align.max(GUEST_PAGE_BYTES);
+        let guest_len = self
+            .geometry
+            .align_up_guest(len)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                TrapError::Hypervisor(format!("invalid soft backing length {len:#x}"))
+            })?;
+        let limit = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE.min(SOFT_ALIAS_GPA_LIMIT);
+        let mut cursor = SOFT_ALIAS_GPA_BASE.next_multiple_of(align);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, limit, guest_len)
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft native backing arena exhausted".into())
+                })?;
+            if found.is_multiple_of(align) {
+                break found;
+            }
+            cursor = found.next_multiple_of(align);
+        };
+        let host = self.map_owned_anonymous(base, guest_len, perms, true)?;
+        let Some(live) = self.core.live_extent_at(base) else {
+            let _ = self.unmap_stage2(base, guest_len);
+            return Err(TrapError::Hypervisor(
+                "soft native backing missing live extent".into(),
+            ));
+        };
+        Ok((
+            host,
+            base,
+            owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
+        ))
+    }
+
+    /// Allocate one 2 MiB-aligned stage-1 root table slot inside `[pool_start, pool_end)`
+    /// (the EL1-mapped `AARCH64_STAGE1_TABLE_POOL_BASE` aperture), returning its
+    /// host bytes, `RootGpa`, and linear [`owner_fork::SoftNativeOwner`] token.
+    pub(crate) fn allocate_owned_table_slot(
+        &mut self,
+        pool_start: u64,
+        pool_end: u64,
+    ) -> Result<
+        (
+            NonNull<u8>,
+            carrick_guest_arch::RootGpa,
+            owner_fork::SoftNativeOwner,
+        ),
+        TrapError,
+    > {
+        let align = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let mut cursor = pool_start.next_multiple_of(align);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, pool_end, align)
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft exec stage-1 table pool exhausted".into())
+                })?;
+            if found.is_multiple_of(align) {
+                break found;
+            }
+            cursor = found.next_multiple_of(align);
+        };
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let host = self.map_owned_anonymous(base, align, rw, true)?;
+        let (extent, token) = match self.core.live_extent_at(base) {
+            Some(live) => (live.extent, live.id.token()),
+            None => {
+                let _ = self.unmap_stage2(base, align);
+                return Err(TrapError::Hypervisor(
+                    "soft exec table slot missing live extent".into(),
+                ));
+            }
+        };
+        let Some(root) = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)) else {
+            let _ = self.unmap_stage2(base, align);
+            return Err(TrapError::Hypervisor(
+                "soft exec table slot unaligned".into(),
+            ));
+        };
+        Ok((host, root, owner_fork::SoftNativeOwner::new(extent, token)))
+    }
+
     /// Register an installed window with the code-generation table; a
     /// refusal removes the window again.
     fn install_code_record(&mut self, extent: GpaExtent) -> Result<(), TrapError> {
@@ -1334,12 +1483,33 @@ impl SoftStage2 {
     }
 
     /// Unmap one installed mapping with nothing carved inside, and hand its
-    /// host backing back.
+    /// host backing back. Also reclaims any remaining code-generation extent
+    /// record and per-page permission overrides for `extent` so deferred or
+    /// owner-backing retirements never leave a stale `ExtentRecord` blocking
+    /// GPA reuse.
     fn unmap_mapping(
         &mut self,
         mapping: carrick_core::mm::own::MappingId,
         extent: GpaExtent,
     ) -> Result<WindowHost, TrapError> {
+        let gpa = extent.ipa();
+        let end = gpa.saturating_add(extent.len().get());
+        if let Some(retirement) = self
+            .extents
+            .remove(FrameGpa::new(gpa), None)
+            .map_err(|e| TrapError::Hypervisor(format!("extent remove {gpa:#x}: {e:?}")))?
+        {
+            let completion = retirement
+                .pending
+                .try_complete()
+                .map_err(|e| TrapError::Hypervisor(format!("extent complete {gpa:#x}: {e:?}")))?;
+            self.extents.reclaim(&completion);
+        }
+        let stale_keys: Vec<u64> = self.page_perms.range(gpa..end).map(|(k, _)| *k).collect();
+        for key in stale_keys {
+            self.page_perms.remove(&key);
+        }
+        self.bump_tlb_generation();
         let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
             TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
         })?;
@@ -2314,6 +2484,17 @@ impl ExclusiveStage2 {
     }
 }
 
+impl Drop for ExclusiveStage2 {
+    /// The stock's child custodies hold linear frame pins on this stage 2's
+    /// windows. They go back to the core here, under the last borrow, before
+    /// the fields drop and the stage 2 ends its generation: a pin still out
+    /// then would be V6, a broken invariant (#4102 L6a-2 PR 3).
+    fn drop(&mut self) {
+        let mut stage2 = self.arbiter.borrow_when_released();
+        self.fork_stock.drain_at_teardown(&mut stage2);
+    }
+}
+
 /// One soft carrier's authority to map retained ABI storage into its EL1
 /// dynamic metadata aperture ([`RetainedMetadataMapper`]). It retains its
 /// carrier's stage 2, so the EL1 region it names (and every reference the
@@ -2439,14 +2620,83 @@ impl MetadataExtentResolver for SoftRetainedMetadata {
     }
 }
 
+/// Soft A64 implementation of [`carrick_el1_abi::CowGrantSettlement`]: settles
+/// completed guest COW grants for live native children and the live root MM
+/// under host editor exclusion, and releases unused pool entries on MM
+/// retirement. Holds a `Weak<ExclusiveStage2>` so the settlement never keeps a
+/// retired carrier alive and becomes a safe no-op once the carrier drops.
+struct SoftGuestCowSettlement {
+    stage2: Weak<ExclusiveStage2>,
+    region: NonNull<u8>,
+}
+
+// SAFETY: `region` is dereferenced only after `self.stage2.upgrade()` succeeds,
+// which retains the mapped EL1 region for the duration of the borrow;
+// `CowGrantPool` synchronizes through atomics and `SoftForkStock` through its
+// leaf mutex.
+unsafe impl Send for SoftGuestCowSettlement {}
+unsafe impl Sync for SoftGuestCowSettlement {}
+
+impl SoftGuestCowSettlement {
+    fn new(stage2: &Arc<ExclusiveStage2>, region: NonNull<u8>) -> Self {
+        Self {
+            stage2: Arc::downgrade(stage2),
+            region,
+        }
+    }
+
+    fn with_live_pool<R>(
+        &self,
+        use_pool: impl FnOnce(&ExclusiveStage2, &carrick_el1_abi::CowGrantPool) -> R,
+    ) -> Option<R> {
+        let stage2 = self.stage2.upgrade()?;
+        let offset = usize::try_from(carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET).ok()?;
+        let end = offset.checked_add(size_of::<carrick_el1_abi::CowGrantPool>())?;
+        let len = usize::try_from(EL1_REGION_SIZE).ok()?;
+        if end > len {
+            return None;
+        }
+        // SAFETY: `stage2` retains the mapped `EL1_REGION_SIZE` EL1 region for
+        // this borrow, and `end <= len`.
+        let ptr = unsafe { self.region.as_ptr().add(offset) };
+        if !ptr
+            .addr()
+            .is_multiple_of(align_of::<carrick_el1_abi::CowGrantPool>())
+        {
+            return None;
+        }
+        // SAFETY: aligned, initialized `CowGrantPool` inside the live EL1 region.
+        let pool = unsafe { &*ptr.cast::<carrick_el1_abi::CowGrantPool>() };
+        Some(use_pool(&stage2, pool))
+    }
+}
+
+impl carrick_el1_abi::CowGrantSettlement for SoftGuestCowSettlement {
+    fn settle(&self, excluded: &carrick_aarch64::fork_crossing::ExcludedEditor<'_>) {
+        if let Some(Err(error)) = self.with_live_pool(|stage2, pool| {
+            fork_stock::settle_soft_guest_cow_completions(&stage2.fork_stock, pool, excluded)
+        }) {
+            soft_carrier_broken(format_args!("soft COW completion settlement: {error}"));
+        }
+    }
+
+    fn release(&self, excluded: &carrick_aarch64::fork_crossing::ExcludedEditor<'_>) {
+        let _ = self.with_live_pool(|stage2, pool| {
+            fork_stock::release_soft_guest_cow_pool(&stage2.fork_stock, pool, excluded);
+        });
+    }
+}
+
 impl CarrierReservationAccess for SoftRetainedMetadata {
     fn carrier_identity(&self) -> NonZeroU64 {
         self.carrier.raw()
     }
 
-    /// The soft carrier publishes no guest COW grants (#3061).
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
-        None
+        Some(Arc::new(SoftGuestCowSettlement::new(
+            &self.stage2,
+            self.region,
+        )))
     }
 }
 
@@ -2856,6 +3106,8 @@ where
             Handoff,
             Wfi(Option<std::time::Instant>),
             CheckRootExit,
+            ForkStock,
+            ForkLifecycleGrant(u64),
             CurrentElPanic {
                 x0: u64,
                 source_line: u64,
@@ -3009,6 +3261,27 @@ where
                                 }
                                 Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_ROOT_EXIT => {
                                     return InlineSessionStep::Done(SessionOutcome::CheckRootExit);
+                                }
+                                Ok(x0) if x0 == carrick_el1_abi::GRANT_OP_FORK_STOCK => {
+                                    return InlineSessionStep::Done(SessionOutcome::ForkStock);
+                                }
+                                Ok(x0)
+                                    if matches!(
+                                        x0,
+                                        carrick_el1_abi::GRANT_OP_ROOT_FORK_SEED
+                                            | carrick_el1_abi::GRANT_OP_CHILD_RETIRE
+                                            | carrick_el1_abi::GRANT_OP_COW_SUPPLY
+                                            | carrick_el1_abi::GRANT_OP_WAIT_CHANNEL_WAKE
+                                            | carrick_el1_abi::GRANT_OP_CHILD_RECLAIM
+                                            | carrick_el1_abi::GRANT_OP_EXEC_ADOPT
+                                            | carrick_el1_abi::GRANT_OP_EXEC_SETTLE
+                                            | carrick_el1_abi::GRANT_OP_EXEC_CANCEL
+                                            | carrick_el1_abi::GRANT_OP_RETURN_SETTLE
+                                    ) =>
+                                {
+                                    return InlineSessionStep::Done(
+                                        SessionOutcome::ForkLifecycleGrant(x0),
+                                    );
                                 }
                                 Ok(_) => {
                                     // Single-process soft bring-up does not run a dynamic
@@ -3184,6 +3457,43 @@ where
                             Some(exit) => return Ok(exit),
                             None => quanta += 1,
                         }
+                    }
+                    SessionOutcome::ForkStock => {
+                        // The ring's fork-stock crossing (op 3), served on
+                        // this carrier's stock under the run's borrow.
+                        let reply = fork_stock::service_soft_fork_stock(
+                            &mut stage2,
+                            &stage2_owner.aperture,
+                            &stage2_owner.fork_stock,
+                            SOFT_CPU,
+                            carrick_guest_arch::KernelVa::new(self.read_gpr(1)?),
+                            self.read_gpr(2)?,
+                            self.cpu.named.ttbr0.0,
+                        )?;
+                        self.write_gpr(0, reply)?;
+                        quanta += 1;
+                    }
+                    SessionOutcome::ForkLifecycleGrant(op) => {
+                        let args = [
+                            self.read_gpr(1)?,
+                            self.read_gpr(2)?,
+                            self.read_gpr(3)?,
+                            self.read_gpr(4)?,
+                        ];
+                        let reply = fork_stock::service_soft_fork_lifecycle_grant(
+                            &mut stage2,
+                            &stage2_owner.aperture,
+                            &stage2_owner.fork_stock,
+                            SOFT_CPU,
+                            op,
+                            args,
+                            self.cpu.named.ttbr0.0,
+                            carrick_kernel::el1_zone::wake_exit_wait_channel,
+                        )?;
+                        for (reg, word) in reply.into_iter().enumerate() {
+                            self.write_gpr(reg as u8, word)?;
+                        }
+                        quanta += 1;
                     }
                     SessionOutcome::CurrentElPanic {
                         x0,
@@ -4556,6 +4866,162 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         self.frame_cow_authority = Some(authority);
     }
 
+    /// Register the root process's fork-seed handler for op 14
+    /// (`GRANT_OP_ROOT_FORK_SEED`), bound to its exact `ExecCapabilityId`.
+    pub(crate) fn install_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        seed: impl Fn(
+            &mut carrick_el1_abi::service::RootForkSeed,
+        ) -> (
+            bool,
+            Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) {
+        self.stage2
+            .fork_stock
+            .install_root_fork_seed(capability, seed);
+    }
+
+    /// Register the root process's host byte-source retainer for op-3 `Reserve`.
+    pub(crate) fn install_root_host_backing_retainer(
+        &self,
+        retainer: fork_stock::RootHostBackingRetainer,
+    ) {
+        self.stage2
+            .fork_stock
+            .install_root_host_backing_retainer(retainer);
+    }
+
+    /// Serve a native forked child's `ServiceOperation::Exec` ticket on soft
+    /// A64: claims an exec receipt, runs `prepare_image` to build the AArch64
+    /// successor image and import its lazy rows into the successor's
+    /// reservation root, stages its stage-2 windows and stage-1 tables in
+    /// `AARCH64_STAGE1_TABLE_POOL_BASE`, and publishes the sealed manifest.
+    pub fn serve_native_child_exec(
+        &self,
+        service: crate::runner::SoftNativeService,
+        prepare_image: impl FnOnce(
+            carrick_el1_abi::service::ServiceRequest,
+            &[u8],
+            carrick_el1_abi::ReservationMm,
+        ) -> Result<
+            SoftNativeExecImage,
+            carrick_el1_abi::service::ServiceFailureCode,
+        >,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_child_exec(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            service,
+            prepare_image,
+        )
+    }
+
+    /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,
+    /// `Prepared`, `Cow`, or unselected) under this carrier's stage-2 borrow.
+    pub fn serve_native_child_fault(
+        &self,
+        service: crate::runner::SoftNativeService,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_child_fault(
+            &mut stage2,
+            &self.stage2.aperture,
+            &self.stage2.fork_stock,
+            service,
+        )
+    }
+
+    /// Serve the carrier root MM's `ServiceOperation::Fault` with
+    /// `ServiceFaultSupply::Cow` (refilling `CowGrantPool` under row-7
+    /// admission and editor exclusion).
+    pub fn serve_native_root_cow_fault(
+        &self,
+        service: crate::runner::SoftNativeService,
+        root_ttbr0: u64,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let root = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(
+            root_ttbr0 & carrick_aarch64::fork_crossing::AARCH64_ROOT_ADDRESS_MASK,
+        ))
+        .ok_or_else(|| TrapError::Hypervisor("soft root COW fault root unaligned".into()))?;
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_root_cow_fault(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            service,
+            root,
+        )
+    }
+
+    /// Inspect a forwarded root `TrapError::EL0Fault` and refill `CowGrantPool`
+    /// when EL1 either published a pending COW fault selection on slot 0 or
+    /// forwarded a host-owned write permission fault on a COW-armed leaf.
+    /// Contention on the MM editor returns
+    /// [`carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait`] with the
+    /// release ticket so the caller waits and reruns instead of falling through
+    /// to a guest fault (#4145 P0-3).
+    pub fn try_serve_root_cow_fault(
+        &self,
+        root_mm: u64,
+        far: u64,
+        ttbr0: u64,
+        is_write_permission: bool,
+    ) -> Result<carrick_aarch64::fork_crossing::ArmExcludedOutcome<bool>, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::try_serve_soft_root_el0_cow_fault(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            root_mm,
+            far,
+            ttbr0,
+            is_write_permission,
+        )
+    }
+
+    /// Register the carrier's initial root MM `(mm, incarnation, root)` in
+    /// `ForkStock` for positive root COW authentication (#4145 P0-2).
+    pub(crate) fn register_root_mm(
+        &self,
+        mm: carrick_el1_abi::ReservationMm,
+        incarnation: core::num::NonZeroU64,
+        root: carrick_guest_arch::RootGpa,
+    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
+        // SAFETY: carrier owns this initial root MM incarnation at boot.
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                self.stage2.fork_stock.carrier(),
+                mm,
+                incarnation,
+            )
+        };
+        self.stage2.fork_stock.register_root(owner, root)
+    }
+
+    /// Authenticate `capability` against the carrier's registered run
+    /// `ExecCapabilityId` (#4145 P0-7).
+    pub fn authenticate_exec_capability(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+    ) -> bool {
+        self.stage2
+            .fork_stock
+            .authenticate_exec_capability(capability)
+    }
+
+    /// Access an authenticated live native child's retained byte sources and
+    /// executable identity under its sealed `ChildIncarnation`.
+    pub fn with_live_child_sources<R>(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
+    ) -> Option<R> {
+        self.stage2.fork_stock.with_live_child_sources(owner, f)
+    }
+
     /// Number of live stage-2 host alias windows currently registered.
     #[must_use]
     pub fn live_host_alias_count(&self) -> usize {
@@ -4932,16 +5398,146 @@ impl<X: SpawnExecutor> GuestVmBackend for SoftAarch64Vmm<X> {
     fn wait_for_vcpu_slot() {}
 }
 
+impl<X: SpawnExecutor + Send + 'static> SoftAarch64Vmm<X>
+where
+    X::Error: core::fmt::Debug,
+{
+    /// Table arena source allocating 2 MiB stage-1 table pool slots for the
+    /// soft root's relocated primary root and any extension arenas.
+    pub fn table_arena_source(&self) -> Box<dyn carrick_mmu_core::aarch64::TableArenaSource> {
+        Box::new(SoftStage1ArenaSource {
+            stage2: Arc::clone(&self.stage2),
+        })
+    }
+}
+
+/// Resolves live read-write stage-1 table arenas in `SoftStage2` for
+/// `Stage1Authority` (relocating the root into the stage-1 table pool and
+/// editing extension arenas).
+struct SoftStage1HostResolver {
+    stage2: Arc<ExclusiveStage2>,
+}
+
+// SAFETY: Every pointer answered by `frame_host` points into a live
+// `HostAccess::ReadWrite` stage-2 window retained by `self.stage2` for the
+// carrier's lifetime (or until explicitly unmapped as unused).
+unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for SoftStage1HostResolver {
+    fn host_ptr_for_range(&self, base: u64, len: usize) -> Option<*mut u8> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let needed = if len == 0 {
+            if base == carrick_mem::memory::LINUX_PAGE_TABLES_BASE {
+                carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize
+            } else {
+                carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize
+            }
+        } else {
+            len
+        };
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .frame_host(FrameGpa::new(base), needed)
+            .map(NonNull::as_ptr)
+    }
+
+    fn host_ptr_for_base(&self, base: u64) -> Option<*mut u8> {
+        self.host_ptr_for_range(base, 0)
+    }
+
+    fn publish_user_executable(&self, output: u64, len: u64) -> Result<(), PageTableError> {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .publish_user_executable(output, len)
+    }
+}
+
+impl carrick_aarch64::stage1_authority::TableArenaPublisher for SoftStage1HostResolver {
+    fn publish_extension_arenas(
+        &self,
+        manager: &carrick_mmu_core::aarch64::PageTableManager,
+    ) -> Result<(), String> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let stage2 = self.stage2.arbiter.borrow_when_released();
+        let arena_len = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
+        for base in manager.extension_arena_bases() {
+            if stage2.frame_host(FrameGpa::new(base), arena_len).is_none() {
+                return Err(format!("soft stage-1 extension arena {base:#x} not backed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_raw_table_arena(&self, base: u64) -> Result<(), String> {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let arena_len = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE as usize;
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .frame_host(FrameGpa::new(base), arena_len)
+            .map(|_| ())
+            .ok_or_else(|| format!("soft stage-1 raw table arena {base:#x} not backed"))
+    }
+
+    fn retire_raw_table_arena(&self, _base: u64) -> Result<(), String> {
+        // `SoftStage1ArenaSource::return_arena` unmaps the unused pool slot.
+        Ok(())
+    }
+}
+
+/// Allocates 2 MiB pool slots in `AARCH64_STAGE1_TABLE_POOL_BASE` (after the
+/// fork-stock arenas) for the soft root's relocated primary table and growth.
+struct SoftStage1ArenaSource {
+    stage2: Arc<ExclusiveStage2>,
+}
+
+impl core::fmt::Debug for SoftStage1ArenaSource {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SoftStage1ArenaSource")
+            .finish_non_exhaustive()
+    }
+}
+
+impl carrick_mmu_core::aarch64::TableArenaSource for SoftStage1ArenaSource {
+    fn id(&self) -> carrick_mmu_core::aarch64::TableArenaSourceId {
+        carrick_mmu_core::aarch64::TableArenaSourceId(carrick_mmu_core::aarch64::SubstrateGpa(
+            carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE,
+        ))
+    }
+
+    fn take_arena(&mut self) -> Option<carrick_mmu_core::aarch64::SubstrateGpa> {
+        self.stage2
+            .arbiter
+            .borrow_when_released()
+            .allocate_table_pool_slot_with_owner()
+            .ok()
+            .map(|(root, _, _)| carrick_mmu_core::aarch64::SubstrateGpa(root.address().raw()))
+    }
+
+    fn return_arena(&mut self, arena: carrick_mmu_core::aarch64::SubstrateGpa) {
+        let _ = self.stage2.arbiter.borrow_when_released().unmap_stage2(
+            arena.0,
+            carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE,
+        );
+    }
+}
+
 impl<X: SpawnExecutor + Send + 'static> Aarch64Vmm for SoftAarch64Vmm<X>
 where
     X::Error: core::fmt::Debug,
 {
     /// The soft carrier's executor pool adopts every born thread and gives
     /// it its own task binding; the threads take turns on the one seat
-    /// (#3901). Every policy row stays at the ARM default.
+    /// Soft A64 serves sibling threads (#3901) and guest COW grant supply /
+    /// settlement (`CowSupply::GuestGrant`), while keeping `ProcessFork::Refused`
+    /// until Slice 3 flips native fork.
     const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-        policies: carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies,
+        policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
+            process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Refused,
+            cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
+        },
     };
 
     fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
@@ -4989,6 +5585,22 @@ where
         self.stage2
             .fork_stock
             .install(&mut stage2, &self.stage2.aperture, resources)
+    }
+
+    fn bind_stage1_page_tables(
+        &mut self,
+        page_tables: carrick_aarch64::stage1_authority::Stage1Authority,
+    ) {
+        let resolver = Arc::new(SoftStage1HostResolver {
+            stage2: Arc::clone(&self.stage2),
+        });
+        page_tables.set_arena_publisher(Arc::clone(&resolver)
+            as Arc<dyn carrick_aarch64::stage1_authority::TableArenaPublisher>);
+        // SAFETY: `SoftStage1HostResolver` resolves only live `HostAccess::ReadWrite`
+        // stage-2 windows retained by `self.stage2` (`Arc<ExclusiveStage2>`).
+        unsafe {
+            let _ = page_tables.bind_live_backing(resolver);
+        }
     }
 
     /// The carrier's one ASID allocator: the root's ASID and every forked

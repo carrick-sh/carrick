@@ -2080,6 +2080,71 @@ pub fn walk_descriptors(bytes: &[u8], base: u64, va: u64) -> [u64; 4] {
     out
 }
 
+/// Live hardware-backed descriptor walk reading acquire-atomic descriptors
+/// across both the primary contiguous table arena (`[base, base + len)`) and
+/// any non-contiguous child table pages (such as fork-stock parent tables
+/// installed by `owner_fork` below the root, or extension arenas above it)
+/// resolved on demand by `resolve_table(table_pa)`.
+///
+/// # Safety
+/// - `host` must point at a live mapping of at least `len` bytes whose byte
+///   offset 0 is the PA `base`, and must stay mapped for the call.
+/// - Whenever `resolve_table(table_pa)` returns `Some(ptr)`, `ptr` must point
+///   at a live 8-byte-aligned mapping of at least `PT_PAGE` (4096) bytes
+///   starting at PA `table_pa`, valid for the duration of this walk.
+pub unsafe fn walk_descriptors_host_with(
+    host: *const u8,
+    len: usize,
+    base: u64,
+    va: u64,
+    mut resolve_table: impl FnMut(u64) -> Option<*const u8>,
+) -> [u64; 4] {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let idx = indices(va);
+    let mut out = [0u64; 4];
+    let mut table_pa = base;
+    for level in 0..4 {
+        let entry_offset = idx[level] * 8;
+        let slot_ptr = if let Some(rel) = table_pa.checked_sub(base)
+            && let Ok(rel_usize) = usize::try_from(rel)
+            && let Some(off) = rel_usize.checked_add(entry_offset)
+            && off.checked_add(8).is_some_and(|end| end <= len)
+        {
+            // SAFETY: `off + 8 <= len` was just checked, every descriptor offset is
+            // 8-byte aligned (table addresses are page-aligned, indices scale by 8),
+            // and the caller guarantees the primary mapping covers `len` bytes.
+            unsafe { host.add(off) }
+        } else {
+            let Some(page_ptr) = resolve_table(table_pa) else {
+                break;
+            };
+            // SAFETY: `resolve_table` guarantees a live 8-byte-aligned mapping
+            // of at least `PT_PAGE` (4096) bytes at `table_pa`, and
+            // `entry_offset + 8 <= 4096`.
+            unsafe { page_ptr.add(entry_offset) }
+        };
+        if !slot_ptr.addr().is_multiple_of(8) {
+            break;
+        }
+        // SAFETY: `slot_ptr` is 8-byte aligned and points within a live table
+        // page retained for the duration of this walk.
+        let desc = unsafe {
+            let slot = slot_ptr.cast::<AtomicU64>();
+            (*slot).load(Ordering::Acquire)
+        };
+        out[level] = desc;
+        if desc & VALID == 0 {
+            break; // invalid descriptor: walk stops here
+        }
+        if level == 3 || desc & TYPE_BITS != TYPE_TABLE_OR_PAGE {
+            break; // L3 page, or an L1/L2 block descriptor: leaf reached
+        }
+        table_pa = desc & PA_MASK_TABLE;
+    }
+    out
+}
+
 /// Diagnostic: the same walk as [`walk_descriptors`], reading the LIVE host
 /// backing in place instead of a copy of it.
 ///
@@ -2100,37 +2165,31 @@ pub fn walk_descriptors(bytes: &[u8], base: u64, va: u64) -> [u64; 4] {
 /// `host` must point at a live mapping of at least `len` bytes whose byte
 /// offset 0 is the PA `base`, and must stay mapped for the call.
 pub unsafe fn walk_descriptors_host(host: *const u8, len: usize, base: u64, va: u64) -> [u64; 4] {
-    use core::sync::atomic::{AtomicU64, Ordering};
+    // SAFETY: caller upholds `host`/`len`/`base` validity; no external table is resolved.
+    unsafe { walk_descriptors_host_with(host, len, base, va, |_| None) }
+}
 
-    let idx = indices(va);
-    let mut out = [0u64; 4];
-    let mut table_off: usize = 0; // L0 table at byte offset 0
-    for level in 0..4 {
-        let off = table_off + idx[level] * 8;
-        if off + 8 > len {
-            break;
-        }
-        // SAFETY: `off + 8 <= len` was just checked, every descriptor offset is
-        // 8-byte aligned (table offsets are page-aligned, indices scale by 8),
-        // and the caller guarantees the mapping covers `len` bytes.
-        let desc = unsafe {
-            let slot = host.add(off).cast::<AtomicU64>();
-            (*slot).load(Ordering::Acquire)
-        };
-        out[level] = desc;
-        if desc & VALID == 0 {
-            break; // invalid descriptor: walk stops here
-        }
-        if level == 3 || desc & TYPE_BITS != TYPE_TABLE_OR_PAGE {
-            break; // L3 page, or an L1/L2 block descriptor: leaf reached
-        }
-        let child_pa = desc & PA_MASK_TABLE;
-        let Some(child_off) = child_pa.checked_sub(base) else {
-            break;
-        };
-        table_off = child_off as usize;
+/// Translate `va` to its output IPA from a live 4-level descriptor walk
+/// (`walk_descriptors` / `walk_descriptors_host` / `walk_descriptors_host_with`).
+/// Returns `None` if the walk terminated at an invalid descriptor or an
+/// illegal block level.
+pub fn walk_output_ipa(walk: [u64; 4], va: u64) -> Option<u64> {
+    let (level, desc) = terminal_entry(walk);
+    if desc & VALID == 0 {
+        return None;
     }
-    out
+    match level {
+        1 if desc & TYPE_BITS == TYPE_BLOCK => {
+            const L1_BLOCK_MASK: u64 = 0x0000_FFFF_C000_0000;
+            Some((desc & L1_BLOCK_MASK) | (va & 0x3FFF_FFFF))
+        }
+        2 if desc & TYPE_BITS == TYPE_BLOCK => {
+            const L2_BLOCK_MASK: u64 = 0x0000_FFFF_FFE0_0000;
+            Some((desc & L2_BLOCK_MASK) | (va & 0x001F_FFFF))
+        }
+        3 if desc & TYPE_BITS == TYPE_TABLE_OR_PAGE => Some((desc & PA_MASK_TABLE) | (va & 0xFFF)),
+        _ => None,
+    }
 }
 
 /// Reconstruct the spare-pool bump cursor from an existing table image: one
@@ -14927,5 +14986,110 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn walk_output_ipa_resolves_l1_l2_blocks_l3_pages_and_refuses_invalid() {
+        let tbl = 0x1000 | TYPE_TABLE_OR_PAGE;
+        let va = 0x0000_7fff_8123_4567;
+        // L1 1 GiB block.
+        let l1_desc = 0x0000_0004_8000_0000 | TYPE_BLOCK | ACCESS_FLAG;
+        assert_eq!(
+            walk_output_ipa([tbl, l1_desc, 0, 0], va),
+            Some(0x0000_0004_8000_0000 | (va & 0x3FFF_FFFF))
+        );
+        // L2 2 MiB block.
+        let l2_desc = 0x0000_0005_0140_0000 | TYPE_BLOCK | ACCESS_FLAG;
+        assert_eq!(
+            walk_output_ipa([tbl, tbl, l2_desc, 0], va),
+            Some(0x0000_0005_0140_0000 | (va & 0x001F_FFFF))
+        );
+        // L3 4 KiB page (with high attribute bits set to ensure PA mask strips them).
+        let l3_desc = (0x0000_0008_4321_9000 | TYPE_TABLE_OR_PAGE | ACCESS_FLAG)
+            | (1u64 << 54)
+            | (1u64 << 55);
+        assert_eq!(
+            walk_output_ipa([tbl, tbl, tbl, l3_desc], va),
+            Some(0x0000_0008_4321_9567)
+        );
+        // Invalid leaf and non-leaf L0 block are refused.
+        assert_eq!(walk_output_ipa([tbl, tbl, tbl, 0], va), None);
+        assert_eq!(walk_output_ipa([0x1000 | TYPE_BLOCK, 0, 0, 0], va), None);
+    }
+
+    #[test]
+    fn walk_descriptors_host_with_follows_noncontiguous_tables_below_and_above_root() {
+        #[repr(align(4096))]
+        struct AlignedPages([u8; 3 * 4096]);
+        #[repr(align(4096))]
+        struct AlignedPage([u8; 4096]);
+
+        let root_base = 0x0000_0040_0100_0000u64;
+        let below_root_l3 = 0x0000_0040_0000_3000u64; // fork-stock parent table BELOW root
+        let above_root_l2 = 0x0000_0040_0200_7000u64; // extension arena table ABOVE root
+        let va = 0x0000_0000_4020_5123u64;
+        let idx = indices(va);
+
+        let mut primary = AlignedPages([0u8; 3 * 4096]);
+        let mut ext_l2 = AlignedPage([0u8; 4096]);
+        let mut stock_l3 = AlignedPage([0u8; 4096]);
+
+        let write_u64 = |buf: &mut [u8], off: usize, val: u64| {
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        let l1_pa = root_base + 0x1000;
+        let leaf_ipa = 0x0000_0030_0009_4000u64;
+        let l0_desc = l1_pa | TYPE_TABLE_OR_PAGE;
+        let l1_desc = above_root_l2 | TYPE_TABLE_OR_PAGE;
+        let l2_desc = below_root_l3 | TYPE_TABLE_OR_PAGE;
+        let l3_desc = leaf_ipa | TYPE_TABLE_OR_PAGE | ACCESS_FLAG;
+
+        write_u64(&mut primary.0, idx[0] * 8, l0_desc);
+        write_u64(&mut primary.0, 0x1000 + idx[1] * 8, l1_desc);
+        write_u64(&mut ext_l2.0, idx[2] * 8, l2_desc);
+        write_u64(&mut stock_l3.0, idx[3] * 8, l3_desc);
+
+        // Single-arena walk stops at L1 because L2 is above primary and L3 is below root.
+        let truncated =
+            unsafe { walk_descriptors_host(primary.0.as_ptr(), primary.0.len(), root_base, va) };
+        assert_eq!(truncated, [l0_desc, l1_desc, 0, 0]);
+        assert_eq!(walk_output_ipa(truncated, va), None);
+
+        // Multi-table walk resolves both above-root and below-root tables.
+        let mut resolved = Vec::new();
+        let full = unsafe {
+            walk_descriptors_host_with(
+                primary.0.as_ptr(),
+                primary.0.len(),
+                root_base,
+                va,
+                |table_pa| {
+                    resolved.push(table_pa);
+                    if table_pa == above_root_l2 {
+                        Some(ext_l2.0.as_ptr())
+                    } else if table_pa == below_root_l3 {
+                        Some(stock_l3.0.as_ptr())
+                    } else {
+                        None
+                    }
+                },
+            )
+        };
+        assert_eq!(resolved, vec![above_root_l2, below_root_l3]);
+        assert_eq!(full, [l0_desc, l1_desc, l2_desc, l3_desc]);
+        assert_eq!(walk_output_ipa(full, va), Some(leaf_ipa | (va & 0xFFF)));
+
+        // Unresolvable external table stops cleanly without out-of-bounds read.
+        let stopped = unsafe {
+            walk_descriptors_host_with(
+                primary.0.as_ptr(),
+                primary.0.len(),
+                root_base,
+                va,
+                |table_pa| (table_pa == above_root_l2).then_some(ext_l2.0.as_ptr()),
+            )
+        };
+        assert_eq!(stopped, [l0_desc, l1_desc, l2_desc, 0]);
+        assert_eq!(walk_output_ipa(stopped, va), None);
     }
 }

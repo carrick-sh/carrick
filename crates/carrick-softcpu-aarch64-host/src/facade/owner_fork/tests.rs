@@ -20,15 +20,12 @@ use carrick_guest_arch::FrameGpa;
 use carrick_hal::{HostAliasSharing, MemPerms};
 
 use super::{
-    SOFT_OWNER_FORK_SEAL, SoftFramePin, SoftNativeOwner, SoftOwnerForkBackend, SoftOwnerForkBrand,
-    SoftWindowView,
+    SOFT_OWNER_FORK_SEAL, SoftChildPhysical, SoftCrossingStage2, SoftOwnerForkBackend,
+    SoftOwnerForkBrand,
 };
 use crate::facade::tests::{make_test_vmm, vmm_add_anon_alias_with};
 use crate::facade::{GUEST_PAGE_BYTES, SoftStage2};
 use crate::memory::SoftMemory;
-
-type SoftChildPhysical =
-    NativeChildPhysical<SoftOwnerForkBrand, SoftFramePin, SoftWindowView, SoftNativeOwner>;
 
 /// Two parent frames, far apart, with distinct high-bit contents.
 const PINNED: u64 = 0x4_8000_3000;
@@ -65,9 +62,10 @@ fn frame_row(ipa: u64) -> PortalForkCustody {
 /// neutral owner-fork custody over the soft backend.
 fn fork_custody(stage2: &mut SoftStage2, ipa: u64) -> Option<SoftChildPhysical> {
     let request = request(stage2);
+    let crossing = SoftCrossingStage2::new(stage2);
     let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
         &SOFT_OWNER_FORK_SEAL,
-        SoftOwnerForkBackend::new(stage2),
+        SoftOwnerForkBackend::new(&crossing),
         Arc::new(|_, _| None),
     );
     let row = custody
@@ -471,9 +469,10 @@ const PARENT_VA: u64 = 0x4000_0000_0000;
 /// backend, as op 3's reserve retains it.
 fn child_custody_at(stage2: &mut SoftStage2, va: u64, ipa: u64) -> SoftChildPhysical {
     let request = request(stage2);
+    let crossing = SoftCrossingStage2::new(stage2);
     let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
         &SOFT_OWNER_FORK_SEAL,
-        SoftOwnerForkBackend::new(stage2),
+        SoftOwnerForkBackend::new(&crossing),
         Arc::new(|_, _| None),
     );
     let row = custody
@@ -715,9 +714,10 @@ fn soft_refused_frame_row_hands_back_the_pins_it_took() {
         .unwrap();
     let request = request(&stage2);
     {
+        let crossing = SoftCrossingStage2::new(&mut stage2);
         let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
             &SOFT_OWNER_FORK_SEAL,
-            SoftOwnerForkBackend::new(&mut stage2),
+            SoftOwnerForkBackend::new(&crossing),
             Arc::new(|_, _| None),
         );
         let row = PortalForkCustody::Frame {
@@ -771,9 +771,10 @@ fn soft_refused_structural_copy_hands_back_both_pins() {
     let mut request = request(&stage2);
     request.kernel_control_ipa = PINNED;
     {
+        let crossing = SoftCrossingStage2::new(&mut stage2);
         let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
             &SOFT_OWNER_FORK_SEAL,
-            SoftOwnerForkBackend::new(&mut stage2),
+            SoftOwnerForkBackend::new(&crossing),
             Arc::new(|_, _| None),
         );
         let copy = PortalForkCustody::StructuralCopy {
@@ -800,9 +801,10 @@ fn soft_refused_structural_copy_hands_back_both_pins() {
 /// custody, as op 3's reserve retains it.
 fn child_custody_over(stage2: &mut SoftStage2, va: u64, ipa: u64, len: u64) -> SoftChildPhysical {
     let request = request(stage2);
+    let crossing = SoftCrossingStage2::new(stage2);
     let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
         &SOFT_OWNER_FORK_SEAL,
-        SoftOwnerForkBackend::new(stage2),
+        SoftOwnerForkBackend::new(&crossing),
         Arc::new(|_, _| None),
     );
     let row = custody
