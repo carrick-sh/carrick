@@ -31,7 +31,7 @@ use carrick_hal::exec_owner::{
     ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason, SettledExec,
 };
 use carrick_hal::fork_stock::{
-    AuthenticatedChildRetire, BorrowedExecCommit, ExecPredecessorCustody, ExecPredecessorReceipt,
+    BorrowedExecCommit, CommittedChildRetire, ExecPredecessorCustody, ExecPredecessorReceipt,
     ForkStock, ForkStockServiceError, GrantExecution, NativeForkBacking, NativeForkInstallError,
     NativeForkStockResources, NativeForkTableReservation, PermittedExecPredecessor,
 };
@@ -182,10 +182,14 @@ pub(crate) struct SoftForkStock {
 impl SoftForkStock {
     pub(crate) fn new(carrier: NonZeroU64) -> Self {
         let asids = AsidAllocator::new();
+        let owner = ForkStock::new(carrier, None, asids.clone());
+        let exec_preparations = ExecPreparations::default();
+        let exec_predecessors =
+            ExecPredecessorCustody::new(exec_preparations.owner_id(), owner.stock_id());
         Self {
             carrier,
             state: Mutex::new(SoftForkStockState {
-                owner: ForkStock::new(carrier, None, asids.clone()),
+                owner,
                 backing: None,
                 lifecycle: None,
                 root_executables: Default::default(),
@@ -196,8 +200,8 @@ impl SoftForkStock {
             root_fork_seed: Mutex::new(None),
             root_host_backing: Mutex::new(None),
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
-            exec_preparations: Mutex::new(ExecPreparations::default()),
-            exec_predecessors: Mutex::new(ExecPredecessorCustody::new()),
+            exec_preparations: Mutex::new(exec_preparations),
+            exec_predecessors: Mutex::new(exec_predecessors),
         }
     }
 
@@ -289,6 +293,7 @@ impl SoftForkStock {
     ) -> Option<(
         exec_supply::PreparedSoftExecSuccessor,
         carrick_el1_abi::service::ExecSuccessorManifestView,
+        carrick_hal::exec_owner::AdoptedExecCustody,
     )> {
         let mut owner = self
             .exec_preparations
@@ -338,11 +343,11 @@ impl SoftForkStock {
         )
     }
 
-    pub(super) fn abandon_exec_settling(&self, successor: carrick_el1_abi::ReservationMm) {
+    pub(super) fn abandon_exec_settling(&self, successor: carrick_el1_abi::El1MmHandle) {
         self.exec_preparations
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .abandon_settling(successor);
+            .abandon_settling_incarnation(successor.mm(), successor.incarnation());
     }
 
     pub(super) fn abort_exec_adopted_refusal(
@@ -380,7 +385,7 @@ impl SoftForkStock {
 
     pub(super) fn adopt_exec_predecessor(
         &self,
-        adoption: carrick_el1_abi::service::ExecAdoptionReceipt,
+        adoption: carrick_hal::exec_owner::AdoptedExecCustody,
         receipt: ExecPredecessorReceipt<AsidGeneration>,
     ) -> Result<(), TrapError> {
         self.exec_predecessors
@@ -392,13 +397,14 @@ impl SoftForkStock {
 
     pub(super) fn adopt_borrowed_exec(
         &self,
-        adoption: carrick_el1_abi::service::ExecAdoptionReceipt,
+        adoption: carrick_hal::exec_owner::AdoptedExecCustody,
         commit: BorrowedExecCommit<AsidGeneration>,
-    ) {
+    ) -> Result<(), TrapError> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .adopt_borrowed(adoption, commit);
+            .adopt_borrowed(adoption, commit)
+            .map_err(|_| TrapError::Hypervisor("mismatched soft borrowed exec adoption".into()))
     }
 
     pub(super) fn has_pending_exec(
@@ -416,7 +422,7 @@ impl SoftForkStock {
     pub(super) fn settle_borrowed_exec(
         &self,
         settled: SettledExec,
-    ) -> Option<BorrowedExecCommit<AsidGeneration>> {
+    ) -> Result<BorrowedExecCommit<AsidGeneration>, SettledExec> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -435,12 +441,12 @@ impl SoftForkStock {
 
     pub(super) fn permit_exec_predecessor_for_retiring_child(
         &self,
-        auth: &AuthenticatedChildRetire<'_>,
+        committed: &CommittedChildRetire,
     ) -> Option<PermittedExecPredecessor<AsidGeneration>> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .permit_for_retiring_child(auth)
+            .permit_for_retiring_child(committed)
     }
 
     pub(super) fn defer_exec_predecessor(
@@ -623,10 +629,11 @@ impl SoftForkStock {
                 prepared.release_in(stage2);
             }
         }
-        *self
-            .exec_predecessors
+        let owner_id = self
+            .exec_preparations
             .get_mut()
-            .unwrap_or_else(|p| p.into_inner()) = ExecPredecessorCustody::new();
+            .unwrap_or_else(|p| p.into_inner())
+            .owner_id();
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
         state.root_executables = Default::default();
         if let Some(root_cow) = state.root_cow.take() {
@@ -639,10 +646,14 @@ impl SoftForkStock {
             });
         }
         let carrier = state.owner.carrier();
-        let stock = core::mem::replace(
-            &mut state.owner,
-            ForkStock::new(carrier, None, self.asids.clone()),
-        );
+        let fresh_owner = ForkStock::new(carrier, None, self.asids.clone());
+        let fresh_stock_id = fresh_owner.stock_id();
+        let stock = core::mem::replace(&mut state.owner, fresh_owner);
+        *self
+            .exec_predecessors
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) =
+            ExecPredecessorCustody::new(owner_id, fresh_stock_id);
         let crossing = SoftCrossingStage2::new(stage2);
         match stock.drain_custody(&mut &crossing) {
             Ok(released) => released,

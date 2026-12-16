@@ -26,14 +26,13 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{
-    ChildRetireOutcome, ChildRetirePredecessorOutcome, CowSupplyDecision, DynamicRingRead,
-    DynamicRingWrite, ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply, RetainedRingRead,
-    RetainedRingWrite, RingReadRecord, RingWriteRecord, StoppedForkCrossing,
-    classify_native_cow_supply, drain_arm_exec_predecessors, reclaim_fork_stock,
-    retain_custody_rows, retain_ring_read, retain_ring_write, serve_child_descriptor_settlement,
-    serve_child_reclaim, serve_child_retire, serve_exec_adopt, serve_exec_cancel,
-    serve_exec_settle, serve_return_settlement, serve_root_fork_seed, serve_wait_channel_wake,
-    settle_arm_exec_predecessor,
+    ChildRetireOutcome, CowSupplyDecision, DynamicRingRead, DynamicRingWrite,
+    ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply, RetainedRingRead, RetainedRingWrite,
+    RingReadRecord, RingWriteRecord, StoppedForkCrossing, classify_native_cow_supply,
+    drain_arm_exec_predecessors, reclaim_fork_stock, retain_custody_rows, retain_ring_read,
+    retain_ring_write, serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire,
+    serve_exec_adopt, serve_exec_cancel, serve_exec_settle, serve_return_settlement,
+    serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, StoppedAbiCrossing, stopped_records};
@@ -340,13 +339,13 @@ pub(crate) fn service_soft_child_retire(
                 TrapError::Hypervisor(format!("soft retire quarantine reclaim: {error:?}"))
             })
         },
-        |region, _auth, excluded| {
+        |region, _committed, excluded| {
             if let Some(pool) = region.cow_grant_pool() {
                 pool.release_mm(excluded);
             }
         },
-        |region, zone, auth| {
-            let adopted = stock.permit_exec_predecessor_for_retiring_child(auth);
+        |region, zone, committed| {
+            let adopted = stock.permit_exec_predecessor_for_retiring_child(committed);
             if let Some(permitted) = adopted {
                 match settle_soft_exec_predecessor(
                     &crossing_stage2,
@@ -356,22 +355,16 @@ pub(crate) fn service_soft_child_retire(
                     zone,
                     permitted,
                 ) {
-                    ExecPredecessorRelease::Released => ChildRetirePredecessorOutcome::Ready,
-                    ExecPredecessorRelease::NotNow(permitted, _) => {
+                    ExecPredecessorRelease::Released => {}
+                    ExecPredecessorRelease::NotNow(permitted, _)
+                    | ExecPredecessorRelease::Refused(permitted) => {
                         stock.defer_exec_predecessor(permitted);
-                        ChildRetirePredecessorOutcome::Ready
-                    }
-                    ExecPredecessorRelease::Refused(permitted) => {
-                        stock.defer_exec_predecessor(permitted);
-                        ChildRetirePredecessorOutcome::Refused
                     }
                 }
-            } else {
-                ChildRetirePredecessorOutcome::Ready
             }
         },
-        |auth| {
-            stock.abandon_exec_settling(auth.owner().mm());
+        |committed| {
+            stock.abandon_exec_settling(committed.owner());
         },
         |auth| stock.lock().owner.commit_authenticated_child_retire(auth),
     )
@@ -406,12 +399,13 @@ pub(crate) fn service_soft_exec_settle(
             stock.route_exec_settlement(predecessor, successor, effects)
         },
         |zone, execution, settled, effects| {
-            let Some(commit) = stock.settle_borrowed_exec(settled) else {
-                return Ok(None);
+            let commit = match stock.settle_borrowed_exec(settled) {
+                Ok(commit) => commit,
+                Err(settled) => return Ok(Err(settled)),
             };
             let mut state = stock.lock();
             let Ok(settlement) = state.owner.settle_borrowed_exec(commit, effects) else {
-                return Ok(Some(false));
+                return Ok(Ok(false));
             };
             settlement.finish_drain(|| {
                 let active = ReservationMm::new(execution.binding.mm.raw()).ok_or_else(|| {
@@ -434,7 +428,7 @@ pub(crate) fn service_soft_exec_settle(
                     TrapError::Hypervisor(format!("soft borrowed exec quarantine drain: {error:?}"))
                 })
             })?;
-            Ok(Some(true))
+            Ok(Ok(true))
         },
         |settled| stock.permit_exec_predecessor(settled),
         |zone, permitted| {
