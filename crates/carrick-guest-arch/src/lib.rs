@@ -8,6 +8,7 @@
 #![no_std]
 
 pub mod carrier_capabilities;
+pub mod host_shared_abi;
 /// Maximum CPU count representable by Carrick's guest topology surfaces.
 pub const MAX_GUEST_CPUS: usize = 64;
 

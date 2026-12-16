@@ -1018,3 +1018,21 @@ mod layout_manifest {
         field!(PortalTransferSlot, copy_len, AtomicU64, 184, 8, 8);
     }
 }
+
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalTransferSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        carrick_guest_arch::describe_host_shared_fields!(
+            base_offset,
+            sink,
+            Self {
+                atomic: [state, request, completed, errno, phase, permit, copy_len],
+            }
+        );
+    }
+}

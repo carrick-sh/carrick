@@ -216,3 +216,20 @@ mod tests {
         assert_eq!(lifetime.release(8), OpenRelease::Terminal);
     }
 }
+
+#[cfg(not(target_os = "none"))]
+impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for OpenLifetime<A>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
+    }
+}

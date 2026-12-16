@@ -94,6 +94,7 @@ pub mod affinity_source;
 pub use affinity_source::AffinitySource;
 pub mod process;
 pub mod process_alarm;
+pub use carrick_guest_arch::host_shared_abi;
 pub use carrick_guest_arch::{CounterTick, NativeReturnWord};
 pub mod lock_order;
 mod timer_index;
@@ -1036,6 +1037,53 @@ mod record {
         /// The futex wake holding this record's `Transferring` custody chains it
         /// here, between collection and delivery ([`WakeLink`]).
         pub(super) wake: WakeLink,
+    }
+
+    #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+    impl<C: Copy + Send + Sync + zerocopy::FromZeros>
+        carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneRecord<C>
+    {
+        fn describe_host_shared_abi<
+            S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+        >(
+            base_offset: u64,
+            sink: &mut S,
+        ) {
+            carrick_guest_arch::describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        claim,
+                        incarnation,
+                        tid,
+                        serial,
+                        mm,
+                        file_table,
+                        generation,
+                        lifecycle_page,
+                        control_slot,
+                        result,
+                        handback,
+                        first_entry,
+                        entry_count,
+                        last_seq,
+                        cancelled,
+                        home,
+                        last_slot,
+                        next,
+                        native_owned,
+                        host_wanted,
+                        deadline,
+                        affinity,
+                        object,
+                        affinity_source,
+                        wake,
+                    ],
+                    non_atomic: [ctx],
+                }
+            );
+        }
     }
 
     impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneRecord<C> {
@@ -8906,5 +8954,222 @@ mod layout_manifest {
             CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
             [2, 32, 8, 0, 8, 16, 24]
         );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for IncarnationRequest {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for HostRequest {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for WakeLink {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [next, seq, index, waitv],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for FutexEnrollmentWords {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [address, compared, frame_id, generation],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ZoneEntry {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        next, prev, record, sibling, bucket, seq, bitset, index, mm, uaddr
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ZoneBucket {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [lock, head, tail, len],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ZoneSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        current,
+                        len,
+                        head,
+                        tail,
+                        host_record,
+                        lock,
+                        queued_since,
+                        state,
+                        cpu,
+                        affinity_source,
+                        sgi_target,
+                        mm,
+                        affinity,
+                        timer_cval,
+                        resched_owed,
+                        drive,
+                        terminal,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ZoneCounters {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        contention_tickets_dropped,
+                        contention_tickets_cancelled,
+                        el1_parks,
+                        host_parks,
+                        el1_switches,
+                        el1_wakes,
+                        host_wakes,
+                        host_claims,
+                        reconcile_resumed,
+                        reconcile_woken,
+                        el1_held_refusals,
+                        exhausted,
+                        el1_cross_wakes,
+                        el1_sgis,
+                        el1_preemptions,
+                        el1_migrations,
+                        el1_timeouts,
+                        el1_idle_entries,
+                        el1_wfi_entries,
+                        el1_idle_exits,
+                        el1_misplaced,
+                        el1_steals,
+                        el1_service_exits,
+                        host_service_placements,
+                        host_ready_placements,
+                        host_resched_kicks,
+                        service_adoptions,
+                        exit_adoptions,
+                        host_handbacks,
+                        lost_adoptions,
+                        stale_services,
+                        foreign_adoptions,
+                        host_queue_takes,
+                        host_queue_claims,
+                        host_executor_parks,
+                        el1_space_switches,
+                        el1_space_refusals,
+                        el1_cow_invalidations,
+                        bucket_contentions,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for CarrierCapabilitiesSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [state, facts, frequency, policies],
+                }
+            );
+        }
+    }
+
+    impl<C: Copy + Send + Sync + zerocopy::FromZeros> HostSharedAbiLayout for ZoneTables<C> {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        buckets,
+                        slots,
+                        record_map,
+                        entry_map,
+                        idle_map,
+                        queued_map,
+                        counters,
+                        entries,
+                        records,
+                        occupancy,
+                        spaces,
+                        object_waits,
+                        completion_handbacks,
+                        completion_consumer,
+                        space_cause_waits,
+                        delegated_file_waits,
+                        native_service_waits,
+                        member_release_waits,
+                        ipc_lock_release_waits,
+                        native_host_ready_waits,
+                        object_admission_handbacks,
+                        delegated_host_pending,
+                        timers,
+                        serial_issuer,
+                        mm_issuer,
+                        online_cpus,
+                        namespace,
+                        held_map,
+                        futex_enrollments,
+                        cpu_ledger,
+                        realtime_offset_ns,
+                        carrier_capabilities,
+                        process_alarm,
+                    ],
+                }
+            );
+        }
     }
 }

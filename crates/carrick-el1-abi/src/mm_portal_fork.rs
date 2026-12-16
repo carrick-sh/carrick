@@ -549,3 +549,30 @@ mod layout_manifest {
         field!(PortalForkSlot, errno, AtomicU64, 184, 8, 8);
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalForkSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        carrick_guest_arch::describe_host_shared_fields!(
+            base_offset,
+            sink,
+            Self {
+                atomic: [
+                    state,
+                    request,
+                    parent_len,
+                    custody_index,
+                    custody,
+                    acknowledgment,
+                    completion,
+                    errno,
+                ],
+            }
+        );
+    }
+}

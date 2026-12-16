@@ -218,3 +218,20 @@ impl<P: CancellationOwner> Drop for ProcessEffect<P> {
 #[cfg(all(test, feature = "loom"))]
 #[path = "cancellation/loom_tests.rs"]
 mod loom_models;
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<W: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CancellationAuthority<W>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
+    }
+}

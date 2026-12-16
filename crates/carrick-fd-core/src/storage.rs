@@ -383,3 +383,53 @@ mod tests {
         assert_eq!(storage.live_allocations(), 0);
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_sched_core::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for PublicationLock {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl<const N: usize> HostSharedAbiLayout for Storage<N> {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    lock: _,
+                    pages: _,
+                    live: _,
+                    nodes: _,
+                } = v;
+            };
+            describe_field_via(
+                |v: &Self| &v.lock,
+                base_offset + core::mem::offset_of!(Self, lock) as u64,
+                sink,
+            );
+            describe_field_via(
+                |v: &Self| &v.pages,
+                base_offset + core::mem::offset_of!(Self, pages) as u64,
+                sink,
+            );
+            describe_field_via(
+                |v: &Self| &v.live,
+                base_offset + core::mem::offset_of!(Self, live) as u64,
+                sink,
+            );
+            describe_field_via(
+                |v: &Self| &v.nodes,
+                base_offset + core::mem::offset_of!(Self, nodes) as u64,
+                sink,
+            );
+        }
+    }
+}

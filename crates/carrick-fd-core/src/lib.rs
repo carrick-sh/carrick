@@ -2819,3 +2819,121 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
         (found, reads, t.storage.levels)
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_sched_core::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for TableRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    lock: _,
+                    state: _,
+                    generation: _,
+                    limit: _,
+                    extent_token: _,
+                    extent_capacity: _,
+                    next_free: _,
+                    seq: _,
+                    retired: _,
+                } = v;
+            };
+            macro_rules! field {
+                ($f:ident) => {
+                    describe_field_via(
+                        |v: &Self| &v.$f,
+                        base_offset + core::mem::offset_of!(Self, $f) as u64,
+                        sink,
+                    );
+                };
+            }
+            field!(lock);
+            field!(state);
+            field!(generation);
+            field!(limit);
+            field!(extent_token);
+            field!(extent_capacity);
+            field!(next_free);
+            field!(seq);
+            field!(retired);
+        }
+    }
+
+    impl HostSharedAbiLayout for OfdRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    generation: _,
+                    holds: _,
+                    backing: _,
+                    offset: _,
+                    mode: _,
+                    immutable: _,
+                    next_free: _,
+                    close_effects: _,
+                } = v;
+            };
+            macro_rules! field {
+                ($f:ident) => {
+                    describe_field_via(
+                        |v: &Self| &v.$f,
+                        base_offset + core::mem::offset_of!(Self, $f) as u64,
+                        sink,
+                    );
+                };
+            }
+            field!(generation);
+            field!(holds);
+            field!(backing);
+            field!(offset);
+            field!(mode);
+            field!(immutable);
+            field!(next_free);
+            field!(close_effects);
+        }
+    }
+
+    impl<const T: usize> HostSharedAbiLayout for Core<T> {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    identity: _,
+                    free_tables: _,
+                    free_ofds: _,
+                    ofd_count: _,
+                    free_objects: _,
+                    object_count: _,
+                    retired_tables: _,
+                    retired_ofds: _,
+                    tables: _,
+                    ofd_publication: _,
+                    ofd_published: _,
+                } = v;
+            };
+            macro_rules! field {
+                ($f:ident) => {
+                    describe_field_via(
+                        |v: &Self| &v.$f,
+                        base_offset + core::mem::offset_of!(Self, $f) as u64,
+                        sink,
+                    );
+                };
+            }
+            field!(identity);
+            field!(free_tables);
+            field!(free_ofds);
+            field!(ofd_count);
+            field!(free_objects);
+            field!(object_count);
+            field!(retired_tables);
+            field!(retired_ofds);
+            field!(tables);
+            field!(ofd_publication);
+            field!(ofd_published);
+        }
+    }
+}

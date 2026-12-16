@@ -1429,3 +1429,57 @@ mod pending_summary_tests {
         assert_eq!(boxes.pending().snapshot(), [0; FRAME_GRANT_PENDING_WORDS]);
     }
 }
+
+#[cfg(not(target_os = "none"))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for FrameGrantMailbox {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        state,
+                        status,
+                        mm_key,
+                        reservation_incarnation,
+                        request_generation,
+                        fault_va,
+                        requested_len,
+                        access,
+                        semantic_base,
+                        physical_ipa,
+                        granted_len,
+                        permissions,
+                        frame_id,
+                        mapping_id,
+                        owner_generation,
+                        inventory_revision,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for FrameGrantPending {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(base_offset, sink, Self { atomic: [words] });
+        }
+    }
+
+    impl HostSharedAbiLayout for FrameGrantMailboxes {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [slots, pending],
+                }
+            );
+        }
+    }
+}

@@ -3352,3 +3352,61 @@ mod tests {
         run_fatal_child("own_record", "spaces::own_record_ordinary_probe");
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for JournalSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [start, end_prot],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for SpaceEntry {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        key,
+                        ttbr0,
+                        ttbr1,
+                        gate,
+                        cow_published,
+                        cow_covered,
+                        active_editor,
+                        mmap_next,
+                        brk_current,
+                        journal_head,
+                        journal_tail,
+                        journal,
+                        notifications,
+                        bound_selections,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for AddressSpaces {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [idle_ttbr, entries],
+                }
+            );
+        }
+    }
+}

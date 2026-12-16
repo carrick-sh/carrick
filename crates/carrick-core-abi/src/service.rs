@@ -3911,3 +3911,34 @@ mod tests {
         assert!(!notice.names_record(first.record.id));
     }
 }
+
+#[cfg(not(target_os = "none"))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for ServiceNotice {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [record, incarnation, execution, sequence],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ServiceCell {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [state, sequence, words, result, wait_revision],
+                }
+            );
+        }
+    }
+}

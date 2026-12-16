@@ -343,3 +343,40 @@ mod layout_manifest {
         field!(LinuxTaskMetadata, ptrace_traced, AtomicU32, 20, 4, 4);
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for LinuxTaskState {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        file_table,
+                        fixup_pc,
+                        orig_arg0,
+                        pending_host_work,
+                        served_with_work,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for LinuxTaskMetadata {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [lifecycle_page, control_slot, visible_pid, ptrace_traced],
+                }
+            );
+        }
+    }
+}

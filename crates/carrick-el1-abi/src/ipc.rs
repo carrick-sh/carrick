@@ -3327,3 +3327,204 @@ pub mod epoll;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, HostSharedAtomicWidth,
+    };
+
+    impl HostSharedAbiLayout for IpcHeader {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [magic, layout_hash, state, pool_len],
+                    non_atomic: [_reserved],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for RingStockSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [next_free, offset, ring_bytes, pages],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for IpcOperationSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [generation, live, custody],
+                    non_atomic: [op],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for IpcObjectRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        lock,
+                        kind,
+                        generation,
+                        read_seq,
+                        write_seq,
+                        host_subscribers,
+                        host_flags,
+                        next_free,
+                        storage_offset,
+                        storage_ring_bytes,
+                        storage_pages,
+                        epoll_link,
+                    ],
+                    non_atomic: [state],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for IpcDirectory {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        header,
+                        free_objects,
+                        owed_host_wakes_without_target,
+                        object_count,
+                        object_publication,
+                        object_published,
+                        object_ceiling,
+                        ofd_ceiling,
+                        file_locks,
+                        fd,
+                        free_operations,
+                        ring_stock_full,
+                        ring_stock_empty,
+                        ring_stock,
+                        operations,
+                        host_wake_summary,
+                        host_wake_mid,
+                        free_epoll_items,
+                    ],
+                    non_atomic: [_reserved_ops, _reserved_epoll],
+                }
+            );
+        }
+    }
+
+    /// Emit every host-shared atomic ABI field in the IPC directory mapping
+    /// (`EL1_IPC_BASE`, length `dir_len`), omitting `UnsafeCell` payloads and
+    /// padding.
+    pub fn describe_ipc_directory_host_shared<S: HostSharedAbiSink + ?Sized>(
+        base: u64,
+        dir_len: u64,
+        sink: &mut S,
+    ) {
+        if (core::mem::size_of::<IpcDirectory>() as u64) <= dir_len {
+            IpcDirectory::describe_host_shared_abi(base, sink);
+        }
+        let objects_end = IPC_OBJECTS_OFFSET as u64
+            + (IPC_MAX_OBJECTS * core::mem::size_of::<IpcObjectRecord>()) as u64;
+        if objects_end <= dir_len {
+            sink.push_array::<IpcObjectRecord>(
+                base + IPC_OBJECTS_OFFSET as u64,
+                IPC_MAX_OBJECTS as u64,
+            );
+        }
+        let ofds_end =
+            IPC_OFDS_OFFSET as u64 + (IPC_MAX_OFDS * core::mem::size_of::<OfdRecord>()) as u64;
+        if ofds_end <= dir_len {
+            sink.push_array::<OfdRecord>(base + IPC_OFDS_OFFSET as u64, IPC_MAX_OFDS as u64);
+        }
+        let leaves_end = IPC_WAKE_LEAVES_OFFSET as u64
+            + (HOST_WAKE_LEAF_WORDS * core::mem::size_of::<AtomicU64>()) as u64;
+        if leaves_end <= dir_len {
+            sink.push_words(
+                base + IPC_WAKE_LEAVES_OFFSET as u64,
+                HostSharedAtomicWidth::U64,
+                HOST_WAKE_LEAF_WORDS as u64,
+            );
+        }
+        let epoll_end = IPC_EPOLL_ITEMS_OFFSET as u64
+            + (epoll::IPC_EPOLL_ITEMS * core::mem::size_of::<epoll::IpcEpollItem>()) as u64;
+        if epoll_end <= dir_len {
+            sink.push_array::<epoll::IpcEpollItem>(
+                base + IPC_EPOLL_ITEMS_OFFSET as u64,
+                epoll::IPC_EPOLL_ITEMS as u64,
+            );
+        }
+        let desc_storage_end =
+            IPC_DESCRIPTOR_STORAGE_OFFSET as u64 + core::mem::size_of::<DescriptorStorage>() as u64;
+        if desc_storage_end <= dir_len {
+            DescriptorStorage::describe_host_shared_abi(
+                base + IPC_DESCRIPTOR_STORAGE_OFFSET as u64,
+                sink,
+            );
+        }
+        let pipe_storage_end =
+            IPC_PIPE_STORAGE_OFFSET as u64 + core::mem::size_of::<DescriptorStorage>() as u64;
+        if pipe_storage_end <= dir_len {
+            DescriptorStorage::describe_host_shared_abi(
+                base + IPC_PIPE_STORAGE_OFFSET as u64,
+                sink,
+            );
+        }
+        let identities_end = IPC_OFD_IDENTITIES_OFFSET as u64
+            + (IPC_MAX_OFDS * core::mem::size_of::<fd::record_lock::OfdIdentityRecord>()) as u64;
+        if identities_end <= dir_len {
+            sink.push_array::<fd::record_lock::OfdIdentityRecord>(
+                base + IPC_OFD_IDENTITIES_OFFSET as u64,
+                IPC_MAX_OFDS as u64,
+            );
+        }
+        let locks_header_off = IPC_FILE_LOCKS_OFFSET as u64;
+        let locks_records_off = locks_header_off + core::mem::size_of::<LockTableHeader>() as u64;
+        let locks_end =
+            locks_records_off + (IPC_FILE_LOCKS * core::mem::size_of::<LockRecord>()) as u64;
+        if locks_end <= dir_len {
+            LockTableHeader::describe_host_shared_abi(base + locks_header_off, sink);
+            sink.push_array::<LockRecord>(base + locks_records_off, IPC_FILE_LOCKS as u64);
+        }
+    }
+
+    /// Emit every host-shared atomic ABI field in the IPC pool mapping
+    /// (`EL1_IPC_POOL_BASE`, length `pool_len`): ONLY the descriptor area
+    /// (`ipc_descriptor_area`, uniform `AtomicU64`), leaving the lock-protected
+    /// pipe ring byte buffer (`ipc_ring_area`) non-atomic.
+    pub fn describe_ipc_pool_host_shared<S: HostSharedAbiSink + ?Sized>(
+        base: u64,
+        pool_len: u64,
+        sink: &mut S,
+    ) {
+        let desc = ipc_descriptor_area(pool_len);
+        let bytes = desc.end.saturating_sub(desc.start);
+        if bytes >= 8 {
+            sink.push_words(base + desc.start, HostSharedAtomicWidth::U64, bytes / 8);
+        }
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+pub use host_shared_abi_impls::{
+    describe_ipc_directory_host_shared, describe_ipc_pool_host_shared,
+};

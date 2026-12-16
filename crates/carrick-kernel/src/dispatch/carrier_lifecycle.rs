@@ -57,6 +57,9 @@ unsafe impl RetainedMetadataBacking for ControlBacking {
     fn mapped_len(&self) -> usize {
         self.0.backing_len()
     }
+    fn host_shared_layout(&self) -> carrick_hal::retained_metadata::RetainedMetadataLayout {
+        carrick_hal::retained_metadata::RetainedMetadataLayout::AbiSlab(self.0.slab_layout_query())
+    }
 }
 
 #[derive(Debug)]
@@ -69,6 +72,9 @@ unsafe impl RetainedMetadataBacking for ActivityBacking {
     fn mapped_len(&self) -> usize {
         self.0.backing_len()
     }
+    fn host_shared_layout(&self) -> carrick_hal::retained_metadata::RetainedMetadataLayout {
+        carrick_hal::retained_metadata::RetainedMetadataLayout::AbiSlab(self.0.slab_layout_query())
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +86,9 @@ unsafe impl RetainedMetadataBacking for LifecycleBacking {
     }
     fn mapped_len(&self) -> usize {
         self.0.backing_len()
+    }
+    fn host_shared_layout(&self) -> carrick_hal::retained_metadata::RetainedMetadataLayout {
+        carrick_hal::retained_metadata::RetainedMetadataLayout::AbiSlab(self.0.slab_layout_query())
     }
 }
 

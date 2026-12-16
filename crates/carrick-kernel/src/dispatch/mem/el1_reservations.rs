@@ -1214,3 +1214,18 @@ pub use provider::{
 #[path = "el1_reservations/returns.rs"]
 mod returns;
 pub use returns::El1ReturnError;
+
+/// Emit every fixed host-shared atomic ABI field in the AArch64 EL1 region at
+/// `region_base`, instantiating the carrier's concrete `SharedReservations`
+/// table type.
+pub fn describe_aarch64_el1_region_host_shared<
+    S: carrick_sched_core::host_shared_abi::HostSharedAbiSink + ?Sized,
+>(
+    region_base: u64,
+    sink: &mut S,
+) {
+    carrick_el1_abi::describe_aarch64_el1_region_host_shared::<
+        carrick_el1::memory::reservations::SharedReservations,
+        S,
+    >(region_base, sink);
+}

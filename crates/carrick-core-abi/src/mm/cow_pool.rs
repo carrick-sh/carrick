@@ -1096,3 +1096,49 @@ mod layout_manifest {
         );
     }
 }
+
+#[cfg(not(target_os = "none"))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for CowGrantRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        state,
+                        mm_key,
+                        physical_ipa,
+                        frame_id,
+                        mapping_id,
+                        owner_generation,
+                        inventory_revision,
+                        span_va,
+                        span_len,
+                        old_ipa,
+                        new_ipa,
+                        purpose,
+                        tables,
+                        tables_linked,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for CowGrantPool {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [used, resolved, declined, records],
+                }
+            );
+        }
+    }
+}
