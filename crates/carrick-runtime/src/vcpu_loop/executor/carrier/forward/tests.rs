@@ -172,7 +172,10 @@ fn settle_dispatched_parks_only_the_owner_on_its_own_lease() {
         request.number.0, 0x7_1234,
         "the parked request is the dispatched one"
     );
-    assert!(matches!(*outcome, DispatchOutcome::WaitOnFds { .. }));
+    assert!(matches!(
+        outcome.as_outcome(),
+        DispatchOutcome::WaitOnFds { .. }
+    ));
     assert!(matches!(
         settle(
             fd_wait(),
@@ -1093,9 +1096,7 @@ mod non_blocking_outcome_routing_witnesses {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
 
-    use carrick_abi::{
-        LINUX_FUTEX_PRIVATE_FLAG, LINUX_FUTEX_WAIT, LINUX_FUTEX_WAKE, LinuxGuestAbi,
-    };
+    use carrick_abi::LinuxGuestAbi;
     use carrick_guest_mem::{
         CurrentMmMemory, GuestMemory, GuestWriteRange, MemoryError, MemoryPrepareError,
         MemorySupplyRequest, OwnedMemoryWait, PhysicalMemoryWait, PreparedGuestWrite,
@@ -1376,6 +1377,7 @@ mod non_blocking_outcome_routing_witnesses {
     struct RetainedProbeSeat {
         venue: OwnerProbeVenue,
         completed: Vec<(u64, i64)>,
+        observed_retained_lease: Vec<Option<(ThreadKey, ExecutionGeneration)>>,
     }
 
     impl RetainedProbeSeat {
@@ -1383,6 +1385,7 @@ mod non_blocking_outcome_routing_witnesses {
             Self {
                 venue: OwnerProbeVenue::new(mode),
                 completed: Vec::new(),
+                observed_retained_lease: Vec::new(),
             }
         }
     }
@@ -1454,6 +1457,25 @@ mod non_blocking_outcome_routing_witnesses {
             service: impl FnOnce(&mut Self::Venue<'_>) -> Result<R, TrapError>,
         ) -> Result<R, TrapError> {
             service(&mut self.venue)
+        }
+
+        fn dispatch_retained_syscall(
+            &mut self,
+            task: u64,
+            frame: &u64,
+            dispatcher: &mut SyscallDispatcher,
+            context: &KernelContext,
+            request: SyscallRequest,
+            reporter: &CompatReporter,
+            lease: Option<&ThreadExecutionLease>,
+        ) -> Result<StdioDispatched, TrapError> {
+            self.observed_retained_lease
+                .push(lease.map(|lease| (lease.thread_key(), lease.generation())));
+            self.with_retained_forward(task, frame, |venue| {
+                dispatcher
+                    .dispatch_deferring_stdio_with_lease(context, request, venue, reporter, lease)
+                    .map_err(|error| TrapError::Hypervisor(error.to_string()))
+            })
         }
 
         fn set_memory_model(&mut self, _task: u64, _tso: bool) -> Result<SeatServed, TrapError> {
@@ -1642,6 +1664,15 @@ mod non_blocking_outcome_routing_witnesses {
         }
     }
 
+    struct RetainedCaseOutcome {
+        result: Result<ExecutorExit, TrapError>,
+        completed: Vec<(u64, i64)>,
+        stats: ForwardStats,
+        deferred: Option<(u64, RetainedDeferred)>,
+        observed_leases: Vec<Option<(ThreadKey, ExecutionGeneration)>>,
+        resumed_identity: (ThreadKey, ExecutionGeneration),
+    }
+
     fn run_resumed_retained_case(
         _pid: i32,
         mode: VenueMode,
@@ -1652,11 +1683,7 @@ mod non_blocking_outcome_routing_witnesses {
         park_request: ForwardRequest<()>,
         wake: impl FnOnce(&SyscallDispatcher, &RetainedProbeBinding),
         readiness: impl FnOnce(&mut OwnerProbeVenue, ()) -> Result<DispatchOutcome, TrapError>,
-    ) -> (
-        Result<ExecutorExit, TrapError>,
-        Vec<(u64, i64)>,
-        ForwardStats,
-    ) {
+    ) -> RetainedCaseOutcome {
         let dispatcher = SyscallDispatcher::new();
         let context = dispatcher
             .capture_one_task_context()
@@ -1706,7 +1733,16 @@ mod non_blocking_outcome_routing_witnesses {
             exec_replacement: None,
         };
         let frame = 0xfeed_0000_0000_0042_u64;
-        let park_outcome = make_park_outcome(&dispatcher, binding.futex.as_ref());
+        let park_outcome = match split_blocking_dispatch_outcome(make_park_outcome(
+            &dispatcher,
+            binding.futex.as_ref(),
+        )) {
+            BlockingDispatchSplit::Blocking(blocking) => blocking,
+            BlockingDispatchSplit::NonBlocking(non_blocking) => panic!(
+                "test park outcome must be blocking, got {:?}",
+                non_blocking.as_outcome()
+            ),
+        };
         let blocked = block_bound_forward::<RetainedProbeSeat, _>(
             &binding,
             &mut submission,
@@ -1745,6 +1781,7 @@ mod non_blocking_outcome_routing_witnesses {
         };
         let resumed_lease = resumed_running.take_lease();
 
+        let resumed_identity = (resumed_lease.thread_key(), resumed_lease.generation());
         let (tx, _rx) = mpsc::channel();
         let mut lane = Lane::<RetainedProbeSeat, RetainedProbeBinding> {
             seat: RetainedProbeSeat::new(mode),
@@ -1782,6 +1819,7 @@ mod non_blocking_outcome_routing_witnesses {
             reporter: &reporter,
             stats: &stats,
         };
+        let mut deferred_seen: Option<(u64, RetainedDeferred)> = None;
         let result = resume_retained_forward(
             &mut lane,
             &binding,
@@ -1789,9 +1827,22 @@ mod non_blocking_outcome_routing_witnesses {
             host,
             &mut resume_submission,
             readiness,
+            |_lane, _binding, _task, frame, _request, deferred, _submission| {
+                let kind = deferred.kind();
+                deferred_seen = Some((frame, deferred));
+                refuse_unserved_deferred(&stats, kind)
+            },
         );
         let completed = lane.seat.completed;
-        (result, completed, stats)
+        let observed_leases = lane.seat.observed_retained_lease;
+        RetainedCaseOutcome {
+            result,
+            completed,
+            stats,
+            deferred: deferred_seen,
+            observed_leases,
+            resumed_identity,
+        }
     }
 
     #[test]
@@ -1843,6 +1894,27 @@ mod non_blocking_outcome_routing_witnesses {
                 },
             ),
             (
+                "SharedFutexRequeue",
+                DispatchOutcome::SharedFutexRequeue {
+                    from: SharedFutexTarget::new(
+                        SharedFutexLocation::Direct {
+                            word: carrick_guest_mem::HostVa::new(0x1000),
+                            waiter_key: 0x1000,
+                        },
+                        0x1000,
+                    ),
+                    to: SharedFutexTarget::new(
+                        SharedFutexLocation::Direct {
+                            word: carrick_guest_mem::HostVa::new(0x2000),
+                            waiter_key: 0x2000,
+                        },
+                        0x2000,
+                    ),
+                    wake: 1,
+                    requeue: 2,
+                },
+            ),
+            (
                 "CloneThread",
                 DispatchOutcome::CloneThread {
                     flags: 0,
@@ -1864,6 +1936,57 @@ mod non_blocking_outcome_routing_witnesses {
                 "{name} must never route into ForwardDecision::Blocked (which crashes block_on_continuation with 'dispatch outcome is not blocking')"
             );
         }
+
+        // Negative refusal witnesses: Contention refuses with BlockingWait when
+        // may_park == false, while SharedFutex and OwnerCancelled do not park
+        // and settle cleanly even when may_park == false.
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::OwnerMemorySupply {
+                    request: test_supply_request(),
+                    committed: 0,
+                },
+                HostContextCrossing::Owner { may_park: false },
+                98,
+                syscall_request(),
+            )
+            .expect("no invariant error"),
+            Err(ForwardAuthorityRefusal::BlockingWait)
+        ));
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
+                HostContextCrossing::Owner { may_park: false },
+                98,
+                syscall_request(),
+            )
+            .expect("no invariant error"),
+            Ok(ForwardDecision::OwnerCancelled(
+                OwnerWaitCancellation::GroupExit
+            ))
+        ));
+        assert!(matches!(
+            settle_dispatched(
+                DispatchOutcome::SharedFutexWake {
+                    target: SharedFutexTarget::new(
+                        SharedFutexLocation::Direct {
+                            word: carrick_guest_mem::HostVa::new(0x1000),
+                            waiter_key: 0x1000,
+                        },
+                        0x1000,
+                    ),
+                    count: 3,
+                },
+                HostContextCrossing::Member,
+                98,
+                syscall_request(),
+            )
+            .expect("no invariant error"),
+            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Wake {
+                count: 3,
+                ..
+            }))
+        ));
     }
 
     fn run_redispatched_retained_case(
@@ -1871,11 +1994,7 @@ mod non_blocking_outcome_routing_witnesses {
         mode: VenueMode,
         park_request: ForwardRequest<()>,
         readiness: impl FnOnce(&mut OwnerProbeVenue, ()) -> Result<DispatchOutcome, TrapError>,
-    ) -> (
-        Result<ExecutorExit, TrapError>,
-        Vec<(u64, i64)>,
-        ForwardStats,
-    ) {
+    ) -> RetainedCaseOutcome {
         let word = Box::new(std::sync::atomic::AtomicU32::new(7));
         let word_addr = word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
         let location = SharedFutexLocation::Direct {
@@ -1906,7 +2025,7 @@ mod non_blocking_outcome_routing_witnesses {
 
     #[test]
     fn resume_retained_forward_output_suspended_does_not_crash_non_blocking() {
-        let (result, _completed, _stats) = run_resumed_retained_case(
+        let out = run_resumed_retained_case(
             41740,
             VenueMode::PrepareSupply,
             |_, _| DispatchOutcome::WaitOnSleep {
@@ -1920,7 +2039,7 @@ mod non_blocking_outcome_routing_witnesses {
             |_, _| {},
             |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
         );
-        match &result {
+        match &out.result {
             Err(TrapError::Hypervisor(msg)) => assert!(
                 !msg.contains("dispatch outcome is not blocking"),
                 "OutputSuspended on resume_retained_forward must not reach block_on_continuation: {msg}"
@@ -1928,38 +2047,173 @@ mod non_blocking_outcome_routing_witnesses {
             Ok(_) => panic!("unhandled OutputSuspended must not silently succeed"),
             Err(other) => panic!("unexpected error: {other:?}"),
         }
+        assert!(out.completed.is_empty());
+        let (frame, deferred) = out
+            .deferred
+            .expect("OutputSuspended must route to on_deferred");
+        assert_eq!(frame, 0xfeed_0000_0000_0042);
+        assert!(matches!(
+            deferred,
+            RetainedDeferred::Contention(c)
+                if matches!(
+                    *c,
+                    carrick_kernel::dispatch::DispatchContention::SuspendedOwner(_)
+                )
+        ));
+        assert_eq!(
+            out.stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
+                DeferredForwardKind::Contention
+            )]
+        );
     }
 
     #[test]
     fn resume_retained_forward_shared_futex_wake_completes_instead_of_crashing() {
-        let word = Box::new(std::sync::atomic::AtomicU32::new(1));
-        let word_addr = word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let location = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(word_addr),
-            waiter_key: word_addr,
+        let wake_word = Box::new(std::sync::atomic::AtomicU32::new(1));
+        let wake_addr = wake_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
+        let wake_loc = SharedFutexLocation::Direct {
+            word: carrick_guest_mem::HostVa::new(wake_addr),
+            waiter_key: wake_addr,
         };
-        let (result, completed, _stats) = run_redispatched_retained_case(
+        let wake_key = carrick_thread::platform_futex::carrier_shared_futex_key(wake_loc);
+
+        let park_word = Box::new(std::sync::atomic::AtomicU32::new(7));
+        let park_addr = park_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
+        let park_loc = SharedFutexLocation::Direct {
+            word: carrick_guest_mem::HostVa::new(park_addr),
+            waiter_key: park_addr,
+        };
+        let park_key = carrick_thread::platform_futex::carrier_shared_futex_key(park_loc);
+        let shared_slot = std::sync::Mutex::new(None);
+        let prepared_wait = std::sync::Mutex::new(None);
+        let out = run_resumed_retained_case(
             41741,
             VenueMode::Normal,
+            |dispatcher, _| {
+                *shared_slot.lock().unwrap() = Some(dispatcher.shared_futex());
+                let prepared = dispatcher.shared_futex().table().prepare_wait(wake_key);
+                assert!(!dispatcher.shared_futex().table().is_woken(&prepared));
+                *prepared_wait.lock().unwrap() = Some(prepared);
+                DispatchOutcome::WaitOnSharedWord {
+                    location: park_loc,
+                    waiter_key: park_addr,
+                    generation: dispatcher.shared_futex().table().prepare_wait(park_key),
+                    value: 7,
+                    sysv: None,
+                }
+            },
             ForwardRequest::HostReadiness(()),
+            |dispatcher, _| {
+                park_word.store(8, std::sync::atomic::Ordering::Release);
+                dispatcher.shared_futex().table().wake(park_key, 1);
+            },
             |_, ()| {
                 Ok(DispatchOutcome::SharedFutexWake {
-                    target: SharedFutexTarget::new(location, word_addr),
+                    target: SharedFutexTarget::new(wake_loc, wake_addr),
                     count: 1,
                 })
             },
         );
-        drop(word);
+        let shared = shared_slot.into_inner().unwrap().expect("shared table");
+        let prepared = prepared_wait.into_inner().unwrap().expect("prepared wait");
         assert!(
-            result.is_ok(),
-            "SharedFutexWake on resume_retained_forward must complete, got {result:?}"
+            shared.table().is_woken(&prepared),
+            "serve_shared_futex must wake the queued shared waiter"
         );
-        assert_eq!(completed, vec![(0xfeed_0000_0000_0042, 0)]);
+        drop(park_word);
+        drop(wake_word);
+        assert!(out.deferred.is_none());
+        assert!(
+            out.result.is_ok(),
+            "SharedFutexWake on resume_retained_forward must complete, got {:?}",
+            out.result
+        );
+        assert_eq!(
+            out.completed,
+            vec![(0xfeed_0000_0000_0042, 1)],
+            "SharedFutexWake must wake the real queued waiter and complete with count 1"
+        );
+    }
+
+    #[test]
+    fn resume_retained_forward_shared_futex_requeue_completes_with_woken_plus_requeued() {
+        let from_word = Box::new(std::sync::atomic::AtomicU32::new(1));
+        let to_word = Box::new(std::sync::atomic::AtomicU32::new(2));
+        let from_addr = from_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
+        let to_addr = to_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
+        let from_loc = SharedFutexLocation::Direct {
+            word: carrick_guest_mem::HostVa::new(from_addr),
+            waiter_key: from_addr,
+        };
+        let to_loc = SharedFutexLocation::Direct {
+            word: carrick_guest_mem::HostVa::new(to_addr),
+            waiter_key: to_addr,
+        };
+        let from_key = carrick_thread::platform_futex::carrier_shared_futex_key(from_loc);
+        let to_key = carrick_thread::platform_futex::carrier_shared_futex_key(to_loc);
+
+        let park_word = Box::new(std::sync::atomic::AtomicU32::new(7));
+        let park_addr = park_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
+        let park_loc = SharedFutexLocation::Direct {
+            word: carrick_guest_mem::HostVa::new(park_addr),
+            waiter_key: park_addr,
+        };
+        let park_key = carrick_thread::platform_futex::carrier_shared_futex_key(park_loc);
+        let shared_slot = std::sync::Mutex::new(None);
+        let waits = std::sync::Mutex::new(Vec::new());
+        let out = run_resumed_retained_case(
+            41744,
+            VenueMode::Normal,
+            |dispatcher, _| {
+                *shared_slot.lock().unwrap() = Some(dispatcher.shared_futex());
+                waits
+                    .lock()
+                    .unwrap()
+                    .push(dispatcher.shared_futex().table().prepare_wait(from_key));
+                waits
+                    .lock()
+                    .unwrap()
+                    .push(dispatcher.shared_futex().table().prepare_wait(from_key));
+                DispatchOutcome::WaitOnSharedWord {
+                    location: park_loc,
+                    waiter_key: park_addr,
+                    generation: dispatcher.shared_futex().table().prepare_wait(park_key),
+                    value: 7,
+                    sysv: None,
+                }
+            },
+            ForwardRequest::HostReadiness(()),
+            |dispatcher, _| {
+                park_word.store(8, std::sync::atomic::Ordering::Release);
+                dispatcher.shared_futex().table().wake(park_key, 1);
+            },
+            |_, ()| {
+                Ok(DispatchOutcome::SharedFutexRequeue {
+                    from: SharedFutexTarget::new(from_loc, from_addr),
+                    to: SharedFutexTarget::new(to_loc, to_addr),
+                    wake: 1,
+                    requeue: 1,
+                })
+            },
+        );
+        let shared = shared_slot.into_inner().unwrap().expect("shared table");
+        let waits = waits.into_inner().unwrap();
+        assert!(shared.table().is_woken(&waits[0]));
+        assert!(!shared.table().is_woken(&waits[1]));
+        assert_eq!(shared.table().wake(to_key, 1), 1);
+        assert!(shared.table().is_woken(&waits[1]));
+        drop(park_word);
+        drop(from_word);
+        drop(to_word);
+        assert!(out.deferred.is_none());
+        assert!(out.result.is_ok(), "got {:?}", out.result);
+        assert_eq!(out.completed, vec![(0xfeed_0000_0000_0042, 2)]);
     }
 
     #[test]
     fn resume_retained_forward_sleep_copyin_suspended_does_not_crash_non_blocking() {
-        let (result, _completed, _stats) = run_redispatched_retained_case(
+        let out = run_redispatched_retained_case(
             41742,
             VenueMode::ReadSuspended,
             ForwardRequest::Syscall(SyscallRequest::new(
@@ -1968,7 +2222,7 @@ mod non_blocking_outcome_routing_witnesses {
             )),
             |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
         );
-        match &result {
+        match &out.result {
             Err(TrapError::Hypervisor(msg)) => assert!(
                 !msg.contains("dispatch outcome is not blocking"),
                 "SleepCopyInSuspended on resume_retained_forward must not reach block_on_continuation: {msg}"
@@ -1976,11 +2230,35 @@ mod non_blocking_outcome_routing_witnesses {
             Ok(_) => panic!("unhandled SleepCopyInSuspended must not silently succeed"),
             Err(other) => panic!("unexpected error: {other:?}"),
         }
+        assert!(out.completed.is_empty());
+        assert_eq!(
+            out.observed_leases,
+            vec![Some(out.resumed_identity)],
+            "dispatch_retained_syscall must receive the exact live ThreadExecutionLease"
+        );
+        let (frame, deferred) = out
+            .deferred
+            .expect("SleepCopyInSuspended must route to on_deferred");
+        assert_eq!(frame, 0xfeed_0000_0000_0042);
+        assert!(matches!(
+            deferred,
+            RetainedDeferred::Contention(c)
+                if matches!(
+                    *c,
+                    carrick_kernel::dispatch::DispatchContention::SuspendedOwner(_)
+                )
+        ));
+        assert_eq!(
+            out.stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
+                DeferredForwardKind::Contention
+            )]
+        );
     }
 
     #[test]
     fn resume_retained_forward_owner_memory_supply_does_not_crash_non_blocking() {
-        let (result, _completed, _stats) = run_redispatched_retained_case(
+        let out = run_redispatched_retained_case(
             41743,
             VenueMode::PrepareSupply,
             ForwardRequest::Syscall(SyscallRequest::new(
@@ -1989,13 +2267,117 @@ mod non_blocking_outcome_routing_witnesses {
             )),
             |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
         );
-        match &result {
+        match &out.result {
             Err(TrapError::Hypervisor(msg)) => assert!(
                 !msg.contains("dispatch outcome is not blocking"),
                 "OwnerMemorySupply on resume_retained_forward must not reach block_on_continuation: {msg}"
             ),
             Ok(_) => panic!("unhandled OwnerMemorySupply must not silently succeed"),
             Err(other) => panic!("unexpected error: {other:?}"),
+        }
+        assert!(out.completed.is_empty());
+        assert_eq!(out.observed_leases, vec![Some(out.resumed_identity)]);
+        let (frame, deferred) = out
+            .deferred
+            .expect("OwnerMemorySupply must route to on_deferred");
+        assert_eq!(frame, 0xfeed_0000_0000_0042);
+        assert!(matches!(
+            deferred,
+            RetainedDeferred::Contention(c)
+                if matches!(
+                    *c,
+                    carrick_kernel::dispatch::DispatchContention::OwnerMemory(_)
+                )
+        ));
+        assert_eq!(
+            out.stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
+                DeferredForwardKind::Contention
+            )]
+        );
+    }
+
+    #[test]
+    fn resume_retained_forward_owner_cancelled_and_unserved_control_outcomes_refuse_typed() {
+        let cancelled = run_redispatched_retained_case(
+            41745,
+            VenueMode::Normal,
+            ForwardRequest::HostReadiness(()),
+            |_, ()| {
+                Ok(DispatchOutcome::OwnerCancelled(
+                    OwnerWaitCancellation::NativeFatal,
+                ))
+            },
+        );
+        assert!(cancelled.result.is_err());
+        assert!(cancelled.completed.is_empty());
+        assert!(matches!(
+            cancelled.deferred,
+            Some((
+                0xfeed_0000_0000_0042,
+                RetainedDeferred::OwnerCancelled(OwnerWaitCancellation::NativeFatal)
+            ))
+        ));
+        assert_eq!(
+            cancelled.stats.authority_refusals().unwrap(),
+            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
+                DeferredForwardKind::OwnerCancelled
+            )]
+        );
+
+        let control_cases: Vec<(UnservedForwardOutcomeKind, &str, DispatchOutcome)> = vec![
+            (
+                UnservedForwardOutcomeKind::CloneThread,
+                "invariant_unserved_forward_clone_thread",
+                DispatchOutcome::CloneThread {
+                    flags: 0,
+                    stack: 0x2000,
+                    parent_tid_addr: 0,
+                    child_tid_addr: 0,
+                    clear_child_tid_addr: 0,
+                    tls: Some(0),
+                },
+            ),
+            (
+                UnservedForwardOutcomeKind::SigReturn,
+                "invariant_unserved_forward_sigreturn",
+                DispatchOutcome::SigReturn,
+            ),
+            (
+                UnservedForwardOutcomeKind::SignalThread,
+                "invariant_unserved_forward_signal_thread",
+                DispatchOutcome::SignalThread {
+                    tid: carrick_hal::ThreadId::synthetic_for_tests(7),
+                    signum: 10,
+                    kernel_target: None,
+                },
+            ),
+        ];
+        for (idx, (kind, family, outcome)) in control_cases.into_iter().enumerate() {
+            let out = run_redispatched_retained_case(
+                41746 + idx as i32,
+                VenueMode::Normal,
+                ForwardRequest::HostReadiness(()),
+                |_, ()| Ok(outcome),
+            );
+            let err = out
+                .result
+                .expect_err("unserved control outcome must fail closed");
+            assert!(
+                !err.to_string().contains("dispatch outcome is not blocking"),
+                "unserved control outcome must refuse typed, not crash block_on_continuation: {err}"
+            );
+            assert!(
+                out.completed.is_empty(),
+                "refused control outcome must leave retained frame uncompleted"
+            );
+            assert!(out.deferred.is_none());
+            assert_eq!(
+                out.stats.authority_refusals().unwrap(),
+                vec![ForwardAuthorityRefusal::UnservedForwardOutcome(kind)]
+            );
+            let (_, counts) = out.stats.snapshot().unwrap();
+            assert_eq!(counts.get(family).copied(), Some(1));
         }
     }
 }

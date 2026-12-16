@@ -140,6 +140,7 @@ impl From<SyscallRequest> for BlockedContinuationRequest {
 #[derive(Debug)]
 pub enum BlockedContinuationInput {
     Dispatch(DispatchOutcome),
+    BlockingDispatch(BlockingDispatchOutcome),
     Vfork {
         child: TaskKey,
         wait: VforkParentWait,
@@ -149,6 +150,12 @@ pub enum BlockedContinuationInput {
 impl From<DispatchOutcome> for BlockedContinuationInput {
     fn from(outcome: DispatchOutcome) -> Self {
         Self::Dispatch(outcome)
+    }
+}
+
+impl From<BlockingDispatchOutcome> for BlockedContinuationInput {
+    fn from(outcome: BlockingDispatchOutcome) -> Self {
+        Self::BlockingDispatch(outcome)
     }
 }
 
@@ -174,6 +181,9 @@ pub fn prepare_blocked_continuation(
     let mut continuation = match input.into() {
         BlockedContinuationInput::Dispatch(outcome) => {
             BlockedContinuation::from_dispatch_outcome(outcome, capture)?
+        }
+        BlockedContinuationInput::BlockingDispatch(blocking) => {
+            BlockedContinuation::from_blocking_outcome(blocking, capture)?
         }
         BlockedContinuationInput::Vfork { child, wait } => {
             BlockedContinuation::from_vfork_parent(capture, child, wait)?

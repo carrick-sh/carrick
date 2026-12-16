@@ -3187,8 +3187,36 @@ impl SyscallDispatcher {
         memory: &mut impl carrick_guest_mem::CurrentMmMemory,
         reporter: &CompatReporter,
     ) -> Result<StdioDispatched, DispatchError> {
+        self.dispatch_deferring_stdio_with_lease(kernel, request, memory, reporter, None)
+    }
+
+    pub fn dispatch_deferring_stdio_with_lease(
+        &mut self,
+        kernel: &crate::kernel::KernelContext,
+        request: SyscallRequest,
+        memory: &mut impl carrick_guest_mem::CurrentMmMemory,
+        reporter: &CompatReporter,
+        lease: Option<&crate::kernel::objects::ThreadExecutionLease>,
+    ) -> Result<StdioDispatched, DispatchError> {
         self.io.arm_sink_deferral();
-        let outcome = self.dispatch(kernel, request, memory, reporter);
+        let outcome = self.dispatch_with_lease(kernel, request, memory, reporter, lease);
+        let work = self.io.take_sink_deferral();
+        Self::settle_deferred_stdio(outcome?, work)
+    }
+
+    pub fn dispatch_deferring_stdio_with_mm_executor_and_lease(
+        &mut self,
+        executor: &mut MmExecutorParticipation,
+        kernel: &crate::kernel::KernelContext,
+        request: SyscallRequest,
+        memory: &mut impl carrick_guest_mem::CurrentMmMemory,
+        reporter: &CompatReporter,
+        lease: Option<&crate::kernel::objects::ThreadExecutionLease>,
+    ) -> Result<StdioDispatched, DispatchError> {
+        self.io.arm_sink_deferral();
+        let outcome = self.dispatch_with_mm_executor_and_lease(
+            executor, kernel, request, memory, reporter, lease,
+        );
         let work = self.io.take_sink_deferral();
         Self::settle_deferred_stdio(outcome?, work)
     }

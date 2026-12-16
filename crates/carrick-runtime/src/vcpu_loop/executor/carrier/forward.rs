@@ -34,13 +34,14 @@ use carrick_guest_mem::CurrentMmMemory;
 use carrick_hal::TrapError;
 use carrick_kernel::compat::CompatReporter;
 use carrick_kernel::dispatch::{
-    DispatchOutcome, HostAliasBacking, HostAliasTransaction, StdioDispatched, StdioSinkWork,
-    SyscallDispatcher, SyscallRequest,
+    DispatchContention, DispatchOutcome, HostAliasBacking, HostAliasTransaction, SharedFutexTarget,
+    StdioDispatched, StdioSinkWork, SyscallDispatcher, SyscallRequest,
 };
 use carrick_kernel::kernel::KernelContext;
 use carrick_kernel::kernel::continuation::{
-    BlockedContinuationRequest, ContinuationResumeEffects, RestartDecision,
-    fold_continuation_completion,
+    BlockedContinuationRequest, BlockingDispatchOutcome, BlockingDispatchSplit,
+    ContinuationResumeEffects, OwnerWaitCancellation, RestartDecision,
+    fold_continuation_completion, split_blocking_dispatch_outcome,
 };
 
 use super::{
@@ -233,26 +234,154 @@ pub(crate) enum SeatServed {
     Unserved(SeatForwardKind),
 }
 
+/// A cross-process shared-futex wake or requeue settled immediately on the
+/// shared futex seam (`wait_wake::shared_futex_wake` / `shared_futex_requeue`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SharedFutexForward {
+    Wake {
+        target: SharedFutexTarget,
+        count: u32,
+    },
+    Requeue {
+        from: SharedFutexTarget,
+        to: SharedFutexTarget,
+        wake: u32,
+        requeue: u32,
+    },
+}
+
+/// Serve a [`SharedFutexForward`] once for every carrier, using the shared
+/// `wait_wake::shared_futex_wake` / `wait_wake::shared_futex_requeue` seam.
+pub(crate) fn serve_shared_futex(
+    dispatcher: &SyscallDispatcher,
+    forward: SharedFutexForward,
+) -> ForwardDisposition {
+    let shared = dispatcher.shared_futex();
+    let count = match forward {
+        SharedFutexForward::Wake { target, count } => {
+            crate::vcpu_loop::wait_wake::shared_futex_wake(&shared, target.location, count)
+        }
+        SharedFutexForward::Requeue {
+            from,
+            to,
+            wake,
+            requeue,
+        } => crate::vcpu_loop::wait_wake::shared_futex_requeue(&shared, from, to, wake, requeue),
+    };
+    ForwardDisposition::Return(count)
+}
+
+/// A private-futex wait in an EL1 zone queue (`DispatchOutcome::ZoneFutexWait`).
+#[derive(Debug)]
+pub(crate) struct ZoneFutexWaitForward {
+    pub(crate) queue: carrick_kernel::el1_zone::ZoneFutexQueue,
+    pub(crate) uaddr: carrick_personality_linux::sched::MmFutexKey,
+    pub(crate) value: u32,
+    pub(crate) bitset: u32,
+    pub(crate) timeout: Option<std::time::Duration>,
+    pub(crate) index: u32,
+}
+
+/// Which non-blocking process/thread/signal control outcome reached a carrier
+/// host forward instead of its ring/lifecycle owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnservedForwardOutcomeKind {
+    Fork,
+    Execve,
+    CloneThread,
+    SignalThread,
+    SigReturn,
+}
+
+/// Which carrier-specific deferred outcome a carrier without an EL1 zone or
+/// owner-memory venue refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeferredForwardKind {
+    ZoneFutexWait,
+    Contention,
+    OwnerCancelled,
+}
+
+/// A non-blocking deferred outcome produced during [`resume_retained_forward`]
+/// that only an owner-venue / zone carrier (such as Soft A64) can park or
+/// settle.
+#[derive(Debug)]
+pub(crate) enum RetainedDeferred {
+    ZoneFutexWait(Box<ZoneFutexWaitForward>),
+    Contention(Box<DispatchContention>),
+    OwnerCancelled(OwnerWaitCancellation),
+}
+
+impl RetainedDeferred {
+    pub(crate) const fn kind(&self) -> DeferredForwardKind {
+        match self {
+            Self::ZoneFutexWait(_) => DeferredForwardKind::ZoneFutexWait,
+            Self::Contention(_) => DeferredForwardKind::Contention,
+            Self::OwnerCancelled(_) => DeferredForwardKind::OwnerCancelled,
+        }
+    }
+}
+
+/// Record and fail closed when a carrier without an EL1 zone or owner-memory
+/// venue (such as x86 CPL0) encounters a [`RetainedDeferred`] outcome.
+pub(crate) fn refuse_unserved_deferred(
+    stats: &ForwardStats,
+    kind: DeferredForwardKind,
+) -> Result<ExecutorExit, TrapError> {
+    let refusal = ForwardAuthorityRefusal::CarrierUnservedDeferred(kind);
+    stats.record_authority_refusal(refusal)?;
+    Err(TrapError::Hypervisor(refusal.to_string()))
+}
+
 /// What [`serve_neutral`] made of a dispatch outcome.
+///
+/// Exhaustive over all 43 [`DispatchOutcome`] variants with no untyped catch-all:
+/// only [`NeutralOutcome::Blocking`] carries a proven [`BlockingDispatchOutcome`]
+/// eligible for [`block_on_continuation`].
 pub(crate) enum NeutralOutcome<R = ForwardAuthorityRefusal> {
     /// The call settled the same on every ISA.
     Settled(ForwardDisposition),
     /// Only the stopped CPU's seat can apply it.
     Seat(SeatForward),
-    /// A wait or an ISA-owned outcome the caller decides.
-    Other(DispatchOutcome),
+    /// A cross-process shared-futex wake or requeue settled via
+    /// [`serve_shared_futex`].
+    SharedFutex(SharedFutexForward),
+    /// A private-futex wait in an EL1 zone queue.
+    ZoneFutexWait(Box<ZoneFutexWaitForward>),
+    /// Retryable owner-memory, suspended-copyout, or IPC-lock contention
+    /// ("not now", never fatal or an errno).
+    Contention(Box<DispatchContention>),
+    /// An owner-memory wait cancelled by group exit, native SIGKILL, or carrier
+    /// abort.
+    OwnerCancelled(OwnerWaitCancellation),
+    /// A proven blocking outcome owned by [`BlockedContinuation`].
+    Blocking(Box<BlockingDispatchOutcome>),
     /// An outcome no host crossing can produce: a typed invariant refusal
     /// the caller counts before the run fails closed.
     Refused(R),
 }
 
-/// Serve the dispatch outcomes that mean the same on every ISA, once, for
-/// every carrier (#3631 L2b). A zone futex wake hands its woken waiters back
-/// to their continuations before its count returns; a scheduler yield is a
-/// typed invariant refusal (it is wire-in-ring); a signal death ends the
-/// process with that signal. `prctl(PR_SET_MEM_MODEL)` and a host alias mapping go to the
-/// seat. Everything else is the caller's.
+/// Serve and exhaustively partition every [`DispatchOutcome`] variant once,
+/// for every carrier (#3631 L2b, #4174).
+///
+/// No wildcard arm exists over [`DispatchOutcome`]: blocking outcomes are proven
+/// into [`BlockingDispatchOutcome`], contention outcomes into
+/// [`DispatchContention`], shared futex wakes/requeues into
+/// [`SharedFutexForward`], zone futex waits into [`ZoneFutexWaitForward`],
+/// owner cancellations into [`OwnerWaitCancellation`], seat edits into
+/// [`SeatForward`], and unserved control outcomes into typed
+/// [`ForwardAuthorityRefusal`]s.
 pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, TrapError> {
+    let non_blocking = match split_blocking_dispatch_outcome(outcome) {
+        BlockingDispatchSplit::Blocking(blocking) => {
+            return Ok(NeutralOutcome::Blocking(Box::new(blocking)));
+        }
+        BlockingDispatchSplit::NonBlocking(non_blocking) => non_blocking.into_outcome(),
+    };
+    let outcome = match non_blocking.into_contention() {
+        Ok(contention) => return Ok(NeutralOutcome::Contention(Box::new(contention))),
+        Err(outcome) => outcome,
+    };
     let settled = match outcome {
         DispatchOutcome::Returned { value } => ForwardDisposition::Return(value),
         DispatchOutcome::Errno { errno } => ForwardDisposition::Refused(errno),
@@ -284,13 +413,134 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
         DispatchOutcome::SetMemoryModel { tso } => {
             return Ok(NeutralOutcome::Seat(SeatForward::MemoryModel { tso }));
         }
-        other => {
-            return Ok(match HostAliasForward::split_outcome(other) {
-                HostAliasSplit::HostAlias(alias) => {
-                    NeutralOutcome::Seat(SeatForward::HostAlias(alias))
-                }
-                HostAliasSplit::Other(other) => NeutralOutcome::Other(other),
-            });
+        DispatchOutcome::MapHostAlias {
+            transaction,
+            va,
+            ipa,
+            len,
+            success_retval,
+            payload,
+            backing,
+            prot,
+            prot_none,
+        } => {
+            return Ok(NeutralOutcome::Seat(SeatForward::HostAlias(
+                HostAliasForward {
+                    transaction,
+                    va,
+                    ipa,
+                    len,
+                    success_retval,
+                    payload,
+                    backing,
+                    prot,
+                    prot_none,
+                },
+            )));
+        }
+        DispatchOutcome::SharedFutexWake { target, count } => {
+            return Ok(NeutralOutcome::SharedFutex(SharedFutexForward::Wake {
+                target,
+                count,
+            }));
+        }
+        DispatchOutcome::SharedFutexRequeue {
+            from,
+            to,
+            wake,
+            requeue,
+        } => {
+            return Ok(NeutralOutcome::SharedFutex(SharedFutexForward::Requeue {
+                from,
+                to,
+                wake,
+                requeue,
+            }));
+        }
+        DispatchOutcome::ZoneFutexWait {
+            queue,
+            uaddr,
+            value,
+            bitset,
+            timeout,
+            index,
+        } => {
+            return Ok(NeutralOutcome::ZoneFutexWait(Box::new(
+                ZoneFutexWaitForward {
+                    queue,
+                    uaddr,
+                    value,
+                    bitset,
+                    timeout,
+                    index,
+                },
+            )));
+        }
+        DispatchOutcome::OwnerCancelled(cancellation) => {
+            return Ok(NeutralOutcome::OwnerCancelled(cancellation));
+        }
+        DispatchOutcome::Fork { .. } => {
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::UnservedForwardOutcome(UnservedForwardOutcomeKind::Fork),
+            ));
+        }
+        DispatchOutcome::Execve { .. } => {
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::UnservedForwardOutcome(UnservedForwardOutcomeKind::Execve),
+            ));
+        }
+        DispatchOutcome::CloneThread { .. } => {
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::UnservedForwardOutcome(
+                    UnservedForwardOutcomeKind::CloneThread,
+                ),
+            ));
+        }
+        DispatchOutcome::SignalThread { .. } => {
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::UnservedForwardOutcome(
+                    UnservedForwardOutcomeKind::SignalThread,
+                ),
+            ));
+        }
+        DispatchOutcome::SigReturn => {
+            return Ok(NeutralOutcome::Refused(
+                ForwardAuthorityRefusal::UnservedForwardOutcome(
+                    UnservedForwardOutcomeKind::SigReturn,
+                ),
+            ));
+        }
+        // Exhaustively listed (no wildcard) so adding a new DispatchOutcome
+        // variant forces an explicit classification here as well as in
+        // `is_blocking_dispatch_outcome` and `into_contention`.
+        DispatchOutcome::OwnerMemorySupply { .. }
+        | DispatchOutcome::OwnerMemoryWait { .. }
+        | DispatchOutcome::OwnerPhysicalWait { .. }
+        | DispatchOutcome::OutputSuspended(_)
+        | DispatchOutcome::WriteCopyInSuspended(_)
+        | DispatchOutcome::PipeReadSuspended(_)
+        | DispatchOutcome::SleepCopyInSuspended(_)
+        | DispatchOutcome::IpcLockContended(_)
+        | DispatchOutcome::FutexWait { .. }
+        | DispatchOutcome::FutexWaitv { .. }
+        | DispatchOutcome::SharedFutexWait { .. }
+        | DispatchOutcome::SharedFutexWaitv { .. }
+        | DispatchOutcome::WaitOnSharedWord { .. }
+        | DispatchOutcome::WaitOnFds { .. }
+        | DispatchOutcome::BlockingWrite(_)
+        | DispatchOutcome::BlockingOpen(_)
+        | DispatchOutcome::BlockingTimerFdRead(_)
+        | DispatchOutcome::BlockingSemop(_)
+        | DispatchOutcome::BlockingMqueue(_)
+        | DispatchOutcome::BlockingFdWait { .. }
+        | DispatchOutcome::BlockingRecordLock(_)
+        | DispatchOutcome::WaitOnHvpatchChild { .. }
+        | DispatchOutcome::WaitOnPtraceStopSettle { .. }
+        | DispatchOutcome::WaitOnSignals { .. }
+        | DispatchOutcome::WaitOnSleep { .. } => {
+            unreachable!(
+                "blocking and contention outcomes were already partitioned by split_blocking_dispatch_outcome / into_contention"
+            );
         }
     };
     Ok(NeutralOutcome::Settled(settled))
@@ -424,6 +674,9 @@ pub(crate) enum MemberCrossing {
     /// The call finished without waiting; the stopped CPU resumes the member
     /// with this result.
     NonBlocking(ForwardDisposition),
+    /// A cross-process shared-futex wake or requeue that completes without
+    /// parking.
+    SharedFutex(SharedFutexForward),
     /// The call must wait. It needs a continuation the member owns; the
     /// carrier builds none yet, so the run fails closed with
     /// [`ForwardAuthorityRefusal::BlockingWait`].
@@ -445,7 +698,12 @@ impl MemberCrossing {
                 | ForwardDisposition::Signaled(_),
             ) => Err(ForwardAuthorityRefusal::HostTaskContext { native }),
             NeutralOutcome::Settled(disposition) => Ok(Self::NonBlocking(disposition)),
-            NeutralOutcome::Seat(_) | NeutralOutcome::Other(_) => Ok(Self::Continuation),
+            NeutralOutcome::SharedFutex(shared_futex) => Ok(Self::SharedFutex(shared_futex)),
+            NeutralOutcome::Seat(_)
+            | NeutralOutcome::ZoneFutexWait(_)
+            | NeutralOutcome::Contention(_)
+            | NeutralOutcome::OwnerCancelled(_)
+            | NeutralOutcome::Blocking(_) => Ok(Self::Continuation),
             NeutralOutcome::Refused(refusal) => Err(refusal),
         }
     }
@@ -453,6 +711,7 @@ impl MemberCrossing {
     pub(crate) fn settle<H>(self) -> Result<ForwardDecision<H>, ForwardAuthorityRefusal> {
         match self {
             Self::NonBlocking(disposition) => Ok(ForwardDecision::Immediate(disposition)),
+            Self::SharedFutex(shared_futex) => Ok(ForwardDecision::SharedFutex(shared_futex)),
             Self::Continuation => Err(ForwardAuthorityRefusal::BlockingWait),
         }
     }
@@ -485,6 +744,14 @@ pub enum ForwardAuthorityRefusal {
     /// retires every member, its leader too, in ring (#3958). Reaching here
     /// is a broken invariant, never a run exit with the thread's code.
     HostThreadRetirement,
+    /// A host forward produced a process/thread/signal control outcome
+    /// (`Fork`, `Execve`, `CloneThread`, `SignalThread`, `SigReturn`) that is
+    /// owned by the ring or lifecycle carrier rather than `forward.rs`.
+    UnservedForwardOutcome(UnservedForwardOutcomeKind),
+    /// A carrier without an EL1 zone or owner-memory venue (such as x86 CPL0)
+    /// encountered a zone-futex wait, owner-memory contention, or owner
+    /// cancellation outcome.
+    CarrierUnservedDeferred(DeferredForwardKind),
 }
 
 impl ForwardAuthorityRefusal {
@@ -496,6 +763,30 @@ impl ForwardAuthorityRefusal {
             Self::SeatUnserved(SeatForwardKind::HostAlias) => "seat_unserved_host_alias",
             Self::HostSchedulerYield => "invariant_host_scheduler_yield",
             Self::HostThreadRetirement => "invariant_host_thread_retirement",
+            Self::UnservedForwardOutcome(UnservedForwardOutcomeKind::Fork) => {
+                "invariant_unserved_forward_fork"
+            }
+            Self::UnservedForwardOutcome(UnservedForwardOutcomeKind::Execve) => {
+                "invariant_unserved_forward_execve"
+            }
+            Self::UnservedForwardOutcome(UnservedForwardOutcomeKind::CloneThread) => {
+                "invariant_unserved_forward_clone_thread"
+            }
+            Self::UnservedForwardOutcome(UnservedForwardOutcomeKind::SignalThread) => {
+                "invariant_unserved_forward_signal_thread"
+            }
+            Self::UnservedForwardOutcome(UnservedForwardOutcomeKind::SigReturn) => {
+                "invariant_unserved_forward_sigreturn"
+            }
+            Self::CarrierUnservedDeferred(DeferredForwardKind::ZoneFutexWait) => {
+                "carrier_unserved_zone_futex_wait"
+            }
+            Self::CarrierUnservedDeferred(DeferredForwardKind::Contention) => {
+                "carrier_unserved_contention"
+            }
+            Self::CarrierUnservedDeferred(DeferredForwardKind::OwnerCancelled) => {
+                "carrier_unserved_owner_cancelled"
+            }
         }
     }
 }
@@ -519,6 +810,14 @@ impl std::fmt::Display for ForwardAuthorityRefusal {
             ),
             Self::HostThreadRetirement => formatter.write_str(
                 "forward refused: a thread retirement reached a CPL0 host forward; the ring retires its threads",
+            ),
+            Self::UnservedForwardOutcome(kind) => write!(
+                formatter,
+                "forward refused: unserved control outcome {kind:?} reached a host forward"
+            ),
+            Self::CarrierUnservedDeferred(kind) => write!(
+                formatter,
+                "forward refused: this carrier cannot service a deferred {kind:?} outcome"
             ),
         }
     }
@@ -629,15 +928,28 @@ pub(crate) enum ForwardDecision<H> {
     /// Only the stopped CPU's seat can apply the outcome
     /// ([`serve_seat_forward`]), once the forward's venue is released.
     Seat(SeatForward),
-    /// The call waits on the bound task's own lease.
-    Blocked(ForwardRequest<H>, Box<DispatchOutcome>),
+    /// A cross-process shared-futex wake or requeue settled immediately via
+    /// [`serve_shared_futex`].
+    SharedFutex(SharedFutexForward),
+    /// A private-futex wait in an EL1 zone queue.
+    ZoneFutexWait(ForwardRequest<H>, Box<ZoneFutexWaitForward>),
+    /// Retryable owner-memory, suspended-copyout, or IPC-lock contention.
+    Contention(ForwardRequest<H>, Box<DispatchContention>),
+    /// An owner-memory wait cancelled by group exit, native SIGKILL, or carrier
+    /// abort.
+    OwnerCancelled(OwnerWaitCancellation),
+    /// The call waits on the bound task's own lease with a proven-blocking
+    /// outcome.
+    Blocked(ForwardRequest<H>, Box<BlockingDispatchOutcome>),
 }
 
 /// Settle the dispatch `outcome` of `request`, served under the bound
 /// process's `host_context`. A member's crossing is a [`MemberCrossing`]; the
-/// owner's finishes now, ends the process, or parks, and parks only when
-/// this lane holds the owner's lease (`may_park`). The outer error is a
-/// broken invariant ([`serve_neutral`]); the inner one a typed refusal.
+/// owner's finishes now, ends the process, settles a shared futex, routes a
+/// zone/contention/cancellation outcome, or parks on a proven-blocking
+/// outcome, and parks only when this lane holds the owner's lease (`may_park`).
+/// The outer error is a broken invariant ([`serve_neutral`]); the inner one a
+/// typed refusal.
 pub(crate) fn settle_dispatched<H>(
     outcome: DispatchOutcome,
     host_context: HostContextCrossing,
@@ -651,9 +963,23 @@ pub(crate) fn settle_dispatched<H>(
     Ok(match neutral {
         NeutralOutcome::Settled(disposition) => Ok(ForwardDecision::Immediate(disposition)),
         NeutralOutcome::Seat(forward) => Ok(ForwardDecision::Seat(forward)),
+        NeutralOutcome::SharedFutex(shared_futex) => Ok(ForwardDecision::SharedFutex(shared_futex)),
+        NeutralOutcome::OwnerCancelled(cancellation) => {
+            Ok(ForwardDecision::OwnerCancelled(cancellation))
+        }
         NeutralOutcome::Refused(refusal) => Err(refusal),
-        NeutralOutcome::Other(_) if !may_park => Err(ForwardAuthorityRefusal::BlockingWait),
-        NeutralOutcome::Other(other) => Ok(ForwardDecision::Blocked(request, Box::new(other))),
+        NeutralOutcome::ZoneFutexWait(_)
+        | NeutralOutcome::Contention(_)
+        | NeutralOutcome::Blocking(_)
+            if !may_park =>
+        {
+            Err(ForwardAuthorityRefusal::BlockingWait)
+        }
+        NeutralOutcome::ZoneFutexWait(wait) => Ok(ForwardDecision::ZoneFutexWait(request, wait)),
+        NeutralOutcome::Contention(contention) => {
+            Ok(ForwardDecision::Contention(request, contention))
+        }
+        NeutralOutcome::Blocking(blocking) => Ok(ForwardDecision::Blocked(request, blocking)),
     })
 }
 
@@ -726,30 +1052,16 @@ pub(crate) fn block_forward<F, H: Copy>(
     retained: &RetainedForwardSlot<F, H>,
     submission: &mut ExecutorSubmissionContext<'_>,
     request: ForwardRequest<H>,
-    outcome: DispatchOutcome,
+    outcome: BlockingDispatchOutcome,
     frame: Option<F>,
 ) -> Result<ExecutorExit, TrapError> {
-    let site = if frame.is_some() {
-        "service_forward"
-    } else {
-        "resume_retained_forward"
-    };
     let blocked = block_on_continuation(
         context,
         submission,
         BlockedContinuationRequest::from(request),
         outcome,
         futex,
-    )
-    .map_err(|error| {
-        let retained_occupied = retained.is_retained().ok();
-        match error {
-            TrapError::Hypervisor(msg) => TrapError::Hypervisor(format!(
-                "{msg} (site={site} retained_occupied={retained_occupied:?})"
-            )),
-            other => other,
-        }
-    })?;
+    )?;
     if let Some(frame) = frame {
         retained.retain(RetainedForward { frame, request })?;
     }
@@ -783,6 +1095,31 @@ pub(crate) trait ForwardSeat: CarrierSeat {
         frame: &Self::Frame,
         service: impl FnOnce(&mut Self::Venue<'_>) -> Result<R, TrapError>,
     ) -> Result<R, TrapError>;
+
+    /// Dispatch a resumed retained syscall in `task`'s venue, deferring bare
+    /// stdio writes so the host sink runs after custody is released. Seats
+    /// holding an exact-MM executor participation (such as Soft A64) override
+    /// this so redispatch stays under that participation with the live lease.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one retained syscall redispatch's full host custody"
+    )]
+    fn dispatch_retained_syscall(
+        &mut self,
+        task: Self::TaskId,
+        frame: &Self::Frame,
+        dispatcher: &mut SyscallDispatcher,
+        context: &KernelContext,
+        request: SyscallRequest,
+        reporter: &CompatReporter,
+        lease: Option<&carrick_kernel::kernel::objects::ThreadExecutionLease>,
+    ) -> Result<StdioDispatched, TrapError> {
+        self.with_retained_forward(task, frame, |venue| {
+            dispatcher
+                .dispatch_deferring_stdio_with_lease(context, request, venue, reporter, lease)
+                .map_err(|error| TrapError::Hypervisor(error.to_string()))
+        })
+    }
 
     /// Set the loaded `task`'s CPU memory-ordering model
     /// (`prctl(PR_SET_MEM_MODEL)`); [`SeatServed::Unserved`] when this seat
@@ -865,7 +1202,7 @@ pub(crate) fn block_bound_forward<S: ForwardSeat, B: ForwardBinding<S>>(
     binding: &B,
     submission: &mut ExecutorSubmissionContext<'_>,
     request: ForwardRequest<B::Readiness>,
-    outcome: DispatchOutcome,
+    outcome: BlockingDispatchOutcome,
     frame: Option<S::Frame>,
 ) -> Result<ExecutorExit, TrapError> {
     block_forward(
@@ -891,7 +1228,13 @@ fn serve_retained_neutral(
         }
         NeutralOutcome::Settled(disposition) => Ok(NeutralOutcome::Settled(disposition)),
         NeutralOutcome::Seat(forward) => Ok(NeutralOutcome::Seat(forward)),
-        NeutralOutcome::Other(other) => Ok(NeutralOutcome::Other(other)),
+        NeutralOutcome::SharedFutex(shared_futex) => Ok(NeutralOutcome::SharedFutex(shared_futex)),
+        NeutralOutcome::ZoneFutexWait(wait) => Ok(NeutralOutcome::ZoneFutexWait(wait)),
+        NeutralOutcome::Contention(contention) => Ok(NeutralOutcome::Contention(contention)),
+        NeutralOutcome::OwnerCancelled(cancellation) => {
+            Ok(NeutralOutcome::OwnerCancelled(cancellation))
+        }
+        NeutralOutcome::Blocking(blocking) => Ok(NeutralOutcome::Blocking(blocking)),
     }
 }
 
@@ -900,9 +1243,16 @@ fn serve_retained_neutral(
 /// The continuation's effects either refuse the call or let it continue (an
 /// interrupted call its signal restarts is dispatched again). The completion
 /// folds under the retained frame's venue; a fold that leaves the call open
-/// re-dispatches its syscall, or hands a host readiness request to the ISA's
-/// `readiness` hook to sample again. A result completes the stopped frame;
-/// anything else parks the task again on the same retained frame.
+/// re-dispatches its syscall through [`ForwardSeat::dispatch_retained_syscall`],
+/// or hands a host readiness request to the ISA's `readiness` hook to sample
+/// again. Settled, seat, and shared-futex outcomes complete the stopped frame;
+/// proven-blocking outcomes park again on the same retained frame; and
+/// carrier-deferred outcomes (`ZoneFutexWait`, `Contention`, `OwnerCancelled`)
+/// move ownership of the retained frame to `on_deferred`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared retained-forward resumption with readiness and deferred-outcome hooks"
+)]
 pub(crate) fn resume_retained_forward<S, B>(
     lane: &mut Lane<S, B>,
     binding: &B,
@@ -910,6 +1260,15 @@ pub(crate) fn resume_retained_forward<S, B>(
     host: ForwardHost<'_>,
     submission: &mut ExecutorSubmissionContext<'_>,
     readiness: impl FnOnce(&mut S::Venue<'_>, B::Readiness) -> Result<DispatchOutcome, TrapError>,
+    on_deferred: impl FnOnce(
+        &mut Lane<S, B>,
+        &B,
+        S::TaskId,
+        S::Frame,
+        ForwardRequest<B::Readiness>,
+        RetainedDeferred,
+        &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<ExecutorExit, TrapError>,
 ) -> Result<ExecutorExit, TrapError>
 where
     S: ForwardSeat,
@@ -939,27 +1298,38 @@ where
     // A resumed stdio write's host sink, run after the retained venue's
     // custody (K2) and the dispatcher (K3) are released (#4034).
     let mut sink = DeferredSink::default();
-    let outcome = lane
+    let folded = lane
         .seat_mut()
         .with_retained_forward(task, &retained.frame, |venue| {
-            let folded = fold_continuation_completion(
+            fold_continuation_completion(
                 result.completion,
                 &dispatcher,
                 &context,
                 venue,
                 current_mm,
             )
-            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-            match (folded, request) {
-                (Some(outcome), _) => Ok(outcome),
-                (None, ForwardRequest::HostReadiness(request)) => readiness(venue, request),
-                (None, ForwardRequest::Syscall(request)) => sink.outcome(
-                    dispatcher
-                        .dispatch_deferring_stdio(&context, request, venue, host.reporter)
-                        .map_err(|error| TrapError::Hypervisor(error.to_string()))?,
-                ),
-            }
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))
         })?;
+    let outcome = match (folded, request) {
+        (Some(outcome), _) => outcome,
+        (None, ForwardRequest::HostReadiness(request)) => {
+            lane.seat_mut()
+                .with_retained_forward(task, &retained.frame, |venue| readiness(venue, request))?
+        }
+        (None, ForwardRequest::Syscall(request)) => {
+            let lease = submission.execution_lease_mut()?;
+            let dispatched = lane.seat_mut().dispatch_retained_syscall(
+                task,
+                &retained.frame,
+                &mut dispatcher,
+                &context,
+                request,
+                host.reporter,
+                Some(lease),
+            )?;
+            sink.outcome(dispatched)?
+        }
+    };
     let disposition = match serve_retained_neutral(outcome, host.stats)? {
         NeutralOutcome::Settled(disposition) => disposition,
         NeutralOutcome::Refused(impossible) => match impossible {},
@@ -973,11 +1343,51 @@ where
             forward,
             host.stats,
         )?,
-        NeutralOutcome::Other(other) => {
+        NeutralOutcome::SharedFutex(shared_futex) => serve_shared_futex(&dispatcher, shared_futex),
+        NeutralOutcome::Blocking(blocking) => {
             drop(dispatcher);
             sink.unsettled()?;
             binding.retained().retain(retained)?;
-            return block_bound_forward::<S, B>(binding, submission, request, other, None);
+            return block_bound_forward::<S, B>(binding, submission, request, *blocking, None);
+        }
+        NeutralOutcome::ZoneFutexWait(wait) => {
+            drop(dispatcher);
+            sink.unsettled()?;
+            return on_deferred(
+                lane,
+                binding,
+                task,
+                retained.frame,
+                request,
+                RetainedDeferred::ZoneFutexWait(wait),
+                submission,
+            );
+        }
+        NeutralOutcome::Contention(contention) => {
+            drop(dispatcher);
+            sink.unsettled()?;
+            return on_deferred(
+                lane,
+                binding,
+                task,
+                retained.frame,
+                request,
+                RetainedDeferred::Contention(contention),
+                submission,
+            );
+        }
+        NeutralOutcome::OwnerCancelled(cancellation) => {
+            drop(dispatcher);
+            sink.unsettled()?;
+            return on_deferred(
+                lane,
+                binding,
+                task,
+                retained.frame,
+                request,
+                RetainedDeferred::OwnerCancelled(cancellation),
+                submission,
+            );
         }
     };
     drop(dispatcher);

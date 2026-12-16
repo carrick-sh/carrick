@@ -53,12 +53,12 @@ use carrick_kernel::kernel::objects::{
 use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler, SubmissionAuthority};
 
 use super::carrier::forward::{
-    DeferredSink, ForwardAction, ForwardAuthority, ForwardAuthorityRefusal, ForwardBinding,
-    ForwardClass, ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat,
-    ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
-    RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
-    lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
-    settle_dispatched,
+    DeferredForwardKind, DeferredSink, ForwardAction, ForwardAuthority, ForwardAuthorityRefusal,
+    ForwardBinding, ForwardClass, ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest,
+    ForwardSeat, ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing,
+    RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject,
+    block_bound_forward, lower_forwarded_outcome, refuse_host_file, refuse_unserved_deferred,
+    resume_retained_forward, serve_seat_forward, serve_shared_futex, settle_dispatched,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
@@ -384,16 +384,25 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
     fn host_readiness_wait(
         request: HostReadinessRequest,
         fds: Vec<(carrick_el1_abi::HostBoundFd, carrick_abi::PollEvents)>,
-    ) -> Option<DispatchOutcome> {
+    ) -> Option<carrick_kernel::kernel::continuation::BlockingDispatchOutcome> {
         let ReadinessWait::Until(timeout) = request.wait(std::time::Instant::now()) else {
             return None;
         };
-        Some(DispatchOutcome::WaitOnFds {
-            fds: WaitFds::host_readiness(fds),
-            timeout,
-            sig_mask: request.sig_mask,
-            completion: FdWaitCompletion::Fd { on_timeout: 0 },
-        })
+        match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+            DispatchOutcome::WaitOnFds {
+                fds: WaitFds::host_readiness(fds),
+                timeout,
+                sig_mask: request.sig_mask,
+                completion: FdWaitCompletion::Fd { on_timeout: 0 },
+            },
+        ) {
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
+                Some(blocking)
+            }
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(_) => {
+                unreachable!("WaitOnFds is always a blocking dispatch outcome")
+            }
+        }
     }
 
     #[cfg(feature = "carrier-pool-test-control")]
@@ -822,6 +831,24 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                     &self.stats,
                 )?)
             }
+            Cpl0ForwardDecision::SharedFutex(shared_futex) => {
+                Cpl0ForwardDecision::Immediate(serve_shared_futex(&dispatcher, shared_futex))
+            }
+            Cpl0ForwardDecision::ZoneFutexWait(_, _) => {
+                drop(dispatcher);
+                sink.unsettled()?;
+                return refuse_unserved_deferred(&self.stats, DeferredForwardKind::ZoneFutexWait);
+            }
+            Cpl0ForwardDecision::Contention(_, _) => {
+                drop(dispatcher);
+                sink.unsettled()?;
+                return refuse_unserved_deferred(&self.stats, DeferredForwardKind::Contention);
+            }
+            Cpl0ForwardDecision::OwnerCancelled(_) => {
+                drop(dispatcher);
+                sink.unsettled()?;
+                return refuse_unserved_deferred(&self.stats, DeferredForwardKind::OwnerCancelled);
+            }
             decision => decision,
         };
         drop(dispatcher);
@@ -843,6 +870,16 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
             }
             Cpl0ForwardDecision::Seat(_) => {
                 return Err(TrapError::Hypervisor("unsettled seat forward".into()));
+            }
+            Cpl0ForwardDecision::SharedFutex(_) => {
+                return Err(TrapError::Hypervisor(
+                    "unsettled shared futex forward".into(),
+                ));
+            }
+            Cpl0ForwardDecision::ZoneFutexWait(_, _)
+            | Cpl0ForwardDecision::Contention(_, _)
+            | Cpl0ForwardDecision::OwnerCancelled(_) => {
+                return Err(TrapError::Hypervisor("unsettled deferred forward".into()));
             }
             Cpl0ForwardDecision::Blocked(request, outcome) => {
                 let submission = submission.ok_or_else(|| {
@@ -1246,8 +1283,12 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
             |venue, readiness| match sample_host_readiness(venue, &readiness, bound_host_fds)? {
                 HostReadinessStep::Ready(value) => Ok(DispatchOutcome::Returned { value }),
                 HostReadinessStep::Wait(fds) => Ok(Self::host_readiness_wait(readiness, fds)
+                    .map(
+                        carrick_kernel::kernel::continuation::BlockingDispatchOutcome::into_outcome,
+                    )
                     .unwrap_or(DispatchOutcome::Returned { value: 0 })),
             },
+            |_, _, _, _, _, deferred, _| refuse_unserved_deferred(&self.stats, deferred.kind()),
         )
     }
 
@@ -1976,11 +2017,20 @@ mod tests {
 
         // pselect6 outcome with sigmask blocking SIGUSR1 (bit 9 set in 0-indexed mask)
         let sigmask = SigSet::from_raw(1 << 9);
-        let outcome = DispatchOutcome::WaitOnFds {
-            fds: WaitFds::empty(),
-            timeout: None,
-            sig_mask: WaitSigMask::Replace(sigmask),
-            completion: FdWaitCompletion::Fd { on_timeout: 0 },
+        let outcome = match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+            DispatchOutcome::WaitOnFds {
+                fds: WaitFds::empty(),
+                timeout: None,
+                sig_mask: WaitSigMask::Replace(sigmask),
+                completion: FdWaitCompletion::Fd { on_timeout: 0 },
+            },
+        ) {
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
+                blocking
+            }
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(_) => {
+                unreachable!("WaitOnFds is blocking")
+            }
         };
         let request = ForwardRequest::Syscall(SyscallRequest::new(72, SyscallArgs::new([0; 6])));
 
@@ -2062,11 +2112,20 @@ mod tests {
             authority: ExecutionLeaseAuthoritySlot::from(Some(lease)),
             exec_replacement: None,
         };
-        let wait = || DispatchOutcome::WaitOnFds {
-            fds: WaitFds::empty(),
-            timeout: None,
-            sig_mask: WaitSigMask::NONE,
-            completion: FdWaitCompletion::Fd { on_timeout: 0 },
+        let wait = || match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+            DispatchOutcome::WaitOnFds {
+                fds: WaitFds::empty(),
+                timeout: None,
+                sig_mask: WaitSigMask::NONE,
+                completion: FdWaitCompletion::Fd { on_timeout: 0 },
+            },
+        ) {
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
+                blocking
+            }
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(_) => {
+                unreachable!("WaitOnFds is blocking")
+            }
         };
         let slot = RetainedForwardSlot::<u64, ()>::default();
         let frame = 0xa5a5_0000_0000_0001_u64;
@@ -2158,11 +2217,20 @@ mod tests {
 
         // ppoll HostReadiness outcome with sigmask blocking SIGUSR1
         let sigmask = SigSet::from_raw(1 << 9);
-        let outcome = DispatchOutcome::WaitOnFds {
-            fds: WaitFds::empty(),
-            timeout: None,
-            sig_mask: WaitSigMask::Replace(sigmask),
-            completion: FdWaitCompletion::Fd { on_timeout: 0 },
+        let outcome = match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+            DispatchOutcome::WaitOnFds {
+                fds: WaitFds::empty(),
+                timeout: None,
+                sig_mask: WaitSigMask::Replace(sigmask),
+                completion: FdWaitCompletion::Fd { on_timeout: 0 },
+            },
+        ) {
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
+                blocking
+            }
+            carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(_) => {
+                unreachable!("WaitOnFds is blocking")
+            }
         };
         let request = ForwardRequest::HostReadiness(HostReadinessRequest {
             address: 0x1000,
@@ -2243,6 +2311,138 @@ mod tests {
             "HostSignalBridgeGuard::acquire must fail loudly when a prior test leaked PROC_PENDING"
         );
         signal_guard.clear_pending();
+    }
+
+    /// #4174 (x86 CPL0 witness): non-blocking `SharedFutexWake` and
+    /// `SharedFutexRequeue` settle immediately through the shared
+    /// `settle_dispatched` + `serve_shared_futex` path with real woken/requeued
+    /// counts, while carrier-unserved deferred outcomes (`ZoneFutexWait`,
+    /// `Contention`, `OwnerCancelled`) and unserved control outcomes (`Fork`,
+    /// `Execve`, `CloneThread`, `SignalThread`, `SigReturn`) record typed
+    /// `ForwardAuthorityRefusal`s instead of reaching `block_on_continuation`.
+    #[test]
+    fn cpl0_forward_shared_futex_and_deferred_refusal_witness() {
+        use carrick_guest_mem::{HostVa, SharedFutexLocation};
+        use carrick_kernel::dispatch::SharedFutexTarget;
+        use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
+        use std::sync::atomic::AtomicU32;
+
+        let dispatcher = SyscallDispatcher::new();
+        let word_from = Box::new(AtomicU32::new(1));
+        let word_to = Box::new(AtomicU32::new(2));
+        let from_addr = word_from.as_ref() as *const AtomicU32 as usize;
+        let to_addr = word_to.as_ref() as *const AtomicU32 as usize;
+        let loc_from = SharedFutexLocation::Direct {
+            word: HostVa::new(from_addr),
+            waiter_key: from_addr,
+        };
+        let loc_to = SharedFutexLocation::Direct {
+            word: HostVa::new(to_addr),
+            waiter_key: to_addr,
+        };
+        let key_from = carrick_thread::platform_futex::carrier_shared_futex_key(loc_from);
+        let key_to = carrick_thread::platform_futex::carrier_shared_futex_key(loc_to);
+        let owner = HostContextCrossing::Owner { may_park: true };
+        let req = ForwardRequest::<HostReadinessRequest>::Syscall(SyscallRequest::new(
+            carrick_abi::syscall::nr::FUTEX.raw(),
+            SyscallArgs::new([0; 6]),
+        ));
+
+        // 1. SharedFutexWake settles immediately through serve_shared_futex
+        //    and actually wakes a real queued shared-futex waiter (count == 1).
+        let waiter_wake = dispatcher.shared_futex().table().prepare_wait(key_from);
+        assert!(!dispatcher.shared_futex().table().is_woken(&waiter_wake));
+        let wake_decision = settle_dispatched(
+            DispatchOutcome::SharedFutexWake {
+                target: SharedFutexTarget::new(loc_from, from_addr),
+                count: 1,
+            },
+            owner,
+            202,
+            req,
+        )
+        .expect("no broken invariant")
+        .expect("SharedFutexWake must not refuse");
+        let Cpl0ForwardDecision::SharedFutex(shared_wake) = wake_decision else {
+            panic!("SharedFutexWake must settle as Cpl0ForwardDecision::SharedFutex");
+        };
+        assert_eq!(
+            serve_shared_futex(&dispatcher, shared_wake),
+            ForwardDisposition::Return(1),
+            "serve_shared_futex must wake the queued shared waiter and return 1"
+        );
+        assert!(dispatcher.shared_futex().table().is_woken(&waiter_wake));
+
+        // 2. SharedFutexRequeue wakes 1 and requeues 1 waiter onto `loc_to`.
+        let w1 = dispatcher.shared_futex().table().prepare_wait(key_from);
+        let w2 = dispatcher.shared_futex().table().prepare_wait(key_from);
+        let requeue_decision = settle_dispatched(
+            DispatchOutcome::SharedFutexRequeue {
+                from: SharedFutexTarget::new(loc_from, from_addr),
+                to: SharedFutexTarget::new(loc_to, to_addr),
+                wake: 1,
+                requeue: 1,
+            },
+            owner,
+            202,
+            req,
+        )
+        .expect("no broken invariant")
+        .expect("SharedFutexRequeue must not refuse");
+        let Cpl0ForwardDecision::SharedFutex(shared_requeue) = requeue_decision else {
+            panic!("SharedFutexRequeue must settle as Cpl0ForwardDecision::SharedFutex");
+        };
+        assert_eq!(
+            serve_shared_futex(&dispatcher, shared_requeue),
+            ForwardDisposition::Return(2),
+            "serve_shared_futex must wake 1 + requeue 1 = 2"
+        );
+        assert!(dispatcher.shared_futex().table().is_woken(&w1));
+        assert!(!dispatcher.shared_futex().table().is_woken(&w2));
+        assert_eq!(dispatcher.shared_futex().table().wake(key_to, 1), 1);
+        assert!(dispatcher.shared_futex().table().is_woken(&w2));
+
+        // 3. Deferred EL1-zone / owner-memory outcomes refuse typed and counted
+        //    on x86 CPL0 instead of reaching block_on_continuation.
+        let stats = ForwardStats::default();
+        for (kind, family) in [
+            (
+                DeferredForwardKind::ZoneFutexWait,
+                "carrier_unserved_zone_futex_wait",
+            ),
+            (
+                DeferredForwardKind::Contention,
+                "carrier_unserved_contention",
+            ),
+            (
+                DeferredForwardKind::OwnerCancelled,
+                "carrier_unserved_owner_cancelled",
+            ),
+        ] {
+            let err = refuse_unserved_deferred(&stats, kind)
+                .expect_err("deferred outcome must fail closed on x86 CPL0");
+            assert!(
+                !err.to_string().contains("dispatch outcome is not blocking"),
+                "refusal must be typed, not 'dispatch outcome is not blocking': {err}"
+            );
+            let (_, refusals) = stats.snapshot().expect("snapshot");
+            assert_eq!(refusals.get(family).copied(), Some(1));
+        }
+
+        // 4. OwnerCancelled on settle_dispatched routes to OwnerCancelled even
+        //    when may_park == false.
+        let cancelled = settle_dispatched(
+            DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
+            HostContextCrossing::Owner { may_park: false },
+            202,
+            req,
+        )
+        .expect("no broken invariant")
+        .expect("OwnerCancelled must not become BlockingWait");
+        assert!(matches!(
+            cancelled,
+            Cpl0ForwardDecision::OwnerCancelled(OwnerWaitCancellation::GroupExit)
+        ));
     }
 }
 

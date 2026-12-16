@@ -2007,35 +2007,27 @@ where
         match resume {
             binding::OwnedSyscallResume::Output(pending) => {
                 use carrick_kernel::kernel::continuation::CompletionFoldError;
-                let resume =
-                    || -> Result<DispatchOutcome, carrick_kernel::dispatch::DispatchError> {
-                        let context = self.service_kernel_context.as_ref().ok_or(
+                let context =
+                    self.service_kernel_context
+                        .as_ref()
+                        .ok_or(RuntimeError::Dispatch(
                             carrick_kernel::dispatch::DispatchError::CompletionInvariant(
                                 CompletionFoldError::ExecutionAuthority,
                             ),
-                        )?;
-                        let lease_guard = self.execution_lease.lock();
-                        let lease = lease_guard.as_ref().ok_or(
-                            carrick_kernel::dispatch::DispatchError::CompletionInvariant(
-                                CompletionFoldError::ExecutionAuthority,
-                            ),
-                        )?;
-                        context
-                            .thread()
-                            .validate_running_execution_lease(lease)
-                            .map_err(|_| {
-                                carrick_kernel::dispatch::DispatchError::CompletionInvariant(
-                                    CompletionFoldError::ExecutionAuthority,
-                                )
-                            })?;
-                        let identity = lease.task_state_authority().map_err(|_| {
-                            carrick_kernel::dispatch::DispatchError::CompletionInvariant(
-                                CompletionFoldError::ExecutionAuthority,
-                            )
-                        })?;
-                        pending.resume(context, engine, identity, &kernel.dispatcher.fs_view())
-                    };
-                resume().map_err(RuntimeError::Dispatch)
+                        ))?;
+                let lease_guard = self.execution_lease.lock();
+                let lease = lease_guard.as_ref().ok_or(RuntimeError::Dispatch(
+                    carrick_kernel::dispatch::DispatchError::CompletionInvariant(
+                        CompletionFoldError::ExecutionAuthority,
+                    ),
+                ))?;
+                owner_wait::resume_retained_output(
+                    context,
+                    lease,
+                    engine,
+                    pending,
+                    &kernel.dispatcher,
+                )
             }
             binding::OwnedSyscallResume::CopyoutRedispatch => {
                 self.redispatch_threaded_syscall(kernel, engine, host_wait)

@@ -4279,34 +4279,13 @@ where
                 wake,
                 requeue,
             } => {
-                trace_shared_futex_requeue(0, from.waiter_key, to.waiter_key, wake, requeue, 0, 0);
-                let (carrier_woken, carrier_requeued) =
-                    self.kernel.dispatcher.shared_futex().table().requeue(
-                        carrick_thread::platform_futex::carrier_shared_futex_key(from.location),
-                        carrick_thread::platform_futex::carrier_shared_futex_key(to.location),
-                        wake,
-                        requeue,
-                    );
-                let (ulock_woken, ulock_requeued) = crate::ulock::requeue_counted(
-                    from.location.wait_addr().raw(),
-                    from.waiter_key,
-                    to.location.wait_addr().raw(),
-                    to.waiter_key,
+                let value = shared_futex_requeue(
+                    &self.kernel.dispatcher.shared_futex(),
+                    from,
+                    to,
                     wake,
                     requeue,
                 );
-                let woken = carrier_woken.max(ulock_woken);
-                let requeued = carrier_requeued.max(ulock_requeued);
-                trace_shared_futex_requeue(
-                    1,
-                    from.waiter_key,
-                    to.waiter_key,
-                    wake,
-                    requeue,
-                    woken,
-                    requeued,
-                );
-                let value = i64::from(woken + requeued);
                 self.state.complete_returned(engine, &self.kernel, value)?;
                 self.state.trace_syscall_return(self.traps, Some(value));
                 let context = self

@@ -27,7 +27,6 @@ use std::sync::mpsc;
 use carrick_hal::guest_arch_binding::core_arch::CpuId;
 use carrick_hal::threaded::GuestCpuState;
 use carrick_hal::{ArmedKick, CarrierCpu, TrapError};
-use carrick_kernel::dispatch::DispatchOutcome;
 use carrick_kernel::kernel::continuation::{
     BlockedContinuationRequest, ContinuationCompletion, ContinuationResult, RestartDecision,
     prepare_blocked_continuation, resume_continuation,
@@ -725,41 +724,28 @@ impl<T: Copy + Eq> LoadedOwner<T> {
     }
 }
 
-/// Park the loaded lease on `outcome`: the one way a lane turns a blocking
-/// dispatch outcome into an owned continuation.
+/// Park the loaded lease on a proven-blocking `outcome`: the one way a lane
+/// turns a blocking dispatch outcome into an owned continuation.
+///
+/// Accepting [`carrick_kernel::kernel::continuation::BlockingDispatchOutcome`]
+/// enforces at compile time that non-blocking outcomes (owner-memory waits,
+/// suspended copyouts, zone futex waits, shared futex wakes, owner
+/// cancellations, and unserved process/thread outcomes) can never reach
+/// `prepare_blocked_continuation` and crash with `"dispatch outcome is not
+/// blocking"`.
 pub(crate) fn block_on_continuation(
     context: &KernelContext,
     submission: &mut ExecutorSubmissionContext<'_>,
     request: impl Into<BlockedContinuationRequest>,
-    outcome: DispatchOutcome,
+    outcome: carrick_kernel::kernel::continuation::BlockingDispatchOutcome,
     futex: &Arc<carrick_thread::thread::FutexTable>,
 ) -> Result<ExecutorExit, TrapError> {
     let request = request.into();
-    let blocking = match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
-        outcome,
-    ) {
-        carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
-            blocking.into_outcome()
-        }
-        carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(non_blocking) => {
-            let outcome = non_blocking.into_outcome();
-            let thread = context.thread().key();
-            let generation = submission
-                .execution_lease_mut()
-                .ok()
-                .map(|lease| lease.generation());
-            let zone_record = context.thread().control_slot().zone_record();
-            let exec_diag = context.thread().execution_diagnostic();
-            return Err(TrapError::Hypervisor(format!(
-                "dispatch outcome is not blocking: outcome={outcome:?} request={request:?} thread={thread:?} generation={generation:?} zone_record={zone_record:?} state={exec_diag}"
-            )));
-        }
-    };
     let continuation = prepare_blocked_continuation(
         context,
         submission.execution_lease_mut()?,
         request,
-        blocking,
+        outcome,
         Some(futex),
     )
     .map_err(|error| TrapError::Hypervisor(error.to_string()))?;

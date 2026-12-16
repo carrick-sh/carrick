@@ -44,7 +44,7 @@ impl SyscallDispatcher {
     }
 
     /// Single-threaded dispatch accepting an explicitly borrowed `ThreadExecutionLease`.
-    pub(crate) fn dispatch_with_lease(
+    pub fn dispatch_with_lease(
         &mut self,
         kernel: &crate::kernel::KernelContext,
         request: SyscallRequest,
@@ -101,6 +101,22 @@ impl SyscallDispatcher {
         memory: &mut impl CurrentMmMemory,
         reporter: &CompatReporter,
     ) -> Result<DispatchOutcome, DispatchError> {
+        self.dispatch_with_mm_executor_and_lease(executor, kernel, request, memory, reporter, None)
+    }
+
+    /// Single-threaded dispatch by the exact-MM executor that runs the calling
+    /// task, carrying the caller's live [`ThreadExecutionLease`] so owner-venue
+    /// syscalls (`getdents64`, `recvfrom`, `select`) can capture exact
+    /// completion bindings when copyout suspends.
+    pub fn dispatch_with_mm_executor_and_lease(
+        &mut self,
+        executor: &mut MmExecutorParticipation,
+        kernel: &crate::kernel::KernelContext,
+        request: SyscallRequest,
+        memory: &mut impl CurrentMmMemory,
+        reporter: &CompatReporter,
+        lease: Option<&crate::kernel::objects::ThreadExecutionLease>,
+    ) -> Result<DispatchOutcome, DispatchError> {
         let authority = self.mm_binding.current.load_full();
         if !executor.authorizes(&authority) || executor.mm_id() != kernel.shared().mm().id() {
             return Err(DispatchError::MmMutationPeerExecutor);
@@ -111,7 +127,7 @@ impl SyscallDispatcher {
                     return Err(DispatchError::SourceKernelAuthorityTransferred);
                 }
                 self.dispatch_prepared_in_executor(
-                    executor, kernel, syscall, memory, reporter, None,
+                    executor, kernel, syscall, memory, reporter, lease,
                 )
             }
             PreparedDispatch::Complete { outcome, .. } => Ok(outcome),

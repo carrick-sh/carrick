@@ -2349,3 +2349,38 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
         started.elapsed()
     );
 }
+
+/// #4174: multi-threaded hashing-shaped guest workload (root + 3 concurrent
+/// workers) exercising demand-paged anonymous `mmap`/`munmap` churn,
+/// host-forwarded `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &req,
+/// fresh_rem)` into a freshly `mmap`'d untouched page (which hits
+/// `OutputSuspended` inside `resume_retained_forward` ->
+/// `fold_continuation_completion`), `getrandom` / `clock_getres` into fresh
+/// untouched pages (`OwnerMemorySupply`), and `pipe2` + `write` + `read` into
+/// fresh pages while siblings synchronize via `FUTEX_WAIT_PRIVATE` /
+/// `FUTEX_WAKE_PRIVATE`.
+///
+/// Before #4174's shared-layer fix, `forward.rs` routed `OutputSuspended` and
+/// other non-blocking owner-memory outcomes straight into
+/// `block_on_continuation`, killing worker 0 with `SnapshotRestoreFailed` /
+/// `"dispatch outcome is not blocking"`.
+#[test]
+fn soft_run_threaded_hashing_owner_wait_and_output_suspended() {
+    let record = assert_thread_fixture(
+        "a64_threaded_hashing_owner_wait.c",
+        "threaded_hashing_owner_wait",
+        b"H\n",
+        "multi-threaded hashing-shaped workload with OutputSuspended / OwnerMemorySupply failed",
+    );
+    println!("threaded_hashing_owner_wait summary: {record}");
+    let forwarded_clock_nanosleep = forwarded_syscall_count(&record, 115);
+    assert!(
+        forwarded_clock_nanosleep >= 4,
+        "expected >= 4 forwarded TIMER_ABSTIME CLOCK_REALTIME sleeps (root + workers), got {forwarded_clock_nanosleep}: {record}"
+    );
+    let forwarded_getrandom = forwarded_syscall_count(&record, 278);
+    assert!(
+        forwarded_getrandom >= 4,
+        "expected >= 4 forwarded getrandom(278) calls into fresh pages, got {forwarded_getrandom}: {record}"
+    );
+}
