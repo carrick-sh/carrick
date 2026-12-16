@@ -60,6 +60,21 @@ pub enum RuntimeError {
     /// The HVF loops never construct this.
     #[error("unsupported in this backend: {0}")]
     Unsupported(String),
+    /// A ring-owned thread-group member stopped at an EL0 crossing on a backend
+    /// (HVF) that does not yet route ring-owned member forwards through the
+    /// shared member-service owner (#4125; soft A64 serves them through
+    /// `serve_member_forward`). Refused explicitly as a typed, counted, named
+    /// outcome rather than a hypervisor error or host-custody handback.
+    #[error(
+        "native-owned member forward unsupported on {lane}: slot={slot} record={record} incarnation={incarnation} native={native:?}"
+    )]
+    NativeMemberForwardUnsupported {
+        lane: &'static str,
+        slot: u8,
+        record: u32,
+        incarnation: u64,
+        native: Option<u64>,
+    },
     /// A run refused at configuration time — an environment knob that no
     /// longer exists (e.g. the removed `CARRICK_DSR_LIVE_ARENA`), before any
     /// guest work starts. Deliberately passed through UNWRAPPED by the
