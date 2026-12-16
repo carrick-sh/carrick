@@ -180,26 +180,64 @@ impl<C: ProcessContext> carrick_core::lifecycle::MemberControlRelease for Contro
             });
     }
 }
+/// Failure returned by [`NativeThreadStock::new_root_with_wait`].
+pub(super) enum RootStockAdmissionError {
+    /// Host `ThreadLedger` already owns (or stocked/born entries on) the page;
+    /// the ring keeps the host ledger as the single owner without mutating the
+    /// page.
+    HostStocked,
+    Error(NativeProcessError),
+}
+
 impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
     pub(super) fn new_root(
         page: &'a ThreadLifecyclePage,
         controls: &'a [ThreadControlSlot],
         zone: &'a ZoneTables<C>,
         record: RecordRef,
-    ) -> Result<Self, NativeProcessError> {
-        // Claimed before the freshness check: no host replenish stocks the
-        // page after this, and one that stocked earlier fails the check.
-        page.admit_ring_stock();
-        let identities =
-            StockEntries::for_fresh_root(page).map_err(|_| NativeProcessError::Invalid)?;
-        Self::new_with_wait(
+    ) -> Result<(Self, carrick_el1_abi::RingStockClaim<'a>), RootStockAdmissionError> {
+        Self::new_root_with_wait(
             page,
             controls,
             zone,
             record,
-            identities,
             &carrick_sched_core::ShortLockSpin,
         )
+    }
+
+    fn new_root_with_wait(
+        page: &'a ThreadLifecyclePage,
+        controls: &'a [ThreadControlSlot],
+        zone: &'a ZoneTables<C>,
+        record: RecordRef,
+        wait: &impl carrick_sched_core::LockWait<C>,
+    ) -> Result<(Self, carrick_el1_abi::RingStockClaim<'a>), RootStockAdmissionError> {
+        // Atomic owner handoff (#4114): claim transient `RingClaiming` BEFORE
+        // the freshness check so host replenishment cannot stock the page while
+        // admission runs, and `ring_stocked()` stays false until the caller
+        // commits after every fallible setup and registration step succeeds.
+        // Any early return drops `claim`, rolling `serving` back to `Unclaimed`.
+        // SAFETY: `NativeThreadStock` is the ring's exclusive native stock owner.
+        let claim = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .map_err(|error| match error {
+                carrick_el1_abi::RingStockClaimError::HostStocked => {
+                    RootStockAdmissionError::HostStocked
+                }
+                carrick_el1_abi::RingStockClaimError::Busy => {
+                    RootStockAdmissionError::Error(NativeProcessError::Busy)
+                }
+                carrick_el1_abi::RingStockClaimError::AlreadyRingStocked => {
+                    RootStockAdmissionError::Error(NativeProcessError::Invalid)
+                }
+            })?;
+        let identities =
+            StockEntries::for_fresh_root(page).map_err(|_| RootStockAdmissionError::HostStocked)?;
+        let stock = Self::new_with_wait(page, controls, zone, record, identities, wait)
+            .map_err(RootStockAdmissionError::Error)?;
+        Ok((stock, claim))
     }
     pub(super) fn new(
         page: &'a ThreadLifecyclePage,
@@ -1065,5 +1103,104 @@ mod tests {
         drop(held);
         drop(first);
         assert!(NativeThreadStock::new(&page, &controls, &zone, record).is_ok());
+    }
+
+    /// #4118 P0 #2: failed root stock admission (`Busy`, `Invalid`, or already
+    /// `HostStocked`) must NEVER leave `SERVING_RING_STOCK` published on the
+    /// lifecycle page; the page stays host-stockable and byte-identical on
+    /// every failure, and only committing the returned `RingStockClaim`
+    /// publishes `ring_stocked()`.
+    #[test]
+    fn failed_root_stock_admission_leaves_page_unclaimed_and_host_stockable() {
+        // SAFETY: exact aligned, zero-valid scheduler allocation owned by Box.
+        let zone = unsafe {
+            carrick_zeroed_pages::ZeroedBox::<ZoneTables<carrick_el1_abi::Aarch64ParkedContext>>::new_zeroed()
+        };
+        let controls = core::array::from_fn::<_, 9, _>(|_| ThreadControlSlot::new());
+        let id = zone.alloc_record(ThreadIdentity::default()).unwrap();
+        let record = zone.record_ref(id);
+
+        // 1. Busy during `bind_object_notification_source`: must roll back claim.
+        let busy_page = Box::new(ThreadLifecyclePage::new());
+        let holder = NativeThreadStock::new(&busy_page, &controls, &zone, record).unwrap();
+        let key = holder.release.source.key();
+        let completion: &dyn Fn(
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ) = &|owned| crate::sched::object_wait::deliver_host_completion(&zone, owned);
+        let held = zone
+            .object_wait_with_completion(key, &carrick_sched_core::ShortLockSpin, completion)
+            .unwrap();
+        assert!(matches!(
+            NativeThreadStock::new_root_with_wait(
+                &busy_page,
+                &controls,
+                &zone,
+                record,
+                &carrick_sched_core::BoundedSpin(0),
+            ),
+            Err(RootStockAdmissionError::Error(NativeProcessError::Busy))
+        ));
+        assert!(
+            !busy_page.ring_stocked(),
+            "Busy admission failure must not publish SERVING_RING_STOCK"
+        );
+        assert!(
+            busy_page.allows_host_stock(),
+            "Busy admission failure must clear transient claim so host replenish still works"
+        );
+        drop(held);
+        drop(holder);
+
+        // 2. Invalid controls (empty slice): must roll back claim.
+        let invalid_page = Box::new(ThreadLifecyclePage::new());
+        assert!(matches!(
+            NativeThreadStock::new_root(&invalid_page, &[], &zone, record),
+            Err(RootStockAdmissionError::Error(NativeProcessError::Invalid))
+        ));
+        assert!(!invalid_page.ring_stocked());
+        assert!(invalid_page.allows_host_stock());
+
+        // 3. Host-stocked page: must refuse as HostStocked without setting
+        //    ring_stocked or altering any entry.
+        let host_page = Box::new(ThreadLifecyclePage::new());
+        let stocked = host_page
+            .stock(
+                0,
+                carrick_el1_abi::EntryIdentity {
+                    tid: 77,
+                    visible_tid: 77,
+                    thread_serial: 770,
+                    birth: carrick_core_abi::entry::BirthSerial::of_task(
+                        carrick_sched_core::process::TaskSerial::from_raw_u64(1).unwrap(),
+                    ),
+                    uid_credit: 0,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            NativeThreadStock::new_root(&host_page, &controls, &zone, record),
+            Err(RootStockAdmissionError::HostStocked)
+        ));
+        assert!(!host_page.ring_stocked());
+        assert!(host_page.host_stocked());
+        assert_eq!(
+            host_page.state(stocked.index()),
+            Some((stocked.generation(), carrick_el1_abi::EntryState::Reserved))
+        );
+
+        // 4. Positive control: succeeding on a fresh page leaves ring_stocked
+        //    false until commit, then true after commit.
+        let ok_page = Box::new(ThreadLifecyclePage::new());
+        let (_stock, claim) = NativeThreadStock::new_root(&ok_page, &controls, &zone, record)
+            .ok()
+            .expect("fresh root page admits stock");
+        assert!(!ok_page.ring_stocked());
+        assert!(!ok_page.allows_host_stock());
+        claim.commit();
+        assert!(ok_page.ring_stocked());
+        assert!(!ok_page.allows_host_stock());
     }
 }

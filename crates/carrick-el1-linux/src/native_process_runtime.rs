@@ -5940,33 +5940,75 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
             && thread.control_slot == control as *const _ as u64)
             .then(|| resources.signals().clone())
     }
-    /// Admit carrier-retained control storage for a fresh native root. No
-    /// identity is preseeded: the shared stock owner issues and reclaims it at
-    /// clone admission, under the same limits as native fork children.
-    pub fn admit_thread_stock(
+    /// Admit carrier-retained control storage for a fresh native root and
+    /// return its uncommitted [`carrick_el1_abi::RingStockClaim`]. Callers
+    /// with a subsequent fallible registration step (such as
+    /// `REGISTRY.register_root`) commit the claim only after registration
+    /// succeeds; dropping the claim on any failure rolls back `serving`
+    /// atomically without publishing `SERVING_RING_STOCK` (#4114).
+    pub fn admit_thread_stock_claim(
         &self,
         lifecycle: NativeLifecycleResources<'a>,
-    ) -> Result<(), NativeProcessError> {
+    ) -> Result<carrick_el1_abi::RingStockClaim<'a>, NativeProcessError> {
+        self.admit_root_thread_stock_inner(lifecycle)
+            .map_err(|error| match error {
+                thread_stock::RootStockAdmissionError::HostStocked => NativeProcessError::Invalid,
+                thread_stock::RootStockAdmissionError::Error(error) => error,
+            })
+    }
+
+    /// Admit carrier-retained control storage for a fresh native root if the
+    /// host ledger has not already claimed or stocked the page, returning
+    /// `Ok(None)` without mutating the page when the host ledger owns it.
+    pub fn admit_root_thread_stock_if_unclaimed(
+        &self,
+        lifecycle: NativeLifecycleResources<'a>,
+    ) -> Result<Option<carrick_el1_abi::RingStockClaim<'a>>, NativeProcessError> {
+        match self.admit_root_thread_stock_inner(lifecycle) {
+            Ok(claim) => Ok(Some(claim)),
+            Err(thread_stock::RootStockAdmissionError::HostStocked) => Ok(None),
+            Err(thread_stock::RootStockAdmissionError::Error(error)) => Err(error),
+        }
+    }
+
+    fn admit_root_thread_stock_inner(
+        &self,
+        lifecycle: NativeLifecycleResources<'a>,
+    ) -> Result<carrick_el1_abi::RingStockClaim<'a>, thread_stock::RootStockAdmissionError> {
         let mut graph = self.graph.lock();
         let key = graph.root_key;
         let resources = graph
             .owner
             .task_mut(key)
-            .map_err(|_| NativeProcessError::Stale)?
+            .map_err(|_| thread_stock::RootStockAdmissionError::Error(NativeProcessError::Stale))?
             .native_mut()
             .resources_mut();
         if !core::ptr::eq(lifecycle.page, resources.page)
             || lifecycle.controls.len() != carrick_el1_abi::THREAD_POOL_ENTRIES + 1
             || resources.thread_stock.is_some()
         {
-            return Err(NativeProcessError::Invalid);
+            return Err(thread_stock::RootStockAdmissionError::Error(
+                NativeProcessError::Invalid,
+            ));
         }
-        resources.thread_stock = Some(thread_stock::NativeThreadStock::new_root(
+        let (stock, claim) = thread_stock::NativeThreadStock::new_root(
             lifecycle.page,
             lifecycle.controls,
             self.zone,
             resources.record,
-        )?);
+        )?;
+        resources.thread_stock = Some(stock);
+        Ok(claim)
+    }
+
+    /// Admit carrier-retained control storage for a fresh native root and
+    /// immediately commit ring-stock ownership.
+    pub fn admit_thread_stock(
+        &self,
+        lifecycle: NativeLifecycleResources<'a>,
+    ) -> Result<(), NativeProcessError> {
+        let claim = self.admit_thread_stock_claim(lifecycle)?;
+        claim.commit();
         Ok(())
     }
 

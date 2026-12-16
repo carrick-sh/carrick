@@ -467,7 +467,11 @@ impl ThreadIdentityPool {
         let mut entries = self.entries.lock();
         // Only this pool publishes host stock. Hold its lock from slot
         // selection through publication so concurrent refillers cannot spend
-        // identities on the same slot.
+        // identities on the same slot. Refuse before allocating any identity
+        // or credit if ring stock admission is in flight or committed (#4114).
+        if !page.allows_host_stock() {
+            return false;
+        }
         let Some(index) = page.first_stockable() else {
             return false;
         };
@@ -1002,10 +1006,13 @@ impl ThreadLedger {
     ) {
         let depth = self.pool_depth();
         let page = publisher.thread().control_lease().lifecycle();
-        // A page the ring's native stock owner admitted is that owner's
-        // alone (#4114): stocking it here would hand EL1's entries a second
-        // owner and a second growth path.
-        if depth == 0 || page.gate() != carrick_el1_abi::GateState::Open || page.ring_stocked() {
+        // A page the ring's native stock owner claimed or admitted is that
+        // owner's alone (#4114): stocking it here would hand EL1's entries a
+        // second owner and a second growth path.
+        if depth == 0
+            || page.gate() != carrick_el1_abi::GateState::Open
+            || !page.allows_host_stock()
+        {
             return;
         }
         let Some(record) = state.tasks.get(&publisher.task().key().id) else {
@@ -1544,6 +1551,58 @@ mod tests {
         ReservedHeadroom,
     }
 
+    /// Stage a ring-stocked birth on a `ring_stocked()` page using its own
+    /// slot controls (`page.slot_controls()`), matching EL1's ring-owned
+    /// thread stock without touching the host `thread_pool`.
+    fn record_ring_abi_birth(
+        page: &carrick_el1_abi::ThreadLifecyclePage,
+        caller: &KernelContext,
+        tid: u32,
+    ) -> LinuxTid {
+        let controls = page
+            .slot_controls()
+            .expect("host page is laid in a LifecycleSlot");
+        let entry = page
+            .stock_with_control(
+                0,
+                carrick_el1_abi::EntryIdentity {
+                    tid,
+                    visible_tid: tid,
+                    thread_serial: u64::from(tid),
+                    birth: carrick_el1_abi::BirthSerial::of_task(caller.task().key().serial),
+                    uid_credit: 0,
+                },
+                Some(carrick_guest_arch::KernelVa::new(
+                    std::ptr::from_ref(&controls[1]) as u64,
+                )),
+            )
+            .expect("ring stock publishes entry");
+        let claim = page.claim_any().expect("claim ring-stocked entry");
+        assert_eq!(claim.entry(), entry);
+        controls[1]
+            .reset_for_birth(carrick_el1_abi::BlockedMask(0), 0, entry)
+            .unwrap();
+        page.thread_born().unwrap();
+        let caller_key = caller.thread().key();
+        page.record_born(
+            claim,
+            carrick_el1_abi::BornRecord {
+                caller_task: carrick_el1_abi::El1TaskId::from_linux_tid(caller_key.tid.raw()).raw(),
+                caller_serial: caller_key.serial.raw(),
+                clone_flags: (LinuxCloneFlags::THREAD
+                    | LinuxCloneFlags::SIGHAND
+                    | LinuxCloneFlags::VM
+                    | LinuxCloneFlags::FS
+                    | LinuxCloneFlags::FILES)
+                    .bits(),
+                clear_child_tid: 0,
+                blocked: carrick_el1_abi::BlockedMask(0),
+            },
+        )
+        .unwrap();
+        LinuxTid::from_abi_positive(tid as i32).unwrap()
+    }
+
     /// #4124 (P2 of #4114): the neutral owner, the lifecycle page, decides
     /// whether a host member's raw exit is the process's last. A ring birth
     /// on a ring-stocked page never folds into the host graph, yet it is a
@@ -1553,29 +1612,22 @@ mod tests {
     #[test]
     fn host_leader_exit_beside_a_ring_birth_is_nonfinal() {
         let (kernel, root) = bootstrap(9_870);
-        // A host sibling stocks the leader's page, then leaves: the graph
-        // holds only the leader.
-        let host_sibling = kernel
-            .clone_thread(
-                &root,
-                thread_plan(),
-                ThreadId::synthetic_for_tests(9_871),
-                None,
-            )
-            .unwrap();
-        kernel.exit_thread(&host_sibling, None).unwrap();
         let page = root.thread().control_lease().lifecycle();
         assert_eq!(
             page.live(),
             1,
             "only the leader is live before the ring birth"
         );
-        // The ring's native stock owner admits the page (#4114 option A):
-        // from here its births never announce to the host ledger.
-        page.admit_ring_stock();
-        // EL1's clone: claim stock, then record the birth on the page.
-        let (_entry, tid, record_birth) = staged_abi_birth(&kernel, &root);
-        record_birth();
+        // The ring's native stock owner admits the fresh page (#4114 option A)
+        // and stocks its own entry: from here its births never announce to the
+        // host ledger.
+        // SAFETY: test exercises the ring-stocked branch of leader exit.
+        page.begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        })
+        .expect("fresh root page admits ring stock")
+        .commit();
+        let tid = record_ring_abi_birth(&page, &root, 9_872);
         assert_eq!(page.live(), 2, "the ring birth is a live member");
         kernel.settle_thread_ledger();
         assert!(
@@ -1611,20 +1663,14 @@ mod tests {
     #[test]
     fn host_leader_exit_beside_a_ring_birth_keeps_the_process_fd_table() {
         let (kernel, root) = bootstrap(9_880);
-        // A host sibling stocks the leader's page, then leaves.
-        let host_sibling = kernel
-            .clone_thread(
-                &root,
-                thread_plan(),
-                ThreadId::synthetic_for_tests(9_881),
-                None,
-            )
-            .unwrap();
-        kernel.exit_thread(&host_sibling, None).unwrap();
         let page = root.thread().control_lease().lifecycle();
-        page.admit_ring_stock();
-        let (_entry, _tid, record_birth) = staged_abi_birth(&kernel, &root);
-        record_birth();
+        // SAFETY: test exercises the ring-stocked branch of leader exit.
+        page.begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        })
+        .expect("fresh root page admits ring stock")
+        .commit();
+        let _tid = record_ring_abi_birth(&page, &root, 9_882);
         assert_eq!(page.live(), 2, "the leader and its ring birth are live");
         let files = root.thread().resources().files();
         assert!(files.acquire_functional_lease().is_some());
@@ -2541,7 +2587,12 @@ mod tests {
             page.slot_controls().is_some(),
             "every host page is laid in the slot shape the ring admits"
         );
-        page.admit_ring_stock();
+        // SAFETY: test exercises the ring-stocked exclusion on ThreadLedger::replenish.
+        page.begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        })
+        .expect("fresh root page admits ring stock")
+        .commit();
         let member = carrick_sched_core::ThreadIdentity {
             tid: carrick_el1_abi::El1TaskId::from_linux_tid(root.thread().key().tid.raw()).raw(),
             serial: root.thread().key().serial.raw(),
@@ -2575,6 +2626,100 @@ mod tests {
             page.claim_any().map(|_| ()),
             Err(carrick_el1_abi::TransitionError::PoolEmpty)
         );
+    }
+
+    /// #4118 P0 #2: an in-flight `RingStockClaim` excludes host replenishment
+    /// without publishing `ring_stocked`; rolling back the claim on failure
+    /// restores the page byte-identically so host replenishment succeeds, and
+    /// a subsequent ring claim against the host-stocked page refuses with
+    /// `HostStocked` leaving both the page and the host ledger unchanged.
+    #[test]
+    fn failed_ring_stock_claim_rolls_back_and_host_stocked_refusal_preserves_ledger() {
+        let (kernel, root) = bootstrap(9_890);
+        let page = root.thread().control_lease().lifecycle();
+
+        // 1. Hold an uncommitted ring-stock claim (simulating admission in
+        //    flight before `new_with_wait` finishes): host replenish must not
+        //    stock the page, and `ring_stocked()` must remain false.
+        // SAFETY: test exercises rollback of an uncommitted ring stock claim.
+        let claim = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .expect("fresh root page admits ring claim");
+        assert!(!page.ring_stocked());
+        assert!(!page.allows_host_stock());
+        let first_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_891),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            kernel
+                .standing_thread_identities(root.task().key().id)
+                .len(),
+            0,
+            "host replenish must not stock while ring admission is in flight"
+        );
+        assert_eq!(
+            page.claim_any().map(|_| ()),
+            Err(carrick_el1_abi::TransitionError::PoolEmpty)
+        );
+        assert!(!page.host_stocked());
+
+        // 2. Roll back the uncommitted claim (admission failed with Busy/Invalid):
+        //    `allows_host_stock` is restored and host replenish stocks cleanly.
+        drop(claim);
+        assert!(!page.ring_stocked());
+        assert!(page.allows_host_stock());
+        kernel.exit_thread(&first_sibling, None).unwrap();
+        let second_sibling = kernel
+            .clone_thread(
+                &root,
+                thread_plan(),
+                ThreadId::synthetic_for_tests(9_892),
+                None,
+            )
+            .unwrap();
+        let standing_before = kernel.standing_thread_identities(root.task().key().id);
+        assert!(
+            !standing_before.is_empty(),
+            "host ledger must stock after a failed ring admission rolled back"
+        );
+        assert!(page.host_stocked());
+        assert!(!page.ring_stocked());
+
+        // 3. A subsequent ring admission against the host-stocked page refuses
+        //    atomically with HostStocked, leaving page and ledger unchanged.
+        let states_before: Vec<_> = (0..carrick_el1_abi::THREAD_POOL_ENTRIES)
+            .map(|i| page.state(i))
+            .collect();
+        // SAFETY: test exercises negative HostStocked refusal.
+        let refused = page.begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        });
+        assert_eq!(
+            refused.unwrap_err(),
+            carrick_el1_abi::RingStockClaimError::HostStocked
+        );
+        assert!(!page.ring_stocked());
+        assert!(page.host_stocked());
+        assert_eq!(
+            kernel.standing_thread_identities(root.task().key().id),
+            standing_before,
+            "refused ring admission must leave host ledger standing identities unchanged"
+        );
+        let states_after: Vec<_> = (0..carrick_el1_abi::THREAD_POOL_ENTRIES)
+            .map(|i| page.state(i))
+            .collect();
+        assert_eq!(
+            states_after, states_before,
+            "refused ring admission must leave lifecycle page entries byte-identical"
+        );
+        kernel.exit_thread(&second_sibling, None).unwrap();
     }
 
     #[test]

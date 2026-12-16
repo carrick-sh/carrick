@@ -9737,7 +9737,16 @@ mod tests {
         .expect("thread plan");
 
         // Clone and retire one host sibling so the task has a populated
-        // lifecycle page, then admit ring stock and publish one live ring birth.
+        let page = root.thread().control_lease().lifecycle();
+        // SAFETY: test exercises the ring-stocked branch of surviving host-root resources.
+        page.begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        })
+        .expect("fresh root page admits ring stock")
+        .commit();
+
+        // Capture a non-leader sibling's HostRootResources before retiring it
+        // (its clone on a ring-stocked page never host-stocks the page).
         let host_sibling = kernel
             .clone_thread(
                 &root,
@@ -9749,9 +9758,6 @@ mod tests {
         let stale_sibling_resources =
             super::super::resources::HostRootResources::capture(&host_sibling);
         kernel.exit_thread(&host_sibling, None).unwrap();
-
-        let page = root.thread().control_lease().lifecycle();
-        page.admit_ring_stock();
         // Record one live ring birth on the lifecycle page so the host leader's
         // raw exit retires only the leader thread and keeps the task live.
         page.thread_born()
