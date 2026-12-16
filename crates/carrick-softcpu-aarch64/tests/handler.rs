@@ -1118,3 +1118,139 @@ fn el0_physical_counter_obeys_cntkctl_and_uses_the_virtual_clock() {
     assert_eq!(rig.pc(), VBAR + 0x400);
     assert_eq!(rig.cpu.el1.esr, Syndrome(0x6232_f8a1));
 }
+
+#[test]
+fn store_exclusive_fails_when_memory_changes_between_ldxr_and_stxr() {
+    // Every exclusive width (1, 2, 4, 8, 2x4, 2x8 bytes) must compare against
+    // the value observed by LDXR/LDXP and fail (status = 1) without clobbering
+    // a concurrent writer's value (#4164).
+    let mut r = Rig::el1();
+    let addr = 0x10000u64;
+    r.set(0, addr);
+
+    // 1-byte LDXRB / STXRB
+    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap();
+    assert_eq!(r.run(0x085f_7c01), Outcome::Continue); // ldxrb w1, [x0]
+    assert_eq!(r.get(1), 0x81);
+    r.memory.write(VirtualAddress(addr), &[0xa5]).unwrap(); // concurrent peer write
+    r.set(1, 0xff);
+    assert_eq!(r.run(0x0802_7c01), Outcome::Continue); // stxrb w2, w1, [x0]
+    assert_eq!(r.get(2), 1, "stxrb must fail after concurrent byte write");
+    assert_eq!(r.memory.get(addr) & 0xff, 0xa5, "peer byte must survive");
+    assert!(!r.monitor.is_open());
+
+    // 2-byte LDXRH / STXRH
+    r.memory
+        .write(VirtualAddress(addr), &0x8001u16.to_le_bytes())
+        .unwrap();
+    assert_eq!(r.run(0x485f_7c01), Outcome::Continue); // ldxrh w1, [x0]
+    assert_eq!(r.get(1), 0x8001);
+    r.memory
+        .write(VirtualAddress(addr), &0xbeefu16.to_le_bytes())
+        .unwrap();
+    r.set(1, 0xcafe);
+    assert_eq!(r.run(0x4802_7c01), Outcome::Continue); // stxrh w2, w1, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stxrh must fail after concurrent halfword write"
+    );
+    assert_eq!(
+        r.memory.get(addr) & 0xffff,
+        0xbeef,
+        "peer halfword must survive"
+    );
+
+    // 4-byte LDAXR W / STLXR W
+    r.memory
+        .write(VirtualAddress(addr), &0x8000_0042u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(r.run(0x885f_fc01), Outcome::Continue); // ldaxr w1, [x0]
+    assert_eq!(r.get(1), 0x8000_0042);
+    r.memory
+        .write(VirtualAddress(addr), &0xdead_beefu32.to_le_bytes())
+        .unwrap();
+    r.set(1, 0x9999_8888);
+    assert_eq!(r.run(0x8802_fc01), Outcome::Continue); // stlxr w2, w1, [x0]
+    assert_eq!(r.get(2), 1, "stlxr W must fail after concurrent word write");
+    assert_eq!(
+        r.memory.get(addr) & 0xffff_ffff,
+        0xdead_beef,
+        "peer word must survive"
+    );
+
+    // 8-byte LDAXR X / STLXR X
+    r.memory.put(addr, 0x8000_1111_2222_3333);
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    assert_eq!(r.get(1), 0x8000_1111_2222_3333);
+    r.memory.put(addr, 0x8000_cafe_babe_0001);
+    r.set(1, 0x9000_dead_beef_0002);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(r.get(2), 1, "stlxr X must fail after concurrent u64 write");
+    assert_eq!(
+        r.memory.get(addr),
+        0x8000_cafe_babe_0001,
+        "peer u64 must survive"
+    );
+
+    // 2x4-byte LDAXP W / STLXP W (high half changes)
+    r.memory.put(addr, 0x8000_0002_8000_0001);
+    assert_eq!(r.run(0x887f_8c01), Outcome::Continue); // ldaxp w1, w3, [x0]
+    assert_eq!((r.get(1), r.get(3)), (0x8000_0001, 0x8000_0002));
+    r.memory.put(addr, 0x8000_0099_8000_0001);
+    r.set(1, 0x7777_0001);
+    r.set(3, 0x7777_0002);
+    assert_eq!(r.run(0x8822_8c01), Outcome::Continue); // stlxp w2, w1, w3, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stlxp W must fail when upper 32-bit half changes"
+    );
+    assert_eq!(
+        r.memory.get(addr),
+        0x8000_0099_8000_0001,
+        "peer 2x32 pair must survive"
+    );
+
+    // 2x8-byte LDAXP X / STLXP X (upper 64-bit word changes)
+    r.memory.put(addr, 0x8000_aaaa_bbbb_0001);
+    r.memory.put(addr + 8, 0x8000_cccc_dddd_0002);
+    assert_eq!(r.run(0xc87f_8c01), Outcome::Continue); // ldaxp x1, x3, [x0]
+    assert_eq!(
+        (r.get(1), r.get(3)),
+        (0x8000_aaaa_bbbb_0001, 0x8000_cccc_dddd_0002)
+    );
+    r.memory.put(addr + 8, 0x9000_eeee_ffff_0003);
+    r.set(1, 0x1111_2222_3333_4444);
+    r.set(3, 0x5555_6666_7777_8888);
+    assert_eq!(r.run(0xc822_8c01), Outcome::Continue); // stlxp w2, x1, x3, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stlxp X must fail when upper 64-bit word changes"
+    );
+    assert_eq!(
+        (r.memory.get(addr), r.memory.get(addr + 8)),
+        (0x8000_aaaa_bbbb_0001, 0x9000_eeee_ffff_0003),
+        "peer 128-bit pair must survive"
+    );
+
+    // Same-vCPU ordinary store to the same 64-byte granule invalidates the
+    // local monitor even if it writes back the identical value (ABA local store).
+    r.memory.put(addr, 0x8000_4444_5555_6666);
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    r.set(3, 0x8000_4444_5555_6666);
+    assert_eq!(r.run(0xf900_0003), Outcome::Continue); // str x3, [x0]
+    assert!(
+        !r.monitor.is_open(),
+        "local store to reserved granule must clear ExclusiveMonitor"
+    );
+    r.set(1, 0x9999_0000_1111_2222);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stlxr after local same-granule store must fail"
+    );
+    assert_eq!(r.memory.get(addr), 0x8000_4444_5555_6666);
+}

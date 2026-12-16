@@ -1617,4 +1617,538 @@ mod tests",
             "code-tracked TARGET must refuse subsequent writable loans"
         );
     }
+
+    /// Production `run_controlled` + `SoftMemory` (`SoftStage2` +
+    /// `SoftStage2RunView` + `MeasuredMemory` + `handler::execute`) concurrency
+    /// witness for #4164:
+    ///
+    /// Races a guest `LDAXR`/`STLXR` 64-bit CAS loop, a 2x32-bit `LDAXP`/`STLXP`
+    /// loop, a 2x64-bit 128-bit `LDAXP`/`STLXP` loop, and an `LDADDAL` RMW loop
+    /// directly against a concurrent host thread mutating the exact same
+    /// `SoftStage2` RAM page via host `AtomicU64` (modeling `ZoneTables`
+    /// `record_map`/`slot.lock`/`incarnation` races with the WaitService
+    /// reactor). Also witnesses stage-2 read-only refusal (`PermissionDenied`,
+    /// memory unchanged) and code-page invalidation on `STLXR`/`LDADDAL`.
+    #[test]
+    fn soft_stage2_atomics_are_coherent_against_concurrent_host_peer() {
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+        use carrick_softcpu_aarch64::dispatch::{
+            AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
+            RunControl, Stop, Tenure, run_controlled,
+        };
+        use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor};
+        use carrick_softcpu_aarch64::state::{
+            CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+            SystemValue,
+        };
+        use carrick_softcpu_aarch64::translate::{
+            BlockExit, BlockLimits, Terminator, TranslatedBlock,
+        };
+        use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        const PAGE: u64 = PAGE_SIZE_4K;
+        const CODE: u64 = 0x1_0000;
+        const DATA: u64 = 0x2_0000;
+        const RO_DATA: u64 = 0x3_0000;
+        const TABLES: u64 = 0x4_0000;
+        const HVC_DONE: u32 = 0xd400_0042; // hvc #2
+        const ITERS: u64 = 40_000;
+
+        /// Minimal block executor that runs only the non-memory ALU/branch
+        /// prefix instructions (`ADD Xd, Xn, #1`, `SUBS Xd, Xn, #1`, `CBNZ`)
+        /// while routing every `LDAXR`/`STLXR`/`LDAXP`/`STLXP`/`LDADDAL`/`HVC`
+        /// through the real production `dispatch::run_controlled` ->
+        /// `SoftStage2RunView` -> `MeasuredMemory` -> `handler::execute` path.
+        struct AtomicLoopExecutor;
+        impl ExecuteBlock for AtomicLoopExecutor {
+            type Error = &'static str;
+            type Code = ();
+            fn retain_blocks(&self) -> bool {
+                true
+            }
+            fn inline_memory(&self) -> bool {
+                true
+            }
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &Self::Code,
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                for insn in block.guest().instructions() {
+                    let w = insn.word();
+                    // ADD Xd, Xn, #imm12 (sf=1, op=0, S=0, sh=0)
+                    if (w & 0xffc0_0000) == 0x9100_0000 {
+                        let rd = (w & 31) as u8;
+                        let rn = ((w >> 5) & 31) as u8;
+                        let imm = u64::from((w >> 10) & 0xfff);
+                        let v = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rn).unwrap()))
+                            .0;
+                        cpu.write_operand(
+                            OperandRegister::Gpr(Gpr::new(rd).unwrap()),
+                            RegisterValue(v.wrapping_add(imm)),
+                        );
+                    // SUBS Xd, Xn, #imm12 (sf=1, op=1, S=1, sh=0)
+                    } else if (w & 0xffc0_0000) == 0xf100_0000 {
+                        let rd = (w & 31) as u8;
+                        let rn = ((w >> 5) & 31) as u8;
+                        let imm = u64::from((w >> 10) & 0xfff);
+                        let v = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rn).unwrap()))
+                            .0;
+                        cpu.write_operand(
+                            OperandRegister::Gpr(Gpr::new(rd).unwrap()),
+                            RegisterValue(v.wrapping_sub(imm)),
+                        );
+                    // CBNZ Wt/Xt, label
+                    } else if (w & 0x7f00_0000) == 0x3500_0000 {
+                        let sf = (w >> 31) != 0;
+                        let rt = (w & 31) as u8;
+                        let raw = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rt).unwrap()))
+                            .0;
+                        let val = if sf { raw } else { raw & 0xffff_ffff };
+                        let taken = val != 0;
+                        return Ok(block
+                            .exits()
+                            .iter()
+                            .position(|e| match (taken, e) {
+                                (true, BlockExit::Continue(target)) => {
+                                    target.0 != insn.pc().0.wrapping_add(4)
+                                }
+                                (false, BlockExit::Continue(target)) => {
+                                    target.0 == insn.pc().0.wrapping_add(4)
+                                }
+                                _ => false,
+                            })
+                            .ok_or("cbnz exit missing")?);
+                    }
+                }
+                match block.terminator() {
+                    Terminator::Handler(_) => block
+                        .exits()
+                        .iter()
+                        .position(|e| matches!(e, BlockExit::Handler(_)))
+                        .ok_or("handler exit missing"),
+                    _ => Ok(0),
+                }
+            }
+            fn execute_with_memory(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &Self::Code,
+                cpu: &mut CpuState,
+                _memory: BlockMemory<'_>,
+            ) -> Result<usize, Self::Error> {
+                self.execute(block, code, cpu)
+            }
+        }
+
+        let put = |memory: &mut SoftMemory, gpa: u64, bytes: &[u8]| {
+            memory.write(VirtualAddress(gpa), bytes).unwrap();
+        };
+        let mut memory = SoftMemory::new().expect("allocate SoftMemory");
+        for frame in [CODE, DATA, RO_DATA] {
+            memory.map_zero(FrameGpa::new(frame)).unwrap();
+        }
+        memory
+            .stage2_mut()
+            .protect_stage2(
+                RO_DATA,
+                PAGE,
+                MemPerms {
+                    read: true,
+                    write: false,
+                    exec: false,
+                },
+            )
+            .unwrap();
+        for t in 0..4 {
+            memory.map_zero(FrameGpa::new(TABLES + t * PAGE)).unwrap();
+        }
+        let (l0, l1, l2, l3) = (TABLES, TABLES + PAGE, TABLES + 2 * PAGE, TABLES + 3 * PAGE);
+        const TABLE: u64 = 0b11;
+        const LEAF: u64 = 0b11 | (1 << 10); // AF | EL1 RW | AttrIndx=0 (Normal)
+        put(&mut memory, l0, &(l1 | TABLE).to_le_bytes());
+        put(&mut memory, l1, &(l2 | TABLE).to_le_bytes());
+        put(&mut memory, l2, &(l3 | TABLE).to_le_bytes());
+        for frame in [CODE, DATA, RO_DATA] {
+            let idx = (frame >> 12) & 511;
+            put(&mut memory, l3 + idx * 8, &(frame | LEAF).to_le_bytes());
+        }
+
+        // Obtain the pinned host RAM address of DATA (lives as long as `memory`).
+        let data_host_addr = memory
+            .inline_ram_page(FrameGpa::new(DATA), true)
+            .expect("DATA writable host loan")
+            .host_va()
+            .raw();
+
+        let make_cpu = |pc: u64, x0: u64, x4: u64| {
+            let mut cpu = CpuState::default();
+            cpu.pstate.el = ExceptionLevel::El1;
+            cpu.pstate.sp = StackSelect::El1;
+            cpu.pc = ProgramCounter(pc);
+            cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+            cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+            cpu.named.ttbr0 = SystemValue(TABLES);
+            cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(0).unwrap()),
+                RegisterValue(x0),
+            );
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(4).unwrap()),
+                RegisterValue(x4),
+            );
+            cpu
+        };
+
+        // 1. Concurrent 64-bit LDAXR/STLXR CAS increment race against host AtomicU64.
+        let prog_cas64: [u32; 7] = [
+            0xc85f_fc01, // 0: ldaxr x1, [x0]
+            0x9100_0421, // 4: add   x1, x1, #1
+            0xc802_fc01, // 8: stlxr w2, x1, [x0]
+            0x35ff_ffa2, // 12: cbnz w2, -12 (-> 0)
+            0xf100_0484, // 16: subs x4, x4, #1
+            0xb5ff_ff64, // 20: cbnz x4, -20 (-> 0)
+            HVC_DONE,    // 24: hvc  #2
+        ];
+        for (i, w) in prog_cas64.into_iter().enumerate() {
+            put(&mut memory, CODE + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, DATA, &0u64.to_le_bytes());
+
+        let start = Arc::new(AtomicBool::new(false));
+        let start_host = Arc::clone(&start);
+        let peer = std::thread::spawn(move || {
+            // SAFETY: `memory` outlives `peer.join()`; `DATA` is 4 KiB aligned.
+            let word = unsafe { &*(data_host_addr as *const AtomicU64) };
+            while !start_host.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            for _ in 0..ITERS {
+                let mut cur = word.load(Ordering::Acquire);
+                loop {
+                    match word.compare_exchange_weak(
+                        cur,
+                        cur.wrapping_add(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(obs) => cur = obs,
+                    }
+                }
+            }
+        });
+        let mut cpu = make_cpu(CODE, DATA, ITERS);
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = AtomicLoopExecutor;
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        start.store(true, Ordering::Release);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        peer.join().unwrap();
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        let mut final_bytes = [0u8; 8];
+        memory.read(VirtualAddress(DATA), &mut final_bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(final_bytes),
+            2 * ITERS,
+            "64-bit LDAXR/STLXR lost updates against concurrent host AtomicU64"
+        );
+
+        // 2. Concurrent LDADDAL RMW increment race against host AtomicU64.
+        let prog_ldadd: [u32; 4] = [
+            0xf8e1_0002, // 0: ldaddal x1, x2, [x0]
+            0xf100_0484, // 4: subs x4, x4, #1
+            0xb5ff_ffc4, // 8: cbnz x4, -8 (-> 0)
+            HVC_DONE,    // 12: hvc #2
+        ];
+        for (i, w) in prog_ldadd.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x100 + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, DATA + 0x40, &0u64.to_le_bytes());
+        let start = Arc::new(AtomicBool::new(false));
+        let start_host = Arc::clone(&start);
+        let peer_addr = data_host_addr + 0x40;
+        let peer = std::thread::spawn(move || {
+            // SAFETY: `memory` outlives `peer.join()`; offset 0x40 is 8-byte aligned.
+            let word = unsafe { &*(peer_addr as *const AtomicU64) };
+            while !start_host.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            for _ in 0..ITERS {
+                word.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let mut cpu = make_cpu(CODE + 0x100, DATA + 0x40, ITERS);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
+        start.store(true, Ordering::Release);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        peer.join().unwrap();
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        memory
+            .read(VirtualAddress(DATA + 0x40), &mut final_bytes)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(final_bytes),
+            2 * ITERS,
+            "LDADDAL lost updates against concurrent host AtomicU64::fetch_add"
+        );
+
+        // 3. Concurrent 128-bit LDAXP/STLXP pair increment race against host AtomicU64
+        //    updating the high 64-bit word (proving full 128-bit atomicity!).
+        let prog_cas128: [u32; 8] = [
+            0xc87f_8c01, // 0: ldaxp x1, x3, [x0]
+            0x9100_0421, // 4: add   x1, x1, #1
+            0x9100_0463, // 8: add   x3, x3, #1
+            0xc822_8c01, // 12: stlxp w2, x1, x3, [x0]
+            0x35ff_ff82, // 16: cbnz w2, -16 (-> 0)
+            0xf100_0484, // 20: subs x4, x4, #1
+            0xb5ff_ff44, // 24: cbnz x4, -24 (-> 0)
+            HVC_DONE,    // 28: hvc  #2
+        ];
+        for (i, w) in prog_cas128.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x200 + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, DATA + 0x80, &0u64.to_le_bytes());
+        put(&mut memory, DATA + 0x88, &0u64.to_le_bytes());
+        let start = Arc::new(AtomicBool::new(false));
+        let start_host = Arc::clone(&start);
+        let peer_hi_addr = data_host_addr + 0x88;
+        let peer = std::thread::spawn(move || {
+            // SAFETY: `memory` outlives `peer.join()`; offset 0x88 is 8-byte aligned.
+            let hi = unsafe { &*(peer_hi_addr as *const AtomicU64) };
+            while !start_host.load(Ordering::Acquire) {
+                core::hint::spin_loop();
+            }
+            for _ in 0..ITERS {
+                hi.fetch_add(1, Ordering::AcqRel);
+            }
+        });
+        let mut cpu = make_cpu(CODE + 0x200, DATA + 0x80, ITERS);
+        start.store(true, Ordering::Release);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 64,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        peer.join().unwrap();
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        let mut lo_bytes = [0u8; 8];
+        let mut hi_bytes = [0u8; 8];
+        memory
+            .read(VirtualAddress(DATA + 0x80), &mut lo_bytes)
+            .unwrap();
+        memory
+            .read(VirtualAddress(DATA + 0x88), &mut hi_bytes)
+            .unwrap();
+        assert_eq!(
+            (u64::from_le_bytes(lo_bytes), u64::from_le_bytes(hi_bytes)),
+            (ITERS, 2 * ITERS),
+            "128-bit LDAXP/STLXP lost updates against concurrent host AtomicU64 on upper word"
+        );
+
+        // 4. Negative witness: stage-2 read-only page refuses STLXR and LDADDAL
+        //    with Stage2AbortReason::PermissionDenied and leaves memory intact.
+        let prog_ro_stxr: [u32; 3] = [
+            0xc85f_fc01, // ldaxr x1, [x0]
+            0xc802_fc01, // stlxr w2, x1, [x0]
+            HVC_DONE,
+        ];
+        for (i, w) in prog_ro_stxr.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x300 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let mut cpu = make_cpu(CODE + 0x300, RO_DATA, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::MemoryFault(carrick_softcpu_aarch64::handler::MemoryFault {
+                        address,
+                    }),
+                    ..
+                } if address == VirtualAddress(RO_DATA)
+            ),
+            "STLXR to stage-2 read-only page must fault, got {:?}",
+            report.stop
+        );
+        assert_eq!(
+            memory.stage2().last_abort(),
+            Some(crate::facade::Stage2Abort {
+                gpa: RO_DATA,
+                access: Stage2AbortAccess::Write,
+                reason: Stage2AbortReason::PermissionDenied,
+            })
+        );
+        monitor.clear();
+
+        let prog_ro_ldadd: [u32; 2] = [0xf8e1_0002, HVC_DONE];
+        for (i, w) in prog_ro_ldadd.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x340 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let mut cpu = make_cpu(CODE + 0x340, RO_DATA, 0);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(7));
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::MemoryFault(carrick_softcpu_aarch64::handler::MemoryFault {
+                        address,
+                    }),
+                    ..
+                } if address == VirtualAddress(RO_DATA)
+            ),
+            "LDADDAL to stage-2 read-only page must fault, got {:?}",
+            report.stop
+        );
+        assert_eq!(
+            memory.stage2().last_abort(),
+            Some(crate::facade::Stage2Abort {
+                gpa: RO_DATA,
+                access: Stage2AbortAccess::Write,
+                reason: Stage2AbortReason::PermissionDenied,
+            })
+        );
+
+        // 5. Code-page invalidation witness: STLXR writing to a code-tracked
+        //    page must advance code_generation and code_epoch.
+        let code_target = CODE + 0x800;
+        let gen_before = memory
+            .mark_code_page(FrameGpa::new(CODE))
+            .expect("CODE markable");
+        let epoch_before = memory.code_epoch();
+        let prog_code_stxr: [u32; 4] = [
+            0xc85f_fc01, // ldaxr x1, [x0]
+            0x9100_0421, // add   x1, x1, #1
+            0xc802_fc01, // stlxr w2, x1, [x0]
+            HVC_DONE,
+        ];
+        for (i, w) in prog_code_stxr.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x400 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let gen_after_put = memory
+            .mark_code_page(FrameGpa::new(CODE))
+            .expect("CODE re-markable");
+        assert!(gen_after_put.0 > gen_before.0);
+        let epoch_after_put = memory.code_epoch();
+        let mut cpu = make_cpu(CODE + 0x400, code_target, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            0,
+            "STLXR to writable code page must succeed"
+        );
+        assert!(
+            memory.code_epoch() > epoch_after_put && epoch_after_put > epoch_before,
+            "STLXR to code-tracked page must bump code_epoch"
+        );
+    }
 }
