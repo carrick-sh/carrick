@@ -1033,15 +1033,8 @@ impl SyscallDispatcher {
         waiter: Option<carrick_el1_abi::RecordRef>,
     ) -> Served {
         if let Some(stdio) = resource.downcast_ref::<ImplicitHostStdio>() {
-            return self.serve_native_stdio(
-                owner,
-                header,
-                stdio.fd.0,
-                nonblock,
-                input,
-                capacity,
-                waiter,
-            );
+            return self
+                .serve_native_stdio(owner, header, stdio.fd.0, nonblock, input, capacity, waiter);
         }
         if let Some(file) = resource.downcast_ref::<NativeOpenFile>() {
             return self.serve_native_open_file(header, &file.description, input, capacity);
@@ -1081,17 +1074,9 @@ impl SyscallDispatcher {
                 | HostFileOp::Fstat
                 | HostFileOp::Statx => match file.retain_io() {
                     Some(lease) => match duplicated_stdio_stream(lease.description()) {
-                        Some(stream) if header.op == HostFileOp::Write => {
-                            self.serve_native_stdio(
-                                owner,
-                                header,
-                                stream,
-                                nonblock,
-                                input,
-                                capacity,
-                                waiter,
-                            )
-                        }
+                        Some(stream) if header.op == HostFileOp::Write => self.serve_native_stdio(
+                            owner, header, stream, nonblock, input, capacity, waiter,
+                        ),
                         _ => self.serve_native_open_file(
                             header,
                             lease.description(),
@@ -1231,8 +1216,8 @@ impl SyscallDispatcher {
         };
         // SAFETY: `host_fd` is a valid live host descriptor; duplicate it so
         // the reactor owns its own lifetime.
-        let Ok(dup) = (unsafe { std::os::fd::BorrowedFd::borrow_raw(host_fd.raw()) })
-            .try_clone_to_owned()
+        let Ok(dup) =
+            (unsafe { std::os::fd::BorrowedFd::borrow_raw(host_fd.raw()) }).try_clone_to_owned()
         else {
             return Served::Refused;
         };
@@ -9757,7 +9742,7 @@ mod tests {
         let host_sibling = kernel
             .clone_thread(
                 &root,
-                thread_plan.clone(),
+                thread_plan,
                 carrick_hal::ThreadId::synthetic_for_tests(41_181),
                 None,
             )
@@ -9770,7 +9755,8 @@ mod tests {
         page.admit_ring_stock();
         // Record one live ring birth on the lifecycle page so the host leader's
         // raw exit retires only the leader thread and keeps the task live.
-        page.thread_born().expect("ring birth must increment live count");
+        page.thread_born()
+            .expect("ring birth must increment live count");
         assert_eq!(page.live(), 2, "leader + ring birth are live");
 
         // Leader retires via non-last raw exit; task remains live for the ring member.
@@ -9795,9 +9781,11 @@ mod tests {
         let mut wrong_leader = record(fixture.table, HostFileOp::Write, 1, [0; 4], b"X\n", 0);
         assert!(
             matches!(
-                fixture
-                    .dispatcher
-                    .serve_host_root_file(&stale_sibling_resources, &mut wrong_leader, None),
+                fixture.dispatcher.serve_host_root_file(
+                    &stale_sibling_resources,
+                    &mut wrong_leader,
+                    None
+                ),
                 Err(NativeHostFileRefusal)
             ),
             "a non-leader retired thread key must not reuse dead_leader resources"
@@ -9817,7 +9805,13 @@ mod tests {
             )
             .unwrap();
         let other_resources = super::super::resources::HostRootResources::capture(&other_root);
-        assert!(!other_root.thread().control_lease().lifecycle().ring_stocked());
+        assert!(
+            !other_root
+                .thread()
+                .control_lease()
+                .lifecycle()
+                .ring_stocked()
+        );
         other_kernel.exit_thread(&other_root, None).unwrap();
         assert!(
             other_resources.snapshot().is_err(),
@@ -9864,7 +9858,8 @@ mod tests {
         {
             fn zone(
                 &self,
-            ) -> &carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords> {
+            ) -> &carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>
+            {
                 self.zone
             }
             fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
@@ -9920,8 +9915,12 @@ mod tests {
 
         let mut fds = [0i32; 2];
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-        let (pipe_read, pipe_write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        fixture.dispatcher.fs_view().set_stdin_host_fd_for_test(pipe_read);
+        let (pipe_read, pipe_write) =
+            unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        fixture
+            .dispatcher
+            .fs_view()
+            .set_stdin_host_fd_for_test(pipe_read);
 
         // Negative: empty blocking read with no authenticated waiter refuses
         // rather than blocking a carrier thread.
@@ -9958,7 +9957,10 @@ mod tests {
             index,
             generation,
         });
-        fixture.owner.set_host_nonblock(table, fd::Fd(0), true).unwrap();
+        fixture
+            .owner
+            .set_host_nonblock(table, fd::Fd(0), true)
+            .unwrap();
         let mut nonblock_rec = record(fixture.table, HostFileOp::Read, 0, [0; 4], &[], 16);
         let nonblock_served = fixture
             .dispatcher
@@ -9971,7 +9973,10 @@ mod tests {
             host_file::reply(&nonblock_rec).unwrap().result,
             carrick_abi::LINUX_EAGAIN.guest_retval()
         );
-        fixture.owner.set_host_nonblock(table, fd::Fd(0), false).unwrap();
+        fixture
+            .owner
+            .set_host_nonblock(table, fd::Fd(0), false)
+            .unwrap();
 
         // Re-arm blocking wait, then write one byte to the pipe and observe the
         // reactor notifying the member's host-readiness queue.
