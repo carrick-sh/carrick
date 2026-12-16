@@ -7033,7 +7033,7 @@ fn pre_exit_executor_failure_publishes_an_error_instead_of_thread_done() {
 }
 
 /// The vfork child's clean `exit(0)`, which releases its parent.
-fn exit_vfork_child_cleanly(kernel: &Arc<Kernel>, child: &KernelContext) {
+pub(in crate::vcpu_loop) fn exit_vfork_child_cleanly(kernel: &Arc<Kernel>, child: &KernelContext) {
     kernel
         .exit_task(
             child.task().key().id,

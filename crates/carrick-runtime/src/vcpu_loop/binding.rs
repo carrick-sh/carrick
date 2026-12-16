@@ -14201,14 +14201,7 @@ mod tests {
             .settle_blocked_continuation(running, continuation, enrolled)
             .unwrap();
         assert!(scheduler.try_take(&registration).unwrap().is_none());
-        parent
-            .kernel()
-            .exit_task(
-                child.task().key().id,
-                carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
-                None,
-            )
-            .unwrap();
+        executor::tests::exit_vfork_child_cleanly(parent.kernel(), &child);
         let mut running = scheduler
             .try_take(&registration)
             .unwrap()
