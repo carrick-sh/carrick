@@ -376,6 +376,11 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
             ))),
         }
     }
+
+    fn has_in_flight_event(&self) -> Result<bool, TrapError> {
+        let ctx = self.runner.machine().context();
+        Ok(ctx.pending_exception.is_some() || ctx.interrupt_shadow)
+    }
 }
 
 impl SoftCpuBackend {

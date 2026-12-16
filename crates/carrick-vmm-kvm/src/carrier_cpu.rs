@@ -150,6 +150,10 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
             ))),
         }
     }
+
+    fn has_in_flight_event(&self) -> Result<bool, TrapError> {
+        crate::cpl0_boot::kvm_vcpu_has_in_flight_event(&self.vcpu)
+    }
 }
 
 impl KvmCpuBackend {
@@ -251,5 +255,253 @@ impl KvmCarrierCpu {
             child_bindings,
             Some(maintenance_root),
         )
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod in_flight_event_tests {
+    use super::*;
+    use carrick_hal::guest_arch_binding::{GuestArchBinding, core_arch::*};
+    use carrick_hal::threaded::{X86_TASK_RESUME_MAGIC, X86_TASK_RESUME_PAYLOAD_LEN};
+    use carrick_x86::arch_context::X86ArchContext;
+    use std::num::NonZeroU64;
+    use std::sync::{Arc, Mutex};
+
+    struct SharedKvmBackend {
+        inner: Arc<Mutex<KvmCpuBackend>>,
+        arm: carrick_hal::ArmCell,
+    }
+
+    impl carrick_hal::CarrierCpu for SharedKvmBackend {
+        type Image = X86VcpuSnapshot;
+        type Reg = X86Reg;
+        type SysReg = X86SysReg;
+        type Kick = crate::KvmKickHandle;
+        type Watchdog = crate::cpl0_boot::Watchdog;
+        type Exit = VcpuExit;
+
+        fn for_current_thread_kick() -> Self::Kick {
+            KvmCpuBackend::for_current_thread_kick()
+        }
+        fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
+            self.inner.lock().expect("kvm backend").read_image()
+        }
+        fn write_image(&mut self, image: &X86VcpuSnapshot) -> Result<(), TrapError> {
+            self.inner.lock().expect("kvm backend").write_image(image)
+        }
+        fn arm_cell(&self) -> &carrick_hal::ArmCell {
+            &self.arm
+        }
+        fn run(
+            &mut self,
+            entry: carrick_hal::ArmedEntry<'_, Self::Kick>,
+        ) -> Result<VcpuExit, TrapError> {
+            self.inner.lock().expect("kvm backend").run(entry)
+        }
+        fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+            self.inner
+                .lock()
+                .expect("kvm backend")
+                .complete_pending_io()
+        }
+        fn arm_run_kick(
+            &mut self,
+            kick: &Self::Kick,
+            custody: carrick_hal::KickCustody,
+        ) -> Result<(), TrapError> {
+            self.inner
+                .lock()
+                .expect("kvm backend")
+                .arm_run_kick(kick, custody)
+        }
+        fn disarm_run_kick(kick: &Self::Kick, custody: carrick_hal::KickCustody) {
+            KvmCpuBackend::disarm_run_kick(kick, custody)
+        }
+        fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+            self.inner.lock().expect("kvm backend").physical_slot()
+        }
+        fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
+            self.inner.lock().expect("kvm backend").get_reg(reg)
+        }
+        fn read_sys_reg(&self, reg: X86SysReg) -> Result<u64, TrapError> {
+            self.inner.lock().expect("kvm backend").read_sys_reg(reg)
+        }
+        fn write_sys_reg(&mut self, reg: X86SysReg, value: u64) -> Result<(), TrapError> {
+            self.inner
+                .lock()
+                .expect("kvm backend")
+                .write_sys_reg(reg, value)
+        }
+        fn has_in_flight_event(&self) -> Result<bool, TrapError> {
+            self.inner
+                .lock()
+                .expect("kvm backend")
+                .has_in_flight_event()
+        }
+    }
+
+    fn user_context(mut image: X86VcpuSnapshot) -> X86ArchContext {
+        let nz = |n| NonZeroU64::new(n).expect("nonzero");
+        let root = RootGpa::page_aligned(FrameGpa::new(0x2000)).expect("aligned root");
+        let binding = GuestArchBinding::x86(
+            TaskIdentity {
+                carrier: CarrierGeneration::new(nz(1)),
+                task: TaskSerial::new(nz(2)),
+                execution: ExecutionGeneration::new(nz(12)),
+            },
+            AddressContext {
+                root,
+                mm: MmGeneration::new(nz(22)),
+                generation: ContextGeneration::new(nz(32)),
+            },
+        );
+        image.gprs = [0x11; 16];
+        image.rsp = 0x00ff_fffe_fd00;
+        image.gprs[7] = image.rsp;
+        image.rip = 0x40_17ba;
+        image.cr3 = root.address().raw();
+        image.fs_base = 0x7000_0000;
+        image.gs_base = 0;
+        let xs = image.xsave.as_mut().expect("xsave");
+        xs[512..520].copy_from_slice(&7u64.to_le_bytes());
+        let mut resume = [0; X86_TASK_RESUME_PAYLOAD_LEN];
+        for (slot, word) in [
+            15,
+            image.rip,
+            39,
+            172,
+            0x2_0000,
+            0x202,
+            0,
+            X86_TASK_RESUME_MAGIC,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            resume[slot * 8..slot * 8 + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        X86ArchContext::capture(binding, &image, resume).expect("capture user context")
+    }
+
+    #[test]
+    fn kvm_save_and_detach_refuses_in_flight_page_fault_and_preserves_cr2() {
+        let mut vm = crate::KvmVm::create_empty().expect("create kvm vm");
+        let mut vcpu = vm.add_vcpu().expect("add vcpu");
+        let layout = crate::cpl0_boot::LAYOUT;
+        carrick_x86::program_longmode_entry(&mut vcpu, layout, 0x1000, 0x2000).expect("long mode");
+        let backend = Arc::new(Mutex::new(KvmCpuBackend {
+            vcpu,
+            _vm: vm,
+            layout,
+            production_run: None,
+            production_static: None,
+            arm: carrick_hal::ArmCell::new(),
+        }));
+        let mut cpu = CarrierCpu::new(claim_carrier_cpu_io(SharedKvmBackend {
+            inner: Arc::clone(&backend),
+            arm: carrick_hal::ArmCell::new(),
+        }))
+        .expect("create carrier cpu");
+        let ctx = user_context(cpu.neutral_image().clone());
+        let task = ctx.binding().task();
+        cpu.load(ctx.clone()).expect("load user context");
+
+        // Reproduce the exact KVM stop captured on #4142 vfork_500: Ring-3
+        // COW write #PF (vector 14, error_code = 7) injected with CR2 = 0x403040.
+        const COW_CR2: u64 = 0x40_3040;
+        let mut events = {
+            let guard = backend.lock().expect("backend");
+            let fd = guard.vcpu.fd();
+            let mut sregs = fd.get_sregs().expect("get_sregs");
+            sregs.cr2 = COW_CR2;
+            fd.set_sregs(&sregs).expect("set_sregs cr2");
+
+            let mut events = fd.get_vcpu_events().expect("get_vcpu_events");
+            events.exception.injected = 1;
+            events.exception.nr = 14;
+            events.exception.has_error_code = 1;
+            events.exception.error_code = 0x7;
+            fd.set_vcpu_events(&events).expect("inject #PF vcpu event");
+            events
+        };
+
+        let refusal = cpu.save_and_detach(task);
+        assert!(
+            refusal.is_err(),
+            "save_and_detach must refuse a vCPU with an injected #PF instead of zeroing CR2: {refusal:?}"
+        );
+        assert_eq!(
+            cpu.loaded_binding(),
+            Some(ctx.binding()),
+            "refused detach must leave loaded custody intact"
+        );
+        {
+            let guard = backend.lock().expect("backend");
+            let fd = guard.vcpu.fd();
+            assert_eq!(
+                fd.get_sregs().expect("get_sregs after refusal").cr2,
+                COW_CR2,
+                "refused detach must not wipe CR2"
+            );
+            let after = fd.get_vcpu_events().expect("get_vcpu_events after refusal");
+            assert_eq!(after.exception.injected, 1);
+            assert_eq!(after.exception.nr, 14);
+            assert_eq!(after.exception.error_code, 0x7);
+
+            // Also refuse injected interrupt, injected NMI, and interrupt shadow.
+            events.exception.injected = 0;
+            events.exception.has_error_code = 0;
+            events.exception.error_code = 0;
+            events.interrupt.injected = 1;
+            events.interrupt.nr = carrick_x86::interrupts::RESCHED_VECTOR;
+            fd.set_vcpu_events(&events).expect("inject interrupt event");
+        }
+        assert!(
+            cpu.save_and_detach(task).is_err(),
+            "save_and_detach must refuse an injected interrupt"
+        );
+
+        {
+            let guard = backend.lock().expect("backend");
+            let fd = guard.vcpu.fd();
+            events.interrupt.injected = 0;
+            events.nmi.injected = 1;
+            events.flags |= kvm_bindings::KVM_VCPUEVENT_VALID_NMI_PENDING;
+            fd.set_vcpu_events(&events).expect("inject nmi event");
+        }
+        assert!(
+            cpu.save_and_detach(task).is_err(),
+            "save_and_detach must refuse an injected NMI"
+        );
+
+        {
+            let guard = backend.lock().expect("backend");
+            let fd = guard.vcpu.fd();
+            events.nmi.injected = 0;
+            events.interrupt.shadow = kvm_bindings::KVM_X86_SHADOW_INT_MOV_SS as u8;
+            events.flags |= kvm_bindings::KVM_VCPUEVENT_VALID_SHADOW;
+            fd.set_vcpu_events(&events).expect("inject mov-ss shadow");
+        }
+        assert!(
+            cpu.save_and_detach(task).is_err(),
+            "save_and_detach must refuse an active interrupt shadow"
+        );
+
+        // Clearing every in-flight event restores saveability cleanly.
+        {
+            let guard = backend.lock().expect("backend");
+            events.interrupt.shadow = 0;
+            guard
+                .vcpu
+                .fd()
+                .set_vcpu_events(&events)
+                .expect("clear vcpu events");
+        }
+        let saved = cpu
+            .save_and_detach(task)
+            .expect("clean vCPU must save and detach");
+        assert_eq!(saved.state(), ctx.state());
+        cpu.audit_idle().expect("detached vCPU is idle");
     }
 }

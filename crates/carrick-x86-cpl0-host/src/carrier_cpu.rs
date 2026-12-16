@@ -270,6 +270,9 @@ impl<
     fn write_sys_reg(&mut self, reg: X86SysReg, value: u64) -> Result<(), TrapError> {
         self.0.write_sys_reg(reg, value)
     }
+    fn has_in_flight_event(&self) -> Result<bool, TrapError> {
+        self.0.has_in_flight_event()
+    }
 }
 
 /// Whose stopped CPU a physical doorbell is served on. The loaded and the
@@ -1229,6 +1232,14 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
                 ));
             }
         };
+        // Validate before mutating custody: detaching with an in-flight
+        // exception/interrupt/NMI or interrupt shadow would wipe CR2 on neutral
+        // reset or strand the event on this physical CPU (#2991).
+        if self.io.has_in_flight_event()? {
+            return Err(boundary_error(
+                "carrier detach refused with in-flight architectural event or interrupt shadow",
+            ));
+        }
         // Until the read/save/reset/audit transaction completes the CPU is
         // poisoned, even if a read or a checked snapshot fails before a write.
         self.custody = Custody::Poisoned;
@@ -3014,5 +3025,109 @@ pub(crate) mod tests {
                 assert!(cpu.save_and_detach(a.binding().task()).is_err());
             }
         }
+    }
+
+    #[test]
+    fn save_and_detach_refuses_in_flight_event_without_mutating_custody() {
+        use std::sync::atomic::AtomicBool;
+        struct InFlightIo {
+            arm: carrick_hal::ArmCell,
+            image: X86VcpuSnapshot,
+            in_flight: Arc<AtomicBool>,
+            writes: Arc<AtomicUsize>,
+        }
+        impl sealed::Sealed for InFlightIo {}
+        impl CarrierCpuIo for InFlightIo {}
+        impl carrick_hal::CarrierCpu for InFlightIo {
+            type Image = X86VcpuSnapshot;
+            type Reg = X86Reg;
+            type SysReg = X86SysReg;
+            type Watchdog = UnusedWatchdog;
+            type Exit = VcpuExit;
+            type Kick = NoopKick;
+            fn for_current_thread_kick() -> Self::Kick {
+                NoopKick
+            }
+            fn read_image(&self) -> Result<X86VcpuSnapshot, TrapError> {
+                Ok(self.image.clone())
+            }
+            fn write_image(&mut self, image: &X86VcpuSnapshot) -> Result<(), TrapError> {
+                self.writes.fetch_add(1, Ordering::AcqRel);
+                self.image = image.clone();
+                Ok(())
+            }
+            fn arm_cell(&self) -> &carrick_hal::ArmCell {
+                &self.arm
+            }
+            fn run(
+                &mut self,
+                _: carrick_hal::ArmedEntry<'_, Self::Kick>,
+            ) -> Result<VcpuExit, TrapError> {
+                Err(boundary_error("unused"))
+            }
+            fn complete_pending_io(&mut self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn arm_run_kick(
+                &mut self,
+                _: &Self::Kick,
+                _: carrick_hal::KickCustody,
+            ) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn disarm_run_kick(_: &Self::Kick, _: carrick_hal::KickCustody) {}
+            fn physical_slot(&self) -> Option<carrick_guest_arch::CpuId> {
+                None
+            }
+            fn get_reg(&self, reg: X86Reg) -> Result<u64, TrapError> {
+                match reg {
+                    X86Reg::Cr3 => Ok(self.image.cr3),
+                    X86Reg::Rip => Ok(self.image.rip),
+                    X86Reg::Rsp => Ok(self.image.rsp),
+                    _ => Err(boundary_error("unused")),
+                }
+            }
+            fn read_sys_reg(&self, _: X86SysReg) -> Result<u64, TrapError> {
+                Err(boundary_error("unused"))
+            }
+            fn write_sys_reg(&mut self, _: X86SysReg, _: u64) -> Result<(), TrapError> {
+                Err(boundary_error("unused"))
+            }
+            fn has_in_flight_event(&self) -> Result<bool, TrapError> {
+                Ok(self.in_flight.load(Ordering::Acquire))
+            }
+        }
+
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let mut cpu = CarrierCpu::new(InFlightIo {
+            arm: carrick_hal::ArmCell::new(),
+            image: context(1).hardware_image(),
+            in_flight: Arc::clone(&in_flight),
+            writes: Arc::clone(&writes),
+        })
+        .unwrap();
+        let a = context(2);
+        cpu.load(a.clone()).unwrap();
+        let writes_after_load = writes.load(Ordering::Acquire);
+
+        in_flight.store(true, Ordering::Release);
+        let refusal = cpu.save_and_detach(a.binding().task());
+        assert!(refusal.is_err());
+        assert_eq!(
+            cpu.loaded_binding(),
+            Some(a.binding()),
+            "refusal must not poison or release loaded custody"
+        );
+        assert_eq!(
+            writes.load(Ordering::Acquire),
+            writes_after_load,
+            "refusal must not overwrite hardware image with neutral state"
+        );
+
+        in_flight.store(false, Ordering::Release);
+        let saved = cpu.save_and_detach(a.binding().task()).unwrap();
+        assert_eq!(saved.state(), a.state());
+        cpu.audit_idle().unwrap();
     }
 }

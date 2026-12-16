@@ -6182,6 +6182,10 @@ pub struct ProductionPhysicalCapture {
     ::core::cmp::PartialEq,
 )]
 pub(crate) enum StoppedCpl0Stack {
+    /// An architectural event (exception, interrupt, or NMI) is injected or
+    /// pending on the stopped vCPU, or an interrupt shadow (`STI`/`MOV SS`) is
+    /// active: transient, non-saveable regardless of CPL.
+    InFlightEvent,
     /// Ring 3 user space (`CS.RPL == 3`): reloadable save point.
     UserMode,
     /// Per-CPU TSS `RSP0` fault stack (`fault_active != 0` or `RSP` in
@@ -6214,6 +6218,7 @@ pub(crate) const fn classify_stopped_cpl0_stack(
     gs_base: u64,
     binding_self_address: u64,
     syscall_entry: Option<u64>,
+    in_flight_event: bool,
     fault_active: u64,
     fault_stack_base: u64,
     fault_stack_top: u64,
@@ -6229,6 +6234,9 @@ pub(crate) const fn classify_stopped_cpl0_stack(
     // in the high-half private stack so `rsp < USER_CANONICAL_LIMIT` is false.
     const SYSCALL_PROLOGUE_BYTES: u64 = 32;
 
+    if in_flight_event {
+        return StoppedCpl0Stack::InFlightEvent;
+    }
     if (cs & 3) == 3 {
         return StoppedCpl0Stack::UserMode;
     }
@@ -6271,7 +6279,7 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
     const PRIV_BASE: u64 = 0xffff_8000_0003_0000;
     const PRIV_END: u64 = 0xffff_8000_0003_8000;
 
-    let classify = |cs, rip, rsp, gs_base, fault_active| {
+    let classify_with_event = |cs, rip, rsp, gs_base, in_flight_event, fault_active| {
         classify_stopped_cpl0_stack(
             cs,
             rip,
@@ -6279,6 +6287,7 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
             gs_base,
             BINDING_GS,
             Some(SYSCALL_ENTRY),
+            in_flight_event,
             fault_active,
             FAULT_BASE,
             FAULT_TOP,
@@ -6288,8 +6297,22 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
             PRIV_END,
         )
     };
+    let classify = |cs, rip, rsp, gs_base, fault_active| {
+        classify_with_event(cs, rip, rsp, gs_base, false, fault_active)
+    };
 
-    // Ring 3 is always a save point regardless of RSP or user GS_BASE.
+    // An in-flight architectural event or interrupt shadow is never saveable,
+    // whether stopped at Ring 3 or on the Ring 0 private stack.
+    assert_eq!(
+        classify_with_event(USER_CS, 0x40_17ba, 0x7fff_ffff_f000, USER_GS, true, 0),
+        StoppedCpl0Stack::InFlightEvent
+    );
+    assert_eq!(
+        classify_with_event(KERNEL_CS, KERNEL_RIP, PRIV_END - 0x40, BINDING_GS, true, 0),
+        StoppedCpl0Stack::InFlightEvent
+    );
+
+    // Ring 3 with no in-flight event is a save point regardless of RSP or user GS_BASE.
     assert_eq!(
         classify(USER_CS, 0x40_1000, 0x7fff_ffff_f000, USER_GS, 0),
         StoppedCpl0Stack::UserMode
@@ -6923,6 +6946,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         let rip = io.get_reg(X86Reg::Rip)?;
         let rsp = io.get_reg(X86Reg::Rsp)?;
         let gs_base = io.read_sys_reg(X86SysReg::GsBase)?;
+        let in_flight_event = io.has_in_flight_event()?;
         let binding = custody.binding(slot);
         let fault_active = binding.fault_active.load(Ordering::Acquire);
         let index = u64::from(slot.raw());
@@ -6947,6 +6971,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             gs_base,
             binding.self_address,
             custody.syscall_entry.map(|va| va.raw()),
+            in_flight_event,
             fault_active,
             fault_base,
             fault_top,
@@ -7003,6 +7028,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             StoppedCpl0Stack::UserMode | StoppedCpl0Stack::PrivateStack => {
                 Ok(LeaderSavePoint::Saveable)
             }
+            StoppedCpl0Stack::InFlightEvent => Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::InFlightEvent,
+            )),
             StoppedCpl0Stack::FaultStack => Ok(LeaderSavePoint::DeferredTransient(
                 TransientSaveReason::FaultStack,
             )),
@@ -7077,7 +7105,8 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             match stack {
                 StoppedCpl0Stack::UserMode => return Ok(None),
                 StoppedCpl0Stack::PrivateStack => {}
-                StoppedCpl0Stack::FaultStack
+                StoppedCpl0Stack::InFlightEvent
+                | StoppedCpl0Stack::FaultStack
                 | StoppedCpl0Stack::IstStack
                 | StoppedCpl0Stack::SyscallPrologue
                 | StoppedCpl0Stack::OutsideKnownStacks => {

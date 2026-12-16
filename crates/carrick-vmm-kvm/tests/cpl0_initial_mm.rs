@@ -7990,6 +7990,123 @@ fn reschedule_owed_during_user_page_fault_defers_and_preempts_in_user_spin() {
     );
 }
 
+/// #2991 / #4142: a stopped KVM CPL0 leader with an in-flight architectural
+/// event (`KVM_GET_VCPU_EVENTS`: injected `RESCHED_VECTOR` or `KICK_VECTOR`)
+/// must classify as `LeaderSavePoint::DeferredTransient(InFlightEvent)`,
+/// refuse `save_kernel_stack` and `save_and_detach` without losing loaded
+/// custody, and become `Saveable` once `enrol_deferred_reschedule_kick` and a
+/// real guest entry settle the in-flight event. (Injected `#PF` with `CR2`
+/// preservation, NMI, and post-load `MOV SS` shadow are covered directly in
+/// `carrick_vmm_kvm::carrier_cpu::in_flight_event_tests`.)
+#[test]
+fn leader_save_point_defers_and_refuses_detach_on_kvm_in_flight_event_and_shadow() {
+    use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
+    use carrick_x86::interrupts::{KICK_VECTOR, RESCHED_VECTOR};
+
+    for vector in [RESCHED_VECTOR, KICK_VECTOR] {
+        let elf = tiny_elf();
+        let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+        let image = prepare_x86_elf(&program).expect("static ELF");
+        let extent =
+            Cpl0Carrier::initial_extent_bytes_for(&image, &[], &[]).expect("initial grant extent");
+        let mut carrier = Cpl0Carrier::boot_production(physical_inventory(), extent, None)
+            .expect("production KVM boot");
+        carrier
+            .bind_initial_task_identity(InitialTaskBinding {
+                mm: carrick_guest_arch::MmGeneration::new(
+                    std::num::NonZeroU64::new(911).expect("issued fixture MM"),
+                ),
+                task: carrick_sched_core::process::TaskKey {
+                    id: carrick_core::TaskId::from_registry_allocation(
+                        std::num::NonZeroI32::new(67).expect("fixture task id"),
+                    ),
+                    serial: carrick_sched_core::process::TaskSerial::from_registry_allocation(
+                        std::num::NonZeroU64::new(700).expect("fixture task serial"),
+                    ),
+                },
+                thread: carrick_sched_core::ThreadIdentity {
+                    tid: 67,
+                    serial: 701,
+                    mm: 0,
+                    file_table: 702,
+                    generation: 1,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 3,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                },
+                visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                    Some(67),
+                    Some(67),
+                )
+                .expect("root namespace identity"),
+            })
+            .expect("bind issued root");
+        carrier
+            .load_guest_mm(&image, &[], &[], InitialReservationLimits::UNLIMITED)
+            .expect("shared MM owner");
+        carrier
+            .fixture_stop_delivering_interrupt(0, vector)
+            .expect("arm injected interrupt on slot 0");
+        let workers = carrier.into_worker_parts(8).expect("worker handoff");
+        let (root, factory) = workers.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+        let task = root.binding().task();
+        let mut lease = factory.claim(0).expect("claim slot 0");
+        lease
+            .cpu_mut()
+            .load(root.clone())
+            .expect("load root on slot 0");
+
+        assert_eq!(
+            lease.leader_save_point(task).expect("classify save point"),
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::InFlightEvent),
+            "vector={vector:#x}: in-flight KVM event must defer save point"
+        );
+        assert!(
+            lease.save_kernel_stack(task).is_err(),
+            "vector={vector:#x}: save_kernel_stack must refuse in-flight event"
+        );
+        assert!(
+            lease.cpu_mut().save_and_detach(task).is_err(),
+            "vector={vector:#x}: save_and_detach must refuse in-flight event"
+        );
+        assert_eq!(
+            lease.cpu().loaded_binding(),
+            Some(root.binding()),
+            "vector={vector:#x}: refused detach must keep loaded custody"
+        );
+
+        // Enrolling the deferred reschedule kick and entering KVM settles the
+        // in-flight event and exits cleanly at a saveable boundary.
+        lease
+            .enrol_deferred_reschedule_kick(task, TransientSaveReason::InFlightEvent)
+            .expect("enrol deferred reschedule kick");
+        let stopped = lease
+            .fixture_run_loaded(task)
+            .expect("re-enter KVM to settle in-flight event");
+        assert!(
+            !matches!(
+                stopped.exit,
+                carrick_vmm_kvm::carrier_cpu::CarrierRunExit::FaultException { .. }
+            ),
+            "vector={vector:#x}: settling in-flight event must not fault: {:?}",
+            stopped.exit
+        );
+        assert_eq!(
+            lease
+                .leader_save_point(task)
+                .expect("classify settled save point"),
+            LeaderSavePoint::Saveable,
+            "vector={vector:#x}: settled boundary must be saveable"
+        );
+        let _saved = lease
+            .cpu_mut()
+            .save_and_detach(task)
+            .expect("settled leader must save and detach");
+        lease.cpu_mut().audit_idle().expect("detached CPU is idle");
+    }
+}
+
 /// #2962, pre-review P0 3: a kick that stops the production carrier off the
 /// loaded task's root keeps loaded custody for the same loaded generation,
 /// returns `StoppedTaskExit { state: None, exit: CarrierRunExit::Kick }`, and
