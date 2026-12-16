@@ -2456,3 +2456,39 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
         started.elapsed()
     );
 }
+
+/// #4118 Bug (a): ARM root leader and a ring-born CLONE_FILES sibling share
+/// one host FileTable owner across 16 openat/fstat/read/close reuse rounds
+/// with zero -EBUSY and zero counted ENOSYS.
+#[test]
+fn soft_run_root_sibling_fd_reuse_has_no_ebusy_or_enosys() {
+    let record = assert_thread_fixture(
+        "a64_root_sibling_fd_reuse.c",
+        "root_sibling_fd_reuse",
+        b"R\n",
+        "ARM root and ring-born sibling fd reuse hit -EBUSY or -ENOSYS",
+    );
+    assert_eq!(
+        record["counted_enosys"].as_array().map(Vec::len),
+        Some(0),
+        "root/sibling file operations must have zero counted ENOSYS: {record}"
+    );
+}
+
+/// #4118 Bug (b): ring-born sibling calling exit_group(42) while the root
+/// leader is parked on a host-forwarded non-private FUTEX_WAIT (Enrolled host
+/// BlockedContinuation, zone_wait == None) retires cleanly without fatal
+/// `carrier wake event: MissingContinuation`.
+#[test]
+fn soft_run_closing_wakes_host_futex_leader_without_missing_continuation() {
+    let record = assert_thread_fixture(
+        "a64_closing_host_futex_exit_group.c",
+        "closing_host_futex_exit_group",
+        b"C\n",
+        "Closing wake_control on host-blocked FUTEX_WAIT leader failed with MissingContinuation",
+    );
+    assert!(
+        record["carrier_error"].is_null(),
+        "Closing wake_control must produce zero carrier_error: {record}"
+    );
+}
