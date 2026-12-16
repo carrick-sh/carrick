@@ -4054,4 +4054,163 @@ mod tests {
         settlement.settle(&unpublished);
         settlement.release(&unpublished);
     }
+
+    /// #4145 (run 49746072988): after fork + EL1 guest COW repoints a root
+    /// stack/data leaf in the live stage-1 table (`new_ipa != va`), host
+    /// `GuestMemory::read_bytes` / `write_bytes` (e.g. a forwarded `write(1, buf, n)`
+    /// reading a stack buffer) must walk the live stage-1 table to the active
+    /// `new_ipa` instead of reading/writing stale pre-COW memory at identity
+    /// `GPA == VA`.
+    #[test]
+    fn soft_host_guest_memory_follows_live_stage1_cow_repointed_root_page() {
+        use carrick_hal::GuestVmBackend as _;
+        use carrick_hal::RegAccess as _;
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-cow-host-rw");
+        carrier.start_zone().expect("start the root's zone");
+
+        let root_ttbr0 = carrier.zone.as_ref().expect("root zone").root_ttbr0();
+        let root_gpa = root_ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK;
+        let root_mm_raw = carrier
+            .context
+            .as_ref()
+            .expect("root context")
+            .shared()
+            .mm()
+            .id()
+            .raw();
+        let engine = carrier.engine.as_mut().expect("booted engine");
+        let sp = engine.get_reg(carrick_hal::Reg::Sp).expect("read root SP");
+        let stack_va = (sp & !0xfff) + 0x140;
+        let stack_page = stack_va & !0xfff;
+
+        // Supply a real COW grant backing in SoftStage2 so new_ipa != stack_page.
+        let retained = engine.vm().retained_metadata().expect("retained metadata");
+        let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess::carrier_identity(&retained),
+                mm: carrick_el1_abi::ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(1).expect("nonzero seq"),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(stack_page, stack_page + GUEST_PAGE_BYTES)
+                .unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: stack_page,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let region_base = carrick_hal::retained_metadata::RetainedMetadataMapper::region(&retained)
+            .expect("retained EL1 region");
+        // SAFETY: `retained` keeps the initialized EL1 region mapped; slot 0 is stopped.
+        let portal_slots = unsafe {
+            &*(region_base
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(1, window)
+        );
+        assert_eq!(
+            engine
+                .vm()
+                .try_serve_root_cow_fault(root_mm_raw, stack_va, root_ttbr0, true)
+                .expect("supply root COW grant"),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        let pool = carrick_el1_abi::cow_grant_pool_host().expect("cow grant pool");
+        let grant = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim root COW grant for repoint");
+        let new_page_ipa = grant.physical_ipa;
+        assert_ne!(new_page_ipa, stack_page);
+
+        // Leave zeros in the old pre-COW page at identity `stack_va`, write
+        // the guest's post-COW payload into `new_page_ipa + 0x140`, and repoint
+        // the live L3 leaf for `stack_page` in the root's stage-1 table pool slot.
+        let expected = b"CHILD_STATUS=0x00006500\n";
+        let old_zeros = [0u8; 24];
+        {
+            engine
+                .vm()
+                .write_gpa(stack_va, &old_zeros)
+                .expect("zero old pre-COW stack bytes");
+            engine
+                .vm()
+                .write_gpa(new_page_ipa + 0x140, expected)
+                .expect("write post-COW payload into replacement IPA");
+            // Walk root L0->L1->L2->L3 in live guest RAM and find the L3 leaf GPA.
+            let (entry_gpa, repointed) = engine.vm().with_fork_stock(|_, stage2, _| {
+                let mut table_gpa = root_gpa;
+                let shifts = [39u64, 30, 21, 12];
+                for (level, shift) in shifts.iter().enumerate() {
+                    let idx = (stack_page >> shift) & 511;
+                    let entry_gpa = table_gpa + idx * 8;
+                    let mut desc_bytes = [0u8; 8];
+                    stage2
+                        .read_gpa_bytes(entry_gpa, &mut desc_bytes)
+                        .expect("read stage-1 descriptor");
+                    let desc = u64::from_le_bytes(desc_bytes);
+                    assert_ne!(desc & 1, 0, "level {level} descriptor must be valid");
+                    if level < 3 {
+                        assert_eq!(desc & 3, 3, "level {level} must be a table descriptor");
+                        table_gpa = desc & 0x0000_FFFF_FFFF_F000;
+                    } else {
+                        let attrs = desc & !0x0000_FFFF_FFFF_F000;
+                        let repointed = (new_page_ipa & 0x0000_FFFF_FFFF_F000) | attrs;
+                        return (entry_gpa, repointed);
+                    }
+                }
+                unreachable!()
+            });
+            engine
+                .vm()
+                .write_gpa(entry_gpa, &repointed.to_le_bytes())
+                .expect("repoint live L3 leaf to COW replacement IPA");
+        }
+
+        // Host GuestMemory read must observe the COW-repointed payload, never 24 NULs!
+        let got = engine
+            .read_bytes(stack_va, expected.len())
+            .expect("host GuestMemory::read_bytes on COW-repointed stack page");
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "host read_bytes read stale pre-COW identity page instead of live COW-repointed IPA"
+        );
+
+        // Host GuestMemory write must land in new_page_ipa and leave old_ipa untouched.
+        let host_write = b"HOST_WRITE_AFTER_COW!!!!";
+        engine
+            .write_bytes(stack_va, host_write)
+            .expect("host GuestMemory::write_bytes on COW-repointed stack page");
+        engine.vm().with_fork_stock(|_, stage2, _| {
+            let mut new_buf = [0u8; 24];
+            let mut old_buf = [0u8; 24];
+            stage2
+                .read_gpa_bytes(new_page_ipa + 0x140, &mut new_buf)
+                .expect("read new_page_ipa");
+            stage2
+                .read_gpa_bytes(stack_va, &mut old_buf)
+                .expect("read old identity page");
+            assert_eq!(
+                &new_buf, host_write,
+                "host write must land in replacement IPA"
+            );
+            assert_eq!(
+                &old_buf, &old_zeros,
+                "host write must not mutate stale pre-COW page"
+            );
+        });
+
+        drop(retained);
+        carrier.retire().expect("retire soft carrier");
+    }
 }

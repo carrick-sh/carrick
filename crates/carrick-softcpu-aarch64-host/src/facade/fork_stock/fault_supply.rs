@@ -562,7 +562,7 @@ pub(crate) fn serve_soft_native_root_cow_fault<P: Send + 'static, R: Send + 'sta
 /// Serve op 6 (`GRANT_OP_COW_SUPPLY`) for a positively authenticated root MM
 /// ([`AuthenticatedRootCow`]): refills the root's `CowGrantPool` under
 /// [`with_arm_mm_excluded_contending`] (preserving Busy as
-/// [`ArmExcludedOutcome::Wait`] with the holder's typed [`PortalOwnerWait`],
+/// [`ArmExcludedOutcome::Wait`] with the holder's typed [`carrick_el1_abi::PortalOwnerWait`],
 /// never turning contention into `DENIED`) and consumes the stopped CPU's COW
 /// selection from `MmPortalSlots`.
 pub(crate) fn serve_soft_root_cow_op6(
@@ -785,7 +785,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
 
 /// Settle one excluded MM's completed EL1 COW grants on soft A64: a live
 /// native child through [`carrick_hal::fork_stock::ForkStock::settle_native_cow_grants`],
-/// or the live root through [`SoftForkStockState::root_cow`]. Runs under the
+/// or the live root through `SoftForkStockState::root_cow`. Runs under the
 /// leaf `SoftForkStock` lock without acquiring the stage-2 borrow (lock order:
 /// `spaces/exclusion -> fork_stock`).
 pub(crate) fn settle_soft_guest_cow_completions(

@@ -3097,13 +3097,29 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// unmapped VA.
     fn syscall_buffer_ipa(&self, va: GuestVa, len: usize) -> Option<Gpa> {
         let raw = va.raw();
-        if !carrick_mem::memory::needs_stage1_translation(raw, len as u64) {
-            return Some(Gpa::new(raw));
+        if carrick_mem::memory::needs_stage1_translation(raw, len as u64) {
+            return self
+                .page_tables
+                .with_manager(|mgr| mgr.translate(raw))
+                .flatten()
+                .map(Gpa::new);
         }
-        self.page_tables
-            .with_manager(|mgr| mgr.translate(raw))
-            .flatten()
-            .map(Gpa::new)
+        // On a carrier whose EL1 supplies guest COW grants (`CowSupply::GuestGrant`)
+        // without an admitted owner-transfer venue (`protections.owner().is_none()`),
+        // EL1 COW repoints private root leaves (stack, .data/.bss) directly in the
+        // live stage-1 tables to a replacement COW grant IPA (`ipa != va`). Walk
+        // the live table so host syscall reads/writes see the active backing rather
+        // than stale pre-COW identity memory, keeping high-VA aliases excluded
+        // (their backend windows are keyed by VA).
+        if !carrick_mem::memory::is_high_va(raw)
+            && V::PROFILE.policies.cow_supply
+                == carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant
+            && let Some((_, walk)) = self.diagnostic_fault_page_tables(raw)
+            && let Some(ipa) = carrick_mmu_core::aarch64::walk_output_ipa(walk, raw)
+        {
+            return Some(Gpa::new(ipa));
+        }
+        Some(Gpa::new(raw))
     }
 
     /// Enforce permission transitions served by guest EL1 on host-side syscall

@@ -2676,10 +2676,7 @@ impl carrick_el1_abi::CowGrantSettlement for SoftGuestCowSettlement {
         if let Some(Err(error)) = self.with_live_pool(|stage2, pool| {
             fork_stock::settle_soft_guest_cow_completions(&stage2.fork_stock, pool, excluded)
         }) {
-            carrick_fatal::carrick_fatal!(
-                "softcpu::guest_cow",
-                "soft COW completion settlement: {error}"
-            );
+            soft_carrier_broken(format_args!("soft COW completion settlement: {error}"));
         }
     }
 
