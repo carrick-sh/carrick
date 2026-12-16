@@ -10911,4 +10911,221 @@ mod transfer_service_tests {
             "stashing parked registers on a normal blocking syscall park must not run an owner CopyIn service call"
         );
     }
+
+    /// #4145 P0-2: on a `CowSupply::GuestGrant` carrier, `syscall_buffer_ipa`
+    /// walks the live stage-1 tables through `diagnostic_fault_page_tables`
+    /// (`walk_descriptors_host_with`) so a private root leaf whose L3 parent
+    /// table was allocated from fork stock below `root` and COW-repointed to
+    /// `ipa != va` resolves to the active replacement IPA rather than stale
+    /// pre-COW identity memory, while non-`GuestGrant` carriers keep identity.
+    #[test]
+    fn syscall_buffer_ipa_walks_below_root_fork_stock_parent_table_on_guest_grant_carrier() {
+        use carrick_guest_arch::carrier_capabilities::{CowSupply, ImplementedPolicies};
+        const DESC_TABLE_OR_PAGE: u64 = 0b11;
+        const DESC_AF: u64 = 1 << 10;
+
+        struct GuestGrantVm {
+            root_pa: u64,
+            root_bytes: Vec<u8>,
+            below_root_pa: u64,
+            below_root_bytes: Vec<u8>,
+        }
+        impl GuestVmBackend for GuestGrantVm {
+            fn host_ptr(&self, base: u64, len: usize) -> Option<*mut u8> {
+                if base == self.root_pa && len <= self.root_bytes.len() {
+                    return Some(self.root_bytes.as_ptr().cast_mut());
+                }
+                if base == self.below_root_pa && len <= self.below_root_bytes.len() {
+                    return Some(self.below_root_bytes.as_ptr().cast_mut());
+                }
+                None
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                panic!("no frame write expected")
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                panic!("unused")
+            }
+        }
+        #[allow(unused_variables)]
+        impl Aarch64Vmm for GuestGrantVm {
+            const PROFILE: carrick_hal::carrier::CarrierProfile =
+                carrick_hal::carrier::CarrierProfile {
+                    policies: ImplementedPolicies {
+                        cow_supply: CowSupply::GuestGrant,
+                        ..AARCH64_DEFAULT_PROFILE.policies
+                    },
+                    ..AARCH64_DEFAULT_PROFILE
+                };
+            type Vcpu = Cpu;
+            type AnonymousDiscard = ();
+            type KickHandle = Kick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn bind_stage1_page_tables(&mut self, _: Stage1Authority) {}
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                panic!("unused")
+            }
+            fn publish_user_executable(&self, _: u64, _: u64) -> Result<(), PageTableError> {
+                panic!("unused")
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                panic!("unused")
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                panic!("unused")
+            }
+            fn translated_read(&self, _: u64, _: u64, _: usize) -> Result<Vec<u8>, MemoryError> {
+                panic!("unused")
+            }
+            fn translated_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+                panic!("unused")
+            }
+            fn set_no_access(&mut self, _: u64, _: usize, _: bool) {
+                panic!("unused")
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                panic!("unused")
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                panic!("unused")
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                panic!("unused")
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                panic!("unused")
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: crate::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<crate::user_transfer::TransferPreparation, TrapError> {
+                panic!("unused")
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                panic!("unused")
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                panic!("unused")
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                panic!("unused")
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                panic!("unused")
+            }
+            fn prepare_owner_fork_builder(
+                &self,
+                _: &mut ProcessForkRequest,
+            ) -> Result<Box<dyn crate::fork::PhysicalForkBuilder<Self::ProcessBuilder>>, TrapError>
+            {
+                panic!("unused")
+            }
+        }
+
+        let root_pa = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        let below_root_pa = root_pa - 0x4000;
+        let pt_size = carrick_mem::memory::LINUX_PAGE_TABLES_SIZE as usize;
+        let mut root_bytes = vec![0u8; pt_size];
+        let mut below_root_bytes = vec![0u8; 4096];
+
+        // Build L0 (root+0) -> L1 (root+0x1000) -> L2 (root+0x2000) ->
+        // fork-stock L3 BELOW root (`below_root_pa`) -> COW leaf `0x3_2000_0000`.
+        let va: u64 = 0x0040_2345;
+        let cow_page_ipa: u64 = 0x3_2000_0000;
+        let l0_idx = ((va >> 39) & 0x1ff) as usize;
+        let l1_idx = ((va >> 30) & 0x1ff) as usize;
+        let l2_idx = ((va >> 21) & 0x1ff) as usize;
+        let l3_idx = ((va >> 12) & 0x1ff) as usize;
+        let l1_pa = root_pa + 0x1000;
+        let l2_pa = root_pa + 0x2000;
+        let write_desc = |buf: &mut [u8], table_off: usize, idx: usize, val: u64| {
+            let off = table_off + idx * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        };
+        write_desc(&mut root_bytes, 0, l0_idx, l1_pa | DESC_TABLE_OR_PAGE);
+        write_desc(&mut root_bytes, 0x1000, l1_idx, l2_pa | DESC_TABLE_OR_PAGE);
+        write_desc(
+            &mut root_bytes,
+            0x2000,
+            l2_idx,
+            below_root_pa | DESC_TABLE_OR_PAGE,
+        );
+        write_desc(
+            &mut below_root_bytes,
+            0,
+            l3_idx,
+            cow_page_ipa | DESC_TABLE_OR_PAGE | DESC_AF,
+        );
+
+        let engine = Aarch64EngineCore::from_injected_task_only_backend(
+            GuestGrantVm {
+                root_pa,
+                root_bytes: root_bytes.clone(),
+                below_root_pa,
+                below_root_bytes,
+            },
+            Cpu {
+                regs: Vec::new(),
+                runs: 0,
+                ttbr0: root_pa,
+                fail_restore: false,
+                owner_wait: None,
+                owner_fork_wait: None,
+            },
+            Stage1Authority::new(),
+            UserMemoryAuthority::from_legacy(Arc::new(MemoryProtections::default())),
+            None,
+            0,
+            0,
+        );
+
+        assert_eq!(
+            engine.syscall_buffer_ipa(GuestVa::new(va), 64),
+            Some(Gpa::new(cow_page_ipa | (va & 0xfff))),
+            "GuestGrant carrier must walk below-root fork-stock L3 table to COW-repointed IPA"
+        );
+
+        // Non-GuestGrant carrier (`Vm` with default Refused policy) stays identity.
+        let mut default_engine = engine_fixture();
+        default_engine.vm.bootstrap = Some(root_bytes);
+        default_engine.vcpu.borrow_mut().ttbr0 = root_pa;
+        assert_eq!(
+            default_engine.syscall_buffer_ipa(GuestVa::new(va), 64),
+            Some(Gpa::new(va)),
+            "non-GuestGrant carrier must preserve identity syscall_buffer_ipa"
+        );
+    }
 }
