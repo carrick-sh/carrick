@@ -122,6 +122,10 @@ unsafe impl RetainedMetadataBacking for SoftLifecycleBacking {
     fn mapped_len(&self) -> usize {
         self.0.mapped_len
     }
+
+    fn host_shared_layout(&self) -> carrick_hal::retained_metadata::RetainedMetadataLayout {
+        carrick_hal::retained_metadata::RetainedMetadataLayout::ForkLifecycleSlots
+    }
 }
 
 struct SoftForkStockState {
