@@ -4161,3 +4161,116 @@ fn arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_o
     );
     assert_eq!(counters.forwarded[0].load(Ordering::Relaxed), 0);
 }
+
+/// #4174 on the ARM EL1 production entry: a thread `clone(220)` entered while
+/// its task owes host work is declined before `serve_clone` runs
+/// (`LifecycleDecline::CloneDispatchHostWork`). The decline rewinds the
+/// unchanged call onto `svc #0` and publishes `ServedBoundary::Completed`, so
+/// the carrier settles owed host work and `clone` reruns in ring instead of
+/// forwarding `DispatchOutcome::CloneThread` (`ForwardOriginal`) to a host
+/// carrier that does not serve it (`soft_a64` / `cpl0`).
+#[test]
+fn arm_thread_clone_with_pending_host_work_rewinds_for_ring_rerun() {
+    const SYS_CLONE: u64 = 220;
+    const SVC_PC: u64 = 0x0000_0055_0004_1740;
+    // Exact pthread_create flags captured on cpython-hashlib (#4174).
+    const CLONE_FLAGS: u64 = 0x003d_0f00;
+
+    let mut env = new_live_position_fixture();
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    env.fixture.task.linux.mark_pending_host_work();
+
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: SVC_PC + 4,
+        slot: u64::from(env.fixture.slot.raw()),
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    frame.x[0] = CLONE_FLAGS;
+    frame.x[1] = 0x60_037f_f100;
+    frame.x[2] = 0x60_037f_f950;
+    frame.x[3] = 0x60_037f_f960;
+    frame.x[4] = 0x60_037f_f950;
+    frame.x[8] = SYS_CLONE;
+
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::ServedWithWork);
+    assert_eq!(
+        frame.elr, SVC_PC,
+        "owed host work must rewind thread clone onto svc #0"
+    );
+    assert_eq!(
+        frame.syscall_position.get(),
+        Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+    );
+    assert_eq!(
+        frame.x[0], CLONE_FLAGS,
+        "declined thread clone must preserve flags in x0 for the rerun"
+    );
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed),
+        "must publish Completed, never ForwardOriginal host replay of clone"
+    );
+    assert_eq!(
+        counters.lifecycle_declines
+            [carrick_el1_abi::LifecycleDecline::CloneDispatchHostWork as usize]
+            .load(Ordering::Relaxed),
+        1,
+        "CloneDispatchHostWork must be counted once"
+    );
+    assert_eq!(
+        counters.forwarded[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0,
+        "declined clone must never count as forwarded"
+    );
+    assert_eq!(
+        counters.refused[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        counters.served[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0
+    );
+}
