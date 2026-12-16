@@ -252,6 +252,16 @@ pub trait PendingFamilies<'a, C: EntryContext + 'a = carrick_sched_core::ThreadC
         self.task_state()
             .is_some_and(crate::abi::entry::LinuxTaskState::has_pending_host_work)
     }
+    /// Unsettled EL1 return work (`PENDING_HOST_WORK_BIT | PENDING_SERVED_RELEASE_BIT`),
+    /// distinct from an asynchronous host preemption kick (`PENDING_HOST_KICK_BIT`).
+    /// Pre-service and post-IPC decline gates require owed return work; an async
+    /// kick lets in-ring syscalls complete and still exits `WithWork` via `host_work()` (#4142).
+    fn owed_return_work(&self) -> bool {
+        match self.task_state() {
+            Some(state) if state.has_pending_host_work() => state.has_owed_return_work(),
+            _ => self.host_work(),
+        }
+    }
     /// This venue settles earlier host work before an owned wait can park and
     /// after signal-frame restoration before guest return. Only such venues
     /// may pass those calls through the generic pending-work gate.
@@ -2102,7 +2112,7 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
     // settles that work (#2142).
     let owned_native_service = family == Family::NativeService
         && pending.crossing_set() == crate::crossing::HostCrossingSet::X86;
-    if pending.host_work()
+    if pending.owed_return_work()
         && !pending.resumes_operation()
         && !transfer
         && !setup
@@ -2154,7 +2164,7 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
     if result.completion != FamilyCompletion::Forward {
         return finish(ordinal, original_argument0, result, pending, completion);
     }
-    if pending.host_work() && !setup {
+    if pending.owed_return_work() && !setup {
         pending.declined_for_work(ordinal);
         return finish(ordinal, original_argument0, result, pending, completion);
     }
@@ -3875,6 +3885,180 @@ mod ring_first_tests {
                 );
                 assert_ne!(route, CompletionRoute::Served);
             }
+        }
+    }
+
+    /// #4142: an asynchronous preemption kick (`PENDING_HOST_KICK_BIT`, where
+    /// `has_pending_host_work() == true` and `has_owed_return_work() == false`)
+    /// must NOT decline in-ring syscalls (`futex`, `munmap`, `file_read`)
+    /// pre-service: the call runs in ring and then crosses to the host as
+    /// `CompletionRoute::WithWork` to honor the kick at the boundary. Real
+    /// owed return work (`PENDING_HOST_WORK_BIT`, `has_owed_return_work() == true`)
+    /// must still take both pre-service and post-IPC decline gates.
+    #[test]
+    fn host_preemption_kick_serves_in_ring_while_owed_work_still_declines() {
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        struct KickVsOwedVenue {
+            set: HostCrossingSet,
+            state: crate::abi::entry::LinuxTaskState,
+            native: u64,
+            result: i64,
+            futex_calls: u64,
+            munmap_calls: u64,
+            file_read_calls: u64,
+            declined_for_work: AtomicU64,
+            forwarded: AtomicU64,
+            refused: AtomicU64,
+            served: AtomicU64,
+        }
+        impl PendingFamilies<'_> for KickVsOwedVenue {
+            fn binding(&self) -> Option<ExecutionBinding> {
+                Some(ExecutionBinding {
+                    task: EntryTaskKey::from_raw(1),
+                    generation: SnapshotGeneration::from_raw(1),
+                    mm: EntryMmKey::from_raw(1),
+                    thread_generation: EntryThreadGeneration::from_raw(1),
+                })
+            }
+            fn futex(&mut self) -> FamilyCompletion {
+                self.futex_calls += 1;
+                self.result = 0;
+                FamilyCompletion::Complete(0)
+            }
+            fn anonymous(&mut self, call: AnonymousCall) -> FamilyCompletion {
+                if call == AnonymousCall::Munmap {
+                    self.munmap_calls += 1;
+                    self.result = 0;
+                    FamilyCompletion::Complete(0)
+                } else {
+                    FamilyCompletion::Forward
+                }
+            }
+            fn file_read(&mut self) -> FamilyCompletion {
+                self.file_read_calls += 1;
+                self.result = 7;
+                FamilyCompletion::Complete(7)
+            }
+            fn task_state(&self) -> Option<&crate::abi::entry::LinuxTaskState> {
+                Some(&self.state)
+            }
+            fn crossing_set(&self) -> HostCrossingSet {
+                self.set
+            }
+            fn ring_first_strict(&self) -> bool {
+                true
+            }
+            fn native_number(&self) -> Option<carrick_syscall_abi::NativeNr> {
+                Some(carrick_syscall_abi::NativeNr(self.native))
+            }
+            fn original_argument0(&self) -> u64 {
+                0
+            }
+            fn install_result(&mut self, result: SyscallResult) {
+                self.result = result.raw();
+            }
+            fn declined_for_work(&self, _: u64) {
+                self.declined_for_work.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_refusal(&self, _: usize) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_forwarded(&self, _: u64) {
+                self.forwarded.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_served(&self, _: u64) {
+                self.served.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        fn make_venue(set: HostCrossingSet, native: u64, owed: bool) -> KickVsOwedVenue {
+            let v = KickVsOwedVenue {
+                set,
+                state: crate::abi::entry::LinuxTaskState::new(),
+                native,
+                result: -999,
+                futex_calls: 0,
+                munmap_calls: 0,
+                file_read_calls: 0,
+                declined_for_work: AtomicU64::new(0),
+                forwarded: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+                served: AtomicU64::new(0),
+            };
+            if owed {
+                v.state.mark_pending_host_work();
+            } else {
+                v.state.mark_pending_host_kick();
+            }
+            v
+        }
+
+        for (set, futex_native, munmap_native, read_native) in [
+            (HostCrossingSet::Aarch64, 98_u64, 215_u64, 63_u64),
+            (HostCrossingSet::X86, 202_u64, 11_u64, 0_u64),
+        ] {
+            // 1. Preemption kick alone: futex serves in ring and exits WithWork.
+            let mut v = make_venue(set, futex_native, false);
+            assert_eq!(
+                dispatch(98, 0, &mut v),
+                CompletionRoute::WithWork,
+                "set={set:?}: kick-only futex must serve in ring and exit WithWork"
+            );
+            assert_eq!(v.futex_calls, 1, "set={set:?}: futex must run in ring");
+            assert_eq!(v.result, 0);
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 0);
+            assert_eq!(v.forwarded.load(Ordering::Relaxed), 0);
+            assert_eq!(v.refused.load(Ordering::Relaxed), 0);
+
+            // 2. Preemption kick alone: munmap serves in ring and exits WithWork
+            //    (on x86 CPL0, pre-service decline returned -ENOSYS -> SIGSEGV).
+            let mut v = make_venue(set, munmap_native, false);
+            assert_eq!(
+                dispatch(215, 0, &mut v),
+                CompletionRoute::WithWork,
+                "set={set:?}: kick-only munmap must serve in ring and exit WithWork"
+            );
+            assert_eq!(v.munmap_calls, 1, "set={set:?}: munmap must run in ring");
+            assert_eq!(v.result, 0);
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 0);
+            assert_eq!(v.refused.load(Ordering::Relaxed), 0);
+
+            // 3. Preemption kick alone: scalar read reaches file_read fallback
+            //    (line 2151 gate) and exits WithWork.
+            let mut v = make_venue(set, read_native, false);
+            assert_eq!(
+                dispatch(63, 0, &mut v),
+                CompletionRoute::WithWork,
+                "set={set:?}: kick-only read must reach file_read fallback and exit WithWork"
+            );
+            assert_eq!(v.file_read_calls, 1, "set={set:?}: file_read must run");
+            assert_eq!(v.result, 7);
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 0);
+
+            // Negative controls: real owed return work STILL takes both decline gates.
+            let mut v = make_venue(set, futex_native, true);
+            let _ = dispatch(98, 0, &mut v);
+            assert_eq!(
+                v.futex_calls, 0,
+                "set={set:?}: owed work must decline futex"
+            );
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 1);
+
+            let mut v = make_venue(set, munmap_native, true);
+            let _ = dispatch(215, 0, &mut v);
+            assert_eq!(
+                v.munmap_calls, 0,
+                "set={set:?}: owed work must decline munmap"
+            );
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 1);
+
+            let mut v = make_venue(set, read_native, true);
+            let _ = dispatch(63, 0, &mut v);
+            assert_eq!(
+                v.file_read_calls, 0,
+                "set={set:?}: owed work must skip file_read fallback"
+            );
+            assert_eq!(v.declined_for_work.load(Ordering::Relaxed), 1);
         }
     }
 }
