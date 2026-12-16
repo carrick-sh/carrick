@@ -77,6 +77,16 @@ enum Step {
     /// `FakeBinding::syscall_loop_stop`'s flag is set, failing closed if its
     /// deadline elapses first.
     SyscallsUntilDone,
+    /// Wait for a real `PreemptionDriver` kick (`need_resched`) when `wait_kick`
+    /// is true, optionally arm `HOST_SLICE_REFRESH_BIT` on `slot` (mirroring
+    /// EL1 `refresh_started_slice` after caught-signal delivery or
+    /// `rt_sigreturn`), and return `exit` (`Syscall` or `Preempted`).
+    SignalTransitionBoundary {
+        slot: carrick_el1_abi::SlotId,
+        wait_kick: bool,
+        owe_refresh: bool,
+        as_syscall: bool,
+    },
     SetAffinity(GuestCpuId),
     /// Exits taken mid-EL1 (a stage-1 COW fault resolved), resumed in place.
     ResumeEl1(usize),
@@ -1537,6 +1547,35 @@ impl PersistentExecutor for FakeExecutor {
                     thread::yield_now();
                     Ok(ExecutorExit::Syscall)
                 }
+            }
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick,
+                owe_refresh,
+                as_syscall,
+            } => {
+                if wait_kick {
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !need_resched.load(Ordering::Acquire) && Instant::now() < deadline {
+                        binding.progress.fetch_add(1, Ordering::Relaxed);
+                        thread::yield_now();
+                    }
+                    if !need_resched.load(Ordering::Acquire) {
+                        return Err(TrapError::Hypervisor(
+                            "fake signal-transition task was never kicked".to_owned(),
+                        ));
+                    }
+                }
+                if owe_refresh
+                    && let Some(zone) = carrick_kernel::el1_zone::zone()
+                {
+                    zone.owe_host_slice_refresh(slot);
+                }
+                Ok(if as_syscall {
+                    ExecutorExit::Syscall
+                } else {
+                    ExecutorExit::Preempted
+                })
             }
             Step::SetAffinity(cpu) => {
                 binding
@@ -14011,4 +14050,286 @@ fn serial_host_zone_queued_ring_member_runs_within_one_slice_beside_compute_lead
 #[test]
 fn serial_host_zone_queued_ring_member_runs_within_one_slice_beside_syscall_leader() {
     run_zone_fairness_preemption_witness(true, 19_972);
+}
+
+/// #4142: EL1 `rt_sigreturn` (`FamilyCompletion::FrameRestored`) exits through
+/// `Action::ServedWithWork` -> `ExecutorExit::Syscall` whenever a `FAIRNESS`
+/// kick lands mid-EL1 (`PENDING_HOST_KICK_BIT`), while caught-signal delivery
+/// (`el0_signal_hook_entry`) exits via `ExecutorExit::Preempted`. Both set
+/// `HOST_SLICE_REFRESH_BIT` at `El1Exit::seal`.
+///
+/// The shared `ExecutorPool` `'quantum` loop must consume `HOST_SLICE_REFRESH_BIT`
+/// and call `refresh_fairness_slice_for_signal` on BOTH `ExecutorExit::Preempted`
+/// and `ExecutorExit::Syscall`'s `should_preempt` branch, while still:
+/// - capping refreshes at `MAX_SIGNAL_SLICE_REFRESHES` (2) per residency,
+/// - clearing `HOST_SLICE_REFRESH_BIT` on non-preempted ordinary syscalls so it
+///   cannot leak to a later syscall, and
+/// - preempting an unrefreshed ordinary syscall when `FAIRNESS` is due.
+#[test]
+fn serial_host_signal_slice_refresh_preserves_quantum_on_syscall_and_preempted_boundaries() {
+    use carrick_el1_abi::{CurrentTask, SlotId};
+    use carrick_sched_core::OwedPasses;
+
+    struct ResetHandbackPublisher;
+    impl Drop for ResetHandbackPublisher {
+        fn drop(&mut self) {
+            carrick_kernel::el1_zone::register_handback_publisher(Arc::new(|_| {}));
+        }
+    }
+
+    let run_case = |base_pid: i32, steps: Vec<Step>| -> (usize, usize, usize) {
+        const MM: u64 = 0x51a0_1000;
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+        let _reset_handback = ResetHandbackPublisher;
+
+        let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+        zone.publish_carrier_cpu_count(1);
+        let slot = SlotId::new(0);
+        let passes = OwedPasses::new();
+        zone.drive(slot, 1, &passes);
+        zone.publish_slot(slot, MM, Some(0), 0, &passes);
+        zone.spaces.set_idle_ttbr(0x30000);
+        let space = zone.spaces.publish_closed(MM, 0x10000, 0x10000).unwrap();
+        zone.spaces.open(space);
+
+        // Keep one ring-owned member queued on slot 0 after `expire_native_timers`
+        // so `PreemptionDriver` continuously sees fairness demand on CPU 0.
+        let member = zone
+            .alloc_record(carrick_el1_abi::ThreadIdentity {
+                tid: (base_pid + 1) as u64,
+                serial: (base_pid + 1) as u64,
+                mm: MM,
+                file_table: 9,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1 << 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .expect("allocate ring member record");
+        assert!(zone.mark_native_owned(member));
+        let seq = zone.next_seq(member);
+        {
+            let guard = zone
+                .lock(
+                    carrick_sched_core::ZoneTables::bucket_of(MM, 0x4400),
+                    &carrick_kernel::el1_zone::HostLockWait,
+                )
+                .unwrap();
+            zone.arm_timer_result(slot, member, seq, carrick_guest_arch::NativeReturnWord(0))
+                .unwrap();
+            zone.enqueue(&guard, member, seq, MM, 0x4400, u32::MAX, 0)
+                .unwrap();
+        }
+        zone.set_deadline(member, 100);
+        zone.publish_park(member, seq);
+        zone.leave_guest(slot, &carrick_kernel::el1_zone::HostLockWait, &passes);
+        assert!(zone.take_foreign_timer(slot).unwrap().native);
+        assert!(zone.reset_slot(slot));
+        zone.drive(slot, 1, &passes);
+        zone.publish_slot(slot, MM, Some(0), 0, &passes);
+
+        let (kernel, leader) = bootstrap(base_pid);
+        leader
+            .thread()
+            .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
+        let control = leader.thread().control_slot();
+        // SAFETY: retained control lives for the test's kernel lifetime.
+        unsafe {
+            control.publish_affinity_aliases(carrick_guest_arch::GuestVa::new(
+                core::ptr::from_ref(control).expose_provenance() as u64,
+            ));
+        }
+
+        let scheduler = Arc::new(Scheduler::new_with_policy(
+            Arc::clone(&kernel),
+            Arc::new(GuestCpuPolicy::new(1)),
+        ));
+        carrick_kernel::el1_zone::register_handback_publisher(
+            carrick_kernel::el1_zone::carrier_handback_publisher(
+                Arc::downgrade(&scheduler),
+                None,
+                None,
+            ),
+        );
+
+        let member_runs = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Barrier::new(2));
+        let (terminal_tx, terminal_rx) = std::sync::mpsc::channel();
+        let leader_binding = FakeBinding::new(4142, steps);
+        *leader_binding.entered.lock() = Some(Arc::clone(&entered));
+        leader_binding.notify_on_terminal_settlement(terminal_tx);
+
+        // When the leader legitimately preempts and places itself behind
+        // `member`, let EL1 idle pop `member` and retire it so the leader is
+        // adopted again and finishes its remaining steps cleanly.
+        let idle_member_runs = Arc::clone(&member_runs);
+        let task_ptr = unsafe {
+            region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize) as usize
+        };
+        let idle_handler: Box<dyn FnMut() + Send> = Box::new(move || {
+            if zone.slot(slot).queued() == 0 || zone.head_needs_host(slot) {
+                thread::yield_now();
+                return;
+            }
+            let task = unsafe { &*(task_ptr as *const CurrentTask) };
+            let mut cpu = carrick_el1::substrate::sched::FakeCpu::default();
+            let counters = carrick_el1_abi::Counters::default();
+            let mut sched = carrick_el1::substrate::sched::Sched {
+                zone,
+                slot,
+                task,
+                cpu: &mut cpu,
+                user: &carrick_el1::substrate::sched::HardwareUserWord,
+                counters: &counters,
+                handoff: None,
+            };
+            if matches!(
+                sched.idle(&mut carrick_el1_abi::TrapFrame::default(), u64::MAX),
+                carrick_core::Served::Returned { switched: true }
+            ) {
+                idle_member_runs.fetch_add(1, Ordering::AcqRel);
+                zone.clear_current(slot);
+                let _ = zone.release_space(slot);
+                zone.free_record(member);
+                zone.leave_guest(
+                    slot,
+                    &carrick_kernel::el1_zone::HostLockWait,
+                    &OwedPasses::new(),
+                );
+            }
+        });
+
+        let factory = Arc::new(FakeFactory {
+            zone_idle_entry: Some((slot, Arc::new(parking_lot::Mutex::new(idle_handler)))),
+            ..FakeFactory::default()
+        });
+        factory.install(&leader, Arc::clone(&leader_binding));
+
+        let generation = publish(&leader, 4142);
+        let authority = enqueue_root(&scheduler, &leader, generation);
+        let pool = start_pool(Arc::clone(&scheduler), Arc::clone(&factory), 1);
+
+        entered.wait();
+        carrick_kernel::el1_zone::expire_native_timers(
+            zone,
+            carrick_sched_core::CounterTick::new(100),
+        );
+
+        let settled = terminal_rx.recv_timeout(Duration::from_secs(3));
+        drop(authority);
+        let report = pool.shutdown();
+        assert!(
+            settled.is_ok(),
+            "leader must finish cleanly; shutdown={report:?}"
+        );
+        let report = report.expect("executor pool shutdown");
+        let settled_runnable = report
+            .events()
+            .iter()
+            .filter(|r| matches!(r.event, ExecutorPoolEvent::SettledRunnable { .. }))
+            .count();
+        let loads = factory
+            .events
+            .lock()
+            .iter()
+            .filter(|e| e.kind == BackendEventKind::Load)
+            .count();
+        (settled_runnable, loads, member_runs.load(Ordering::Acquire))
+    };
+
+    let slot = SlotId::new(0);
+
+    // 1. Positive witness: rt_sigreturn (`ExecutorExit::Syscall` with
+    //    HOST_SLICE_REFRESH_BIT) followed by el0_signal_hook_entry
+    //    (`ExecutorExit::Preempted` with HOST_SLICE_REFRESH_BIT) both stay
+    //    inside the same residency (0 fairness preemptions, 1 load, 0 member runs).
+    let (preemptions, loads, member_runs) = run_case(
+        19_980,
+        vec![
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: true,
+                as_syscall: true,
+            },
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: true,
+                as_syscall: false,
+            },
+            Step::Exit,
+        ],
+    );
+    assert_eq!(
+        (preemptions, loads, member_runs),
+        (0, 1, 0),
+        "signal slice refresh must preserve the residency across both Syscall (rt_sigreturn) and Preempted (signal delivery) boundaries"
+    );
+
+    // 2. Negative control (cap): exhausting MAX_SIGNAL_SLICE_REFRESHES (2) on
+    //    a 3rd Syscall refresh MUST refuse and preempt the leader so a sibling
+    //    cannot be starved.
+    let (preemptions_cap, loads_cap, member_runs_cap) = run_case(
+        19_984,
+        vec![
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: true,
+                as_syscall: true,
+            },
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: true,
+                as_syscall: true,
+            },
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: true,
+                as_syscall: true,
+            },
+            Step::Exit,
+        ],
+    );
+    assert_eq!(
+        (preemptions_cap, loads_cap, member_runs_cap),
+        (1, 2, 1),
+        "a 3rd signal slice refresh in one residency must exceed MAX_SIGNAL_SLICE_REFRESHES and preempt"
+    );
+
+    // 3. Negative control (non-leak + unrefreshed ordinary syscall): a
+    //    non-preempted Syscall clears HOST_SLICE_REFRESH_BIT, and a subsequent
+    //    ordinary Syscall once FAIRNESS arrives MUST preempt.
+    let (preemptions_plain, loads_plain, member_runs_plain) = run_case(
+        19_988,
+        vec![
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: false,
+                owe_refresh: true,
+                as_syscall: true,
+            },
+            Step::SignalTransitionBoundary {
+                slot,
+                wait_kick: true,
+                owe_refresh: false,
+                as_syscall: true,
+            },
+            Step::Exit,
+        ],
+    );
+    assert_eq!(
+        (preemptions_plain, loads_plain, member_runs_plain),
+        (1, 2, 1),
+        "a non-preempted syscall must consume HOST_SLICE_REFRESH_BIT so a later ordinary syscall still preempts on FAIRNESS"
+    );
 }
