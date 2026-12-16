@@ -4698,7 +4698,9 @@ fn authenticated_root_exit(
     cpu: u64,
     ttbr0: u64,
 ) -> Option<Aarch64Exit> {
-    use carrick_aarch64::stopped_abi::{RetainedAbiRegion, root_stack_record, stopped_execution};
+    use carrick_aarch64::stopped_abi::{
+        RetainedAbiRegion, StoppedAbiCrossing, root_stack_record, stopped_execution,
+    };
 
     if !record_va.is_multiple_of(64) || cpu != u64::from(SOFT_CPU.raw()) {
         return None;
@@ -4708,11 +4710,9 @@ fn authenticated_root_exit(
     // its only vCPU is stopped at this crossing.
     let region = unsafe { RetainedAbiRegion::new(base, EL1_REGION_SIZE as usize) }?;
     let execution = stopped_execution(region, SOFT_CPU, ttbr0)?;
-    let record = root_stack_record(
-        region,
-        SOFT_CPU,
-        carrick_guest_arch::KernelVa::new(record_va),
-    )?;
+    // SAFETY: `SOFT_CPU` is synchronously stopped at this root-exit crossing.
+    let crossing = unsafe { StoppedAbiCrossing::new(region, SOFT_CPU) };
+    let record = root_stack_record(&crossing, carrick_guest_arch::KernelVa::new(record_va))?;
     Some(Aarch64Exit::NativeRootExit {
         status: record.status_for(execution.binding)?,
         binding: execution.binding,

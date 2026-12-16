@@ -774,6 +774,11 @@ pub const METADATA_GRANT_ERR_ALIGNMENT: u64 = 5;
 /// the caller retains its copy and submits the published selection (#2976).
 pub const METADATA_GRANT_ERR_NATIVE_SERVICE: u64 = 6;
 
+/// Metadata grant hypercall outcome: contention ("not now") — nothing was
+/// committed or retired, the caller keeps its owned operation and wire record
+/// intact, enrols on the holder's release, probes once, and reruns (#4170 P0-1).
+pub const METADATA_GRANT_ERR_BUSY: u64 = 7;
+
 // The guest-facing control syscall constants live in the dependency-free
 // leaf crate that signed fixtures build against (#891); this crate re-exports
 // them so host and EL1 code keep one spelling. The assertions pin the ABI

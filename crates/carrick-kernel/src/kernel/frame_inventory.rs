@@ -4735,4 +4735,514 @@ mod inventory_origin_tests {
         first.rollback_unpublished_apply(&first_receipt).unwrap();
         second.rollback_unpublished_apply(&second_receipt).unwrap();
     }
+
+    fn guest_grant_admission() -> carrick_el1_abi::CowSupplyAdmission {
+        use carrick_core_abi::carrier_capabilities::{
+            CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue,
+            JobControl, PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors,
+            TimerDelivery, VcpuBudget,
+        };
+        // SAFETY: test constructs a valid stamped capability record advertising GuestGrant.
+        let record = unsafe {
+            CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                executors: ThreadExecutors::Siblings,
+                cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                counter_frequency: carrick_guest_arch::CounterFrequency::new(NonZeroU64::MIN),
+                process_fork: ProcessFork::Native,
+                exec_venue: ExecVenue::NativeSuccessor,
+                signal_delivery: SignalDelivery::Full,
+                timer_delivery: TimerDelivery::Full,
+                job_control: JobControl::Served,
+                cow_supply: CowSupply::GuestGrant,
+                private_file_venue: PrivateFileVenue::OwnerGrant,
+            })
+        };
+        carrick_el1_abi::CowSupplyAdmission::of_record(Some(record))
+            .expect("GuestGrant record must admit COW supply")
+    }
+
+    struct TestPreparedChild {
+        supplied: Option<carrick_hal::physical_grants::NativePhysicalGrants<u64>>,
+        rollback: std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+    }
+
+    impl carrick_hal::fork_stock::ReleasesOnDrop for TestPreparedChild {}
+
+    impl carrick_hal::physical_grants::NativeSupplyCustody for TestPreparedChild {
+        type Backing = u64;
+
+        fn supplied(
+            &mut self,
+        ) -> Option<&mut carrick_hal::physical_grants::NativePhysicalGrants<u64>> {
+            self.supplied.as_mut()
+        }
+    }
+
+    impl carrick_hal::physical_grants::NativePreparedSupplyCustody for TestPreparedChild {
+        fn retained_prepared_frame(
+            &self,
+            _address: carrick_guest_arch::UserVa,
+        ) -> Option<carrick_el1_abi::PortalForkCustody> {
+            None
+        }
+
+        fn prepared_supply(
+            &mut self,
+            owner: carrick_hal::GuestFrameOwner,
+        ) -> (
+            &mut carrick_hal::physical_grants::NativePhysicalGrants<u64>,
+            std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+        ) {
+            (
+                self.supplied.get_or_insert_with(|| {
+                    carrick_hal::physical_grants::NativePhysicalGrants::new(owner)
+                }),
+                std::sync::Arc::clone(&self.rollback),
+            )
+        }
+    }
+
+    /// #4170 P0-6a witness: `NativePhysicalGrants::cow_refill_count` computes
+    /// the exact refill batch for page writes (`REFILL_GRANTS = 4`), block-split
+    /// writes (`1`), already-ready grants (`0`), and enforces split-table
+    /// sufficiency and exact MM matching.
+    #[test]
+    fn native_cow_refill_count_matches_pool_readiness_and_split_table_requirement() {
+        use carrick_el1_abi::{CowGrantPool, CowSplitTables};
+        use carrick_hal::physical_grants::NativePhysicalGrants;
+        use carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity;
+
+        let mm_a = 41u64;
+        let mm_b = 42u64;
+        let backing = |id: u64| BackingIdentity {
+            mapping_id: NonZeroU64::new(id).unwrap(),
+            frame_id: NonZeroU64::new(id).unwrap(),
+            owner_generation: NonZeroU64::MIN,
+            inventory_revision: NonZeroU64::MIN,
+        };
+        let pool = CowGrantPool::new();
+
+        // Empty pool: 0 split tables -> REFILL_GRANTS (4); split_tables > 0 -> 1.
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 0),
+            NativePhysicalGrants::<u64>::REFILL_GRANTS
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 1),
+            1
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 2),
+            1
+        );
+
+        // Publish a 0-table grant for mm_b only: mm_a is unaffected.
+        assert!(
+            pool.publish_with_tables(mm_b, 0x40_0000, backing(1), CowSplitTables::NONE)
+                .is_some()
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 0),
+            NativePhysicalGrants::<u64>::REFILL_GRANTS
+        );
+
+        // Publish a 0-table grant for mm_a: satisfies split_tables == 0 (count 0),
+        // NOT split_tables == 1 (count 1).
+        assert!(
+            pool.publish_with_tables(mm_a, 0x41_0000, backing(2), CowSplitTables::NONE)
+                .is_some()
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 0),
+            0
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 1),
+            1
+        );
+
+        // Publish a 1-table grant for mm_a: satisfies split_tables == 1 (count 0),
+        // NOT split_tables == 2 (count 1).
+        let one_table = CowSplitTables::new(&[0x50_0000]).unwrap();
+        assert!(
+            pool.publish_with_tables(mm_a, 0x42_0000, backing(3), one_table)
+                .is_some()
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 1),
+            0
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, mm_a, 2),
+            1
+        );
+    }
+
+    /// #4170 P0-6b witness (both x86 UntaggedRoots and ARM AsidAllocator):
+    /// drives `ForkStock::publish_native_cow_grant`, `NativePhysicalGrants::cow_refill_count`,
+    /// and `ForkStock::stage_native_backing_reply` through real
+    /// `FrameInventoryAuthority`, verifying exact-child authentication, split-table
+    /// reservation & rollback on pool-full/exhaustion, linear `release_unused`
+    /// invocation, and zero leaked inventory mappings on every failure path.
+    #[test]
+    fn fork_stock_publish_native_cow_grant_and_stage_native_backing_reply_with_real_inventory() {
+        fork_stock_native_supply_witness_on(carrick_hal::fork_stock::UntaggedRoots);
+        fork_stock_native_supply_witness_on(
+            carrick_hal::asid::AsidAllocator::with_limit_for_tests(8),
+        );
+    }
+
+    fn fork_stock_native_supply_witness_on<T: carrick_hal::fork_stock::ChildAddressTags>(tags: T) {
+        use carrick_el1_abi::{
+            COW_GRANT_SIZE, CowGrantPool, EL1_DYNAMIC_METADATA_BASE, El1MmHandle, EntryMmKey,
+            EntryTaskKey, EntryThreadGeneration, ExecutionBinding, ForkLifecycleLoan,
+            ForkStockExchange, ForkStockRequest, ForkStockSettlement, PortalForkCompletion,
+            PortalGrantSlot, PortalGrantWindow, PortalOperation, ReservationGeneration,
+            ReservationIncarnation, ReservationMm, ReservationProtection, ReservationRange,
+            SnapshotGeneration,
+        };
+        use carrick_guest_arch::{
+            AddressContext, ContextGeneration, CpuId, FrameGpa, KernelVa, MmGeneration, RootGpa,
+        };
+        use carrick_hal::fork_stock::{
+            DropReleases, ForkControlCapacity, ForkStock, GrantExecution, NoTableLedger,
+            TableReserve,
+        };
+        use carrick_hal::physical_grants::{
+            COW_GRANT_PERMISSIONS, NativePhysicalGrants, PhysicalGrantRelease, StagedPhysicalGrants,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let carrier = NonZeroU64::new(7).unwrap();
+        let parent_mm = ReservationMm::new(1).unwrap();
+        let child_mm = ReservationMm::new(302).unwrap();
+        let inventory = Arc::new(FrameInventoryAuthority::new());
+        let source = inventory.physical_projection(Arc::new(ObjectIdRegistry::new()));
+        let admission = guest_grant_admission();
+
+        let mut stock: ForkStock<T, TestPreparedChild> =
+            ForkStock::new(carrier, ForkControlCapacity::unused(0x1_0000_0000), tags);
+        let tables: Vec<_> = (0..12u64)
+            .map(|i| RootGpa::page_aligned(FrameGpa::new(0x9000_0000 + i * 4096)).unwrap())
+            .collect();
+        let lifecycle_page = EL1_DYNAMIC_METADATA_BASE + 0x4000;
+        stock
+            .install(
+                tables,
+                TableReserve::EMPTY,
+                vec![
+                    ForkLifecycleLoan::new_for_base(
+                        EL1_DYNAMIC_METADATA_BASE,
+                        KernelVa::new(lifecycle_page),
+                        KernelVa::new(lifecycle_page + 0x1000),
+                    )
+                    .unwrap(),
+                ],
+            )
+            .unwrap();
+        let parent_exec = GrantExecution::new(
+            CpuId::new(0),
+            ExecutionBinding {
+                task: EntryTaskKey::from_raw(10),
+                generation: SnapshotGeneration::from_raw(1),
+                mm: EntryMmKey::from_raw(parent_mm.raw()),
+                thread_generation: EntryThreadGeneration::from_raw(1),
+            },
+            AddressContext {
+                root: RootGpa::page_aligned(FrameGpa::new(0x1000)).unwrap(),
+                mm: MmGeneration::new(NonZeroU64::new(parent_mm.raw()).unwrap()),
+                generation: ContextGeneration::new(NonZeroU64::MIN),
+            },
+        );
+        let req = ForkStockRequest {
+            binding: parent_exec.binding,
+            context: parent_exec.context,
+            operation: PortalOperation {
+                carrier,
+                mm: parent_mm,
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::MIN,
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_mm,
+            child_bytes: 4096,
+            parent_bytes: 4096,
+        };
+        let mut exchange = ForkStockExchange::new(req).unwrap();
+        let mut sink = DropReleases::new(carrier);
+        let granted = stock
+            .loan(&mut NoTableLedger, parent_exec, &mut exchange, |_| true)
+            .unwrap();
+        let completion = PortalForkCompletion {
+            request: granted.request,
+            // SAFETY: test admits this exact loaned child.
+            child: unsafe { El1MmHandle::from_admitted_owner(carrier, child_mm, NonZeroU64::MIN) },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_tables_used: 4096,
+            parent_tables_used: 4096,
+        };
+        let mut reserve =
+            ForkStockSettlement::reserve(granted, completion, KernelVa::new(lifecycle_page), 0)
+                .unwrap();
+        stock
+            .reserve_custody(
+                parent_exec,
+                &mut reserve,
+                |_| true,
+                |_| true,
+                |_, _, _| {
+                    Ok(TestPreparedChild {
+                        supplied: None,
+                        rollback: Arc::default(),
+                    })
+                },
+                &mut sink,
+            )
+            .unwrap();
+        let mut commit = ForkStockSettlement::commit_reserved(granted, completion).unwrap();
+        stock
+            .settle(
+                &mut NoTableLedger,
+                parent_exec,
+                &mut commit,
+                |_| true,
+                |_| true,
+                |_| true,
+                &mut sink,
+            )
+            .unwrap();
+
+        let owner = completion.child;
+        let root = stock.child_root(child_mm).unwrap();
+        // SAFETY: test handle with mismatched incarnation for negative witness.
+        let stale_owner = unsafe {
+            El1MmHandle::from_admitted_owner(carrier, child_mm, NonZeroU64::new(9).unwrap())
+        };
+        let spaces = carrick_sched_core::AddressSpaces::new();
+        let idx = spaces
+            .publish_closed(child_mm.raw(), root.address().raw(), root.address().raw())
+            .unwrap();
+        let excluded = spaces.raise_and_wait_for_editor(idx, || {});
+        let pool = CowGrantPool::new();
+        let released_unused = AtomicUsize::new(0);
+
+        // 1. Stale incarnation is refused BEFORE invoking `allocate` or mutating pool/inventory.
+        assert!(
+            stock
+                .publish_native_cow_grant(
+                    &mut NoTableLedger,
+                    stale_owner,
+                    root,
+                    &pool,
+                    admission,
+                    &excluded,
+                    0,
+                    |_, _| panic!("stale owner must not allocate"),
+                    |_| Ok(PhysicalGrantRelease::Released),
+                )
+                .is_err()
+        );
+        assert_eq!(pool.ready(child_mm.raw()).count(), 0);
+        assert!(inventory.snapshot().mappings.is_empty());
+
+        // 2. Publish 0-table grant + 1-split-table grant via `publish_native_cow_grant`.
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, child_mm.raw(), 0),
+            NativePhysicalGrants::<u64>::REFILL_GRANTS
+        );
+        let tables_before = stock.table_stock().len();
+        stock
+            .publish_native_cow_grant(
+                &mut NoTableLedger,
+                owner,
+                root,
+                &pool,
+                admission,
+                &excluded,
+                0,
+                |frame_owner, rollback| {
+                    let ipa = 0x4000_0000u64;
+                    let staged = StagedPhysicalGrants::stage_with_permissions(
+                        rollback,
+                        Arc::clone(&source),
+                        [FrameGpa::new(ipa)],
+                        0,
+                        COW_GRANT_SIZE,
+                        frame_owner,
+                        COW_GRANT_PERMISSIONS,
+                    )?;
+                    Ok((ipa, staged.with_backing(1)))
+                },
+                |_| {
+                    released_unused.fetch_add(1, Ordering::Relaxed);
+                    Ok(PhysicalGrantRelease::Released)
+                },
+            )
+            .unwrap();
+        assert_eq!(stock.table_stock().len(), tables_before);
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, child_mm.raw(), 0),
+            0
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, child_mm.raw(), 1),
+            1
+        );
+
+        stock
+            .publish_native_cow_grant(
+                &mut NoTableLedger,
+                owner,
+                root,
+                &pool,
+                admission,
+                &excluded,
+                1,
+                |frame_owner, rollback| {
+                    let ipa = 0x4001_0000u64;
+                    let staged = StagedPhysicalGrants::stage_with_permissions(
+                        rollback,
+                        Arc::clone(&source),
+                        [FrameGpa::new(ipa)],
+                        0,
+                        COW_GRANT_SIZE,
+                        frame_owner,
+                        COW_GRANT_PERMISSIONS,
+                    )?;
+                    Ok((ipa, staged.with_backing(2)))
+                },
+                |_| {
+                    released_unused.fetch_add(1, Ordering::Relaxed);
+                    Ok(PhysicalGrantRelease::Released)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            stock.table_stock().len(),
+            tables_before - 1,
+            "1-table COW grant must reserve 1 split table from ForkStock"
+        );
+        assert_eq!(
+            NativePhysicalGrants::<u64>::cow_refill_count(&pool, child_mm.raw(), 1),
+            0
+        );
+        assert_eq!(inventory.snapshot().mappings.len(), 2);
+        assert_eq!(released_unused.load(Ordering::Relaxed), 0);
+
+        // 3. Exhausting split-table reservation (`split_tables = 99`) aborts the
+        //    staged inventory mapping, invokes `release_unused`, and leaves child live.
+        assert!(
+            stock
+                .publish_native_cow_grant(
+                    &mut NoTableLedger,
+                    owner,
+                    root,
+                    &pool,
+                    admission,
+                    &excluded,
+                    99,
+                    |frame_owner, rollback| {
+                        let ipa = 0x4002_0000u64;
+                        let staged = StagedPhysicalGrants::stage_with_permissions(
+                            rollback,
+                            Arc::clone(&source),
+                            [FrameGpa::new(ipa)],
+                            0,
+                            COW_GRANT_SIZE,
+                            frame_owner,
+                            COW_GRANT_PERMISSIONS,
+                        )?;
+                        Ok((ipa, staged.with_backing(3)))
+                    },
+                    |_| {
+                        released_unused.fetch_add(1, Ordering::Relaxed);
+                        Ok(PhysicalGrantRelease::Released)
+                    },
+                )
+                .is_err()
+        );
+        assert_eq!(
+            released_unused.load(Ordering::Relaxed),
+            1,
+            "failed split-table reservation must invoke linear release_unused"
+        );
+        assert_eq!(
+            inventory.snapshot().mappings.len(),
+            2,
+            "failed publish_native_cow_grant must roll back its inventory mapping"
+        );
+        assert!(!stock.is_quarantined(child_mm));
+
+        // 4. `stage_native_backing_reply`: refuses stale owner without allocation,
+        //    stages exact owner with real inventory and tracked descriptor tables.
+        let reply = PortalGrantSlot::new();
+        let window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier,
+                mm: child_mm,
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::MIN,
+            },
+            mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+            range: ReservationRange::new(0x50_0000, 0x50_4000).unwrap(),
+            protection: ReservationProtection::from_bits(7).unwrap(),
+            fault_page: 0x50_0000,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        assert_eq!(
+            stock
+                .stage_native_backing_reply(
+                    &mut NoTableLedger,
+                    stale_owner,
+                    root,
+                    &reply,
+                    window,
+                    COW_GRANT_SIZE,
+                    |_, _| panic!("stale owner must not allocate backing"),
+                    |_| Ok(PhysicalGrantRelease::Released),
+                )
+                .unwrap(),
+            None
+        );
+        let txn = stock
+            .stage_native_backing_reply(
+                &mut NoTableLedger,
+                owner,
+                root,
+                &reply,
+                window,
+                COW_GRANT_SIZE,
+                |frame_owner, rollback| {
+                    let ipa = 0x4003_0000u64;
+                    let staged = StagedPhysicalGrants::stage_with_permissions(
+                        rollback,
+                        Arc::clone(&source),
+                        [FrameGpa::new(ipa)],
+                        0,
+                        COW_GRANT_SIZE,
+                        frame_owner,
+                        MemPerms {
+                            read: true,
+                            write: true,
+                            exec: true,
+                        },
+                    )?;
+                    Ok(staged.with_backing(4))
+                },
+                |_| {
+                    released_unused.fetch_add(1, Ordering::Relaxed);
+                    Ok(PhysicalGrantRelease::Released)
+                },
+            )
+            .unwrap()
+            .expect("exact owner must stage backing reply");
+        assert_eq!(
+            stock.pending_native_descriptor_transaction(owner, root, txn.id.generation),
+            Some(txn)
+        );
+        assert_eq!(inventory.snapshot().mappings.len(), 3);
+    }
 }

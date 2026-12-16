@@ -8131,14 +8131,17 @@ impl HvfInner {
                                     "native run failure has no retained ABI region".into(),
                                 )
                             })?;
-                        let pointer = crate::metadata_grant::abi_stack_ptr::<
-                            carrick_core_abi::NativeRunFailure,
-                        >(region, cpu, address)
-                        .ok_or_else(|| {
-                            TrapError::Hypervisor(
-                                "native run failure outside stopped CPU stack".into(),
-                            )
-                        })?;
+                        // SAFETY: `cpu` is synchronously stopped at its native-run-failure
+                        // crossing and exclusively owns its EL1 stack record.
+                        let crossing =
+                            unsafe { crate::metadata_grant::StoppedAbiCrossing::new(region, cpu) };
+                        let record = crossing
+                            .stack_record::<carrick_core_abi::NativeRunFailure>(address)
+                            .ok_or_else(|| {
+                                TrapError::Hypervisor(
+                                    "native run failure outside stopped CPU stack".into(),
+                                )
+                            })?;
                         let ttbr = vcpu.get_sys_reg(SysReg::TTBR0_EL1).map_err(hvf_error)?;
                         let execution = crate::metadata_grant::stopped_execution(region, cpu, ttbr)
                             .ok_or_else(|| {
@@ -8146,8 +8149,6 @@ impl HvfInner {
                                     "native run failure has no live execution".into(),
                                 )
                             })?;
-                        // SAFETY: complete aligned wire record retained by the stopped CPU.
-                        let record = unsafe { &*pointer };
                         let (cause, crossings) = custody
                             .fork_stock
                             .lock()

@@ -412,7 +412,7 @@ pub struct CarrierVmCustody {
         carrick_hal::fork_stock::BorrowedExecSettlements<(), carrick_hal::asid::AsidGeneration>,
     >,
     pub(crate) native_exec_predecessors: parking_lot::Mutex<
-        Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>>,
+        carrick_hal::fork_stock::ExecPredecessorCustody<carrick_hal::asid::AsidGeneration>,
     >,
     pub(crate) guest_capture: std::sync::Arc<crate::guest_capture::GuestCapture>,
 }
@@ -531,24 +531,6 @@ impl CarrierVmCustody {
             self.transfer_carrier,
             receipt,
             execution,
-        )
-    }
-
-    /// Read-only check that the ring's settlement entry and commit effects are
-    /// valid, without consuming the settling entry or advancing the settled
-    /// census (#4145 P0-7).
-    pub(crate) fn validate_native_exec_settlement(
-        &self,
-        predecessor: carrick_el1_abi::ReservationMm,
-        successor: carrick_el1_abi::ReservationMm,
-        effects: carrick_el1_abi::ExecCommitEffects,
-    ) -> Option<carrick_hal::exec_owner::SettledExec> {
-        let mut owner = self.native_exec_preparations.lock();
-        carrick_aarch64::fork_crossing::arm_validate_exec_settlement(
-            &mut owner,
-            predecessor,
-            successor,
-            effects,
         )
     }
 
@@ -802,7 +784,7 @@ impl CarrierVmCustody {
             native_root_waits: Default::default(),
             native_exec_preparations: parking_lot::Mutex::new(NativeExecOwner::default()),
             native_borrowed_execs: parking_lot::Mutex::new(Default::default()),
-            native_exec_predecessors: parking_lot::Mutex::new(Vec::new()),
+            native_exec_predecessors: parking_lot::Mutex::new(Default::default()),
             guest_capture: std::sync::Arc::new(crate::guest_capture::GuestCapture::new()),
         }
     }

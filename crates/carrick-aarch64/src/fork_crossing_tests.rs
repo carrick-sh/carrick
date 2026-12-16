@@ -1214,6 +1214,14 @@ fn serve_child_retire_busy_once_preserves_record_and_pool_then_succeeds() {
             ChildRetireOutcome::EditorBusy(wait) => {
                 assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Editor);
                 assert_eq!(wait.handle().mm().raw(), 5);
+                let reply = outcome.wire_reply();
+                assert_eq!(
+                    reply[0],
+                    carrick_el1_abi::METADATA_GRANT_ERR_BUSY,
+                    "EditorBusy must report METADATA_GRANT_ERR_BUSY, never DENIED"
+                );
+                assert_eq!(reply[1], wait.cause().encode());
+                assert_eq!(reply[2], wait.revision());
             }
             other => panic!("expected EditorBusy while editor is held, got {other:?}"),
         }
@@ -1355,8 +1363,8 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     let lock = carrick_hal::return_settlement::SettlementLock::new();
 
     let stock = core::cell::RefCell::new(stock);
-    // Case 1: loan_pending == true AND predecessor NotNow -> leaf NOT cleared,
-    // pool NOT released, record stays pending, outcome is PredecessorBusy.
+    // Case 1: loan_pending == true AND predecessor Refused -> leaf NOT cleared,
+    // pool NOT released, record refused Stale, stock still live.
     {
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
@@ -1369,46 +1377,6 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
             |_| true,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
-            |_, _, _| ExecPredecessorRelease::NotNow(ExecPredecessorWait::SlotStillOccupied),
-            |_, _, excluded| {
-                let _ = pool.release_mm(excluded);
-            },
-            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
-        )
-        .unwrap();
-        assert_eq!(
-            outcome,
-            ChildRetireOutcome::PredecessorBusy(ExecPredecessorWait::SlotStillOccupied)
-        );
-    }
-    assert_eq!(
-        venue.read_u64(l3_gpa + i3),
-        leaf,
-        "loan_pending == true must suppress clearing the retired L3 leaf"
-    );
-    assert_eq!(
-        pool.ready(5).count(),
-        1,
-        "NotNow predecessor must not release READY grants"
-    );
-    assert!(!stock.borrow().is_quarantined(mm5));
-
-    // Case 2: loan_pending == false AND predecessor Refused -> leaf IS cleared,
-    // pool STILL NOT released, record refused Stale, stock still live.
-    {
-        // SAFETY: stopped crossing on CPU 3.
-        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
-        let outcome = serve_child_retire(
-            &mut crossing,
-            &venue,
-            &lock,
-            [address.raw(), u64::from(CPU), 0],
-            ttbr_a,
-            &noop_deliver,
-            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |_| false,
             |_, _, _| Ok(()),
             |_| Ok(()),
             |_, _, _| ExecPredecessorRelease::Refused,
@@ -1425,8 +1393,8 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     }
     assert_eq!(
         venue.read_u64(l3_gpa + i3),
-        0,
-        "loan_pending == false must clear the owed retired L3 leaf"
+        leaf,
+        "loan_pending == true must suppress clearing the retired L3 leaf"
     );
     assert_eq!(
         pool.ready(5).count(),
@@ -1444,6 +1412,70 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
         refused.take(binding_a, context_a),
         Some(Err(carrick_el1_abi::ChildRetireRefusal::Stale))
     );
+
+    // Case 2: fresh pending wire record, loan_pending == false AND predecessor
+    // NotNow (e.g., transfer pin / occupied slot on exec predecessor):
+    // retired L3 leaf IS cleared, child A retires cleanly (METADATA_GRANT_SUCCESS,
+    // never DENIED), READY grants released, stock quarantined, while the caller's
+    // NotNow predecessor stays deferred in `ExecPredecessorCustody::release_permitted`
+    // for the next drain (#4170 P0-1).
+    let fresh_record = carrick_el1_abi::NativeChildRetire::new(binding_a, context_a).unwrap();
+    // SAFETY: aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .write(fresh_record);
+    }
+    let mut deferred_predecessor = false;
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &venue,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |_| false,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| {
+                deferred_predecessor = true;
+                ExecPredecessorRelease::NotNow(ExecPredecessorWait::SlotStillOccupied)
+            },
+            |_, _, excluded| {
+                let _ = pool.release_mm(excluded);
+            },
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0]),
+            "NotNow predecessor must defer reclamation rather than denying child retirement"
+        );
+    }
+    assert!(deferred_predecessor);
+    assert_eq!(
+        venue.read_u64(l3_gpa + i3),
+        0,
+        "loan_pending == false must clear the owed retired L3 leaf"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        0,
+        "child A's READY pool grants must be released on committed retirement"
+    );
+    assert!(stock.borrow().is_quarantined(mm5));
+    // SAFETY: exclusive test read after crossing ended.
+    let mut accepted = unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .read()
+    };
+    assert_eq!(accepted.take(binding_a, context_a), Some(Ok(())));
 }
 
 struct StubPrepared {
@@ -1775,10 +1807,15 @@ fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
             carrick_el1_abi::ExecPredecessorCustody::Replace,
         )
         .unwrap();
-    let mut held_receipt = match commit {
-        carrick_hal::fork_stock::ExecCommit::Replaced(receipt) => Some(receipt),
+    let mut predecessors = carrick_hal::fork_stock::ExecPredecessorCustody::<
+        carrick_hal::asid::AsidGeneration,
+    >::default();
+    match commit {
+        carrick_hal::fork_stock::ExecCommit::Replaced(receipt) => predecessors.adopt(receipt),
         _ => panic!("expected Replaced exec commit"),
-    };
+    }
+    assert_eq!(predecessors.adopted_len(), 1);
+    assert_eq!(predecessors.release_permitted_len(), 0);
 
     // Prepare real ExecPreparations in `settling` state for (5 -> 6).
     // SAFETY: test owns predecessor handle.
@@ -1865,11 +1902,11 @@ fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
     let run_op12 =
         |owner: &mut carrick_hal::exec_owner::ExecPreparations<()>,
          stock: &mut carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
-         held: &mut Option<
-            carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+         predecessors: &mut carrick_hal::fork_stock::ExecPredecessorCustody<
+            carrick_hal::asid::AsidGeneration,
         >| {
             let owner = core::cell::RefCell::new(owner);
-            let held_cell = core::cell::RefCell::new(held);
+            let pred_cell = core::cell::RefCell::new(predecessors);
             serve_exec_settle(
                 region,
                 cpu,
@@ -1878,18 +1915,14 @@ fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
                 u64::from(CPU),
                 effects.bits(),
                 succ_ttbr,
-                |p, s| {
-                    held_cell
-                        .borrow()
-                        .filter(|r| r.predecessor() == p && r.successor() == s)
-                },
-                |p, s, e| arm_validate_exec_settlement(&mut owner.borrow_mut(), p, s, e),
+                |p, s| pred_cell.borrow().has_adopted(p, s),
                 |p, s, e| arm_route_exec_settlement(&mut owner.borrow_mut(), p, s, e),
+                |p, s| pred_cell.borrow_mut().permit_release(p, s),
                 |zone, receipt| {
                     let mut ledger = carrick_hal::fork_stock::NoTableLedger;
                     let mut sink = carrick_hal::fork_stock::DropReleases::new(carrier);
                     // SAFETY: test stock holds no real table pages to clear.
-                    let res = unsafe {
+                    unsafe {
                         settle_arm_exec_predecessor(
                             stock,
                             &mut ledger,
@@ -1902,64 +1935,86 @@ fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
                             receipt,
                         )
                     }
-                    .unwrap();
-                    if res == ExecPredecessorRelease::Released {
-                        **held_cell.borrow_mut() = None;
-                    }
-                    res
+                    .unwrap()
                 },
+                |receipt| pred_cell.borrow_mut().defer_permitted(receipt),
                 |_, _, _, _, _, _| Ok(false),
             )
             .unwrap()
         };
+    let run_drain =
+        |stock: &mut carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+         predecessors: &mut carrick_hal::fork_stock::ExecPredecessorCustody<
+            carrick_hal::asid::AsidGeneration,
+        >| {
+            let permitted = predecessors.take_permitted();
+            drain_arm_exec_predecessors(
+                permitted,
+                |receipt| {
+                    let mut ledger = carrick_hal::fork_stock::NoTableLedger;
+                    let mut sink = carrick_hal::fork_stock::DropReleases::new(carrier);
+                    // SAFETY: test stock holds no real table pages to clear.
+                    unsafe {
+                        settle_arm_exec_predecessor(
+                            stock,
+                            &mut ledger,
+                            &NoVenue,
+                            &mut sink,
+                            &NoopResolver,
+                            &NoopInventory,
+                            region,
+                            zone,
+                            receipt,
+                        )
+                    }
+                    .unwrap()
+                },
+                |receipt| predecessors.defer_permitted(receipt),
+            )
+        };
 
-    // 1. Predecessor 5 still published -> SpaceStillPublished; settling intact.
+    // 1. Predecessor 5 still published -> op 12 commits exec settlement ONCE,
+    //    moves receipt into `release_permitted`, and answers Deferred(SpaceStillPublished)
+    //    with wire reply `[METADATA_GRANT_SUCCESS, 1, 0, 0]` (never DENIED, #4170 P0-2).
+    let outcome = run_op12(&mut owner, &mut stock, &mut predecessors);
     assert_eq!(
-        run_op12(&mut owner, &mut stock, &mut held_receipt),
-        ExecSettleOutcome::NotNow(ExecPredecessorWait::SpaceStillPublished)
+        outcome,
+        ExecSettleOutcome::Deferred(ExecPredecessorWait::SpaceStillPublished)
     );
-    assert_eq!(owner.settling(), 1);
-    assert_eq!(owner.census().settled, 0);
-    assert!(held_receipt.is_some());
-
-    // 2. Unpublish 5, keep peer slot 1 occupying 5 -> SlotStillOccupied.
-    zone.spaces.close(pred_space);
-    zone.spaces.free(pred_space);
     assert_eq!(
-        run_op12(&mut owner, &mut stock, &mut held_receipt),
-        ExecSettleOutcome::NotNow(ExecPredecessorWait::SlotStillOccupied)
-    );
-    assert_eq!(owner.settling(), 1);
-    assert_eq!(owner.census().settled, 0);
-    assert!(held_receipt.is_some());
-
-    // 3. Release peer slot 1 while a REAL transfer pin blocks `release_mm_memory`
-    //    -> real `ForkStock::settle_exec_predecessor` returns `ReleaseNotNow(NextDrain)`.
-    zone.release_space(peer_slot);
-    assert_eq!(
-        run_op12(&mut owner, &mut stock, &mut held_receipt),
-        ExecSettleOutcome::NotNow(ExecPredecessorWait::Release(
-            carrick_core_abi::mm::ReleaseWait::NextDrain
-        ))
-    );
-    assert_eq!(owner.settling(), 1);
-    assert_eq!(owner.census().settled, 0);
-    assert!(held_receipt.is_some());
-
-    // 4. Release the real transfer pin, retry op 12 -> Settled exactly once!
-    drop(transfer_pin);
-    assert_eq!(
-        run_op12(&mut owner, &mut stock, &mut held_receipt),
-        ExecSettleOutcome::Settled
+        outcome.wire_reply(),
+        [METADATA_GRANT_SUCCESS, 1, 0, 0],
+        "Deferred op 12 must answer SUCCESS+deferred=1, never DENIED"
     );
     assert_eq!(owner.settling(), 0);
     assert_eq!(owner.census().settled, 1);
-    assert!(held_receipt.is_none());
+    assert_eq!(predecessors.adopted_len(), 0);
+    assert_eq!(predecessors.release_permitted_len(), 1);
 
-    // 5. Duplicate retry is refused and census stays 1.
-    assert_eq!(
-        run_op12(&mut owner, &mut stock, &mut held_receipt),
-        ExecSettleOutcome::Denied
-    );
+    // 2. Unpublish 5, keep peer slot 1 occupying 5 -> drain still defers
+    //    (SlotStillOccupied), keeping receipt queued and unreleased.
+    zone.spaces.close(pred_space);
+    zone.spaces.free(pred_space);
+    assert_eq!(run_drain(&mut stock, &mut predecessors), (0, 1));
+    assert_eq!(predecessors.release_permitted_len(), 1);
+
+    // 3. Release peer slot 1 while a REAL transfer pin blocks `release_mm_memory`
+    //    -> real `ForkStock::settle_exec_predecessor` returns `ReleaseNotNow(NextDrain)`,
+    //    so drain still defers without dropping the receipt.
+    zone.release_space(peer_slot);
+    assert_eq!(run_drain(&mut stock, &mut predecessors), (0, 1));
+    assert_eq!(predecessors.release_permitted_len(), 1);
+
+    // 4. Release the real transfer pin -> drain releases predecessor EXACTLY ONCE!
+    drop(transfer_pin);
+    assert_eq!(run_drain(&mut stock, &mut predecessors), (1, 0));
+    assert_eq!(predecessors.release_permitted_len(), 0);
+
+    // 5. Second drain is a clean no-op, and duplicate op 12 is Denied while
+    //    census stays 1 (no double settlement, no double predecessor release).
+    assert_eq!(run_drain(&mut stock, &mut predecessors), (0, 0));
+    let dup = run_op12(&mut owner, &mut stock, &mut predecessors);
+    assert_eq!(dup, ExecSettleOutcome::Denied);
+    assert_eq!(dup.wire_reply(), [METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     assert_eq!(owner.census().settled, 1);
 }

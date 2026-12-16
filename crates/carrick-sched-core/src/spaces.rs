@@ -656,16 +656,19 @@ pub struct SpaceGrant {
 
 /// Exclusive rollback authority minted ONLY by [`AddressSpaces::try_bind_initial_root`]
 /// when the caller wins the atomic `0 -> (ttbr0, ttbr1)` initial-root bind on a
-/// `GATE_CLOSED | GATE_INITIAL_BIND` space entry (#4145 P0-6).
+/// `GATE_CLOSED | GATE_INITIAL_BIND` space entry (#4145 P0-6, #4170 P0-3).
 ///
-/// Non-`Copy` and non-`Clone`: a losing binder never receives one and therefore
-/// cannot unbind the winner's root, nor can a winner unbind the same bind twice.
+/// Bound by borrow (`'a`) to the exact issuing [`AddressSpaces`] table,
+/// non-`Copy`, and non-`Clone`: a losing binder never receives one, a winner
+/// cannot unbind twice, and a token minted by table `A` cannot unbind table `B`
+/// even when both tables share identical `(index, key, ttbr0, ttbr1)`.
 ///
 /// Safe external code cannot forge an `InitialRootBinding`:
 /// ```compile_fail,E0451
-/// use carrick_sched_core::{InitialRootBinding, SpaceIndex};
-/// fn forge(index: SpaceIndex) -> InitialRootBinding {
+/// use carrick_sched_core::{AddressSpaces, InitialRootBinding, SpaceIndex};
+/// fn forge<'a>(spaces: &'a AddressSpaces, index: SpaceIndex) -> InitialRootBinding<'a> {
 ///     InitialRootBinding {
+///         spaces,
 ///         index,
 ///         key: 1,
 ///         ttbr0: 0x30_000,
@@ -676,25 +679,83 @@ pub struct SpaceGrant {
 ///
 /// A binding is linear and cannot be unbound twice:
 /// ```compile_fail,E0382
+/// use carrick_sched_core::InitialRootBinding;
+/// fn double_unbind(binding: InitialRootBinding<'_>) {
+///     let _ = binding.unbind();
+///     let _ = binding.unbind();
+/// }
+/// ```
+///
+/// A binding is bound to its issuing table and cannot be applied to another table:
+/// ```compile_fail,E0599
 /// use carrick_sched_core::{AddressSpaces, InitialRootBinding};
-/// fn double_unbind(spaces: &AddressSpaces, binding: InitialRootBinding) {
-///     let _ = spaces.unbind_initial_root(binding);
-///     let _ = spaces.unbind_initial_root(binding);
+/// fn cross_table(other: &AddressSpaces, binding: InitialRootBinding<'_>) {
+///     let _ = other.unbind_initial_root(binding);
+/// }
+/// ```
+///
+/// A binding cannot outlive its issuing [`AddressSpaces`]:
+/// ```compile_fail,E0597
+/// use carrick_sched_core::{AddressSpaces, InitialRootBinding};
+/// fn escape() -> InitialRootBinding<'static> {
+///     let spaces = AddressSpaces::new();
+///     let index = spaces.publish_closed(70, 0, 0).unwrap();
+///     spaces.mark_initial_bindable(index);
+///     spaces.try_bind_initial_root(index, 70, 0x30_000, 0x30_000).unwrap()
 /// }
 /// ```
 #[must_use = "commit or unbind an acquired initial root binding"]
-#[derive(Debug, PartialEq, Eq)]
-pub struct InitialRootBinding {
+pub struct InitialRootBinding<'a> {
+    spaces: &'a AddressSpaces,
     index: SpaceIndex,
     key: u64,
     ttbr0: u64,
     ttbr1: u64,
 }
 
-impl InitialRootBinding {
+impl core::fmt::Debug for InitialRootBinding<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InitialRootBinding")
+            .field("index", &self.index)
+            .field("key", &self.key)
+            .field("ttbr0", &self.ttbr0)
+            .field("ttbr1", &self.ttbr1)
+            .finish()
+    }
+}
+
+impl InitialRootBinding<'_> {
     /// Finalize this initial-root bind so the bound roots remain installed for
     /// the ring's `open` transition.
     pub fn commit(self) {}
+
+    /// Consume this binding on its exact issuing [`AddressSpaces`] while the
+    /// publication is still `GATE_CLOSED | GATE_INITIAL_BIND`, restoring both
+    /// roots to zero atomically.
+    pub fn unbind(self) -> bool {
+        let entry = self.spaces.entry(self.index);
+        if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
+            || entry.key.load(Ordering::SeqCst) != self.key
+            || entry.ttbr1.load(Ordering::Acquire) != self.ttbr1
+        {
+            return false;
+        }
+        match entry
+            .ttbr0
+            .compare_exchange(self.ttbr0, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let _ = entry.ttbr1.compare_exchange(
+                    self.ttbr1,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                true
+            }
+            Err(_) => false,
+        }
+    }
 
     pub const fn ttbr0(&self) -> u64 {
         self.ttbr0
@@ -1450,7 +1511,7 @@ impl AddressSpaces {
         key: u64,
         ttbr0: u64,
         ttbr1: u64,
-    ) -> Option<InitialRootBinding> {
+    ) -> Option<InitialRootBinding<'_>> {
         if !self.can_bind_initial_root(index, key, ttbr0, ttbr1) {
             return None;
         }
@@ -1475,6 +1536,7 @@ impl AddressSpaces {
             .compare_exchange(0, ttbr0, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => Some(InitialRootBinding {
+                spaces: self,
                 index,
                 key,
                 ttbr0,
@@ -1496,34 +1558,6 @@ impl AddressSpaces {
         self.try_bind_initial_root(index, key, ttbr0, ttbr1)
             .map(InitialRootBinding::commit)
             .is_some()
-    }
-
-    /// Host: consume an acquired [`InitialRootBinding`] on a still-closed
-    /// `GATE_CLOSED | GATE_INITIAL_BIND` publication whose exec adoption was
-    /// refused before opening, restoring both roots to zero atomically.
-    pub fn unbind_initial_root(&self, binding: InitialRootBinding) -> bool {
-        let entry = self.entry(binding.index);
-        if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
-            || entry.key.load(Ordering::SeqCst) != binding.key
-            || entry.ttbr1.load(Ordering::Acquire) != binding.ttbr1
-        {
-            return false;
-        }
-        match entry
-            .ttbr0
-            .compare_exchange(binding.ttbr0, 0, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                let _ = entry.ttbr1.compare_exchange(
-                    binding.ttbr1,
-                    0,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-                true
-            }
-            Err(_) => false,
-        }
     }
 
     /// EL1: a broadcast invalidation of the space's ASID covered the
@@ -2457,9 +2491,36 @@ mod tests {
         let grant = spaces.closed_grant(index, 70).expect("winner stays bound");
         assert_eq!((grant.ttbr0, grant.ttbr1), (0x30_000, 0x30_000));
         // Only the winner's exclusive InitialRootBinding can unbind it.
-        assert!(spaces.unbind_initial_root(winner));
+        assert!(winner.unbind());
         assert!(spaces.closed_grant(index, 70).is_none());
         assert!(spaces.can_bind_initial_root(index, 70, 0x40_000, 0x40_000));
+    }
+
+    #[test]
+    fn initial_root_binding_unbinds_only_its_issuing_table() {
+        let table_a = AddressSpaces::new();
+        let table_b = AddressSpaces::new();
+        let idx_a = table_a.publish_closed(70, 0, 0).unwrap();
+        let idx_b = table_b.publish_closed(70, 0, 0).unwrap();
+        assert_eq!(idx_a, idx_b);
+        assert!(table_a.mark_initial_bindable(idx_a));
+        assert!(table_b.mark_initial_bindable(idx_b));
+        let token_a = table_a
+            .try_bind_initial_root(idx_a, 70, 0x30_000, 0x30_000)
+            .unwrap();
+        let token_b = table_b
+            .try_bind_initial_root(idx_b, 70, 0x30_000, 0x30_000)
+            .unwrap();
+        token_b.commit();
+        assert!(token_a.unbind());
+        assert!(
+            table_a.closed_grant(idx_a, 70).is_none(),
+            "table A must be cleared by table A's binding"
+        );
+        let grant_b = table_b
+            .closed_grant(idx_b, 70)
+            .expect("table B must remain byte-identical after table A's binding unbinds");
+        assert_eq!((grant_b.ttbr0, grant_b.ttbr1), (0x30_000, 0x30_000));
     }
 
     #[test]
