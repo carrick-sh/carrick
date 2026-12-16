@@ -529,6 +529,27 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         Ok(())
     }
 
+    /// Publish one release `cause` on `mm`'s live notification source
+    /// through `venue`, so every parker that observed that cause re-probes
+    /// once. The source is held while the release publishes. `false`, with
+    /// nothing published, when `mm` has no live source: no caller can be
+    /// parked on one of its causes.
+    pub fn publish_space_release(
+        &self,
+        mm: NonZeroU64,
+        cause: SpaceWaitCause,
+        venue: SpaceReleaseVenue<'_, C>,
+    ) -> bool {
+        let Some(lease) = self
+            .space_entry(mm)
+            .and_then(|entry| entry.live_notifications().ok())
+        else {
+            return false;
+        };
+        venue.publish(lease.reserve(cause));
+        true
+    }
+
     /// Publish a carrier-wide `SpaceWaitCause::Metadata` wake to every
     /// currently live address space so waiters parked on metadata capacity or
     /// residency growth re-probe once new capacity arrives.
@@ -536,11 +557,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// every live address space when a slot settled before decoding `mm`.
     pub fn notify_transfer_waiters(&self, mm: Option<NonZeroU64>, venue: SpaceReleaseVenue<'_, C>) {
         if let Some(mm) = mm {
-            if let Some(entry) = self.space_entry(mm)
-                && let Ok(lease) = entry.live_notifications()
-            {
-                venue.publish(lease.reserve(SpaceWaitCause::Transfer));
-            }
+            self.publish_space_release(mm, SpaceWaitCause::Transfer, venue);
             return;
         }
         for raw in 0..super::ADDRESS_SPACES {

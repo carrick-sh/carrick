@@ -537,7 +537,7 @@ impl Spares {
 }
 
 #[repr(C)]
-pub struct SharedReservations<Policy: ReservationPolicy, Geometry: ReservationGeometry> {
+pub struct SharedReservations<Policy = (), Geometry = ()> {
     marker: core::marker::PhantomData<(Policy, Geometry)>,
     layout_hash: AtomicU64,
     prepared_sequence: AtomicU64,
@@ -563,9 +563,24 @@ pub struct SharedReservations<Policy: ReservationPolicy, Geometry: ReservationGe
     storage: storage::Storage,
 }
 
-impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
-    SharedReservations<Policy, Geometry>
-{
+/// Policy- and geometry-neutral view of [`SharedReservations`] for whole-MM
+/// retirement settlement and lock-free inspection.
+///
+/// The layout is identical to every instantiated `SharedReservations<P, G>`
+/// (`PhantomData<(Policy, Geometry)>` is zero-sized with alignment 1), while
+/// root admission and lock methods require `Policy: ReservationPolicy` and
+/// `Geometry: ReservationGeometry` so a carrier holding only this view cannot
+/// initialize or lock a root:
+///
+/// ```compile_fail,E0599
+/// use carrick_core::mm::reservation::RetiredReservationTable;
+/// fn cannot_init(table: &RetiredReservationTable) {
+///     table.init();
+/// }
+/// ```
+pub type RetiredReservationTable = SharedReservations<(), ()>;
+
+impl<Policy, Geometry> SharedReservations<Policy, Geometry> {
     pub const LAYOUT_HASH: u64 = {
         let words = [
             VERSION,
@@ -1792,6 +1807,12 @@ impl<
             Policy::mapping(&n, generation).ok()?,
             ReservationIncarnation::new(n.incarnation)?,
         ))
+    }
+    /// The committed incarnation of the node covering `address`, independent of
+    /// personality policy decoding. Used by neutral absent-source checks.
+    pub fn node_incarnation(&mut self, address: u64) -> Option<ReservationIncarnation> {
+        let n = self.node_at(address)?;
+        ReservationIncarnation::new(n.incarnation)
     }
     /// Observe one committed generation in address order, one node read per
     /// node, adjacent nodes of one Linux mapping merged into one visit. The
@@ -8308,9 +8329,7 @@ impl<
 /// Whole-MM settlement of a retired root's owed returns, at table level: no
 /// root guard exists for a retired MM, and nothing else touches its slots
 /// (claims take only free slots, and no root publishes its key again).
-impl<Policy: ReservationPolicy, Geometry: ReservationGeometry> RetiredReturns
-    for SharedReservations<Policy, Geometry>
-{
+impl<Policy, Geometry> RetiredReturns for SharedReservations<Policy, Geometry> {
     fn settle_whole_mm(&self, receipt: MmReleaseReceipt) -> Result<usize, Refusal> {
         let mm = receipt.mm().raw();
         let owed = || {

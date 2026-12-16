@@ -654,6 +654,57 @@ pub struct SpaceGrant {
     pub cow_owed: Option<u64>,
 }
 
+/// Exclusive rollback authority minted ONLY by [`AddressSpaces::try_bind_initial_root`]
+/// when the caller wins the atomic `0 -> (ttbr0, ttbr1)` initial-root bind on a
+/// `GATE_CLOSED | GATE_INITIAL_BIND` space entry (#4145 P0-6).
+///
+/// Non-`Copy` and non-`Clone`: a losing binder never receives one and therefore
+/// cannot unbind the winner's root, nor can a winner unbind the same bind twice.
+///
+/// Safe external code cannot forge an `InitialRootBinding`:
+/// ```compile_fail,E0451
+/// use carrick_sched_core::{InitialRootBinding, SpaceIndex};
+/// fn forge(index: SpaceIndex) -> InitialRootBinding {
+///     InitialRootBinding {
+///         index,
+///         key: 1,
+///         ttbr0: 0x30_000,
+///         ttbr1: 0x30_000,
+///     }
+/// }
+/// ```
+///
+/// A binding is linear and cannot be unbound twice:
+/// ```compile_fail,E0382
+/// use carrick_sched_core::{AddressSpaces, InitialRootBinding};
+/// fn double_unbind(spaces: &AddressSpaces, binding: InitialRootBinding) {
+///     let _ = spaces.unbind_initial_root(binding);
+///     let _ = spaces.unbind_initial_root(binding);
+/// }
+/// ```
+#[must_use = "commit or unbind an acquired initial root binding"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct InitialRootBinding {
+    index: SpaceIndex,
+    key: u64,
+    ttbr0: u64,
+    ttbr1: u64,
+}
+
+impl InitialRootBinding {
+    /// Finalize this initial-root bind so the bound roots remain installed for
+    /// the ring's `open` transition.
+    pub fn commit(self) {}
+
+    pub const fn ttbr0(&self) -> u64 {
+        self.ttbr0
+    }
+
+    pub const fn ttbr1(&self) -> u64 {
+        self.ttbr1
+    }
+}
+
 /// Host-test seam at the end of an editor release (#3708): a witness runs a
 /// peer lane at the exact instant an MM's editor word clears, so a window
 /// between that release and a later step of the same operation is
@@ -1367,31 +1418,111 @@ impl AddressSpaces {
         (ttbr0 != 0 && entry.key.load(Ordering::SeqCst) == key).then_some(ttbr0)
     }
 
-    /// Host: bind the physical root to one exact never-opened publication.
-    /// The ring owns publication and the host may only fill the initially-zero
-    /// roots once while the initial-bind gate is still held.
-    pub fn bind_initial_root(&self, index: SpaceIndex, key: u64, ttbr0: u64, ttbr1: u64) -> bool {
+    /// Host: pure read-only check that [`Self::try_bind_initial_root`] can bind
+    /// `(ttbr0, ttbr1)` to this never-opened `GATE_CLOSED | GATE_INITIAL_BIND`
+    /// publication, without mutating the entry.
+    pub fn can_bind_initial_root(
+        &self,
+        index: SpaceIndex,
+        key: u64,
+        ttbr0: u64,
+        ttbr1: u64,
+    ) -> bool {
         if ttbr0 == 0 || ttbr1 == 0 {
             return false;
         }
         let entry = self.entry(index);
+        entry.gate.load(Ordering::SeqCst) == (GATE_CLOSED | GATE_INITIAL_BIND)
+            && entry.key.load(Ordering::SeqCst) == key
+            && entry.ttbr0.load(Ordering::Acquire) == 0
+            && entry.ttbr1.load(Ordering::Acquire) == 0
+    }
+
+    /// Host: atomically bind `(ttbr0, ttbr1)` to one exact never-opened
+    /// `GATE_CLOSED | GATE_INITIAL_BIND` publication, returning the exclusive
+    /// [`InitialRootBinding`] rollback token ONLY to the winning binder.
+    ///
+    /// Claims `ttbr1` via `compare_exchange(0, ttbr1)` BEFORE writing `ttbr0`
+    /// so a racing loser never clobbers a winner's `ttbr1` or `ttbr0` (#4145 P0-6).
+    pub fn try_bind_initial_root(
+        &self,
+        index: SpaceIndex,
+        key: u64,
+        ttbr0: u64,
+        ttbr1: u64,
+    ) -> Option<InitialRootBinding> {
+        if !self.can_bind_initial_root(index, key, ttbr0, ttbr1) {
+            return None;
+        }
+        let entry = self.entry(index);
+        if entry
+            .ttbr1
+            .compare_exchange(0, ttbr1, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return None;
+        }
         if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
             || entry.key.load(Ordering::SeqCst) != key
-            || entry.ttbr0.load(Ordering::Acquire) != 0
-            || entry.ttbr1.load(Ordering::Acquire) != 0
         {
-            return false;
+            let _ = entry
+                .ttbr1
+                .compare_exchange(ttbr1, 0, Ordering::AcqRel, Ordering::Acquire);
+            return None;
         }
-        entry.ttbr1.store(ttbr1, Ordering::Release);
         match entry
             .ttbr0
             .compare_exchange(0, ttbr0, Ordering::AcqRel, Ordering::Acquire)
         {
-            Ok(_) => true,
+            Ok(_) => Some(InitialRootBinding {
+                index,
+                key,
+                ttbr0,
+                ttbr1,
+            }),
             Err(_) => {
-                entry.ttbr1.store(0, Ordering::Release);
-                false
+                let _ = entry
+                    .ttbr1
+                    .compare_exchange(ttbr1, 0, Ordering::AcqRel, Ordering::Acquire);
+                None
             }
+        }
+    }
+
+    /// Host: bind the physical root to one exact never-opened publication.
+    /// The ring owns publication and the host may only fill the initially-zero
+    /// roots once while the initial-bind gate is still held.
+    pub fn bind_initial_root(&self, index: SpaceIndex, key: u64, ttbr0: u64, ttbr1: u64) -> bool {
+        self.try_bind_initial_root(index, key, ttbr0, ttbr1)
+            .map(InitialRootBinding::commit)
+            .is_some()
+    }
+
+    /// Host: consume an acquired [`InitialRootBinding`] on a still-closed
+    /// `GATE_CLOSED | GATE_INITIAL_BIND` publication whose exec adoption was
+    /// refused before opening, restoring both roots to zero atomically.
+    pub fn unbind_initial_root(&self, binding: InitialRootBinding) -> bool {
+        let entry = self.entry(binding.index);
+        if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
+            || entry.key.load(Ordering::SeqCst) != binding.key
+            || entry.ttbr1.load(Ordering::Acquire) != binding.ttbr1
+        {
+            return false;
+        }
+        match entry
+            .ttbr0
+            .compare_exchange(binding.ttbr0, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                let _ = entry.ttbr1.compare_exchange(
+                    binding.ttbr1,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -2302,10 +2433,33 @@ mod tests {
         let spaces = AddressSpaces::new();
         let index = spaces.publish_closed(70, 0, 0).unwrap();
         assert!(spaces.mark_initial_bindable(index));
-        assert!(spaces.bind_initial_root(index, 70, 0x30_000, 0x30_000));
+        let winner = spaces
+            .try_bind_initial_root(index, 70, 0x30_000, 0x30_000)
+            .expect("first bind wins");
         assert_eq!(spaces.closed_root_identity(index, 70), Some(0x30_000));
-        assert!(!spaces.bind_initial_root(index, 70, 0x40_000, 0x40_000));
-        assert!(!spaces.bind_initial_root(index, 71, 0x40_000, 0x40_000));
+        // Losing bind (both same-root and different-root) returns None and
+        // leaves both ttbr0 and ttbr1 byte-identical.
+        assert!(
+            spaces
+                .try_bind_initial_root(index, 70, 0x30_000, 0x30_000)
+                .is_none()
+        );
+        assert!(
+            spaces
+                .try_bind_initial_root(index, 70, 0x40_000, 0x50_000)
+                .is_none()
+        );
+        assert!(
+            spaces
+                .try_bind_initial_root(index, 71, 0x40_000, 0x40_000)
+                .is_none()
+        );
+        let grant = spaces.closed_grant(index, 70).expect("winner stays bound");
+        assert_eq!((grant.ttbr0, grant.ttbr1), (0x30_000, 0x30_000));
+        // Only the winner's exclusive InitialRootBinding can unbind it.
+        assert!(spaces.unbind_initial_root(winner));
+        assert!(spaces.closed_grant(index, 70).is_none());
+        assert!(spaces.can_bind_initial_root(index, 70, 0x40_000, 0x40_000));
     }
 
     #[test]

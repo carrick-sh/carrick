@@ -1,13 +1,14 @@
 // CPL0 binding of the shared Linux anonymous reservation owner and native
 // descriptor editor. Physical returns remain journaled for owner settlement.
 use carrick_core_abi::service::ServiceOrigin;
+use carrick_el1::memory::classify_anonymous_range;
 use carrick_el1::memory::reservations::{X86Cpl0Zone, shared_x86_cpl0_guest};
 use carrick_el1::memory::{AnonymousCall, AnonymousCallView};
-use carrick_el1::memory::{X86AnonymousDecode, classify_anonymous_range};
 use carrick_el1_abi::BornInZoneSource;
 use carrick_el1_abi::CurrentTask;
 use carrick_guest_arch::{FrameGpa, GuestLen, RootGpa, UserRange, UserVa};
 use carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords;
+use carrick_mmu_core::x86::owner_mmu::X86Mmu;
 use carrick_personality_linux::dispatch::FamilyCompletion;
 use carrick_personality_linux::entry::{CanonicalCall, SyscallResult};
 use carrick_personality_linux::pending_anonymous::{
@@ -770,12 +771,7 @@ impl carrick_el1::memory::AnonymousBackingProbe for X86AnonymousEditor {
         let root = root.raw();
         let va = va.raw();
         let len = len.raw();
-        classify_anonymous_range::<X86AnonymousDecode>(
-            &|pa| self.words.load(pa).ok(),
-            root,
-            va,
-            len,
-        )
+        classify_anonymous_range::<X86Mmu>(&|pa| self.words.load(pa).ok(), root, va, len)
     }
     fn window_backing(
         &mut self,
@@ -784,7 +780,7 @@ impl carrick_el1::memory::AnonymousBackingProbe for X86AnonymousEditor {
         len: carrick_guest_arch::GuestLen,
         windows: &[(u64, u64)],
     ) -> carrick_el1::memory::Stage1Backing {
-        carrick_el1::memory::classify_window_range::<X86AnonymousDecode>(
+        carrick_el1::memory::classify_window_range::<X86Mmu>(
             &|pa| self.words.load(pa).ok(),
             root.raw(),
             va.raw(),

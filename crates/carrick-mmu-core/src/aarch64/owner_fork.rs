@@ -22,7 +22,7 @@
 
 use crate::aarch64::LeafAccess;
 use crate::owner_mmu::{Aarch64Mmu, OwnerForkMmu, OwnerMmuRefusal};
-use carrick_guest_arch::{FrameGpa, UserVa};
+use carrick_guest_arch::{AnonymousDescriptorDecode, El1PrivateLeafState, FrameGpa, UserVa};
 
 /// Stage-1 translation virtual address bits configured by TCR_EL1 (T0SZ=16).
 pub const VA_BITS: u32 = 48;
@@ -213,6 +213,20 @@ impl OwnerForkMmu for Aarch64Mmu {
         // Replacing a valid table pointer with a different table pointer requires BBM
         // because the old table translation can be cached by concurrent/earlier page walks.
         (before & Self::ADDRESS_MASK) != (after & Self::ADDRESS_MASK)
+    }
+}
+
+impl AnonymousDescriptorDecode for Aarch64Mmu {
+    fn indices(va: UserVa) -> [usize; 4] {
+        crate::aarch64::indices(va.raw())
+    }
+
+    fn next_table(descriptor: u64, level: usize) -> Option<FrameGpa> {
+        Self::is_table(descriptor, level).then_some(FrameGpa::new(descriptor & Self::ADDRESS_MASK))
+    }
+
+    fn private_state(descriptor: u64) -> El1PrivateLeafState {
+        crate::aarch64::el1_private_leaf_state(descriptor)
     }
 }
 

@@ -37,10 +37,16 @@
 use std::num::NonZeroU64;
 
 use carrick_el1_abi::{
-    ForkStockKind, ForkStockRefusal, VforkBorrower, VforkLifecycleExchange, VforkLifecycleKind,
+    ForkLifecycleLoan, ForkStockExchange, ForkStockKind, ForkStockLoan, ForkStockRefusal,
+    ForkStockSettlement, PortalForkRequest, VforkBorrower, VforkLifecycleExchange,
+    VforkLifecycleKind,
 };
+use carrick_guest_arch::{KernelVa, RootGpa};
 
-use super::{ForkStockServiceError, GrantExecution, LentLifecycleGrant};
+use super::frame_venue::{ForkFrameVenue, lifecycle_window, physical_ptr, tables_clean};
+use super::{
+    ForkCustodySink, ForkStockServiceError, GrantExecution, LentLifecycleGrant, LifecycleWindow,
+};
 
 /// How a fork loan's settlement ends.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -250,6 +256,231 @@ pub fn answer_vfork_lifecycle<S: VforkLifecycleStock + ?Sized>(
         }
     };
     answered.unwrap_or(VforkLifecycleAnswer::Malformed)
+}
+
+/// The custody steps every carrier's fork-stock crossing runs on its own
+/// stock, over its own frame venue (#4102 L6a-2 PR 3). Until this slice
+/// they lived in HVF's crossing (`HvfForkStockCrossing`, and the cold
+/// lifecycle qualification in `ForkStockHostCustody`), where soft A64 could
+/// not reach them. A carrier keeps only the mechanics around a step: its
+/// stock's lock, its table ledger, its control capacity and its quarantine
+/// reclaim before a loan, and the parent's byte sources for a reserve.
+impl<T: super::ChildAddressTags, C> super::ForkStock<T, C> {
+    /// Lend a fork loan whose lifecycle record `resolve` qualifies cold, then
+    /// publish the record's exact affinity aliases only once the stock has
+    /// accepted the loan. A refused loan drops the unwritten qualification.
+    /// The lifecycle window outlives this loan and its reclaim.
+    pub fn loan_qualified(
+        &mut self,
+        ledger: &mut impl super::ForkTableLedger,
+        execution: GrantExecution,
+        exchange: &mut ForkStockExchange,
+        resolve: impl FnOnce(ForkLifecycleLoan) -> Option<LifecycleWindow>,
+    ) -> Result<ForkStockLoan, ForkStockRefusal> {
+        let mut prepared = None;
+        let result = self.loan(ledger, execution, exchange, |lifecycle| {
+            prepared =
+                resolve(lifecycle).and_then(|window| window.prepare_affinity_aliases(lifecycle));
+            prepared.is_some()
+        });
+        if result.is_ok() {
+            // An accepted loan consumed the successful cold qualification
+            // above. A lost qualification refuses exposure and leaves the
+            // pending loan retained by the stock until carrier teardown.
+            let Some(prepared) = prepared else {
+                let refusal = ForkStockRefusal::Inventory;
+                exchange.refuse(refusal);
+                return Err(refusal);
+            };
+            prepared.publish();
+        }
+        result
+    }
+
+    /// A borrowing vfork child's lifecycle-only loan (#3799), qualified
+    /// exactly as [`Self::loan_qualified`] qualifies a fork loan's record:
+    /// cold, with its affinity aliases prepared, and published only once
+    /// lent.
+    pub fn lend_lifecycle_qualified(
+        &mut self,
+        execution: GrantExecution,
+        borrower: VforkBorrower,
+        resolve: impl FnOnce(ForkLifecycleLoan) -> Option<LifecycleWindow>,
+    ) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+        let mut prepared = None;
+        let grant = self.lend_lifecycle(execution, borrower, |lifecycle| {
+            prepared =
+                resolve(lifecycle).and_then(|window| window.prepare_affinity_aliases(lifecycle));
+            prepared.is_some()
+        })?;
+        // An accepted loan consumed the successful qualification above.
+        match prepared {
+            Some(prepared) => {
+                prepared.publish();
+                Ok(grant)
+            }
+            None => Err(ForkStockRefusal::Inventory),
+        }
+    }
+}
+
+/// Every page of `pages` resolves to host bytes through `venue`.
+fn tables_resolvable(venue: &(impl ForkFrameVenue + ?Sized), pages: &[RootGpa]) -> bool {
+    pages
+        .iter()
+        .all(|page| physical_ptr::<[u8; 4096]>(venue, page.address()).is_ok())
+}
+
+/// Serve a fork loan on `owner` (op 3, `Loan`): the cold-qualified loan over
+/// the lifecycle window `venue` retains, with a refusal named on the
+/// `el1-native-fork-stock-refusal` probe. `true` when the loan was granted.
+///
+/// # Safety
+///
+/// `venue` is the carrier `owner` serves: it retains, read-write and for the
+/// carrier's life, the lifecycle extent the stock's records lie in and the
+/// table arenas it loans, and the caller holds the stock's exclusion over
+/// the loan's record for the whole call.
+pub unsafe fn serve_loan<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    ledger: &mut impl super::ForkTableLedger,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    execution: GrantExecution,
+    exchange: &mut ForkStockExchange,
+) -> bool {
+    let result = owner.loan_qualified(ledger, execution, exchange, |life| {
+        // SAFETY: the caller's contract: `venue` retains the stock's
+        // lifecycle extent read-write, under the stock's exclusion.
+        unsafe { lifecycle_window(venue, life) }
+    });
+    if let Err(refusal) = result {
+        report_fork_stock_refusal(
+            exchange.request().map(|r| (r.binding, r.context)),
+            Some(execution),
+            &format!("{refusal:?}"),
+        );
+    }
+    result.is_ok()
+}
+
+/// Reserve the child's custody on `owner` (op 3, `Reserve`): the loaned
+/// tables must resolve and be clean in `venue`, and `retain` retains the
+/// parent's custody rows. A custody retained and then refused goes to
+/// `sink`. `true` when the stock admitted the custody.
+///
+/// # Safety
+///
+/// As [`serve_loan`]: `venue` retains the stock's loaned table arenas
+/// read-write, and no published MM reaches the tables it checks.
+pub unsafe fn serve_reserve<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    execution: GrantExecution,
+    settlement: &mut ForkStockSettlement,
+    retain: impl FnOnce(PortalForkRequest, KernelVa, u64) -> Result<C, ForkStockRefusal>,
+    sink: &mut impl ForkCustodySink<C>,
+) -> bool {
+    let result = owner.reserve_custody(
+        execution,
+        settlement,
+        |pages| tables_resolvable(venue, pages),
+        // SAFETY: the stock checks only its own loaned tables, which the
+        // caller's venue retains read-write before any published MM can
+        // reach them.
+        |pages| unsafe { tables_clean(venue, pages) },
+        retain,
+        sink,
+    );
+    if let Err(refusal) = &result {
+        report_fork_stock_refusal(None, Some(execution), &format!("Reserve: {refusal:?}"));
+    }
+    result.is_ok()
+}
+
+/// Commit or abort a loan on `owner` (op 3, `Commit`/`Abort`). An abort's
+/// admitted custody goes to `sink`. A refused settlement is answered in the
+/// record: `Stale` for a stale execution, else `Invalid`. `true` when the
+/// loan settled.
+///
+/// # Safety
+///
+/// As [`serve_loan`].
+pub unsafe fn serve_settle<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    ledger: &mut impl super::ForkTableLedger,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    execution: GrantExecution,
+    settlement: &mut ForkStockSettlement,
+    sink: &mut impl ForkCustodySink<C>,
+) -> bool {
+    let settled = owner.settle(
+        ledger,
+        execution,
+        settlement,
+        |pages| tables_resolvable(venue, pages),
+        // SAFETY: as in `serve_reserve`.
+        |pages| unsafe { tables_clean(venue, pages) },
+        |life| {
+            // SAFETY: as in `serve_loan`.
+            unsafe { lifecycle_window(venue, life) }.is_some_and(|window| window.clear(life))
+        },
+        sink,
+    );
+    match settled {
+        Ok(()) => true,
+        Err(error) => {
+            settlement.refuse(if error == ForkStockServiceError::StaleExecution {
+                ForkStockRefusal::Stale
+            } else {
+                ForkStockRefusal::Invalid
+            });
+            false
+        }
+    }
+}
+
+/// Lend a borrowing vfork child's lifecycle-only loan on `owner` (op 3,
+/// `VforkLend`, #3799), cold-qualified over the lifecycle window `venue`
+/// retains, with a refusal named on the refusal probe. The carrier checks
+/// its control capacity first.
+///
+/// # Safety
+///
+/// As [`serve_loan`].
+pub unsafe fn serve_vfork_lend<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    execution: GrantExecution,
+    borrower: VforkBorrower,
+) -> Result<LentLifecycleGrant, ForkStockRefusal> {
+    owner
+        .lend_lifecycle_qualified(execution, borrower, |life| {
+            // SAFETY: the caller's contract, as in `serve_loan`.
+            unsafe { lifecycle_window(venue, life) }
+        })
+        .inspect_err(|refusal| {
+            report_fork_stock_refusal(None, Some(execution), &format!("VforkLend: {refusal:?}"));
+        })
+}
+
+/// Return the vfork lifecycle loan the guest names `raw` on `owner` (op 3,
+/// `VforkReturn`): its lifecycle window in `venue` is cleared before the
+/// record goes back to the stock.
+///
+/// # Safety
+///
+/// As [`serve_loan`].
+pub unsafe fn serve_vfork_return<T: super::ChildAddressTags, C>(
+    owner: &mut super::ForkStock<T, C>,
+    venue: &(impl ForkFrameVenue + ?Sized),
+    raw: NonZeroU64,
+    execution: GrantExecution,
+    borrower: VforkBorrower,
+) -> Result<(), ForkStockServiceError> {
+    owner.return_lent_lifecycle_named(raw, execution, borrower, |life| {
+        // SAFETY: as above.
+        unsafe { lifecycle_window(venue, life) }.is_some_and(|window| window.clear(life))
+    })
 }
 
 /// Name a fork-stock refusal on the `el1-native-fork-stock-refusal` probe:

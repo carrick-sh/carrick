@@ -39,6 +39,133 @@ impl<'a> RetainedAbiRegion<'a> {
             .is_multiple_of(core::mem::align_of::<T>())
             .then_some(pointer.cast())
     }
+
+    /// The guest's shared reservation table in the retained carrier region,
+    /// where a retired MM's root leaves its owed returns for the MM's release
+    /// receipt ([`carrick_hal::fork_stock::release_unpublished_child_mm`]).
+    ///
+    /// Returns the policy- and geometry-neutral
+    /// [`carrick_core::mm::reservation::RetiredReservationTable`] view, whose
+    /// layout and `LAYOUT_HASH` are identical to the EL1 reservation table and
+    /// which exposes only whole-MM retired-return settlement and lock-free
+    /// inspection.
+    pub fn retired_reservations(
+        self,
+    ) -> Option<&'a carrick_core::mm::reservation::RetiredReservationTable> {
+        let pointer = self.record_ptr::<carrick_core::mm::reservation::RetiredReservationTable>(
+            carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+        )?;
+        // SAFETY: the zero-valid reservation table in the retained EL1 region;
+        // every field is atomic or guarded by its owner's root lock, and
+        // whole-MM settlement touches only retired MMs' deferred-return slots.
+        Some(unsafe { &*pointer })
+    }
+
+    /// The guest's shared COW grant pool in the retained carrier region.
+    pub fn cow_grant_pool(self) -> Option<&'a carrick_el1_abi::CowGrantPool> {
+        let pointer = self.record_ptr::<carrick_el1_abi::CowGrantPool>(
+            carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET as usize,
+        )?;
+        // SAFETY: zero-valid atomic `CowGrantPool` at its fixed ABI offset in
+        // the retained EL1 region for `'a`.
+        Some(unsafe { &*pointer })
+    }
+}
+
+/// Exclusive host authority over one stopped AArch64 CPU's ABI stack for a
+/// single synchronous crossing (ops 5, 11, 13).
+///
+/// Non-`Copy` and non-`Clone`: readers tie their lifetime to `&self`
+/// ([`Self::stack_record`]) and mutable crossing handlers take `&mut self`,
+/// making overlapping shared/mutable stack-record views and re-entrant handler
+/// calls from inside callbacks unrepresentable in safe Rust (#4145 P0-1).
+///
+/// Safe code cannot construct a crossing directly:
+/// ```compile_fail,E0133
+/// use carrick_aarch64::stopped_abi::{RetainedAbiRegion, StoppedAbiCrossing};
+/// use carrick_guest_arch::CpuId;
+/// fn forge(region: RetainedAbiRegion<'_>, cpu: CpuId) -> StoppedAbiCrossing<'_> {
+///     StoppedAbiCrossing::new(region, cpu)
+/// }
+/// ```
+///
+/// Safe code cannot keep a stack-record reader alive across a mutable crossing:
+/// ```compile_fail,E0502
+/// use carrick_aarch64::fork_crossing::serve_exec_cancel;
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_el1_abi::NativeExecCancellation;
+/// use carrick_guest_arch::KernelVa;
+/// fn overlap(mut crossing: StoppedAbiCrossing<'_>, addr: KernelVa) {
+///     let reader = crossing.stack_record::<NativeExecCancellation>(addr);
+///     let _ = serve_exec_cancel(&mut crossing, addr, 0, 0, |_, _| None::<()>, |_| {});
+///     let _ = reader;
+/// }
+/// ```
+///
+/// A callback cannot re-enter a mutable crossing while the outer handler holds
+/// `&mut StoppedAbiCrossing`:
+/// ```compile_fail,E0499
+/// use carrick_aarch64::fork_crossing::serve_exec_cancel;
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_guest_arch::KernelVa;
+/// fn reenter(mut crossing: StoppedAbiCrossing<'_>, addr: KernelVa) {
+///     let _ = serve_exec_cancel(
+///         &mut crossing,
+///         addr,
+///         0,
+///         0,
+///         |_, _| {
+///             let _ = serve_exec_cancel(&mut crossing, addr, 0, 0, |_, _| None::<()>, |_| {});
+///             None::<()>
+///         },
+///         |_| {},
+///     );
+/// }
+/// ```
+#[derive(Debug)]
+pub struct StoppedAbiCrossing<'a> {
+    region: RetainedAbiRegion<'a>,
+    cpu: carrick_guest_arch::CpuId,
+}
+
+impl<'a> StoppedAbiCrossing<'a> {
+    /// Claim exclusive access to `cpu`'s stopped EL1 ABI stack inside `region`
+    /// for one synchronous host crossing.
+    ///
+    /// # Safety
+    /// `cpu` must be synchronously stopped on the host for this crossing, and
+    /// no other [`StoppedAbiCrossing`] or raw reference to `cpu`'s EL1 stack
+    /// may coexist for `'a`.
+    pub unsafe fn new(region: RetainedAbiRegion<'a>, cpu: carrick_guest_arch::CpuId) -> Self {
+        Self { region, cpu }
+    }
+
+    pub const fn region(&self) -> RetainedAbiRegion<'a> {
+        self.region
+    }
+
+    pub const fn cpu(&self) -> carrick_guest_arch::CpuId {
+        self.cpu
+    }
+
+    /// Borrow a complete aligned stack record immutably for the lifetime of
+    /// `&self`, preventing any overlapping `&mut self` crossing handler.
+    pub fn stack_record<T>(&self, address: carrick_guest_arch::KernelVa) -> Option<&T> {
+        let pointer = abi_stack_ptr::<T>(self.region, self.cpu, address)?;
+        // SAFETY: `self` exclusively holds `cpu`'s stopped stack for `&self`.
+        Some(unsafe { &*pointer })
+    }
+
+    /// Borrow a complete aligned stack record mutably for the lifetime of
+    /// `&mut self`, preventing overlapping readers and callback re-entry.
+    pub(crate) fn stack_record_mut<T>(
+        &mut self,
+        address: carrick_guest_arch::KernelVa,
+    ) -> Option<&mut T> {
+        let pointer = abi_stack_ptr::<T>(self.region, self.cpu, address)?;
+        // SAFETY: `&mut self` exclusively holds `cpu`'s stopped stack.
+        Some(unsafe { &mut *pointer })
+    }
 }
 
 /// Read only a complete aligned terminal record on the stopped CPU's ABI stack.
@@ -52,14 +179,14 @@ pub fn root_stack_record<'a>(
     Some(unsafe { &*pointer })
 }
 
-/// Read a complete aligned immutable record on the stopped CPU's ABI stack.
-pub fn abi_stack_record<'a, T>(
+/// Read only a complete aligned diagnostic record on the stopped CPU's ABI stack.
+pub fn diagnostic_stack_record<'a>(
     region: RetainedAbiRegion<'a>,
     cpu: carrick_guest_arch::CpuId,
     address: carrick_guest_arch::KernelVa,
-) -> Option<&'a T> {
-    let pointer = abi_stack_ptr::<T>(region, cpu, address)?;
-    // SAFETY: complete aligned immutable record retained on the stopped CPU stack.
+) -> Option<&'a carrick_el1_abi::NativeDiagnostic> {
+    let pointer = abi_stack_ptr::<carrick_el1_abi::NativeDiagnostic>(region, cpu, address)?;
+    // SAFETY: complete aligned immutable diagnostic record on a stopped stack.
     Some(unsafe { &*pointer })
 }
 
@@ -141,6 +268,32 @@ pub fn root_execution(
             ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
         ))?,
     )
+}
+
+/// Authenticate the exact released task on a stopped CPU in pending-retirement
+/// phase (op 5) independently of its former slot record.
+pub fn pending_retirement_child_binding(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+) -> Option<carrick_el1_abi::ExecutionBinding> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
+    carrick_core::entry::pending_retirement_matches(binding, source).then_some(binding)
+}
+
+/// Authenticate the exact released task on a stopped CPU in retired phase
+/// (ops 7 and 10) independently of its former slot record.
+pub fn retired_child_binding(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+) -> Option<carrick_el1_abi::ExecutionBinding> {
+    let slot = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize)?;
+    let (task, zone) = stopped_records(region, cpu)?;
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let source = carrick_el1_abi::BornInZoneSource { zone, slot };
+    carrick_core::entry::retired_matches(binding, source).then_some(binding)
 }
 
 /// Queue head summary captured alongside a [`carrick_el1_abi::ArmEntryBindingFatal`] so
@@ -239,6 +392,66 @@ pub fn entry_binding_fatal_context(
         head_needs_host: zone.head_needs_host(slot),
         head,
     })
+}
+
+/// Test support: a retained EL1 region showing one stopped lane, for the
+/// crossings every AArch64 carrier serves (the shared rows here and each
+/// carrier's own rows over its real stage 2).
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_lane {
+    #![allow(clippy::unwrap_used)]
+    use core::sync::atomic::Ordering;
+
+    /// The stopped lane's task, snapshot generation, thread generation and
+    /// root context generation.
+    pub const TASK: u64 = 41;
+    pub const SNAPSHOT: u64 = 11;
+    pub const THREAD: u64 = 101;
+    pub const ROOT_GENERATION: u64 = 77;
+
+    /// Make the zeroed EL1 region at `region` show CPU `cpu` running MM
+    /// `mm`'s issued root under `ttbr0`: the zone publishes and installs
+    /// the MM's open space on the CPU's slot, and the CPU's current-task
+    /// record names task [`TASK`] at its generations.
+    ///
+    /// # Safety
+    ///
+    /// `region` is the base of a zeroed, 16-byte-aligned EL1 region of
+    /// `EL1_REGION_SIZE` bytes that the caller exclusively owns.
+    pub unsafe fn stopped_lane(region: *mut u8, cpu: u32, mm: u64, ttbr0: u64) {
+        // SAFETY: the caller's zeroed retained ABI storage; all zone fields
+        // accept zero.
+        let zone = unsafe {
+            &*region
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let slot = carrick_guest_arch::SlotId::new(cpu as u8);
+        let space = zone.spaces.publish_closed(mm, ttbr0, ttbr0).unwrap();
+        zone.spaces.open(space);
+        zone.drive(slot, mm, &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(slot, mm, Some(3), 1, &carrick_sched_core::OwedPasses::new());
+        zone.enter_guest(slot);
+        zone.install_space(slot, mm).unwrap();
+        let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+            + cpu as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
+        // SAFETY: the zeroed current-task record of `cpu`'s slot.
+        let task = unsafe {
+            &*region
+                .add(task_offset)
+                .cast::<carrick_el1_abi::CurrentTask>()
+        };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(TASK as i32),
+            carrick_el1_abi::SnapshotGeneration::from_raw(SNAPSHOT),
+            1,
+        );
+        task.mm.key.store(mm, Ordering::Release);
+        task.mm.thread_generation.store(THREAD, Ordering::Release);
+        task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+            core::num::NonZeroU64::new(ROOT_GENERATION).unwrap(),
+        ));
+    }
 }
 
 #[cfg(test)]

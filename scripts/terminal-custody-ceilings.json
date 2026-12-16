@@ -35,7 +35,7 @@
     },
     {
       "crate_name": "carrick-vmm-hvf",
-      "ceiling": 16
+      "ceiling": 15
     },
     {
       "crate_name": "carrick-vmm-kvm",
