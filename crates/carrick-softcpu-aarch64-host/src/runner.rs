@@ -4778,11 +4778,12 @@ mod tests {
                 as *const carrick_el1_abi::CurrentTask)
         };
         assert!(
-            carrick_personality_linux::signal::signal_delivery_before_work(
-                carrick_personality_linux::dispatch::CompletionRoute::Served,
-                &current_task.linux,
-            ),
-            "an owed host kick alone must not defer signal_delivery_before_work"
+            current_task.linux.has_pending_host_work(),
+            "publish_owed_kick must set pending_host_work nonzero so EL1 bounces to the host"
+        );
+        assert!(
+            !current_task.linux.has_owed_return_work(),
+            "an owed host kick alone must not mark owed EL1 return work that defers signal delivery"
         );
         let doorbell = carrick_el1_abi::take_host_work_doorbell(0)
             .expect("taking the doorbell clears an owed host kick");
