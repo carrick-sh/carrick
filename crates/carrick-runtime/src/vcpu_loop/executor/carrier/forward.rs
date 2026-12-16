@@ -296,6 +296,41 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
     Ok(NeutralOutcome::Settled(settled))
 }
 
+/// Settle the resumed host-side vfork continuation. The caller has already
+/// consumed the scheduler's release and still owns the parent's stopped frame.
+/// A normal release restores the parent's identity in the shared MM before
+/// exposing the child's syscall return. A terminal completion skips the stamp.
+pub(in crate::vcpu_loop) fn settle_vfork_release<M: CurrentMmMemory>(
+    resumed: Option<DispatchOutcome>,
+    child_pid: i32,
+    dispatcher: &SyscallDispatcher,
+    parent: Option<&KernelContext>,
+    memory: &mut M,
+) -> Result<DispatchOutcome, carrick_kernel::run_result::RuntimeError> {
+    use carrick_kernel::run_result::RuntimeError;
+
+    match resumed {
+        Some(DispatchOutcome::Returned { .. }) => {
+            let parent = parent.ok_or_else(|| {
+                RuntimeError::Configuration(
+                    "vfork parent identity restore lost Kernel context".to_owned(),
+                )
+            })?;
+            carrick_kernel::kernel::identity_page::stamp_identity_page(memory, dispatcher, parent)
+                .map_err(|error| {
+                    RuntimeError::Trap(TrapError::Hypervisor(format!(
+                        "restore vfork parent identity page: {error}"
+                    )))
+                })?;
+            Ok(DispatchOutcome::returned_i32(child_pid))
+        }
+        Some(outcome @ DispatchOutcome::ThreadExit { .. }) => Ok(outcome),
+        _ => Err(RuntimeError::Configuration(
+            "vfork parent resumed without release completion".to_owned(),
+        )),
+    }
+}
+
 /// The host side a seat-applied forward edits under.
 pub(crate) struct SeatForwardHost<'a> {
     pub(crate) dispatcher: &'a mut SyscallDispatcher,
