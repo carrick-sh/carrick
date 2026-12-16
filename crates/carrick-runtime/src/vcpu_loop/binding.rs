@@ -262,30 +262,28 @@ pub(super) enum OwnedIoResume {
     PipeRead(Box<carrick_kernel::dispatch::SuspendedPipeRead>),
 }
 
-pub(super) fn owner_copyin_route(
-    outcome: DispatchOutcome,
-) -> (DispatchOutcome, Option<OwnedSyscallResume>) {
-    let (wait, resume) = match outcome {
-        DispatchOutcome::OutputSuspended(pending) => {
-            let (operation, wait) = pending.into_parts();
-            (wait, OwnedSyscallResume::Output(Box::new(operation)))
+impl OwnedSyscallResume {
+    pub(super) fn from_suspended_owner(
+        operation: carrick_kernel::dispatch::SuspendedOwnerOperation,
+    ) -> Self {
+        match operation {
+            carrick_kernel::dispatch::SuspendedOwnerOperation::Output(pending) => {
+                Self::Output(pending)
+            }
+            carrick_kernel::dispatch::SuspendedOwnerOperation::PreparedWrite(pending) => {
+                Self::Io(OwnedIoResume::PreparedWrite(pending))
+            }
+            carrick_kernel::dispatch::SuspendedOwnerOperation::PipeRead(pending) => {
+                Self::Io(OwnedIoResume::PipeRead(pending))
+            }
+            carrick_kernel::dispatch::SuspendedOwnerOperation::Sleep(pending) => {
+                Self::Sleep(pending)
+            }
         }
-        DispatchOutcome::WriteCopyInSuspended(pending) => (
-            pending.wait().clone(),
-            OwnedSyscallResume::Io(OwnedIoResume::PreparedWrite(pending)),
-        ),
-        DispatchOutcome::PipeReadSuspended(pending) => (
-            pending.wait().clone(),
-            OwnedSyscallResume::Io(OwnedIoResume::PipeRead(pending)),
-        ),
-        DispatchOutcome::SleepCopyInSuspended(pending) => {
-            (pending.wait().clone(), OwnedSyscallResume::Sleep(pending))
-        }
-        other => return (other, None),
-    };
-    let wait_outcome = DispatchOutcome::from_owner_memory_read_wait(wait);
-    (wait_outcome, Some(resume))
+    }
 }
+
+pub(super) use super::owner_wait::owner_copyin_route;
 
 /// One owner of the physical wait, its subscriptions and retained syscall.
 /// Enrollment and scheduler resumption settle through the same killable gate.
@@ -3668,26 +3666,19 @@ where
         outcome: DispatchOutcome,
         resume: Option<OwnedSyscallResume>,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
-        if let DispatchOutcome::IpcLockContended(pending) = outcome {
-            if resume.is_some() {
-                return Err(RuntimeError::Configuration(
-                    "IPC lock wait would displace another retained operation".to_owned(),
-                )
-                .into());
+        let outcome = match super::owner_wait::classify_service_contention(
+            outcome,
+            resume,
+            || OwnedSyscallResume::CopyoutRedispatch,
+            OwnedSyscallResume::from_suspended_owner,
+        )? {
+            super::owner_wait::ServiceContentionRoute::IpcLock(pending) => {
+                return self.ipc_lock_park(engine, control, frame, pending);
             }
-            return self.ipc_lock_park(engine, control, frame, pending);
-        }
-        let outcome = match outcome.into_owner_memory_action() {
-            Ok(action) => {
-                return self.service_owner_memory_action(
-                    engine,
-                    control,
-                    frame,
-                    action,
-                    resume.unwrap_or(OwnedSyscallResume::CopyoutRedispatch),
-                );
+            super::owner_wait::ServiceContentionRoute::OwnerMemory { action, resume } => {
+                return self.service_owner_memory_action(engine, control, frame, action, resume);
             }
-            Err(outcome) => outcome,
+            super::owner_wait::ServiceContentionRoute::Other(outcome) => outcome,
         };
 
         if carrick_kernel::kernel::continuation::is_blocking_dispatch_outcome(&outcome) {
@@ -3730,24 +3721,17 @@ where
             }
             other => other,
         };
-        let outcome = if self.state.owner_read_progress > 0
-            && matches!(outcome, DispatchOutcome::Errno { .. })
-        {
-            // A later page fault does not undo bytes already copied from a
-            // regular file. The prefix is the one syscall's real result.
-            DispatchOutcome::Returned { value: 0 }
-        } else {
-            outcome
-        };
+        let outcome = self
+            .state
+            .owner_read_progress
+            .fold_errno_with_prefix(outcome);
         Ok(match outcome {
             DispatchOutcome::Returned { value } => {
-                let prefix = std::mem::take(&mut self.state.owner_read_progress);
-                let value = i64::try_from(prefix)
-                    .ok()
-                    .and_then(|prefix| value.checked_add(prefix))
-                    .ok_or_else(|| {
-                        RuntimeError::Configuration("owner read return overflow".to_owned())
-                    })?;
+                let value = self
+                    .state
+                    .owner_read_progress
+                    .take_and_add_return(value)
+                    .map_err(RuntimeError::from)?;
                 self.state.complete_returned(engine, &self.kernel, value)?;
                 self.state.trace_syscall_return(self.traps, Some(value));
                 // Self-directed signals (e.g. raise(SIGABRT)) posted during syscall handling must be serviced before returning to guest EL0, otherwise the thread resumes execution and runs subsequent instructions (like _exit(99)) before any asynchronous kick can arrive.
@@ -14716,7 +14700,9 @@ mod tests {
                         )
                     }
                 };
-                state.owner_read_progress = initial_progress;
+                state.owner_read_progress = carrick_kernel::dispatch::OwnerReadProgress::new()
+                    .checked_add(initial_progress)
+                    .expect("initial progress");
 
                 let mut job =
                     suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
@@ -14751,7 +14737,7 @@ mod tests {
                             engine.guest_memory.get(&0x2011).map(Vec::as_slice),
                             Some(b"WXYZ".as_slice())
                         );
-                        assert_eq!(job.state.owner_read_progress, 0);
+                        assert_eq!(job.state.owner_read_progress.committed(), 0);
                     }
                     Case::SupplyOwnerWait => {
                         let exit = routed.expect("SupplyOwnerWait must park on owner");
@@ -14764,7 +14750,7 @@ mod tests {
                             HvpatchProductionPhase::ResumeOwnerZone { .. }
                         ));
                         assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
-                        assert_eq!(job.state.owner_read_progress, 15);
+                        assert_eq!(job.state.owner_read_progress.committed(), 15);
                     }
                     Case::SupplyPhysicalWait => {
                         let exit = routed.expect("SupplyPhysicalWait must park on physical");
@@ -14779,7 +14765,7 @@ mod tests {
                             HvpatchProductionPhase::ResumeOwnerPhysical(..)
                         ));
                         assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
-                        assert_eq!(job.state.owner_read_progress, 13);
+                        assert_eq!(job.state.owner_read_progress.committed(), 13);
                     }
                     Case::DirectOwnerWait => {
                         let exit = routed.expect("DirectOwnerWait must park on owner");
@@ -14792,7 +14778,7 @@ mod tests {
                             HvpatchProductionPhase::ResumeOwnerZone { .. }
                         ));
                         assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 0);
-                        assert_eq!(job.state.owner_read_progress, 14);
+                        assert_eq!(job.state.owner_read_progress.committed(), 14);
                     }
                     Case::DirectPhysicalWait => {
                         let exit = routed.expect("DirectPhysicalWait must park on physical");
@@ -14807,7 +14793,7 @@ mod tests {
                             HvpatchProductionPhase::ResumeOwnerPhysical(..)
                         ));
                         assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 0);
-                        assert_eq!(job.state.owner_read_progress, 16);
+                        assert_eq!(job.state.owner_read_progress.committed(), 16);
                     }
                     Case::ProgressOverflow => {
                         let err = routed.expect_err("progress overflow must fail closed");
@@ -14825,7 +14811,8 @@ mod tests {
                             "overflow refusal must happen before invoking supply_owner_memory"
                         );
                         assert_eq!(
-                            job.state.owner_read_progress, initial_progress,
+                            job.state.owner_read_progress.committed(),
+                            initial_progress,
                             "overflow refusal must leave owner_read_progress byte-identical"
                         );
                         assert!(engine.completed_syscalls.is_empty());

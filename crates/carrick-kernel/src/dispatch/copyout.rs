@@ -103,8 +103,9 @@ impl UserSlot {
 /// This is the single canonical representation of the three retryable
 /// owner-memory dependencies (`Supply`, `Wait`, `PhysicalWait`) plus the
 /// byte progress already committed before the dependency stopped the call
-/// (#3948). Carriers service all three through one shared owner-memory driver
-/// rather than matching `DispatchOutcome::*` variants per backend.
+/// (#3948). Shared kernel lowering produces it across both ISAs, and the
+/// persistent runtime loop services all three actions through `owner_wait`
+/// rather than matching `DispatchOutcome::*` variants inline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[must_use = "an owner-memory action must be serviced or parked before resuming the syscall"]
 pub enum OwnerMemoryAction {
@@ -197,6 +198,259 @@ impl OwnerMemoryAction {
     }
 }
 
+/// Retained copy-in or output operation extracted from a suspended
+/// [`DispatchOutcome`] (`OutputSuspended`, `WriteCopyInSuspended`,
+/// `PipeReadSuspended`, or `SleepCopyInSuspended`) (#3948).
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a suspended owner operation must be resumed or cancelled after its wait settles"]
+pub enum SuspendedOwnerOperation {
+    Output(Box<crate::kernel::continuation::output::RetainedOutputCompletion>),
+    PreparedWrite(Box<super::OwnedWriteCopyIn>),
+    PipeRead(Box<super::SuspendedPipeRead>),
+    Sleep(Box<super::OwnedSleepCopyIn>),
+}
+
+/// One suspended copy-in or output operation split out of a [`DispatchOutcome`]
+/// together with the canonical [`OwnerMemoryAction`] that must settle before
+/// resuming it (#3948).
+///
+/// Fields are private so external crates cannot pair an arbitrary wait action
+/// with an unrelated retained operation; only
+/// [`DispatchOutcome::split_suspended_owner`] constructs a route.
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::SuspendedOwnerRoute;
+///
+/// fn forge(route: SuspendedOwnerRoute) {
+///     let (action, operation) = route.into_parts();
+///     let _ = SuspendedOwnerRoute { action, operation };
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::SuspendedOwnerRoute;
+///
+/// fn mutate(route: &mut SuspendedOwnerRoute) {
+///     let _ = &mut route.action;
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a split suspended owner operation must settle its wait action before resuming"]
+pub struct SuspendedOwnerRoute {
+    action: OwnerMemoryAction,
+    operation: SuspendedOwnerOperation,
+}
+
+impl SuspendedOwnerRoute {
+    /// The canonical owner-memory wait/supply action that must settle first.
+    pub fn action(&self) -> &OwnerMemoryAction {
+        &self.action
+    }
+
+    /// The retained copy-in or output operation waiting to resume.
+    pub fn operation(&self) -> &SuspendedOwnerOperation {
+        &self.operation
+    }
+
+    /// Consume the route into its canonical wait action and retained operation.
+    pub fn into_parts(self) -> (OwnerMemoryAction, SuspendedOwnerOperation) {
+        (self.action, self.operation)
+    }
+}
+
+/// Typed retryable contention extracted from a [`DispatchOutcome`] (#3948).
+///
+/// Contention is "not now", never an errno and never fatal: every variant
+/// retains the exact lock wait, owner-memory dependency, or suspended copy-in/
+/// output operation that must settle before resuming the syscall.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "retryable dispatch contention must settle its dependency, never surface as an errno"]
+pub enum DispatchContention {
+    /// Another party holds an IPC readiness-lane lock; enroll on its release
+    /// and resume the exact retained operation.
+    IpcLock(Box<crate::kernel::continuation::ipc_lock::RetainedIpcLockOperation>),
+    /// An owner-memory supply, owner wait, or physical wait plus any already-
+    /// committed byte progress.
+    OwnerMemory(OwnerMemoryAction),
+    /// A suspended copy-in or output operation paired with its canonical
+    /// owner-memory wait action.
+    SuspendedOwner(SuspendedOwnerRoute),
+}
+
+/// Failure when advancing, applying, or finalizing an [`OwnerReadProgress`]
+/// accumulator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnerReadProgressError {
+    /// Adding committed bytes overflowed `u64`.
+    ProgressOverflow,
+    /// Adding the accumulated prefix to a syscall's `Returned` count overflowed `i64`.
+    ReturnOverflow,
+    /// Non-zero owner-read progress was attached to a syscall other than `read`
+    /// or `pread64`.
+    UnsupportedSyscall(u64),
+    /// Advancing the guest destination VA by the accumulated prefix overflowed `u64`.
+    BufferVaOverflow,
+    /// Subtracting the accumulated prefix from the remaining count underflowed `u64`.
+    CountUnderflow,
+    /// Advancing the `pread64` file offset by the accumulated prefix overflowed `u64`.
+    PreadOffsetOverflow,
+}
+
+impl std::fmt::Display for OwnerReadProgressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProgressOverflow => f.write_str("owner read progress overflow"),
+            Self::ReturnOverflow => f.write_str("owner read return overflow"),
+            Self::UnsupportedSyscall(number) => {
+                write!(
+                    f,
+                    "owner read progress belongs to unsupported syscall {number}"
+                )
+            }
+            Self::BufferVaOverflow => f.write_str("owner read VA overflow"),
+            Self::CountUnderflow => f.write_str("owner read count overflow"),
+            Self::PreadOffsetOverflow => f.write_str("owner pread offset overflow"),
+        }
+    }
+}
+
+impl std::error::Error for OwnerReadProgressError {}
+
+impl From<OwnerReadProgressError> for crate::run_result::RuntimeError {
+    fn from(error: OwnerReadProgressError) -> Self {
+        Self::Configuration(error.to_string())
+    }
+}
+
+/// Accumulated committed-byte prefix for a regular-file `read` or `pread64`
+/// syscall across retryable owner-memory waits (#3948).
+///
+/// The committed count is private so callers can only advance it through
+/// checked arithmetic and consume it through validated return finalization.
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::OwnerReadProgress;
+///
+/// let _ = OwnerReadProgress { committed: 1 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::OwnerReadProgress;
+///
+/// let mut progress = OwnerReadProgress::new();
+/// progress.committed = 1;
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerReadProgress {
+    committed: u64,
+}
+
+impl OwnerReadProgress {
+    /// Start an empty prefix accumulator (zero bytes committed).
+    pub const fn new() -> Self {
+        Self { committed: 0 }
+    }
+
+    /// Bytes accumulated so far.
+    pub const fn committed(&self) -> u64 {
+        self.committed
+    }
+
+    /// Whether any prefix bytes have already been committed.
+    pub const fn has_progress(&self) -> bool {
+        self.committed > 0
+    }
+
+    /// Validate adding `committed` bytes without mutating `self`.
+    pub fn checked_add(self, committed: u64) -> Result<Self, OwnerReadProgressError> {
+        let committed = self
+            .committed
+            .checked_add(committed)
+            .ok_or(OwnerReadProgressError::ProgressOverflow)?;
+        Ok(Self { committed })
+    }
+
+    /// Validate adding `action.committed()` without mutating `self`.
+    pub fn checked_add_action(
+        self,
+        action: &OwnerMemoryAction,
+    ) -> Result<Self, OwnerReadProgressError> {
+        self.checked_add(action.committed())
+    }
+
+    /// Reset accumulated progress to zero when retiring or cancelling the syscall.
+    pub fn reset(&mut self) {
+        self.committed = 0;
+    }
+
+    /// Advance a redispatched `read` or `pread64` request by this accumulated
+    /// prefix. Validates the syscall number and every argument arithmetic bound
+    /// before mutating `request`, so a refusal leaves `request` byte-identical.
+    pub fn adjust_redispatch_request(
+        &self,
+        request: &mut super::SyscallRequest,
+    ) -> Result<(), OwnerReadProgressError> {
+        if self.committed == 0 {
+            return Ok(());
+        }
+        let progress = self.committed;
+        let number = request.number;
+        if number != carrick_abi::syscall::nr::READ && number != carrick_abi::syscall::nr::PREAD64 {
+            return Err(OwnerReadProgressError::UnsupportedSyscall(number.raw()));
+        }
+        let next_va = request.args.0[1]
+            .checked_add(progress)
+            .ok_or(OwnerReadProgressError::BufferVaOverflow)?;
+        let next_count = request.args.0[2]
+            .checked_sub(progress)
+            .ok_or(OwnerReadProgressError::CountUnderflow)?;
+        let next_offset = if number == carrick_abi::syscall::nr::PREAD64 {
+            Some(
+                request.args.0[3]
+                    .checked_add(progress)
+                    .ok_or(OwnerReadProgressError::PreadOffsetOverflow)?,
+            )
+        } else {
+            None
+        };
+        request.args.0[1] = next_va;
+        request.args.0[2] = next_count;
+        if let Some(offset) = next_offset {
+            request.args.0[3] = offset;
+        }
+        Ok(())
+    }
+
+    /// Fold a post-wait [`DispatchOutcome`] against this accumulated prefix:
+    /// when bytes were already committed (`self.has_progress()`) and the
+    /// remainder fails with `DispatchOutcome::Errno`, rewrite to
+    /// `DispatchOutcome::Returned { value: 0 }` so the syscall reports its real
+    /// committed prefix rather than discarding bytes already copied.
+    ///
+    /// When `self.committed == 0`, or for any non-`Errno` outcome, `outcome` is
+    /// returned untouched.
+    pub fn fold_errno_with_prefix(&self, outcome: DispatchOutcome) -> DispatchOutcome {
+        if self.committed > 0 && matches!(outcome, DispatchOutcome::Errno { .. }) {
+            // A later page fault does not undo bytes already copied from a
+            // regular file. The prefix is the one syscall's real result.
+            DispatchOutcome::Returned { value: 0 }
+        } else {
+            outcome
+        }
+    }
+
+    /// Consume the accumulated prefix and add it to the final syscall return
+    /// `value`, validating `i64` bounds before clearing `self`.
+    pub fn take_and_add_return(&mut self, value: i64) -> Result<i64, OwnerReadProgressError> {
+        let total = i64::try_from(self.committed)
+            .ok()
+            .and_then(|prefix| value.checked_add(prefix))
+            .ok_or(OwnerReadProgressError::ReturnOverflow)?;
+        self.committed = 0;
+        Ok(total)
+    }
+}
+
 /// A retryable owner refusal: the editor is busy, or the output needs physical
 /// supply or a retained writer to drain. Nothing was written; the handler
 /// returns this outcome before its first side effect and the runtime parks,
@@ -208,6 +462,52 @@ impl OwnerMemoryAction {
 pub(crate) struct CopyoutRefusal(Box<DispatchOutcome>);
 
 impl DispatchOutcome {
+    /// Split a suspended copy-in or output outcome (`OutputSuspended`,
+    /// `WriteCopyInSuspended`, `PipeReadSuspended`, `SleepCopyInSuspended`)
+    /// into its canonical [`OwnerMemoryAction`] and [`SuspendedOwnerOperation`],
+    /// leaving every other outcome untouched in `Err(self)`.
+    ///
+    /// `OutputSuspended` consumes its wait receipt via `into_parts()` so the
+    /// retained output operation never holds a duplicate memory dependency.
+    #[allow(clippy::result_large_err)]
+    pub fn split_suspended_owner(self) -> Result<SuspendedOwnerRoute, Self> {
+        let (wait, operation) = match self {
+            Self::OutputSuspended(pending) => {
+                let (operation, wait) = pending.into_parts();
+                (wait, SuspendedOwnerOperation::Output(Box::new(operation)))
+            }
+            Self::WriteCopyInSuspended(pending) => (
+                pending.wait().clone(),
+                SuspendedOwnerOperation::PreparedWrite(pending),
+            ),
+            Self::PipeReadSuspended(pending) => (
+                pending.wait().clone(),
+                SuspendedOwnerOperation::PipeRead(pending),
+            ),
+            Self::SleepCopyInSuspended(pending) => (
+                pending.wait().clone(),
+                SuspendedOwnerOperation::Sleep(pending),
+            ),
+            other => return Err(other),
+        };
+        Ok(SuspendedOwnerRoute {
+            action: OwnerMemoryAction::from_read_wait(wait),
+            operation,
+        })
+    }
+
+    /// Extract a retained IPC lock contention operation (`IpcLockContended`),
+    /// leaving every other outcome untouched in `Err(self)`.
+    #[allow(clippy::result_large_err)]
+    pub fn into_ipc_lock_contention(
+        self,
+    ) -> Result<Box<crate::kernel::continuation::ipc_lock::RetainedIpcLockOperation>, Self> {
+        match self {
+            Self::IpcLockContended(pending) => Ok(pending),
+            other => Err(other),
+        }
+    }
+
     /// Extract an owner-memory dependency action (`OwnerMemorySupply`,
     /// `OwnerMemoryWait`, or `OwnerPhysicalWait`) from this outcome, leaving
     /// every other outcome untouched in `Err(self)`.
@@ -224,6 +524,26 @@ impl DispatchOutcome {
                 Ok(OwnerMemoryAction::PhysicalWait { wait, committed })
             }
             other => Err(other),
+        }
+    }
+
+    /// Classify any retryable contention outcome (`IpcLockContended`,
+    /// `OwnerMemorySupply` / `OwnerMemoryWait` / `OwnerPhysicalWait`, or
+    /// suspended copy-in/output) into a single [`DispatchContention`], leaving
+    /// non-contention outcomes untouched in `Err(self)`.
+    #[allow(clippy::result_large_err)]
+    pub fn into_contention(self) -> Result<DispatchContention, Self> {
+        let other = match self.into_ipc_lock_contention() {
+            Ok(pending) => return Ok(DispatchContention::IpcLock(pending)),
+            Err(other) => other,
+        };
+        let other = match other.into_owner_memory_action() {
+            Ok(action) => return Ok(DispatchContention::OwnerMemory(action)),
+            Err(other) => other,
+        };
+        match other.split_suspended_owner() {
+            Ok(route) => Ok(DispatchContention::SuspendedOwner(route)),
+            Err(other) => Err(other),
         }
     }
 
