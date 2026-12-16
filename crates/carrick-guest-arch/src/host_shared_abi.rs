@@ -136,8 +136,8 @@ impl<T: HostSharedAbiLayout, const N: usize> HostSharedAbiLayout for [T; N] {
 macro_rules! describe_host_shared_fields {
     (
         $base:expr, $sink:expr, $ty:path {
-            $(atomic: [ $($atomic_field:ident),* $(,)? ],)?
-            $(non_atomic: [ $($non_atomic_field:ident),* $(,)? ],)?
+            $(atomic: [ $($atomic_field:ident),* $(,)? ] $(,)?)?
+            $(non_atomic: [ $($non_atomic_field:ident),* $(,)? ] $(,)?)?
         }
     ) => {{
         let _exhaustive = |value: &$ty| {
