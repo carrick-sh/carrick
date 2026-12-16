@@ -2491,3 +2491,21 @@ fn soft_run_threaded_hashing_owner_wait_and_output_suspended() {
         "expected >= 4 forwarded getrandom(278) calls into fresh pages, got {forwarded_getrandom}: {record}"
     );
 }
+
+/// #4118 Bug (a): ARM root leader and a ring-born CLONE_FILES sibling share
+/// one host FileTable owner across 16 openat/fstat/read/close reuse rounds
+/// with zero -EBUSY and zero counted ENOSYS.
+#[test]
+fn soft_run_root_sibling_fd_reuse_has_no_ebusy_or_enosys() {
+    let record = assert_thread_fixture(
+        "a64_root_sibling_fd_reuse.c",
+        "root_sibling_fd_reuse",
+        b"R\n",
+        "ARM root and ring-born sibling fd reuse hit -EBUSY or -ENOSYS",
+    );
+    assert_eq!(
+        record["counted_enosys"].as_array().map(Vec::len),
+        Some(0),
+        "root/sibling file operations must have zero counted ENOSYS: {record}"
+    );
+}
