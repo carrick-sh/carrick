@@ -1617,13 +1617,84 @@ fn soft_zone_pid1_sigterm_sig_dfl_is_ignored_and_root_exits_zero() {
 
 /// #3380 soft AArch64 production-entry witness: a host `SIGTERM` sent via
 /// `kill(getpid(), SIGTERM)` kicks a ring-bound root spinning in ring-served
+/// Snapshot of the two EL1 counters that observe one `pending_host_work`
+/// recovery across an odd `zone_record` seqlock window (#4127):
+/// - `futex_fwd`: `FUTEX_WAKE_PRIVATE` declined at `dispatch.rs` for owed return
+///   work when the guest re-entered EL0 directly (`ret == None`).
+/// - `irq_host_work`: `EL0_SIGNAL_HOOK` served-path late-work check bouncing to
+///   `EL0_IRQ_HOOK` (`Sched::finish_interrupt`) when the guest re-entered via
+///   `NativeSignalCheckpoint` (`ret == Some(_)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OddWindowRecoverySample {
+    futex_fwd: u64,
+    irq_host_work: u64,
+}
+
+impl OddWindowRecoverySample {
+    fn from_counters(counters: &carrick_el1_abi::Counters) -> Self {
+        Self {
+            futex_fwd: counters.forwarded[usize::from(NR_FUTEX)].load(Ordering::Acquire),
+            irq_host_work: counters.exit_reasons
+                [carrick_el1_abi::El1ExitReason::InterruptHostWork as usize]
+                .load(Ordering::Acquire),
+        }
+    }
+
+    fn delta_since(self, earlier: Self) -> (u64, u64) {
+        (
+            self.futex_fwd - earlier.futex_fwd,
+            self.irq_host_work - earlier.irq_host_work,
+        )
+    }
+}
+
+/// Snapshot captured at the `PreEntry` immediately following a forced odd
+/// `zone_record` seqlock window (#4127).
+#[derive(Clone, Copy, Debug)]
+struct OddWindowRecoveryBoundary {
+    pending_before_publish: bool,
+    pending_after_publish: bool,
+    pending_host_work_at_boundary: bool,
+    post_sample: OddWindowRecoverySample,
+}
+
+/// Send a real host `SIGTERM` through `SoftSignalGlue` and wait for the pump
+/// thread to finish its drain pass so its one-shot kick is already queued
+/// before the deterministic odd-window witnesses proceed past setup (#4127).
+fn send_sigterm_and_drain_pump_pass() {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd"))]
+    {
+        let passes_before = carrick_hal::signal_pump::pump_passes();
+        // SAFETY: sending SIGTERM to self while SoftSignalGlue pump is bound.
+        unsafe {
+            assert_eq!(libc::kill(libc::getpid(), libc::SIGTERM), 0);
+        }
+        let deadline = Instant::now() + PARK_DEADLINE;
+        while carrick_hal::signal_pump::pump_passes() <= passes_before {
+            assert!(
+                Instant::now() < deadline,
+                "signal pump did not complete its drain pass for SIGTERM"
+            );
+            std::thread::yield_now();
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "netbsd")))]
+    {
+        panic!("soft A64 host-signal pump witness requires a POSIX signal-pump host");
+    }
+}
+
 /// `FUTEX_WAKE_PRIVATE` (`ReturnVenue::InZone`, zero host exits unless
 /// `pending_host_work` is set or kicked). When the one-shot pump kick lands
 /// while `ThreadControlSlot::bind_zone_record`'s seqlock is odd (`zone_record()`
-/// returns `None`), `publish_ingress` must mark `pending_host_work`
-/// on `SOFT_ZONE_SLOT` so the very next ring syscall forwards to host dispatch
-/// (`DispatchOutcome::ZoneFutexWoken`), publishes the pending `SIGTERM`, runs the
-/// guest's handler (writing `T`), and exits 0.
+/// returns `None`), `entering_loaded` marks `pending_host_work` on
+/// `SOFT_ZONE_SLOT` so the guest bounces back to the host exactly once — either
+/// via `EL0_SIGNAL_HOOK` -> `EL0_IRQ_HOOK` (`InterruptHostWork`, when the kick
+/// interrupted an in-ring `FUTEX_WAKE_PRIVATE` and returned through
+/// `NativeSignalCheckpoint`) or via `FUTEX_WAKE_PRIVATE` `owed_return_work`
+/// forward (when the kick stopped EL0 directly) — publishes the pending
+/// `SIGTERM` on the immediately following `PreEntry`, delivers it exactly once
+/// (writing `T`, signum 15, handler count 1), and exits 0 (#3728, #4127).
 ///
 /// The pool publishes at the loaded entry boundary, including the entry
 /// following a forwarded syscall. Force the odd window around both the
@@ -1680,11 +1751,16 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     let rel = (loop_idx as isize - branch_idx as isize) as i32;
     let imm19 = ((rel as u32) & 0x7_ffff) << 5;
     code.push(0x5400_0000 | imm19); // b.eq loop_idx
+    // Exit 0 iff signum == SIGTERM and handler ran exactly once.
+    code.push(ldr(22, 9, 8));
     code.push(sub_imm(0, 21, u32::from(SIGTERM)));
+    code.push(sub_imm(22, 22, 1));
+    code.push(orr(0, 0, 22));
     exit_with_x0(&mut code);
     assert!(code.len() <= HANDLER_WORD);
     code.resize(HANDLER_WORD, A64_NOP);
-    // Handler: write(1, "T", 1), store x0 into CAUGHT_OFFSET, return to restorer.
+    // Handler: write(1, "T", 1), store x0 into CAUGHT_OFFSET, increment
+    // CAUGHT_OFFSET+8, return to restorer.
     code.push(mov(19, 0));
     code.push(mov(20, 30)); // save LR across SVC
     code.push(movz(0, 1, 0));
@@ -1694,6 +1770,9 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     code.push(A64_SVC_0);
     code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
     code.push(str_imm(19, 9, 0));
+    code.push(ldr(22, 9, 8));
+    code.push(add_imm(22, 22, 1));
+    code.push(str_imm(22, 9, 8));
     code.push(mov(30, 20));
     code.push(A64_RET);
     code.resize(RESTORER_WORD, A64_NOP);
@@ -1729,9 +1808,22 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     };
     let host_thread = Arc::new(Mutex::new(None));
     let host_thread_in_setup = Arc::clone(&host_thread);
+    let retained_meta = Arc::new(Mutex::new(None));
+    let retained_in_setup = Arc::clone(&retained_meta);
+    let retained_in_hook = Arc::clone(&retained_meta);
     let arm_odd_window = Arc::new(AtomicBool::new(false));
     let arm_in_setup = Arc::clone(&arm_odd_window);
     let arm_in_hook = Arc::clone(&arm_odd_window);
+    let awaiting_recovery = Arc::new(AtomicBool::new(false));
+    let awaiting_in_hook = Arc::clone(&awaiting_recovery);
+    let recovered = Arc::new(AtomicBool::new(false));
+    let recovered_in_hook = Arc::clone(&recovered);
+    let pre_recovery_sample = Arc::new(Mutex::new(None::<OddWindowRecoverySample>));
+    let pre_sample_in_hook = Arc::clone(&pre_recovery_sample);
+    let recovery_boundary = Arc::new(Mutex::new(None::<OddWindowRecoveryBoundary>));
+    let recovery_boundary_in_hook = Arc::clone(&recovery_boundary);
+    let leaked_pending_work = Arc::new(AtomicUsize::new(0));
+    let leaked_in_hook = Arc::clone(&leaked_pending_work);
     let odd_window_hits = Arc::new(AtomicUsize::new(0));
     let hits_in_hook = Arc::clone(&odd_window_hits);
     #[allow(dead_code, reason = "read through Debug in the population tally")]
@@ -1759,6 +1851,7 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                     .vm()
                     .retained_metadata()
                     .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *retained_in_setup.lock().unwrap() = Some(retained.clone());
                 *host_thread_in_setup.lock().unwrap() = Some(std::thread::spawn(move || {
                     let deadline = Instant::now() + PARK_DEADLINE;
                     while retained.el1_counters().served[usize::from(NR_FUTEX)]
@@ -1787,6 +1880,36 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             // Keep forcing the odd window until the signal is present
             // during publication, even if it arrives after hook entry.
             let control = ctx.thread().control_slot();
+            if site == SoftSignalPublishSite::PreEntry
+                && awaiting_in_hook.swap(false, Ordering::AcqRel)
+            {
+                let pending_before_publish = carrick_signal_linux::has_process_pending();
+                let pending_host_work_at_boundary =
+                    carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
+                let result = publish();
+                let pending_after_publish = carrick_signal_linux::has_process_pending();
+                let post_sample = retained_in_hook
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+                    .expect("retained EL1 metadata available at recovery boundary");
+                *recovery_boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
+                    pending_before_publish,
+                    pending_after_publish,
+                    pending_host_work_at_boundary,
+                    post_sample,
+                });
+                recovered_in_hook.store(true, Ordering::Release);
+                return result;
+            }
+            if site == SoftSignalPublishSite::PreEntry && recovered_in_hook.load(Ordering::Acquire)
+            {
+                if carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0)) {
+                    leaked_in_hook.fetch_add(1, Ordering::AcqRel);
+                }
+                return publish();
+            }
             if !arm_in_hook.load(Ordering::Acquire) {
                 return publish();
             }
@@ -1819,7 +1942,15 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                 let pending_after_publish = carrick_signal_linux::has_process_pending();
                 if pending_in_window {
                     if site != SoftSignalPublishSite::SyscallCompletion {
+                        let pre = retained_in_hook
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+                            .expect("retained EL1 metadata available at odd-window hit");
+                        *pre_sample_in_hook.lock().unwrap() = Some(pre);
                         arm_in_hook.store(false, Ordering::Release);
+                        awaiting_in_hook.store(true, Ordering::Release);
                         hits_in_hook.fetch_add(1, Ordering::AcqRel);
                     }
                     events_in_hook.lock().unwrap().push(OddWindowEvent {
@@ -1877,19 +2008,638 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     let run = run_res.expect(
         "ring-bound root must receive host SIGTERM after an odd zone_record seqlock window",
     );
+    let pre = pre_recovery_sample
+        .lock()
+        .unwrap()
+        .expect("odd-window hit recorded pre-recovery counters");
+    let boundary = recovery_boundary
+        .lock()
+        .unwrap()
+        .expect("recovery PreEntry ran immediately after odd-window hit");
+    let final_sample = retained_meta
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+        .expect("retained EL1 metadata available after run");
+    let (recovery_futex_fwd, recovery_irq_host_work) = boundary.post_sample.delta_since(pre);
+    let (post_futex_fwd, post_irq_host_work) = final_sample.delta_since(boundary.post_sample);
     println!(
-        "soft odd-seqlock SIGTERM: exit={} stdout={:?} census={:?} counted_enosys={:?}",
+        "soft odd-seqlock SIGTERM: exit={} stdout={:?} census={:?} recovery_delta=(futex_fwd={recovery_futex_fwd}, irq_host_work={recovery_irq_host_work}) post_delta=(futex_fwd={post_futex_fwd}, irq_host_work={post_irq_host_work}) counted_enosys={:?}",
         run.exit_code, run.stdout, run.reply_census, run.counted_enosys
     );
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
     assert!(
-        run.reply_census.kernel_dispatched >= 2,
-        "the pending_host_work FUTEX_WAKE_PRIVATE forward plus the handler's write(1, \"T\", 1) must reach host dispatch: {:?}",
+        boundary.pending_before_publish,
+        "host SIGTERM must still be pending entering the recovery PreEntry: {boundary:?}"
+    );
+    assert!(
+        !boundary.pending_after_publish,
+        "recovery PreEntry must publish host SIGTERM into ring ingress: {boundary:?}"
+    );
+    assert!(
+        !boundary.pending_host_work_at_boundary,
+        "pending_host_work must be settled before the recovery PreEntry: {boundary:?}"
+    );
+    assert_eq!(
+        recovery_futex_fwd + recovery_irq_host_work,
+        1,
+        "pending_host_work must be served exactly once across the odd-window recovery boundary (never dropped, never doubled): pre={pre:?} boundary={boundary:?} census={:?}",
         run.reply_census
     );
-    assert_eq!(run.stdout, b"T", "SIGTERM handler must write T");
-    assert_eq!(run.exit_code, 0, "SIGTERM handler must run and exit 0");
+    assert_eq!(
+        post_futex_fwd + post_irq_host_work,
+        0,
+        "pending_host_work must not fire again after odd-window recovery: boundary={boundary:?} final={final_sample:?} census={:?}",
+        run.reply_census
+    );
+    assert_eq!(
+        leaked_pending_work.load(Ordering::Acquire),
+        0,
+        "pending_host_work must stay cleared on every PreEntry after recovery"
+    );
+    assert_eq!(run.stdout, b"T", "SIGTERM handler must write T once");
+    assert_eq!(
+        run.exit_code, 0,
+        "SIGTERM handler must run once with signum 15 and exit 0"
+    );
+}
+
+/// Deterministic #4127 edge witness (Edge A — `EL0_SIGNAL_HOOK` bounce):
+/// a ring-bound root completes a host-dispatched `write(1, "R", 1)` (arming
+/// `NativeSignalCheckpoint` with `ret = Some(1)`) and then enters a **pure EL0
+/// spin** (zero further syscalls). The host `SIGTERM` pump kick is spent before
+/// `write("R")`, and the odd `zone_record` seqlock window is held on the exact
+/// `PreEntry` returning from `write("R")`.
+///
+/// `entering_loaded` must mark `pending_host_work`, `EL0_SIGNAL_HOOK`'s
+/// served-path late-work check must bounce once through `EL0_IRQ_HOOK`
+/// (`InterruptHostWork` delta == 1, `FUTEX_WAKE_PRIVATE` forward delta == 0),
+/// the immediately following `PreEntry` must publish `SIGTERM` with
+/// `pending_host_work` cleared (never doubled over the rest of the run), and
+/// the handler must run once (`stdout == b"ART"`, `exit_code == 0`).
+///
+/// Killed by M1 (drop `mark_pending_host_work` -> EL0 spin exhausts budget),
+/// M2 (double/unsettled `pending_host_work` -> extra post-recovery bounce or
+/// leaked bit), and M3 (skip `EL0_SIGNAL_HOOK` late-work check -> EL0 spin
+/// exhausts budget).
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_zone_host_sigterm_odd_window_on_syscall_return_recovers_via_interrupt_host_work() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const SIGTERM: u16 = 15;
+    const NR_WRITE: u16 = 64;
+    const A_BYTE_OFFSET: u64 = 0x100;
+    const R_BYTE_OFFSET: u64 = 0x108;
+    const T_BYTE_OFFSET: u64 = 0x110;
+    const HANDLER_WORD: usize = 0x800 / 4;
+    const RESTORER_WORD: usize = 0xc00 / 4;
+
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGTERM, &action, NULL, 8)
+    code.push(movz(0, SIGTERM, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    // write(1, "A", 1): lets the hook send SIGTERM and consume the one-shot
+    // pump kick before write("R") runs.
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + A_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    // write(1, "R", 1): arms NativeSignalCheckpoint right before pure EL0 spin.
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + R_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    // Pure EL0 spin (zero syscalls) until SIGTERM handler stores CAUGHT_OFFSET.
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    let loop_idx = code.len();
+    code.push(ldr(21, 9, 0));
+    code.push(0xf100_02bf); // cmp x21, #0
+    let branch_idx = code.len();
+    let rel = (loop_idx as isize - branch_idx as isize) as i32;
+    let imm19 = ((rel as u32) & 0x7_ffff) << 5;
+    code.push(0x5400_0000 | imm19); // b.eq loop_idx
+    code.push(ldr(22, 9, 8));
+    code.push(sub_imm(0, 21, u32::from(SIGTERM)));
+    code.push(sub_imm(22, 22, 1));
+    code.push(orr(0, 0, 22));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+    // Handler: write(1, "T", 1), record signum and increment count.
+    code.push(mov(19, 0));
+    code.push(mov(20, 30));
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + T_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(19, 9, 0));
+    code.push(ldr(22, 9, 8));
+    code.push(add_imm(22, 22, 1));
+    code.push(str_imm(22, 9, 8));
+    code.push(mov(30, 20));
+    code.push(A64_RET);
+    code.resize(RESTORER_WORD, A64_NOP);
+    code.push(movz(8, NR_RT_SIGRETURN, 0));
+    code.push(A64_SVC_0);
+
+    let elf = build_elf(
+        &code,
+        &[
+            (SIGACTION_OFFSET, &action),
+            (A_BYTE_OFFSET, b"A"),
+            (R_BYTE_OFFSET, b"R"),
+            (T_BYTE_OFFSET, b"T"),
+        ],
+    );
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-odd-bounce-edge");
+    config.el1_elf_override = Some(&el1);
+
+    let retained_meta = Arc::new(Mutex::new(None));
+    let retained_in_setup = Arc::clone(&retained_meta);
+    let retained_in_hook = Arc::clone(&retained_meta);
+    // Phases:
+    // 0: before write("A") completes
+    // 1: SIGTERM sent and pump pass drained after write("A"); odd window held
+    //    until write("R") completes (consuming the one-shot pump kick)
+    // 2: odd window forced on write("R") return PreEntry; awaiting recovery
+    // 3: recovery PreEntry published SIGTERM; monitoring for any duplicate work
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_in_hook = Arc::clone(&phase);
+    let pre_recovery = Arc::new(Mutex::new(None::<OddWindowRecoverySample>));
+    let pre_in_hook = Arc::clone(&pre_recovery);
+    let recovery_boundary = Arc::new(Mutex::new(None::<OddWindowRecoveryBoundary>));
+    let boundary_in_hook = Arc::clone(&recovery_boundary);
+    let leaked_pending_work = Arc::new(AtomicUsize::new(0));
+    let leaked_in_hook = Arc::clone(&leaked_pending_work);
+
+    let run_res = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                engine.vcpu_mut().set_block_bound(100_000, 50);
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *retained_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, ctx, publish| {
+            if site != SoftSignalPublishSite::PreEntry {
+                return publish();
+            }
+            let retained = retained_in_hook
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("retained EL1 metadata available");
+            let writes_forwarded =
+                retained.el1_counters().forwarded[usize::from(NR_WRITE)].load(Ordering::Acquire);
+            let control = ctx.thread().control_slot();
+            match phase_in_hook.load(Ordering::Acquire) {
+                0 => {
+                    if writes_forwarded < 1 {
+                        return publish();
+                    }
+                    send_sigterm_and_drain_pump_pass();
+                    phase_in_hook.store(1, Ordering::Release);
+                    control.with_zone_record_seqlock_odd_for_test(|| {
+                        assert!(control.zone_record().is_none());
+                        let res = publish();
+                        assert!(carrick_signal_linux::has_process_pending());
+                        res
+                    })
+                }
+                1 => {
+                    if writes_forwarded < 2 {
+                        return control.with_zone_record_seqlock_odd_for_test(|| {
+                            assert!(control.zone_record().is_none());
+                            let res = publish();
+                            assert!(carrick_signal_linux::has_process_pending());
+                            res
+                        });
+                    }
+                    // First PreEntry after write("R") completed: NativeSignalCheckpoint
+                    // is armed and the one-shot pump kick is already spent.
+                    assert!(control.native_signal_owner());
+                    assert!(control.zone_record().is_some());
+                    let sample = OddWindowRecoverySample::from_counters(retained.el1_counters());
+                    *pre_in_hook.lock().unwrap() = Some(sample);
+                    phase_in_hook.store(2, Ordering::Release);
+                    control.with_zone_record_seqlock_odd_for_test(|| {
+                        assert!(control.zone_record().is_none());
+                        assert!(carrick_signal_linux::has_process_pending());
+                        let res = publish();
+                        assert!(
+                            carrick_signal_linux::has_process_pending(),
+                            "odd seqlock must withhold SIGTERM on write(\"R\") return"
+                        );
+                        res
+                    })
+                }
+                2 => {
+                    let pending_before_publish = carrick_signal_linux::has_process_pending();
+                    let pending_host_work_at_boundary =
+                        carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
+                    let res = publish();
+                    let pending_after_publish = carrick_signal_linux::has_process_pending();
+                    let post_sample =
+                        OddWindowRecoverySample::from_counters(retained.el1_counters());
+                    *boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
+                        pending_before_publish,
+                        pending_after_publish,
+                        pending_host_work_at_boundary,
+                        post_sample,
+                    });
+                    phase_in_hook.store(3, Ordering::Release);
+                    res
+                }
+                _ => {
+                    if carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0)) {
+                        leaked_in_hook.fetch_add(1, Ordering::AcqRel);
+                    }
+                    publish()
+                }
+            }
+        }),
+    )
+    .map(|(run, metrics)| {
+        assert!(metrics.executor_entries > 0);
+        run
+    });
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+    let run = run_res.expect(
+        "pure EL0 spin after write(\"R\") must recover from odd seqlock via InterruptHostWork bounce",
+    );
+    assert_eq!(
+        phase.load(Ordering::Acquire),
+        3,
+        "bounce edge witness must traverse all phases through recovery"
+    );
+    let pre = pre_recovery
+        .lock()
+        .unwrap()
+        .expect("pre-recovery sample recorded");
+    let boundary = recovery_boundary
+        .lock()
+        .unwrap()
+        .expect("recovery boundary recorded");
+    let final_sample = retained_meta
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+        .expect("retained EL1 metadata available after run");
+    let (recovery_futex_fwd, recovery_irq_host_work) = boundary.post_sample.delta_since(pre);
+    let (post_futex_fwd, post_irq_host_work) = final_sample.delta_since(boundary.post_sample);
+    println!(
+        "soft odd-seqlock bounce edge: exit={} stdout={:?} census={:?} recovery_delta=(futex_fwd={recovery_futex_fwd}, irq_host_work={recovery_irq_host_work}) post_delta=(futex_fwd={post_futex_fwd}, irq_host_work={post_irq_host_work})",
+        run.exit_code, run.stdout, run.reply_census
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert!(boundary.pending_before_publish);
+    assert!(!boundary.pending_after_publish);
+    assert!(!boundary.pending_host_work_at_boundary);
+    assert_eq!(
+        recovery_irq_host_work, 1,
+        "syscall-return odd window must recover via exactly one InterruptHostWork bounce: pre={pre:?} boundary={boundary:?}"
+    );
+    assert_eq!(
+        recovery_futex_fwd, 0,
+        "pure EL0 spin must not use futex forward: pre={pre:?} boundary={boundary:?}"
+    );
+    assert_eq!(
+        post_futex_fwd + post_irq_host_work,
+        0,
+        "pending_host_work must not fire again after bounce recovery: boundary={boundary:?} final={final_sample:?}"
+    );
+    assert_eq!(leaked_pending_work.load(Ordering::Acquire), 0);
+    assert_eq!(run.stdout, b"ART");
+    assert_eq!(run.exit_code, 0);
+}
+
+/// Deterministic #4127 edge witness (Edge B — `FUTEX_WAKE_PRIVATE` forward):
+/// a ring-bound root completes `write(1, "R", 1)` and enters a ring-served
+/// `FUTEX_WAKE_PRIVATE` loop. After consuming the one-shot pump kick before
+/// `write("R")`, the hook holds the odd seqlock on the first `PreEntry` after
+/// `write("R")` (letting `EL0_SIGNAL_HOOK` finish `write("R")` and bounce to
+/// `ret = None` right at loop entry), then forces the measured odd `zone_record`
+/// window on the second `PreEntry` (direct EL0 resume with `ret = None`).
+///
+/// `entering_loaded` must mark `pending_host_work`, the guest's next
+/// `FUTEX_WAKE_PRIVATE` must decline via `owed_return_work` / `has_owed_return_work`
+/// (`futex_fwd` delta == 1, `InterruptHostWork` delta == 0), the immediately
+/// following `PreEntry` must publish `SIGTERM` with `pending_host_work` cleared
+/// (never doubled over the rest of the run), and the handler must run once
+/// (`stdout == b"ART"`, `exit_code == 0`).
+///
+/// Killed by M1 (drop `mark_pending_host_work` -> futex loop exhausts budget),
+/// M2 (double/unsettled `pending_host_work` -> extra post-recovery work or
+/// leaked bit), and M4 (drop `has_owed_return_work` decline in `dispatch.rs` ->
+/// `recovery_futex_fwd == 0 != 1`).
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const SIGTERM: u16 = 15;
+    const NR_WRITE: u16 = 64;
+    const FUTEX_WAKE_PRIVATE: u16 = 129;
+    const A_BYTE_OFFSET: u64 = 0x100;
+    const R_BYTE_OFFSET: u64 = 0x108;
+    const T_BYTE_OFFSET: u64 = 0x110;
+    const HANDLER_WORD: usize = 0x800 / 4;
+    const RESTORER_WORD: usize = 0xc00 / 4;
+
+    let mut action = [0u8; 32];
+    action[..8].copy_from_slice(&(CODE_VA + 0x800).to_le_bytes());
+    action[8..16].copy_from_slice(&SA_RESTORER.to_le_bytes());
+    action[16..24].copy_from_slice(&(CODE_VA + 0xc00).to_le_bytes());
+
+    let mut code = Vec::new();
+    // rt_sigaction(SIGTERM, &action, NULL, 8)
+    code.push(movz(0, SIGTERM, 0));
+    code.extend(mov32(1, DATA_VA + SIGACTION_OFFSET));
+    code.push(movz(2, 0, 0));
+    code.push(movz(3, 8, 0));
+    code.push(movz(8, NR_RT_SIGACTION, 0));
+    code.push(A64_SVC_0);
+    // write(1, "A", 1) + write(1, "R", 1): consume one-shot pump kick before
+    // write("R"), then land deterministically at the futex loop with ret = None.
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + A_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + R_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    // Ring-served FUTEX_WAKE_PRIVATE loop until handler writes CAUGHT_OFFSET.
+    let loop_idx = code.len();
+    code.extend(mov32(0, DATA_VA + WORD_OFFSET));
+    code.push(movz(1, FUTEX_WAKE_PRIVATE, 0));
+    code.push(movz(2, 1, 0));
+    code.push(movz(3, 0, 0));
+    code.push(movz(4, 0, 0));
+    code.push(movz(5, 0, 0));
+    code.push(movz(8, NR_FUTEX, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(ldr(21, 9, 0));
+    code.push(0xf100_02bf); // cmp x21, #0
+    let branch_idx = code.len();
+    let rel = (loop_idx as isize - branch_idx as isize) as i32;
+    let imm19 = ((rel as u32) & 0x7_ffff) << 5;
+    code.push(0x5400_0000 | imm19); // b.eq loop_idx
+    code.push(ldr(22, 9, 8));
+    code.push(sub_imm(0, 21, u32::from(SIGTERM)));
+    code.push(sub_imm(22, 22, 1));
+    code.push(orr(0, 0, 22));
+    exit_with_x0(&mut code);
+    assert!(code.len() <= HANDLER_WORD);
+    code.resize(HANDLER_WORD, A64_NOP);
+    // Handler: write(1, "T", 1), record signum and increment count.
+    code.push(mov(19, 0));
+    code.push(mov(20, 30));
+    code.push(movz(0, 1, 0));
+    code.extend(mov32(1, DATA_VA + T_BYTE_OFFSET));
+    code.push(movz(2, 1, 0));
+    code.push(movz(8, NR_WRITE, 0));
+    code.push(A64_SVC_0);
+    code.extend(mov32(9, DATA_VA + CAUGHT_OFFSET));
+    code.push(str_imm(19, 9, 0));
+    code.push(ldr(22, 9, 8));
+    code.push(add_imm(22, 22, 1));
+    code.push(str_imm(22, 9, 8));
+    code.push(mov(30, 20));
+    code.push(A64_RET);
+    code.resize(RESTORER_WORD, A64_NOP);
+    code.push(movz(8, NR_RT_SIGRETURN, 0));
+    code.push(A64_SVC_0);
+
+    let elf = build_elf(
+        &code,
+        &[
+            (SIGACTION_OFFSET, &action),
+            (A_BYTE_OFFSET, b"A"),
+            (R_BYTE_OFFSET, b"R"),
+            (T_BYTE_OFFSET, b"T"),
+        ],
+    );
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/host-sigterm-odd-futex-edge");
+    config.el1_elf_override = Some(&el1);
+
+    let retained_meta = Arc::new(Mutex::new(None));
+    let retained_in_setup = Arc::clone(&retained_meta);
+    let retained_in_hook = Arc::clone(&retained_meta);
+    // Phases:
+    // 0: before write("A") completes
+    // 1: SIGTERM sent + pump drained after write("A"); hold odd window until write("R") completes
+    // 2: first PreEntry after write("R") (NativeSignalCheckpoint) — hold odd window so
+    //    EL0_SIGNAL_HOOK completes write("R") and bounces to direct EL0 resume (ret = None)
+    // 3: second PreEntry after write("R") (direct EL0 entry right at futex loop) —
+    //    record pre_recovery and hold odd window one final time
+    // 4: recovery PreEntry after FUTEX_WAKE_PRIVATE forward; publish SIGTERM
+    // 5: monitoring remainder of run for zero duplicate host work
+    let phase = Arc::new(AtomicUsize::new(0));
+    let phase_in_hook = Arc::clone(&phase);
+    let pre_recovery = Arc::new(Mutex::new(None::<OddWindowRecoverySample>));
+    let pre_in_hook = Arc::clone(&pre_recovery);
+    let recovery_boundary = Arc::new(Mutex::new(None::<OddWindowRecoveryBoundary>));
+    let boundary_in_hook = Arc::clone(&recovery_boundary);
+    let leaked_pending_work = Arc::new(AtomicUsize::new(0));
+    let leaked_in_hook = Arc::clone(&leaked_pending_work);
+
+    let run_res = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                engine.vcpu_mut().set_block_bound(100_000, 50);
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *retained_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, ctx, publish| {
+            if site != SoftSignalPublishSite::PreEntry {
+                return publish();
+            }
+            let retained = retained_in_hook
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("retained EL1 metadata available");
+            let writes_forwarded =
+                retained.el1_counters().forwarded[usize::from(NR_WRITE)].load(Ordering::Acquire);
+            let control = ctx.thread().control_slot();
+            match phase_in_hook.load(Ordering::Acquire) {
+                0 => {
+                    if writes_forwarded < 1 {
+                        return publish();
+                    }
+                    send_sigterm_and_drain_pump_pass();
+                    phase_in_hook.store(1, Ordering::Release);
+                    control.with_zone_record_seqlock_odd_for_test(|| {
+                        assert!(control.zone_record().is_none());
+                        let res = publish();
+                        assert!(carrick_signal_linux::has_process_pending());
+                        res
+                    })
+                }
+                1 => {
+                    if writes_forwarded < 2 {
+                        return control.with_zone_record_seqlock_odd_for_test(|| {
+                            assert!(control.zone_record().is_none());
+                            let res = publish();
+                            assert!(carrick_signal_linux::has_process_pending());
+                            res
+                        });
+                    }
+                    // First PreEntry after write("R"): let EL0_SIGNAL_HOOK bounce
+                    // once so the next PreEntry resumes directly at EL0 (ret = None).
+                    phase_in_hook.store(2, Ordering::Release);
+                    control.with_zone_record_seqlock_odd_for_test(|| {
+                        assert!(control.zone_record().is_none());
+                        let res = publish();
+                        assert!(carrick_signal_linux::has_process_pending());
+                        res
+                    })
+                }
+                2 => {
+                    // Direct EL0 entry right at the FUTEX_WAKE_PRIVATE loop.
+                    assert!(control.native_signal_owner());
+                    assert!(control.zone_record().is_some());
+                    let sample = OddWindowRecoverySample::from_counters(retained.el1_counters());
+                    *pre_in_hook.lock().unwrap() = Some(sample);
+                    phase_in_hook.store(3, Ordering::Release);
+                    control.with_zone_record_seqlock_odd_for_test(|| {
+                        assert!(control.zone_record().is_none());
+                        assert!(carrick_signal_linux::has_process_pending());
+                        let res = publish();
+                        assert!(
+                            carrick_signal_linux::has_process_pending(),
+                            "odd seqlock must withhold SIGTERM on direct EL0 entry"
+                        );
+                        res
+                    })
+                }
+                3 => {
+                    let pending_before_publish = carrick_signal_linux::has_process_pending();
+                    let pending_host_work_at_boundary =
+                        carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
+                    let res = publish();
+                    let pending_after_publish = carrick_signal_linux::has_process_pending();
+                    let post_sample =
+                        OddWindowRecoverySample::from_counters(retained.el1_counters());
+                    *boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
+                        pending_before_publish,
+                        pending_after_publish,
+                        pending_host_work_at_boundary,
+                        post_sample,
+                    });
+                    phase_in_hook.store(4, Ordering::Release);
+                    res
+                }
+                _ => {
+                    if carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0)) {
+                        leaked_in_hook.fetch_add(1, Ordering::AcqRel);
+                    }
+                    publish()
+                }
+            }
+        }),
+    )
+    .map(|(run, metrics)| {
+        assert!(metrics.executor_entries > 0);
+        run
+    });
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+    let run = run_res.expect(
+        "FUTEX_WAKE_PRIVATE loop after direct-EL0 odd seqlock must recover via futex forward",
+    );
+    assert_eq!(
+        phase.load(Ordering::Acquire),
+        4,
+        "futex-forward edge witness must traverse all phases through recovery"
+    );
+    let pre = pre_recovery
+        .lock()
+        .unwrap()
+        .expect("pre-recovery sample recorded");
+    let boundary = recovery_boundary
+        .lock()
+        .unwrap()
+        .expect("recovery boundary recorded");
+    let final_sample = retained_meta
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+        .expect("retained EL1 metadata available after run");
+    let (recovery_futex_fwd, recovery_irq_host_work) = boundary.post_sample.delta_since(pre);
+    let (post_futex_fwd, post_irq_host_work) = final_sample.delta_since(boundary.post_sample);
+    println!(
+        "soft odd-seqlock futex-forward edge: exit={} stdout={:?} census={:?} recovery_delta=(futex_fwd={recovery_futex_fwd}, irq_host_work={recovery_irq_host_work}) post_delta=(futex_fwd={post_futex_fwd}, irq_host_work={post_irq_host_work})",
+        run.exit_code, run.stdout, run.reply_census
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert!(boundary.pending_before_publish);
+    assert!(!boundary.pending_after_publish);
+    assert!(!boundary.pending_host_work_at_boundary);
+    assert_eq!(
+        recovery_futex_fwd, 1,
+        "direct-EL0 odd window must recover via exactly one FUTEX_WAKE_PRIVATE forward: pre={pre:?} boundary={boundary:?}"
+    );
+    assert_eq!(
+        recovery_irq_host_work, 0,
+        "direct-EL0 odd window must not use InterruptHostWork bounce: pre={pre:?} boundary={boundary:?}"
+    );
+    assert_eq!(
+        post_futex_fwd + post_irq_host_work,
+        0,
+        "pending_host_work must not fire again after futex-forward recovery: boundary={boundary:?} final={final_sample:?}"
+    );
+    assert_eq!(leaked_pending_work.load(Ordering::Acquire), 0);
+    assert_eq!(run.stdout, b"ART");
+    assert_eq!(run.exit_code, 0);
 }
 
 /// #4078 soft AArch64 production-entry witness: a guest installs a `SIGUSR1`
