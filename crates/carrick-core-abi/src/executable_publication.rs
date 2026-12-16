@@ -210,13 +210,16 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalExecutab
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                request: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
             sink,
-            Self {
-                atomic: [state],
-                non_atomic: [request],
-            }
         );
     }
 }

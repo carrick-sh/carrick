@@ -345,38 +345,85 @@ mod layout_manifest {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for LinuxTaskState {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        file_table,
-                        fixup_pc,
-                        orig_arg0,
-                        pending_host_work,
-                        served_with_work,
-                    ],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for LinuxTaskState {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                file_table: _,
+                fixup_pc: _,
+                orig_arg0: _,
+                pending_host_work: _,
+                served_with_work: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.file_table,
+            base_offset + ::core::mem::offset_of!(Self, file_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fixup_pc,
+            base_offset + ::core::mem::offset_of!(Self, fixup_pc) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.orig_arg0,
+            base_offset + ::core::mem::offset_of!(Self, orig_arg0) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.pending_host_work,
+            base_offset + ::core::mem::offset_of!(Self, pending_host_work) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.served_with_work,
+            base_offset + ::core::mem::offset_of!(Self, served_with_work) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for LinuxTaskMetadata {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [lifecycle_page, control_slot, visible_pid, ptrace_traced],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for LinuxTaskMetadata {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                lifecycle_page: _,
+                control_slot: _,
+                visible_pid: _,
+                ptrace_traced: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lifecycle_page,
+            base_offset + ::core::mem::offset_of!(Self, lifecycle_page) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.control_slot,
+            base_offset + ::core::mem::offset_of!(Self, control_slot) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.visible_pid,
+            base_offset + ::core::mem::offset_of!(Self, visible_pid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ptrace_traced,
+            base_offset + ::core::mem::offset_of!(Self, ptrace_traced) as u64,
+            sink,
+        );
     }
 }

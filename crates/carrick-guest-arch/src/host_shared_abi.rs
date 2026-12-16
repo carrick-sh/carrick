@@ -128,32 +128,3 @@ impl<T: HostSharedAbiLayout, const N: usize> HostSharedAbiLayout for [T; N] {
         }
     }
 }
-
-/// Emit every host-shared atomic field of `$ty` using `core::mem::offset_of!`
-/// while enforcing at compile time that every field of `$ty` is explicitly
-/// classified as either `atomic` or `non_atomic`.
-#[macro_export]
-macro_rules! describe_host_shared_fields {
-    (
-        $base:expr, $sink:expr, $ty:path {
-            $(atomic: [ $($atomic_field:ident),* $(,)? ] $(,)?)?
-            $(non_atomic: [ $($non_atomic_field:ident),* $(,)? ] $(,)?)?
-        }
-    ) => {{
-        let _exhaustive = |value: &$ty| {
-            let $ty {
-                $($($atomic_field: _,)*)?
-                $($($non_atomic_field: _,)*)?
-            } = value;
-        };
-        $(
-            $(
-                $crate::host_shared_abi::describe_field_via(
-                    |value: &$ty| &value.$atomic_field,
-                    $base + ::core::mem::offset_of!($ty, $atomic_field) as u64,
-                    $sink,
-                );
-            )*
-        )?
-    }};
-}

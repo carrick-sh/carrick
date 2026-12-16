@@ -237,12 +237,21 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceCopyTab
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                leaves: _,
+                claims: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.leaves,
+            base_offset + ::core::mem::offset_of!(Self, leaves) as u64,
             sink,
-            Self {
-                atomic: [leaves, claims],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.claims,
+            base_offset + ::core::mem::offset_of!(Self, claims) as u64,
+            sink,
         );
     }
 }

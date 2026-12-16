@@ -2880,12 +2880,27 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ProcessExitCus
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                begun: _,
+                external_work: _,
+                cancellation: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.begun,
+            base_offset + ::core::mem::offset_of!(Self, begun) as u64,
             sink,
-            Self {
-                atomic: [begun, external_work, cancellation],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.external_work,
+            base_offset + ::core::mem::offset_of!(Self, external_work) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cancellation,
+            base_offset + ::core::mem::offset_of!(Self, cancellation) as u64,
+            sink,
         );
     }
 }

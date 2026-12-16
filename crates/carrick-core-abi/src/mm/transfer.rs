@@ -1027,12 +1027,51 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalTransfer
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                request: _,
+                completed: _,
+                errno: _,
+                phase: _,
+                permit: _,
+                copy_len: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
             sink,
-            Self {
-                atomic: [state, request, completed, errno, phase, permit, copy_len],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.request,
+            base_offset + ::core::mem::offset_of!(Self, request) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.completed,
+            base_offset + ::core::mem::offset_of!(Self, completed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.errno,
+            base_offset + ::core::mem::offset_of!(Self, errno) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.phase,
+            base_offset + ::core::mem::offset_of!(Self, phase) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.permit,
+            base_offset + ::core::mem::offset_of!(Self, permit) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.copy_len,
+            base_offset + ::core::mem::offset_of!(Self, copy_len) as u64,
+            sink,
         );
     }
 }

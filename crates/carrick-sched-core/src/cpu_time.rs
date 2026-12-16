@@ -392,60 +392,144 @@ mod tests {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for RecordCpuTicks {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        incarnation,
-                        user_ticks,
-                        system_ticks,
-                        last_reported_ns,
-                        active_slot
-                    ],
-                    non_atomic: [_pad],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for RecordCpuTicks {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                incarnation: _,
+                user_ticks: _,
+                system_ticks: _,
+                last_reported_ns: _,
+                active_slot: _,
+                _pad: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.incarnation,
+            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.user_ticks,
+            base_offset + ::core::mem::offset_of!(Self, user_ticks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.system_ticks,
+            base_offset + ::core::mem::offset_of!(Self, system_ticks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.last_reported_ns,
+            base_offset + ::core::mem::offset_of!(Self, last_reported_ns) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.active_slot,
+            base_offset + ::core::mem::offset_of!(Self, active_slot) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for SlotCpuWindow {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        seq,
-                        record,
-                        mode,
-                        incarnation,
-                        since_tick,
-                        unadmitted_user_ticks,
-                        unadmitted_system_ticks,
-                    ],
-                    non_atomic: [_pad],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SlotCpuWindow {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                seq: _,
+                record: _,
+                mode: _,
+                incarnation: _,
+                since_tick: _,
+                unadmitted_user_ticks: _,
+                unadmitted_system_ticks: _,
+                _pad: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.record,
+            base_offset + ::core::mem::offset_of!(Self, record) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mode,
+            base_offset + ::core::mem::offset_of!(Self, mode) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.incarnation,
+            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.since_tick,
+            base_offset + ::core::mem::offset_of!(Self, since_tick) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.unadmitted_user_ticks,
+            base_offset + ::core::mem::offset_of!(Self, unadmitted_user_ticks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.unadmitted_system_ticks,
+            base_offset + ::core::mem::offset_of!(Self, unadmitted_system_ticks) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ZoneCpuLedger {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [counter_hz, latest_tick, records, slots],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCpuLedger {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                counter_hz: _,
+                latest_tick: _,
+                records: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.counter_hz,
+            base_offset + ::core::mem::offset_of!(Self, counter_hz) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.latest_tick,
+            base_offset + ::core::mem::offset_of!(Self, latest_tick) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.records,
+            base_offset + ::core::mem::offset_of!(Self, records) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
+        );
     }
 }
