@@ -1198,6 +1198,7 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
     page.begin_ring_stock_admission(unsafe {
         carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
     })
+    .expect("fresh page has no committed owner")
     .expect("fresh page admits ring stock")
     .commit();
 

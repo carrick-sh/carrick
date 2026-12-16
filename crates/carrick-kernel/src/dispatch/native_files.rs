@@ -9742,6 +9742,7 @@ mod tests {
         page.begin_ring_stock_admission(unsafe {
             carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
         })
+        .expect("fresh root page has no committed owner")
         .expect("fresh root page admits ring stock")
         .commit();
 

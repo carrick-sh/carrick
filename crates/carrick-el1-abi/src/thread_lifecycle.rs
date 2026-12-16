@@ -1794,7 +1794,8 @@ impl RingStockOwnerProof {
     }
 }
 
-/// Refusal returned by [`ThreadLifecyclePage::begin_ring_stock_admission`].
+/// Permanent refusal returned by [`ThreadLifecyclePage::begin_ring_stock_admission`]
+/// when the page already has a committed stock owner.
 #[derive(
     ::core::clone::Clone,
     ::core::marker::Copy,
@@ -1802,13 +1803,11 @@ impl RingStockOwnerProof {
     ::core::cmp::PartialEq,
     ::core::cmp::Eq,
 )]
-pub enum RingStockClaimError {
+pub enum RingStockRefusal {
     /// Host `ThreadLedger` already owns stocking on this page.
     HostStocked,
     /// A ring stock owner already owns this page.
     AlreadyRingStocked,
-    /// Another ring stock admission is currently in flight on this page.
-    Busy,
 }
 
 /// Exclusive in-flight claim for handing a [`ThreadLifecyclePage`]'s stock
@@ -2494,15 +2493,20 @@ impl ThreadLifecyclePage {
     /// native stock owner (#4114).
     ///
     /// Transitions `serving`'s stock-owner bits atomically from `Unclaimed` to
-    /// `RingClaiming`. While the returned [`RingStockClaim`] is held, host
-    /// stocking refuses without mutating the page and [`Self::ring_stocked`]
-    /// stays `false`. Call [`RingStockClaim::commit`] only after every
-    /// fallible installation step has succeeded; dropping the claim rolls
-    /// `serving` back to `Unclaimed` byte-identically.
+    /// `RingClaiming`:
+    /// - `Ok(Some(claim))`: acquired exclusive `RingClaiming` claim. While
+    ///   `claim` is live, host stocking refuses without mutating the page and
+    ///   [`Self::ring_stocked`] stays `false`. Call [`RingStockClaim::commit`]
+    ///   only after every fallible installation step has succeeded; dropping
+    ///   the claim rolls `serving` back to `Unclaimed` byte-identically.
+    /// - `Ok(None)`: another ring stock admission is currently in flight ("not
+    ///   now", never an error); page left untouched.
+    /// - `Err(RingStockRefusal)`: the page already has a committed stock owner;
+    ///   page left untouched.
     pub fn begin_ring_stock_admission(
         &self,
         _proof: RingStockOwnerProof,
-    ) -> Result<RingStockClaim<'_>, RingStockClaimError> {
+    ) -> Result<Option<RingStockClaim<'_>>, RingStockRefusal> {
         let result = self
             .serving
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
@@ -2510,17 +2514,17 @@ impl ThreadLifecyclePage {
                     .then_some(bits | SERVING_RING_STOCK_CLAIMING)
             });
         match result {
-            Ok(_) => Ok(RingStockClaim {
+            Ok(_) => Ok(Some(RingStockClaim {
                 page: self,
                 committed: false,
-            }),
+            })),
             Err(bits) => {
                 if bits & SERVING_HOST_STOCK != 0 {
-                    Err(RingStockClaimError::HostStocked)
+                    Err(RingStockRefusal::HostStocked)
                 } else if bits & SERVING_RING_STOCK != 0 {
-                    Err(RingStockClaimError::AlreadyRingStocked)
+                    Err(RingStockRefusal::AlreadyRingStocked)
                 } else {
-                    Err(RingStockClaimError::Busy)
+                    Ok(None)
                 }
             }
         }
@@ -4582,7 +4586,7 @@ mod affinity_seed_tests {
     fn ring_stock_handoff_is_atomic_rolls_back_on_drop_and_excludes_host_stock() {
         use super::{
             EntryIdentity, EntryState, Lifecycle, LifecycleHatches, LifecycleSlot,
-            RingStockClaimError, RingStockOwnerProof,
+            RingStockOwnerProof, RingStockRefusal,
         };
         let identity = |tid: u32| EntryIdentity {
             tid,
@@ -4604,6 +4608,7 @@ mod affinity_seed_tests {
         // SAFETY: test exercises the atomic claim/rollback/commit state machine.
         let claim = page
             .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
+            .expect("fresh page has no committed owner")
             .expect("fresh page admits ring claim");
         assert!(
             !page.ring_stocked(),
@@ -4613,12 +4618,13 @@ mod affinity_seed_tests {
             !page.allows_host_stock(),
             "in-flight ring claim must exclude host stocking"
         );
-        assert_eq!(
+        assert!(
             page.begin_ring_stock_admission(unsafe {
                 RingStockOwnerProof::new_for_installed_owner()
             })
-            .unwrap_err(),
-            RingStockClaimError::Busy
+            .expect("in-flight claim is not a committed owner refusal")
+            .is_none(),
+            "in-flight ring claim must yield Ok(None) (not now)"
         );
         assert!(
             page.stock(0, identity(7)).is_err(),
@@ -4643,7 +4649,7 @@ mod affinity_seed_tests {
                 RingStockOwnerProof::new_for_installed_owner()
             })
             .unwrap_err(),
-            RingStockClaimError::HostStocked
+            RingStockRefusal::HostStocked
         );
         assert!(page.host_stocked());
         assert!(!page.ring_stocked());
@@ -4658,6 +4664,7 @@ mod affinity_seed_tests {
         let fresh_page = fresh.page();
         let claim = fresh_page
             .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
+            .expect("fresh page has no committed owner")
             .expect("fresh page admits ring claim");
         claim.commit();
         assert!(fresh_page.ring_stocked());
@@ -4668,7 +4675,7 @@ mod affinity_seed_tests {
                     RingStockOwnerProof::new_for_installed_owner()
                 })
                 .unwrap_err(),
-            RingStockClaimError::AlreadyRingStocked
+            RingStockRefusal::AlreadyRingStocked
         );
         assert!(fresh_page.stock(0, identity(11)).is_err());
         assert_eq!(fresh_page.state(0), Some((0, EntryState::Vacant)));
