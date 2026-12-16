@@ -10848,12 +10848,13 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
         assert_eq!(outcome_variant(non_blocking.as_outcome()), variant);
         assert_eq!(format!("{:?}", non_blocking.as_outcome()), expected_debug);
         let recovered = non_blocking.into_outcome();
+        let expected_variant_name = recovered.variant_name();
         assert_eq!(outcome_variant(&recovered), variant);
         assert_eq!(format!("{recovered:?}"), expected_debug);
         assert_eq!(
             BlockedContinuation::from_dispatch_outcome(recovered, capture(&context, generation))
                 .expect_err("non-blocking outcome must be refused by from_dispatch_outcome"),
-            ContinuationBuildError::NonBlockingOutcome
+            ContinuationBuildError::NonBlockingOutcome(expected_variant_name)
         );
     }
 

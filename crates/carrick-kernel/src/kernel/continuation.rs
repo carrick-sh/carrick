@@ -1702,8 +1702,10 @@ impl BlockedContinuation {
             BlockingDispatchSplit::Blocking(blocking) => {
                 Self::from_blocking_outcome(blocking, capture)
             }
-            BlockingDispatchSplit::NonBlocking(_) => {
-                Err(ContinuationBuildError::NonBlockingOutcome)
+            BlockingDispatchSplit::NonBlocking(non_blocking) => {
+                Err(ContinuationBuildError::NonBlockingOutcome(
+                    non_blocking.into_outcome().variant_name(),
+                ))
             }
         }
     }
