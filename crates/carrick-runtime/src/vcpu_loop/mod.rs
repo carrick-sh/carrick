@@ -3752,6 +3752,7 @@ pub(crate) mod tests {
         pub(crate) next_syscall: Option<carrick_hal::RawSyscall>,
         pub(crate) native_owner: Option<Arc<carrick_el1_linux::native_process_runtime::host_test_support::NativeOwnerSignalFixture>>,
         pub(crate) native_owner_cancellations: usize,
+        pub(crate) cancel_native_owner_wait_observer: Option<Box<dyn FnMut() + Send>>,
         pub(crate) completed_syscalls: Vec<i64>,
         pub(crate) written_registers: Vec<(carrick_hal::Reg, u64)>,
         pub(crate) completion_events: Option<Arc<Mutex<Vec<&'static str>>>>,
@@ -4451,6 +4452,9 @@ pub(crate) mod tests {
                 if origin == carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 {
                     assert_eq!(cpu.pstate & 0xf, 0);
                 }
+            }
+            if let Some(observer) = self.cancel_native_owner_wait_observer.as_mut() {
+                observer();
             }
             self.native_owner
                 .as_ref()
