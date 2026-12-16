@@ -1,7 +1,28 @@
-use super::*;
+use std::sync::{Arc, Mutex};
+
+use super::{
+    DeferredForwardKind, DeferredSink, ForwardAction, ForwardAuthority, ForwardAuthorityRefusal,
+    ForwardBinding, ForwardDecision, ForwardDisposition, ForwardHost, ForwardRequest, ForwardSeat,
+    ForwardStats, GuestDeathSignal, GuestExitStatus, GuestTerminal, HostAliasForward,
+    HostAliasSplit, HostContextCrossing, MemberCrossing, NeutralOutcome, ResumeEffect,
+    RetainedDeferred, RetainedForward, RetainedForwardSlot, RootBinding, SeatForward,
+    SeatForwardHost, SeatForwardKind, SeatServed, SharedFutexForward, StoppedSubject,
+    UnservedForwardOutcomeKind, block_bound_forward, lower_forwarded_outcome, refuse_host_file,
+    refuse_unserved_deferred, resume_retained_forward, route_resume_effects, serve_neutral,
+    serve_retained_neutral, settle_dispatched,
+};
 use carrick_abi::SigSet;
+use carrick_hal::TrapError;
+use carrick_kernel::compat::CompatReporter;
+use carrick_kernel::dispatch::{
+    DispatchOutcome, StdioDispatched, SyscallDispatcher, SyscallRequest,
+};
 use carrick_kernel::dispatch::{FdWaitCompletion, WaitFds};
 use carrick_kernel::kernel::continuation::test_support::bootstrap;
+use carrick_kernel::kernel::continuation::{
+    BlockedContinuationRequest, BlockingDispatchSplit, ContinuationResumeEffects, RestartDecision,
+    split_blocking_dispatch_outcome,
+};
 use carrick_kernel::kernel::continuation::{ReservedSignal, RestartClass};
 
 fn fd_wait() -> DispatchOutcome {
@@ -1091,9 +1112,12 @@ fn host_alias_forward_lowers_map_host_alias_through_seat_forward_and_preserves_o
 /// settlement, refuses a second stash, and refuses any other settlement,
 /// leaving the embedder's writer untouched.
 mod deferred_sink {
-    use super::*;
-    use carrick_kernel::dispatch::{PipedOutput, PreparedStdio, StdioSink};
+    use super::{DeferredSink, ForwardDisposition};
+    use carrick_kernel::dispatch::{
+        PipedOutput, PreparedStdio, StdioSink, StdioSinkWork, SyscallDispatcher,
+    };
     use std::io;
+    use std::sync::{Arc, Mutex};
 
     const BYTES: &[u8] = b"sink\n";
 
@@ -1205,7 +1229,15 @@ mod non_blocking_outcome_routing_witnesses {
     };
     use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler};
 
-    use super::*;
+    use super::{
+        BlockingDispatchSplit, CompatReporter, DeferredForwardKind, ForwardAuthorityRefusal,
+        ForwardBinding, ForwardDecision, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
+        HostAliasForward, HostContextCrossing, RetainedDeferred, RetainedForwardSlot,
+        SeatForwardHost, SeatForwardKind, SeatServed, SharedFutexForward, StdioDispatched,
+        UnservedForwardOutcomeKind, block_bound_forward, refuse_unserved_deferred,
+        resume_retained_forward, settle_dispatched, split_blocking_dispatch_outcome,
+        syscall_request,
+    };
     use crate::vcpu_loop::executor::carrier::{
         CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
     };

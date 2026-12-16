@@ -2318,8 +2318,8 @@ fn soft_root_thread_clone_under_pending_host_work_reruns_in_ring() {
         "a declined thread clone must never take the ForwardOriginal host replay"
     );
     assert_eq!(
-        served, 1,
-        "thread clone must be served once in ring on rerun"
+        served, 2,
+        "thread clone must be served in ring across birth-stock suspension and birth completion (1 await_unmanaged_thread_stock + 1 ring birth)"
     );
     assert_eq!(run.exit_code, 0);
 }

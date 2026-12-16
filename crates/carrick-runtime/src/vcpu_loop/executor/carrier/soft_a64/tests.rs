@@ -1981,8 +1981,47 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         let mut updated = (*v1).clone();
         updated.pending_resume_pc = Some(resume_pc);
         updated.last_syscall_nr = Some(nr);
+        updated.syscall_continuation = Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+            sequence: 1,
+            state: carrick_aarch64::mailbox::MailboxState::RequestReady.raw(),
+            trap_kind: 1,
+            response_action: 0,
+            flags: 0,
+            native_nr: nr,
+            args: [0; 6],
+            x8: nr,
+            resume_pc,
+            spsr: 0,
+            fp: 0,
+            lr: 0,
+            sp: 0,
+            esr: 0x5600_0000,
+            return_value: 0,
+            resume_x16: 0,
+            resume_x17: 0,
+        });
         state.cpu = GuestCpuState::from_aarch64_v1(updated);
         state
+    }
+
+    fn completed_syscall_return(binding: &SoftA64TaskBinding, seat: &mut SoftA64Seat) -> u64 {
+        let (saved, ()) = binding
+            .save_image(seat, binding.task())
+            .expect("save image");
+        let GuestCpuState::Aarch64V1(v1) = saved else {
+            panic!("expected Aarch64V1 state");
+        };
+        if let Some(cont) = v1.syscall_continuation {
+            assert_eq!(
+                cont.state,
+                carrick_aarch64::mailbox::MailboxState::ResponseReady.raw(),
+                "completed forward must transition mailbox slot to ResponseReady"
+            );
+            cont.return_value
+        } else {
+            Aarch64Vcpu::get_reg(seat.engine_mut().expect("engine").vcpu_mut(), Reg::X(0))
+                .expect("read X0")
+        }
     }
 
     struct GatePhysicalWait {
@@ -2126,13 +2165,9 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         .expect("resume_pending_retry must succeed")
         .expect("PendingOwnerPhysical must be consumed");
         assert!(matches!(resumed, ExecutorExit::Syscall));
-        let x0 = Aarch64Vcpu::get_reg(
-            lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
-            Reg::X(0),
-        )
-        .expect("read X0");
+        let retval = completed_syscall_return(&binding, lane.seat_mut());
         assert_eq!(
-            x0,
+            retval,
             context.task().key().id.raw() as u64,
             "resumed getpid must complete with the task's pid"
         );
@@ -2230,12 +2265,11 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
         assert!(shared.table().is_woken(&prepared));
         drop(word);
         assert!(matches!(exit, ExecutorExit::Syscall));
-        let x0 = Aarch64Vcpu::get_reg(
-            lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
-            Reg::X(0),
-        )
-        .expect("read X0");
-        assert_eq!(x0, 1, "SharedFutexWake must complete with woken count 1");
+        let retval = completed_syscall_return(&binding, lane.seat_mut());
+        assert_eq!(
+            retval, 1,
+            "SharedFutexWake must complete with woken count 1"
+        );
     }
 
     // 3. OwnerCancelled(Carrier) discards the pending syscall continuation and
