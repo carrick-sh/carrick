@@ -2422,7 +2422,26 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     }
                     cpu.pc = i.pc();
                     let prev_code_epoch = memory.inner.code_epoch();
+                    let prev_tlb_gen = memory.inner.tlb_generation();
                     let outcome = handler::execute(cpu, monitor, memory, &i);
+                    let cur_tlb_gen = memory.inner.tlb_generation();
+                    if cur_tlb_gen != prev_tlb_gen {
+                        // A memory write during `handler::execute` altered
+                        // host-shared inline-loan eligibility (e.g., EL1
+                        // dynamically published a new `ResidencySegment`
+                        // extension or `ReservationNode` bank). Evict all
+                        // inline RAM loans before the next guest instruction
+                        // can hit a stale `SoftTlbPlane` entry.
+                        memory.flush_inline();
+                        *tlb_epoch = persist_domain
+                            .and_then(|d| (cur_tlb_gen != 0).then_some((d, cur_tlb_gen)));
+                        if chaining {
+                            let mask = chain_state.invalidate_all();
+                            if unlink_executor_slots(executor, mask) {
+                                work.chain.record_link_drop(Some(LinkDropCause::Tlb));
+                            }
+                        }
+                    }
                     if let Some(frames) = &mut memory.code_writes {
                         let mut unlinked = false;
                         for frame in frames.drain(..) {

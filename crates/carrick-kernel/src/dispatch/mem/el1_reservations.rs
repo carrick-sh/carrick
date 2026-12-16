@@ -1230,34 +1230,38 @@ pub fn describe_el1_region_host_shared<
     >(region_base, sink);
 }
 
-/// If `[gpa, gpa + len)` overlaps a dynamically published reservation node bank
-/// inside the EL1 region backed by `el1_region_host`, return that bank's
-/// `(guest_base, byte_len)`.
+/// Number of dynamically published reservation node banks inside the EL1
+/// region backed by `el1_region_host`.
 ///
 /// # Safety
 /// `el1_region_host` must point to a live, mapped, aligned EL1 region of at
 /// least `EL1_REGION_SIZE` bytes for the duration of the call.
-pub unsafe fn published_reservation_bank_overlapping(
-    el1_region_host: *const u8,
-    gpa: u64,
-    len: usize,
-) -> Option<(u64, u64)> {
-    let end = gpa.checked_add(len as u64)?;
+pub unsafe fn published_reservation_bank_count(el1_region_host: *const u8) -> usize {
     // SAFETY: caller guarantees `el1_region_host` backs a live EL1 region.
     let table = unsafe {
         &*el1_region_host
             .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
             .cast::<carrick_el1::memory::reservations::SharedReservations>()
     };
-    let count = table.published_bank_count();
-    for idx in 0..count {
-        if let Some((base, bank_len)) = table.published_bank_guest_range(idx)
-            && let Some(bank_end) = base.checked_add(bank_len)
-            && gpa < bank_end
-            && end > base
-        {
-            return Some((base, bank_len));
-        }
-    }
-    None
+    table.published_bank_count()
+}
+
+/// Return the `(guest_base, byte_len)` of published dynamic reservation bank
+/// `index` inside the EL1 region backed by `el1_region_host`, or `None` if
+/// `index` is out of range.
+///
+/// # Safety
+/// `el1_region_host` must point to a live, mapped, aligned EL1 region of at
+/// least `EL1_REGION_SIZE` bytes for the duration of the call.
+pub unsafe fn published_reservation_bank_guest_range(
+    el1_region_host: *const u8,
+    index: usize,
+) -> Option<(u64, u64)> {
+    // SAFETY: caller guarantees `el1_region_host` backs a live EL1 region.
+    let table = unsafe {
+        &*el1_region_host
+            .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<carrick_el1::memory::reservations::SharedReservations>()
+    };
+    table.published_bank_guest_range(index)
 }
