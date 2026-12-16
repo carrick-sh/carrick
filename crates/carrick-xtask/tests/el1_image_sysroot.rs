@@ -206,6 +206,46 @@ fn nested_image_build_strips_workspace_wrappers() {
     );
 }
 
+/// #4173: `[profile.el1-image]` inherits from `release`. When an outer host
+/// release test command exports `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`,
+/// `nested_image_build` must scrub it so the bare-metal EL1 ring image keeps
+/// its exact production bytes and sccache key (instead of bloating ~95 KiB).
+#[test]
+fn nested_image_build_strips_release_debug_assertions() {
+    let root = tempfile::tempdir().unwrap();
+    let env_log = root.path().join("cargo.env");
+    let fake_cargo = root.path().join("cargo");
+    executable(
+        &fake_cargo,
+        &format!(
+            "#!/bin/sh\nset -eu\n{{\n  printf 'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=%s\\n' \"${{CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\n",
+            env_log.display()
+        ),
+    );
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .args([
+            "--exact",
+            "nested_image_build_wrapper_fixture",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("TEST_ROOT", root.path())
+        .env("TEST_CARGO", &fake_cargo)
+        .env("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true")
+        .env("RUSTC_WRAPPER", "/keep/sccache");
+    passes(&mut child);
+    let recorded = std::fs::read_to_string(&env_log).unwrap();
+    assert!(
+        recorded.contains("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=\n"),
+        "expected CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS stripped from nested EL1 build, got:\n{recorded}"
+    );
+    assert!(
+        recorded.contains("RUSTC_WRAPPER=/keep/sccache\n"),
+        "expected RUSTC_WRAPPER preserved, got:\n{recorded}"
+    );
+}
+
 #[test]
 fn package_guest_image_strips_workspace_wrappers() {
     let (_root, _log, recorded) = spawn_wrapper_fixture("package_guest_image_wrapper_fixture");

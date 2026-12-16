@@ -297,6 +297,97 @@ mod budget_tests {
             "unexpected overlap error: {err}"
         );
     }
+
+    /// #4173: `[profile.el1-image]` inherits from `release`. When an outer host
+    /// release test command exports `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`,
+    /// `cpl0_build::nested_image_build` (and production `cpl0_build::build_images`)
+    /// must scrub it so the bare-metal CPL0 ring image keeps its exact production
+    /// bytes and sccache key.
+    #[test]
+    fn cpl0_nested_image_build_strips_release_debug_assertions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("CARRICK_CPL0_DA_SUBPROCESS").is_none() {
+            let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                .args([
+                    "--exact",
+                    "budget_tests::cpl0_nested_image_build_strips_release_debug_assertions",
+                    "--nocapture",
+                ])
+                .env("CARRICK_CPL0_DA_SUBPROCESS", "1")
+                .env("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "true")
+                .env("RUSTC_WRAPPER", "/keep/sccache")
+                .output()
+                .expect("spawn subprocess with CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true");
+            assert!(
+                output.status.success(),
+                "subprocess witness failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let cmd = cpl0_build::nested_image_build(
+            std::ffi::OsStr::new("cargo"),
+            std::path::Path::new("/tmp/cpl0-target"),
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS" && v.is_none()),
+            "cpl0_build::nested_image_build must env_remove(CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS)"
+        );
+
+        let extent = 4 * 1024 * 1024;
+        let margin = image_budget::RING_IMAGE_MARGIN;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let out = temp.path().join("out");
+        let built_dir = out
+            .join("cpl0-target")
+            .join("x86_64-unknown-none")
+            .join(cpl0_build::RING_IMAGE_PROFILE);
+        std::fs::create_dir_all(&built_dir).expect("mkdir built_dir");
+        let synthetic = synthetic_extent_image(extent - margin, extent);
+        std::fs::write(built_dir.join("carrick-x86-cpl0"), &synthetic).expect("write cpl0");
+        std::fs::write(built_dir.join("carrick-x86-cpl0-fixture"), &synthetic)
+            .expect("write fixture");
+
+        let fake_cargo = temp.path().join("fake-cargo");
+        let env_log = temp.path().join("cargo.env");
+        let script = format!(
+            "#!/bin/sh\nset -eu\n{{\n  printf 'CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=%s\\n' \"${{CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS:-}}\"\n  printf 'RUSTC_WRAPPER=%s\\n' \"${{RUSTC_WRAPPER:-}}\"\n}} > {}\n",
+            env_log.display()
+        );
+        std::fs::write(&fake_cargo, script).expect("write fake cargo");
+        let mut perms = std::fs::metadata(&fake_cargo).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_cargo, perms).expect("chmod");
+
+        let consumer = cpl0_build::Cpl0Consumer {
+            shared_dir: "",
+            test_image: true,
+        };
+        cpl0_build::build_images(
+            &consumer,
+            cpl0_build::Cpl0BuildEnv {
+                out,
+                cargo: fake_cargo.into_os_string(),
+                copy: std::fs::copy,
+                read: std::fs::read,
+            },
+        )
+        .expect("build_images succeeds");
+
+        let recorded = std::fs::read_to_string(&env_log).expect("read env log");
+        assert!(
+            recorded.contains("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=\n"),
+            "CPL0 nested build must strip CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS, got:\n{recorded}"
+        );
+        assert!(
+            recorded.contains("RUSTC_WRAPPER=/keep/sccache\n"),
+            "CPL0 nested build must preserve RUSTC_WRAPPER, got:\n{recorded}"
+        );
+    }
 }
 
 /// Production-entry witness for #4085: the standalone `carrick-vmm-kvm` binary
