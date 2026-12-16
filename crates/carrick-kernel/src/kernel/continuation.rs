@@ -1115,7 +1115,7 @@ impl ZoneWait {
         }
     }
 
-    fn mark_consumed(&self) {
+    pub(crate) fn mark_consumed(&self) {
         self.consumed.store(true, Ordering::Release);
     }
 }
@@ -2736,6 +2736,29 @@ impl BlockedContinuation {
 
     pub fn ready_event(&self) -> Result<ContinuationEvent, ContinuationResumeError> {
         self.enrolled_ready().map(|ready| ready.0)
+    }
+
+    /// Whether this continuation still holds a live, non-cancelled wait-service
+    /// registration (`Prepared` or `Enrolled`) awaiting a future producer event.
+    /// Returns `false` if already `Ready`, `Cancelled`, `Consumed`, or unbound.
+    pub fn is_awaiting_event(&self) -> bool {
+        let Some(binding) = self.state().registration.as_ref() else {
+            return false;
+        };
+        let Some(service) = binding.service.upgrade() else {
+            return false;
+        };
+        let state = service.state.lock();
+        state
+            .entries
+            .get(&binding.token.continuation)
+            .is_some_and(|entry| {
+                entry.token == binding.token
+                    && matches!(
+                        entry.state,
+                        RegistrationState::Prepared | RegistrationState::Enrolled
+                    )
+            })
     }
 
     pub(crate) fn enrolled_ready(&self) -> Result<EnrolledReady, ContinuationResumeError> {

@@ -10930,3 +10930,117 @@ fn blocking_dispatch_split_handles_production_nanosleep_and_getpid_on_canonical_
         DispatchOutcome::Returned { value: 15_814 }
     );
 }
+
+#[test]
+fn terminal_cancel_and_control_quantum_on_unready_continuation() {
+    use crate::kernel::objects::{BlockedReason, ExecutorId};
+
+    let (kernel, context) = bootstrap(15_813);
+    publish(&context, 0x1813);
+    let executor = ExecutorId::for_transitional_thread(context.thread().registry_id()).unwrap();
+    let thread = context.thread();
+    let service = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel))));
+
+    // 1. Enrolled FutexWait + wake_control -> finish_unready_blocked_control_quantum
+    //    returns Some(HostWait) and clears control_quantum.
+    let lease = thread.claim_runnable(executor).unwrap();
+    let mut futex = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::FutexWait {
+            wait: carrick_thread::thread::FutexTable::new().prepare_wait(0x7000_2000),
+            timeout: None,
+        },
+        ContinuationCapture::from_lease(
+            &context,
+            &lease,
+            SyscallRequest::new(98, SyscallArgs::new([0x7000_2000, 0, 0, 0, 0, 0])),
+            RestartClass::Never,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut registration = service.prepare_registration(&futex);
+    service.enroll(&mut registration).unwrap();
+    futex.attach_registration(registration).unwrap();
+    assert!(futex.is_awaiting_event());
+    let _ = thread
+        .scheduler_park_continuation_from_executor(lease, BlockedReason::HostWait, futex)
+        .unwrap();
+    let _ = thread.scheduler_control_wake(thread.key()).unwrap();
+    let mut lease = thread.claim_runnable(executor).unwrap();
+    assert!(lease.blocked_continuation().unwrap().is_awaiting_event());
+    assert_eq!(
+        lease.finish_unready_blocked_control_quantum().unwrap(),
+        Some(BlockedReason::HostWait),
+        "control wake on Enrolled continuation must return BlockedReason::HostWait"
+    );
+    // Negative control: calling again with control_quantum cleared returns None.
+    assert_eq!(
+        lease.finish_unready_blocked_control_quantum().unwrap(),
+        None,
+        "without an active control_quantum, unready continuation must not re-park"
+    );
+    // Terminal cancel removes and cancels the Enrolled continuation cleanly.
+    let receipt = lease
+        .cancel_blocked_continuation_for_terminal(CancellationCause::ThreadExit, false)
+        .expect("terminal cancel must produce a CancellationReceipt");
+    assert_eq!(receipt.cause, CancellationCause::ThreadExit);
+    assert!(lease.blocked_continuation().is_none());
+    let _ = thread.exit_from_executor(lease).unwrap();
+
+    // 2. Running-edge wake_control during BlockedContinuation settlement must
+    //    preserve BlockedReason::HostWait on the resulting control_quantum, and
+    //    both Ready and Cancelled registrations must return None from
+    //    finish_unready_blocked_control_quantum.
+    let (kernel2, context2) = bootstrap(15_814);
+    publish(&context2, 0x1814);
+    let executor2 = ExecutorId::for_transitional_thread(context2.thread().registry_id()).unwrap();
+    let thread2 = context2.thread();
+    let service2 = CarrierWaitService::new(Arc::new(Scheduler::new(Arc::clone(&kernel2))));
+    let lease2 = thread2.claim_runnable(executor2).unwrap();
+    let mut futex2 = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::FutexWait {
+            wait: carrick_thread::thread::FutexTable::new().prepare_wait(0x7000_3000),
+            timeout: None,
+        },
+        ContinuationCapture::from_lease(
+            &context2,
+            &lease2,
+            SyscallRequest::new(98, SyscallArgs::new([0x7000_3000, 0, 0, 0, 0, 0])),
+            RestartClass::Never,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut reg2 = service2.prepare_registration(&futex2);
+    let token2 = reg2.wake_token();
+    service2.enroll(&mut reg2).unwrap();
+    futex2.attach_registration(reg2).unwrap();
+    // wake_control while Running sets requeue_pending=true, blocked_reason=None.
+    let _ = thread2.scheduler_control_wake(thread2.key()).unwrap();
+    let _ = thread2
+        .scheduler_park_continuation_from_executor(lease2, BlockedReason::HostWait, futex2)
+        .unwrap();
+    let mut lease2 = thread2.claim_runnable(executor2).unwrap();
+    assert_eq!(
+        lease2.finish_unready_blocked_control_quantum().unwrap(),
+        Some(BlockedReason::HostWait),
+        "Running-edge control_pending must inherit BlockedReason::HostWait at BlockedContinuation settlement"
+    );
+    // Negative control: once Cancelled, is_awaiting_event() is false and
+    // finish_unready_blocked_control_quantum() returns None even with a
+    // control_quantum latched.
+    let _ = thread2.scheduler_control_wake(thread2.key()).unwrap();
+    service2
+        .inner
+        .cancel_exact(token2, CancellationCause::ServiceShutdown);
+    assert!(!lease2.blocked_continuation().unwrap().is_awaiting_event());
+    assert_eq!(
+        lease2.finish_unready_blocked_control_quantum().unwrap(),
+        None,
+        "Cancelled continuation must fail closed, never re-park"
+    );
+    let _ = lease2
+        .cancel_blocked_continuation_for_terminal(CancellationCause::ThreadExit, false)
+        .unwrap();
+    let _ = thread2.exit_from_executor(lease2).unwrap();
+}
