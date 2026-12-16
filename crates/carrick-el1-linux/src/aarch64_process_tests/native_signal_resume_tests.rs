@@ -4003,6 +4003,111 @@ fn arm_exit_with_pending_host_work_rewinds_for_ring_rerun() {
     }
 }
 
+/// #4142 on the ARM EL1 production entry: a thread `clone` (220) entered while
+/// its task owes host work (such as a fairness kick or zone wake on a
+/// host-loaded slot) is declined before its lifecycle owner runs. The decline
+/// rewinds the unchanged call onto `svc #0` and publishes `Completed` (never
+/// `ForwardOriginal`, which would route a ring thread birth to the host
+/// dispatcher and crash soft A64 with `NonBlockingOutcome("CloneThread")`).
+#[test]
+fn arm_clone_with_pending_host_work_rewinds_for_ring_rerun() {
+    const SYS_CLONE: u64 = 220;
+    const SVC_PC: u64 = 0x0000_0055_0004_1420;
+    const CLONE_FLAGS: u64 = 0x8000_0000_0005_0f00;
+    const CHILD_STACK: u64 = 0x0000_7fff_0000_4000;
+
+    let mut env = new_live_position_fixture();
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    env.fixture.task.linux.mark_pending_host_work();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x5600_0000,
+        elr: SVC_PC + 4,
+        slot: u64::from(env.fixture.slot.raw()),
+        syscall_position: carrick_guest_arch::SavedSyscallPcWord::new(
+            carrick_sched_core::SavedSyscallPc::AfterSyscall,
+        ),
+        ..Default::default()
+    };
+    frame.x[0] = CLONE_FLAGS;
+    frame.x[1] = CHILD_STACK;
+    frame.x[8] = SYS_CLONE;
+
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: env.fixture.zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::ServedWithWork);
+    assert_eq!(
+        frame.elr, SVC_PC,
+        "owed host work must rewind clone(220) onto svc #0"
+    );
+    assert_eq!(
+        frame.syscall_position.get(),
+        Some(carrick_sched_core::SavedSyscallPc::AtSyscall)
+    );
+    assert_eq!(
+        frame.x[0], CLONE_FLAGS,
+        "the declined clone must preserve its flags operand for the rerun"
+    );
+    assert_eq!(frame.x[1], CHILD_STACK);
+    assert_eq!(
+        env.fixture.task.linux.take_served_boundary(),
+        Some(carrick_el1_abi::ServedBoundary::Completed),
+        "Completed, never a ForwardOriginal host replay of clone(220)"
+    );
+    assert_eq!(
+        counters.lifecycle_declines
+            [carrick_el1_abi::LifecycleDecline::CloneDispatchHostWork as usize]
+            .load(Ordering::Relaxed),
+        1,
+        "clone(220) must be counted once as CloneDispatchHostWork"
+    );
+    assert_eq!(
+        counters.forwarded[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        counters.refused[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(counters.served[SYS_CLONE as usize].load(Ordering::Relaxed), 0);
+}
+
 /// #4078 C1 (review P1-1): enabling `TrapFrame::rerun_after_owed_work` also
 /// lets ARM `Family::Unported` declines (`io_setup`, nr 0, not in the ARM
 /// ring-first allowlist) rewind onto `svc #0` with `refused == 0` while
