@@ -668,6 +668,133 @@ pub(crate) enum ForwardDecision<H> {
     Blocked(ForwardRequest<H>, Box<DispatchOutcome>),
 }
 
+/// Result of settling EL1's per-slot syscall boundary (`served_with_work` and
+/// boundary wakes) before deciding whether to dispatch `raw` on the host.
+/// Shared by `serve_member_forward`, `SoftA64ExitService::service_syscall`, and
+/// `SoftA64ExitService::serve_switched_member` so a ring-served
+/// `Action::ServedWithWork` exit is never re-dispatched under another thread's
+/// context or left stranded on the slot for the next syscall (#4118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum El1SyscallBoundary {
+    /// EL1 already completed the syscall in-ring (`ServedBoundary::Completed`)
+    /// and placed the guest return value in `x0` (`raw.args[0]`).
+    Completed(i64),
+    /// The host must serve this syscall (with `args[0]` restored from EL1's
+    /// saved `orig_arg0` when EL1 returned `ReplayOriginal`/`ForwardOriginal`).
+    Forward(carrick_hal::RawSyscall),
+}
+
+/// Settle EL1's syscall boundary on `slot` before dispatching `raw`.
+pub(crate) fn settle_el1_syscall_boundary(
+    slot: usize,
+    dispatcher: &SyscallDispatcher,
+    mut raw: carrick_hal::RawSyscall,
+) -> El1SyscallBoundary {
+    match carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, dispatcher) {
+        Some(carrick_el1_abi::ServedBoundary::Completed) => {
+            El1SyscallBoundary::Completed(raw.args[0] as i64)
+        }
+        Some(
+            carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
+            | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
+        ) => {
+            let orig = carrick_el1_abi::get_orig_arg0(slot);
+            raw.args[0] = if orig != 0 { orig } else { x0 };
+            El1SyscallBoundary::Forward(raw)
+        }
+        None => El1SyscallBoundary::Forward(raw),
+    }
+}
+
+/// Owner-memory / IPC-lock / cancellation pre-settlement step for a carrier's
+/// bound-owner syscall outcome, shared so backend exit services never carry
+/// their own `DispatchOutcome` match tables (#4118, #3948).
+#[allow(
+    dead_code,
+    reason = "used by soft_a64 on Linux/carrier-pool-test-control builds"
+)]
+pub(crate) enum OwnerSyscallSettlement {
+    IpcLockContended(Box<carrick_kernel::kernel::continuation::ipc_lock::RetainedIpcLockOperation>),
+    OwnerMemorySupply {
+        request: carrick_guest_mem::MemorySupplyRequest,
+        committed: u64,
+    },
+    OwnerMemoryWait {
+        wait: carrick_el1_abi::PortalOwnerWait,
+        committed: u64,
+    },
+    OwnerPhysicalWait {
+        wait: carrick_guest_mem::OwnedMemoryWait,
+        committed: u64,
+    },
+    OwnerCancelled(carrick_kernel::kernel::continuation::OwnerWaitCancellation),
+    Other(DispatchOutcome),
+}
+
+/// Route copyin-resume and classify owner-memory / IPC-lock / cancellation
+/// outcomes into [`OwnerSyscallSettlement`] once in the shared lowering.
+#[allow(
+    dead_code,
+    reason = "used by soft_a64 on Linux/carrier-pool-test-control builds"
+)]
+pub(in crate::vcpu_loop) fn classify_owner_syscall_outcome(
+    outcome: DispatchOutcome,
+) -> (
+    OwnerSyscallSettlement,
+    Option<crate::vcpu_loop::binding::OwnedSyscallResume>,
+) {
+    let (routed, copyin_resume) = crate::vcpu_loop::binding::owner_copyin_route(outcome);
+    let step = match routed {
+        DispatchOutcome::IpcLockContended(pending) => {
+            OwnerSyscallSettlement::IpcLockContended(pending)
+        }
+        DispatchOutcome::OwnerMemorySupply { request, committed } => {
+            OwnerSyscallSettlement::OwnerMemorySupply { request, committed }
+        }
+        DispatchOutcome::OwnerMemoryWait { wait, committed } => {
+            OwnerSyscallSettlement::OwnerMemoryWait { wait, committed }
+        }
+        DispatchOutcome::OwnerPhysicalWait { wait, committed } => {
+            OwnerSyscallSettlement::OwnerPhysicalWait { wait, committed }
+        }
+        DispatchOutcome::OwnerCancelled(cancellation) => {
+            OwnerSyscallSettlement::OwnerCancelled(cancellation)
+        }
+        other => OwnerSyscallSettlement::Other(other),
+    };
+    (step, copyin_resume)
+}
+
+/// Fold any committed owner-memory read prefix from `progress` into a settled
+/// `Errno` or `Returned` outcome once in the shared lowering.
+#[allow(
+    dead_code,
+    reason = "used by soft_a64 on Linux/carrier-pool-test-control builds"
+)]
+pub(crate) fn fold_owner_read_progress(
+    outcome: DispatchOutcome,
+    progress: &std::sync::atomic::AtomicU64,
+) -> Result<DispatchOutcome, TrapError> {
+    use std::sync::atomic::Ordering;
+    match outcome {
+        DispatchOutcome::Errno { .. } if progress.load(Ordering::Acquire) > 0 => {
+            let prefix = progress.swap(0, Ordering::AcqRel);
+            let value = i64::try_from(prefix)
+                .map_err(|_| TrapError::Hypervisor("owner read return overflow".into()))?;
+            Ok(DispatchOutcome::Returned { value })
+        }
+        DispatchOutcome::Returned { value } => {
+            let prefix = progress.swap(0, Ordering::AcqRel);
+            let value = i64::try_from(prefix)
+                .ok()
+                .and_then(|prefix| value.checked_add(prefix))
+                .ok_or_else(|| TrapError::Hypervisor("owner read return overflow".into()))?;
+            Ok(DispatchOutcome::Returned { value })
+        }
+        other => Ok(other),
+    }
+}
+
 /// Settle host-side shared-futex wake/requeue outcomes into their guest return
 /// value once, for every carrier (`SoftA64`, x86 CPL0, retained resumes, and
 /// member forwards), so they never reach `BlockedContinuation::from_dispatch_outcome`
@@ -761,7 +888,7 @@ pub(crate) fn serve_member_forward(
     reporter: &CompatReporter,
     slot: usize,
     stopped_mm: u64,
-    mut raw: carrick_hal::RawSyscall,
+    raw: carrick_hal::RawSyscall,
 ) -> Result<Result<i64, ForwardAuthorityRefusal>, TrapError> {
     let native = raw.native_number.0;
     let bound_mm = context.shared().mm().id().raw();
@@ -771,17 +898,10 @@ pub(crate) fn serve_member_forward(
     else {
         return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));
     };
-    match carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, dispatcher) {
-        Some(carrick_el1_abi::ServedBoundary::Completed) => return Ok(Ok(raw.args[0] as i64)),
-        Some(
-            carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
-            | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
-        ) => {
-            let orig = carrick_el1_abi::get_orig_arg0(slot);
-            raw.args[0] = if orig != 0 { orig } else { x0 };
-        }
-        None => {}
-    }
+    let raw = match settle_el1_syscall_boundary(slot, dispatcher, raw) {
+        El1SyscallBoundary::Completed(value) => return Ok(Ok(value)),
+        El1SyscallBoundary::Forward(raw) => raw,
+    };
     let request = SyscallRequest::from_raw(raw);
     let outcome = match executor {
         Some(executor) => {

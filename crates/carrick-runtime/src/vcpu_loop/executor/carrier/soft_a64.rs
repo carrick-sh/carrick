@@ -1609,48 +1609,45 @@ impl SoftA64ExitService {
             .dispatcher
             .lock()
             .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-        let value =
-            match crate::vcpu_loop::zone::settle_el1_syscall_boundary(slot_index, &dispatcher, raw)
-            {
-                crate::vcpu_loop::zone::El1SyscallBoundary::Completed(value) => {
-                    drop(dispatcher);
-                    self.report(|report| report.reply_census.ring_completed += 1)?;
-                    value
-                }
-                crate::vcpu_loop::zone::El1SyscallBoundary::Forward(raw) => {
-                    let SoftSeatView {
-                        engine,
-                        zone,
-                        context: root,
-                        ..
-                    } = lane.seat_mut().view()?;
-                    let context = bound.as_ref().or(root).ok_or_else(|| {
-                        TrapError::Hypervisor(
-                            "soft A64 member forward has no process context".into(),
-                        )
-                    })?;
-                    let served = super::forward::serve_member_forward(
-                        &mut dispatcher,
-                        zone.and_then(SoftZone::participation_mut),
-                        context,
-                        engine,
-                        &self.host.reporter,
-                        slot_index,
-                        stopped_mm,
-                        raw,
-                    )?;
-                    drop(dispatcher);
-                    let value = match served {
-                        Ok(value) => value,
-                        Err(refusal) => {
-                            self.host.stats.record_authority_refusal(refusal)?;
-                            return Err(TrapError::Hypervisor(refusal.to_string()));
-                        }
-                    };
-                    self.report(|report| report.reply_census.kernel_dispatched += 1)?;
-                    value
-                }
-            };
+        let value = match super::forward::settle_el1_syscall_boundary(slot_index, &dispatcher, raw)
+        {
+            super::forward::El1SyscallBoundary::Completed(value) => {
+                drop(dispatcher);
+                self.report(|report| report.reply_census.ring_completed += 1)?;
+                value
+            }
+            super::forward::El1SyscallBoundary::Forward(raw) => {
+                let SoftSeatView {
+                    engine,
+                    zone,
+                    context: root,
+                    ..
+                } = lane.seat_mut().view()?;
+                let context = bound.as_ref().or(root).ok_or_else(|| {
+                    TrapError::Hypervisor("soft A64 member forward has no process context".into())
+                })?;
+                let served = super::forward::serve_member_forward(
+                    &mut dispatcher,
+                    zone.and_then(SoftZone::participation_mut),
+                    context,
+                    engine,
+                    &self.host.reporter,
+                    slot_index,
+                    stopped_mm,
+                    raw,
+                )?;
+                drop(dispatcher);
+                let value = match served {
+                    Ok(value) => value,
+                    Err(refusal) => {
+                        self.host.stats.record_authority_refusal(refusal)?;
+                        return Err(TrapError::Hypervisor(refusal.to_string()));
+                    }
+                };
+                self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+                value
+            }
+        };
         let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
         crate::vcpu_loop::zone::requeue_served_native_forward(
             engine,
@@ -2710,15 +2707,18 @@ impl SoftA64ExitService {
         mut outcome: carrick_kernel::dispatch::DispatchOutcome,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
-        use crate::vcpu_loop::binding::{OwnedSyscallResume, OwnerSupplyWait, owner_copyin_route};
+        use super::forward::{
+            OwnerSyscallSettlement, classify_owner_syscall_outcome, fold_owner_read_progress,
+        };
+        use crate::vcpu_loop::binding::{OwnedSyscallResume, OwnerSupplyWait};
         use carrick_kernel::dispatch::DispatchOutcome;
 
         let mut resume: Option<OwnedSyscallResume> = None;
         let outcome = loop {
-            let (routed, copyin_resume) = owner_copyin_route(outcome);
+            let (step, copyin_resume) = classify_owner_syscall_outcome(outcome);
             resume = copyin_resume.or(resume);
-            match routed {
-                DispatchOutcome::IpcLockContended(pending) => {
+            match step {
+                OwnerSyscallSettlement::IpcLockContended(pending) => {
                     if resume.is_some() {
                         return Err(TrapError::Hypervisor(
                             "soft A64 IPC lock wait would displace another retained operation"
@@ -2751,7 +2751,7 @@ impl SoftA64ExitService {
                         submission,
                     );
                 }
-                DispatchOutcome::OwnerMemorySupply {
+                OwnerSyscallSettlement::OwnerMemorySupply {
                     request: supply_req,
                     committed,
                 } => {
@@ -2817,7 +2817,7 @@ impl SoftA64ExitService {
                         }
                     }
                 }
-                DispatchOutcome::OwnerMemoryWait { wait, committed } => {
+                OwnerSyscallSettlement::OwnerMemoryWait { wait, committed } => {
                     Self::accumulate_owner_read_progress(binding, committed)?;
                     let generation = submission.execution_lease_mut()?.generation().raw();
                     let zone_mm = Some(context.shared().mm().id().raw());
@@ -2899,7 +2899,7 @@ impl SoftA64ExitService {
                         }
                     }
                 }
-                DispatchOutcome::OwnerPhysicalWait { wait, committed } => {
+                OwnerSyscallSettlement::OwnerPhysicalWait { wait, committed } => {
                     Self::accumulate_owner_read_progress(binding, committed)?;
                     let retained = resume
                         .take()
@@ -2944,7 +2944,7 @@ impl SoftA64ExitService {
                         }
                     }
                 }
-                DispatchOutcome::OwnerCancelled(cancellation) => {
+                OwnerSyscallSettlement::OwnerCancelled(cancellation) => {
                     return self.finish_syscall_owner_cancellation(
                         lane,
                         binding,
@@ -2954,7 +2954,7 @@ impl SoftA64ExitService {
                         cancellation,
                     );
                 }
-                other => break other,
+                OwnerSyscallSettlement::Other(other) => break other,
             }
         };
 
@@ -2964,28 +2964,7 @@ impl SoftA64ExitService {
             .lock()
             .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
         let outcome = settle_shared_futex_outcome(&dispatcher, outcome);
-        let outcome = match outcome {
-            DispatchOutcome::Errno { .. }
-                if binding.owner_read_progress.load(Ordering::Acquire) > 0 =>
-            {
-                let prefix = binding.owner_read_progress.swap(0, Ordering::AcqRel);
-                let value = i64::try_from(prefix).map_err(|_| {
-                    TrapError::Hypervisor("soft A64 owner read return overflow".into())
-                })?;
-                DispatchOutcome::Returned { value }
-            }
-            DispatchOutcome::Returned { value } => {
-                let prefix = binding.owner_read_progress.swap(0, Ordering::AcqRel);
-                let value = i64::try_from(prefix)
-                    .ok()
-                    .and_then(|prefix| value.checked_add(prefix))
-                    .ok_or_else(|| {
-                        TrapError::Hypervisor("soft A64 owner read return overflow".into())
-                    })?;
-                DispatchOutcome::Returned { value }
-            }
-            other => other,
-        };
+        let outcome = fold_owner_read_progress(outcome, &binding.owner_read_progress)?;
         // The soft seat runs only the bound root, on the lease this lane
         // holds: it is the owner, and it may park.
         let decision = match settle_dispatched(
@@ -3262,20 +3241,18 @@ impl SoftA64ExitService {
             .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
         // EL1 served the call in ring, or hands back its original first
         // argument for the host to serve.
-        let mut raw = match crate::vcpu_loop::zone::settle_el1_syscall_boundary(
-            SOFT_A64_SEAT_SLOT,
-            &dispatcher,
-            raw,
-        ) {
-            crate::vcpu_loop::zone::El1SyscallBoundary::Completed(value) => {
-                drop(dispatcher);
-                self.report(|report| report.reply_census.ring_completed += 1)?;
-                let frame = SoftA64ForwardFrame::of(&raw);
-                lane.seat_mut().complete_forward(task, frame, value)?;
-                return lane.loaded_syscall_boundary();
-            }
-            crate::vcpu_loop::zone::El1SyscallBoundary::Forward(raw) => raw,
-        };
+        let mut raw =
+            match super::forward::settle_el1_syscall_boundary(SOFT_A64_SEAT_SLOT, &dispatcher, raw)
+            {
+                super::forward::El1SyscallBoundary::Completed(value) => {
+                    drop(dispatcher);
+                    self.report(|report| report.reply_census.ring_completed += 1)?;
+                    let frame = SoftA64ForwardFrame::of(&raw);
+                    lane.seat_mut().complete_forward(task, frame, value)?;
+                    return lane.loaded_syscall_boundary();
+                }
+                super::forward::El1SyscallBoundary::Forward(raw) => raw,
+            };
         let frame = SoftA64ForwardFrame::of(&raw);
         let context = binding.fresh_context()?;
         let mut request = SyscallRequest::from_raw(raw);
