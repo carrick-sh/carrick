@@ -1814,9 +1814,8 @@ pub enum RingStockRefusal {
 /// ownership over to the ring's native stock owner (#4114).
 ///
 /// While live, `SERVING_RING_STOCK_CLAIMING` is set so host replenishment
-/// refuses to stock the page and a concurrent ring admission gets
-/// [`RingStockClaimError::Busy`], while [`ThreadLifecyclePage::ring_stocked`]
-/// remains `false`. Calling [`Self::commit`] atomically transitions
+/// refuses to stock the page and a concurrent ring admission gets `Ok(None)`,
+/// while [`ThreadLifecyclePage::ring_stocked`] remains `false`. Calling [`Self::commit`] atomically transitions
 /// `Claiming -> RingStocked` once installation is infallible; dropping an
 /// uncommitted claim atomically clears `SERVING_RING_STOCK_CLAIMING`, leaving
 /// the page byte-identical.
