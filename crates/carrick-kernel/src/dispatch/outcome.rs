@@ -1346,3 +1346,390 @@ fn serialize_futex_address<S: serde::Serializer>(
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_u64(key.guest_address().raw())
 }
+
+/// Sealed payload of a [`DispatchOutcome::ZoneFutexWait`]: the address space's
+/// zone queue, guest/scheduler addresses, expected word, bitset, optional
+/// timeout, and waitv index (#3948).
+///
+/// Fields are private and the type is non-`Copy` so carriers cannot forge a
+/// foreign queue/address pair, mutate the expected word, or enqueue the same
+/// wait twice outside `carrick-kernel::dispatch`.
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::ZoneFutexWait;
+///
+/// fn forge(wait: ZoneFutexWait) {
+///     let _ = ZoneFutexWait {
+///         queue: wait.queue(),
+///         guest_address: wait.guest_address(),
+///         scheduler_address: wait.scheduler_address(),
+///         value: wait.value(),
+///         bitset: wait.bitset(),
+///         timeout: wait.timeout(),
+///         index: wait.index(),
+///     };
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::ZoneFutexWait;
+///
+/// fn mutate(wait: &mut ZoneFutexWait) {
+///     wait.value = 0;
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a zone futex wait must park in its address space's zone queue"]
+pub struct ZoneFutexWait {
+    queue: crate::el1_zone::ZoneFutexQueue,
+    guest_address: carrick_core::personality::UserVa,
+    scheduler_address: u64,
+    value: u32,
+    bitset: u32,
+    timeout: Option<Duration>,
+    index: u32,
+}
+
+impl ZoneFutexWait {
+    /// The address space's zone futex queue resolved by the dispatcher.
+    pub const fn queue(&self) -> crate::el1_zone::ZoneFutexQueue {
+        self.queue
+    }
+
+    /// Guest virtual address of the futex word.
+    pub const fn guest_address(&self) -> carrick_core::personality::UserVa {
+        self.guest_address
+    }
+
+    /// Scheduler-domain bucket address paired with [`Self::guest_address`].
+    pub const fn scheduler_address(&self) -> u64 {
+        self.scheduler_address
+    }
+
+    /// Expected 32-bit futex word observed before parking.
+    pub const fn value(&self) -> u32 {
+        self.value
+    }
+
+    /// Futex bitset mask.
+    pub const fn bitset(&self) -> u32 {
+        self.bitset
+    }
+
+    /// Optional relative timeout carried by the futex wait.
+    pub const fn timeout(&self) -> Option<Duration> {
+        self.timeout
+    }
+
+    /// Waitv slot index (`0` for ordinary `FUTEX_WAIT`/`FUTEX_WAIT_BITSET`).
+    pub const fn index(&self) -> u32 {
+        self.index
+    }
+}
+
+/// Sealed payload of a [`DispatchOutcome::ZoneFutexWoken`]: the guest wake
+/// count and the zone waiter records that became host-owned (#3948).
+///
+/// Fields are private and the type is non-`Copy` so carriers cannot forge a
+/// wake count or drop host handbacks without publishing them via
+/// [`ZoneFutexWoken::publish_handbacks_and_return`].
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::ZoneFutexWoken;
+///
+/// let _ = ZoneFutexWoken {
+///     value: 1,
+///     woken: Vec::new(),
+/// };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::ZoneFutexWoken;
+///
+/// fn mutate(woken: &mut ZoneFutexWoken) {
+///     woken.value = 0;
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "zone futex handbacks must be published before returning the wake count"]
+pub struct ZoneFutexWoken {
+    value: i64,
+    woken: Vec<carrick_el1_abi::RecordRef>,
+}
+
+impl ZoneFutexWoken {
+    /// Guest return value (number of woken/requeued waiters).
+    pub const fn value(&self) -> i64 {
+        self.value
+    }
+
+    /// Host-owned zone waiter records waiting to be handed back to their continuations.
+    pub fn woken(&self) -> &[carrick_el1_abi::RecordRef] {
+        &self.woken
+    }
+
+    /// Hand every host-owned woken waiter record back to its continuation and
+    /// return the syscall's guest wake count.
+    pub fn publish_handbacks_and_return(self) -> i64 {
+        crate::el1_zone::hand_back(&self.woken);
+        self.value
+    }
+
+    pub(crate) fn into_dispatch_outcome(self) -> DispatchOutcome {
+        DispatchOutcome::ZoneFutexWoken {
+            value: self.value,
+            woken: self.woken,
+        }
+    }
+}
+
+/// Typed zone-futex dispatch action extracted from a [`DispatchOutcome`] (#3948).
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a zone futex action must either park in the zone or publish handbacks before returning"]
+pub enum ZoneFutexAction {
+    /// Park the calling thread in its address space's zone futex queue.
+    Wait(ZoneFutexWait),
+    /// Publish host handbacks for woken zone waiters and complete with the wake count.
+    Woken(ZoneFutexWoken),
+}
+
+impl DispatchOutcome {
+    /// Extract a zone-futex action (`ZoneFutexWait` or `ZoneFutexWoken`) from
+    /// this outcome, leaving every other outcome untouched in `Err(self)` (#3948).
+    #[allow(clippy::result_large_err)]
+    pub fn into_zone_futex_action(self) -> Result<ZoneFutexAction, Self> {
+        match self {
+            Self::ZoneFutexWait {
+                queue,
+                uaddr,
+                value,
+                bitset,
+                timeout,
+                index,
+            } => Ok(ZoneFutexAction::Wait(ZoneFutexWait {
+                queue,
+                guest_address: uaddr.guest_address(),
+                scheduler_address: uaddr.scheduler_address(),
+                value,
+                bitset,
+                timeout,
+                index,
+            })),
+            Self::ZoneFutexWoken { value, woken } => {
+                Ok(ZoneFutexAction::Woken(ZoneFutexWoken { value, woken }))
+            }
+            other => Err(other),
+        }
+    }
+
+    /// Extract a [`ZoneFutexWait`] from this outcome, leaving every other
+    /// outcome (including `ZoneFutexWoken`) untouched in `Err(self)` (#3948).
+    #[allow(clippy::result_large_err)]
+    pub fn into_zone_futex_wait(self) -> Result<ZoneFutexWait, Self> {
+        match self.into_zone_futex_action() {
+            Ok(ZoneFutexAction::Wait(wait)) => Ok(wait),
+            Ok(ZoneFutexAction::Woken(woken)) => Err(woken.into_dispatch_outcome()),
+            Err(other) => Err(other),
+        }
+    }
+}
+
+/// Failure when resolving a parked vfork parent's continuation resume (#3948).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VforkParentResumeError {
+    /// The vfork child PID was non-positive (`<= 0`).
+    InvalidChildPid(i32),
+    /// The vfork parent resumed with `None` or a non-release outcome
+    /// (anything other than `Returned` or `ThreadExit`).
+    MissingReleaseCompletion,
+}
+
+impl std::fmt::Display for VforkParentResumeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidChildPid(pid) => {
+                write!(f, "vfork parent resume carried invalid child pid {pid}")
+            }
+            Self::MissingReleaseCompletion => {
+                f.write_str("vfork parent resumed without release completion")
+            }
+        }
+    }
+}
+
+impl std::error::Error for VforkParentResumeError {}
+
+impl From<VforkParentResumeError> for crate::run_result::RuntimeError {
+    fn from(error: VforkParentResumeError) -> Self {
+        Self::Configuration(error.to_string())
+    }
+}
+
+/// Sealed linear token authorizing a released vfork parent to restore its
+/// identity page before completing `vfork()` with `child_pid` (#3948).
+///
+/// Only [`VforkParentResume::from_outcome`] constructs this token, and only
+/// [`VforkParentReturn::stamp_identity_page`] converts it into a
+/// [`StampedVforkParentReturn`] that can yield `DispatchOutcome::Returned`.
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::VforkParentReturn;
+///
+/// let _ = VforkParentReturn { child_pid: 42 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::VforkParentReturn;
+///
+/// fn mutate(token: &mut VforkParentReturn) {
+///     token.child_pid = 99;
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carrick_kernel::dispatch::VforkParentReturn;
+///
+/// fn bypass_stamp(token: VforkParentReturn) {
+///     let _ = token.into_return_outcome();
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "vfork parent identity page must be restored via stamp_identity_page before completing vfork"]
+pub struct VforkParentReturn {
+    child_pid: i32,
+}
+
+impl VforkParentReturn {
+    /// Positive child PID that will be returned to the parent once its
+    /// identity page is restored.
+    pub const fn child_pid(&self) -> i32 {
+        self.child_pid
+    }
+
+    /// Restore the parent's identity page on `memory` and consume this token
+    /// into a [`StampedVforkParentReturn`] only if stamping succeeds.
+    pub fn stamp_identity_page<M: CurrentMmMemory>(
+        self,
+        memory: &mut M,
+        dispatcher: &super::SyscallDispatcher,
+        parent_context: &crate::kernel::KernelContext,
+    ) -> Result<StampedVforkParentReturn, MemoryError> {
+        crate::kernel::identity_page::stamp_identity_page(memory, dispatcher, parent_context)?;
+        Ok(StampedVforkParentReturn {
+            child_pid: self.child_pid,
+        })
+    }
+}
+
+/// Sealed linear proof that a released vfork parent's identity page has been
+/// restored and `vfork()` may now complete with `child_pid` (#3948).
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::StampedVforkParentReturn;
+///
+/// let _ = StampedVforkParentReturn { child_pid: 42 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::StampedVforkParentReturn;
+///
+/// fn mutate(stamped: &mut StampedVforkParentReturn) {
+///     stamped.child_pid = 99;
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "stamped vfork parent return must be converted into its DispatchOutcome"]
+pub struct StampedVforkParentReturn {
+    child_pid: i32,
+}
+
+impl StampedVforkParentReturn {
+    /// Positive child PID to return to the vfork parent.
+    pub const fn child_pid(&self) -> i32 {
+        self.child_pid
+    }
+
+    /// Produce the canonical `DispatchOutcome::Returned { value: child_pid }`.
+    pub fn into_return_outcome(self) -> DispatchOutcome {
+        DispatchOutcome::Returned {
+            value: i64::from(self.child_pid),
+        }
+    }
+}
+
+/// Sealed linear thread-exit verdict for a vfork parent terminated while
+/// parked (#3948).
+///
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::VforkParentThreadExit;
+///
+/// let _ = VforkParentThreadExit { code: 0 };
+/// ```
+///
+/// ```compile_fail,E0616
+/// use carrick_kernel::dispatch::VforkParentThreadExit;
+///
+/// fn mutate(exit: &mut VforkParentThreadExit) {
+///     exit.code = 1;
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "vfork parent thread exit must be forwarded without restoring the identity page"]
+pub struct VforkParentThreadExit {
+    code: i32,
+}
+
+impl VforkParentThreadExit {
+    /// Thread exit status carried by the termination outcome.
+    pub const fn code(&self) -> i32 {
+        self.code
+    }
+
+    /// Produce the canonical `DispatchOutcome::ThreadExit { code }`.
+    pub fn into_outcome(self) -> DispatchOutcome {
+        DispatchOutcome::ThreadExit { code: self.code }
+    }
+}
+
+/// Typed continuation-resume verdict for a parked vfork parent (#3948).
+///
+/// Validates both `child_pid > 0` and the resumed continuation outcome before
+/// authorizing any identity-page restore or syscall completion.
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "vfork parent resume must either restore identity before returning or forward thread exit"]
+pub enum VforkParentResume {
+    /// The vfork child released the shared MM; restore the parent's identity
+    /// page via [`VforkParentReturn::stamp_identity_page`] before returning
+    /// `child_pid`.
+    RestoreIdentityAndReturn(VforkParentReturn),
+    /// The vfork parent was terminated while parked; forward `ThreadExit`
+    /// without touching the identity page.
+    ThreadExit(VforkParentThreadExit),
+}
+
+impl VforkParentResume {
+    /// Classify a parked vfork parent's continuation resume outcome.
+    ///
+    /// Fails closed before any identity-page mutation if `child_pid <= 0`,
+    /// `resumed` is `None`, or `resumed` is any outcome other than
+    /// `DispatchOutcome::Returned` or `DispatchOutcome::ThreadExit`.
+    pub fn from_outcome(
+        child_pid: i32,
+        resumed: Option<DispatchOutcome>,
+    ) -> Result<Self, VforkParentResumeError> {
+        if child_pid <= 0 {
+            return Err(VforkParentResumeError::InvalidChildPid(child_pid));
+        }
+        match resumed {
+            Some(DispatchOutcome::Returned { .. }) => {
+                Ok(Self::RestoreIdentityAndReturn(VforkParentReturn {
+                    child_pid,
+                }))
+            }
+            Some(DispatchOutcome::ThreadExit { code }) => {
+                Ok(Self::ThreadExit(VforkParentThreadExit { code }))
+            }
+            _ => Err(VforkParentResumeError::MissingReleaseCompletion),
+        }
+    }
+}

@@ -323,18 +323,6 @@ pub(super) fn owner_wait_interruption(
     }
 }
 
-/// Bytes an owner-memory dispatch outcome reports as already committed in its
-/// attempt (`OwnerMemoryWait`, `OwnerMemorySupply`, `OwnerPhysicalWait`), or
-/// zero for any other outcome.
-fn owner_outcome_committed(outcome: &DispatchOutcome) -> u64 {
-    match outcome {
-        DispatchOutcome::OwnerMemoryWait { committed, .. }
-        | DispatchOutcome::OwnerMemorySupply { committed, .. }
-        | DispatchOutcome::OwnerPhysicalWait { committed, .. } => *committed,
-        _ => 0,
-    }
-}
-
 /// Derive killable owner-wait cancellation from a resumed continuation result
 /// and the thread's current fatal/process-exit obligation. Shared by HVF
 /// (`resume_owner_zone`) and Soft A64 (`resume_blocked` owner-zone resume).
@@ -688,27 +676,28 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
     Ok(state)
 }
 
-/// Park the stopped thread's live EL0 state in `queue` for a host-served
-/// `DispatchOutcome::ZoneFutexWait`: snapshot its registers, re-check the
-/// futex word under the bucket lock, allocate and enqueue a zone record, and
-/// publish the park. Shared by HVF (`ProductionHvpatchLoopJob::zone_park`)
-/// and the soft A64 seat (`SoftA64ExitService`).
+/// Park the stopped thread's live EL0 state in `wait.queue()` for a host-served
+/// [`carrick_kernel::dispatch::ZoneFutexWait`]: snapshot its registers,
+/// re-check the futex word under the bucket lock, allocate and enqueue a zone
+/// record, and publish the park. Shared by HVF
+/// (`ProductionHvpatchLoopJob::zone_park`) and the soft A64 seat
+/// (`SoftA64ExitService`).
 ///
 /// Returns `Ok(Ok((record, seq, state)))` when parked, `Ok(Err(outcome))` when
 /// the re-check under the bucket lock settled immediately (e.g. `EAGAIN` or
 /// `EFAULT`), or `Err` on a carrier protocol failure.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn park_zone_futex_record<E: ThreadedEngine>(
     engine: &mut E,
     context: &carrick_kernel::kernel::KernelContext,
     generation: u64,
-    queue: carrick_kernel::el1_zone::ZoneFutexQueue,
-    guest_address: carrick_guest_arch::UserVa,
-    scheduler_address: u64,
-    value: u32,
-    bitset: u32,
-    index: u32,
+    wait: &carrick_kernel::dispatch::ZoneFutexWait,
 ) -> Result<Result<(RecordRef, u32, GuestCpuState), DispatchOutcome>, RuntimeError> {
+    let queue = wait.queue();
+    let guest_address = wait.guest_address();
+    let scheduler_address = wait.scheduler_address();
+    let value = wait.value();
+    let bitset = wait.bitset();
+    let index = wait.index();
     let (zone, mm) = (queue.tables(), queue.key());
     let state = engine.snapshot_guest_state_for_publication()?;
     let ctx = zone_ctx_from_state(&state, ZoneExit::Syscall { completed: true })?;
@@ -1159,21 +1148,15 @@ where
 
     /// Park this job's thread in the zone for a futex wait the host serves
     /// (EL1 forwarded it, or never serves it), in the same queues EL1 uses:
-    /// `queue`, the waiting address space's one queue as the dispatcher
+    /// `wait.queue()`, the waiting address space's one queue as the dispatcher
     /// resolved it from the mm (#685), never this job's cached key. The word
     /// is re-checked under the bucket lock, which every waker takes.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn zone_park(
         &mut self,
         engine: &mut E,
         control: &mut executor::HvpatchQuantumControl<'_, '_>,
         frame: carrick_hal::RawSyscall,
-        queue: carrick_kernel::el1_zone::ZoneFutexQueue,
-        uaddr: carrick_personality_linux::sched::MmFutexKey,
-        value: u32,
-        bitset: u32,
-        timeout: Option<std::time::Duration>,
-        index: u32,
+        wait: carrick_kernel::dispatch::ZoneFutexWait,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let request = self
             .state
@@ -1188,17 +1171,8 @@ where
             .current_submission_key()
             .map(|(_, generation)| generation.raw())
             .unwrap_or(0);
-        let (record, seq, state) = match park_zone_futex_record(
-            engine,
-            context,
-            generation,
-            queue,
-            uaddr.guest_address(),
-            uaddr.scheduler_address(),
-            value,
-            bitset,
-            index,
-        )? {
+        let (record, seq, state) = match park_zone_futex_record(engine, context, generation, &wait)?
+        {
             Ok(parked) => parked,
             Err(outcome) => {
                 return self.route_outcome(engine, control, frame, outcome);
@@ -1210,7 +1184,7 @@ where
             .guest("zone park lost relative futex owner")?
             .relative_futex_wait()
             .retained_remaining(context.task().container().clock())
-            .or(timeout);
+            .or(wait.timeout());
         engine.discard_terminal_syscall_continuation()?;
         self.state.retire_syscall()?;
         self.settle_into_zone(
@@ -2442,218 +2416,185 @@ pub(super) fn drive_ipc_route<E: ThreadedEngine>(
                     }
                 }
             }
-            IpcHandbackRoute::OwnerMemory {
-                pending,
-                mut outcome,
-            } => {
-                let mut pending = Some(pending);
-                route = loop {
-                    // An IPC operation records its own progress in its arena
-                    // record; no owner-memory outcome it drives commits a
-                    // prefix, so no `owner_read_progress` is owed on any
-                    // backend (#3918).
-                    debug_assert_eq!(
-                        owner_outcome_committed(&outcome),
-                        0,
-                        "an IPC owner-memory route must not carry a committed prefix"
-                    );
-                    match outcome {
-                        DispatchOutcome::OwnerMemorySupply {
-                            request: supply_req,
-                            ..
-                        } => {
-                            let executor = mm_executor.as_deref_mut().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "IPC owner supply lost MM executor participation".to_owned(),
+            IpcHandbackRoute::OwnerMemory { pending, outcome } => {
+                let action = outcome.into_owner_memory_action().map_err(|other| {
+                    RuntimeError::Configuration(format!(
+                        "unexpected IPC owner-memory outcome: {other:?}"
+                    ))
+                })?;
+                // An IPC operation records its own progress in its arena
+                // record; no owner-memory outcome it drives commits a prefix,
+                // so refuse non-zero progress before invoking supply or
+                // enrolling a wait (#3918, #3948).
+                if action.committed() != 0 {
+                    return Err(RuntimeError::Configuration(format!(
+                        "IPC owner-memory route carried non-zero committed prefix: {}",
+                        action.committed()
+                    )));
+                }
+                let mut progress = carrick_kernel::dispatch::OwnerReadProgress::new();
+                let resolution = super::owner_wait::resolve_owner_memory_action(
+                    &mut progress,
+                    action,
+                    |supply_req| {
+                        let executor = mm_executor.as_deref_mut().ok_or_else(|| {
+                            RuntimeError::Configuration(
+                                "IPC owner supply lost MM executor participation".to_owned(),
+                            )
+                        })?;
+                        supply_owner_memory_for_executor(
+                            dispatcher, context, executor, engine, supply_req,
+                        )
+                    },
+                )?;
+                route = match resolution {
+                    super::owner_wait::OwnerMemoryResolution::Ready => {
+                        match super::owner_wait::OwnerWait::new((), pending).settle(
+                            || {
+                                carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                    context,
                                 )
-                            })?;
-                            if let Some(wait) = supply_owner_memory_for_executor(
-                                dispatcher, context, executor, engine, supply_req,
-                            )? {
-                                outcome = match wait {
-                                    super::binding::OwnerSupplyWait::Owner(wait) => {
-                                        DispatchOutcome::OwnerMemoryWait { wait, committed: 0 }
-                                    }
-                                    super::binding::OwnerSupplyWait::Physical(wait) => {
-                                        DispatchOutcome::OwnerPhysicalWait { wait, committed: 0 }
-                                    }
-                                };
-                                continue;
+                            },
+                            |()| true,
+                        ) {
+                            super::owner_wait::Settlement::Resume(retained) => {
+                                resume_ipc_copyout_route(
+                                    dispatcher,
+                                    context,
+                                    this_tid,
+                                    zone_mm,
+                                    engine,
+                                    retained,
+                                    external_signals,
+                                )?
                             }
-                            let retained = pending.take().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "IPC owner supply lost retained operation".to_owned(),
-                                )
-                            })?;
-                            match super::owner_wait::OwnerWait::new((), retained).settle(
-                                || {
-                                    carrick_kernel::kernel::continuation::owner_wait_cancellation(
-                                        context,
-                                    )
-                                },
-                                |()| true,
-                            ) {
-                                super::owner_wait::Settlement::Resume(retained) => {
-                                    break resume_ipc_copyout_route(
-                                        dispatcher,
-                                        context,
-                                        this_tid,
-                                        zone_mm,
-                                        engine,
-                                        retained,
-                                        external_signals,
-                                    )?;
-                                }
-                                super::owner_wait::Settlement::Cancelled(cancellation) => {
-                                    return Ok(IpcDriveOutcome::Cancelled {
-                                        cancellation,
-                                        origin,
-                                    });
-                                }
-                                super::owner_wait::Settlement::Waiting(_) => {
-                                    return Err(RuntimeError::Configuration(
-                                        "ready IPC owner supply did not settle".to_owned(),
-                                    ));
-                                }
+                            super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                return Ok(IpcDriveOutcome::Cancelled {
+                                    cancellation,
+                                    origin,
+                                });
+                            }
+                            super::owner_wait::Settlement::Waiting(_) => {
+                                return Err(RuntimeError::Configuration(
+                                    "ready IPC owner supply did not settle".to_owned(),
+                                ));
                             }
                         }
-                        DispatchOutcome::OwnerMemoryWait { wait, .. } => {
-                            let exit = match origin {
-                                NativeOwnerWaitOrigin::HostTrap => {
-                                    ZoneExit::Syscall { completed: true }
-                                }
-                                NativeOwnerWaitOrigin::HostEl0 => ZoneExit::El0,
-                            };
-                            match enroll_owner_memory_zone_record(
-                                context,
-                                zone_mm,
-                                submission_generation,
-                                engine,
-                                Some(exit),
-                                wait,
-                                false,
-                            )? {
-                                OwnerZoneParkAttempt::Parked {
-                                    state: Some(state),
+                    }
+                    super::owner_wait::OwnerMemoryResolution::ParkOwner(wait) => {
+                        let exit = match origin {
+                            NativeOwnerWaitOrigin::HostTrap => {
+                                ZoneExit::Syscall { completed: true }
+                            }
+                            NativeOwnerWaitOrigin::HostEl0 => ZoneExit::El0,
+                        };
+                        match enroll_owner_memory_zone_record(
+                            context,
+                            zone_mm,
+                            submission_generation,
+                            engine,
+                            Some(exit),
+                            wait,
+                            false,
+                        )? {
+                            OwnerZoneParkAttempt::Parked {
+                                state: Some(state),
+                                record,
+                                seq,
+                            } => {
+                                return Ok(IpcDriveOutcome::OwnerZoneParked {
+                                    state,
                                     record,
                                     seq,
-                                } => {
-                                    let retained = pending.take().ok_or_else(|| {
-                                        RuntimeError::Configuration(
-                                            "IPC owner zone park lost retained operation"
-                                                .to_owned(),
+                                    pending,
+                                    request,
+                                    origin,
+                                });
+                            }
+                            OwnerZoneParkAttempt::Parked { state: None, .. } => {
+                                return Err(RuntimeError::Configuration(
+                                    "IPC owner zone park lost CPU snapshot".to_owned(),
+                                ));
+                            }
+                            OwnerZoneParkAttempt::Ready { .. } => {
+                                match super::owner_wait::OwnerWait::new((), pending).settle(
+                                    || {
+                                        carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                            context,
                                         )
-                                    })?;
-                                    return Ok(IpcDriveOutcome::OwnerZoneParked {
-                                        state,
-                                        record,
-                                        seq,
-                                        pending: retained,
-                                        request,
-                                        origin,
-                                    });
-                                }
-                                OwnerZoneParkAttempt::Parked { state: None, .. } => {
-                                    return Err(RuntimeError::Configuration(
-                                        "IPC owner zone park lost CPU snapshot".to_owned(),
-                                    ));
-                                }
-                                OwnerZoneParkAttempt::Ready { .. } => {
-                                    let retained = pending.take().ok_or_else(|| {
-                                        RuntimeError::Configuration(
-                                            "IPC owner wait retry lost retained operation"
-                                                .to_owned(),
-                                        )
-                                    })?;
-                                    match super::owner_wait::OwnerWait::new((), retained).settle(
-                                        || {
-                                            carrick_kernel::kernel::continuation::owner_wait_cancellation(
-                                                context,
-                                            )
-                                        },
-                                        |()| true,
-                                    ) {
-                                        super::owner_wait::Settlement::Resume(retained) => {
-                                            break resume_ipc_copyout_route(
-                                                dispatcher,
-                                                context,
-                                                this_tid,
-                                                zone_mm,
-                                                engine,
-                                                retained,
-                                                external_signals,
-                                            )?;
-                                        }
-                                        super::owner_wait::Settlement::Cancelled(cancellation) => {
-                                            return Ok(IpcDriveOutcome::Cancelled {
-                                                cancellation,
-                                                origin,
-                                            });
-                                        }
-                                        super::owner_wait::Settlement::Waiting(_) => {
-                                            return Err(RuntimeError::Configuration(
-                                                "ready IPC owner wait did not settle".to_owned(),
-                                            ));
-                                        }
+                                    },
+                                    |()| true,
+                                ) {
+                                    super::owner_wait::Settlement::Resume(retained) => {
+                                        resume_ipc_copyout_route(
+                                            dispatcher,
+                                            context,
+                                            this_tid,
+                                            zone_mm,
+                                            engine,
+                                            retained,
+                                            external_signals,
+                                        )?
+                                    }
+                                    super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                        return Ok(IpcDriveOutcome::Cancelled {
+                                            cancellation,
+                                            origin,
+                                        });
+                                    }
+                                    super::owner_wait::Settlement::Waiting(_) => {
+                                        return Err(RuntimeError::Configuration(
+                                            "ready IPC owner wait did not settle".to_owned(),
+                                        ));
                                     }
                                 }
                             }
                         }
-                        DispatchOutcome::OwnerPhysicalWait { wait, .. } => {
-                            let scheduler = scheduler.ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "IPC physical owner wait lost scheduler".to_owned(),
+                    }
+                    super::owner_wait::OwnerMemoryResolution::ParkPhysical(wait) => {
+                        let scheduler = scheduler.ok_or_else(|| {
+                            RuntimeError::Configuration(
+                                "IPC physical owner wait lost scheduler".to_owned(),
+                            )
+                        })?;
+                        let (owner_wait, ready_at_enrollment) = enroll_owner_physical_wait(
+                            context,
+                            Arc::clone(scheduler),
+                            wait,
+                            pending,
+                        );
+                        match owner_wait.settle(
+                            || {
+                                carrick_kernel::kernel::continuation::owner_wait_cancellation(
+                                    context,
                                 )
-                            })?;
-                            let retained = pending.take().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "IPC physical wait lost retained operation".to_owned(),
-                                )
-                            })?;
-                            let (owner_wait, ready_at_enrollment) = enroll_owner_physical_wait(
-                                context,
-                                Arc::clone(scheduler),
-                                wait,
-                                retained,
-                            );
-                            match owner_wait.settle(
-                                || {
-                                    carrick_kernel::kernel::continuation::owner_wait_cancellation(
-                                        context,
-                                    )
-                                },
-                                |(wait, _)| ready_at_enrollment || wait.0.is_ready(),
-                            ) {
-                                super::owner_wait::Settlement::Cancelled(cancellation) => {
-                                    return Ok(IpcDriveOutcome::Cancelled {
-                                        cancellation,
-                                        origin,
-                                    });
-                                }
-                                super::owner_wait::Settlement::Waiting(wait) => {
-                                    return Ok(IpcDriveOutcome::OwnerPhysicalParked {
-                                        wait,
-                                        request,
-                                        origin,
-                                    });
-                                }
-                                super::owner_wait::Settlement::Resume(retained) => {
-                                    break resume_ipc_copyout_route(
-                                        dispatcher,
-                                        context,
-                                        this_tid,
-                                        zone_mm,
-                                        engine,
-                                        retained,
-                                        external_signals,
-                                    )?;
-                                }
+                            },
+                            |(wait, _)| ready_at_enrollment || wait.0.is_ready(),
+                        ) {
+                            super::owner_wait::Settlement::Cancelled(cancellation) => {
+                                return Ok(IpcDriveOutcome::Cancelled {
+                                    cancellation,
+                                    origin,
+                                });
                             }
-                        }
-                        other => {
-                            return Err(RuntimeError::Configuration(format!(
-                                "unexpected IPC owner-memory outcome: {other:?}"
-                            )));
+                            super::owner_wait::Settlement::Waiting(wait) => {
+                                return Ok(IpcDriveOutcome::OwnerPhysicalParked {
+                                    wait,
+                                    request,
+                                    origin,
+                                });
+                            }
+                            super::owner_wait::Settlement::Resume(retained) => {
+                                resume_ipc_copyout_route(
+                                    dispatcher,
+                                    context,
+                                    this_tid,
+                                    zone_mm,
+                                    engine,
+                                    retained,
+                                    external_signals,
+                                )?
+                            }
                         }
                     }
                 };
@@ -4660,5 +4601,343 @@ mod ipc_tests {
             Some(meta_token),
         )
         .unwrap();
+    }
+
+    /// #4085 L4c slice 4 production witness for `drive_ipc_route` unified onto
+    /// `OwnerMemoryAction` + `owner_wait::resolve_owner_memory_action`:
+    /// 1. `OwnerMemorySupply` returning `MemoryError::OwnerWait` parks as
+    ///    `OwnerZoneParked`, then resumes and completes with the exact payload;
+    /// 2. direct `OwnerPhysicalWait` parks as `OwnerPhysicalParked`, then
+    ///    resumes and completes on readiness;
+    /// 3. a non-owner-memory outcome (`Returned`) is refused before invoking
+    ///    `supply_memory`, retiring its retained IPC operation slot cleanly;
+    /// 4. a non-zero committed prefix (`committed: 5`) is refused in all builds
+    ///    before invoking `supply_memory`, retiring its retained IPC slot cleanly.
+    #[test]
+    fn drive_ipc_route_owner_memory_action_enforces_zero_prefix_and_routes_supply_owner_wait() {
+        use carrick_hal::threaded::NativeOwnerWaitOrigin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TestPhysicalBacking {
+            ready: AtomicBool,
+            wake: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+        }
+        impl std::fmt::Debug for TestPhysicalBacking {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("TestPhysicalBacking")
+            }
+        }
+        impl carrick_guest_mem::PhysicalMemoryWait for TestPhysicalBacking {
+            fn is_ready(&self) -> bool {
+                self.ready.load(Ordering::Acquire)
+            }
+            fn enroll(
+                &self,
+                wake: Arc<dyn Fn() + Send + Sync>,
+            ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+                *self.wake.lock() = Some(wake);
+                (Box::new(()), self.is_ready())
+            }
+        }
+
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (dispatcher, context, this_tid) = dispatcher_and_context();
+        let mm_raw = context.shared().mm().id().raw();
+        let kicker: Arc<dyn VcpuRegistry> = Arc::new(carrick_hal::GenericVcpuRegistry::new());
+        let mut mm_executor = dispatcher
+            .enter_mm_executor_for_thread(
+                Some(Arc::clone(context.thread())),
+                kicker,
+                this_tid,
+                super::test_execution_slot(),
+            )
+            .expect("mm executor participation");
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+
+        let owner_portal = super::super::tests::TestOwnerZonePortal::new_leaked(mm_raw, 721);
+        let zone = owner_portal.zone;
+        let _published = host_globals.publish_el1_region(owner_portal.region_ptr);
+
+        let buf_va = 0x71_2040_u64;
+        let request = SyscallRequest::new(
+            63,
+            carrick_observability::compat::SyscallArgs([3, buf_va, 6, 0, 0, 0]),
+        );
+        let mut producer = super::signal_ingress_producer::HostSignalIngressProducer::new();
+
+        crate::host_globals_tests::with_test_zone(zone, || {
+            // Subcase A: OwnerMemorySupply returning MemoryError::OwnerWait ->
+            // OwnerZoneParked -> release -> resume -> Complete(6).
+            let editor = super::super::tests::TestOwnerZonePortal::try_begin_editor(
+                zone, mm_raw, mm_raw, 1, 1,
+            );
+            let owner_wait = owner_portal.observe_editor_wait();
+            let (_owner_a, _obj_a, token_a) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"supOwn"));
+            let pending_a = host_ipc::RetainedIpcOperation::new(context.kernel(), token_a).unwrap();
+            let mut engine_a = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            engine_a
+                .supply_memory_outcomes
+                .lock()
+                .unwrap()
+                .push_back(Err(carrick_guest_mem::MemoryError::OwnerWait(owner_wait)));
+            let parked = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_a,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_a,
+                    outcome: DispatchOutcome::OwnerMemorySupply {
+                        request: dummy_supply_request(mm_raw),
+                        committed: 0,
+                    },
+                },
+                &mut producer,
+            )
+            .unwrap();
+            let IpcDriveOutcome::OwnerZoneParked {
+                record,
+                pending,
+                origin,
+                ..
+            } = parked
+            else {
+                panic!("OwnerMemorySupply returning OwnerWait must park as OwnerZoneParked");
+            };
+            assert_eq!(origin, NativeOwnerWaitOrigin::HostTrap);
+            assert_eq!(engine_a.supply_memory_calls.load(Ordering::Acquire), 1);
+            drop(editor);
+            zone.free_record(record.id);
+            let resumed_route = resume_ipc_copyout_route(
+                &dispatcher,
+                &context,
+                this_tid,
+                Some(mm_raw),
+                &mut engine_a,
+                pending,
+                &mut producer,
+            )
+            .unwrap();
+            let done_a = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_a,
+                Some(&mut mm_executor),
+                origin,
+                request,
+                resumed_route,
+                &mut producer,
+            )
+            .unwrap();
+            assert!(matches!(
+                done_a,
+                IpcDriveOutcome::Complete {
+                    outcome: IpcCompletion::Returned(6),
+                    origin: NativeOwnerWaitOrigin::HostTrap,
+                }
+            ));
+            assert_eq!(
+                engine_a.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"supOwn".as_slice())
+            );
+
+            // Subcase B: direct OwnerPhysicalWait -> OwnerPhysicalParked ->
+            // ready -> Complete(6).
+            let backing = Arc::new(TestPhysicalBacking {
+                ready: AtomicBool::new(false),
+                wake: parking_lot::Mutex::new(None),
+            });
+            let phys_wait = carrick_guest_mem::OwnedMemoryWait(backing.clone());
+            let (_owner_b, _obj_b, token_b) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"dirPhy"));
+            let pending_b = host_ipc::RetainedIpcOperation::new(context.kernel(), token_b).unwrap();
+            let mut engine_b = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            let parked_b = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_b,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_b,
+                    outcome: DispatchOutcome::OwnerPhysicalWait {
+                        wait: phys_wait,
+                        committed: 0,
+                    },
+                },
+                &mut producer,
+            )
+            .unwrap();
+            let IpcDriveOutcome::OwnerPhysicalParked { wait, origin, .. } = parked_b else {
+                panic!("direct OwnerPhysicalWait must park as OwnerPhysicalParked");
+            };
+            assert_eq!(engine_b.supply_memory_calls.load(Ordering::Acquire), 0);
+            backing.ready.store(true, Ordering::Release);
+            let super::owner_wait::Settlement::Resume(retained_b) =
+                wait.settle(|| None, |(w, _)| w.0.is_ready())
+            else {
+                panic!("ready physical wait must resume");
+            };
+            let next_b = resume_ipc_copyout_route(
+                &dispatcher,
+                &context,
+                this_tid,
+                Some(mm_raw),
+                &mut engine_b,
+                retained_b,
+                &mut producer,
+            )
+            .unwrap();
+            let done_b = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_b,
+                Some(&mut mm_executor),
+                origin,
+                request,
+                next_b,
+                &mut producer,
+            )
+            .unwrap();
+            assert!(matches!(
+                done_b,
+                IpcDriveOutcome::Complete {
+                    outcome: IpcCompletion::Returned(6),
+                    origin: NativeOwnerWaitOrigin::HostTrap,
+                }
+            ));
+            assert_eq!(
+                engine_b.guest_memory.get(&buf_va).map(Vec::as_slice),
+                Some(b"dirPhy".as_slice())
+            );
+
+            // Subcase C (negative): non-owner-memory outcome refused before
+            // invoking supply_memory, retiring the retained IPC slot cleanly.
+            let (owner_c, _obj_c, token_c) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"badOut"));
+            let raw_c = token_c.into_raw();
+            let pending_c =
+                host_ipc::RetainedIpcOperation::new(context.kernel(), IpcOpToken::from_raw(raw_c))
+                    .unwrap();
+            let mut engine_c = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            let err_c = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_c,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_c,
+                    outcome: DispatchOutcome::Returned { value: 7 },
+                },
+                &mut producer,
+            )
+            .err()
+            .expect("non-owner-memory outcome must fail closed");
+            assert!(
+                matches!(err_c, RuntimeError::Configuration(ref msg) if msg.contains("unexpected IPC owner-memory outcome")),
+                "unexpected error for non-owner-memory outcome: {err_c:?}"
+            );
+            assert_eq!(engine_c.supply_memory_calls.load(Ordering::Acquire), 0);
+            assert!(
+                owner_c
+                    .region()
+                    .operation(&IpcOpToken::from_raw(raw_c))
+                    .is_err(),
+                "refused non-owner-memory route must drop and retire retained IPC slot"
+            );
+
+            // Subcase D (negative, validate-before-mutate): non-zero committed
+            // prefix is refused BEFORE invoking supply_memory, retiring the IPC
+            // slot cleanly.
+            let (owner_d, _obj_d, token_d) =
+                pipe_read_operation(&context, mm_raw, buf_va, Some(b"prefix"));
+            let raw_d = token_d.into_raw();
+            let pending_d =
+                host_ipc::RetainedIpcOperation::new(context.kernel(), IpcOpToken::from_raw(raw_d))
+                    .unwrap();
+            let mut engine_d = super::super::tests::CrashCaptureTestEngine {
+                exec_support: true,
+                snapshot_cpu: Some(live_host_trap_state(mm_raw, 101, 63, 3, 0x4004)),
+                ..Default::default()
+            };
+            let err_d = drive_ipc_route(
+                &dispatcher,
+                &context,
+                Some(&scheduler),
+                this_tid,
+                Some(mm_raw),
+                11,
+                &mut engine_d,
+                Some(&mut mm_executor),
+                NativeOwnerWaitOrigin::HostTrap,
+                request,
+                IpcHandbackRoute::OwnerMemory {
+                    pending: pending_d,
+                    outcome: DispatchOutcome::OwnerMemorySupply {
+                        request: dummy_supply_request(mm_raw),
+                        committed: 5,
+                    },
+                },
+                &mut producer,
+            )
+            .err()
+            .expect("non-zero committed prefix must fail closed");
+            assert!(
+                matches!(err_d, RuntimeError::Configuration(ref msg) if msg == "IPC owner-memory route carried non-zero committed prefix: 5"),
+                "unexpected error for non-zero committed prefix: {err_d:?}"
+            );
+            assert_eq!(
+                engine_d.supply_memory_calls.load(Ordering::Acquire),
+                0,
+                "non-zero committed prefix must be rejected BEFORE invoking supply_memory"
+            );
+            assert!(
+                owner_d
+                    .region()
+                    .operation(&IpcOpToken::from_raw(raw_d))
+                    .is_err(),
+                "refused non-zero prefix route must drop and retire retained IPC slot"
+            );
+        });
     }
 }

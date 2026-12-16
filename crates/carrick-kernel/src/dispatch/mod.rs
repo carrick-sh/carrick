@@ -658,6 +658,8 @@ pub use copyout::{
 #[cfg(test)]
 mod copyout_contention_tests;
 #[cfg(test)]
+mod outcome_routes_tests;
+#[cfg(test)]
 mod copyout_tests;
 #[cfg(test)]
 mod ipc_lock_contention_tests;
@@ -768,7 +770,9 @@ pub(crate) use wait_authority::{InternalWaitKind, WaitFdAuthority};
 pub mod outcome;
 pub use outcome::{
     BlockingRecordLock, BlockingWrite, DispatchError, DispatchOutcome, FdWaitCompletion,
-    LinearMemory, SharedFutexTarget,
+    LinearMemory, SharedFutexTarget, StampedVforkParentReturn, VforkParentResume,
+    VforkParentResumeError, VforkParentReturn, VforkParentThreadExit, ZoneFutexAction,
+    ZoneFutexWait, ZoneFutexWoken,
 };
 #[allow(unused_imports)]
 pub(crate) use outcome::{

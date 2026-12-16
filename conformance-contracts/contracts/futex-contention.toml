@@ -1,3 +1,10 @@
+# #4085 (#3948, L4c slice 4): introduces sealed ZoneFutexAction, ZoneFutexWait,
+# and ZoneFutexWoken in carrick-kernel::dispatch::outcome shared by HVF
+# (vcpu_loop/binding.rs + zone.rs::park_zone_futex_record) and Soft A64
+# (vcpu_loop/executor/carrier/soft_a64.rs), retiring both zone-futex
+# dispatch_outcome_match sites (soft_a64 -> 0). Behaviour-preserving refactor;
+# semantics and budgets are unchanged, and the new zone-futex witnesses are
+# bound below.
 # #4085 (#3948, L4c): introduces typed OwnerMemoryAction in
 # carrick-kernel::dispatch::copyout and shared resolve_owner_memory_action in
 # carrick-runtime::vcpu_loop::owner_wait, retiring 4 dispatch_outcome_match
@@ -130,6 +137,7 @@ vm_free = [
   "carrick-kernel::dispatch::overlay_dispatch_tests::threaded_futex_relative_deadline_survives_owner_redispatch",
   "carrick-kernel::dispatch::proc::copyout_refusal_s3_tests::futex_pi_lock_and_unlock_wait_for_owner_refused_copyout_without_waking_waiters",
   "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
+  "carrick-kernel::dispatch::outcome_routes_tests::{arm_production_dispatch_zone_futex_action_and_vfork_parent_resume,x86_production_dispatch_zone_futex_action_and_vfork_parent_resume}; carrick-runtime::vcpu_loop::binding::tests::serial_host_route_outcome_services_zone_futex_wait_and_woken_via_typed_action; carrick-runtime::vcpu_loop::executor::carrier::soft_a64::tests::soft_a64_service_syscall_routes_zone_futex_wait_park_and_eagain_via_typed_wait (#4085/#3948 L4c slice 4: sealed ZoneFutexAction/ZoneFutexWait/ZoneFutexWoken retire HVF binding.rs and Soft A64 soft_a64.rs zone-futex match sites)",
 ]
 embed = [
   "carrick-embed::futex_contention_contract",

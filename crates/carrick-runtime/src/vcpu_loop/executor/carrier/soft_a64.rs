@@ -2416,84 +2416,81 @@ impl SoftA64ExitService {
                 &self.host.stats,
             )?,
             ForwardDecision::Blocked(request, outcome) => {
-                if let carrick_kernel::dispatch::DispatchOutcome::ZoneFutexWait {
-                    queue,
-                    uaddr,
-                    value,
-                    bitset,
-                    timeout,
-                    index,
-                } = *outcome
-                {
-                    drop(dispatcher);
-                    let generation = submission.execution_lease_mut()?.generation().raw();
-                    let engine = lane.seat_mut().engine_mut()?;
-                    match crate::vcpu_loop::zone::park_zone_futex_record(
-                        engine,
-                        &context,
-                        generation,
-                        queue,
-                        uaddr.guest_address(),
-                        uaddr.scheduler_address(),
-                        value,
-                        bitset,
-                        index,
-                    )
-                    .map_err(|error| TrapError::Hypervisor(error.to_string()))?
-                    {
-                        Ok((record, seq, state)) => {
-                            use carrick_kernel::kernel::continuation::{
-                                BlockedContinuation, ContinuationCapture, RestartClass, ZoneWait,
-                            };
-                            engine.discard_terminal_syscall_continuation()?;
-                            lane.seat_mut().idle_parked = false;
-                            *binding.image_slot()? = Some(clear_syscall_continuation(state));
-                            let capture = ContinuationCapture::from_lease(
-                                &context,
-                                submission.execution_lease_mut()?,
-                                request.syscall().unwrap_or_else(|| {
-                                    SyscallRequest::new(
-                                        98,
-                                        carrick_observability::compat::SyscallArgs([0; 6]),
-                                    )
-                                }),
-                                RestartClass::Never,
-                            )
-                            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-                            let continuation = BlockedContinuation::from_zone_park(
-                                capture,
-                                ZoneWait::new(record, seq),
-                                timeout,
-                            );
-                            binding.zone_parked.store(true, Ordering::Release);
-                            return Ok(ExecutorExit::BlockedContinuation {
-                                continuation: Box::new(continuation),
-                                vfork_activation: None,
-                            });
-                        }
-                        Err(immediate_outcome) => {
-                            let disposition = match settle_dispatched(
-                                immediate_outcome,
-                                HostContextCrossing::Owner { may_park: false },
-                                raw.native_number.0,
-                                request,
-                            )? {
-                                Ok(ForwardDecision::Immediate(disposition)) => disposition,
-                                Ok(_) => {
-                                    return Err(TrapError::Hypervisor(
-                                        "soft A64 zone futex re-check settled non-immediately"
-                                            .into(),
-                                    ));
-                                }
-                                Err(refusal) => {
-                                    self.host.stats.record_authority_refusal(refusal)?;
-                                    return Err(TrapError::Hypervisor(refusal.to_string()));
-                                }
-                            };
-                            return Self::settle_immediate(lane, binding, task, frame, disposition);
+                let outcome = match (*outcome).into_zone_futex_wait() {
+                    Ok(wait) => {
+                        drop(dispatcher);
+                        let generation = submission.execution_lease_mut()?.generation().raw();
+                        let engine = lane.seat_mut().engine_mut()?;
+                        match crate::vcpu_loop::zone::park_zone_futex_record(
+                            engine,
+                            &context,
+                            generation,
+                            &wait,
+                        )
+                        .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+                        {
+                            Ok((record, seq, state)) => {
+                                use carrick_kernel::kernel::continuation::{
+                                    BlockedContinuation, ContinuationCapture, RestartClass,
+                                    ZoneWait,
+                                };
+                                engine.discard_terminal_syscall_continuation()?;
+                                lane.seat_mut().idle_parked = false;
+                                *binding.image_slot()? = Some(clear_syscall_continuation(state));
+                                let capture = ContinuationCapture::from_lease(
+                                    &context,
+                                    submission.execution_lease_mut()?,
+                                    request.syscall().unwrap_or_else(|| {
+                                        SyscallRequest::new(
+                                            98,
+                                            carrick_observability::compat::SyscallArgs([0; 6]),
+                                        )
+                                    }),
+                                    RestartClass::Never,
+                                )
+                                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                                let continuation = BlockedContinuation::from_zone_park(
+                                    capture,
+                                    ZoneWait::new(record, seq),
+                                    wait.timeout(),
+                                );
+                                binding.zone_parked.store(true, Ordering::Release);
+                                return Ok(ExecutorExit::BlockedContinuation {
+                                    continuation: Box::new(continuation),
+                                    vfork_activation: None,
+                                });
+                            }
+                            Err(immediate_outcome) => {
+                                let disposition = match settle_dispatched(
+                                    immediate_outcome,
+                                    HostContextCrossing::Owner { may_park: false },
+                                    raw.native_number.0,
+                                    request,
+                                )? {
+                                    Ok(ForwardDecision::Immediate(disposition)) => disposition,
+                                    Ok(_) => {
+                                        return Err(TrapError::Hypervisor(
+                                            "soft A64 zone futex re-check settled non-immediately"
+                                                .into(),
+                                        ));
+                                    }
+                                    Err(refusal) => {
+                                        self.host.stats.record_authority_refusal(refusal)?;
+                                        return Err(TrapError::Hypervisor(refusal.to_string()));
+                                    }
+                                };
+                                return Self::settle_immediate(
+                                    lane,
+                                    binding,
+                                    task,
+                                    frame,
+                                    disposition,
+                                );
+                            }
                         }
                     }
-                }
+                    Err(other) => other,
+                };
                 drop(dispatcher);
                 // The task parks on its own lease with the stopped call
                 // retained; the worker saves it and the seat is free.
@@ -2501,7 +2498,7 @@ impl SoftA64ExitService {
                     binding.as_ref(),
                     submission,
                     request,
-                    *outcome,
+                    outcome,
                     Some(frame),
                 );
             }

@@ -3696,24 +3696,15 @@ where
             return Ok(self.suspend(HvpatchLoopSuspension::BlockedContinuation, exit));
         }
 
-        let outcome = match outcome {
-            DispatchOutcome::ZoneFutexWait {
-                queue,
-                uaddr,
-                value,
-                bitset,
-                timeout,
-                index,
-            } => {
-                return self.zone_park(
-                    engine, control, frame, queue, uaddr, value, bitset, timeout, index,
-                );
+        let outcome = match outcome.into_zone_futex_action() {
+            Ok(carrick_kernel::dispatch::ZoneFutexAction::Wait(wait)) => {
+                return self.zone_park(engine, control, frame, wait);
             }
-            DispatchOutcome::ZoneFutexWoken { value, woken } => {
-                zone::publish_zone_handbacks(&self.kernel, &woken);
+            Ok(carrick_kernel::dispatch::ZoneFutexAction::Woken(woken)) => {
+                let value = woken.publish_handbacks_and_return();
                 DispatchOutcome::Returned { value }
             }
-            other => other,
+            Err(other) => other,
         };
         let outcome = self
             .state
@@ -5075,47 +5066,52 @@ where
                         engine,
                         control.execution_lease_mut().map_err(RuntimeError::Trap)?,
                     )?;
-                    if vfork_child_pid.is_some()
-                        && matches!(&resumed, Some(DispatchOutcome::Returned { .. }))
-                    {
-                        let parent_context =
-                            self.state.service_kernel_context.as_ref().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "vfork parent identity restore lost Kernel context".to_owned(),
-                                )
-                            })?;
-                        carrick_kernel::kernel::identity_page::stamp_identity_page(
-                            engine,
-                            &self.kernel.dispatcher,
-                            parent_context,
-                        )
-                        .map_err(|error| {
-                            RuntimeError::Trap(TrapError::Hypervisor(format!(
-                                "restore vfork parent identity page: {error}"
-                            )))
-                        })?;
-                    }
-                    let outcome = match (vfork_child_pid, resumed) {
-                        (Some(child_pid), Some(DispatchOutcome::Returned { .. })) => {
-                            DispatchOutcome::Returned {
-                                value: i64::from(child_pid),
+                    let outcome = match vfork_child_pid {
+                        Some(child_pid) => {
+                            match carrick_kernel::dispatch::VforkParentResume::from_outcome(
+                                child_pid, resumed,
+                            )
+                            .map_err(RuntimeError::from)?
+                            {
+                                carrick_kernel::dispatch::VforkParentResume::RestoreIdentityAndReturn(
+                                    parent_return,
+                                ) => {
+                                    let parent_context = self
+                                        .state
+                                        .service_kernel_context
+                                        .as_ref()
+                                        .ok_or_else(|| {
+                                            RuntimeError::Configuration(
+                                                "vfork parent identity restore lost Kernel context"
+                                                    .to_owned(),
+                                            )
+                                        })?;
+                                    let stamped = parent_return
+                                        .stamp_identity_page(
+                                            engine,
+                                            &self.kernel.dispatcher,
+                                            parent_context,
+                                        )
+                                        .map_err(|error| {
+                                            RuntimeError::Trap(TrapError::Hypervisor(format!(
+                                                "restore vfork parent identity page: {error}"
+                                            )))
+                                        })?;
+                                    stamped.into_return_outcome()
+                                }
+                                carrick_kernel::dispatch::VforkParentResume::ThreadExit(exit) => {
+                                    exit.into_outcome()
+                                }
                             }
                         }
-                        (Some(_), Some(DispatchOutcome::ThreadExit { code })) => {
-                            DispatchOutcome::ThreadExit { code }
-                        }
-                        (Some(_), _) => {
-                            return Err(RuntimeError::Configuration(
-                                "vfork parent resumed without release completion".to_owned(),
-                            )
-                            .into());
-                        }
-                        (None, Some(outcome)) => outcome,
-                        (None, None) => self.state.redispatch_threaded_syscall(
-                            &self.kernel,
-                            engine,
-                            control.submission.host_wait_context(),
-                        )?,
+                        None => match resumed {
+                            Some(outcome) => outcome,
+                            None => self.state.redispatch_threaded_syscall(
+                                &self.kernel,
+                                engine,
+                                control.submission.host_wait_context(),
+                            )?,
+                        },
                     };
                     return self.route_outcome(engine, control, frame, outcome);
                 }
@@ -15713,6 +15709,655 @@ mod tests {
                 drop(runtime);
             });
             drop(tmp_dir);
+        }
+    }
+
+    /// #4085 L4c slice 4 production-entry witness for `service_outcome` routing
+    /// `ZoneFutexWait` and `ZoneFutexWoken` through typed
+    /// `DispatchOutcome::into_zone_futex_action()`:
+    /// 1. `ZoneFutexWait` with matching word parks in the real `ZoneTables`
+    ///    (`host_parks == 1`, `HvpatchProductionPhase::ResumeZone`,
+    ///    `ContinuationFamily::ZoneFutexWait` with preserved timeout);
+    /// 2. `ZoneFutexWait` whose word changed under the bucket lock settles
+    ///    immediately with `-EAGAIN` without incrementing `host_parks`;
+    /// 3. `ZoneFutexWoken` publishes host handbacks for the exact parked waiter
+    ///    record via `ZoneFutexWoken::publish_handbacks_and_return()` and
+    ///    completes the syscall with the wake count.
+    #[test]
+    fn serial_host_route_outcome_services_zone_futex_wait_and_woken_via_typed_action() {
+        use carrick_abi::{
+            LINUX_EAGAIN, LINUX_FUTEX_PRIVATE_FLAG, LINUX_FUTEX_WAIT, LINUX_FUTEX_WAIT_BITSET,
+            LINUX_FUTEX_WAKE, syscall::nr,
+        };
+        use carrick_el1_abi::RecordRef;
+        use carrick_kernel::el1_zone::{HandbackEvent, with_test_handback_publisher};
+        use carrick_kernel::kernel::continuation::ContinuationFamily;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let zone = carrick_el1_abi::zone_tables().unwrap();
+
+        let observed_handbacks = Arc::new(parking_lot::Mutex::new(Vec::<RecordRef>::new()));
+        let handbacks_sink = Arc::clone(&observed_handbacks);
+        let publisher = Arc::new(move |event: HandbackEvent<'_>| {
+            if let HandbackEvent::Ready(record) = event {
+                handbacks_sink.lock().push(record);
+            }
+        });
+
+        crate::host_globals_tests::with_test_zone(zone, || {
+            with_test_handback_publisher(publisher, || {
+                let dispatcher = SyscallDispatcher::new();
+                let (runtime, scheduler, kernel, root, process, generation) =
+                    test_carrier_graph_with_dispatcher!(71_501, dispatcher);
+                let registration = scheduler
+                    .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                    .unwrap();
+                let mm_raw = root.shared().mm().id().raw();
+                let tid = root.thread().registry_id();
+                let registry = Arc::new(ThreadRegistry::new(tid));
+                let futex = Arc::new(FutexTable::new());
+                let kicker: Arc<dyn VcpuRegistry> =
+                    Arc::new(carrick_hal::GenericVcpuRegistry::new());
+                let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&futex),
+                    Arc::new(NoopPlatformFutex),
+                    Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                    kernel.process_fork_barrier.clone(),
+                    kernel.crash_capture.clone(),
+                    Some(root.thread().clone()),
+                    Some(process.pid()),
+                    root.thread().key().tid,
+                    kernel.fatal_signal.current_generation(),
+                    tid,
+                    VcpuThreadRegistry::default(),
+                    kicker.clone(),
+                    carrick_hal::InGuestFlag::for_guest_thread(),
+                    1_000,
+                );
+                state.guest_execution = Some(
+                    kernel
+                        .dispatcher
+                        .enter_mm_executor_for_thread(
+                            Some(root.thread().clone()),
+                            kicker,
+                            tid,
+                            test_execution_slot(),
+                        )
+                        .unwrap(),
+                );
+                state.zone_mm = Some(mm_raw);
+                state.service_kernel_context = Some(root.retain_exact());
+
+                let task = executor::tests::task_state(&root, 71_501);
+                let binding = executor::tests::hvpatch_test_binding(&root, &task, 71_501);
+                let mut snapshot = task.cpu;
+                let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
+                    unreachable!()
+                };
+                let cpu = Arc::make_mut(cpu);
+                cpu.asid_generation = process.asid_generation();
+                cpu.syscall_continuation =
+                    Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                        sequence: 1,
+                        state: 1,
+                        trap_kind: 1,
+                        response_action: 0,
+                        flags: 0,
+                        native_nr: nr::FUTEX.raw(),
+                        args: [
+                            0x2080,
+                            LINUX_FUTEX_WAIT_BITSET | LINUX_FUTEX_PRIVATE_FLAG,
+                            0x8000_a55a,
+                            0,
+                            0,
+                            0x8000_0005,
+                        ],
+                        x8: nr::FUTEX.raw(),
+                        resume_pc: 0x4004,
+                        spsr: 0,
+                        fp: 0x7000,
+                        lr: 0x4100,
+                        sp: 0x430000,
+                        esr: 0x15 << 26,
+                        return_value: 0,
+                        resume_x16: 0,
+                        resume_x17: 0,
+                    });
+
+                let reporter = carrick_kernel::compat::CompatReporter::default();
+                const FUTEX_VA: u64 = 0x2080;
+                const EXPECTED_WORD: u32 = 0x8000_a55a;
+                const BITSET: u32 = 0x8000_0005;
+
+                // Case 1: ZoneFutexWait with matching word -> parks via zone_park.
+                let mut engine = CrashCaptureTestEngine {
+                    exec_support: true,
+                    snapshot_cpu: Some(snapshot),
+                    ..Default::default()
+                };
+                engine
+                    .guest_memory
+                    .insert(FUTEX_VA, EXPECTED_WORD.to_le_bytes().to_vec());
+                let wait_frame = carrick_hal::RawSyscall {
+                    current_guest_sp: None,
+                    number: nr::FUTEX,
+                    args: [
+                        FUTEX_VA,
+                        LINUX_FUTEX_WAIT_BITSET | LINUX_FUTEX_PRIVATE_FLAG,
+                        u64::from(EXPECTED_WORD),
+                        0,
+                        0,
+                        u64::from(BITSET),
+                    ],
+                    guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                    native_number: carrick_abi::NativeNr(nr::FUTEX.raw()),
+                };
+                let wait_req = SyscallRequest::from_raw(wait_frame);
+                let wait_outcome = kernel
+                    .dispatcher
+                    .dispatch_threaded(
+                        &root,
+                        wait_req,
+                        &mut engine,
+                        &reporter,
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .expect("dispatch FUTEX_WAIT_BITSET_PRIVATE");
+                assert!(matches!(
+                    wait_outcome,
+                    DispatchOutcome::ZoneFutexWait { .. }
+                ));
+
+                state.syscall_completion =
+                    SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                        PreparedSyscall {
+                            request: wait_req,
+                            original_args: wait_req.args,
+                        },
+                        root.retain_exact(),
+                        None,
+                    ));
+                let mut job =
+                    suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+                let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+                assert_eq!(running.generation(), generation);
+                let need_resched = AtomicBool::new(false);
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: None,
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
+
+                let exit = job
+                    .route_outcome(&mut engine, &mut control, wait_frame, wait_outcome)
+                    .expect("ZoneFutexWait must park in zone");
+                let executor::ExecutorExit::BlockedContinuation { continuation, .. } = exit else {
+                    panic!("expected BlockedContinuation for ZoneFutexWait, got {exit:?}");
+                };
+                assert_eq!(continuation.family(), ContinuationFamily::ZoneFutexWait);
+                assert!(matches!(job.phase, HvpatchProductionPhase::ResumeZone));
+                assert_eq!(zone.counters.host_parks.load(Ordering::Acquire), 1);
+
+                // Case 2: ZoneFutexWait whose word changed before bucket-lock re-check ->
+                // settles immediately with -EAGAIN without incrementing host_parks.
+                let mut mem_wait =
+                    carrick_kernel::dispatch::LinearMemory::new(0x2000, vec![0; 0x1000]);
+                mem_wait
+                    .write_bytes(FUTEX_VA, &EXPECTED_WORD.to_le_bytes())
+                    .unwrap();
+                let wait_outcome_2 = kernel
+                    .dispatcher
+                    .dispatch_threaded(
+                        &root,
+                        SyscallRequest::new(
+                            nr::FUTEX.raw(),
+                            crate::compat::SyscallArgs([
+                                FUTEX_VA,
+                                LINUX_FUTEX_WAIT | LINUX_FUTEX_PRIVATE_FLAG,
+                                u64::from(EXPECTED_WORD),
+                                0,
+                                0,
+                                0,
+                            ]),
+                        ),
+                        &mut mem_wait,
+                        &reporter,
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .expect("dispatch second ZoneFutexWait");
+                assert!(matches!(
+                    wait_outcome_2,
+                    DispatchOutcome::ZoneFutexWait { .. }
+                ));
+                engine
+                    .guest_memory
+                    .insert(FUTEX_VA, 0x1111_2222_u32.to_le_bytes().to_vec());
+                job.phase = HvpatchProductionPhase::Resident;
+                job.state.syscall_completion =
+                    SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                        PreparedSyscall {
+                            request: wait_req,
+                            original_args: wait_req.args,
+                        },
+                        root.retain_exact(),
+                        None,
+                    ));
+                let exit_eagain = job
+                    .route_outcome(&mut engine, &mut control, wait_frame, wait_outcome_2)
+                    .expect("mismatched ZoneFutexWait re-check must settle as EAGAIN");
+                assert!(matches!(exit_eagain, executor::ExecutorExit::Syscall));
+                assert_eq!(engine.completed_syscalls, vec![LINUX_EAGAIN.guest_retval()]);
+                assert_eq!(zone.counters.host_parks.load(Ordering::Acquire), 1);
+
+                // Case 3: ZoneFutexWoken wakes the parked record from Case 1 ->
+                // publishes handbacks via ZoneFutexWoken::publish_handbacks_and_return()
+                // and completes the syscall with wake count 1.
+                engine.completed_syscalls.clear();
+                let wake_frame = carrick_hal::RawSyscall {
+                    current_guest_sp: None,
+                    number: nr::FUTEX,
+                    args: [
+                        FUTEX_VA,
+                        LINUX_FUTEX_WAKE | LINUX_FUTEX_PRIVATE_FLAG,
+                        1,
+                        0,
+                        0,
+                        0,
+                    ],
+                    guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                    native_number: carrick_abi::NativeNr(nr::FUTEX.raw()),
+                };
+                let wake_req = SyscallRequest::from_raw(wake_frame);
+                let wake_outcome = kernel
+                    .dispatcher
+                    .dispatch_threaded(
+                        &root,
+                        wake_req,
+                        &mut engine,
+                        &reporter,
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .expect("dispatch FUTEX_WAKE_PRIVATE");
+                assert!(matches!(
+                    wake_outcome,
+                    DispatchOutcome::ZoneFutexWoken { value: 1, .. }
+                ));
+                assert!(observed_handbacks.lock().is_empty());
+                assert_eq!(zone.counters.host_handbacks.load(Ordering::Acquire), 0);
+                job.state.syscall_completion =
+                    SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                        PreparedSyscall {
+                            request: wake_req,
+                            original_args: wake_req.args,
+                        },
+                        root.retain_exact(),
+                        None,
+                    ));
+                let exit_wake = job
+                    .route_outcome(&mut engine, &mut control, wake_frame, wake_outcome)
+                    .expect("ZoneFutexWoken must complete with wake count");
+                assert!(matches!(exit_wake, executor::ExecutorExit::Syscall));
+                assert_eq!(engine.completed_syscalls, vec![1]);
+                assert_eq!(
+                    zone.counters.host_handbacks.load(Ordering::Acquire),
+                    1,
+                    "ZoneFutexWoken must publish the woken waiter's handback before completing"
+                );
+                assert_eq!(
+                    observed_handbacks.lock().len(),
+                    1,
+                    "ZoneFutexWoken must deliver the woken waiter's handback event"
+                );
+                if let Ok(lease) = control.submission.take_execution_lease() {
+                    let _ = running.restore_lease(lease);
+                }
+                drop(continuation);
+                drop(runtime);
+            });
+        });
+    }
+
+    /// #4085 L4c slice 4 production-entry witness for `poll_with_engine` in
+    /// `HvpatchProductionPhase::ResumeBlocked { vfork_child_pid: Some(..) }`
+    /// routed through sealed linear `VforkParentResume` / `VforkParentReturn`:
+    /// 1. Release completion (`Returned`) stamps the parent's identity page
+    ///    and completes `vfork()` with `child_pid` (distinct from 0);
+    /// 2. When `syscall-shim` is enabled and identity stamping fails, the poll
+    ///    fails closed with `"restore vfork parent identity page"` and never
+    ///    completes `vfork()`;
+    /// 3. Non-release continuation completion (`Errno(ETIMEDOUT)`) fails closed
+    ///    with `"vfork parent resumed without release completion"` without
+    ///    stamping the identity page or completing `vfork()`;
+    /// 4. Non-positive `child_pid` (`0`) fails closed BEFORE stamping the
+    ///    identity page or completing `vfork()`.
+    #[test]
+    fn serial_host_poll_with_engine_resumes_vfork_parent_with_identity_stamp_and_refusals() {
+        use carrick_abi::{LinuxCloneFlags, syscall::nr};
+        use carrick_el1_abi::PortalGrantWindow;
+        use carrick_guest_mem::MemorySupplyRequest;
+        use carrick_kernel::kernel::continuation::{
+            BlockedContinuation, ContinuationCapture, RestartClass,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            ReleaseStampsAndReturnsChildPid,
+            StampFailureAbortsWithoutCompleting,
+            NonReleaseRefusedWithoutStamping,
+            InvalidChildPidRefusedWithoutStamping,
+        }
+
+        let cases = [
+            Case::ReleaseStampsAndReturnsChildPid,
+            Case::StampFailureAbortsWithoutCompleting,
+            Case::NonReleaseRefusedWithoutStamping,
+            Case::InvalidChildPidRefusedWithoutStamping,
+        ];
+
+        let identity_pid_addr = carrick_kernel::memory::LINUX_IDENTITY_PAGE_BASE
+            + carrick_kernel::memory::IDENTITY_OFF_PID;
+
+        for (idx, case) in cases.into_iter().enumerate() {
+            let pid_seed = 71_610 + idx as i32 * 4;
+            let dispatcher = SyscallDispatcher::new();
+            let (runtime, scheduler, kernel, root, process, _generation) =
+                test_carrier_graph_with_dispatcher!(pid_seed, dispatcher);
+            let registration = scheduler
+                .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                .unwrap();
+            let tid = root.thread().registry_id();
+            let registry = Arc::new(ThreadRegistry::new(tid));
+            let futex = Arc::new(FutexTable::new());
+            let kicker: Arc<dyn VcpuRegistry> = Arc::new(carrick_hal::GenericVcpuRegistry::new());
+            let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                Arc::clone(&registry),
+                Arc::clone(&futex),
+                Arc::new(NoopPlatformFutex),
+                Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                kernel.process_fork_barrier.clone(),
+                kernel.crash_capture.clone(),
+                Some(root.thread().clone()),
+                Some(process.pid()),
+                root.thread().key().tid,
+                kernel.fatal_signal.current_generation(),
+                tid,
+                VcpuThreadRegistry::default(),
+                kicker.clone(),
+                carrick_hal::InGuestFlag::for_guest_thread(),
+                1_000,
+            );
+            state.guest_execution = Some(
+                kernel
+                    .dispatcher
+                    .enter_mm_executor_for_thread(
+                        Some(root.thread().clone()),
+                        kicker,
+                        tid,
+                        test_execution_slot(),
+                    )
+                    .unwrap(),
+            );
+            state.service_kernel_context = Some(root.retain_exact());
+
+            let frame = carrick_hal::RawSyscall {
+                current_guest_sp: None,
+                number: nr::CLONE,
+                args: [
+                    (LinuxCloneFlags::VFORK | LinuxCloneFlags::VM).bits(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                native_number: carrick_abi::NativeNr(nr::CLONE.raw()),
+            };
+            let request = SyscallRequest::from_raw(frame);
+            state.syscall_completion =
+                SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                    PreparedSyscall {
+                        request,
+                        original_args: request.args,
+                    },
+                    root.retain_exact(),
+                    None,
+                ));
+
+            let task = executor::tests::task_state(&root, pid_seed as u64);
+            let binding = executor::tests::hvpatch_test_binding(&root, &task, pid_seed as u64);
+            let (_, wait_service) = runtime.continuation_services(root.kernel());
+            let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+            let mut lease = running.take_lease();
+
+            let vfork_child_pid = match case {
+                Case::ReleaseStampsAndReturnsChildPid
+                | Case::StampFailureAbortsWithoutCompleting
+                | Case::InvalidChildPidRefusedWithoutStamping => {
+                    let published = process
+                        .kernel_graph()
+                        .reserve_fork(
+                            &root,
+                            carrick_kernel::kernel::ClonePlan::from_flags(
+                                LinuxCloneFlags::VFORK | LinuxCloneFlags::VM,
+                            )
+                            .expect("vfork plan"),
+                            "vfork-parent-resume-child".to_owned(),
+                            None,
+                        )
+                        .expect("reserve vfork")
+                        .prepare_reference(ThreadId::synthetic_for_tests(pid_seed + 1))
+                        .expect("prepare vfork child")
+                        .commit()
+                        .expect("publish vfork child");
+                    let (vfork_child, vfork_wait) = published.into_parts().expect("vfork child");
+                    let real_child_pid = vfork_child.task().key().id.raw();
+                    let current = root
+                        .task_binding()
+                        .capture(root.thread().key().tid)
+                        .expect("capture vfork parent");
+                    let continuation = BlockedContinuation::from_vfork_parent(
+                        ContinuationCapture::from_lease(
+                            &current,
+                            &lease,
+                            request,
+                            RestartClass::RestartSyscall,
+                        )
+                        .expect("capture"),
+                        vfork_child.task().key(),
+                        vfork_wait.expect("vfork wait"),
+                    )
+                    .expect("vfork continuation");
+                    let mut enrollment = wait_service.prepare_registration(&continuation);
+                    wait_service.enroll(&mut enrollment).unwrap();
+                    running.restore_lease(lease).unwrap();
+                    scheduler
+                        .settle_blocked_continuation(running, continuation, enrollment)
+                        .expect("park vfork continuation");
+                    // Release the vfork child through the real kernel exit path so
+                    // wait_service publishes Ready and wakes the parked parent.
+                    root.kernel()
+                        .exit_task(
+                            vfork_child.task().key().id,
+                            carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
+                            None,
+                        )
+                        .expect("exit vfork child");
+                    running = scheduler
+                        .try_take(&registration)
+                        .unwrap()
+                        .expect("vfork child exit must wake parked parent");
+                    lease = running.take_lease();
+                    if matches!(case, Case::InvalidChildPidRefusedWithoutStamping) {
+                        Some(0)
+                    } else {
+                        Some(real_child_pid)
+                    }
+                }
+                Case::NonReleaseRefusedWithoutStamping => {
+                    // Park a zero-timeout futex continuation through the real
+                    // wait_service so it wakes with ContinuationEvent::Timeout ->
+                    // DispatchOutcome::Errno(ETIMEDOUT) under vfork_child_pid = Some(..).
+                    let wait = futex.prepare_wait(0x2000);
+                    let current = root
+                        .task_binding()
+                        .capture(root.thread().key().tid)
+                        .expect("capture parent");
+                    let continuation = BlockedContinuation::from_dispatch_outcome(
+                        DispatchOutcome::FutexWait {
+                            wait,
+                            timeout: Some(Duration::ZERO),
+                        },
+                        ContinuationCapture::from_lease(
+                            &current,
+                            &lease,
+                            request,
+                            RestartClass::Never,
+                        )
+                        .expect("capture"),
+                    )
+                    .expect("futex continuation");
+                    let mut enrollment = wait_service.prepare_registration(&continuation);
+                    wait_service.enroll(&mut enrollment).unwrap();
+                    running.restore_lease(lease).unwrap();
+                    scheduler
+                        .settle_blocked_continuation(running, continuation, enrollment)
+                        .expect("park non-release continuation");
+                    running = scheduler
+                        .try_take(&registration)
+                        .unwrap()
+                        .expect("zero-timeout futex continuation must wake immediately");
+                    lease = running.take_lease();
+                    Some(pid_seed + 2)
+                }
+            };
+
+            let mut engine = CrashCaptureTestEngine {
+                exec_support: true,
+                ..Default::default()
+            };
+            if matches!(case, Case::StampFailureAbortsWithoutCompleting) {
+                engine.write_bytes_supply_once = Some(MemorySupplyRequest::Grant(
+                    PortalGrantWindow::decode([
+                        1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
+                    ])
+                    .expect("grant window"),
+                ));
+            }
+
+            let mut job = suffix_failure_test_job(
+                &kernel,
+                state,
+                HvpatchProductionPhase::ResumeBlocked {
+                    frame,
+                    vfork_child_pid,
+                },
+                None,
+            );
+            let need_resched = AtomicBool::new(false);
+            let mut submission = executor::ExecutorSubmissionContext {
+                registration: Some(&registration),
+                scheduler: &scheduler,
+                publish_test_descendant: &|_, _| unreachable!(),
+                current: None,
+                authority: executor::ExecutionLeaseAuthoritySlot::from(Some(lease)),
+                exec_replacement: None,
+            };
+            let mut control =
+                executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+            control.binding = Some(&binding);
+
+            let polled = job.poll_with_engine(&mut engine, &mut control);
+            match case {
+                Case::ReleaseStampsAndReturnsChildPid => {
+                    let exit = polled.expect("released vfork parent must complete");
+                    assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                    let expected_pid = vfork_child_pid.expect("real child pid");
+                    assert_eq!(engine.completed_syscalls, vec![i64::from(expected_pid)]);
+                    if carrick_kernel::syscall_shim_enabled() {
+                        let parent_pid = kernel.dispatcher.identity_snapshot(&root).pid;
+                        let stamped = engine
+                            .guest_memory
+                            .get(&identity_pid_addr)
+                            .expect("identity page PID must be stamped on release");
+                        assert_eq!(
+                            u32::from_ne_bytes(stamped.as_slice().try_into().expect("u32")),
+                            parent_pid
+                        );
+                    }
+                }
+                Case::StampFailureAbortsWithoutCompleting => {
+                    if carrick_kernel::syscall_shim_enabled() {
+                        let err = polled.expect_err("identity stamp failure must abort poll");
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Trap(
+                                    TrapError::Hypervisor(ref msg)
+                                )) if msg.contains("restore vfork parent identity page")
+                            ),
+                            "unexpected stamp failure error: {err:?}"
+                        );
+                        assert!(engine.completed_syscalls.is_empty());
+                    } else {
+                        let exit = polled.expect("no-op stamp completes without syscall-shim");
+                        assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                    }
+                }
+                Case::NonReleaseRefusedWithoutStamping => {
+                    let err = polled.expect_err("non-release continuation must fail closed");
+                    assert!(
+                        matches!(
+                            err,
+                            ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(
+                                ref msg
+                            )) if msg == "vfork parent resumed without release completion"
+                        ),
+                        "unexpected non-release error: {err:?}"
+                    );
+                    assert!(
+                        !engine.guest_memory.contains_key(&identity_pid_addr),
+                        "refused non-release resume must not touch identity page"
+                    );
+                    assert!(engine.completed_syscalls.is_empty());
+                }
+                Case::InvalidChildPidRefusedWithoutStamping => {
+                    let err = polled.expect_err("non-positive child_pid must fail closed");
+                    assert!(
+                        matches!(
+                            err,
+                            ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(
+                                ref msg
+                            )) if msg == "vfork parent resume carried invalid child pid 0"
+                        ),
+                        "unexpected invalid-child-pid error: {err:?}"
+                    );
+                    assert!(
+                        !engine.guest_memory.contains_key(&identity_pid_addr),
+                        "refused invalid child_pid must not touch identity page"
+                    );
+                    assert!(engine.completed_syscalls.is_empty());
+                }
+            }
+            if let Ok(lease) = control.submission.take_execution_lease() {
+                let _ = running.restore_lease(lease);
+            }
+            drop(runtime);
         }
     }
 }

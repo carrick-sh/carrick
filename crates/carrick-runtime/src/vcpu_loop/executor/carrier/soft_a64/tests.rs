@@ -1944,3 +1944,241 @@ fn soft_a64_native_fatal_owner_cancel_keeps_the_idle_park_when_the_engine_refuse
     assert_eq!(observed.ingress, Some(carrick_abi::LINUX_SIGKILL));
     assert_eq!(observed.bridge, None);
 }
+
+/// #4085 L4c slice 4 production witness for `SoftA64ExitService::service_syscall`
+/// routing `DispatchOutcome::ZoneFutexWait` through typed
+/// `DispatchOutcome::into_zone_futex_wait()` + shared
+/// `zone::park_zone_futex_record(..., &wait)`:
+/// 1. When the guest executes `FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG` with a
+///    matching word under a live `ZoneTables`, `service_syscall` extracts the
+///    sealed `ZoneFutexWait`, parks a real zone record (`host_parks == 1`,
+///    `binding.zone_parked == true`), and returns
+///    `ExecutorExit::BlockedContinuation` (`ContinuationFamily::ZoneFutexWait`).
+/// 2. When the guest word no longer matches, `service_syscall` settles
+///    immediately with `-EAGAIN` without incrementing `host_parks`.
+#[test]
+fn soft_a64_service_syscall_routes_zone_futex_wait_park_and_eagain_via_typed_wait() {
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+
+    use carrick_guest_mem::GuestMemory as _;
+    use carrick_kernel::dispatch::SyscallDispatcher;
+    use carrick_kernel::kernel::continuation::ContinuationFamily;
+
+    use super::super::Lane;
+    use super::super::forward::SharedForwardHost;
+    use crate::vcpu_loop::executor::{
+        ExecutionLeaseAuthoritySlot, ExecutorExit, ExecutorSubmissionContext,
+    };
+
+    // Guest code:
+    //   sub  x0, sp, #64                      (uaddr = sp - 64)
+    //   movz x1, #0x89                        (FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG = 9 | 128)
+    //   movz x2, #0x5a5a                      (expected word)
+    //   movz x3, #0                           (timeout = NULL)
+    //   movz x4, #0
+    //   movz x5, #0x0003                      (bitset low 16)
+    //   movk x5, #0x8000, lsl #16             (bitset = 0x8000_0003)
+    //   movz x8, #98                          (SYS_futex on AArch64)
+    //   svc  #0
+    //   b    .
+    const SUB_X0_SP_64: u32 = 0xd101_03e0;
+    const MOVZ_X1_0089: u32 = 0xd280_1121;
+    const MOVZ_X2_5A5A: u32 = 0xd28b_4b42;
+    const MOVZ_X3_0: u32 = 0xd280_0003;
+    const MOVZ_X4_0: u32 = 0xd280_0004;
+    const MOVZ_X5_0003: u32 = 0xd280_0065;
+    const MOVK_X5_8000_LSL16: u32 = 0xf2b0_0005;
+    const MOVZ_X8_98: u32 = 0xd280_0c48;
+    const SVC_0: u32 = 0xd400_0001;
+    const B_SELF: u32 = 0x1400_0000;
+    const EXPECTED_WORD: u32 = 0x5a5a;
+
+    let elf = program_elf(
+        &[
+            SUB_X0_SP_64,
+            MOVZ_X1_0089,
+            MOVZ_X2_5A5A,
+            MOVZ_X3_0,
+            MOVZ_X4_0,
+            MOVZ_X5_0003,
+            MOVK_X5_8000_LSL16,
+            MOVZ_X8_98,
+            SVC_0,
+            B_SELF,
+        ],
+        &[],
+    );
+
+    let run_case = |word_in_guest: u32| -> (
+        ExecutorExit,
+        u64,
+        bool,
+        Option<u64>,
+    ) {
+        // SAFETY: all-zero is the valid empty zone state; leaked for `with_test_zone`.
+        let zone: &'static carrick_el1_abi::ZoneTables =
+            carrick_test_support::ZeroedBox::leak(unsafe {
+                carrick_test_support::ZeroedBox::<carrick_el1_abi::ZoneTables>::new_zeroed()
+            });
+
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher
+            .capture_one_task_context()
+            .expect("capture root context");
+        let mm = context.shared().mm().id();
+        let image = loaded_program(&elf)
+            .with_el0_trampoline()
+            .and_then(|img| img.with_el1_vectors_mailbox_only(carrick_mem::memory::El1IrqMode::Gic))
+            .and_then(AddressSpace::with_identity_page)
+            .and_then(AddressSpace::with_syscall_mailbox_arena)
+            .and_then(AddressSpace::with_hvpatch_stage1_page_tables)
+            .expect("seed mailbox-only root image");
+        let mut engine = SoftAarch64Vmm::bring_up(&image, None, None).expect("soft carrier bring-up");
+        engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
+
+        let sp = Aarch64Vcpu::get_reg(engine.vcpu_mut(), Reg::Sp).expect("initial sp");
+        let futex_va = sp - 64;
+        engine
+            .write_bytes(futex_va, &word_in_guest.to_le_bytes())
+            .expect("write guest futex word");
+
+        let state = MigratableTaskState {
+            cpu: engine.snapshot_initial_task_state().expect("snapshot"),
+            mm,
+            asid_generation: mm.raw(),
+        };
+        context
+            .thread()
+            .publish_initial_task_state(state.clone())
+            .expect("publish task state");
+        let lease = context
+            .thread()
+            .claim_runnable(ExecutorId::new(1))
+            .expect("claim running lease");
+        let binding = Arc::new(
+            SoftA64TaskBinding::new(
+                &context,
+                &state,
+                Arc::new(carrick_thread::thread::FutexTable::new()),
+            )
+            .expect("soft A64 task binding"),
+        );
+        let seat = SoftA64SeatFactory::new(engine)
+            .create()
+            .expect("create soft seat");
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+        let (completed, _completions) = std::sync::mpsc::channel();
+        let mut lane = Lane::<SoftA64Seat, SoftA64TaskBinding> {
+            seat,
+            idle_kick: <SoftA64Cpu>::for_current_thread_kick(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 8,
+            max_idle_exits: 8,
+            scheduler: Arc::clone(&scheduler),
+            binding: None,
+            task: None,
+            loaded_generation: None,
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        binding
+            .load_image(lane.seat_mut(), &lease, &state)
+            .expect("load task onto soft seat");
+        let task = binding.task();
+        let kick = <SoftA64Cpu>::for_current_thread_kick();
+        let armed = lane
+            .seat_mut()
+            .arm_loaded_kick(task, &kick)
+            .expect("arm loaded kick");
+        let stop = lane
+            .seat_mut()
+            .run_loaded(task, &armed)
+            .expect("run loaded guest until futex SVC");
+        drop(armed);
+        let raw = stop
+            .next
+            .expect("guest SVC must succeed")
+            .expect("guest must stop on futex SVC");
+        assert_eq!(raw.number, carrick_abi::syscall::nr::FUTEX);
+        assert_eq!(raw.args[0], futex_va);
+        assert_eq!(raw.args[2], u64::from(EXPECTED_WORD));
+        assert_eq!(raw.args[5], 0x8000_0003);
+
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+            SoftA64Seat,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(Arc::new(Mutex::new(dispatcher))),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+        let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                      _: carrick_kernel::kernel::objects::ExecutionGeneration|
+         -> Result<(), carrick_hal::TrapError> {
+            unreachable!("futex wait publishes no descendant")
+        };
+        let mut submission = ExecutorSubmissionContext {
+            scheduler: &scheduler,
+            registration: None,
+            publish_test_descendant: &reject,
+            current: None,
+            authority: ExecutionLeaseAuthoritySlot::new(Some(lease)),
+            exec_replacement: None,
+        };
+        let exit = carrick_kernel::el1_zone::with_test_zone(zone, || {
+            service
+                .service_syscall(&mut lane, &binding, task, raw, &mut submission)
+                .expect("service_syscall must handle zone futex wait")
+        });
+        let parks = zone.counters.host_parks.load(Ordering::Acquire);
+        let zone_parked = binding.zone_parked.load(Ordering::Acquire);
+        let x0 = lane
+            .seat_mut()
+            .engine_mut()
+            .ok()
+            .and_then(|e| Aarch64Vcpu::get_reg(e.vcpu_mut(), Reg::X(0)).ok());
+        (exit, parks, zone_parked, x0)
+    };
+
+    // Case 1: matching word -> ZoneFutexWait -> into_zone_futex_wait() ->
+    // park_zone_futex_record -> BlockedContinuation(ZoneFutexWait).
+    let (exit, parks, zone_parked, _) = run_case(EXPECTED_WORD);
+    let ExecutorExit::BlockedContinuation {
+        continuation,
+        vfork_activation,
+    } = exit
+    else {
+        panic!("matching ZoneFutexWait must park as BlockedContinuation, got {exit:?}");
+    };
+    assert!(vfork_activation.is_none());
+    assert_eq!(continuation.family(), ContinuationFamily::ZoneFutexWait);
+    assert_eq!(parks, 1, "zone futex park must record one host park");
+    assert!(zone_parked, "soft A64 binding must record zone_parked=true");
+
+    // Case 2: mismatched word -> immediate EAGAIN without parking.
+    let (exit_eagain, parks_eagain, zone_parked_eagain, x0_eagain) = run_case(0x1111);
+    assert!(
+        matches!(exit_eagain, ExecutorExit::Syscall),
+        "mismatched futex word must complete immediately, got {exit_eagain:?}"
+    );
+    assert_eq!(parks_eagain, 0);
+    assert!(!zone_parked_eagain);
+    assert_eq!(
+        x0_eagain,
+        Some(carrick_abi::LINUX_EAGAIN.guest_retval() as u64),
+        "mismatched futex word must complete guest X0 with -EAGAIN"
+    );
+}
