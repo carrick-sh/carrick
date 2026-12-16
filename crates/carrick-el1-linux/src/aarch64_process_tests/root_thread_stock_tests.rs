@@ -661,23 +661,53 @@ fn arm_root_initial_host_file_stage_keeps_host_route_for_paths_and_non_stdio_fil
             56, // openat
             [LINUX_AT_FDCWD, dev_null.arg(), LINUX_O_WRONLY, 0, 0, 0],
         ),
+        (34, [LINUX_AT_FDCWD, dev_null.arg(), 0o755, 0, 0, 0]), // mkdirat
+        (35, [LINUX_AT_FDCWD, dev_null.arg(), 0, 0, 0, 0]),     // unlinkat
+        (
+            36,
+            [dev_null.arg(), LINUX_AT_FDCWD, dev_null.arg(), 0, 0, 0],
+        ), // symlinkat
+        (
+            37,
+            [
+                LINUX_AT_FDCWD,
+                dev_null.arg(),
+                LINUX_AT_FDCWD,
+                dev_null.arg(),
+                0,
+                0,
+            ],
+        ), // linkat
+        (
+            38,
+            [
+                LINUX_AT_FDCWD,
+                dev_null.arg(),
+                LINUX_AT_FDCWD,
+                dev_null.arg(),
+                0,
+                0,
+            ],
+        ), // renameat
+        (46, [3, 0, 0, 0, 0, 0]),                               // ftruncate(fd=3)
+        (50, [3, 0, 0, 0, 0, 0]),                               // fchdir(fd=3)
         (79, [LINUX_AT_FDCWD, dev_null.arg(), buf.arg(), 0, 0, 0]), // newfstatat (path)
-        (79, [3, empty_path.arg(), buf.arg(), at_empty, 0, 0]),     // newfstatat (fd=3)
+        (79, [3, empty_path.arg(), buf.arg(), at_empty, 0, 0]), // newfstatat (fd=3)
         (
             291,
             [LINUX_AT_FDCWD, dev_null.arg(), 0, 0xfff, buf.arg(), 0],
         ), // statx (path)
         (291, [3, empty_path.arg(), at_empty, 0xfff, buf.arg(), 0]), // statx (fd=3)
-        (48, [LINUX_AT_FDCWD, dev_null.arg(), 0, 0, 0, 0]),         // faccessat (path)
-        (49, [dev_null.arg(), 0, 0, 0, 0, 0]),                      // chdir
+        (48, [LINUX_AT_FDCWD, dev_null.arg(), 0, 0, 0, 0]),     // faccessat (path)
+        (49, [dev_null.arg(), 0, 0, 0, 0, 0]),                  // chdir
         (78, [LINUX_AT_FDCWD, dev_null.arg(), buf.arg(), 64, 0, 0]), // readlinkat
-        (63, [3, buf.arg(), 64, 0, 0, 0]),                          // read(fd=3)
-        (64, [3, buf.arg(), 16, 0, 0, 0]),                          // write(fd=3)
-        (67, [3, buf.arg(), 64, 0, 0, 0]),                          // pread64(fd=3)
-        (80, [3, buf.arg(), 0, 0, 0, 0]),                           // fstat(fd=3)
-        (62, [3, 0, 0, 0, 0, 0]),                                   // lseek(fd=3)
-        (61, [3, buf.arg(), 64, 0, 0, 0]),                          // getdents64(fd=3)
-        (29, [3, 0x5401, buf.arg(), 0, 0, 0]),                      // ioctl(fd=3)
+        (63, [3, buf.arg(), 64, 0, 0, 0]),                      // read(fd=3)
+        (64, [3, buf.arg(), 16, 0, 0, 0]),                      // write(fd=3)
+        (67, [3, buf.arg(), 64, 0, 0, 0]),                      // pread64(fd=3)
+        (80, [3, buf.arg(), 0, 0, 0, 0]),                       // fstat(fd=3)
+        (62, [3, 0, 0, 0, 0, 0]),                               // lseek(fd=3)
+        (61, [3, buf.arg(), 64, 0, 0, 0]),                      // getdents64(fd=3)
+        (29, [3, 0x5401, buf.arg(), 0, 0, 0]),                  // ioctl(fd=3)
     ];
     for &(nr, args) in path_and_file_calls {
         let mut frame = carrick_el1_abi::TrapFrame {
