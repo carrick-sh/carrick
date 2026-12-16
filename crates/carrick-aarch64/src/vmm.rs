@@ -843,11 +843,12 @@ pub trait Aarch64Vmm: Sized + GuestVmBackend {
     }
 
     /// Whether this non-sparse backend materializes private anonymous backing
-    /// for a high-VA (>= `LINUX_HIGH_VA_THRESHOLD`) root reservation on first
-    /// accessible protection through its alias arena (`add_alias` / `on_unmap`).
-    /// Only the soft AArch64 backend overrides this to `true`; HVF sparse uses
-    /// `ensure_sparse_mmap_backing` and KVM/mature-HVF keep `false`.
-    fn backs_high_va_first_touch(&self) -> bool {
+    /// for an outside-layout (`!in_arena && !in_heap`, low or high canonical
+    /// user VA) root reservation on first accessible protection through its
+    /// alias arena (`add_alias` / `on_unmap`). Only the soft AArch64 backend
+    /// overrides this to `true`; HVF sparse uses `ensure_sparse_mmap_backing`
+    /// and KVM/mature-HVF keep `false`.
+    fn backs_external_first_touch(&self) -> bool {
         false
     }
 

@@ -9275,20 +9275,22 @@ fn delegated_outside_hint_go_arena_fixed_subranges_keep_owner_authority() {
     }
 }
 
-/// #4118 / #3294: a non-sparse backend that materializes high-VA root
+/// #4118 / #3294: a non-sparse backend that materializes outside-layout root
 /// reservations on first touch (`supports_lazy_anonymous_mmap() == false`,
-/// `supports_lazy_high_va_anonymous_mmap() == true`, i.e., soft AArch64) must
-/// keep Go's `sysMapOS` (`MAP_FIXED` RW sub-range inside a 64 MiB `PROT_NONE`
-/// high-VA reservation at `0x140_0000_0000`) as a root-owned anonymous node
-/// rather than demoting it to an opaque `MapHostAlias` row (which made ring
-/// user-copy `fork_transfer_fault_plan` return `Refusal::ForeignMapping` ->
-/// `-EFAULT` on `getrandom` after `madvise(MADV_DONTNEED)`).
+/// `supports_lazy_external_anonymous_mmap() == true`, i.e., soft AArch64) must
+/// keep outside-layout `MAP_FIXED` RW sub-ranges inside a `PROT_NONE`
+/// anonymous reservation as root-owned anonymous nodes — structurally at BOTH
+/// high VA (`0x140_0000_0000`) and low outside-layout VA (`0x70_0000_0000`,
+/// below `LINUX_HIGH_VA_THRESHOLD`) — rather than demoting them to opaque
+/// `MapHostAlias` rows (which made ring user-copy `fork_transfer_fault_plan`
+/// return `Refusal::ForeignMapping` -> `-EFAULT` on `getrandom` after
+/// `madvise(MADV_DONTNEED)`).
 ///
 /// Negative controls:
 /// 1. A backend with neither `supports_lazy_anonymous_mmap` nor
-///    `supports_lazy_high_va_anonymous_mmap` still takes `MapHostAlias`.
-/// 2. A `lazy_high_va`-only backend does NOT take `lazy_fixed_external_owner`
-///    for a below-`LINUX_HIGH_VA_THRESHOLD` (`0x70_0000_0000`) `MAP_FIXED`.
+///    `supports_lazy_external_anonymous_mmap` still takes `MapHostAlias`.
+/// 2. A `MAP_FIXED` anonymous mapping inside `in_heap` never takes
+///    `lazy_fixed_external_owner`.
 #[test]
 fn delegated_go_arena_map_fixed_retains_root_owner_and_fault_plan_on_high_va_first_touch_backend() {
     const ARENA_BYTES: u64 = 64 * 1024 * 1024;
@@ -9299,13 +9301,12 @@ fn delegated_go_arena_map_fixed_retains_root_owner_and_fault_plan_on_high_va_fir
     let fixed_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED;
     let rw = LINUX_PROT_READ | LINUX_PROT_WRITE;
 
-    // Positive witness: soft-AArch64 capability profile (non-sparse low arena,
-    // high-VA first-touch lazy backing).
+    // Positive witness 1 (high VA): soft-AArch64 capability profile.
     let mut dispatcher = SyscallDispatcher::new();
     let root = Root::admit(&dispatcher);
     let mut memory = CountingMmapMemory::new(TARGET_PAGE, PAGE as usize);
     memory.defer_anon = false;
-    memory.lazy_high_va = true;
+    memory.lazy_external = true;
     memory.discard_anon = true;
     memory.fail_protect_non_zero.set(true);
 
@@ -9426,12 +9427,22 @@ fn delegated_go_arena_map_fixed_retains_root_owner_and_fault_plan_on_high_va_fir
         "backend without lazy high-VA backing must still lower MAP_FIXED to MapHostAlias: got {no_lazy_outcome:?}"
     );
 
-    // Negative control 2: below LINUX_HIGH_VA_THRESHOLD on a lazy_high_va-only
-    // backend must NOT take lazy_fixed_external_owner.
+    // Positive witness 2 (#4118 P0 #5): an identical outside-layout root
+    // reservation BELOW `LINUX_HIGH_VA_THRESHOLD` must keep the exact same
+    // root-owned owner rule (no address carve-out), keeping valid ring
+    // user-copy fault planning before and after `MADV_DONTNEED`.
     let mut low_disp = SyscallDispatcher::new();
-    let _low_root = Root::admit(&low_disp);
-    let mut low_mem = CountingMmapMemory::new(0, 0);
-    low_mem.lazy_high_va = true;
+    let low_root = Root::admit(&low_disp);
+    let low_target_page = LOW_OUTSIDE_HINT + 0xf6_000;
+    let mut low_mem = CountingMmapMemory::new(low_target_page, PAGE as usize);
+    low_mem.defer_anon = false;
+    low_mem.lazy_external = true;
+    low_mem.discard_anon = true;
+    low_mem.fail_protect_non_zero.set(true);
+    assert!(
+        !crate::memory::is_high_va(LOW_OUTSIDE_HINT),
+        "LOW_OUTSIDE_HINT must exercise the below-LINUX_HIGH_VA_THRESHOLD range"
+    );
     assert_eq!(
         returned(host_mmap(
             &mut low_disp,
@@ -9453,9 +9464,83 @@ fn delegated_go_arena_map_fixed_retains_root_owner_and_fault_plan_on_high_va_fir
         fixed_flags,
         -1,
     );
+    assert_eq!(
+        returned(low_outcome) as u64,
+        LOW_OUTSIDE_HINT,
+        "below-LINUX_HIGH_VA_THRESHOLD outside-layout MAP_FIXED must retain root owner (no address carve-out)"
+    );
     assert!(
-        matches!(low_outcome, DispatchOutcome::MapHostAlias { .. }),
-        "below-LINUX_HIGH_VA_THRESHOLD MAP_FIXED on lazy_high_va-only backend must still use MapHostAlias: got {low_outcome:?}"
+        low_root
+            .lock()
+            .fork_transfer_fault_plan(
+                low_target_page + 0x40,
+                PAGE,
+                ReservationProtection::WRITE,
+                None
+            )
+            .is_ok(),
+        "ring user-copy fault plan on untouched low-VA outside-layout chunk must succeed"
+    );
+    assert_eq!(
+        returned(call(
+            &mut low_disp,
+            &mut low_mem,
+            SYS_MADVISE,
+            [
+                low_target_page,
+                PAGE,
+                carrick_abi::LINUX_MADV_DONTNEED,
+                0,
+                0,
+                0
+            ]
+        )),
+        0
+    );
+    assert!(
+        low_root
+            .lock()
+            .fork_transfer_fault_plan(
+                low_target_page + 0x40,
+                PAGE,
+                ReservationProtection::WRITE,
+                None
+            )
+            .is_ok(),
+        "ring user-copy fault plan after MADV_DONTNEED on low-VA outside-layout chunk must succeed"
+    );
+    let low_first_touch = low_disp
+        .with_mm_executor_mutation(|disp, mutation| {
+            let permit = mutation.host_alias_permit();
+            disp.resident_fault_plan(&permit, low_target_page + 0x40)
+                .expect("resident fault plan uncontended")
+                .is_some()
+        })
+        .expect("mm mutation");
+    assert!(
+        low_first_touch,
+        "host first-touch plan must remain armed for discarded low-VA outside-layout root page"
+    );
+
+    // Negative control 2: MAP_FIXED anonymous inside `in_heap` never takes
+    // `lazy_fixed_external_owner` even when `lazy_external` is true.
+    let mut heap_disp = SyscallDispatcher::new();
+    let _heap_root = Root::admit(&heap_disp);
+    let heap_va = heap_disp.mem().lock().layout.heap_base;
+    let mut heap_mem = CountingMmapMemory::new(0, 0);
+    heap_mem.lazy_external = true;
+    let heap_outcome = host_mmap(
+        &mut heap_disp,
+        &mut heap_mem,
+        heap_va,
+        PAGE,
+        rw,
+        fixed_flags,
+        -1,
+    );
+    assert!(
+        matches!(heap_outcome, DispatchOutcome::MapHostAlias { .. }),
+        "MAP_FIXED inside the brk heap must not take lazy_fixed_external_owner: got {heap_outcome:?}"
     );
 }
 
