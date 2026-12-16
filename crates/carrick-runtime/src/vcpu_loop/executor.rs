@@ -1931,6 +1931,9 @@ fn next_runnable<F: PersistentExecutor>(
                     deliver_idle_root_exit(scheduler, &exit)?;
                     return Ok(None);
                 }
+                GuestIdleExit::NativeMemberForwardUnsupported(refusal) => {
+                    return Err(NextError::Fatal(refusal.to_string()));
+                }
                 GuestIdleExit::Unsupported => {}
                 GuestIdleExit::OwedKick(owed) => {
                     return Err(NextError::Fatal(format!(
@@ -2001,6 +2004,9 @@ fn next_runnable<F: PersistentExecutor>(
         GuestIdleExit::RootExit(exit) => {
             deliver_idle_root_exit(scheduler, &exit)?;
             Ok(None)
+        }
+        GuestIdleExit::NativeMemberForwardUnsupported(refusal) => {
+            Err(NextError::Fatal(refusal.to_string()))
         }
         GuestIdleExit::Unsupported => Ok(Some(scheduler.take(registration)?)),
         GuestIdleExit::OwedKick(owed) => Err(NextError::Fatal(format!(
