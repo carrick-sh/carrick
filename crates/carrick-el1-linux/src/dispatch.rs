@@ -1907,7 +1907,8 @@ fn refuse_traced_native_exec(
     counters: &Counters,
     child: impl FnOnce() -> bool,
 ) -> bool {
-    if !matches!(frame.x[8], 221 | 281) || !task.ptrace_traced() {
+    if (frame.esr >> 26) & 0x3f != 0x15 || !matches!(frame.x[8], 221 | 281) || !task.ptrace_traced()
+    {
         return false;
     }
     let nr = frame.x[8] as usize;
@@ -2009,147 +2010,163 @@ pub(super) fn native_service_decision(
 ) -> NativeServiceDecision {
     let child = || owner() == super::native_process_runtime::NativeThreadGroupOwner::ForkChild;
     let mut service_wait = exit.owner_wait;
-    let staged = match native_exec_stage(frame, task) {
-        Some(NativeExecStage::Payload(payload)) => NativeServiceStage::Exec(payload),
-        Some(NativeExecStage::Failed(errno)) => NativeServiceStage::Return(errno.guest_retval()),
-        Some(NativeExecStage::Fault(fault)) => NativeServiceStage::Fault {
-            fault,
-            prefix: None,
-            dispatched: None,
-        },
-        // Only an unserved call crosses. A call served with owed host
-        // work first settles that work (CarrierWork) and is replayed;
-        // staging it here would pre-empt the settlement forever.
-        None if action != Action::Forward => NativeServiceStage::Operation,
-        None if frame.x[8] == 278 => {
-            let (address, capacity, flags, requested) = native_entropy_stage(frame);
-            NativeServiceStage::Entropy {
-                address,
-                capacity,
-                flags,
-                requested,
+    // Syscall staging (exec, getrandom, host-file) applies only to SVC #0
+    // (EC = 0x15). Non-SVC exceptions (data/instruction aborts, breakpoints,
+    // IRQs) may carry leftover syscall ordinals in x8 (e.g. x8 = 278 from a
+    // prior getrandom) and must go straight to native_unstaged_exit so fault
+    // selections published in PortalGrantSlot are consumed rather than hijacked.
+    let is_svc = (frame.esr >> 26) & 0x3f == 0x15;
+    let staged = if !is_svc {
+        NativeServiceStage::Operation
+    } else {
+        match native_exec_stage(frame, task) {
+            Some(NativeExecStage::Payload(payload)) => NativeServiceStage::Exec(payload),
+            Some(NativeExecStage::Failed(errno)) => {
+                NativeServiceStage::Return(errno.guest_retval())
             }
-        }
-        None => {
-            // Supply each fresh page a stage names and stage again in this
-            // entry (#3275); only an access its owner must settle leaves
-            // with the stage that named it, already dispatched below.
-            let mut dispatched = None;
-            let staged = match host_file(frame).map(|first| {
-                supply_host_file_stage(
-                    first,
-                    || host_file(frame),
-                    |address, access| {
-                        let fault = native_host_file_fault(address, access);
-                        let mut synthetic = *frame;
-                        synthetic.esr = native_stage_fault_syndrome(fault);
-                        synthetic.far = fault.address.raw();
-                        let mut fault_exit = super::cow_resolver::FaultExit::default();
-                        match fault_owner(&mut synthetic, &mut fault_exit) {
-                            Action::Served => StageAccessSupply::Supplied,
-                            action => StageAccessSupply::Settle((action, fault_exit)),
-                        }
-                    },
-                )
-            }) {
-                None => None,
-                Some(SuppliedHostFileStage::Staged(stage)) => Some(stage),
-                Some(SuppliedHostFileStage::Settle(stage, settled)) => {
-                    dispatched = Some(settled);
-                    Some(stage)
+            Some(NativeExecStage::Fault(fault)) => NativeServiceStage::Fault {
+                fault,
+                prefix: None,
+                dispatched: None,
+            },
+            // Only an unserved call crosses. A call served with owed host
+            // work first settles that work (CarrierWork) and is replayed;
+            // staging it here would pre-empt the settlement forever.
+            None if action != Action::Forward => NativeServiceStage::Operation,
+            None if frame.x[8] == carrick_personality_linux::crossing::nr::GETRANDOM.raw() => {
+                let (address, capacity, flags, requested) = native_entropy_stage(frame);
+                NativeServiceStage::Entropy {
+                    address,
+                    capacity,
+                    flags,
+                    requested,
                 }
-                Some(SuppliedHostFileStage::Rerun) => {
-                    // Staging made no descriptor/IPC effect: re-enter the
-                    // ring at the same SVC.
-                    rewind_live_frame(frame);
-                    return NativeServiceDecision::Action(Action::Served);
-                }
-            };
-            match staged {
-                Some(carrick_personality_linux::native_host_file::HostFileStage::Request {
-                    record,
-                    output,
-                    resolves_path,
-                    map,
-                    chdir,
-                }) => NativeServiceStage::HostFile(alloc::boxed::Box::new(StagedHostFile {
-                    record,
-                    output,
-                    resolves_path,
-                    map,
-                    chdir,
-                })),
-                Some(carrick_personality_linux::native_host_file::HostFileStage::Returned(
-                    result,
-                )) => NativeServiceStage::Return(native_host_file_return(
-                    result.raw(),
-                    carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
-                    counters,
-                    child,
-                )),
-                Some(carrick_personality_linux::native_host_file::HostFileStage::InRingReply {
-                    output,
-                    bytes,
-                }) => {
-                    // Staging proved the destination writable; the ring
-                    // copies its own answer.
-                    let mut copy = file::ValidatedCopy {
-                        task,
-                        validator: &file::HardwareValidator,
-                    };
-                    NativeServiceStage::Return(
-                        if file::UserCopy::copy_out(&mut copy, output.address, &bytes) {
-                            0
-                        } else {
-                            carrick_syscall_abi::LINUX_EFAULT.guest_retval()
+            }
+            None => {
+                // Supply each fresh page a stage names and stage again in this
+                // entry (#3275); only an access its owner must settle leaves
+                // with the stage that named it, already dispatched below.
+                let mut dispatched = None;
+                let staged = match host_file(frame).map(|first| {
+                    supply_host_file_stage(
+                        first,
+                        || host_file(frame),
+                        |address, access| {
+                            let fault = native_host_file_fault(address, access);
+                            let mut synthetic = *frame;
+                            synthetic.esr = native_stage_fault_syndrome(fault);
+                            synthetic.far = fault.address.raw();
+                            let mut fault_exit = super::cow_resolver::FaultExit::default();
+                            match fault_owner(&mut synthetic, &mut fault_exit) {
+                                Action::Served => StageAccessSupply::Supplied,
+                                action => StageAccessSupply::Settle((action, fault_exit)),
+                            }
                         },
                     )
-                }
-                Some(carrick_personality_linux::native_host_file::HostFileStage::Fault {
-                    address,
-                    access,
-                }) => NativeServiceStage::Fault {
-                    fault: native_host_file_fault(address, access),
-                    prefix: None,
-                    dispatched: dispatched.take(),
-                },
-                // Only a host-crossing output stage (x86's strict set) yields
-                // these; the same supply and retry applies if one ever arrives.
-                Some(
-                    carrick_personality_linux::native_host_file::HostFileStage::PrepareOutput {
-                        address,
-                    },
-                ) => NativeServiceStage::Fault {
-                    fault: native_host_file_fault(address, carrick_guest_arch::Access::Write),
-                    prefix: None,
-                    dispatched: dispatched.take(),
-                },
-                Some(carrick_personality_linux::native_host_file::HostFileStage::Crossing) => {
-                    NativeServiceStage::Operation
-                }
-                Some(
-                    carrick_personality_linux::native_host_file::HostFileStage::FaultAfterPrefix {
-                        address,
-                        access,
-                        prefix,
+                }) {
+                    None => None,
+                    Some(SuppliedHostFileStage::Staged(stage)) => Some(stage),
+                    Some(SuppliedHostFileStage::Settle(stage, settled)) => {
+                        dispatched = Some(settled);
+                        Some(stage)
+                    }
+                    Some(SuppliedHostFileStage::Rerun) => {
+                        // Staging made no descriptor/IPC effect: re-enter the
+                        // ring at the same SVC.
+                        rewind_live_frame(frame);
+                        return NativeServiceDecision::Action(Action::Served);
+                    }
+                };
+                match staged {
+                    Some(carrick_personality_linux::native_host_file::HostFileStage::Request {
+                        record,
                         output,
-                    },
-                ) => NativeServiceStage::Fault {
-                    fault: native_host_file_fault(address, access),
-                    prefix: Some((prefix, output)),
-                    dispatched: dispatched.take(),
-                },
-                Some(carrick_personality_linux::native_host_file::HostFileStage::InRing) => {
-                    // An in-zone object the ring does not serve yet never
-                    // exits to the host: counted ENOSYS here, in ring.
-                    NativeServiceStage::Return(native_host_file_return(
-                        carrick_syscall_abi::LINUX_ENOSYS.guest_retval(),
+                        resolves_path,
+                        map,
+                        chdir,
+                    }) => NativeServiceStage::HostFile(alloc::boxed::Box::new(StagedHostFile {
+                        record,
+                        output,
+                        resolves_path,
+                        map,
+                        chdir,
+                    })),
+                    Some(
+                        carrick_personality_linux::native_host_file::HostFileStage::Returned(
+                            result,
+                        ),
+                    ) => NativeServiceStage::Return(native_host_file_return(
+                        result.raw(),
                         carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
                         counters,
                         child,
-                    ))
+                    )),
+                    Some(
+                        carrick_personality_linux::native_host_file::HostFileStage::InRingReply {
+                            output,
+                            bytes,
+                        },
+                    ) => {
+                        // Staging proved the destination writable; the ring
+                        // copies its own answer.
+                        let mut copy = file::ValidatedCopy {
+                            task,
+                            validator: &file::HardwareValidator,
+                        };
+                        NativeServiceStage::Return(
+                            if file::UserCopy::copy_out(&mut copy, output.address, &bytes) {
+                                0
+                            } else {
+                                carrick_syscall_abi::LINUX_EFAULT.guest_retval()
+                            },
+                        )
+                    }
+                    Some(carrick_personality_linux::native_host_file::HostFileStage::Fault {
+                        address,
+                        access,
+                    }) => NativeServiceStage::Fault {
+                        fault: native_host_file_fault(address, access),
+                        prefix: None,
+                        dispatched: dispatched.take(),
+                    },
+                    // Only a host-crossing output stage (x86's strict set) yields
+                    // these; the same supply and retry applies if one ever arrives.
+                    Some(
+                        carrick_personality_linux::native_host_file::HostFileStage::PrepareOutput {
+                            address,
+                        },
+                    ) => NativeServiceStage::Fault {
+                        fault: native_host_file_fault(address, carrick_guest_arch::Access::Write),
+                        prefix: None,
+                        dispatched: dispatched.take(),
+                    },
+                    Some(carrick_personality_linux::native_host_file::HostFileStage::Crossing) => {
+                        NativeServiceStage::Operation
+                    }
+                    Some(
+                        carrick_personality_linux::native_host_file::HostFileStage::FaultAfterPrefix {
+                            address,
+                            access,
+                            prefix,
+                            output,
+                        },
+                    ) => NativeServiceStage::Fault {
+                        fault: native_host_file_fault(address, access),
+                        prefix: Some((prefix, output)),
+                        dispatched: dispatched.take(),
+                    },
+                    Some(carrick_personality_linux::native_host_file::HostFileStage::InRing) => {
+                        // An in-zone object the ring does not serve yet never
+                        // exits to the host: counted ENOSYS here, in ring.
+                        NativeServiceStage::Return(native_host_file_return(
+                            carrick_syscall_abi::LINUX_ENOSYS.guest_retval(),
+                            carrick_guest_arch::NativeOrdinal::new(frame.x[8]),
+                            counters,
+                            child,
+                        ))
+                    }
+                    None => NativeServiceStage::Operation,
                 }
-                None => NativeServiceStage::Operation,
             }
         }
     };
@@ -10917,11 +10934,45 @@ mod tests {
 
     #[test]
     fn traced_native_exec_is_refused_with_counted_eperm() {
+        const SENTINEL_X0: u64 = 0x8000_5a00_0000_2211;
         let task = CurrentTask::new();
         task.publish_ptrace_traced(true);
         let counters = Counters::default();
+        // Negative control: non-SVC exceptions (data abort, breakpoint, single
+        // step, IRQ) carrying leftover x8 = execve/execveat must never be
+        // hijacked as traced exec refusals.
+        for esr in [
+            (0x24_u64 << 26) | 0x07,
+            0x3c_u64 << 26,
+            0x32_u64 << 26,
+            0_u64,
+        ] {
+            for ordinal in [221_u64, 281_u64] {
+                let mut frame = TrapFrame {
+                    esr,
+                    ..TrapFrame::default()
+                };
+                frame.x[0] = SENTINEL_X0;
+                frame.x[8] = ordinal;
+                assert!(
+                    !refuse_traced_native_exec(&mut frame, &task, &counters, || true),
+                    "non-SVC esr={esr:#x} with x8={ordinal} must not be refused as traced exec"
+                );
+                assert_eq!(frame.x[0], SENTINEL_X0, "non-SVC x0 must stay untouched");
+                assert_eq!(
+                    counters.refused[ordinal as usize].load(Ordering::Relaxed),
+                    0
+                );
+                assert_eq!(counters.served[ordinal as usize].load(Ordering::Relaxed), 0);
+            }
+        }
+        // Positive control: actual SVC #0 (EC = 0x15) execve / execveat on a
+        // ptrace-traced native thread is refused with counted -EPERM.
         for ordinal in [221, 281] {
-            let mut frame = TrapFrame::default();
+            let mut frame = TrapFrame {
+                esr: 0x15 << 26,
+                ..TrapFrame::default()
+            };
             frame.x[8] = ordinal;
             assert!(refuse_traced_native_exec(
                 &mut frame,
@@ -10940,7 +10991,10 @@ mod tests {
             assert_eq!(counters.served[ordinal as usize].load(Ordering::Relaxed), 1);
         }
         task.publish_ptrace_traced(false);
-        let mut frame = TrapFrame::default();
+        let mut frame = TrapFrame {
+            esr: 0x15 << 26,
+            ..TrapFrame::default()
+        };
         frame.x[8] = 221;
         assert!(!refuse_traced_native_exec(
             &mut frame,
@@ -11170,6 +11224,217 @@ mod supply_host_file_stage_tests {
             0,
             "no counted ENOSYS refusal"
         );
+    }
+
+    /// #4118 Step (c) witness: a non-SVC exception (EL0 Data Abort, Instruction
+    /// Abort, Breakpoint, or IRQ) carrying leftover `x8 = 278` (from a prior
+    /// `getrandom` call) must never be classified as `NativeServiceStage::Entropy`
+    /// or invoke syscall staging. Previously `native_service_decision` matched
+    /// `frame.x[8] == 278` without checking `EC == 0x15` (SVC), hijacking a
+    /// ring-born sibling's EL0 Data Abort on `0x140000f9010` after `getrandom`
+    /// into `begin_entropy_service`, leaving `PortalGrantSlot` occupied and
+    /// crashing on the re-fault with `FaultSupplyBroken` (`FaultSupplyLaneOccupied`).
+    #[test]
+    fn arm_decision_does_not_classify_non_svc_exceptions_with_x8_getrandom_as_entropy() {
+        use carrick_core_abi::service::{NativeExceptionKind, ServiceOperation};
+        const FAULT_VA: u64 = 0x140_000f_9010;
+        const FAULT_PC: u64 = 0x40_03b0;
+        let task = carrick_el1_abi::CurrentTask::new();
+        let counters = carrick_el1_abi::Counters::new();
+
+        // 1. EL0 Data Abort (EC=0x24, L3 translation fault, read) with x8=278.
+        let mut dabt = carrick_el1_abi::TrapFrame {
+            esr: 0x9200_0007,
+            far: FAULT_VA,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        dabt.x[0] = FAULT_VA;
+        dabt.x[1] = 32;
+        dabt.x[2] = 0;
+        dabt.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+        let decision = super::native_service_decision(
+            &mut dabt,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| panic!("non-SVC Data Abort must never enter host_file staging"),
+            |_, _| panic!("non-SVC Data Abort must never invoke synthetic stage fault_owner"),
+        );
+        let super::NativeServiceDecision::Begin(begin) = decision else {
+            panic!("expected Begin(Fault) for EL0 Data Abort with x8=278");
+        };
+        assert!(
+            begin.entropy.is_none(),
+            "EL0 Data Abort with leftover x8=278 must not stage Entropy"
+        );
+        assert_eq!(
+            begin.operation,
+            Some(ServiceOperation::Fault(carrick_guest_arch::FaultInfo {
+                address: carrick_guest_arch::UserVa::new(FAULT_VA),
+                access: Access::Read,
+                cause: carrick_guest_arch::FaultCause::Translation,
+            })),
+            "EL0 Data Abort must preserve ServiceOperation::Fault so arm_native_service_exit consumes its PortalGrantSlot selection"
+        );
+
+        // 2. EL0 Instruction Abort (EC=0x20) with x8=278 -> Fault(Execute), not Entropy.
+        let mut iabt = carrick_el1_abi::TrapFrame {
+            esr: (0x20_u64 << 26) | 0x07,
+            far: FAULT_PC,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        iabt.x[0] = FAULT_VA;
+        iabt.x[1] = 32;
+        iabt.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+        let super::NativeServiceDecision::Begin(begin) = super::native_service_decision(
+            &mut iabt,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| panic!("non-SVC Instruction Abort must never enter host_file staging"),
+            |_, _| panic!("non-SVC Instruction Abort must never invoke synthetic fault_owner"),
+        ) else {
+            panic!("expected Begin(Fault) for EL0 Instruction Abort with x8=278");
+        };
+        assert!(begin.entropy.is_none());
+        assert_eq!(
+            begin.operation,
+            Some(ServiceOperation::Fault(carrick_guest_arch::FaultInfo {
+                address: carrick_guest_arch::UserVa::new(FAULT_PC),
+                access: Access::Execute,
+                cause: carrick_guest_arch::FaultCause::Translation,
+            }))
+        );
+
+        // 3. EL0 Breakpoint (EC=0x3c) with x8=278 -> Exception(Breakpoint), not Entropy.
+        let mut brk = carrick_el1_abi::TrapFrame {
+            esr: 0x3c_u64 << 26,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        brk.x[0] = FAULT_VA;
+        brk.x[1] = 32;
+        brk.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+        let super::NativeServiceDecision::Begin(begin) = super::native_service_decision(
+            &mut brk,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| panic!("non-SVC Breakpoint must never enter host_file staging"),
+            |_, _| panic!("non-SVC Breakpoint must never invoke synthetic fault_owner"),
+        ) else {
+            panic!("expected Begin(Exception) for EL0 Breakpoint with x8=278");
+        };
+        assert!(begin.entropy.is_none());
+        assert_eq!(
+            begin.operation,
+            Some(ServiceOperation::Exception(
+                carrick_core_abi::service::NativeException {
+                    kind: NativeExceptionKind::Breakpoint,
+                    address: carrick_guest_arch::UserVa::new(FAULT_PC),
+                }
+            ))
+        );
+
+        // 4. IRQ (esr=0, no pending host work) with x8=278 -> Decline, not Entropy.
+        let mut irq = carrick_el1_abi::TrapFrame {
+            esr: 0,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        irq.x[0] = FAULT_VA;
+        irq.x[1] = 32;
+        irq.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+        assert!(
+            matches!(
+                super::native_service_decision(
+                    &mut irq,
+                    &task,
+                    carrick_el1_abi::Action::Forward,
+                    crate::cow_resolver::FaultExit::default(),
+                    &counters,
+                    || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+                    |_| panic!("IRQ must never enter host_file staging"),
+                    |_, _| panic!("IRQ must never invoke synthetic fault_owner"),
+                ),
+                super::NativeServiceDecision::Decline
+            ),
+            "IRQ with leftover x8=278 and no pending host work must Decline"
+        );
+
+        // 4b. EL0 Data Abort with leftover x8=openat must never invoke host_file staging.
+        let mut dabt_openat = carrick_el1_abi::TrapFrame {
+            esr: (0x24_u64 << 26) | 0x07,
+            far: FAULT_VA,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        dabt_openat.x[0] = (-100_i64) as u64;
+        dabt_openat.x[1] = FAULT_VA;
+        dabt_openat.x[8] = carrick_personality_linux::crossing::nr::OPENAT.raw();
+        let super::NativeServiceDecision::Begin(begin) = super::native_service_decision(
+            &mut dabt_openat,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| panic!("EL0 Data Abort with leftover x8=openat must never enter host_file staging"),
+            |_, _| panic!("EL0 Data Abort with leftover x8=openat must never invoke fault_owner"),
+        ) else {
+            panic!("expected Begin(Fault) for EL0 Data Abort with x8=openat");
+        };
+        assert!(begin.entropy.is_none());
+        assert!(begin.host_file.is_none());
+        assert_eq!(
+            begin.operation,
+            Some(ServiceOperation::Fault(carrick_guest_arch::FaultInfo {
+                address: carrick_guest_arch::UserVa::new(FAULT_VA),
+                access: Access::Read,
+                cause: carrick_guest_arch::FaultCause::Translation,
+            }))
+        );
+
+        // 5. Positive control: actual SVC #0 (EC=0x15) with x8=278 stages Entropy.
+        let mut svc = carrick_el1_abi::TrapFrame {
+            esr: 0x15_u64 << 26,
+            elr: FAULT_PC,
+            ..Default::default()
+        };
+        svc.x[0] = FAULT_VA;
+        svc.x[1] = 32;
+        svc.x[2] = 0;
+        svc.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+        let super::NativeServiceDecision::Begin(begin) = super::native_service_decision(
+            &mut svc,
+            &task,
+            carrick_el1_abi::Action::Forward,
+            crate::cow_resolver::FaultExit::default(),
+            &counters,
+            || crate::native_process_runtime::NativeThreadGroupOwner::Root,
+            |_| panic!("getrandom SVC must stage Entropy, not host_file"),
+            |_, _| panic!("getrandom SVC must not invoke synthetic fault_owner"),
+        ) else {
+            panic!("expected Begin(Entropy) for actual getrandom SVC");
+        };
+        assert_eq!(
+            begin.entropy,
+            Some((
+                carrick_guest_arch::UserVa::new(FAULT_VA),
+                32,
+                crate::native_process_runtime::NativeEntropyFlags::from_bits_retain(0),
+                carrick_guest_arch::GuestLen::new(32),
+            ))
+        );
+        assert!(begin.operation.is_none());
     }
 
     /// A stage with no access is returned untouched, with no supply.
