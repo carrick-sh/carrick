@@ -7,6 +7,24 @@ use carrick_core_abi::service::{
 };
 use carrick_sched_core::object_wait::{ObjectWaitKey, OperationToken, ServiceLink};
 
+/// Proof token that [`NativeProcessEntry::drain_copyout`] has already drained
+/// any `copyout_ready` output stashed by an inline-completed service before
+/// [`NativeProcessEntry::settle_service_exit`] runs (#4164).
+///
+/// The inner result is private to `service.rs`, so callers across both ISAs
+/// cannot pass an undrained service result into `settle_service_exit`.
+#[must_use = "pass DrainedServiceExit to settle_service_exit"]
+pub(crate) struct DrainedServiceExit(Result<NativeResume, NativeProcessError>);
+
+#[cfg(test)]
+impl DrainedServiceExit {
+    /// Forge an undrained token inside `native_process_runtime` unit tests to
+    /// exercise `settle_service_exit`'s defensive fail-closed refusal.
+    pub(super) fn forge_for_test(result: Result<NativeResume, NativeProcessError>) -> Self {
+        Self(result)
+    }
+}
+
 enum ExecClosingOwner {
     This,
     OtherMember,
@@ -599,6 +617,10 @@ enum ServicePayload<'a> {
     /// at its syscall-return checkpoint, never as a retried call (#3004).
     SignalFrame,
     EntropyPreparation(EntropyPreparation),
+    #[cfg_attr(
+        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
     StagePrefix(RefusedStagePrefix<'a>),
     Copyout(OwnedCopyout<'a>),
     /// A retained IPC operation's service, with the reply its copy reserved
@@ -1363,6 +1385,28 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         result
     }
 
+    #[inline(always)]
+    pub(crate) fn drain_copyout_exit(
+        &mut self,
+        result: Result<NativeResume, NativeProcessError>,
+    ) -> DrainedServiceExit {
+        DrainedServiceExit(self.drain_copyout(result))
+    }
+
+    /// Drain any inline-completed `copyout_ready` output and settle the service
+    /// exit through one shared funnel on both ISAs (#4164).
+    ///
+    /// Inlined so `drain_copyout` and `settle_service_exit` stay sequential
+    /// `#[inline(never)]` sibling frames under the EL1 stack budget.
+    #[inline(always)]
+    pub(crate) fn drain_and_settle_service_exit(
+        &mut self,
+        result: Result<NativeResume, NativeProcessError>,
+    ) -> Result<NativeResume, NativeProcessError> {
+        let drained = self.drain_copyout_exit(result);
+        self.settle_service_exit(drained)
+    }
+
     /// Commit a completed ring answer a bounded page at a time. Owner waits
     /// retain both the answer and its next unwritten byte in the service row.
     #[inline(never)]
@@ -1514,8 +1558,15 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     #[inline(never)]
     pub(crate) fn settle_service_exit(
         &mut self,
-        result: Result<NativeResume, NativeProcessError>,
+        drained: DrainedServiceExit,
     ) -> Result<NativeResume, NativeProcessError> {
+        let result = drained.0;
+        // Validate before mutating phase or settlement state: an armed
+        // `copyout_ready` must never fall through into `Ok(NoPending)` and
+        // resume EL0 with its untouched `arg0` as a fake return value (#4164).
+        if result.is_ok() && self.copyout_ready.is_some() {
+            return Err(NativeProcessError::Quarantined);
+        }
         // Preserve the owner of a refused operation. A later refusal while
         // folding a non-stale result belongs to settlement itself.
         if !matches!(&result, Err(NativeProcessError::Stale)) {
@@ -1600,7 +1651,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Intake may capture backing, but never waits for another guest. The
     /// owning request is visible to terminal close before its physical intake.
     #[inline(never)]
-    pub fn begin_service(
+    #[cfg_attr(
+        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn begin_service(
         &mut self,
         operation: ServiceOperation,
         fault_sequence: Option<core::num::NonZeroU64>,
@@ -1993,7 +2048,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Supply user memory a staged call needs, then retry its exact SVC. A
     /// refused supply is EFAULT, unless the stage gathered a write `prefix`
     /// first: that prefix is then written and its count returned.
-    pub fn begin_exec_stage_fault_service(
+    #[cfg_attr(
+        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn begin_exec_stage_fault_service(
         &mut self,
         fault: carrick_guest_arch::FaultInfo,
         fault_sequence: Option<core::num::NonZeroU64>,
@@ -2019,7 +2078,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             ServiceCompletion::RetrySyscall,
         )
     }
-    pub fn begin_exec_service(
+    pub(crate) fn begin_exec_service(
         &mut self,
         payload: Box<[u8]>,
         table: Option<[u64; 3]>,
@@ -2072,8 +2131,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         } else {
             self.begin_exec_service(payload, table, call)
         };
-        let result = self.drain_copyout(result);
-        self.settle_service_exit(result)
+        self.drain_and_settle_service_exit(result)
     }
     fn publish_exec(
         &mut self,
@@ -2143,7 +2201,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             ordinal,
         )
         .ok_or(NativeProcessError::Stale)?;
-        self.begin_service_inner(
+        let result = self.begin_service_inner(
             ServiceOperation::Clock {
                 capability,
                 payload,
@@ -2152,7 +2210,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             None,
             ServicePayload::ClockSample(PendingClockSample { record, output }),
             ServiceCompletion::Inline,
-        )
+        );
+        self.drain_copyout(result)
     }
 
     /// Stage one typed host-file crossing for the carrier venue. Fd-based
@@ -2161,7 +2220,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// path record leads with the caller's own access context from its task
     /// row; a caller the carrier cannot check exactly (an unknown cwd, file
     /// capabilities that disagree with its fsuid) is a counted ENOSYS.
-    pub fn begin_host_file_service(
+    pub(crate) fn begin_host_file_service(
         &mut self,
         record: Box<[u8]>,
         output: Option<carrick_personality_linux::native_host_file::HostFileOutput>,
@@ -2261,6 +2320,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
 
     /// Retain a file call under the caller's filesystem authority. The initial
     /// host root retains its exact resource custody in the carrier.
+    ///
+    /// External crates must enter through this drained entry rather than the
+    /// crate-private undrained `begin_host_file_service` helper (#4164):
+    ///
+    /// ```compile_fail,E0624
+    /// use carrick_el1_linux::native_process_runtime::{
+    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall, ProcessContext,
+    /// };
+    /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
+    ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
+    ///     record: Box<[u8]>,
+    ///     call: NativeServiceCall<'a>,
+    /// ) {
+    ///     let _ = entry.begin_host_file_service(record, None, false, None, false, call);
+    /// }
+    /// ```
     pub fn begin_host_file_call(
         &mut self,
         record: Box<[u8]>,
@@ -2275,8 +2350,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         } else {
             self.begin_host_file_service(record, output, resolves_path, map, chdir, call)
         };
-        let result = self.drain_copyout(result);
-        self.settle_service_exit(result)
+        self.drain_and_settle_service_exit(result)
     }
 
     /// The initial host root's file call, under the resource custody the
@@ -2533,19 +2607,51 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Stage a native entropy call through the same owner on every ISA.
     /// Physical completion may precede enrollment, but copyout and resume still
     /// pass through the exact service continuation and its handoff receipt.
+    ///
+    /// External crates must enter through this drained entry rather than the
+    /// crate-private undrained `begin_entropy_service` helper (#4164):
+    ///
+    /// ```compile_fail,E0624
+    /// use carrick_el1_linux::native_process_runtime::{
+    ///     NativeEntropyFlags, NativeProcessEntry, NativeProcessService, ProcessContext,
+    /// };
+    /// use carrick_guest_arch::{GuestLen, UserVa};
+    /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
+    ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
+    /// ) {
+    ///     let _ = entry.begin_entropy_service(
+    ///         UserVa::new(0x1000),
+    ///         32,
+    ///         NativeEntropyFlags::from_bits_retain(0),
+    ///         GuestLen::new(32),
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// External crates also cannot call `settle_service_exit` directly:
+    ///
+    /// ```compile_fail,E0624
+    /// use carrick_el1_linux::native_process_runtime::{
+    ///     NativeProcessEntry, NativeProcessService, NativeResume, ProcessContext,
+    /// };
+    /// fn bypass_settle<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
+    ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
+    /// ) {
+    ///     let _ = entry.settle_service_exit(Ok(NativeResume::NoPending));
+    /// }
+    /// ```
     pub fn begin_entropy_call(
         &mut self,
         args: NativeEntropyArgs,
     ) -> Result<NativeResume, NativeProcessError> {
         let (address, capacity, flags, requested) = native_entropy_stage(args);
         let result = self.begin_entropy_service(address, capacity, flags, requested);
-        let result = self.drain_copyout(result);
-        self.settle_service_exit(result)
+        self.drain_and_settle_service_exit(result)
     }
 
     /// Retain bounded entropy staging until this exact ticket settles. The
     /// exact MM prepares the accessible output prefix before publication.
-    pub fn begin_entropy_service(
+    pub(crate) fn begin_entropy_service(
         &mut self,
         address: UserVa,
         mut capacity: usize,
@@ -2742,7 +2848,11 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
     /// Park the exact ring operation on the producer observed before its
     /// failed admission. No physical service notice is published.
-    pub fn begin_owner_service_wait(
+    #[cfg_attr(
+        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn begin_owner_service_wait(
         &mut self,
         operation: ServiceOperation,
         wait: carrick_core_abi::PortalOwnerWait,
@@ -3395,7 +3505,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .ok_or(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::RetainedServiceMissing,
             ))?? {
-            NativeResume::NoPending => {}
+            NativeResume::NoPending => {
+                // Terminal close discards any completed user-memory copyout:
+                // the closing member retires directly through
+                // `resume_pending_lifecycle` (#4164).
+                self.copyout_ready = None;
+            }
             deferred @ NativeResume::Left(_) => {
                 if let Some(cause) = self.take_run_failure() {
                     self.handoff = None;

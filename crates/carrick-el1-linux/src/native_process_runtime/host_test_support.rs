@@ -3310,6 +3310,62 @@ fn x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout() {
     }
 }
 
+/// #4164 negative witness: `settle_service_exit` refuses to return an `Ok`
+/// resume while `copyout_ready` is still armed, and leaves both
+/// `service_phase` and `copyout_ready` untouched (validate-then-mutate).
+#[test]
+fn settle_service_exit_refuses_undrained_copyout_without_mutating_state() {
+    use super::service::{CopyoutData, DrainedServiceExit, OwnedCopyout};
+
+    let fixture = native_exec_fixture();
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    let mut entry = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            source,
+            fixture.task,
+            fixture.address,
+            &words(fixture.address),
+            &mut service,
+        )
+        .unwrap();
+    entry.service_phase = NativeServicePhase::Publication;
+    entry.copyout_ready = Some(Box::new(OwnedCopyout {
+        data: CopyoutData::Bytes {
+            address: UserVa::new(0x0000_0140_0000_c600),
+            bytes: vec![0x5a; 32],
+        },
+        offset: 0,
+        result: SyscallResult::new(32),
+        prefix_on_fault: true,
+        effect: None,
+    }));
+
+    let err = match entry.settle_service_exit(DrainedServiceExit::forge_for_test(Ok(
+        NativeResume::NoPending,
+    ))) {
+        Err(err) => err,
+        Ok(_) => {
+            panic!("settle_service_exit must refuse Ok(NoPending) while copyout_ready is armed")
+        }
+    };
+    assert_eq!(err, NativeProcessError::Quarantined);
+    assert_eq!(
+        entry.service_phase,
+        NativeServicePhase::Publication,
+        "refused settle_service_exit must leave service_phase unchanged"
+    );
+    assert!(
+        entry.copyout_ready.is_some(),
+        "refused settle_service_exit must leave copyout_ready unchanged"
+    );
+}
+
 #[cfg(test)]
 fn arm_words(address: AddressContext<RootGpa>) -> carrick_el1_abi::Aarch64ParkedContext {
     let mut native = carrick_el1_abi::ThreadCtx::ZERO;
@@ -3390,7 +3446,7 @@ fn native_service_duplicate_custody_is_an_invariant_at_bridge_settlement() {
         };
         assert!(
             matches!(
-                entry.settle_service_exit(result),
+                entry.drain_and_settle_service_exit(result),
                 Err(NativeProcessError::ServiceQuarantined(reason)) if reason == expected
             ),
             "duplicate custody must report its exact site (notice={occupied_notice})"
@@ -3448,7 +3504,7 @@ fn native_service_suspended_member_cannot_admit_a_second_bridge() {
         },
         None,
     );
-    let settled = entry.settle_service_exit(result);
+    let settled = entry.drain_and_settle_service_exit(result);
     let fatal = crate::dispatch::native_service_completion(settled, entry.native_service_phase())
         .err()
         .expect("a second bridge cannot own a suspended member");
@@ -3494,7 +3550,7 @@ fn carrier_work_wake_preserves_the_completed_syscall_result() {
             None,
         );
         assert!(matches!(
-            entry.settle_service_exit(result),
+            entry.drain_and_settle_service_exit(result),
             Ok(NativeResume::Left(None))
         ));
     }
@@ -5005,7 +5061,7 @@ mod anonymous_wait_cancellation_tests {
                         },
                         None,
                     );
-                    entry.settle_service_exit(result)
+                    entry.drain_and_settle_service_exit(result)
                 }
                 EditService::HostFileCall => {
                     let counters = Box::leak(Box::new(carrick_el1_abi::Counters::new()));
@@ -13520,7 +13576,7 @@ fn retained_ipc_supply_for<
             assert_eq!(preparation.identity, identity);
             assert!(preparation.sequence.is_some());
             assert!(matches!(
-                entry.settle_service_exit(Err(NativeProcessError::Fault)).unwrap(),
+                entry.drain_and_settle_service_exit(Err(NativeProcessError::Fault)).unwrap(),
                 NativeResume::Returned(result) if result == SyscallResult::from_errno(carrick_syscall_abi::LINUX_EFAULT)
             ));
             assert!(entry.adapter_ready.is_none());
@@ -13536,7 +13592,7 @@ fn retained_ipc_supply_for<
         };
         if let AdapterRefusal::Invariant(error) = refusal {
             assert!(matches!(
-                entry.settle_service_exit(Err(error)),
+                entry.drain_and_settle_service_exit(Err(error)),
                 Err(observed) if observed == error
             ));
             assert_eq!(entry.adapter_ready.as_ref().unwrap().identity, identity);
@@ -13651,7 +13707,7 @@ fn retained_ipc_supply_for<
                     assert!(matches!(result, Err(NativeProcessError::Busy)));
                 }
                 assert!(matches!(
-                    entry.settle_service_exit(result).unwrap(),
+                    entry.drain_and_settle_service_exit(result).unwrap(),
                     NativeResume::Left(None)
                 ));
             }
@@ -14162,7 +14218,7 @@ fn retained_ipc_terminal_close_for<
             },
             None,
         );
-        let settled = sibling_entry.settle_service_exit(result).unwrap();
+        let settled = sibling_entry.drain_and_settle_service_exit(result).unwrap();
         assert!(matches!(settled, NativeResume::Left(None)));
     }
     fixture.zone.release_space(sibling.slot);
@@ -14604,7 +14660,7 @@ fn native_service_exit_missing_unowned_receipt_remains_an_invariant() {
         )
         .unwrap();
     assert!(matches!(
-        entry.settle_service_exit(Ok(NativeResume::Left(None))),
+        entry.drain_and_settle_service_exit(Ok(NativeResume::Left(None))),
         Err(NativeProcessError::ServiceQuarantined(
             NativeServiceQuarantine::HandoffAuthentication
         ))
@@ -14612,7 +14668,7 @@ fn native_service_exit_missing_unowned_receipt_remains_an_invariant() {
     // Nothing is retained: contention stays the exit's own result. An
     // owner checkpoint here would resume as `NoPending` and skip the call.
     assert!(matches!(
-        entry.settle_service_exit(Err(NativeProcessError::Busy)),
+        entry.drain_and_settle_service_exit(Err(NativeProcessError::Busy)),
         Err(NativeProcessError::Busy)
     ));
 }

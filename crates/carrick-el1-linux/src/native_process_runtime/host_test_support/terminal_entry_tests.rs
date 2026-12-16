@@ -96,7 +96,7 @@ fn terminal_close_with_retained_service_entry_for<
         .unwrap();
     let result = member.begin_service(operation, None);
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let resumed = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("terminal service entry became {fatal:?}"));
     assert!(matches!(resumed, NativeResume::Left(None)));
@@ -198,7 +198,7 @@ fn terminal_close_with_signal_wait_irq_for<
         None,
     );
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let resumed = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("terminal signal-wait IRQ entry became {fatal:?}"));
     assert!(matches!(resumed, NativeResume::Left(None)));
@@ -289,7 +289,7 @@ fn refused_carrier_work_resumes_for<
         None,
     );
     let phase = entry.native_service_phase();
-    let settled = entry.settle_service_exit(result);
+    let settled = entry.drain_and_settle_service_exit(result);
     let resumed = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("refused completed CarrierWork became {fatal:?}"));
     on_service_doorbell(None);
@@ -468,7 +468,7 @@ fn busy_service_notice_parks_and_reruns_once_for<
             None,
         );
         let phase = holder.native_service_phase();
-        let settled = holder.settle_service_exit(result);
+        let settled = holder.drain_and_settle_service_exit(result);
         let resumed = crate::dispatch::native_service_completion(settled, phase)
             .unwrap_or_else(|fatal| panic!("holder service entry became {fatal:?}"));
         assert!(matches!(resumed, NativeResume::Left(None)));
@@ -498,7 +498,7 @@ fn busy_service_notice_parks_and_reruns_once_for<
         ));
         let result = contender.begin_service(contender_operation, None);
         let phase = contender.native_service_phase();
-        let settled = contender.settle_service_exit(result);
+        let settled = contender.drain_and_settle_service_exit(result);
         let resumed = crate::dispatch::native_service_completion(settled, phase)
             .unwrap_or_else(|fatal| panic!("contended service notice became {fatal:?}"));
         assert!(matches!(resumed, NativeResume::Left(None)));
@@ -705,7 +705,7 @@ fn busy_service_notice_releases_execution_capacity_for<
             None,
         );
         let phase = entry.native_service_phase();
-        let settled = entry.settle_service_exit(result);
+        let settled = entry.drain_and_settle_service_exit(result);
         let resumed = crate::dispatch::native_service_completion(settled, phase)
             .unwrap_or_else(|fatal| panic!("process {index} contended notice became {fatal:?}"));
         assert!(matches!(resumed, NativeResume::Left(None)));
@@ -986,7 +986,7 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
             None,
         );
         let phase = child.native_service_phase();
-        let settled = child.settle_service_exit(result);
+        let settled = child.drain_and_settle_service_exit(result);
         let resumed = crate::dispatch::native_service_completion(settled, phase).unwrap();
         assert!(matches!(resumed, NativeResume::Left(None)));
     }
@@ -1142,7 +1142,7 @@ fn busy_service_notice_cancellation_wakes_and_retires_for<
                 None,
             );
             let phase = leader.native_service_phase();
-            let settled = leader.settle_service_exit(result);
+            let settled = leader.drain_and_settle_service_exit(result);
             let resumed = crate::dispatch::native_service_completion(settled, phase).unwrap();
             assert!(matches!(resumed, NativeResume::Left(None)));
         }
@@ -1555,7 +1555,7 @@ fn terminal_close_with_retained_adapter_service_entry_for<
                 None,
             );
             let phase = member.native_service_phase();
-            let settled = member.settle_service_exit(result);
+            let settled = member.drain_and_settle_service_exit(result);
             let resumed = crate::dispatch::native_service_completion(settled, phase)
                 .unwrap_or_else(|fatal| {
                     panic!("terminal retained-adapter mmap entry became {fatal:?}")
@@ -1572,7 +1572,7 @@ fn terminal_close_with_retained_adapter_service_entry_for<
                 None,
             );
             let phase = member.native_service_phase();
-            let settled = member.settle_service_exit(result);
+            let settled = member.drain_and_settle_service_exit(result);
             let resumed = crate::dispatch::native_service_completion(settled, phase)
                 .unwrap_or_else(|fatal| {
                     panic!("terminal retained-adapter IRQ entry became {fatal:?}")
@@ -1889,7 +1889,7 @@ fn terminal_close_with_retained_service_propagates_lifecycle_run_failure_for<
         None,
     );
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let fatal = crate::dispatch::native_service_completion(settled, phase).err();
     let run_failure = member.take_run_failure();
     let receipt = member.take_handoff_receipt();
@@ -2020,7 +2020,7 @@ fn terminal_close_with_signal_wait_rejects_installed_adapter_operation_for<
         None,
     );
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let fatal = crate::dispatch::native_service_completion(settled, phase).err();
     assert!(member.take_run_failure().is_none());
     assert!(member.take_handoff_receipt().is_none());
@@ -2156,7 +2156,7 @@ fn terminal_close_with_foreign_service_control_quarantines_at_member_guard_for<
         None,
     );
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let fatal = crate::dispatch::native_service_completion(settled, phase).err();
     assert!(member.take_run_failure().is_none());
     assert!(member.take_handoff_receipt().is_none());
@@ -3405,7 +3405,7 @@ fn carrier_work_bridge_adopts_the_installed_ipc_operation_for<
         None,
     );
     let phase = member.native_service_phase();
-    let settled = member.settle_service_exit(result);
+    let settled = member.drain_and_settle_service_exit(result);
     let parked = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("the CarrierWork bridge became {fatal:?}"));
     assert!(matches!(parked, NativeResume::Left(None)));

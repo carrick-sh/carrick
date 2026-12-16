@@ -409,7 +409,7 @@ fn fork_child_service_ack(
                         Box::leak(Box::new(carrick_el1_abi::Counters::new())),
                     ),
                 );
-                entry.settle_service_exit(result)
+                entry.drain_and_settle_service_exit(result)
             } else {
                 let result = entry.begin_service(
                     carrick_core_abi::service::ServiceOperation::CarrierWork {
@@ -3135,14 +3135,67 @@ fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
     // Carrier serves the published Entropy ticket inline BEFORE park probes.
     let expected_copy = expected_bytes;
     let runtime_id = Arc::as_ptr(&runtime) as usize;
-    let owner_portal: &'static _ = Box::leak(Box::new(crate::aarch64_process::Portal::for_zone(
-        NonZeroU64::MIN,
-        fixture.region.table(),
-        fixture.zone,
-    )));
-    let child_mm = child.address.mm.raw().get();
-    let held_editor = Arc::new(std::sync::Mutex::new(None));
-    let held_editor_hook = held_editor.clone();
+    let entropy_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+    let entropy_calls_hook = entropy_calls.clone();
+    let held_editor = if contend_copyout {
+        let handle = crate::cow_resolver::admitted_fault_mm_handle(
+            fixture.zone,
+            fixture.region.table(),
+            NonZeroU64::MIN,
+            fixture.slot,
+            child_task,
+        )
+        .unwrap();
+        let access = crate::sched::object_wait::space_access(fixture.zone, fixture.slot);
+        let index = access.find(handle.mm().raw()).unwrap();
+        let notifications = fixture
+            .zone
+            .space_entry(NonZeroU64::new(handle.mm().raw()).unwrap())
+            .unwrap()
+            .notifications(handle.incarnation())
+            .unwrap();
+        let observed =
+            notifications.observe(carrick_sched_core::spaces::notification::SpaceWaitCause::Editor);
+        let editor = access
+            .try_begin_edit_bounded(
+                index,
+                handle.mm().raw(),
+                carrick_sched_core::EditorHolder::from_worker(0x2a).unwrap(),
+                0,
+            )
+            .unwrap();
+        // SAFETY: exact admitted space handle observed before the conflicting editor lock.
+        let wait = unsafe {
+            carrick_core_abi::PortalOwnerWait::from_owner(
+                handle,
+                carrick_core_abi::PortalWaitCause::Editor,
+                observed.revision(),
+            )
+        };
+        let contended_once = std::rc::Rc::new(core::cell::Cell::new(false));
+        crate::aarch64_process::TEST_OWNER_ACCESS.with(|hook| {
+            let contended_once = contended_once.clone();
+            *hook.borrow_mut() = Some(Box::new(move |_, _, _, bytes, _| {
+                if bytes.is_some() && !contended_once.replace(true) {
+                    return Some(Err(
+                        crate::native_process_runtime::NativeProcessError::OwnerWait(wait),
+                    ));
+                }
+                None
+            }));
+        });
+        Some(editor)
+    } else {
+        None
+    };
+    struct ClearOwnerAccess;
+    impl Drop for ClearOwnerAccess {
+        fn drop(&mut self) {
+            crate::aarch64_process::TEST_OWNER_ACCESS.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+    let _clear_owner_access = ClearOwnerAccess;
+
     crate::native_process_runtime::host_test_support::set_service_published_hook(
         runtime_id,
         Box::new(move || {
@@ -3162,6 +3215,7 @@ fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
             else {
                 panic!("expected Entropy service request");
             };
+            entropy_calls_hook.fetch_add(1, Ordering::AcqRel);
             // SAFETY: the pending ring service retains this exact staging record until ACK.
             let record = unsafe {
                 core::slice::from_raw_parts_mut(
@@ -3173,21 +3227,6 @@ fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
                 .copy_from_slice(&expected_copy);
             entropy::publish_reply(record, 256).unwrap();
             assert!(ticket.complete(true).is_ok());
-            if contend_copyout {
-                // Hold the child MM editor right after inline entropy supply so
-                // `drain_copyout`'s first write meets `OwnerWait` contention.
-                let idx = fixture.zone.spaces.find(child_mm).unwrap();
-                let guard = owner_portal
-                    .space_access(1)
-                    .unwrap()
-                    .try_begin_edit(
-                        idx,
-                        child_mm,
-                        carrick_sched_core::EditorHolder::from_worker(0x2a).unwrap(),
-                    )
-                    .unwrap();
-                *held_editor_hook.lock().unwrap() = Some(guard);
-            }
         }),
     );
 
@@ -3290,7 +3329,7 @@ fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
             "contended copyout must not have written before holder release"
         );
         // Release the held editor: the space wake makes the child runnable again.
-        drop(held_editor.lock().unwrap().take());
+        drop(held_editor);
         let selected = fixture
             .zone
             .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
@@ -3359,6 +3398,11 @@ fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
             "resumed copyout must write all 256 retained entropy bytes"
         );
     }
+    assert_eq!(
+        entropy_calls.load(Ordering::Acquire),
+        1,
+        "host entropy service must run exactly once and retain its bytes across contention"
+    );
     assert!(
         runtime.task_binding(parent).is_some(),
         "sibling parent process remains live"
