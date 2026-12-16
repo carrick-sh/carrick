@@ -1290,9 +1290,12 @@ impl<
             let Some(zone) = self.zone.as_mut() else {
                 return Err(carrick_personality_linux::abi::signal::LINUX_ENOSYS);
             };
-            return crate::arm_signal::restore_live_arm_signal_frame(
-                zone.cpu, arm_frame, &mut copy,
-            );
+            let restored =
+                crate::arm_signal::restore_live_arm_signal_frame(zone.cpu, arm_frame, &mut copy)?;
+            if let Some(slot) = carrick_el1_abi::SlotId::from_index(arm_frame.slot as usize) {
+                crate::sched::owe_slice_refresh(slot);
+            }
+            return Ok(restored);
         }
         self.frame.restore_signal_frame(&mut copy)
     }

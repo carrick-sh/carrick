@@ -33,7 +33,10 @@ pub(crate) trait LiveUserRegisters {
 
 /// The scheduler CPU's live registers.
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-pub(crate) struct LiveCpu<'c, C>(pub(crate) &'c mut C);
+pub(crate) struct LiveCpu<'c, C> {
+    pub(crate) cpu: &'c mut C,
+    pub(crate) slot: carrick_el1_abi::SlotId,
+}
 
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 impl<C: crate::sched::ThreadCpu> LiveUserRegisters for LiveCpu<'_, C> {
@@ -43,14 +46,15 @@ impl<C: crate::sched::ThreadCpu> LiveUserRegisters for LiveCpu<'_, C> {
         fp: &mut carrick_syscall_abi::LinuxFpsimdContext,
     ) -> carrick_guest_arch::UserVa {
         let mut ctx = alloc::boxed::Box::new(carrick_el1_abi::Aarch64ParkedContext::ZERO);
-        self.0.save(frame, &mut ctx);
+        self.cpu.save(frame, &mut ctx);
         fp.vregs = ctx.native.v;
         fp.fpsr = ctx.native.fpsr as u32;
         fp.fpcr = ctx.native.fpcr as u32;
         carrick_guest_arch::UserVa::new(ctx.native.sp_el0)
     }
     fn publish_user_sp(&mut self, sp: carrick_guest_arch::UserVa) {
-        self.0.publish_user_sp(sp);
+        self.cpu.publish_user_sp(sp);
+        crate::sched::owe_slice_refresh(self.slot);
     }
 }
 
@@ -204,8 +208,10 @@ pub(crate) fn deliver_on_user_return<X: super::aarch64_process::ForkStockCrossin
 ) -> Option<carrick_personality_linux::dispatch::CompletionRoute> {
     // The vector admitted this entry with the loaded task's lifecycle.
     let (_, control) = task.lifecycle_refs()?;
+    let slot = carrick_el1_abi::SlotId::from_index(frame.slot as usize)?;
     deliver_on_user_return_with_cpu(
         &mut crate::sched::HardwareCpu,
+        slot,
         task,
         control,
         process,
@@ -217,6 +223,7 @@ pub(crate) fn deliver_on_user_return<X: super::aarch64_process::ForkStockCrossin
 #[inline(always)]
 pub(crate) fn deliver_on_user_return_with_cpu<'a, C, X>(
     cpu: &mut C,
+    slot: carrick_el1_abi::SlotId,
     task: &carrick_el1_abi::CurrentTask,
     control: &carrick_el1_abi::ThreadControlSlot,
     process: &mut super::native_process_runtime::NativeProcessEntry<
@@ -232,7 +239,7 @@ where
     C: crate::sched::ThreadCpu,
     X: super::aarch64_process::ForkStockCrossing,
 {
-    deliver_on_user_return_live(task, control, process, frame, LiveCpu(cpu))
+    deliver_on_user_return_live(task, control, process, frame, LiveCpu { cpu, slot })
 }
 
 /// The user-return delivery policy. `live` reads the FP/SIMD state and user

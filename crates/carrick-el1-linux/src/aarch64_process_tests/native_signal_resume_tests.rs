@@ -4506,11 +4506,12 @@ fn arm_signal_delivery_and_sigreturn_reanchor_preemption_slice() {
     assert_eq!(zone.slot(slot).timer_cval(), restored_cval);
     assert_eq!(zone.slot(slot).queued_since(), cpu.now);
 
-    // Negative control 2: a failing `rt_sigreturn` (`-EFAULT` on an invalid
-    // signal frame pointer) must not extend the ongoing slice.
+    // Negative control 2: a failing `rt_sigreturn` (`-EFAULT` on a corrupt
+    // signal frame) must not extend the ongoing slice.
     let since_after_sigreturn = zone.slot(slot).queued_since();
     cpu.now += slice / 4;
-    cpu.regs.sp_el0 = 0x10;
+    let corrupt_stack = carrick_test_support::GuestUserBuffer::zeroed(8192);
+    cpu.regs.sp_el0 = corrupt_stack.va_at(0).raw();
     frame.esr = 0x5600_0000;
     frame.elr = TRAMPOLINE_AFTER_SVC_PC;
     frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
@@ -4551,8 +4552,13 @@ fn arm_signal_delivery_and_sigreturn_reanchor_preemption_slice() {
     );
     assert_eq!(bad_action, carrick_el1_abi::Action::Served);
     assert_eq!(
-        frame.x[0],
-        carrick_syscall_abi::LINUX_EFAULT.guest_retval() as u64
+        frame.x[0], RESTORED_X0,
+        "failed rt_sigreturn must force SIGSEGV rather than restoring the corrupt frame"
+    );
+    assert_ne!(
+        env.fixture.control.pending().load().0 & Signal::from_number(11).unwrap().bit(),
+        0,
+        "failed rt_sigreturn must pend SIGSEGV"
     );
     assert_eq!(
         crate::dispatch::seal_entry_exit_with(&frame, bad_action, zone, &mut cpu),
@@ -4564,4 +4570,18 @@ fn arm_signal_delivery_and_sigreturn_reanchor_preemption_slice() {
         "failed rt_sigreturn must not extend an ongoing slice"
     );
     assert_eq!(zone.slot(slot).queued_since(), since_after_sigreturn);
+
+    // Drain the forced SIGSEGV so the process-wide `pending_summary_word`
+    // returns to zero for subsequent tests in the same binary.
+    let _ = crate::dispatch::arm_signal_user_return_with_cpu(
+        &mut frame,
+        &env.fixture.task,
+        env.fixture.page,
+        env.fixture.control,
+        zone,
+        &mut cpu,
+        env.ttbr0,
+        true,
+        &mut env.service,
+    );
 }

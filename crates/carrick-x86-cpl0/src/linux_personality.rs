@@ -407,13 +407,20 @@ impl GuestDispatchFrame for NativeDispatch<'_> {
         copy_in: &mut dyn carrick_personality_linux::lifecycle::UserCopy,
     ) -> Result<carrick_personality_linux::signal::RestoredSignalFrame, LinuxErrno> {
         let mut backend = carrick_el1_linux::x86_signal::LinuxX86Backend;
-        carrick_personality_linux::signal::SignalBackend::restore_signal_frame(
+        let restored = carrick_personality_linux::signal::SignalBackend::restore_signal_frame(
             &mut backend,
             self.frame,
             &mut self.fpstate.0,
             &mut |dst, va| copy_in.copy_in(dst, va).is_done(),
         )
-        .map_err(|_| carrick_personality_linux::abi::signal::LINUX_EFAULT)
+        .map_err(|_| carrick_personality_linux::abi::signal::LINUX_EFAULT)?;
+        if let Some(binding) = carrick_el1::isa::x86::context::current_cpu_binding()
+            && let Some(slot) = SlotId::from_index(binding.cpu_slot as usize)
+        {
+            let source = carrick_x86_carrier::native_execution::source(slot);
+            native_execution::arm_slice(source.zone, slot);
+        }
+        Ok(restored)
     }
 
     fn setup_signal_frame(
@@ -474,6 +481,7 @@ pub(crate) struct X86SignalMachine<'a> {
     backend: carrick_el1_linux::x86_signal::LinuxX86Backend,
     address: carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
     task: &'a CurrentTask,
+    installed_frame: bool,
 }
 
 impl<'a> X86SignalMachine<'a> {
@@ -485,6 +493,7 @@ impl<'a> X86SignalMachine<'a> {
             backend: carrick_el1_linux::x86_signal::LinuxX86Backend,
             address,
             task,
+            installed_frame: false,
         }
     }
 }
@@ -500,6 +509,10 @@ impl carrick_el1_linux::signal_delivery::SignalMachine<carrick_sched_core::Parke
 
     fn user_sp(&self, frame: &NativeFrame) -> UserVa {
         UserVa::new(frame.rsp)
+    }
+
+    fn published_stack(&mut self, _sp: UserVa) {
+        self.installed_frame = true;
     }
 
     fn restart(
@@ -709,17 +722,17 @@ pub fn signal_user_return(
                 thread.slot.pending(),
             );
         }
-        if let Some(route) = deliver_signal_on_syscall_return(
-            task,
-            &mut process,
-            frame,
-            xsave,
-            &mut X86SignalMachine::new(address, task),
-        ) {
+        let mut machine = X86SignalMachine::new(address, task);
+        if let Some(route) =
+            deliver_signal_on_syscall_return(task, &mut process, frame, xsave, &mut machine)
+        {
             if route != carrick_el1_linux::signal_delivery::SignalReturnRoute::Suspended {
                 fatal_boot!(route);
             }
             suspended = true;
+        }
+        if !suspended && machine.installed_frame {
+            native_execution::arm_slice(source.zone, slot);
         }
         root_exit = process.take_root_exit();
     }
@@ -780,6 +793,7 @@ pub fn signal_irq_return(
         .or_else(|| source.zone.slot(slot).host_record())
         .unwrap_or_else(|| fatal_boot!());
     let mut suspended = false;
+    let installed_frame;
     let root_exit;
     {
         let _copy_gate = user_fault_gate::install();
@@ -803,18 +817,16 @@ pub fn signal_irq_return(
                 &mut service,
             )
             .unwrap_or_else(|_| fatal_boot!());
-        if let Some(route) = deliver_signal_on_syscall_return(
-            task,
-            &mut process,
-            &mut returned,
-            xsave,
-            &mut X86SignalMachine::new(runtime_address, task),
-        ) {
+        let mut machine = X86SignalMachine::new(runtime_address, task);
+        if let Some(route) =
+            deliver_signal_on_syscall_return(task, &mut process, &mut returned, xsave, &mut machine)
+        {
             if route != carrick_el1_linux::signal_delivery::SignalReturnRoute::Suspended {
                 fatal_boot!(route);
             }
             suspended = true;
         }
+        installed_frame = machine.installed_frame;
         root_exit = process.take_root_exit();
     }
     if let Some(status) = root_exit {
@@ -857,6 +869,8 @@ pub fn signal_irq_return(
                 fatal_boot!();
             }
             suspended = true;
+        } else if installed_frame {
+            native_execution::arm_slice(source.zone, slot);
         } else if source.zone.slot(slot).queued() != 0
             || source.zone.hardware_deadline(slot).is_some()
         {

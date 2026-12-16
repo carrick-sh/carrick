@@ -594,7 +594,10 @@ fn set_slot_timer(
 /// ([`crate::linux_personality::signal_irq_return`]); without this deadline
 /// a thread that never parks, such as a syscall poller, keeps the queued
 /// one off this CPU indefinitely (#2306).
-fn arm_slice(zone: &'static carrick_el1::memory::reservations::X86Cpl0Zone, slot: SlotId) {
+pub(crate) fn arm_slice(
+    zone: &'static carrick_el1::memory::reservations::X86Cpl0Zone,
+    slot: SlotId,
+) {
     program_slice(zone, slot, true);
 }
 

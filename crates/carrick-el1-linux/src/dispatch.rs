@@ -3151,7 +3151,14 @@ where
         service,
         site,
         |process| {
-            super::arm_signal::deliver_on_user_return_with_cpu(cpu, task, control, process, frame)
+            super::arm_signal::deliver_on_user_return_with_cpu(
+                cpu,
+                source.slot,
+                task,
+                control,
+                process,
+                frame,
+            )
         },
     )
     // The fatal names the refusal's kind, not only its site (#1958).
