@@ -1276,7 +1276,7 @@ fn soft_exec_adopt_op11_refused_by_stock_leaves_root_unbound_and_preparation_con
         },
         |_execution, _successor, _root, _asid, physical, _custody| Err(Box::new(physical)),
         |_adoption, _receipt| Ok(()),
-        |_adoption, _commit| {},
+        |_adoption, _commit| Ok(()),
         |unadopted| unadopted.release_in(&mut stage2_cell.borrow_mut()),
         |physical, _asid| {
             released_physical = true;
