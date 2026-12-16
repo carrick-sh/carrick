@@ -636,6 +636,20 @@ impl std::fmt::Debug for ContainerRootPublicationBarriers {
     }
 }
 
+/// Type-erased target for per-kernel carrier-zone demand notices so [`Kernel`]
+/// breaks the concrete `Kernel -> Scheduler -> Kernel` auto-trait `Send` cycle
+/// while still holding a weak pointer whose control block prevents address
+/// recycling until detach (#4142 review P0-2).
+trait ZoneDemandTarget: Send + Sync + std::fmt::Debug {
+    fn recompute_zone_demand(&self);
+}
+
+impl ZoneDemandTarget for super::scheduler::Scheduler {
+    fn recompute_zone_demand(&self) {
+        self.recompute_demand();
+    }
+}
+
 /// One backend-neutral Linux kernel instance.
 #[derive(Debug)]
 pub struct Kernel {
@@ -651,7 +665,7 @@ pub struct Kernel {
     /// this kernel. Per-kernel (not process-global), so concurrent CPL0
     /// carriers deliver `WORK_PORT` zone-demand notices only to their own
     /// scheduler (#4142 review P0-2).
-    zone_demand_scheduler: Mutex<Option<std::sync::Weak<super::scheduler::Scheduler>>>,
+    zone_demand_scheduler: Mutex<Option<std::sync::Weak<dyn ZoneDemandTarget>>>,
     domain: Arc<KernelDomain>,
     registry: Registry,
     ids: IdRegistry,
@@ -1724,7 +1738,7 @@ impl Kernel {
         let mut slot = self.zone_demand_scheduler.lock();
         if slot
             .as_ref()
-            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), std::ptr::from_ref(scheduler)))
+            .is_some_and(|weak| std::ptr::addr_eq(weak.as_ptr(), std::ptr::from_ref(scheduler)))
         {
             *slot = None;
         }
@@ -1740,7 +1754,7 @@ impl Kernel {
             .as_ref()
             .and_then(std::sync::Weak::upgrade);
         if let Some(scheduler) = target {
-            scheduler.recompute_demand();
+            scheduler.recompute_zone_demand();
         } else {
             crate::el1_zone::notify_zone_demand_changed();
         }
