@@ -983,16 +983,16 @@ pub trait GuestMemory {
         false
     }
 
-    /// Whether this backend materializes high-VA anonymous root reservations
-    /// (`[address, address + len)` at or above `LINUX_HIGH_VA_THRESHOLD` and
-    /// within the canonical 48-bit user half) lazily on first touch rather
-    /// than via an eager `MapHostAlias` snapshot (#3294, #4118).
+    /// Whether this backend materializes outside-layout anonymous root
+    /// reservations (`!in_arena && !in_heap`, at any canonical 48-bit user VA,
+    /// low or high) lazily on first touch through its alias arena rather than
+    /// via an eager `MapHostAlias` snapshot (#3294, #4118).
     ///
     /// Backends opting in must retire prior stage-1 leaves and stage-2 aliases
     /// in `unmap_range` / `discard_private_anonymous`, leave unbacked gaps
     /// unmapped in `protect_owner_reserved_range`, and materialize touched
     /// pages in `protect_range` and authenticated host reads/writes.
-    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
+    fn supports_lazy_external_anonymous_mmap(&self) -> bool {
         false
     }
 

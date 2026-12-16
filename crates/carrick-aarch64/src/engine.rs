@@ -2867,25 +2867,38 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
             .map_err(|error| MemoryError::HostMap(format!("HVPatch frame COW: {error}")))
     }
 
-    /// True when `[address, address + len)` is a page-aligned high-VA range
-    /// (>= `LINUX_HIGH_VA_THRESHOLD`, < 2^48) on a non-sparse, host-owned
-    /// stage-1 backend that materializes high-VA root reservations on first
-    /// touch through its alias arena (soft AArch64).
-    fn high_va_first_touch_capable(&self) -> bool {
-        self.vm.backs_high_va_first_touch()
+    /// True when this non-sparse, host-owned stage-1 backend materializes
+    /// outside-layout anonymous root reservations on first touch through its
+    /// alias arena (soft AArch64), regardless of whether the VA is above or
+    /// below `LINUX_HIGH_VA_THRESHOLD` (#4118).
+    fn external_first_touch_capable(&self) -> bool {
+        self.vm.backs_external_first_touch()
             && !self.vm.sparse_mmap_arena_enabled()
             && self.page_tables.live_descriptor_owner() != LiveDescriptorOwner::Guest
     }
 
-    fn first_touch_high_va(&self, address: u64, len: usize) -> bool {
+    /// Structural outside-layout first-touch predicate: any page-aligned
+    /// canonical 48-bit user range outside the pre-backed mmap arena and heap
+    /// on an owner-admitted `external_first_touch_capable()` backend (no
+    /// `is_high_va` address carve-out).
+    fn first_touch_external_va(&self, address: u64, len: usize) -> bool {
+        let Some(end) = address.checked_add(len as u64) else {
+            return false;
+        };
+        let mmap_start = carrick_mem::memory::LINUX_MMAP_BASE;
+        let mmap_end = mmap_start.saturating_add(carrick_mem::memory::mmap_arena_size());
+        let heap_start = carrick_mem::memory::LINUX_HEAP_BASE;
+        let heap_end = heap_start.saturating_add(carrick_mem::memory::LINUX_HEAP_SIZE);
+        let overlaps_arena = address < mmap_end && end > mmap_start;
+        let overlaps_heap = address < heap_end && end > heap_start;
         len > 0
-            && self.high_va_first_touch_capable()
+            && self.external_first_touch_capable()
+            && self.protections.owner().is_some()
             && address.is_multiple_of(4096)
             && len.is_multiple_of(4096)
-            && carrick_mem::memory::is_high_va(address)
-            && address
-                .checked_add(len as u64)
-                .is_some_and(|end| end <= (1u64 << 48))
+            && end <= (1u64 << 48)
+            && !overlaps_arena
+            && !overlaps_heap
     }
 
     /// Materialize private zeroed alias backing for every unbacked gap inside
@@ -2894,12 +2907,12 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// or a pre-installed `MapHostAlias`) are left untouched. If stage-1
     /// installation fails after `add_alias`, the stage-2 alias is immediately
     /// retired via `on_unmap` so no alias GPA is leaked.
-    fn ensure_high_va_first_touch_backing(
+    fn ensure_external_first_touch_backing(
         &mut self,
         address: u64,
         len: usize,
     ) -> Result<(), MemoryError> {
-        if !self.first_touch_high_va(address, len) {
+        if !self.first_touch_external_va(address, len) {
             return Ok(());
         }
         let end = address
@@ -2974,7 +2987,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         // sparse host backing here would create a second owner for them.
         if !owner_reserved && prot & (LINUX_PROT_READ | LINUX_PROT_WRITE | LINUX_PROT_EXEC) != 0 {
             self.ensure_sparse_mmap_backing(address, len)?;
-            self.ensure_high_va_first_touch_backing(address, len)?;
+            self.ensure_external_first_touch_backing(address, len)?;
         }
         let armed_cow = if prot & LINUX_PROT_WRITE != 0 {
             self.vm.armed_frame_cow_ranges(address, len)
@@ -3280,7 +3293,7 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
                 );
                 return Err(MemoryError::OutOfBounds { address, length });
             }
-            if self.first_touch_high_va(page, 4096)
+            if self.first_touch_external_va(page, 4096)
                 && live.is_none_or(host_buffer_leaf_has_no_live_output)
                 && let Some(authority) = self.vm.frame_cow_authority()
             {
@@ -4154,8 +4167,8 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             && self.vm.deferred_anonymous_state().is_some()
     }
 
-    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
-        self.high_va_first_touch_capable()
+    fn supports_lazy_external_anonymous_mmap(&self) -> bool {
+        self.external_first_touch_capable()
     }
 
     fn supports_lazy_private_file_mmap(&self) -> bool {
@@ -4638,7 +4651,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                 length: len,
             }));
         };
-        if self.first_touch_high_va(address, len) {
+        if self.first_touch_external_va(address, len) {
             self.retire_stage1_range(address, len, true)
                 .map_err(|error| RepointPrivateError::indeterminate(error.into_memory_error()))?;
             self.vm.on_unmap(address, len).map_err(|error| {
@@ -4719,7 +4732,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
             // Skipping the eager physical scrub keeps mmap service latency O(1).
             return Ok(());
         }
-        if sharing == MappingSharing::Private && self.first_touch_high_va(address, len) {
+        if sharing == MappingSharing::Private && self.first_touch_external_va(address, len) {
             self.retire_stage1_range(address, len, true)
                 .map_err(MappingRetirementError::into_memory_error)?;
             self.vm.on_unmap(address, len).map_err(|error| {
@@ -4953,7 +4966,7 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
                         .saturating_add(carrick_mem::memory::mmap_arena_size())
                 }))
                 || carrick_mem::memory::is_high_va(address)))
-            || self.first_touch_high_va(address, len)
+            || self.first_touch_external_va(address, len)
         {
             self.retire_stage1_range(address, len, true)?;
         } else {
