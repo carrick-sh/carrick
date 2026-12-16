@@ -8666,15 +8666,32 @@ fn host_loaded_scheduler_slot_consolidates_slice_clock_to_neutral_scheduler() {
     assert!(!zone.slot_host_loaded_on_scheduler(slot));
     assert!(zone.slice_end(slot, 100, 200).is_some());
 
-    // Host-loaded slot bound to scheduler: current=None, installed_space!=0,
-    // driver=Some, bound_cpu=Some.
+    // Host-loaded slot without an attached host fairness scheduler keeps EL1's
+    // ring slice clock (e.g. standalone EL1 fork tests without a host Scheduler).
     host_publish(&zone, slot, MM, Some(0), 0);
+    assert!(!zone.slot_host_loaded_on_scheduler(slot));
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+
+    // Once the host scheduler registers as fairness owner: current=None,
+    // installed_space!=0, driver=Some, bound_cpu=Some -> neutral scheduler owns
+    // fairness and EL1 suppresses its competing slice clock.
+    zone.set_host_fairness_owner(true);
     assert!(zone.slot_host_loaded_on_scheduler(slot));
     assert_eq!(
         zone.slice_end(slot, 100, 200),
         None,
         "host-loaded scheduler slot must not arm competing ring slice clock"
     );
+
+    // Owed host slice refresh bit stays independent of owe_resched/take_resched
+    // and host_fairness_owner.
+    zone.owe_host_slice_refresh(slot);
+    zone.owe_resched(slot);
+    assert!(zone.take_resched(slot));
+    assert!(zone.slot_host_fairness_owner(slot));
+    assert!(zone.take_host_slice_refresh(slot));
+    assert!(!zone.take_host_slice_refresh(slot));
+    assert!(zone.slot_host_fairness_owner(slot));
     let effects = WakeEffects {
         queued_own: true,
         ..Default::default()

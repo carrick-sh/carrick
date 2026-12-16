@@ -713,6 +713,11 @@ where
         let mut pending_exec_retirement = None;
         let mut pending_exec_cleanup = false;
         let mut first_guest_entry = true;
+        // Clear any unconsumed signal-transition slice refresh left by an
+        // earlier residency on this slot before entering the new thread.
+        if let Some((slot, zone)) = backend.zone_slot().zip(carrick_kernel::el1_zone::zone()) {
+            let _ = zone.take_host_slice_refresh(slot);
+        }
         let (exit, settlement_authority) = 'quantum: loop {
             // A remote mask change may land after the queue claim, including
             // during backend load. Do not enter that excluded residency even
@@ -902,7 +907,28 @@ where
             if !is_consumed && matches!(exit, ExecutorExit::ResumeEl1) {
                 continue 'quantum;
             }
+            // If EL1 just completed caught-signal delivery or `rt_sigreturn`
+            // (`refresh_started_slice`) on a host-fairness-owned slot and a
+            // pure-`FAIRNESS` kick bounced the return boundary before EL0
+            // retired an instruction, re-anchor the residency's fairness slice
+            // (bounded per residency) and re-enter EL0 (#4142).
+            if !is_consumed
+                && matches!(exit, ExecutorExit::Preempted)
+                && !carrick_hal::vcpu_run::current_shutdown_requested()
+                && backend
+                    .zone_slot()
+                    .zip(carrick_kernel::el1_zone::zone())
+                    .is_some_and(|(slot, zone)| zone.take_host_slice_refresh(slot))
+                && scheduler.refresh_fairness_slice_for_signal(&running, &kick.need_resched)
+            {
+                continue 'quantum;
+            }
             if !is_consumed && matches!(exit, ExecutorExit::Syscall) {
+                if let Some((slot, zone)) =
+                    backend.zone_slot().zip(carrick_kernel::el1_zone::zone())
+                {
+                    let _ = zone.take_host_slice_refresh(slot);
+                }
                 scheduler.note_syscall_boundary(&running);
                 receipts.record(
                     executor_id,

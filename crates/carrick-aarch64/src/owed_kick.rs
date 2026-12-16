@@ -994,10 +994,12 @@ mod tests {
         zone.slot(slot).set_timer_cval(1234);
         assert!(!take_slot_resched_sgi_with_host_work(zone, slot, false));
 
-        // #4141 (single slice owner): on a host-loaded slot bound to the
-        // neutral scheduler (`current == None`, `installed_space != 0`,
-        // `driver != None`, `bound_cpu != None`), suppress `GIC_RESCHED_INTID`
-        // (and consume any owed bit) so EL1 never runs a competing slice clock.
+        // #4141 (single slice owner): on a host-loaded slot bound to an
+        // attached neutral scheduler (`host_fairness_owner`, `current == None`,
+        // `installed_space != 0`, `driver != None`, `bound_cpu != None`),
+        // suppress `GIC_RESCHED_INTID` (and consume any owed bit) so EL1 never
+        // runs a competing slice clock. Without a host fairness owner attached,
+        // EL1 keeps its reschedule SGI.
         zone.slot(slot).set_timer_cval(0);
         zone.drive(slot, 7, &OwedPasses::new());
         zone.publish_slot(slot, 0x1000, Some(0), 0, &OwedPasses::new());
@@ -1005,6 +1007,9 @@ mod tests {
             zone.occupancy
                 .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, 0x1000)
         );
+        assert!(!zone.slot_host_loaded_on_scheduler(slot));
+        assert!(take_slot_resched_sgi_with_host_work(zone, slot, false));
+        zone.set_host_fairness_owner(true);
         assert!(zone.slot_host_loaded_on_scheduler(slot));
         zone.owe_resched(slot);
         assert!(

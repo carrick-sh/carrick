@@ -527,7 +527,8 @@ fn closing_producer_executor_sleep_and_reuse_preserve_delivery() {
             Claim::Queued { slot, .. } => {
                 assert!(
                     zone.slot(slot).state() != SlotState::IdleWfi
-                        || zone.slot(slot).resched_owed.load(Ordering::Acquire) != 0
+                        || zone.slot(slot).resched_owed.load(Ordering::Acquire) & RESCHED_OWED_BIT
+                            != 0
                         || kicks.load(Ordering::Acquire) == 1,
                     "queued behind WFI with neither owed nor delivered kick"
                 );

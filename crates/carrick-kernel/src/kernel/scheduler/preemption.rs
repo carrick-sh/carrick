@@ -139,6 +139,13 @@ impl ConsumedRunTime {
     }
 }
 
+/// Maximum number of signal-transition fairness slice refreshes per residency
+/// (1 for caught-signal frame delivery + 1 for `rt_sigreturn`). Bounding the
+/// refreshes guarantees forward progress after EL1 signal transitions slower
+/// than a host quantum without letting a guest starve siblings by spamming
+/// `rt_sigreturn` (#4142).
+pub const MAX_SIGNAL_SLICE_REFRESHES: u8 = 2;
+
 /// Active residency of a thread executing on a bound executor.
 #[derive(Clone, Debug)]
 pub struct BindingResidency {
@@ -151,6 +158,7 @@ pub struct BindingResidency {
     pub thread: ThreadKey,
     pub generation: ExecutionGeneration,
     pub ticket_claimed: bool,
+    pub signal_slice_refreshes: u8,
 }
 
 /// Immutable snapshot of an executor's residency for diagnostics.
@@ -297,6 +305,7 @@ impl PreemptionState {
             thread,
             generation,
             ticket_claimed: false,
+            signal_slice_refreshes: 0,
         };
         self.residencies.insert(binding.executor(), residency);
         (ticket, sequence)
@@ -354,6 +363,43 @@ impl PreemptionState {
         } else {
             false
         }
+    }
+
+    /// Re-anchor a residency's fairness slice when EL1 just completed caught
+    /// signal delivery or `rt_sigreturn` and a pure-`FAIRNESS` host kick
+    /// bounced the return boundary before EL0 retired an instruction (#4142).
+    ///
+    /// Refuses mismatched bindings, any non-`FAIRNESS` preemption reason
+    /// (`SIGNAL`, `CONTROL`, `QUIESCE`, `HOST_WAIT_RETURN`), or residencies
+    /// that already exhausted [`MAX_SIGNAL_SLICE_REFRESHES`], leaving state
+    /// untouched on refusal. Advances `ticket` so any in-flight request from
+    /// the expired slice is rejected as stale.
+    pub fn refresh_fairness_slice_for_signal(&mut self, binding: &ExecutorBinding) -> bool {
+        let executor = binding.executor();
+        let eligible = self.residencies.get(&executor).is_some_and(|r| {
+            r.binding == *binding
+                && r.reasons == PreemptionReasons::FAIRNESS
+                && r.signal_slice_refreshes < MAX_SIGNAL_SLICE_REFRESHES
+        });
+        if !eligible {
+            return false;
+        }
+        let next_ticket = self.next_ticket();
+        let now = self.clock.now();
+        let deadline = {
+            let residency = self
+                .residencies
+                .get_mut(&executor)
+                .expect("eligibility checked residency presence");
+            residency.signal_slice_refreshes = residency.signal_slice_refreshes.saturating_add(1);
+            residency.ticket = next_ticket;
+            residency.start = now;
+            residency.reasons.remove(PreemptionReasons::FAIRNESS);
+            residency.ticket_claimed = false;
+            now + residency.budget.quantum()
+        };
+        self.schedule_deadline(executor, deadline, PreemptionReasons::FAIRNESS);
+        true
     }
 
     pub fn should_preempt(&self, binding: &ExecutorBinding, queue_len: usize) -> bool {
