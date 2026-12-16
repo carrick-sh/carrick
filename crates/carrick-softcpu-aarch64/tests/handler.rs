@@ -1701,14 +1701,22 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         .unwrap();
 
     // 1. Single write at `addr + 0x10000` between LDAXR and STLXR at `addr`.
+    let exec_word = |cpu: &mut CpuState,
+                     monitor: &mut ExclusiveMonitor,
+                     mem: &mut SharedStripeMem,
+                     word: u32| {
+        let instr = GuestInstruction::decode(cpu.pc, word);
+        execute(cpu, monitor, mem, &instr)
+    };
+    const LDAXR_X1_X0: u32 = 0xc85f_fc01;
+    const STLXR_W2_X1_X0: u32 = 0xc802_fc01;
+
     cpu.write_operand(
         OperandRegister::Gpr(Gpr::new(0).unwrap()),
         RegisterValue(addr),
     );
-    let ldaxr = GuestInstruction::decode(ProgramCounter(PC), 0xc85f_fc01); // ldaxr x1, [x0]
-    let stlxr = GuestInstruction::decode(ProgramCounter(PC + 4), 0xc802_fc01); // stlxr w2, x1, [x0]
     assert_eq!(
-        execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+        exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
         Outcome::Continue
     );
     assert_eq!(
@@ -1728,7 +1736,7 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         RegisterValue(updated),
     );
     assert_eq!(
-        execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+        exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
         Outcome::Continue
     );
     assert_eq!(
@@ -1753,11 +1761,11 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     );
 
     assert_eq!(
-        execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+        exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
         Outcome::Continue
     );
     assert_eq!(
-        execute(&mut cpu_alias, &mut monitor_alias, &mut mem, &ldaxr),
+        exec_word(&mut cpu_alias, &mut monitor_alias, &mut mem, LDAXR_X1_X0),
         Outcome::Continue
     );
     mem.write(VirtualAddress(alias_addr), &0x1111_2222u64.to_le_bytes())
@@ -1769,7 +1777,7 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         RegisterValue(0x3333_4444),
     );
     assert_eq!(
-        execute(&mut cpu_alias, &mut monitor_alias, &mut mem, &stlxr),
+        exec_word(&mut cpu_alias, &mut monitor_alias, &mut mem, STLXR_W2_X1_X0),
         Outcome::Continue
     );
     assert_eq!(
@@ -1786,7 +1794,7 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         RegisterValue(updated2),
     );
     assert_eq!(
-        execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+        exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
         Outcome::Continue
     );
     assert_eq!(
@@ -1828,7 +1836,7 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     let mut cur = updated2;
     for step in 0..500u64 {
         assert_eq!(
-            execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+            exec_word(&mut cpu, &mut monitor, &mut mem, LDAXR_X1_X0),
             Outcome::Continue
         );
         assert_eq!(
@@ -1842,7 +1850,7 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
             RegisterValue(next),
         );
         assert_eq!(
-            execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+            exec_word(&mut cpu, &mut monitor, &mut mem, STLXR_W2_X1_X0),
             Outcome::Continue
         );
         let status = cpu
@@ -1862,4 +1870,28 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
         "unrelated writer must have performed concurrent stripe writes"
     );
     assert_eq!(mem.get_u64(addr), updated2.wrapping_add(500));
+
+    // 4. Negative check: presenting a token minted for `addr` to `addr + 0x10000`
+    //    (same stripe, wrong granule) must be refused without running `f`, and
+    //    the original watch for `addr` must remain intact.
+    let token = granules.with_read_lock(addr, |t| t);
+    let mut wrong_granule_called = false;
+    let refused = granules
+        .try_exclusive_commit(alias_addr, token, || -> Result<(), ()> {
+            wrong_granule_called = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        refused.is_none(),
+        "token for addr must be refused at +0x10000"
+    );
+    assert!(
+        !wrong_granule_called,
+        "refused commit must not invoke commit closure"
+    );
+    let ok = granules
+        .try_exclusive_commit(addr, token, || -> Result<u64, ()> { Ok(42) })
+        .unwrap();
+    assert_eq!(ok, Some(42), "original watch for addr must still commit");
 }
