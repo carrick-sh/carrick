@@ -22426,7 +22426,7 @@ fn closed_gate_service_entry(retained_ipc: bool) {
                 }
             };
             let result = entry.begin_service(operation, None);
-            let result = entry.settle_service_exit(result);
+            let result = entry.drain_and_settle_service_exit(result);
             crate::dispatch::native_service_completion(result, entry.native_service_phase())
                 .unwrap_or_else(|reason| panic!("service-exit fatal: {:?}", reason.fatal_reason()))
         },

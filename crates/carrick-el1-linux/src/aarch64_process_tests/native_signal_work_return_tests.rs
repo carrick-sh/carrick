@@ -395,7 +395,7 @@ fn resident_signal_work_return(
             );
         }
         let result = entry.begin_service(operation, None);
-        let result = entry.settle_service_exit(result);
+        let result = entry.drain_and_settle_service_exit(result);
         let result =
             crate::dispatch::native_service_completion(result, entry.native_service_phase())
                 .unwrap();

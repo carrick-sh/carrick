@@ -901,7 +901,7 @@ fn two_native_children_pipe_eof_wake(away: bool, signal: Option<SignalCase>) {
                     .unwrap();
                 let result = entry.begin_service(operation, None);
                 let phase = entry.native_service_phase();
-                let settled = entry.settle_service_exit(result);
+                let settled = entry.drain_and_settle_service_exit(result);
                 let parked = crate::dispatch::native_service_completion(settled, phase)
                     .unwrap_or_else(|fatal| {
                         panic!("the IRQ's CarrierWork service became {fatal:?}")
@@ -1550,7 +1550,7 @@ fn serial_host_irq_carrier_work_before_a_retried_pipe_read_returns_its_byte_once
         .unwrap();
     let result = entry.begin_service(operation, None);
     let phase = entry.native_service_phase();
-    let settled = entry.settle_service_exit(result);
+    let settled = entry.drain_and_settle_service_exit(result);
     let parked = crate::dispatch::native_service_completion(settled, phase)
         .unwrap_or_else(|fatal| panic!("the IRQ's CarrierWork bridge became {fatal:?}"));
     assert!(matches!(

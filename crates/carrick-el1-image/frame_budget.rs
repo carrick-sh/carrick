@@ -564,6 +564,25 @@ impl Frames {
                     + self.maximum("::release_service_claim::")
                     + allocation,
             ),
+            // An inline-completed native service drains `copyout_ready` only
+            // after `begin_*_service` has returned; charge the outer service
+            // exit entry plus the copyout write chain, never nested under
+            // `begin_service_inner` (#4164).
+            (
+                "native service inline copyout",
+                entry
+                    + self.required("::dispatch::arm_native_service_exit::")?
+                    + self.process_entry()?
+                    + self.maximum("::arm_native_service_exit::_$u7b$$u7b$closure")
+                    + self.maximum("::dispatch::begin_native_service::")
+                    + self.sum(&[
+                        "::drain_copyout::",
+                        "::finish_copyout::",
+                        "::copy_owner_frame::",
+                        "::copy_owned_bytes::",
+                    ])
+                    + write,
+            ),
             // Refusal folding runs after service preparation has returned.
             // It can yield or retire an adapter, but never nests a backing
             // reply under its own frame. Charge the new cold handoff path.
