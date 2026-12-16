@@ -617,10 +617,8 @@ enum ServicePayload<'a> {
     /// at its syscall-return checkpoint, never as a retried call (#3004).
     SignalFrame,
     EntropyPreparation(EntropyPreparation),
-    #[cfg_attr(
-        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    // Constructed only from ARM EL1 `begin_exec_stage_fault_service` and tests.
+    #[allow(dead_code)]
     StagePrefix(RefusedStagePrefix<'a>),
     Copyout(OwnedCopyout<'a>),
     /// A retained IPC operation's service, with the reply its copy reserved
@@ -1651,10 +1649,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Intake may capture backing, but never waits for another guest. The
     /// owning request is visible to terminal close before its physical intake.
     #[inline(never)]
-    #[cfg_attr(
-        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    // Called from ARM EL1 `dispatch::begin_native_service` and unit tests.
+    #[allow(dead_code)]
     pub(crate) fn begin_service(
         &mut self,
         operation: ServiceOperation,
@@ -2048,10 +2044,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Supply user memory a staged call needs, then retry its exact SVC. A
     /// refused supply is EFAULT, unless the stage gathered a write `prefix`
     /// first: that prefix is then written and its count returned.
-    #[cfg_attr(
-        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    // Called from ARM EL1 `dispatch::begin_native_service` and unit tests.
+    #[allow(dead_code)]
     pub(crate) fn begin_exec_stage_fault_service(
         &mut self,
         fault: carrick_guest_arch::FaultInfo,
@@ -2848,10 +2842,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     }
     /// Park the exact ring operation on the producer observed before its
     /// failed admission. No physical service notice is published.
-    #[cfg_attr(
-        not(any(test, all(target_os = "none", target_arch = "aarch64"))),
-        allow(dead_code)
-    )]
+    // Called from ARM EL1 `dispatch::begin_native_service` and unit tests.
+    #[allow(dead_code)]
     pub(crate) fn begin_owner_service_wait(
         &mut self,
         operation: ServiceOperation,
