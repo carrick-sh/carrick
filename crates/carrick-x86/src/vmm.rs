@@ -29,11 +29,14 @@ use crate::bringup_fns::{self, BringupLayout, X86VcpuSnapshot};
 pub use carrick_hal::ForkRamStrategy;
 
 /// An x86 system register a carrier CPU backend reads or writes outside the
-/// task image: a model-specific register by index, or the live FS base.
+/// task image: a model-specific register by index, live FS/GS base, or CS
+/// selector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum X86SysReg {
     Msr(u32),
     FsBase,
+    Cs,
+    GsBase,
 }
 
 /// The shared x86 register view the engine reads/writes through the backend. The

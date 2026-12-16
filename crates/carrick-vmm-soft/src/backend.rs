@@ -362,6 +362,8 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         match reg {
             X86SysReg::Msr(msr) => self.read_msr(msr),
             X86SysReg::FsBase => Ok(self.runner.machine().context().fs_base()),
+            X86SysReg::Cs => Ok(u64::from(self.runner.machine().context().cs.selector)),
+            X86SysReg::GsBase => Ok(self.runner.machine().context().gs_base()),
         }
     }
 
@@ -369,6 +371,9 @@ impl carrick_hal::CarrierCpu for SoftCpuBackend {
         match reg {
             X86SysReg::Msr(msr) => self.vcpu().write_msr(MsrIndex::new(msr), value),
             X86SysReg::FsBase => self.vcpu().set_fs_base(value),
+            X86SysReg::Cs | X86SysReg::GsBase => Err(TrapError::Hypervisor(format!(
+                "soft x86 carrier refused write to read-only sysreg {reg:?}"
+            ))),
         }
     }
 }

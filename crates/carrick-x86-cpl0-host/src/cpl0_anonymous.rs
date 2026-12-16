@@ -487,7 +487,7 @@ impl<'a, M: CarrierMemoryIo> HostCowWake<'a, M> {
 /// The x86 ISA mechanic of a host reschedule: an APIC MSI carrying the
 /// reschedule vector to `slot`'s published APIC destination. A halted CPU
 /// wakes; a stopped one takes it when it next enters the guest.
-fn signal_resched<M: CarrierMemoryIo>(
+pub(crate) fn signal_resched<M: CarrierMemoryIo>(
     routes: &PublishedApicIds,
     vm: &M,
     slot: SlotId,

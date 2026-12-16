@@ -123,6 +123,21 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
         match reg {
             X86SysReg::Msr(msr) => self.vcpu.read_msr(msr),
             X86SysReg::FsBase => self.get_fs_base(),
+            X86SysReg::Cs => Ok(u64::from(
+                self.vcpu
+                    .fd()
+                    .get_sregs()
+                    .map_err(|e| TrapError::Hypervisor(e.to_string()))?
+                    .cs
+                    .selector,
+            )),
+            X86SysReg::GsBase => Ok(self
+                .vcpu
+                .fd()
+                .get_sregs()
+                .map_err(|e| TrapError::Hypervisor(e.to_string()))?
+                .gs
+                .base),
         }
     }
 
@@ -130,6 +145,9 @@ impl carrick_hal::CarrierCpu for KvmCpuBackend {
         match reg {
             X86SysReg::Msr(msr) => self.write_msr(msr, value),
             X86SysReg::FsBase => self.set_fs_base(value),
+            X86SysReg::Cs | X86SysReg::GsBase => Err(TrapError::Hypervisor(format!(
+                "KVM carrier refused write to read-only sysreg {reg:?}"
+            ))),
         }
     }
 }

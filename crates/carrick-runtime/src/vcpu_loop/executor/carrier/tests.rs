@@ -279,8 +279,11 @@ impl CarrierSeat for ProbeSeat {
     fn physical_slot(&self) -> Option<CpuId> {
         None
     }
-    fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
-        Ok(true)
+    fn leader_save_point(
+        &self,
+        _: ProbeTask,
+    ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+        Ok(carrick_hal::carrier::stop::LeaderSavePoint::Saveable)
     }
     fn prepare_entry(&mut self) -> Result<(), TrapError> {
         Ok(())
@@ -1913,8 +1916,11 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
         fn physical_slot(&self) -> Option<CpuId> {
             Some(CpuId::new(0))
         }
-        fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
-            Ok(true)
+        fn leader_save_point(
+            &self,
+            _: ProbeTask,
+        ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+            Ok(carrick_hal::carrier::stop::LeaderSavePoint::Saveable)
         }
         fn prepare_entry(&mut self) -> Result<(), TrapError> {
             Ok(())
@@ -2358,8 +2364,11 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
             fn physical_slot(&self) -> Option<CpuId> {
                 Some(CpuId::new(0))
             }
-            fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
-                Ok(true)
+            fn leader_save_point(
+                &self,
+                _: ProbeTask,
+            ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+                Ok(carrick_hal::carrier::stop::LeaderSavePoint::Saveable)
             }
             fn prepare_entry(&mut self) -> Result<(), TrapError> {
                 Ok(())
@@ -2829,8 +2838,11 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
             fn physical_slot(&self) -> Option<CpuId> {
                 Some(CpuId::new(0))
             }
-            fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
-                Ok(true)
+            fn leader_save_point(
+                &self,
+                _: ProbeTask,
+            ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+                Ok(carrick_hal::carrier::stop::LeaderSavePoint::Saveable)
             }
             fn prepare_entry(&mut self) -> Result<(), TrapError> {
                 Ok(())

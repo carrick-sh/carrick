@@ -162,9 +162,24 @@ pub(crate) trait CarrierSeat: Send + Sized + 'static {
 
     fn physical_slot(&self) -> Option<CpuId>;
 
-    /// Whether saving now captures the lease leader's own reloadable image.
-    /// A seat that runs only its leader answers `true`.
-    fn can_save_loaded_leader(&self, task: Self::TaskId) -> Result<bool, TrapError>;
+    /// Whether saving now captures the lease leader's own reloadable image, or
+    /// why the stop is a non-saveable transient window (#2991).
+    fn leader_save_point(
+        &self,
+        task: Self::TaskId,
+    ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError>;
+
+    /// Arm a deferred reschedule kick before re-entering the guest from a
+    /// transient non-saveable window (`FaultStack`, `IstStack`,
+    /// `SyscallPrologue`, `SuspendedRingOperation`), so the guest surfaces
+    /// immediately once it reaches a save point (#2991).
+    fn enrol_deferred_reschedule_kick(
+        &mut self,
+        _task: Self::TaskId,
+        _reason: carrick_hal::carrier::stop::TransientSaveReason,
+    ) -> Result<(), TrapError> {
+        Ok(())
+    }
 
     /// Publish seat state the guest reads at its next entry.
     fn prepare_entry(&mut self) -> Result<(), TrapError>;
@@ -714,17 +729,6 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> PersistentExecutorFactory
     }
 }
 
-/// A reschedule check's verdict at one loaded boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reschedule {
-    /// Save the lease and give the executor back.
-    Preempt,
-    /// Keep running the guest: nothing is asked of this boundary, or the
-    /// reschedule stays owed (`need_resched` set) to the next boundary where
-    /// the lease is the leader's to save.
-    Continue,
-}
-
 /// The exact running guest task that may request a stopped forward.
 /// The seat's physical slot alone carries no authority to choose a task.
 struct LoadedOwner<T> {
@@ -944,33 +948,34 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> Lane<S, B> {
     /// a reschedule stays owed to the next boundary (#2962).
     pub(super) fn loaded_syscall_boundary(&self) -> Result<ExecutorExit, TrapError> {
         let task = self.task()?;
-        if self.seat.can_save_loaded_leader(task)? {
+        if self.seat.leader_save_point(task)?.is_saveable() {
             Ok(ExecutorExit::Syscall)
         } else {
             Ok(ExecutorExit::ResumeEl1)
         }
     }
 
-    /// The one reschedule rule for the loaded lane (#2962). Shutdown always
-    /// preempts. A reschedule preempts wherever the save is the lease
-    /// leader's own reloadable image
-    /// ([`CarrierSeat::can_save_loaded_leader`]): the leader on its
-    /// root, in user space or inside the ring. On the maintenance root, a
-    /// forked child or a thread-group member it stays owed: `need_resched`
-    /// stays set and every later boundary (kick, crossing, entry) runs this
-    /// rule again.
-    fn reschedule(
+    /// The one neutral reschedule rule for every loaded carrier lane (#2962,
+    /// #2991). Shutdown always preempts. A reschedule preempts at a reloadable
+    /// save point (`LeaderSavePoint::Saveable`), defers and enrols a kick on
+    /// transient non-saveable windows (`FaultStack`, `IstStack`,
+    /// `SyscallPrologue`, `SuspendedRingOperation`), and leaves `need_resched`
+    /// owed on `OffLeaderContext`.
+    fn reschedule_decision(
         &self,
         task: S::TaskId,
         need_resched: &AtomicBool,
-    ) -> Result<Reschedule, TrapError> {
-        if carrick_hal::vcpu_run::current_shutdown_requested()
-            || (need_resched.load(Ordering::Acquire) && self.seat.can_save_loaded_leader(task)?)
-        {
-            Ok(Reschedule::Preempt)
+    ) -> Result<carrick_hal::carrier::stop::RescheduleDecision, TrapError> {
+        let shutdown = carrick_hal::vcpu_run::current_shutdown_requested();
+        let owed = need_resched.load(Ordering::Acquire);
+        let save_point = if shutdown || !owed {
+            carrick_hal::carrier::stop::LeaderSavePoint::Saveable
         } else {
-            Ok(Reschedule::Continue)
-        }
+            self.seat.leader_save_point(task)?
+        };
+        Ok(carrick_hal::carrier::stop::decide_loaded_reschedule(
+            shutdown, owed, save_point,
+        ))
     }
 
     /// Charge one loaded entry attempt and return the run's entry count.
@@ -1050,7 +1055,9 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
     ) -> Result<ExecutorExit, TrapError> {
         let Self { lane, service } = self;
         let task = lane.task()?;
-        if lane.reschedule(task, need_resched)? == Reschedule::Preempt {
+        if lane.reschedule_decision(task, need_resched)?
+            == carrick_hal::carrier::stop::RescheduleDecision::PreemptNow
+        {
             return Ok(ExecutorExit::Preempted);
         }
         let binding = lane
@@ -1123,13 +1130,15 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             lane.total_exits.fetch_sub(1, Ordering::AcqRel);
             return Ok(exit);
         }
-        match lane.reschedule(task, need_resched) {
-            Ok(Reschedule::Continue) => {}
-            decision => {
+        match lane.reschedule_decision(task, need_resched)? {
+            carrick_hal::carrier::stop::RescheduleDecision::PreemptNow => {
                 drop(armed);
-                decision?;
                 return Ok(ExecutorExit::Preempted);
             }
+            carrick_hal::carrier::stop::RescheduleDecision::DeferAndEnrol(reason) => {
+                lane.seat.enrol_deferred_reschedule_kick(task, reason)?;
+            }
+            carrick_hal::carrier::stop::RescheduleDecision::Continue => {}
         }
         // The host signal pump kicks this lane only once its kick is armed.
         // A host signal that arrived after this boundary's ingress publication
@@ -1167,9 +1176,14 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             // A kick preempts here or leaves its reschedule owed; re-entry
             // is not a syscall boundary, so the generic loop cannot preempt
             // around this rule.
-            LoadedStop::Kick => match lane.reschedule(task, need_resched)? {
-                Reschedule::Preempt => Ok(ExecutorExit::Preempted),
-                Reschedule::Continue => Ok(ExecutorExit::ResumeEl1),
+            LoadedStop::Kick => match lane.reschedule_decision(task, need_resched)? {
+                carrick_hal::carrier::stop::RescheduleDecision::PreemptNow => {
+                    Ok(ExecutorExit::Preempted)
+                }
+                carrick_hal::carrier::stop::RescheduleDecision::DeferAndEnrol(_)
+                | carrick_hal::carrier::stop::RescheduleDecision::Continue => {
+                    Ok(ExecutorExit::ResumeEl1)
+                }
             },
         }
     }

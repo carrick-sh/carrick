@@ -361,10 +361,35 @@ impl<X: PoolExecutor> CarrierSeat for SoftA64Seat<X> {
     }
 
     /// The soft seat runs only its loaded task. Its image is reloadable
-    /// unless the vCPU is in EL1's idle frame or mid-operation in EL1.
-    fn can_save_loaded_leader(&self, task: SoftA64Task) -> Result<bool, TrapError> {
+    /// unless the vCPU is in EL1's idle frame (`OffLeaderContext`) or
+    /// mid-operation in EL1 (`SuspendedRingOperation`, #2991).
+    fn leader_save_point(
+        &self,
+        task: SoftA64Task,
+    ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+        use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
         self.holding(task, "a leader save")?;
-        Ok(!self.idle_parked && !self.engine()?.el1_operation_suspended())
+        if self.idle_parked {
+            Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::OffLeaderContext,
+            ))
+        } else if self.engine()?.el1_operation_suspended() {
+            Ok(LeaderSavePoint::DeferredTransient(
+                TransientSaveReason::SuspendedRingOperation,
+            ))
+        } else {
+            Ok(LeaderSavePoint::Saveable)
+        }
+    }
+
+    fn enrol_deferred_reschedule_kick(
+        &mut self,
+        task: SoftA64Task,
+        _reason: carrick_hal::carrier::stop::TransientSaveReason,
+    ) -> Result<(), TrapError> {
+        self.holding(task, "a deferred reschedule kick")?;
+        carrick_el1_abi::mark_pending_host_kick(SOFT_A64_SEAT_SLOT);
+        Ok(())
     }
 
     fn prepare_entry(&mut self) -> Result<(), TrapError> {
