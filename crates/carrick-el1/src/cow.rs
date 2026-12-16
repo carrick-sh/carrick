@@ -1357,7 +1357,7 @@ mod x86_cow_tests {
                 drains: Cell::new(0),
             }
         }
-        fn map(&self, va: u64, output: u64, flags: u64) {
+        fn map_leaf(&self, va: u64, output: u64, flags: u64) -> u64 {
             let mut table = ROOT;
             for shift in [39, 30, 21] {
                 let pa = table + ((va >> shift) & 511) * 8;
@@ -1374,9 +1374,12 @@ mod x86_cow_tests {
                     }
                 };
             }
-            self.image
-                .borrow_mut()
-                .insert(table + ((va >> 12) & 511) * 8, output | flags);
+            let leaf_pa = table + ((va >> 12) & 511) * 8;
+            self.image.borrow_mut().insert(leaf_pa, output | flags);
+            leaf_pa
+        }
+        fn map(&self, va: u64, output: u64, flags: u64) {
+            let _ = self.map_leaf(va, output, flags);
         }
     }
     impl LiveDescriptorWords for Words {
@@ -1788,6 +1791,12 @@ mod x86_cow_tests {
     /// valid sibling COW write into `GuestCowOutcome::Declined(CowDecline::Refused)`
     /// (`FaultVerdict::CowRefused` -> `BrokenReason::FaultSupplyCowRefused` ->
     /// port `0xcc`).
+    ///
+    /// Synchronization holds the live copy window continuously until the COW
+    /// thread itself either passively records real contention on
+    /// `X86_COPY_WINDOW_LOCK` (fixed path) or reads the live non-zero
+    /// `COPY_PT0_PA` (unlocked removal mutant), eliminating any yield-count
+    /// ordering gap under arbitrary host scheduling delays.
     #[test]
     fn x86_cow_resolve_serializes_plan_with_concurrent_exec_copy_window() {
         use carrick_core::mm::cow::{
@@ -1804,7 +1813,7 @@ mod x86_cow_tests {
         };
         use core::num::NonZeroU64;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Mutex, mpsc};
+        use std::sync::{Arc, Mutex, mpsc};
 
         const MM_KEY: u64 = 77;
         const STACK_VA: u64 = 0x4001_f000;
@@ -1908,8 +1917,12 @@ mod x86_cow_tests {
             let (window_live_tx, window_live_rx) = mpsc::channel::<()>();
             let (plan_entered_tx, plan_entered_rx) = mpsc::channel::<()>();
             *words.plan_entered.lock().unwrap() = Some(plan_entered_tx);
+            let plan_lock_contended = Arc::new(AtomicUsize::new(0));
+            let cow_finished = Arc::new(AtomicBool::new(false));
 
             let words_ref = &words;
+            let contended_holder = Arc::clone(&plan_lock_contended);
+            let finished_holder = Arc::clone(&cow_finished);
             let (cow_outcome, copies) = std::thread::scope(|scope| {
                 let exec_holder = scope.spawn(move || {
                     let result = super::with_x86_copy_window_lock(|| {
@@ -1921,17 +1934,24 @@ mod x86_cow_tests {
                             |_, _| {
                                 window_live_tx.send(()).unwrap();
                                 // Wait until the sibling COW fault has reached
-                                // `plan_descriptor_txn`, then yield while the
-                                // copy-window PTEs are live so an unlocked
-                                // `validate_cow_copy_window` deterministically
-                                // observes `COPY_PT0_PA != 0`.
+                                // `plan_descriptor_txn`, then keep the live
+                                // copy-window PTEs mapped until the COW thread
+                                // either passively records real contention on
+                                // `X86_COPY_WINDOW_LOCK` or reads live
+                                // `COPY_PT0_PA != 0`.
                                 plan_entered_rx
                                     .recv_timeout(std::time::Duration::from_secs(5))
                                     .unwrap();
-                                for _ in 0..64 {
-                                    if words_ref.pt0_observed_nonzero.load(Ordering::Acquire) {
-                                        break;
-                                    }
+                                let deadline =
+                                    std::time::Instant::now() + std::time::Duration::from_secs(5);
+                                while contended_holder.load(Ordering::Acquire) == 0
+                                    && !words_ref.pt0_observed_nonzero.load(Ordering::Acquire)
+                                    && !finished_holder.load(Ordering::Acquire)
+                                {
+                                    assert!(
+                                        std::time::Instant::now() < deadline,
+                                        "round {round}: timed out waiting for COW planner to contend on X86_COPY_WINDOW_LOCK or observe live COPY_PT0_PA"
+                                    );
                                     std::thread::yield_now();
                                 }
                             },
@@ -1952,6 +1972,8 @@ mod x86_cow_tests {
                     copy_window: CowCopyWindow::target(&words, SubstrateGpa(ROOT)),
                     publish_executable: None,
                 };
+                let _observer = super::X86_COPY_WINDOW_LOCK
+                    .observe_contention(Arc::clone(&plan_lock_contended));
                 let outcome = resolve_guest_cow(
                     &venue,
                     MM_KEY,
@@ -1965,6 +1987,7 @@ mod x86_cow_tests {
                     },
                     || {},
                 );
+                cow_finished.store(true, Ordering::Release);
                 exec_holder.join().unwrap();
                 (outcome, copies)
             });
@@ -1972,6 +1995,10 @@ mod x86_cow_tests {
             assert!(
                 matches!(cow_outcome, Ok(GuestCowOutcome::Resolved(_))),
                 "round {round}: concurrent exec copy-window must serialize with COW plan, not decline: {cow_outcome:?}"
+            );
+            assert!(
+                plan_lock_contended.load(Ordering::Acquire) >= 1,
+                "round {round}: plan_cow_repoint must actually contend on X86_COPY_WINDOW_LOCK while exec_build holds the copy window"
             );
             assert!(
                 !words.pt0_observed_nonzero.load(Ordering::Acquire),
@@ -1988,8 +2015,9 @@ mod x86_cow_tests {
     }
 
     /// Negative witness: with `X86_COPY_WINDOW_LOCK` unheld, a genuinely stuck
-    /// non-zero copy-window PTE must still cause `resolve_guest_cow` to refuse
-    /// without copying or modifying the guest leaf, and abandon its grant.
+    /// non-zero copy-window PTE must still cause `plan_cow_repoint` and
+    /// `resolve_guest_cow` to refuse without copying or modifying the guest
+    /// leaf or any descriptor table word, and abandon the claimed grant.
     #[test]
     fn x86_cow_resolve_refuses_stuck_copy_window_when_lock_unheld() {
         use carrick_core::mm::cow::{
@@ -2000,7 +2028,8 @@ mod x86_cow_tests {
         use carrick_mmu_core::aarch64::SubstrateGpa;
         use carrick_mmu_core::x86::copy_window::provision_cow_copy_window;
         use carrick_mmu_core::x86::descriptor_txn::{
-            Access, BackingIdentity, COW, FaultClass, MAY_WRITE, NX, PRIVATE, USER, translate_leaf,
+            Access, BackingIdentity, COW, FaultClass, MAY_WRITE, NX, PRIVATE, USER, translate,
+            translate_leaf,
         };
         use core::num::NonZeroU64;
 
@@ -2009,8 +2038,9 @@ mod x86_cow_tests {
         const STACK_FAR: u64 = 0x4001_fff8;
         const COPY_PT0_PA: u64 = ROOT + 0x22_000;
 
+        let expected_leaf = SOURCE | PRESENT | USER | NX | COW | PRIVATE | MAY_WRITE;
         let words = Words::new();
-        words.map(
+        let cow_leaf_pa = words.map_leaf(
             STACK_VA,
             SOURCE,
             PRESENT | USER | NX | COW | PRIVATE | MAY_WRITE,
@@ -2027,6 +2057,10 @@ mod x86_cow_tests {
             .image
             .borrow_mut()
             .insert(COPY_PT0_PA, (SOURCE + 0x2000) | PRESENT | NX);
+
+        let leaf_before = words.load(cow_leaf_pa).unwrap();
+        assert_eq!(leaf_before, expected_leaf);
+        let image_before = words.image.borrow().clone();
 
         let id = NonZeroU64::new(9).unwrap();
         let backing = BackingIdentity {
@@ -2052,6 +2086,17 @@ mod x86_cow_tests {
             ),
             "plan_cow_repoint must still refuse a stuck non-idle copy-window PTE when lock is unheld"
         );
+        assert_eq!(
+            words.load(cow_leaf_pa).unwrap(),
+            leaf_before,
+            "refused plan_cow_repoint must leave exact raw guest leaf descriptor bits unchanged"
+        );
+        assert_eq!(
+            *words.image.borrow(),
+            image_before,
+            "refused plan_cow_repoint must leave the entire descriptor table image unchanged"
+        );
+
         let pool = CowGrantPool::new();
         pool.publish(MM_KEY, DESTINATION, backing).unwrap();
         let residency = Box::new(FrameGrantResidencyTable::new());
@@ -2068,10 +2113,25 @@ mod x86_cow_tests {
         assert_eq!(outcome, Ok(GuestCowOutcome::Declined(CowDecline::Refused)));
         assert_eq!(copies, 0);
         assert_eq!(
+            words.load(cow_leaf_pa).unwrap(),
+            leaf_before,
+            "refused resolve_guest_cow must leave exact raw guest leaf descriptor bits unchanged"
+        );
+        assert_eq!(
+            *words.image.borrow(),
+            image_before,
+            "refused resolve_guest_cow must leave the entire descriptor table image unchanged"
+        );
+        assert_eq!(
+            translate(&words, root, UserVa::new(STACK_FAR), Access::Read, true),
+            Ok(FrameGpa::new(SOURCE + 0xff8)),
+            "refused plan must preserve the exact SOURCE backing frame on read"
+        );
+        assert_eq!(
             translate_leaf(&words, root, UserVa::new(STACK_FAR), Access::Write, true)
                 .map(|leaf| leaf.output),
             Err(FaultClass::CowWrite),
-            "refused plan must leave the guest leaf COW-armed and unchanged"
+            "refused plan must leave the guest leaf COW-armed on write"
         );
         // The claimed grant must have been abandoned back to the pool.
         assert!(
