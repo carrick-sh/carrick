@@ -8087,49 +8087,121 @@ mod host_tests {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for ObjectQueue {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        lock,
-                        head,
-                        tail,
-                        generation,
-                        epoch,
-                        completion_mode,
-                        notification_waker,
-                        publishers,
-                    ],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ObjectQueue {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                lock: _,
+                head: _,
+                tail: _,
+                generation: _,
+                epoch: _,
+                completion_mode: _,
+                notification_waker: _,
+                publishers: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lock,
+            base_offset + ::core::mem::offset_of!(Self, lock) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.head,
+            base_offset + ::core::mem::offset_of!(Self, head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tail,
+            base_offset + ::core::mem::offset_of!(Self, tail) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.epoch,
+            base_offset + ::core::mem::offset_of!(Self, epoch) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.completion_mode,
+            base_offset + ::core::mem::offset_of!(Self, completion_mode) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.notification_waker,
+            base_offset + ::core::mem::offset_of!(Self, notification_waker) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.publishers,
+            base_offset + ::core::mem::offset_of!(Self, publishers) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ObjectRecord {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        queue,
-                        prev,
-                        next,
-                        expired,
-                        generation,
-                        operation,
-                        operation_generation,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ObjectRecord {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                queue: _,
+                prev: _,
+                next: _,
+                expired: _,
+                generation: _,
+                operation: _,
+                operation_generation: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.queue,
+            base_offset + ::core::mem::offset_of!(Self, queue) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.prev,
+            base_offset + ::core::mem::offset_of!(Self, prev) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next,
+            base_offset + ::core::mem::offset_of!(Self, next) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.expired,
+            base_offset + ::core::mem::offset_of!(Self, expired) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.operation,
+            base_offset + ::core::mem::offset_of!(Self, operation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.operation_generation,
+            base_offset + ::core::mem::offset_of!(Self, operation_generation) as u64,
+            sink,
+        );
     }
 }

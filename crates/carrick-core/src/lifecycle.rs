@@ -1972,32 +1972,63 @@ mod loom_models {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for MemberExitCustody {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(base_offset, sink, Self { atomic: [word] });
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MemberExitCustody {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { word: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.word,
+            base_offset + ::core::mem::offset_of!(Self, word) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for MemberControlAuthority {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(base_offset, sink, Self { atomic: [custody] });
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MemberControlAuthority {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { custody: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.custody,
+            base_offset + ::core::mem::offset_of!(Self, custody) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for MemberReleaseWaiter {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [data, finish],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MemberReleaseWaiter {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { data: _, finish: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.data,
+            base_offset + ::core::mem::offset_of!(Self, data) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.finish,
+            base_offset + ::core::mem::offset_of!(Self, finish) as u64,
+            sink,
+        );
     }
 }

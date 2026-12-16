@@ -59,13 +59,16 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ReservationNod
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                next_free: _,
+                data: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_free,
+            base_offset + ::core::mem::offset_of!(Self, next_free) as u64,
             sink,
-            Self {
-                atomic: [next_free],
-                non_atomic: [data],
-            }
         );
     }
 }

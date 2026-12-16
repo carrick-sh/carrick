@@ -1098,47 +1098,139 @@ mod layout_manifest {
 }
 
 #[cfg(not(target_os = "none"))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for CowGrantRecord {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        mm_key,
-                        physical_ipa,
-                        frame_id,
-                        mapping_id,
-                        owner_generation,
-                        inventory_revision,
-                        span_va,
-                        span_len,
-                        old_ipa,
-                        new_ipa,
-                        purpose,
-                        tables,
-                        tables_linked,
-                    ],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CowGrantRecord {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                mm_key: _,
+                physical_ipa: _,
+                frame_id: _,
+                mapping_id: _,
+                owner_generation: _,
+                inventory_revision: _,
+                span_va: _,
+                span_len: _,
+                old_ipa: _,
+                new_ipa: _,
+                purpose: _,
+                tables: _,
+                tables_linked: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mm_key,
+            base_offset + ::core::mem::offset_of!(Self, mm_key) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.physical_ipa,
+            base_offset + ::core::mem::offset_of!(Self, physical_ipa) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.frame_id,
+            base_offset + ::core::mem::offset_of!(Self, frame_id) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mapping_id,
+            base_offset + ::core::mem::offset_of!(Self, mapping_id) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.owner_generation,
+            base_offset + ::core::mem::offset_of!(Self, owner_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.inventory_revision,
+            base_offset + ::core::mem::offset_of!(Self, inventory_revision) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.span_va,
+            base_offset + ::core::mem::offset_of!(Self, span_va) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.span_len,
+            base_offset + ::core::mem::offset_of!(Self, span_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.old_ipa,
+            base_offset + ::core::mem::offset_of!(Self, old_ipa) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.new_ipa,
+            base_offset + ::core::mem::offset_of!(Self, new_ipa) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.purpose,
+            base_offset + ::core::mem::offset_of!(Self, purpose) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tables,
+            base_offset + ::core::mem::offset_of!(Self, tables) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tables_linked,
+            base_offset + ::core::mem::offset_of!(Self, tables_linked) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for CowGrantPool {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [used, resolved, declined, records],
-                }
-            );
-        }
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CowGrantPool {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                used: _,
+                resolved: _,
+                declined: _,
+                records: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.used,
+            base_offset + ::core::mem::offset_of!(Self, used) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.resolved,
+            base_offset + ::core::mem::offset_of!(Self, resolved) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.declined,
+            base_offset + ::core::mem::offset_of!(Self, declined) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.records,
+            base_offset + ::core::mem::offset_of!(Self, records) as u64,
+            sink,
+        );
     }
 }

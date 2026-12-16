@@ -1336,12 +1336,33 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalGrantSlo
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                window: _,
+                fault_generation: _,
+                descriptor: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
             sink,
-            Self {
-                atomic: [state, window, fault_generation, descriptor],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.window,
+            base_offset + ::core::mem::offset_of!(Self, window) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_generation,
+            base_offset + ::core::mem::offset_of!(Self, fault_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.descriptor,
+            base_offset + ::core::mem::offset_of!(Self, descriptor) as u64,
+            sink,
         );
     }
 }

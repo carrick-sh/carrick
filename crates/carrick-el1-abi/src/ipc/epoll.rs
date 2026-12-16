@@ -1854,50 +1854,139 @@ impl<'a> IpcObjectGuard<'a> {
 mod tests;
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
-    };
-
-    impl HostSharedAbiLayout for AtomicEpollUserData {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AtomicEpollUserData {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    impl HostSharedAbiLayout for IpcEpollItem {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        generation,
-                        live,
-                        next_free,
-                        epoll,
-                        member,
-                        file_key,
-                        data,
-                        set_word,
-                        events,
-                        fd,
-                        member_kind,
-                        flags,
-                        member_next,
-                        member_prev,
-                        interest_next,
-                        interest_prev,
-                        ready_next,
-                        reported_epoch,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcEpollItem {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                generation: _,
+                live: _,
+                next_free: _,
+                epoll: _,
+                member: _,
+                file_key: _,
+                data: _,
+                set_word: _,
+                events: _,
+                fd: _,
+                member_kind: _,
+                flags: _,
+                member_next: _,
+                member_prev: _,
+                interest_next: _,
+                interest_prev: _,
+                ready_next: _,
+                reported_epoch: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.live,
+            base_offset + ::core::mem::offset_of!(Self, live) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_free,
+            base_offset + ::core::mem::offset_of!(Self, next_free) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.epoll,
+            base_offset + ::core::mem::offset_of!(Self, epoll) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.member,
+            base_offset + ::core::mem::offset_of!(Self, member) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.file_key,
+            base_offset + ::core::mem::offset_of!(Self, file_key) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.data,
+            base_offset + ::core::mem::offset_of!(Self, data) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.set_word,
+            base_offset + ::core::mem::offset_of!(Self, set_word) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.events,
+            base_offset + ::core::mem::offset_of!(Self, events) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fd,
+            base_offset + ::core::mem::offset_of!(Self, fd) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.member_kind,
+            base_offset + ::core::mem::offset_of!(Self, member_kind) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.flags,
+            base_offset + ::core::mem::offset_of!(Self, flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.member_next,
+            base_offset + ::core::mem::offset_of!(Self, member_next) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.member_prev,
+            base_offset + ::core::mem::offset_of!(Self, member_prev) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.interest_next,
+            base_offset + ::core::mem::offset_of!(Self, interest_next) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.interest_prev,
+            base_offset + ::core::mem::offset_of!(Self, interest_prev) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ready_next,
+            base_offset + ::core::mem::offset_of!(Self, ready_next) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.reported_epoch,
+            base_offset + ::core::mem::offset_of!(Self, reported_epoch) as u64,
+            sink,
+        );
     }
 }

@@ -449,12 +449,33 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AffinityAuthor
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                mask: _,
+                metadata: _,
+                next_epoch: _,
+                active_epoch: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mask,
+            base_offset + ::core::mem::offset_of!(Self, mask) as u64,
             sink,
-            Self {
-                atomic: [mask, metadata, next_epoch, active_epoch],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.metadata,
+            base_offset + ::core::mem::offset_of!(Self, metadata) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_epoch,
+            base_offset + ::core::mem::offset_of!(Self, next_epoch) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.active_epoch,
+            base_offset + ::core::mem::offset_of!(Self, active_epoch) as u64,
+            sink,
         );
     }
 }

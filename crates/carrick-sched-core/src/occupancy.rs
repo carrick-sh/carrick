@@ -605,12 +605,27 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Occupancy {
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                running: _,
+                occupied: _,
+                host_allocated: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.running,
+            base_offset + ::core::mem::offset_of!(Self, running) as u64,
             sink,
-            Self {
-                atomic: [running, occupied, host_allocated],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.occupied,
+            base_offset + ::core::mem::offset_of!(Self, occupied) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_allocated,
+            base_offset + ::core::mem::offset_of!(Self, host_allocated) as u64,
+            sink,
         );
     }
 }
