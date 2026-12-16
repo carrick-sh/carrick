@@ -8675,8 +8675,10 @@ fn host_loaded_scheduler_slot_consolidates_slice_clock_to_neutral_scheduler() {
         None,
         "host-loaded scheduler slot must not arm competing ring slice clock"
     );
-    let mut effects = WakeEffects::default();
-    effects.queued_own = true;
+    let effects = WakeEffects {
+        queued_own: true,
+        ..Default::default()
+    };
     let mut mech = CountingMechanics {
         slice_armed: 0,
         host_work: 0,
