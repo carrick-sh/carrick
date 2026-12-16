@@ -1577,6 +1577,12 @@ impl SoftA64ExitService {
         let observed_epoch = context.kernel().reservation_epoch();
         match context.kernel().exit_thread(context, None) {
             Ok(_) => {
+                let slot = lane
+                    .seat()
+                    .engine()?
+                    .mailbox_slot()
+                    .unwrap_or(SOFT_A64_SEAT_SLOT);
+                let _ = carrick_kernel::el1_delegation::settle_el1_boundary(slot, context.kernel());
                 Self::clear_and_wake_child_tid(lane, binding, context)?;
                 lane.seat_mut()
                     .engine_mut()?
@@ -1585,6 +1591,12 @@ impl SoftA64ExitService {
                 Ok(ExecutorExit::Exited)
             }
             Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
+                let slot = lane
+                    .seat()
+                    .engine()?
+                    .mailbox_slot()
+                    .unwrap_or(SOFT_A64_SEAT_SLOT);
+                let _ = carrick_kernel::el1_delegation::settle_el1_boundary(slot, context.kernel());
                 lane.seat_mut()
                     .engine_mut()?
                     .discard_terminal_syscall_continuation()?;
@@ -2794,12 +2806,14 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             // the guest nothing: a pending default action ends the run
             // here, or the lane's reschedule rule decides.
             Ok(None) => {
+                self.settle_non_syscall_el1_boundary(lane)?;
                 return match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {
                     ExecutorExit::ResumeEl1 => Ok(LoadedStop::Kick),
                     exit => Ok(LoadedStop::Settled(exit)),
                 };
             }
             Err(fault @ TrapError::EL0Fault { .. }) => {
+                self.settle_non_syscall_el1_boundary(lane)?;
                 let exit = self.service_fault(lane, binding, fault)?;
                 return self
                     .before_next_entry(lane, binding, exit)
@@ -2918,6 +2932,7 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         if let Some(service) = stopped.service {
             if !switched {
                 let _ = stopped.next?;
+                self.settle_non_syscall_el1_boundary(lane)?;
             }
             if matches!(
                 service.request().operation,
@@ -2959,8 +2974,12 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         }
         match stopped.next {
             // EL1 left its idle loop for the host (a service record, or
-            // host work), or a kick: the pool probes the zone again.
-            Ok(None) => Ok(IdleStop::Idle),
+            // host work), or a kick: settle any stale EL1 boundary and let
+            // the pool probe the zone again.
+            Ok(None) => {
+                self.settle_non_syscall_el1_boundary(lane)?;
+                Ok(IdleStop::Idle)
+            }
             // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier
             // runs one root, which a host executor always loads; a native
             // owner's idle service is not served here.
@@ -2991,6 +3010,32 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
 }
 
 impl SoftA64ExitService {
+    /// Settle any EL1 `ServedBoundary` and pending host work on a non-syscall
+    /// stop (`Ok(None)` kick, `EL0Fault`, or idle stop), mirroring HVF
+    /// (`binding.rs` / `executor.rs`). Without this, an EL1 ring-served
+    /// syscall that exited via `pending_host_work` (`Exit::Kick`) leaves
+    /// `served_with_work = SERVED_WAKES_OWED` armed across the kick; the next
+    /// forwarded syscall (e.g. `getrandom(b.ptr, 256, 0)`) then misreads
+    /// `ServedBoundary::Completed` and returns `raw.args[0]` (`b.ptr`) as its
+    /// syscall result (#4164).
+    fn settle_non_syscall_el1_boundary<X: PoolExecutor>(
+        &self,
+        lane: &Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+    ) -> Result<(), TrapError> {
+        let engine = lane.seat().engine()?;
+        if engine.el1_operation_suspended() {
+            return Ok(());
+        }
+        let slot = engine.mailbox_slot().unwrap_or(SOFT_A64_SEAT_SLOT);
+        let dispatcher = self
+            .host
+            .dispatcher
+            .lock()
+            .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+        let _ = carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, &dispatcher);
+        Ok(())
+    }
+
     /// The run's terminal for the ring's root exit `status`, unchanged.
     fn root_terminal(
         &self,
@@ -4000,6 +4045,450 @@ mod terminal_owner_tests {
         assert!(
             metrics.executor_entries > 0,
             "the SIGKILL fixture must enter the shared executor"
+        );
+    }
+}
+
+/// #4164: hosted Linux arm64 production-entry witnesses proving that every
+/// non-syscall soft A64 exit (`Ok(None)` kick, `EL0Fault`, idle stop
+/// `Ok(None)`, and thread retirement) consumes any stale `ServedBoundary` on
+/// slot 0 via `settle_el1_boundary`, so the next forwarded syscall (such as
+/// Go's `getrandom(b.ptr, 256, 0)`) cannot read `ServedBoundary::Completed`
+/// and return `raw.args[0]` (`b.ptr`) as its byte count.
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+mod served_boundary_tests {
+    use std::sync::{Arc, Mutex};
+
+    use carrick_aarch64::Aarch64Vcpu;
+    use carrick_guest_mem::GuestMemory as _;
+    use carrick_hal::threaded::ThreadedEngine;
+    use carrick_hal::{CarrierCpu, Reg, ThreadId, TrapError};
+    use carrick_kernel::dispatch::SyscallDispatcher;
+    use carrick_kernel::kernel::objects::{ExecutionGeneration, ExecutorId, MigratableTaskState};
+    use carrick_mem::memory::AddressSpace;
+    use carrick_softcpu_aarch64_host::{
+        GUEST_PAGE_BYTES, SoftAarch64Vmm, SoftZoneExit, finalize_soft_root_image,
+    };
+
+    use super::super::forward::SharedForwardHost;
+    use super::super::{
+        CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
+    };
+    use super::{
+        GuestExitStatus, SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop,
+        SoftA64Seat, SoftA64SeatFactory, SoftA64Stop, SoftA64TaskBinding,
+    };
+    use crate::vcpu_loop::executor::{ExecutionLeaseAuthoritySlot, ExecutorSubmissionContext};
+
+    const CODE_VA: u64 = 0x0040_0000;
+    const A64_NOP: u32 = 0xd503_201f;
+    const GETRANDOM_CODE: [u32; 5] = [
+        0xd101_03e0, // sub x0, sp, #64 (mapped writable user stack VA)
+        0xd280_0401, // movz x1, #32
+        0xd280_0002, // movz x2, #0
+        0xd280_22c8, // movz x8, #278 (SYS_getrandom)
+        0xd400_0001, // svc #0
+    ];
+
+    fn program_elf(code: &[u32]) -> Vec<u8> {
+        let mut elf = vec![0u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let phdr = 64;
+        elf[phdr..phdr + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[phdr + 4..phdr + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[phdr + 8..phdr + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[phdr + 16..phdr + 24].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[phdr + 24..phdr + 32].copy_from_slice(&CODE_VA.to_le_bytes());
+        elf[phdr + 32..phdr + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[phdr + 40..phdr + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[phdr + 48..phdr + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        for at in (0x1000..0x2000).step_by(4) {
+            elf[at..at + 4].copy_from_slice(&A64_NOP.to_le_bytes());
+        }
+        for (index, word) in code.iter().enumerate() {
+            let at = 0x1000 + index * 4;
+            elf[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        elf
+    }
+
+    struct Harness {
+        lane: Lane<SoftA64Seat, SoftA64TaskBinding>,
+        binding: Arc<SoftA64TaskBinding>,
+        service: SoftA64ExitService,
+        scheduler: Arc<carrick_kernel::kernel::Scheduler>,
+        context: carrick_kernel::kernel::KernelContext,
+        generation: ExecutionGeneration,
+    }
+
+    fn slot_current_task(
+        region: &carrick_test_support::TestEl1Region,
+    ) -> &carrick_el1_abi::CurrentTask {
+        // SAFETY: `TestEl1Region` provides ABI alignment and owns the backing
+        // page for slot 0's `CurrentTask`.
+        unsafe {
+            &*(region
+                .as_ptr()
+                .add(
+                    carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                        + SOFT_A64_SEAT_SLOT * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+                )
+                .cast::<carrick_el1_abi::CurrentTask>())
+        }
+    }
+
+    fn with_harness(
+        test_name: &'static str,
+        synthetic_tid: i32,
+        body: impl FnOnce(&mut Harness, &carrick_test_support::TestEl1Region),
+    ) {
+        let signal_guard =
+            crate::vcpu_loop::signal_ingress_producer::HostSignalBridgeGuard::acquire(test_name);
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        // SAFETY: `TestEl1Region` is aligned and exclusively owned until `_published` drops.
+        unsafe {
+            let ptr = region
+                .as_mut_ptr()
+                .add(carrick_el1_abi::EL1_SIGNAL_INGRESS_OFFSET as usize)
+                .cast::<carrick_el1_abi::SharedSignalIngressQueue>();
+            carrick_el1_abi::SharedSignalIngressQueue::initialize_at(ptr);
+        }
+        let _published = signal_guard.lease().publish_el1_region(region.as_ptr());
+
+        let dispatcher = SyscallDispatcher::new();
+        let context = dispatcher
+            .capture_one_task_context()
+            .expect("capture root context");
+        let elf = program_elf(&GETRANDOM_CODE);
+        let space = AddressSpace::load_elf_bytes_with_reader(&elf, &|_| None)
+            .expect("load witness ELF")
+            .with_vdso_auxv(false)
+            .with_linux_initial_stack_execfn_page_size(
+                &[b"/seat".to_vec()],
+                &Vec::<Vec<u8>>::new(),
+                b"/seat",
+                GUEST_PAGE_BYTES,
+            )
+            .expect("initial stack");
+        let image = finalize_soft_root_image(space).expect("finalize soft root image");
+        let mut engine =
+            SoftAarch64Vmm::bring_up(&image, None, None).expect("bring up soft engine");
+        let mm = context.shared().mm().id();
+        engine.bind_task_snapshot_identity(mm.raw(), mm.raw());
+        let state = MigratableTaskState {
+            cpu: engine.snapshot_initial_task_state().expect("snapshot"),
+            mm,
+            asid_generation: mm.raw(),
+        };
+        context
+            .thread()
+            .publish_initial_task_state(state.clone())
+            .expect("publish task state");
+        let lease = context
+            .thread()
+            .claim_runnable(
+                ExecutorId::for_transitional_thread(ThreadId::synthetic_for_tests(synthetic_tid))
+                    .expect("executor id"),
+            )
+            .expect("claim runnable");
+        let generation = lease.generation();
+        let binding = Arc::new(
+            SoftA64TaskBinding::new(
+                &context,
+                &state,
+                Arc::new(carrick_thread::thread::FutexTable::new()),
+            )
+            .expect("bind task"),
+        );
+        let seat = SoftA64SeatFactory::new(engine)
+            .claim(SOFT_A64_SEAT_SLOT)
+            .expect("claim slot 0");
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+        let (completed, _completions) = std::sync::mpsc::channel();
+        let mut lane = Lane::<SoftA64Seat, SoftA64TaskBinding> {
+            seat,
+            idle_kick: <SoftA64Cpu>::for_current_thread_kick(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 16,
+            max_idle_exits: 16,
+            scheduler: Arc::clone(&scheduler),
+            binding: Some(Arc::clone(&binding)),
+            task: Some(binding.task()),
+            loaded_generation: Some(generation),
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        binding
+            .load_image(lane.seat_mut(), &lease, &state)
+            .expect("load task onto slot 0");
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let service =
+            <SoftA64ExitService as IsaExitService<SoftA64Seat, SoftA64TaskBinding>>::create(&(
+                SharedForwardHost::new(Arc::new(Mutex::new(dispatcher))),
+                capabilities,
+                Arc::default(),
+                None,
+            ));
+        let mut harness = Harness {
+            lane,
+            binding,
+            service,
+            scheduler,
+            context,
+            generation,
+        };
+        body(&mut harness, &region);
+    }
+
+    /// #4164: when a soft A64 loaded stop exits via `Ok(None)` (kick / pending
+    /// host work after an EL1 ring-served syscall), `service_loaded_stop` must
+    /// consume slot 0's `ServedBoundary::Completed` before returning
+    /// `LoadedStop::Kick`. Otherwise the very next forwarded `getrandom(buf, 32, 0)`
+    /// misreads the stale `Completed` flag and returns `buf` (`raw.args[0]`, a
+    /// guest heap/stack pointer like `0x140_0016_2100`) instead of `32` bytes.
+    #[test]
+    fn soft_a64_kick_exit_clears_stale_served_boundary_before_next_getrandom() {
+        with_harness(
+            "soft_a64_kick_exit_clears_stale_served_boundary_before_next_getrandom",
+            41640,
+            |h, region| {
+                let task = h.binding.task();
+                let kick = <SoftA64Cpu>::for_current_thread_kick();
+                let armed = h
+                    .lane
+                    .seat_mut()
+                    .arm_loaded_kick(task, &kick)
+                    .expect("arm loaded kick");
+                let stopped = h
+                    .lane
+                    .seat_mut()
+                    .run_loaded(task, &armed)
+                    .expect("run guest to getrandom");
+                let raw = stopped
+                    .next
+                    .expect("guest stopped cleanly")
+                    .expect("getrandom forwarded via HVC #2");
+                assert_eq!(
+                    raw.native_number.0,
+                    carrick_abi::syscall::nr::GETRANDOM.raw(),
+                    "guest must stop on getrandom"
+                );
+                let buf_va = raw.args[0];
+                assert_eq!(raw.args[1], 32);
+                assert!(
+                    buf_va > 0x1000,
+                    "stack buffer VA {buf_va:#x} must be distinct from the 32-byte count"
+                );
+                h.lane
+                    .seat_mut()
+                    .engine_mut()
+                    .expect("seat engine")
+                    .write_bytes(buf_va, &[0u8; 32])
+                    .expect("zero user getrandom buffer");
+
+                let reject =
+                    |_: Arc<carrick_kernel::kernel::Thread>,
+                     _: ExecutionGeneration|
+                     -> Result<(), TrapError> { unreachable!("no descendant") };
+                let mut submission = ExecutorSubmissionContext {
+                    scheduler: &h.scheduler,
+                    registration: None,
+                    publish_test_descendant: &reject,
+                    current: None,
+                    authority: ExecutionLeaseAuthoritySlot::new(None),
+                    exec_replacement: None,
+                };
+
+                // 1. Intervening EL1 ring-served syscall exits via Ok(None) kick with
+                //    `served_with_work = SERVED_WAKES_OWED` and `pending_host_work = 1`.
+                let ingress = h
+                    .service
+                    .publish_ingress(&mut h.lane, &h.binding, task, h.generation)
+                    .expect("publish ingress 1");
+                let current_task = slot_current_task(region);
+                current_task.linux.record_completed_with_work();
+                current_task.linux.mark_pending_host_work();
+
+                let kick_outcome = h
+                    .service
+                    .service_loaded_stop(
+                        &mut h.lane,
+                        &h.binding,
+                        task,
+                        h.generation,
+                        ingress,
+                        SoftA64Stop {
+                            next: Ok(None),
+                            exit: SoftZoneExit::Root,
+                            service: None,
+                        },
+                        0,
+                        &mut submission,
+                    )
+                    .expect("service Ok(None) kick stop");
+                assert!(
+                    matches!(kick_outcome, LoadedStop::Kick),
+                    "expected LoadedStop::Kick"
+                );
+
+                // 2. The very next forwarded `getrandom(buf_va, 32, 0)` runs.
+                let ingress = h
+                    .service
+                    .publish_ingress(&mut h.lane, &h.binding, task, h.generation)
+                    .expect("publish ingress 2");
+                let _ = h
+                    .service
+                    .service_loaded_stop(
+                        &mut h.lane,
+                        &h.binding,
+                        task,
+                        h.generation,
+                        ingress,
+                        SoftA64Stop {
+                            next: Ok(Some(raw)),
+                            exit: SoftZoneExit::Root,
+                            service: None,
+                        },
+                        0,
+                        &mut submission,
+                    )
+                    .expect("service getrandom stop");
+
+                let x0 = Aarch64Vcpu::get_reg(
+                    h.lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
+                    Reg::X(0),
+                )
+                .expect("read X0");
+                assert_eq!(
+                    x0, 32,
+                    "getrandom must return 32, not stale raw.args[0] ({buf_va:#x}) from uncleared ServedBoundary"
+                );
+                let filled = h
+                    .lane
+                    .seat_mut()
+                    .engine_mut()
+                    .expect("engine")
+                    .read_bytes(buf_va, 32)
+                    .expect("read filled entropy buffer");
+                assert_ne!(
+                    filled.as_slice(),
+                    &[0u8; 32],
+                    "getrandom must copy entropy bytes into user memory"
+                );
+            },
+        );
+    }
+
+    /// #4164: `service_idle_stop` (`Ok(None)`), `service_loaded_stop`
+    /// (`Err(TrapError::EL0Fault)`), and `settle_thread_exit` must each consume
+    /// any stale `ServedBoundary` on slot 0.
+    #[test]
+    fn soft_a64_idle_fault_and_thread_exit_clear_stale_served_boundary() {
+        with_harness(
+            "soft_a64_idle_fault_and_thread_exit_clear_stale_served_boundary",
+            41641,
+            |h, region| {
+                let task = h.binding.task();
+                let reject =
+                    |_: Arc<carrick_kernel::kernel::Thread>,
+                     _: ExecutionGeneration|
+                     -> Result<(), TrapError> { unreachable!("no descendant") };
+                let mut submission = ExecutorSubmissionContext {
+                    scheduler: &h.scheduler,
+                    registration: None,
+                    publish_test_descendant: &reject,
+                    current: None,
+                    authority: ExecutionLeaseAuthoritySlot::new(None),
+                    exec_replacement: None,
+                };
+
+                // 1. `service_idle_stop` on `Ok(None)`.
+                slot_current_task(region).linux.record_completed_with_work();
+                let idle = h
+                    .service
+                    .service_idle_stop(
+                        &mut h.lane,
+                        SoftA64IdleStop {
+                            next: Ok(None),
+                            service: None,
+                            switched_current: None,
+                        },
+                    )
+                    .expect("service idle Ok(None)");
+                assert!(matches!(idle, IdleStop::Idle));
+                assert_eq!(
+                    carrick_el1_abi::take_served_boundary(SOFT_A64_SEAT_SLOT),
+                    None,
+                    "service_idle_stop Ok(None) must clear stale ServedBoundary"
+                );
+
+                // 2. `service_loaded_stop` on `Err(TrapError::EL0Fault)`.
+                let ingress = h
+                    .service
+                    .publish_ingress(&mut h.lane, &h.binding, task, h.generation)
+                    .expect("publish ingress");
+                slot_current_task(region).linux.record_completed_with_work();
+                // Data abort from EL0 (EC = 0x24, translation fault level 3 = 0x07) at unmapped address 0.
+                let fault = TrapError::el0_fault(0x9200_0007, CODE_VA, 0, 0, 0, 0, 0, 0, false);
+                let _ = h
+                    .service
+                    .service_loaded_stop(
+                        &mut h.lane,
+                        &h.binding,
+                        task,
+                        h.generation,
+                        ingress,
+                        SoftA64Stop {
+                            next: Err(fault),
+                            exit: SoftZoneExit::Root,
+                            service: None,
+                        },
+                        0,
+                        &mut submission,
+                    )
+                    .expect("service EL0Fault stop");
+                assert_eq!(
+                    carrick_el1_abi::take_served_boundary(SOFT_A64_SEAT_SLOT),
+                    None,
+                    "service_loaded_stop EL0Fault must clear stale ServedBoundary"
+                );
+
+                // 3. `settle_thread_exit` on thread retirement.
+                slot_current_task(region).linux.record_completed_with_work();
+                let _ = SoftA64ExitService::settle_thread_exit(
+                    &mut h.lane,
+                    &h.binding,
+                    &h.context,
+                    GuestExitStatus::from_linux_code(0),
+                )
+                .expect("settle thread exit");
+                assert_eq!(
+                    carrick_el1_abi::take_served_boundary(SOFT_A64_SEAT_SLOT),
+                    None,
+                    "settle_thread_exit must clear stale ServedBoundary"
+                );
+            },
         );
     }
 }
