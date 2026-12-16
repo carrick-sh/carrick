@@ -1647,7 +1647,13 @@ impl<'a> MemView<'a> {
                     || (map_sharing == MmapSharing::Shared
                         && !map_flags.contains(LinuxMmapFlags::ANONYMOUS)));
             let owner_proposal = this.mem().lock().has_owner_proposal();
-            let lazy_fixed_external_owner = memory.supports_lazy_anonymous_mmap()
+            let lazy_high_va_anonymous = memory.supports_lazy_high_va_anonymous_mmap()
+                && crate::memory::is_high_va(address)
+                && address
+                    .checked_add(length)
+                    .is_some_and(|end| end <= (1u64 << 48));
+            let lazy_fixed_external_owner = (memory.supports_lazy_anonymous_mmap()
+                || lazy_high_va_anonymous)
                 && !owner_host_snapshot
                 && this.linux_page_size() == 4096
                 && !map_flags.intersects(LinuxMmapFlags::POPULATE | LinuxMmapFlags::LOCKED)
@@ -1726,7 +1732,7 @@ impl<'a> MemView<'a> {
             // an eager-backing heuristic (even a fresh low hint is below it).
             // Do not scrub a guest VA with no physical backing. Eager backends
             // still need the permission-independent scrub for PROT_NONE reuse.
-            let private_sparse_anonymous = sparse_anonymous_backing
+            let private_sparse_anonymous = (sparse_anonymous_backing || lazy_high_va_anonymous)
                 && map_flags.contains(LinuxMmapFlags::ANONYMOUS)
                 && map_sharing == MmapSharing::Private;
             let reuse_scrub_needed = !private_sparse_anonymous

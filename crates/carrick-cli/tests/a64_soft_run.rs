@@ -2492,3 +2492,29 @@ fn soft_run_closing_wakes_host_futex_leader_without_missing_continuation() {
         "Closing wake_control must produce zero carrier_error: {record}"
     );
 }
+
+/// #4118 Go arena high-VA MAP_FIXED + MADV_DONTNEED + ring-born sibling
+/// getrandom witness: Go's `sysReserveOS` (64 MiB PROT_NONE at 0x14000000000)
+/// followed by `sysMapOS` (4 MiB MAP_FIXED RW) and `sysUnusedOS`
+/// (`MADV_DONTNEED`) must keep the high-VA sub-range root-owned so a ring-born
+/// `CLONE_THREAD` sibling calling `getrandom(278)` or `mmap(MAP_FIXED)` on
+/// discarded/untouched pages resolves first-touch backing rather than failing
+/// with `-EFAULT` (`Refusal::ForeignMapping`) or `SeatUnserved(HostAlias)`.
+#[test]
+fn soft_run_sibling_high_va_go_arena_getrandom_succeeds() {
+    let record = assert_thread_fixture(
+        "a64_sibling_high_va_getrandom.c",
+        "sibling_high_va_getrandom",
+        b"G\n",
+        "ring-born sibling getrandom/mmap on high-VA Go arena failed with -EFAULT or carrier error",
+    );
+    assert!(
+        record["carrier_error"].is_null(),
+        "sibling high-VA Go arena witness must have zero carrier_error: {record}"
+    );
+    assert_eq!(
+        record["counted_enosys"].as_array().map(Vec::len),
+        Some(0),
+        "sibling high-VA Go arena witness must have zero counted ENOSYS: {record}"
+    );
+}

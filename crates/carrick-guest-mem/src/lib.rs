@@ -983,6 +983,19 @@ pub trait GuestMemory {
         false
     }
 
+    /// Whether this backend materializes high-VA anonymous root reservations
+    /// (`[address, address + len)` at or above `LINUX_HIGH_VA_THRESHOLD` and
+    /// within the canonical 48-bit user half) lazily on first touch rather
+    /// than via an eager `MapHostAlias` snapshot (#3294, #4118).
+    ///
+    /// Backends opting in must retire prior stage-1 leaves and stage-2 aliases
+    /// in `unmap_range` / `discard_private_anonymous`, leave unbacked gaps
+    /// unmapped in `protect_owner_reserved_range`, and materialize touched
+    /// pages in `protect_range` and authenticated host reads/writes.
+    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
+        false
+    }
+
     /// Whether an accepted private mapping of an immutable file can retain only
     /// its semantic file-view recipe until the first permitted access. Mmap
     /// itself publishes an invalid stage-1 reservation; the backend's MM-owned
