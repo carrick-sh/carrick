@@ -1141,7 +1141,7 @@ pub(crate) struct ThreadRuntimeState<E: ThreadedEngine> {
     /// Committed prefix of one suspended scalar owner-file read. The saved
     /// syscall still owns its single terminal return; redispatch uses only
     /// the remaining destination/count (and positioned source offset).
-    pub(super) owner_read_progress: u64,
+    pub(super) owner_read_progress: carrick_kernel::dispatch::OwnerReadProgress,
     pub(super) continuation_restart: Option<carrick_kernel::kernel::continuation::RestartDecision>,
     pub(super) native_restart_eligible: Option<bool>,
     /// Consecutive identical (FAR, ESR) COW faults "successfully" resolved.
@@ -1255,7 +1255,7 @@ where
             #[cfg(test)]
             committed_exec_context_for_test: None,
             syscall_completion: SyscallCompletionOwnership::Idle,
-            owner_read_progress: 0,
+            owner_read_progress: carrick_kernel::dispatch::OwnerReadProgress::new(),
             continuation_restart: None,
             native_restart_eligible: None,
             cow_refault_watch: None,
@@ -1902,30 +1902,8 @@ where
             .syscall_completion
             .guest("syscall redispatch lost completion token")?
             .syscall();
-        if self.owner_read_progress != 0 {
-            let progress = self.owner_read_progress;
-            let number = syscall.request.number.raw();
-            if number != 63 && number != 67 {
-                return Err(RuntimeError::Configuration(format!(
-                    "owner read progress belongs to unsupported syscall {number}"
-                )));
-            }
-            syscall.request.args.0[1] = syscall.request.args.0[1]
-                .checked_add(progress)
-                .ok_or_else(|| RuntimeError::Configuration("owner read VA overflow".to_owned()))?;
-            syscall.request.args.0[2] = syscall.request.args.0[2]
-                .checked_sub(progress)
-                .ok_or_else(|| {
-                    RuntimeError::Configuration("owner read count overflow".to_owned())
-                })?;
-            if number == 67 {
-                syscall.request.args.0[3] = syscall.request.args.0[3]
-                    .checked_add(progress)
-                    .ok_or_else(|| {
-                        RuntimeError::Configuration("owner pread offset overflow".to_owned())
-                    })?;
-            }
-        }
+        self.owner_read_progress
+            .adjust_redispatch_request(&mut syscall.request)?;
         let mut executor = self.guest_execution.take().ok_or_else(|| {
             RuntimeError::Configuration(
                 "syscall redispatch lacks MM executor participation".to_owned(),
@@ -2693,14 +2671,14 @@ where
             carrick_hal::threaded::NativeOwnerWaitOrigin::HostTrap => self.retire_syscall(),
             carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 => {
                 self.ipc_user_return = None;
-                self.owner_read_progress = 0;
+                self.owner_read_progress.reset();
                 Ok(())
             }
         }
     }
 
     pub(super) fn retire_syscall(&mut self) -> Result<(), RuntimeError> {
-        self.owner_read_progress = 0;
+        self.owner_read_progress.reset();
         match std::mem::replace(
             &mut self.syscall_completion,
             SyscallCompletionOwnership::Idle,
