@@ -1326,6 +1326,24 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
         reply[0], METADATA_GRANT_ERR_DENIED,
         "unregistered root MM must be DENIED on op 6 by positive root authentication"
     );
+    // 3c. Same unregistered root MM with a live matching portal selection must
+    //     also be refused (`Served(false)`) by `try_serve_soft_root_el0_cow_fault`
+    //     without allocating or mutating `root_cow` custody.
+    assert!(
+        matches!(
+            try_serve_soft_root_el0_cow_fault(
+                &mut c.stage2,
+                &c.stock,
+                UNREGISTERED_MM,
+                fault_va,
+                TTBR0,
+                true,
+            )
+            .unwrap(),
+            ArmExcludedOutcome::Served(false)
+        ),
+        "unregistered root MM must be refused by try_serve_soft_root_el0_cow_fault"
+    );
     assert!(slot.take_cow_fault_selection(unreg_window));
     assert_eq!(c.cow_pool().ready(UNREGISTERED_MM).count(), 0);
     assert!(c.stock.lock().root_cow.is_none());
