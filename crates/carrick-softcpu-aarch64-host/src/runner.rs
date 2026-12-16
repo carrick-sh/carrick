@@ -970,13 +970,19 @@ pub fn soft_stall_census() -> String {
                         | carrick_el1_abi::Claim::Parked { .. }
                         | carrick_el1_abi::Claim::Host { .. }
                 ) {
-                    // SAFETY: record is not OnCpu or Free; read-only diagnostic snapshot of EL0 PC/x0.
+                    // SAFETY: record is not OnCpu or Free; read-only diagnostic snapshot of EL0 registers.
                     let ctx = unsafe { rec.ctx_mut() };
-                    Some((
+                    Some(format!(
+                        "pc={:#x} lr={:#x} sp={:#x} pstate={:#x} tpidr={:#x} x0={:#x} x1={:#x} x8={} x28={:#x} pos={:?}",
                         ctx.native.pc,
+                        ctx.native.x[30],
+                        ctx.native.sp_el0,
                         ctx.native.pstate,
+                        ctx.native.tpidr_el0,
                         ctx.native.x[0],
+                        ctx.native.x[1],
                         ctx.native.x[8],
+                        ctx.native.x[28],
                         ctx.saved_syscall_pc(),
                     ))
                 } else {

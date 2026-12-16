@@ -4817,7 +4817,34 @@ fn stalled(
         .bindings
         .lock()
         .iter()
-        .map(|(key, record)| (*key, record.active))
+        .map(|(key, record)| {
+            let image = record
+                .binding
+                .loaded_image
+                .try_lock()
+                .ok()
+                .and_then(|guard| {
+                    guard.as_ref().map(|cpu| match cpu {
+                        GuestCpuState::Aarch64V1(v1) => format!(
+                            "pc={:#x} lr={:#x} sp={:#x} pstate={:#x} tpidr={:#x} x0={:#x} x1={:#x} x8={} x28={:#x} trap_pc={:#x} elr={:#x} last_nr={:?}",
+                            v1.pc,
+                            v1.gprs[30],
+                            v1.sp_el0,
+                            v1.pstate,
+                            v1.tpidr_el0,
+                            v1.gprs[0],
+                            v1.gprs[1],
+                            v1.gprs[8],
+                            v1.gprs[28],
+                            v1.trap_pc,
+                            v1.elr_el1,
+                            v1.last_syscall_nr,
+                        ),
+                        _ => "non-a64".to_owned(),
+                    })
+                });
+            (*key, record.active, image)
+        })
         .collect();
     // The root's birth pool, entry by entry (generation, state): what a
     // ring clone can claim and what the host has stocked.
@@ -4826,7 +4853,7 @@ fn stalled(
         .map(|index| lifecycle.state(index))
         .collect();
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active): {bindings:?}\nkernel: {:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active, image): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
