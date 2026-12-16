@@ -803,8 +803,57 @@ mod tests {
             0x7c000800,
             0x68400000,
             0x3e202800,
+            0xc8bff820, // CAS neighbour with rt2 == 30 != 31 (DDI0487G.a C6.2.40)
+            0x08a07800, // byte CAS neighbour with rt2 == 30 != 31
+            0x48a07800, // halfword CAS neighbour with rt2 == 30 != 31
+            0x88a07800, // word CAS neighbour with rt2 == 30 != 31
+            0xc8a07800, // doubleword CAS neighbour with rt2 == 30 != 31
+            0x48207c20, // CASP (128-bit pair CAS, outside classify()'s single-register CAS mask)
         ] {
             assert_eq!(classify(word), A64Class::Unknown, "{word:08x}");
+        }
+    }
+
+    #[test]
+    fn classify_cas_exact_mask_and_reserved_neighbours() {
+        // Arm ARM DDI0487G.a C6.2.40-42: CAS/CASA/CASL/CASAL (byte/half/word/doubleword)
+        // fixes bits [29:24]=001000, bit 23=1, bit 21=1, and bits [14:10]=11111 (rt2=31).
+        for size in 0..4u32 {
+            for acquire in [false, true] {
+                for release in [false, true] {
+                    let word = 0x08a0_7c00
+                        | (size << 30)
+                        | (u32::from(acquire) << 22)
+                        | (1 << 16)
+                        | (u32::from(release) << 15)
+                        | (2 << 5)
+                        | 3;
+                    assert_eq!(classify(word), A64Class::LseAtomic, "{word:08x}");
+                    // Flipping any fixed bit in [29:23], 21, or [14:10] must leave LseAtomic.
+                    for bit in [29, 28, 27, 26, 25, 24, 23, 21, 14, 13, 12, 11, 10] {
+                        let neighbour = word ^ (1 << bit);
+                        assert_ne!(
+                            classify(neighbour),
+                            A64Class::LseAtomic,
+                            "{word:08x} bit {bit} -> {neighbour:08x}"
+                        );
+                    }
+                    // Every rt2 != 31 in the CAS encoding space is architecturally reserved
+                    // and must stay A64Class::Unknown (never swallowed by CAS or another class).
+                    for rt2 in 0..31u32 {
+                        let reserved = (word & !(31 << 10)) | (rt2 << 10);
+                        assert_eq!(
+                            classify(reserved),
+                            A64Class::Unknown,
+                            "rt2={rt2} word={reserved:08x}"
+                        );
+                    }
+                }
+            }
+        }
+        // CASP encodings (o2=0, o1=1) must not be swallowed by the single-register CAS mask.
+        for casp in [0x0820_7c20u32, 0x4820_7c20, 0x0860_fc20, 0x4860_fc20] {
+            assert_eq!(classify(casp), A64Class::Unknown, "{casp:08x}");
         }
     }
     #[test]
