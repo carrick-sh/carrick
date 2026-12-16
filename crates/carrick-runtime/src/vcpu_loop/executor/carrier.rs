@@ -734,11 +734,32 @@ pub(crate) fn block_on_continuation(
     outcome: DispatchOutcome,
     futex: &Arc<carrick_thread::thread::FutexTable>,
 ) -> Result<ExecutorExit, TrapError> {
+    let request = request.into();
+    let blocking = match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+        outcome,
+    ) {
+        carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(blocking) => {
+            blocking.into_outcome()
+        }
+        carrick_kernel::kernel::continuation::BlockingDispatchSplit::NonBlocking(non_blocking) => {
+            let outcome = non_blocking.into_outcome();
+            let thread = context.thread().key();
+            let generation = submission
+                .execution_lease_mut()
+                .ok()
+                .map(|lease| lease.generation());
+            let zone_record = context.thread().control_slot().zone_record();
+            let exec_diag = context.thread().execution_diagnostic();
+            return Err(TrapError::Hypervisor(format!(
+                "dispatch outcome is not blocking: outcome={outcome:?} request={request:?} thread={thread:?} generation={generation:?} zone_record={zone_record:?} state={exec_diag}"
+            )));
+        }
+    };
     let continuation = prepare_blocked_continuation(
         context,
         submission.execution_lease_mut()?,
         request,
-        outcome,
+        blocking,
         Some(futex),
     )
     .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
