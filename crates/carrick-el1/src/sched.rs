@@ -1566,7 +1566,11 @@ impl El1Exit {
 /// a single EL0 instruction retires.
 fn refresh_started_slice(zone: &ZoneTables, slot: SlotId, cpu: &mut impl ThreadCpu) {
     let s = zone.slot(slot);
-    if s.queued() == 0 || zone.slot_host_loaded_on_scheduler(slot) {
+    if zone.slot_host_loaded_on_scheduler(slot) {
+        zone.owe_host_slice_refresh(slot);
+        return;
+    }
+    if s.queued() == 0 {
         return;
     }
     let now = cpu.now();
