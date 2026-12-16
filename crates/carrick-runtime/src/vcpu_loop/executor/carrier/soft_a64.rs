@@ -6206,3 +6206,104 @@ mod switched_native_el0_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod idle_boundary_tests {
+    use std::sync::{Arc, Mutex};
+
+    use carrick_hal::CarrierCpu as _;
+    use carrick_kernel::dispatch::SyscallDispatcher;
+    use carrick_kernel::kernel::Scheduler;
+
+    use super::super::forward::SharedForwardHost;
+    use super::super::{IdleStop, IsaExitService, Lane};
+    use super::{
+        SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop, SoftA64Seat,
+        SoftA64TaskBinding,
+    };
+    use carrick_kernel::dispatch::carrier_loop::SingleCarrierHandbackWait;
+
+    /// #4142: leaving EL1's idle loop with `Ok(None)` (a host kick or host-work
+    /// exit, with no switched-in thread or native service record) must settle
+    /// slot 0's `pending_host_work` doorbell before releasing the slot back to
+    /// the pool. Left unsettled, the stale doorbell leaks into the next loaded
+    /// thread's entry (`m0` entering `el0_signal_hook_entry`).
+    #[test]
+    fn soft_a64_service_idle_stop_ok_none_settles_pending_host_work() {
+        let lease = carrick_test_support::HostGlobalsLease::acquire();
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let _published = lease.publish_el1_region(region.as_ptr());
+
+        let dispatcher = SyscallDispatcher::new();
+        let root = dispatcher
+            .capture_one_task_context()
+            .expect("capture root context");
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(root.kernel())));
+        let (completed, _completions) = std::sync::mpsc::channel();
+        let seat = SoftA64Seat {
+            carrier: None,
+            returned: Arc::new(Mutex::new(None)),
+            #[cfg(feature = "carrier-pool-test-control")]
+            signal: None,
+            wake_slot: Arc::new(SingleCarrierHandbackWait::for_current_thread()),
+            loaded: None,
+            loaded_thread: None,
+            idle_parked: false,
+        };
+        let mut lane = Lane::<SoftA64Seat, SoftA64TaskBinding> {
+            seat,
+            idle_kick: <SoftA64Cpu>::for_current_thread_kick(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 1,
+            max_idle_exits: 1,
+            scheduler,
+            binding: None,
+            task: None,
+            loaded_generation: None,
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        let dispatcher = Arc::new(Mutex::new(dispatcher));
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service =
+            <SoftA64ExitService as IsaExitService<SoftA64Seat, SoftA64TaskBinding>>::create(&(
+                SharedForwardHost::new(dispatcher),
+                capabilities,
+                Arc::default(),
+                None,
+            ));
+
+        let slot = carrick_el1_abi::SlotId::new(SOFT_A64_SEAT_SLOT as u8);
+        carrick_el1_abi::mark_pending_host_work(SOFT_A64_SEAT_SLOT);
+        assert!(
+            carrick_el1_abi::peek_pending_host_work(slot),
+            "slot 0 starts with pending host work"
+        );
+        let outcome = service
+            .service_idle_stop(
+                &mut lane,
+                SoftA64IdleStop {
+                    next: Ok(None),
+                    service: None,
+                    switched_current: None,
+                },
+            )
+            .expect("service_idle_stop(Ok(None)) must succeed");
+        assert!(
+            matches!(outcome, IdleStop::Idle),
+            "Ok(None) settles as IdleStop::Idle"
+        );
+        assert!(
+            !carrick_el1_abi::peek_pending_host_work(slot),
+            "service_idle_stop(Ok(None)) must clear slot 0's pending_host_work doorbell"
+        );
+    }
+}
