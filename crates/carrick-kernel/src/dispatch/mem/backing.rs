@@ -865,6 +865,36 @@ pub(crate) fn alloc_alias_ipa_for_publication_with(
     }
 }
 
+/// Weak retainer resolving a root MM's `(handle, generation)` host byte-source lease.
+pub type RootHostBackingRetainer = Arc<
+    dyn Fn(
+            core::num::NonZeroU64,
+            core::num::NonZeroU64,
+        ) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>
+        + Send
+        + Sync,
+>;
+
+impl super::SyscallDispatcher {
+    /// Weak retainer for the root MM's host byte-source leases, so a carrier's
+    /// op-3 `Reserve` can inherit private file and ELF sources without locking
+    /// the dispatcher.
+    pub fn root_host_backing_retainer(&self) -> RootHostBackingRetainer {
+        let binding = Arc::downgrade(&self.mm_binding);
+        Arc::new(move |handle, generation| {
+            let binding = binding.upgrade()?;
+            let lease = binding
+                .current
+                .load()
+                .lock()
+                .host_backing_leases
+                .get(&(handle, generation))?
+                .clone();
+            Some(Arc::new(lease))
+        })
+    }
+}
+
 impl<'a> MemView<'a> {
     /// Authenticate and retain the source in one MM-ownership lookup. The
     /// cloned lease keeps its byte custody alive across parent exec or exit.

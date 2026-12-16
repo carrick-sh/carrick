@@ -3331,6 +3331,19 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             })
     }
 
+    /// Return the live registered root `(owner, root)` for `mm` when `mm` is
+    /// registered as a root on this carrier (not quarantined, not a child).
+    pub fn registered_root_owner(
+        &self,
+        mm: ReservationMm,
+    ) -> Option<(carrick_el1_abi::El1MmHandle, RootGpa)> {
+        let key = MmKey::of(mm)?;
+        if self.quarantine.contains_key(&key) || self.children.contains_key(&key) {
+            return None;
+        }
+        self.roots.get(&key).copied()
+    }
+
     /// Borrow inherited custody only for the exact committed owner and root.
     /// Retired children retain pins for reclamation, but cannot admit births.
     pub fn child_custody(
@@ -4010,6 +4023,55 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(Some(txn))
     }
 
+    /// Shared split-table reservation + grant publication + failure cancellation
+    /// transaction for both live native children ([`Self::publish_native_cow_grant`])
+    /// and live registered roots ([`Self::publish_registered_root_cow_grant`]).
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_and_publish_cow_grant<R: Send + 'static>(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        ipa: u64,
+        unpublished: crate::physical_grants::UnpublishedPhysicalGrant<R>,
+        split_tables: usize,
+        publish: impl FnOnce(
+            &mut Self,
+            crate::physical_grants::UnpublishedPhysicalGrant<R>,
+            carrick_el1_abi::CowSplitTables,
+            &mut dyn FnMut(
+                &R,
+            )
+                -> Result<crate::physical_grants::PhysicalGrantRelease, crate::TrapError>,
+        ) -> Result<(), crate::TrapError>,
+        mut release_unused: impl FnMut(
+            &R,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<(), crate::TrapError> {
+        let stale = || crate::TrapError::Hypervisor("native COW supply custody mismatch".into());
+        let tables = if split_tables == 0 {
+            carrick_el1_abi::CowSplitTables::NONE
+        } else {
+            match self.reserve_native_cow_split_tables(ledger, owner, root, ipa, split_tables) {
+                Ok(tables) => tables,
+                Err(_) => {
+                    unpublished.abort_with_release(&mut release_unused)?;
+                    return Err(stale());
+                }
+            }
+        };
+        if let Err(error) = publish(self, unpublished, tables, &mut release_unused) {
+            if !tables.is_empty() {
+                let _ = self.cancel_native_cow_split_tables(ledger, owner, ipa);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Publish one guest COW grant (and any block-split tables) for a live
     /// child under its sealed `ChildIncarnation` and active `ExcludedEditor`.
     /// On failure, cancels any reserved split tables and releases the unused
@@ -4074,39 +4136,30 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 return Err(error);
             }
         };
-        let tables = if split_tables == 0 {
-            carrick_el1_abi::CowSplitTables::NONE
-        } else {
-            match self.reserve_native_cow_split_tables(ledger, owner, root, ipa, split_tables) {
-                Ok(tables) => tables,
-                Err(_) => {
-                    if let Err(error) = unpublished.abort_with_release(&mut release_unused) {
-                        self.quarantine_native_supply(owner, root)
-                            .map_err(|_| stale())?;
-                        return Err(error);
-                    }
-                    return Err(stale());
-                }
-            }
-        };
-        let published = {
-            let row = self
-                .child_custody_entry_mut(child, ChildCustodyAccess::Live)
-                .ok_or_else(stale)?;
-            let (grants, _) = row.physical.prepared_supply(frame_owner);
-            grants.publish_cow_with_release(
-                unpublished,
-                pool,
-                admission,
-                excluded,
-                tables,
-                &mut release_unused,
-            )
-        };
-        if let Err(error) = published {
-            if !tables.is_empty() {
-                let _ = self.cancel_native_cow_split_tables(ledger, owner, ipa);
-            }
+        let result = self.reserve_and_publish_cow_grant(
+            ledger,
+            owner,
+            root,
+            ipa,
+            unpublished,
+            split_tables,
+            |stock, unpublished, tables, release| {
+                let row = stock
+                    .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+                    .ok_or_else(stale)?;
+                let (grants, _) = row.physical.prepared_supply(frame_owner);
+                grants.publish_cow_with_release(
+                    unpublished,
+                    pool,
+                    admission,
+                    excluded,
+                    tables,
+                    release,
+                )
+            },
+            &mut release_unused,
+        );
+        if let Err(error) = result {
             if rollback.failed() {
                 self.quarantine_native_supply(owner, root)
                     .map_err(|_| stale())?;
@@ -4114,6 +4167,132 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Publish one guest COW grant (and any block-split tables for an armed
+    /// L1/L2 block write, #4145 P0-3) for a positively authenticated live
+    /// registered root MM under its active `ExcludedEditor`. Shares the exact
+    /// split-table reserve/publish/cancel transaction with
+    /// [`Self::publish_native_cow_grant`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_registered_root_cow_grant<R: Send + 'static>(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        grants: &mut crate::physical_grants::NativePhysicalGrants<R>,
+        rollback: &std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        pool: &carrick_el1_abi::CowGrantPool,
+        admission: carrick_el1_abi::CowSupplyAdmission,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        split_tables: usize,
+        allocate: impl FnOnce(
+            crate::GuestFrameOwner,
+            std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        ) -> Result<
+            (u64, crate::physical_grants::UnpublishedPhysicalGrant<R>),
+            crate::TrapError,
+        >,
+        release_unused: impl FnMut(
+            &R,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<(), crate::TrapError> {
+        let stale = || crate::TrapError::Hypervisor("root COW supply custody mismatch".into());
+        if excluded.key() != owner.mm().raw() || !self.is_live_registered_root(owner, root) {
+            return Err(stale());
+        }
+        let frame_owner = crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+        };
+        if grants.owner() != frame_owner || grants.failed() || rollback.failed() {
+            return Err(stale());
+        }
+        let (ipa, unpublished) = allocate(frame_owner, std::sync::Arc::clone(rollback))?;
+        self.reserve_and_publish_cow_grant(
+            ledger,
+            owner,
+            root,
+            ipa,
+            unpublished,
+            split_tables,
+            |_stock, unpublished, tables, release| {
+                grants.publish_cow_with_release(
+                    unpublished,
+                    pool,
+                    admission,
+                    excluded,
+                    tables,
+                    release,
+                )
+            },
+            release_unused,
+        )
+    }
+
+    /// Settle one live registered root MM's completed guest COW grants under
+    /// its active `ExcludedEditor`, committing the linked split-table prefix
+    /// and returning any unused split tables to the shared fork stock once
+    /// (#4145 P0-3).
+    pub fn settle_registered_root_cow_grants<R: Send + 'static>(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        grants: &mut crate::physical_grants::NativePhysicalGrants<R>,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<usize, crate::TrapError> {
+        let stale = || crate::TrapError::Hypervisor("root COW settlement custody mismatch".into());
+        if excluded.key() != owner.mm().raw() || !self.is_live_registered_root(owner, root) {
+            return Err(stale());
+        }
+        let settled = grants.settle(pool, excluded)?;
+        for completion in &settled {
+            self.settle_native_cow_split_tables(ledger, owner, completion)
+                .map_err(|_| stale())?;
+        }
+        Ok(settled.len())
+    }
+
+    /// Release all unused READY COW pool grants for the excluded MM; if that
+    /// MM is a live registered root, also return any split tables carried by
+    /// those unused grants to the shared fork stock before releasing the MM.
+    pub fn release_excluded_cow_pool(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> usize {
+        let root_owner = ReservationMm::new(excluded.key())
+            .and_then(|mm| self.registered_root_owner(mm))
+            .map(|(owner, _)| owner);
+        let unused_with_tables: Vec<u64> = if root_owner.is_some() {
+            pool.ready(excluded.key())
+                .filter(|grant| !grant.tables.is_empty())
+                .map(|grant| grant.physical_ipa)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        pool.release_mm(excluded);
+        let mut returned = 0usize;
+        if let Some(owner) = root_owner {
+            for grant_ipa in unused_with_tables {
+                if self
+                    .cancel_native_cow_split_tables(ledger, owner, grant_ipa)
+                    .is_ok()
+                {
+                    returned += 1;
+                }
+            }
+        }
+        returned
     }
 
     /// Whether `operation` names the live committed child running under

@@ -322,6 +322,9 @@ pub struct SoftZone {
     in_guest: InGuestFlag,
     /// The zone was closed: its slot left, its space retired.
     closed: bool,
+    /// Global guest COW settlement installed for this carrier while the zone is
+    /// live, cleared on close after `publication` retirement releases the root.
+    cow_settlement: Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
     _kicker: SlotKickerRegistration,
     _scheduler: GuestSchedulerScope,
 }
@@ -451,9 +454,23 @@ impl SoftZone {
             lease_ttbr0,
             in_guest,
             closed: false,
+            cow_settlement: None,
             _kicker: kicker,
             _scheduler: scheduler,
         };
+        if let Ok(retained) = engine.vm().retained_metadata()
+            && let Some(settlement) =
+                carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess::guest_cow_settlement(
+                    &retained,
+                )
+            && carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(
+                carrick_el1_abi::zone_tables()
+                    .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
+                Arc::clone(&settlement),
+            )
+        {
+            zone.cow_settlement = Some(settlement);
+        }
         // The soft carrier runs one thread: nothing can freeze its
         // registration.
         if !matches!(
@@ -745,6 +762,9 @@ impl SoftZone {
         self.closed = true;
         drop(self.publication.take());
         drop(self.participation.take());
+        if let Some(settlement) = self.cow_settlement.take() {
+            carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(None, settlement);
+        }
         self.registry.unregister(self.tid);
         carrick_kernel::el1_zone::leave_slot(SOFT_ZONE_SLOT, SOFT_ZONE_DRIVER.raw(), None)
             .map_err(|refused| format!("soft zone slot 0 refused to leave: {refused}"))
@@ -2053,6 +2073,32 @@ where
                 inventory: root_ctx.kernel().physical_frame_inventory(),
             })
             .map_err(|e| carrier_failed(format!("install the soft fork stock: {e}")))?;
+        let capability = carrick_kernel::dispatch::exec_files::native_exec_capability(&root_ctx);
+        let root_seed =
+            carrick_kernel::dispatch::resources::WeakHostRootForkSeed::capture(&root_ctx);
+        let root_executable = dispatcher.root_executable_seed();
+        engine
+            .vm()
+            .install_root_fork_seed(capability, move |record| {
+                let served = root_seed.seed_fork(record);
+                (served, served.then(|| root_executable.clone()).flatten())
+            });
+        engine
+            .vm()
+            .install_root_host_backing_retainer(dispatcher.root_host_backing_retainer());
+    }
+    // Relocate the root's bootstrap stage-1 page tables into the stage-1 table
+    // pool (after the fork-stock arenas) and map `AARCH64_STAGE1_TABLES_ALIAS_BASE`
+    // to that pool slot, as HVF's initial root bring-up does. EL1's
+    // `fork_table_window` requires the parent's published root to lie in this pool.
+    {
+        let table_source = engine.vm().table_arena_source();
+        engine
+            .install_stage1_table_arena_source(table_source)
+            .map_err(|e| carrier_failed(format!("install soft root table arena source: {e}")))?;
+        engine
+            .publish_initial_stage1_root(&mut |_| Ok(()))
+            .map_err(|e| carrier_failed(format!("publish soft initial stage-1 root: {e}")))?;
     }
 
     stamp_identity_page(&mut engine, &dispatcher, &root_ctx)
@@ -2065,6 +2111,26 @@ where
     // MM's, as on HVF without a process context.
     let root_mm = root_ctx.shared().mm().id().raw();
     engine.bind_task_snapshot_identity(root_mm, root_mm);
+    {
+        let root_ttbr0 = engine
+            .vcpu()
+            .get_sys_reg(carrick_hal::SysReg::Ttbr0)
+            .map_err(|e| carrier_failed(format!("read soft initial root TTBR0: {e}")))?;
+        let root_gpa =
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                root_ttbr0 & carrick_aarch64::fork_crossing::AARCH64_ROOT_ADDRESS_MASK,
+            ))
+            .ok_or_else(|| carrier_failed("soft initial root TTBR0 unaligned".into()))?;
+        let mm = carrick_el1_abi::ReservationMm::new(root_mm)
+            .ok_or_else(|| carrier_failed("soft initial root MM invalid".into()))?;
+        // A fresh zeroed EL1 region's initial `SharedReservations::publish`
+        // stamps `epoch + 1 == 1` (`NonZeroU64::MIN`) on both the root's
+        // `ReservationRoot` and its admitted `SpaceEntry` notifications.
+        engine
+            .vm()
+            .register_root_mm(mm, NonZeroU64::MIN, root_gpa)
+            .map_err(|e| carrier_failed(format!("register soft root MM in fork stock: {e:?}")))?;
+    }
     let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
         .ok_or_else(|| carrier_failed("soft root task has no namespace identity".to_owned()))?;
     let visible_tid = carrick_kernel::namespace::pid::ns_visible_thread_tid(root_ctx.thread())
@@ -2481,6 +2547,32 @@ where
     }
     let access = carrick_aarch64::esr::el0_fault_access(syndrome);
     let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
+    let is_write_permission = access == Some(carrick_mmu_core::aarch64::LeafAccess::Write)
+        && fault_kind == Some(carrick_mmu_core::aarch64::Stage1FaultKind::Permission);
+    let root_mm = pre_ctx.shared().mm().id().raw();
+    let ttbr0 = engine
+        .vcpu()
+        .get_sys_reg(carrick_hal::SysReg::Ttbr0)
+        .map_err(|e| format!("read soft root TTBR0 for COW check: {e}"))?;
+    let cow_supplied = loop {
+        match engine
+            .vm()
+            .try_serve_root_cow_fault(root_mm, far, ttbr0, is_write_permission)
+            .map_err(|e| format!("serve soft root COW fault: {e}"))?
+        {
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true) => break true,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(false) => break false,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait(wait) => {
+                let venue = carrick_kernel::dispatch::carrier_loop::OwnerWaitVenue::published()?;
+                carrick_kernel::dispatch::carrier_loop::wait_for_owner_memory_release(
+                    venue, pre_ctx, wait, wake_slot,
+                )?;
+            }
+        }
+    };
+    if cow_supplied {
+        return Ok(SoftEl0FaultVerdict::Resumed);
+    }
     let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
         engine,
         dispatcher,
@@ -3673,5 +3765,677 @@ mod tests {
             "SoftZone::settle_idle_host_work must clear pending host work"
         );
         carrier.retire().expect("retire carrier");
+    }
+
+    /// #4102 L6a-2: an AArch64 EL1 fork (`fork_table_window`) requires the
+    /// parent's published stage-1 root (`TTBR0 & PA`) to lie inside
+    /// `AARCH64_STAGE1_TABLE_POOL_BASE`, disjoint from the fork stock's arenas.
+    /// Production `boot_soft_root` relocates the bootstrap image into a pool
+    /// slot and maps `AARCH64_STAGE1_TABLES_ALIAS_BASE` to it before the zone
+    /// binds the root address space.
+    #[test]
+    fn soft_boot_relocates_root_stage1_tables_into_table_pool_outside_fork_stock() {
+        use carrick_hal::fork_stock::frame_venue::ForkFrameVenue as _;
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-root-pool-slot");
+        carrier.start_zone().expect("start the root's zone");
+        let ttbr0 = carrier.zone.as_ref().expect("the root's zone").root_ttbr0();
+        let root_pa = ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK;
+        let pool_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let pool_end = pool_base + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE;
+        let arena = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let engine = carrier.engine.as_ref().expect("booted engine");
+        let fork_arenas = carrick_aarch64::Aarch64Vmm::native_fork_table_arenas(engine.vm()) as u64;
+        assert!(
+            root_pa >= pool_base + fork_arenas * arena && root_pa + arena <= pool_end,
+            "root stage-1 table {root_pa:#x} must lie in the stage-1 table pool after the {fork_arenas} fork-stock arenas ({:#x}..{pool_end:#x})",
+            pool_base + fork_arenas * arena,
+        );
+        assert_eq!(
+            root_pa % arena,
+            0,
+            "root stage-1 pool slot {root_pa:#x} must be 2 MiB aligned"
+        );
+        engine.vm().with_fork_stock(|stock, stage2, _| {
+            assert!(
+                stage2
+                    .frame_host(carrick_guest_arch::FrameGpa::new(root_pa), arena as usize)
+                    .is_some(),
+                "root stage-1 pool slot {root_pa:#x} must be backed read-write in SoftStage2"
+            );
+            assert!(
+                stock
+                    .table_stock()
+                    .iter()
+                    .all(|page| page.address().raw() < root_pa
+                        || page.address().raw() >= root_pa + arena),
+                "root stage-1 pool slot {root_pa:#x} overlaps fork stock"
+            );
+        });
+    }
+
+    /// #4145 Child 2 `clone(220)` spin witness: once the root performs a guest
+    /// COW write after fork, `CowGrantPool` holds a COMPLETED record for the
+    /// root MM. EL1's next `clone(220)` sees `pool.has_completions_for(mm)` and
+    /// posts `ServiceOperation::CarrierWork { demand: CarrierDemand::Work }`.
+    /// Production `SoftZone::start()` must install `SoftGuestCowSettlement` so
+    /// `settle_carrier_work` settles the completion under exclusion in 1
+    /// placement (bounded <= 2, never spinning 610+ times), while preserving
+    /// "not now" (`EditorHeld`) when an EL1 editor holds the MM, releasing
+    /// unused pool grants on root retirement, and staying inert after carrier
+    /// drop.
+    #[test]
+    fn soft_carrier_work_settles_root_cow_completions_in_bounded_placements() {
+        use carrick_el1_abi::service::{
+            CarrierDemand, CarrierWorkReply, ServiceBirth, ServiceIdentity, ServiceOperation,
+            ServiceOrigin, ServiceRequest,
+        };
+        use carrick_el1_abi::{
+            CowGrantCompletion, CowGrantPurpose, El1MmHandle, EntryThreadGeneration, RecordId,
+            RecordRef, ReservationMm, SnapshotGeneration,
+        };
+        use carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess as _;
+        use carrick_kernel::kernel::mm_occupancy::{
+            GuestCowSettlement, settle_unsettled_guest_cow,
+        };
+        use carrick_sched_core::object_wait::OwnerEntry;
+        use carrick_sched_core::spaces::notification::{
+            SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+        };
+        use carrick_sched_core::{EditorHolder, SlotId};
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-cow-settle");
+        carrier.start_zone().expect("start the root's zone");
+
+        let root_ttbr0 = carrier.zone.as_ref().expect("root zone").root_ttbr0();
+        let root_mm = carrier
+            .context
+            .as_ref()
+            .expect("root context")
+            .shared()
+            .mm()
+            .id();
+        let root_mm_raw = root_mm.raw();
+        let retained = carrier
+            .engine
+            .as_ref()
+            .expect("booted engine")
+            .vm()
+            .retained_metadata()
+            .expect("soft retained metadata");
+        let settlement = retained
+            .guest_cow_settlement()
+            .expect("SoftRetainedMetadata::guest_cow_settlement must return Some");
+
+        let fault_va = 0x420000u64;
+        let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+        let space_idx = zone.spaces.find(root_mm_raw).expect("published root space");
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let root_window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: retained.carrier_identity(),
+                mm: ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(1).expect("nonzero seq"),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES)
+                .unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let region_base = carrick_hal::retained_metadata::RetainedMetadataMapper::region(&retained)
+            .expect("retained EL1 region");
+        // SAFETY: `retained` keeps the initialized EL1 region mapped; slot 0 is stopped.
+        let portal_slots = unsafe {
+            &*(region_base
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(1, root_window)
+        );
+        let supplied = carrier
+            .engine
+            .as_ref()
+            .expect("booted engine")
+            .vm()
+            .try_serve_root_cow_fault(root_mm_raw, fault_va, root_ttbr0, true)
+            .expect("supply soft root COW grants");
+        assert_eq!(
+            supplied,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        assert_eq!(zone.spaces.bound_selections(space_idx), 0);
+
+        let pool =
+            carrick_el1_abi::cow_grant_pool_host().expect("booted soft carrier owns CowGrantPool");
+        assert!(
+            pool.ready(root_mm_raw).next().is_some(),
+            "root COW supply must publish ready grants into CowGrantPool"
+        );
+
+        let grant = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim supplied root COW grant");
+        assert!(pool.complete(&CowGrantCompletion {
+            purpose: CowGrantPurpose::UserWrite,
+            grant,
+            span_va: fault_va,
+            span_len: GUEST_PAGE_BYTES,
+            old_ipa: 0x4000_0000,
+            new_ipa: grant.physical_ipa,
+            tables_linked: 0,
+        }));
+        assert!(pool.has_completions_for(root_mm_raw));
+
+        let deliver = |_: &carrick_el1_abi::ZoneTables,
+                       _: carrick_sched_core::Waker,
+                       owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| {
+            let _ = owned.into_parts();
+        };
+        let access = SpaceAccess::notified(SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver),
+        });
+        {
+            let _editor = access
+                .try_begin_edit(
+                    space_idx,
+                    root_mm_raw,
+                    EditorHolder::from_slot(SlotId::new(1)),
+                )
+                .expect("acquire contending EL1 editor");
+            assert_eq!(
+                settle_unsettled_guest_cow(Some(pool), root_mm),
+                GuestCowSettlement::EditorHeld,
+                "contended EL1 editor must yield EditorHeld"
+            );
+            assert!(
+                pool.has_completions_for(root_mm_raw),
+                "contended settlement must leave completion pending"
+            );
+        }
+
+        let kernel = carrier.kernel.as_ref().expect("booted kernel");
+        let task_key = carrier.context.as_ref().expect("root context").task().key();
+        // SAFETY: carrier_id, root_mm, and initial incarnation belong to this live
+        // booted root space.
+        let mm_handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                retained.carrier_identity(),
+                ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                NonZeroU64::MIN,
+            )
+        };
+        let request = ServiceRequest {
+            identity: ServiceIdentity {
+                birth: ServiceBirth {
+                    origin: ServiceOrigin::Initial,
+                    process: task_key,
+                    thread: EntryThreadGeneration::from_raw(1),
+                    record: RecordRef {
+                        id: RecordId::from_raw(1).expect("record 1"),
+                        incarnation: 1,
+                    },
+                    mm: mm_handle,
+                },
+                execution: SnapshotGeneration::INITIAL,
+                sequence: NonZeroU64::MIN,
+            },
+            operation: ServiceOperation::CarrierWork {
+                entry: OwnerEntry::Syscall,
+                demand: CarrierDemand::Work,
+            },
+            fault_sequence: None,
+        };
+        let mut placements = 0usize;
+        while pool.has_completions_for(root_mm_raw) && placements < 4 {
+            placements += 1;
+            let reply = carrick_kernel::el1_delegation::settle_carrier_work(
+                kernel,
+                Some(zone),
+                &request,
+                None,
+            );
+            assert_eq!(reply, CarrierWorkReply::Delivered);
+        }
+        assert!(
+            !pool.has_completions_for(root_mm_raw),
+            "CarrierWork must settle root COW completions instead of spinning (placements={placements})"
+        );
+        assert_eq!(placements, 1);
+
+        let grant2 = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim second root COW grant");
+        assert!(pool.complete(&CowGrantCompletion {
+            purpose: CowGrantPurpose::UserWrite,
+            grant: grant2,
+            span_va: fault_va + GUEST_PAGE_BYTES,
+            span_len: GUEST_PAGE_BYTES,
+            old_ipa: 0x4000_4000,
+            new_ipa: grant2.physical_ipa,
+            tables_linked: 0,
+        }));
+        assert!(pool.has_completions_for(root_mm_raw));
+        {
+            let _exclusion = carrick_kernel::kernel::mm_occupancy::exclude_el1_editor(root_mm)
+                .expect("exclude root EL1 editor");
+            assert!(
+                !pool.has_completions_for(root_mm_raw),
+                "exclude_el1_editor must settle pending root COW completions"
+            );
+        }
+
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let root_window2 = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                sequence: NonZeroU64::new(2).expect("nonzero seq"),
+                ..root_window.operation
+            },
+            ..root_window
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(2, root_window2)
+        );
+        assert_eq!(
+            carrier
+                .engine
+                .as_ref()
+                .expect("booted engine")
+                .vm()
+                .try_serve_root_cow_fault(root_mm_raw, fault_va, root_ttbr0, true)
+                .expect("refill root COW grants before close"),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        assert!(
+            pool.ready(root_mm_raw).next().is_some(),
+            "unused grants remain ready before zone close"
+        );
+        carrier
+            .zone
+            .as_mut()
+            .expect("root zone")
+            .close()
+            .expect("close soft zone");
+        assert_eq!(
+            pool.ready(root_mm_raw).count(),
+            0,
+            "zone close must release root COW pool records through SoftGuestCowSettlement::release"
+        );
+        drop(retained);
+        carrier.retire().expect("retire soft carrier");
+        let fake_spaces = carrick_sched_core::AddressSpaces::new();
+        let unpublished = fake_spaces
+            .unpublished(root_mm_raw)
+            .expect("unpublished exclusion proof");
+        settlement.settle(&unpublished);
+        settlement.release(&unpublished);
+    }
+
+    /// #4145 (run 49746072988): after fork + EL1 guest COW repoints a root
+    /// stack/data leaf in the live stage-1 table (`new_ipa != va`), host
+    /// `GuestMemory::read_bytes` / `write_bytes` (e.g. a forwarded `write(1, buf, n)`
+    /// reading a stack buffer) must walk the live stage-1 table to the active
+    /// `new_ipa` instead of reading/writing stale pre-COW memory at identity
+    /// `GPA == VA`.
+    #[test]
+    fn soft_host_guest_memory_follows_live_stage1_cow_repointed_root_page() {
+        use carrick_hal::GuestVmBackend as _;
+        use carrick_hal::RegAccess as _;
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-cow-host-rw");
+        carrier.start_zone().expect("start the root's zone");
+
+        let root_ttbr0 = carrier.zone.as_ref().expect("root zone").root_ttbr0();
+        let root_gpa = root_ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK;
+        let root_mm_raw = carrier
+            .context
+            .as_ref()
+            .expect("root context")
+            .shared()
+            .mm()
+            .id()
+            .raw();
+        let engine = carrier.engine.as_mut().expect("booted engine");
+        let sp = engine.get_reg(carrick_hal::Reg::Sp).expect("read root SP");
+        let stack_va = (sp & !0xfff) + 0x140;
+        let stack_page = stack_va & !0xfff;
+
+        let retained = engine.vm().retained_metadata().expect("retained metadata");
+        let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess::carrier_identity(&retained),
+                mm: carrick_el1_abi::ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(1).expect("nonzero seq"),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(stack_page, stack_page + GUEST_PAGE_BYTES)
+                .unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: stack_page,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let region_base = carrick_hal::retained_metadata::RetainedMetadataMapper::region(&retained)
+            .expect("retained EL1 region");
+        // SAFETY: `retained` keeps the initialized EL1 region mapped; slot 0 is stopped.
+        let portal_slots = unsafe {
+            &*(region_base
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(1, window)
+        );
+        assert_eq!(
+            engine
+                .vm()
+                .try_serve_root_cow_fault(root_mm_raw, stack_va, root_ttbr0, true)
+                .expect("supply root COW grant"),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        let pool = carrick_el1_abi::cow_grant_pool_host().expect("cow grant pool");
+        let grant = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim root COW grant for repoint");
+        let new_page_ipa = grant.physical_ipa;
+        assert_ne!(new_page_ipa, stack_page);
+
+        let expected = b"CHILD_STATUS=0x00006500\n";
+        let old_zeros = [0u8; 24];
+        {
+            engine
+                .vm()
+                .write_gpa(stack_va, &old_zeros)
+                .expect("zero old pre-COW stack bytes");
+            engine
+                .vm()
+                .write_gpa(new_page_ipa + 0x140, expected)
+                .expect("write post-COW payload into replacement IPA");
+            let (entry_gpa, repointed) = engine.vm().with_fork_stock(|_, stage2, _| {
+                let mut table_gpa = root_gpa;
+                let shifts = [39u64, 30, 21, 12];
+                for (level, shift) in shifts.iter().enumerate() {
+                    let idx = (stack_page >> shift) & 511;
+                    let entry_gpa = table_gpa + idx * 8;
+                    let mut desc_bytes = [0u8; 8];
+                    stage2
+                        .read_gpa_bytes(entry_gpa, &mut desc_bytes)
+                        .expect("read stage-1 descriptor");
+                    let desc = u64::from_le_bytes(desc_bytes);
+                    assert_ne!(desc & 1, 0, "level {level} descriptor must be valid");
+                    if level < 3 {
+                        assert_eq!(desc & 3, 3, "level {level} must be a table descriptor");
+                        table_gpa = desc & 0x0000_FFFF_FFFF_F000;
+                    } else {
+                        let attrs = desc & !0x0000_FFFF_FFFF_F000;
+                        let repointed = (new_page_ipa & 0x0000_FFFF_FFFF_F000) | attrs;
+                        return (entry_gpa, repointed);
+                    }
+                }
+                unreachable!()
+            });
+            engine
+                .vm()
+                .write_gpa(entry_gpa, &repointed.to_le_bytes())
+                .expect("repoint live L3 leaf to COW replacement IPA");
+        }
+
+        let got = engine
+            .read_bytes(stack_va, expected.len())
+            .expect("host GuestMemory::read_bytes on COW-repointed stack page");
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "host read_bytes read stale pre-COW identity page instead of live COW-repointed IPA"
+        );
+
+        let host_write = b"HOST_WRITE_AFTER_COW!!!!";
+        engine
+            .write_bytes(stack_va, host_write)
+            .expect("host GuestMemory::write_bytes on COW-repointed stack page");
+        engine.vm().with_fork_stock(|_, stage2, _| {
+            let mut new_buf = [0u8; 24];
+            let mut old_buf = [0u8; 24];
+            stage2
+                .read_gpa_bytes(new_page_ipa + 0x140, &mut new_buf)
+                .expect("read new_page_ipa");
+            stage2
+                .read_gpa_bytes(stack_va, &mut old_buf)
+                .expect("read old identity page");
+            assert_eq!(
+                &new_buf, host_write,
+                "host write must land in replacement IPA"
+            );
+            assert_eq!(
+                &old_buf, &old_zeros,
+                "host write must not mutate stale pre-COW page"
+            );
+        });
+
+        drop(retained);
+        carrier.retire().expect("retire soft carrier");
+    }
+
+    /// #4145 P0-2: when `owner_fork` splits a mixed parent block, it installs a
+    /// parent table drawn from fork stock (`request.parent_tables`), which on
+    /// soft boot lies at a GPA STRICTLY BELOW the relocated root slot. If a
+    /// subsequent parent COW repoints an L3 leaf inside that fork-stock parent
+    /// table, `Aarch64EngineCore::diagnostic_fault_page_tables` +
+    /// `syscall_buffer_ipa` must walk into the below-root fork-stock table so
+    /// host `GuestMemory::read_bytes` and `write_bytes` hit the replacement IPA
+    /// rather than falling back to stale pre-COW identity memory.
+    #[test]
+    fn soft_host_guest_memory_follows_fork_stock_parent_table_below_root_after_cow() {
+        use carrick_hal::GuestVmBackend as _;
+        use carrick_hal::RegAccess as _;
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-cow-parent-table-below-root");
+        carrier.start_zone().expect("start the root's zone");
+
+        let root_ttbr0 = carrier.zone.as_ref().expect("root zone").root_ttbr0();
+        let root_gpa = root_ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK;
+        let root_mm_raw = carrier
+            .context
+            .as_ref()
+            .expect("root context")
+            .shared()
+            .mm()
+            .id()
+            .raw();
+        let engine = carrier.engine.as_mut().expect("booted engine");
+        let sp = engine.get_reg(carrick_hal::Reg::Sp).expect("read root SP");
+        let stack_va = (sp & !0xfff) + 0x180;
+        let stack_page = stack_va & !0xfff;
+
+        // Pick a real fork-stock table page STRICTLY BELOW `root_gpa` (as
+        // `owner_fork`'s `request.parent_tables` draws on a mixed-block split).
+        let fork_stock_l3_gpa = engine.vm().with_fork_stock(|stock, _, _| {
+            stock
+                .table_stock()
+                .iter()
+                .map(|p| p.address().raw())
+                .find(|&gpa| gpa < root_gpa)
+                .expect("fork stock must have table pages below relocated root slot")
+        });
+        assert!(
+            fork_stock_l3_gpa < root_gpa,
+            "fork-stock parent table {fork_stock_l3_gpa:#x} must lie below root {root_gpa:#x}"
+        );
+
+        // Supply a real COW grant replacement page in SoftStage2.
+        let retained = engine.vm().retained_metadata().expect("retained metadata");
+        let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess::carrier_identity(&retained),
+                mm: carrick_el1_abi::ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(1).expect("nonzero seq"),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(stack_page, stack_page + GUEST_PAGE_BYTES)
+                .unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: stack_page,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let region_base = carrick_hal::retained_metadata::RetainedMetadataMapper::region(&retained)
+            .expect("retained EL1 region");
+        // SAFETY: `retained` keeps the initialized EL1 region mapped; slot 0 is stopped.
+        let portal_slots = unsafe {
+            &*(region_base
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(1, window)
+        );
+        assert_eq!(
+            engine
+                .vm()
+                .try_serve_root_cow_fault(root_mm_raw, stack_va, root_ttbr0, true)
+                .expect("supply root COW grant"),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        let pool = carrick_el1_abi::cow_grant_pool_host().expect("cow grant pool");
+        let grant = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim root COW grant for parent-table split repoint");
+        let new_page_ipa = grant.physical_ipa;
+        assert_ne!(new_page_ipa, stack_page);
+
+        // Relocate the L3 table covering `stack_page` into `fork_stock_l3_gpa`
+        // (below `root_gpa`), link the root's L2 descriptor to that fork-stock
+        // parent table, and repoint the L3 leaf for `stack_page` to `new_page_ipa`.
+        let expected = b"PARENT_SPLIT_COW_DATA_OK";
+        let old_stale = [0x5Au8; 24];
+        {
+            engine
+                .vm()
+                .write_gpa(stack_va, &old_stale)
+                .expect("seed old pre-COW identity bytes");
+            engine
+                .vm()
+                .write_gpa(new_page_ipa + 0x180, expected)
+                .expect("write post-COW payload into replacement IPA");
+            let (l2_entry_gpa, new_l2_desc, l3_bytes, l3_idx, new_l3_leaf) =
+                engine.vm().with_fork_stock(|_, stage2, _| {
+                    let mut table_gpa = root_gpa;
+                    let shifts = [39u64, 30, 21, 12];
+                    let mut l2_entry_gpa = 0u64;
+                    let mut l2_attrs = 0u64;
+                    for (level, shift) in shifts.iter().enumerate() {
+                        let idx = (stack_page >> shift) & 511;
+                        let entry_gpa = table_gpa + idx * 8;
+                        let mut desc_bytes = [0u8; 8];
+                        stage2
+                            .read_gpa_bytes(entry_gpa, &mut desc_bytes)
+                            .expect("read stage-1 descriptor");
+                        let desc = u64::from_le_bytes(desc_bytes);
+                        assert_ne!(desc & 1, 0, "level {level} must be valid");
+                        if level < 3 {
+                            assert_eq!(desc & 3, 3, "level {level} must be a table");
+                            if level == 2 {
+                                l2_entry_gpa = entry_gpa;
+                                l2_attrs = desc & !0x0000_FFFF_FFFF_F000;
+                            }
+                            table_gpa = desc & 0x0000_FFFF_FFFF_F000;
+                        } else {
+                            let mut l3_bytes = [0u8; 4096];
+                            stage2
+                                .read_gpa_bytes(table_gpa, &mut l3_bytes)
+                                .expect("copy original L3 table");
+                            let leaf_attrs = desc & !0x0000_FFFF_FFFF_F000;
+                            let new_l3_leaf = (new_page_ipa & 0x0000_FFFF_FFFF_F000) | leaf_attrs;
+                            let new_l2_desc =
+                                (fork_stock_l3_gpa & 0x0000_FFFF_FFFF_F000) | l2_attrs;
+                            return (
+                                l2_entry_gpa,
+                                new_l2_desc,
+                                l3_bytes,
+                                idx as usize,
+                                new_l3_leaf,
+                            );
+                        }
+                    }
+                    unreachable!()
+                });
+            let mut moved_l3 = l3_bytes;
+            moved_l3[l3_idx * 8..l3_idx * 8 + 8].copy_from_slice(&new_l3_leaf.to_le_bytes());
+            engine
+                .vm()
+                .write_gpa(fork_stock_l3_gpa, &moved_l3)
+                .expect("install fork-stock parent L3 table below root");
+            engine
+                .vm()
+                .write_gpa(l2_entry_gpa, &new_l2_desc.to_le_bytes())
+                .expect("link root L2 descriptor to below-root fork-stock parent table");
+        }
+
+        // Host read_bytes must traverse the below-root fork-stock parent table
+        // and read `expected` (never `old_stale`!).
+        let got = engine
+            .read_bytes(stack_va, expected.len())
+            .expect("host GuestMemory::read_bytes through fork-stock parent table");
+        assert_eq!(
+            got.as_slice(),
+            expected,
+            "syscall_buffer_ipa missed fork-stock parent table below root and read stale pre-COW bytes"
+        );
+
+        // Host write_bytes must land in `new_page_ipa + 0x180`, leaving `old_stale` untouched.
+        let host_write = b"HOST_WRITE_VIA_STOCK_L3!";
+        engine
+            .write_bytes(stack_va, host_write)
+            .expect("host GuestMemory::write_bytes through fork-stock parent table");
+        engine.vm().with_fork_stock(|_, stage2, _| {
+            let mut new_buf = [0u8; 24];
+            let mut old_buf = [0u8; 24];
+            stage2
+                .read_gpa_bytes(new_page_ipa + 0x180, &mut new_buf)
+                .expect("read new_page_ipa");
+            stage2
+                .read_gpa_bytes(stack_va, &mut old_buf)
+                .expect("read old identity page");
+            assert_eq!(
+                &new_buf, host_write,
+                "host write through fork-stock parent table must land in replacement IPA"
+            );
+            assert_eq!(
+                &old_buf, &old_stale,
+                "host write must not overwrite stale pre-COW identity page"
+            );
+        });
+
+        drop(retained);
+        carrier.retire().expect("retire soft carrier");
     }
 }

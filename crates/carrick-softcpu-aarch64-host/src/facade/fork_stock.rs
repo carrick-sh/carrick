@@ -26,15 +26,18 @@ use carrick_el1_abi::{
 };
 use carrick_guest_arch::{FrameGpa, RootGpa};
 use carrick_guest_mem::HostVa;
-use carrick_hal::asid::AsidAllocator;
+use carrick_hal::asid::{AsidAllocator, AsidGeneration};
+use carrick_hal::exec_owner::{ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason};
 use carrick_hal::fork_stock::{
-    ForkStock, NativeForkBacking, NativeForkInstallError, NativeForkStockResources,
-    NativeForkTableReservation,
+    BorrowedExecCommit, BorrowedExecSettlements, ExecPredecessorReceipt, ForkStock,
+    ForkStockServiceError, GrantExecution, NativeForkBacking, NativeForkInstallError,
+    NativeForkStockResources, NativeForkTableReservation,
 };
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
 
-use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap};
+use super::owner_fork::{SoftChildPhysical, SoftCrossingStage2, SoftNativeOwner};
+use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap, soft_carrier_broken};
 
 /// Table arenas a soft carrier stocks for native forks: the bound HVF uses.
 pub(crate) const SOFT_FORK_TABLE_ARENAS: usize = 8;
@@ -44,9 +47,10 @@ pub(crate) const SOFT_FORK_TABLE_ARENAS: usize = 8;
 const SOFT_FORK_LIFECYCLE_BYTES: usize = carrick_el1_abi::EL1_DYNAMIC_METADATA_EXTENT_SIZE;
 
 /// The soft carrier's fork-table arenas: the first stage-1 table pool slots.
-/// Soft's own root tables live at `LINUX_PAGE_TABLES_BASE`, outside the pool,
-/// so the pool is free at boot; a slot another window already holds is
-/// refused when the install maps it, so exclusivity is the core's.
+/// Soft's own root tables boot at `LINUX_PAGE_TABLES_BASE` and relocate into
+/// pool slot `SOFT_FORK_TABLE_ARENAS` after install, disjoint from the first
+/// `SOFT_FORK_TABLE_ARENAS` fork-stock arenas; a slot another window already
+/// holds is refused when the install maps it, so exclusivity is the core's.
 #[derive(Debug)]
 pub(crate) struct SoftForkTables {
     arenas: Vec<RootGpa>,
@@ -119,31 +123,420 @@ unsafe impl RetainedMetadataBacking for SoftLifecycleBacking {
 }
 
 struct SoftForkStockState {
-    owner: ForkStock<AsidAllocator>,
+    owner: ForkStock<AsidAllocator, SoftChildPhysical>,
     backing: Option<NativeForkBacking<SoftTableArena>>,
     /// The retained aperture extent the installed lifecycle records live in,
     /// by its exact grant identity, and the host base of the backing this
     /// stock gave it.
     lifecycle: Option<(MetadataExtent, HostVa)>,
+    /// Root executable seeds supplied by op 14 (`GRANT_OP_ROOT_FORK_SEED`)
+    /// awaiting the subsequent op-3 `Reserve` or `Settle`.
+    root_executables: carrick_hal::fork_stock::RootExecutableSeeds,
+    /// Guest COW grant custody for the carrier's root MM (when `CowSupply::GuestGrant`
+    /// is stamped on the zone), linearly drained in [`SoftForkStock::drain_at_teardown`].
+    root_cow: Option<carrick_hal::physical_grants::NativePhysicalGrants<SoftNativeOwner>>,
+    root_cow_rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+}
+
+pub(crate) type RootHostBackingRetainer = Arc<
+    dyn Fn(NonZeroU64, NonZeroU64) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>
+        + Send
+        + Sync,
+>;
+
+type RootForkSeedCallback = dyn Fn(
+        &mut carrick_el1_abi::service::RootForkSeed,
+    ) -> (
+        bool,
+        Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+    ) + Send
+    + Sync;
+
+struct SoftRootForkSeed {
+    capability: carrick_el1_abi::service::ExecCapabilityId,
+    seed: Arc<RootForkSeedCallback>,
+}
+
+impl SoftForkStockState {
+    pub(super) fn inventory(&self) -> Option<Arc<dyn carrick_hal::PhysicalFrameInventory>> {
+        self.backing
+            .as_ref()
+            .map(|backing| Arc::clone(&backing.resources().inventory))
+    }
 }
 
 /// One soft carrier's native fork stock and its ASID allocator.
 pub(crate) struct SoftForkStock {
+    carrier: NonZeroU64,
     state: Mutex<SoftForkStockState>,
     asids: AsidAllocator,
+    root_fork_seed: Mutex<Option<SoftRootForkSeed>>,
+    root_host_backing: Mutex<Option<RootHostBackingRetainer>>,
+    return_settlement: carrick_hal::return_settlement::SettlementLock,
+    exec_preparations: Mutex<ExecPreparations<exec_supply::PreparedSoftExecSuccessor>>,
+    borrowed_execs: Mutex<BorrowedExecSettlements<(), AsidGeneration>>,
+    exec_predecessors: Mutex<Vec<ExecPredecessorReceipt<AsidGeneration>>>,
 }
 
 impl SoftForkStock {
     pub(crate) fn new(carrier: NonZeroU64) -> Self {
         let asids = AsidAllocator::new();
         Self {
+            carrier,
             state: Mutex::new(SoftForkStockState {
                 owner: ForkStock::new(carrier, None, asids.clone()),
                 backing: None,
                 lifecycle: None,
+                root_executables: Default::default(),
+                root_cow: None,
+                root_cow_rollback: Arc::default(),
             }),
             asids,
+            root_fork_seed: Mutex::new(None),
+            root_host_backing: Mutex::new(None),
+            return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
+            exec_preparations: Mutex::new(ExecPreparations::default()),
+            borrowed_execs: Mutex::new(BorrowedExecSettlements::default()),
+            exec_predecessors: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn carrier(&self) -> NonZeroU64 {
+        self.carrier
+    }
+
+    pub(super) fn claim_exec_preparation(
+        &self,
+        identity: carrick_el1_abi::service::ServiceIdentity,
+        successor: carrick_el1_abi::ReservationMm,
+        root_generation: NonZeroU64,
+    ) -> Result<carrick_el1_abi::service::ExecAdoptionReceipt, ExecOwnerError> {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim(identity, successor, root_generation)
+            .map(|claim| claim.receipt())
+    }
+
+    pub(super) fn seal_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        prepared: exec_supply::PreparedSoftExecSuccessor,
+    ) -> Result<(), Box<exec_supply::PreparedSoftExecSuccessor>> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Err((_err, prepared)) = owner.stage(receipt, prepared) {
+            return Err(Box::new(prepared));
+        }
+        if owner.seal(receipt).is_err() {
+            if let Ok(retired) = owner.retire(receipt, ExecRetireReason::Refused)
+                && let ExecRetained::Staged(prepared) = retired.held
+            {
+                return Err(Box::new(prepared));
+            }
+            unreachable!("just-staged exec preparation must retire cleanly");
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        reason: ExecRetireReason,
+        stage2: &mut SoftStage2,
+    ) -> bool {
+        let retired = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire(receipt, reason);
+        let Ok(retired) = retired else {
+            return false;
+        };
+        if let ExecRetained::Staged(prepared) = retired.held {
+            prepared.release_in(stage2);
+        }
+        true
+    }
+
+    pub(super) fn validate_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        manifest: &carrick_el1_abi::service::ExecSuccessorManifest,
+        execution: GrantExecution,
+    ) -> Option<carrick_el1_abi::service::ExecSuccessorManifestView> {
+        let owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_validate_exec_preparation(
+            &owner,
+            self.carrier,
+            receipt,
+            manifest,
+            execution,
+        )
+    }
+
+    pub(super) fn take_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        manifest: &carrick_el1_abi::service::ExecSuccessorManifest,
+        execution: GrantExecution,
+    ) -> Option<(
+        exec_supply::PreparedSoftExecSuccessor,
+        carrick_el1_abi::service::ExecSuccessorManifestView,
+    )> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_take_exec_preparation(
+            &mut owner,
+            self.carrier,
+            receipt,
+            manifest,
+            execution,
+        )
+    }
+
+    pub(super) fn cancel_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        execution: GrantExecution,
+    ) -> Option<exec_supply::PreparedSoftExecSuccessor> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_cancel_exec_preparation(
+            &mut owner,
+            self.carrier,
+            receipt,
+            execution,
+        )
+    }
+
+    pub(super) fn validate_exec_settlement(
+        &self,
+        predecessor: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+        effects: carrick_el1_abi::ExecCommitEffects,
+    ) -> Option<carrick_hal::exec_owner::SettledExec> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_validate_exec_settlement(
+            &mut owner,
+            predecessor,
+            successor,
+            effects,
+        )
+    }
+
+    pub(super) fn route_exec_settlement(
+        &self,
+        predecessor: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+        effects: carrick_el1_abi::ExecCommitEffects,
+    ) -> Option<carrick_hal::exec_owner::SettledExec> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_route_exec_settlement(
+            &mut owner,
+            predecessor,
+            successor,
+            effects,
+        )
+    }
+
+    pub(super) fn abandon_exec_settling(&self, successor: carrick_el1_abi::ReservationMm) {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abandon_settling(successor);
+    }
+
+    pub(super) fn abort_exec_adopted_refusal(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+    ) {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_adopted_refusal(receipt);
+    }
+
+    /// Register the carrier's initial root `(owner, root)` in `ForkStock` for
+    /// positive root authentication (op-6 and forwarded EL0 COW, #4145 P0-2).
+    pub(crate) fn register_root(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> Result<(), ForkStockServiceError> {
+        self.lock().owner.register_root(owner, root)
+    }
+
+    /// Authenticate `capability` against the carrier's registered run
+    /// `ExecCapabilityId` (installed by `install_root_fork_seed`, #4145 P0-7).
+    pub(crate) fn authenticate_exec_capability(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+    ) -> bool {
+        self.root_fork_seed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|entry| entry.capability == capability)
+    }
+
+    pub(super) fn record_exec_predecessor(&self, receipt: ExecPredecessorReceipt<AsidGeneration>) {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(receipt);
+    }
+
+    pub(super) fn find_exec_predecessor(
+        &self,
+        predecessor: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .find(|r| r.predecessor() == predecessor && r.successor() == successor)
+    }
+
+    pub(super) fn find_exec_predecessor_by_successor(
+        &self,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .find(|r| r.successor() == successor)
+    }
+
+    pub(super) fn remove_exec_predecessor(
+        &self,
+        receipt: ExecPredecessorReceipt<AsidGeneration>,
+    ) -> bool {
+        let mut receipts = self
+            .exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(index) = receipts.iter().position(|candidate| *candidate == receipt) else {
+            return false;
+        };
+        receipts.swap_remove(index);
+        true
+    }
+
+    pub(super) fn record_borrowed_exec(&self, commit: BorrowedExecCommit<AsidGeneration>) {
+        self.borrowed_execs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt((), commit);
+    }
+
+    pub(super) fn borrowed_execs(
+        &self,
+    ) -> MutexGuard<'_, BorrowedExecSettlements<(), AsidGeneration>> {
+        self.borrowed_execs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_owner_census(&self) -> carrick_hal::exec_owner::ExecOwnerCensus {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .census()
+    }
+
+    pub(super) fn return_settlement(&self) -> &carrick_hal::return_settlement::SettlementLock {
+        &self.return_settlement
+    }
+
+    /// Register the root MM's host byte-source retainer so op-3 `Reserve` can
+    /// inherit lazy ELF and private file-mmap sources when the root forks.
+    pub(crate) fn install_root_host_backing_retainer(&self, retainer: RootHostBackingRetainer) {
+        *self
+            .root_host_backing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(retainer);
+    }
+
+    pub(super) fn root_host_backing_retainer(&self) -> Option<RootHostBackingRetainer> {
+        self.root_host_backing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Access the authenticated live child's retained byte sources and
+    /// executable identity under its sealed `ChildIncarnation`.
+    pub(crate) fn with_live_child_sources<R>(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
+    ) -> Option<R> {
+        let mut state = self.lock();
+        let root = state.owner.live_child_root(owner)?;
+        state.owner.with_live_child_sources(owner, root, f)
+    }
+
+    /// Register the root process's fork-seed handler for op 14
+    /// (`GRANT_OP_ROOT_FORK_SEED`), bound to its exact `ExecCapabilityId`.
+    pub(crate) fn install_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        seed: impl Fn(
+            &mut carrick_el1_abi::service::RootForkSeed,
+        ) -> (
+            bool,
+            Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+        ) + Send
+        + Sync
+        + 'static,
+    ) {
+        *self
+            .root_fork_seed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(SoftRootForkSeed {
+            capability,
+            seed: Arc::new(seed),
+        });
+    }
+
+    pub(super) fn serve_root_fork_seed(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+        record: &mut carrick_el1_abi::service::RootForkSeed,
+    ) -> Option<Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>> {
+        let seed = {
+            let guard = self
+                .root_fork_seed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .filter(|entry| entry.capability == capability)
+                .map(|entry| Arc::clone(&entry.seed))
+        }?;
+        let (served, executable) = seed(record);
+        served.then_some(executable)
     }
 
     fn lock(&self) -> MutexGuard<'_, SoftForkStockState> {
@@ -162,7 +555,7 @@ impl SoftForkStock {
     pub(crate) fn with_owner<R>(
         &self,
         aperture: &SoftAperture,
-        read: impl FnOnce(&ForkStock<AsidAllocator>, Option<MetadataExtent>) -> R,
+        read: impl FnOnce(&ForkStock<AsidAllocator, SoftChildPhysical>, Option<MetadataExtent>) -> R,
     ) -> R {
         let state = self.lock();
         let lifecycle = state
@@ -179,8 +572,77 @@ impl SoftForkStock {
     /// Edit the stock's owner directly, to stage a state no soft input
     /// reaches.
     #[cfg(test)]
-    fn with_owner_mut<R>(&self, edit: impl FnOnce(&mut ForkStock<AsidAllocator>) -> R) -> R {
+    fn with_owner_mut<R>(
+        &self,
+        edit: impl FnOnce(&mut ForkStock<AsidAllocator, SoftChildPhysical>) -> R,
+    ) -> R {
         edit(&mut self.lock().owner)
+    }
+
+    /// End the stock at the carrier's teardown: every child custody it still
+    /// holds (admitted, published or an exec predecessor's) goes to the soft
+    /// sink over `stage2`, so each frame pin is back in the core before the
+    /// stage 2 ends its generation (V6). Only [`ExclusiveStage2`]'s drop
+    /// calls it, with the stock about to drop; the empty stock left in its
+    /// place is never served.
+    ///
+    /// [`ExclusiveStage2`]: super::ExclusiveStage2
+    pub(crate) fn drain_at_teardown(&mut self, stage2: &mut SoftStage2) -> usize {
+        self.root_fork_seed
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        self.root_host_backing
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        // Retire every unadopted native-exec preparation linearly before
+        // draining fork custody so all staged/sealed stage-2 windows and
+        // unpublished ASIDs are released cleanly before stage-2 teardown.
+        let retired_execs = self
+            .exec_preparations
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire_at_carrier_exit();
+        for retired in retired_execs {
+            if let ExecRetained::Staged(prepared) = retired.held {
+                prepared.release_in(stage2);
+            }
+        }
+        self.exec_predecessors
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        *self
+            .borrowed_execs
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) = BorrowedExecSettlements::default();
+        let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
+        state.root_executables = Default::default();
+        if let Some(root_cow) = state.root_cow.take() {
+            root_cow.release_backings(|backing| {
+                if let Err(error) = backing.release_unused_in(stage2) {
+                    soft_carrier_broken(format_args!(
+                        "soft root COW teardown failed to release window: {error:?}"
+                    ));
+                }
+            });
+        }
+        let carrier = state.owner.carrier();
+        let stock = core::mem::replace(
+            &mut state.owner,
+            ForkStock::new(carrier, None, self.asids.clone()),
+        );
+        let crossing = SoftCrossingStage2::new(stage2);
+        match stock.drain_custody(&mut &crossing) {
+            Ok(released) => released,
+            // The sink is the stage 2's own carrier's, which the stock was
+            // made for: a refusal is a broken invariant.
+            Err(refused) => soft_carrier_broken(format_args!(
+                "soft fork stock refused its own teardown sink: {:?}",
+                refused.error
+            )),
+        }
     }
 
     /// Install the stock from `resources` through the neutral install. Soft
@@ -201,6 +663,7 @@ impl SoftForkStock {
             owner,
             backing,
             lifecycle: installed_lifecycle,
+            ..
         } = &mut *state;
         let stage2 = RefCell::new(stage2);
         let mut mapped: Vec<GpaExtent> = Vec::new();
@@ -272,13 +735,28 @@ impl SoftForkStock {
     }
 }
 
+mod crossing;
+mod exec_supply;
+mod fault_supply;
+pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
+pub use exec_supply::SoftNativeExecImage;
+pub(crate) use exec_supply::serve_soft_native_child_exec;
+pub(crate) use fault_supply::{
+    release_soft_guest_cow_pool, serve_soft_native_child_fault, serve_soft_native_root_cow_fault,
+    settle_soft_guest_cow_completions, try_serve_soft_root_el0_cow_fault,
+};
+
 #[cfg(test)]
 impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {
     /// Read the carrier's fork stock beside its stage 2 and its
     /// authenticated lifecycle extent, in lock order.
     pub(crate) fn with_fork_stock<R>(
         &self,
-        read: impl FnOnce(&ForkStock<AsidAllocator>, &SoftStage2, Option<MetadataExtent>) -> R,
+        read: impl FnOnce(
+            &ForkStock<AsidAllocator, SoftChildPhysical>,
+            &SoftStage2,
+            Option<MetadataExtent>,
+        ) -> R,
     ) -> R {
         let stage2 = self.stage2.arbiter.borrow_when_released();
         self.stage2
