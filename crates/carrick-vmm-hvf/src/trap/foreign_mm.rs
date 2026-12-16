@@ -431,7 +431,7 @@ pub(crate) struct MmAccessLiveResolver {
     /// into this root by `owner_fork` mixed-block splits, #4145 P0-2), keyed
     /// by `(arena_ipa, record_id)` so repeated walks deduplicate per 2 MiB
     /// arena and never drop an already-retained `Arc` while live.
-    retained_pool_arenas: parking_lot::RwLock<
+    pub(crate) retained_pool_arenas: parking_lot::RwLock<
         std::collections::BTreeMap<
             (u64, CarrierStage2RecordId),
             std::sync::Arc<StructuralBackingCustodyEntry>,

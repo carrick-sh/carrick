@@ -12165,6 +12165,148 @@ fn live_resolver_cached_retirement_and_extension_removal_fail_closed() {
     );
 }
 
+#[test]
+fn live_resolver_retains_fork_stock_table_pool_arena_and_rejects_retired_stale_or_oob() {
+    use carrick_mmu_core::aarch64::HostArenaResolver;
+    use std::sync::atomic::Ordering;
+
+    let _guard = FOREIGN_MM_TEST_LOCK.lock();
+    let _stage2_stub = ScopedStage2MapTestStub::enable();
+    let transport = CarrierForeignMmTransport::new();
+    let root = 0x9a00_7900_0000;
+    let data_ipa = 0x9b00_7900_0000;
+    let installed = install_mm(&transport, 302, root, data_ipa, *b"pool");
+
+    let pool_ipa = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE + 0x20_0000;
+    let pool_len = 0x2000usize;
+    let host = crate::host_mapping::OwnedHostMapping::map_shared_anon(
+        pool_len,
+        crate::host_mapping::HostMappingKind::PrivateAnon,
+    )
+    .expect("allocate fork-stock pool arena");
+    let host_base = host.as_ptr();
+    let mut lease = GlobalFrameStage2Lease::fixed(pool_ipa, pool_len as u64);
+    lease.mark_test_mapped_without_backend();
+    let owner = StructuralBackingOwner::new_in(
+        &transport.custody,
+        host,
+        lease,
+        carrick_aarch64::stage2::stage2_perms_bits(carrick_hal::MemPerms::ReadWrite),
+        next_structural_epoch().expect("pool arena epoch"),
+        pool_ipa,
+        pool_len,
+    )
+    .expect("install fork-stock pool structural owner");
+
+    let resolver = MmAccessLiveResolver::new(&installed.state, Arc::clone(&transport.custody));
+
+    // 1. Live lookup inside the fork-stock table pool resolves exact host
+    //    pointer (both base and nonzero offset) and deduplicates retention.
+    let ptr0 = resolver
+        .host_const_ptr_for_range(pool_ipa, 4096)
+        .expect("live pool arena base must resolve");
+    assert_eq!(ptr0, host_base);
+    let ptr1 = resolver
+        .host_const_ptr_for_range(pool_ipa + 0x1000, 4096)
+        .expect("live pool arena second page must resolve");
+    assert_eq!(ptr1, unsafe { host_base.add(0x1000) });
+    assert_eq!(
+        resolver.retained_pool_arenas.read().len(),
+        1,
+        "repeated lookups into one pool arena must deduplicate retention"
+    );
+
+    // 2. Out-of-bounds length within the pool and addresses outside the pool fail closed.
+    assert!(
+        resolver
+            .host_const_ptr_for_range(pool_ipa, pool_len + 1)
+            .is_none(),
+        "length exceeding pool arena snapshot must fail closed"
+    );
+    assert!(
+        resolver
+            .host_const_ptr_for_range(
+                carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE
+                    + carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE,
+                4096,
+            )
+            .is_none(),
+        "IPA past end of stage-1 table pool must fail closed"
+    );
+
+    // 3. Retired structural backing fails closed on subsequent lookup.
+    owner.retained.owner_retired.store(true, Ordering::Release);
+    assert!(
+        resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
+        "retired fork-stock pool owner must fail closed"
+    );
+    owner.retained.owner_retired.store(false, Ordering::Release);
+    assert!(
+        resolver.host_const_ptr_for_range(pool_ipa, 4096).is_some(),
+        "control: restoring live owner resumes resolution"
+    );
+
+    // 4. Retirement requested on stage-2 record fails closed.
+    let record_id = owner.retained.record_identity.lock().record_id;
+    let saved_record = {
+        let mut records = transport.custody.stage2_records.lock();
+        let rec = records
+            .iter_mut()
+            .find(|r| r.record_id == record_id)
+            .expect("stage2 record present");
+        let saved = (rec.mapped, rec.retirement_requested, rec.vm_generation);
+        rec.retirement_requested = true;
+        saved
+    };
+    assert!(
+        resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
+        "stage2 record with retirement_requested must fail closed"
+    );
+
+    // 5. Unmapped stage-2 record fails closed.
+    {
+        let mut records = transport.custody.stage2_records.lock();
+        let rec = records
+            .iter_mut()
+            .find(|r| r.record_id == record_id)
+            .expect("stage2 record present");
+        rec.retirement_requested = false;
+        rec.mapped = false;
+    }
+    assert!(
+        resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
+        "unmapped stage2 record must fail closed"
+    );
+
+    // 6. Mismatched VM generation fails closed.
+    {
+        let mut records = transport.custody.stage2_records.lock();
+        let rec = records
+            .iter_mut()
+            .find(|r| r.record_id == record_id)
+            .expect("stage2 record present");
+        rec.mapped = saved_record.0;
+        rec.retirement_requested = saved_record.1;
+        rec.vm_generation = saved_record.2.saturating_add(1);
+    }
+    assert!(
+        resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
+        "stale vm_generation stage2 record must fail closed"
+    );
+
+    // Restore saved fields before drop so StructuralBackingOwner teardown stays clean.
+    {
+        let mut records = transport.custody.stage2_records.lock();
+        if let Some(rec) = records.iter_mut().find(|r| r.record_id == record_id) {
+            rec.mapped = saved_record.0;
+            rec.retirement_requested = saved_record.1;
+            rec.vm_generation = saved_record.2;
+        }
+    }
+    drop(resolver);
+    drop(owner);
+}
+
 mod syscall_reads;
 mod syscall_writes;
 

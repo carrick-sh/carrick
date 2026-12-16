@@ -219,7 +219,12 @@ impl NativeFsAuthority {
 ///     WeakHostRootForkSeed::capture(&1i32)
 /// }
 /// ```
-#[derive(Clone)]
+/// ```compile_fail,E0599
+/// use carrick_kernel::dispatch::resources::WeakHostRootForkSeed;
+/// fn duplicate(seed: &WeakHostRootForkSeed) -> WeakHostRootForkSeed {
+///     seed.clone()
+/// }
+/// ```
 pub struct WeakHostRootForkSeed {
     thread: std::sync::Weak<crate::kernel::objects::Thread>,
     key: crate::kernel::objects::ThreadKey,
