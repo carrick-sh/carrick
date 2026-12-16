@@ -1055,6 +1055,55 @@ impl DispatchOutcome {
     pub fn errno(errno: LinuxErrno) -> Self {
         DispatchOutcome::Errno { errno }
     }
+
+    /// Stable variant label for diagnostics (e.g. `NonBlockingOutcome`).
+    pub const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::OutputSuspended(_) => "OutputSuspended",
+            Self::PipeReadSuspended(_) => "PipeReadSuspended",
+            Self::WriteCopyInSuspended(_) => "WriteCopyInSuspended",
+            Self::SleepCopyInSuspended(_) => "SleepCopyInSuspended",
+            Self::IpcLockContended(_) => "IpcLockContended",
+            Self::Returned { .. } => "Returned",
+            Self::SchedulerYield => "SchedulerYield",
+            Self::Errno { .. } => "Errno",
+            Self::OwnerCancelled(_) => "OwnerCancelled",
+            Self::OwnerMemoryWait { .. } => "OwnerMemoryWait",
+            Self::OwnerMemorySupply { .. } => "OwnerMemorySupply",
+            Self::OwnerPhysicalWait { .. } => "OwnerPhysicalWait",
+            Self::Exit { .. } => "Exit",
+            Self::SignalDeath { .. } => "SignalDeath",
+            Self::Fork { .. } => "Fork",
+            Self::Execve { .. } => "Execve",
+            Self::SetMemoryModel { .. } => "SetMemoryModel",
+            Self::MapHostAlias { .. } => "MapHostAlias",
+            Self::SigReturn => "SigReturn",
+            Self::CloneThread { .. } => "CloneThread",
+            Self::ThreadExit { .. } => "ThreadExit",
+            Self::SignalThread { .. } => "SignalThread",
+            Self::FutexWait { .. } => "FutexWait",
+            Self::FutexWaitv { .. } => "FutexWaitv",
+            Self::ZoneFutexWait { .. } => "ZoneFutexWait",
+            Self::ZoneFutexWoken { .. } => "ZoneFutexWoken",
+            Self::SharedFutexWait { .. } => "SharedFutexWait",
+            Self::SharedFutexWaitv { .. } => "SharedFutexWaitv",
+            Self::SharedFutexWake { .. } => "SharedFutexWake",
+            Self::SharedFutexRequeue { .. } => "SharedFutexRequeue",
+            Self::WaitOnSharedWord { .. } => "WaitOnSharedWord",
+            Self::WaitOnFds { .. } => "WaitOnFds",
+            Self::BlockingWrite(_) => "BlockingWrite",
+            Self::BlockingTimerFdRead(_) => "BlockingTimerFdRead",
+            Self::BlockingSemop(_) => "BlockingSemop",
+            Self::BlockingMqueue(_) => "BlockingMqueue",
+            Self::BlockingFdWait { .. } => "BlockingFdWait",
+            Self::BlockingOpen(_) => "BlockingOpen",
+            Self::BlockingRecordLock(_) => "BlockingRecordLock",
+            Self::WaitOnHvpatchChild { .. } => "WaitOnHvpatchChild",
+            Self::WaitOnPtraceStopSettle { .. } => "WaitOnPtraceStopSettle",
+            Self::WaitOnSignals { .. } => "WaitOnSignals",
+            Self::WaitOnSleep { .. } => "WaitOnSleep",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

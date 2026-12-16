@@ -385,6 +385,22 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
     /// then takes it through the next publication instead of entering.
     fn signal_pending_at_entry(&self, lane: &Lane<S, B>, ingress: &Self::Ingress) -> bool;
 
+    /// Retire the loaded task through the one terminal owner before guest entry
+    /// when `Closing` already requested its exit while it was `Runnable` (with
+    /// no blocked continuation) or after a `Running` kick. Runs strictly after
+    /// `arm_loaded_kick` (arm-before-probe): a peer entering `Closing` before
+    /// this probe retires here without entering the guest; one entering after
+    /// kicks the armed handle and retires at the stop.
+    fn retire_terminal_before_entry(
+        &mut self,
+        _lane: &mut Lane<S, B>,
+        _binding: &Arc<B>,
+        _task: S::TaskId,
+        _ingress: &Self::Ingress,
+    ) -> Result<Option<ExecutorExit>, TrapError> {
+        Ok(None)
+    }
+
     /// Runs after the last check, immediately before the armed entry.
     fn entering_loaded(
         &mut self,
@@ -1031,6 +1047,16 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
         #[cfg(feature = "carrier-pool-test-control")]
         if let Some(hook) = lane.loaded_pre_entry_hook.clone() {
             hook(need_resched, armed.kick());
+        }
+        // Arm-before-probe for Closing: a peer entering Closing after this
+        // probe kicks the armed handle above; one that already requested this
+        // member's retirement retires it here before entering the guest, even
+        // when Runnable with no blocked continuation.
+        if let Some(exit) = service.retire_terminal_before_entry(lane, &binding, task, &ingress)? {
+            drop(armed);
+            lane.loaded_exits.fetch_sub(1, Ordering::AcqRel);
+            lane.total_exits.fetch_sub(1, Ordering::AcqRel);
+            return Ok(exit);
         }
         match lane.reschedule(task, need_resched) {
             Ok(Reschedule::Continue) => {}

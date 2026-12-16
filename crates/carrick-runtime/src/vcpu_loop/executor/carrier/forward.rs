@@ -981,6 +981,51 @@ pub(crate) enum ForwardDecision<H> {
     Blocked(ForwardRequest<H>, Box<BlockingDispatchOutcome>),
 }
 
+/// Settle host-side shared-futex wake/requeue outcomes into their guest return
+/// value once, for every carrier (`SoftA64`, x86 CPL0, retained resumes, and
+/// member forwards), so they never reach `BlockedContinuation::from_dispatch_outcome`
+/// as `NonBlockingOutcome`.
+pub(crate) fn settle_shared_futex_outcome(
+    dispatcher: &SyscallDispatcher,
+    outcome: DispatchOutcome,
+) -> DispatchOutcome {
+    match outcome {
+        DispatchOutcome::SharedFutexWake { target, count } => {
+            let value = crate::vcpu_loop::wait_wake::shared_futex_wake(
+                &dispatcher.shared_futex(),
+                target.location,
+                count,
+            );
+            DispatchOutcome::Returned { value }
+        }
+        DispatchOutcome::SharedFutexRequeue {
+            from,
+            to,
+            wake,
+            requeue,
+        } => {
+            let (carrier_woken, carrier_requeued) = dispatcher.shared_futex().table().requeue(
+                carrick_thread::platform_futex::carrier_shared_futex_key(from.location),
+                carrick_thread::platform_futex::carrier_shared_futex_key(to.location),
+                wake,
+                requeue,
+            );
+            let (ulock_woken, ulock_requeued) = crate::ulock::requeue_counted(
+                from.location.wait_addr().raw(),
+                from.waiter_key,
+                to.location.wait_addr().raw(),
+                to.waiter_key,
+                wake,
+                requeue,
+            );
+            let value =
+                i64::from(carrier_woken.max(ulock_woken) + carrier_requeued.max(ulock_requeued));
+            DispatchOutcome::Returned { value }
+        }
+        other => other,
+    }
+}
+
 /// Settle the dispatch `outcome` of `request`, served under the bound
 /// process's `host_context`. A member's crossing is a [`MemberCrossing`]; the
 /// owner's finishes now, ends the process, settles a shared futex, routes a
@@ -1074,6 +1119,7 @@ pub(crate) fn serve_member_forward(
         None => dispatcher.dispatch(context, request, memory, reporter),
     }
     .map_err(|error| TrapError::Hypervisor(format!("dispatch a member's forward: {error}")))?;
+    let outcome = settle_shared_futex_outcome(dispatcher, outcome);
     let decision = match settle_dispatched::<core::convert::Infallible>(
         outcome,
         HostContextCrossing::Member,
