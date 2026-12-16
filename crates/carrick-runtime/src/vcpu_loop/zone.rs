@@ -747,6 +747,53 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
     Ok(state)
 }
 
+/// Result of settling EL1's per-slot syscall boundary (`served_with_work` and
+/// boundary wakes) before deciding whether to dispatch `raw` on the host.
+/// Shared by both `SoftA64ExitService::service_syscall` (root) and
+/// `SoftA64ExitService::serve_switched_member` (ring-owned switched members)
+/// so a ring-served `Action::ServedWithWork` exit is never re-dispatched under
+/// another thread's context or left stranded on the slot for the next syscall
+/// (#4118).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "used by soft_a64 on Linux/carrier-pool-test-control builds; HVF settles in vcpu_loop/mod.rs"
+)]
+pub(crate) enum El1SyscallBoundary {
+    /// EL1 already completed the syscall in-ring (`ServedBoundary::Completed`)
+    /// and placed the guest return value in `x0` (`raw.args[0]`).
+    Completed(i64),
+    /// The host must serve this syscall (with `args[0]` restored from EL1's
+    /// saved `orig_arg0` when EL1 returned `ReplayOriginal`/`ForwardOriginal`).
+    Forward(carrick_hal::RawSyscall),
+}
+
+/// Settle EL1's syscall boundary on `slot` before dispatching `raw`.
+#[allow(
+    dead_code,
+    reason = "used by soft_a64 on Linux/carrier-pool-test-control builds; HVF settles in vcpu_loop/mod.rs"
+)]
+pub(crate) fn settle_el1_syscall_boundary(
+    slot: usize,
+    dispatcher: &SyscallDispatcher,
+    mut raw: carrick_hal::RawSyscall,
+) -> El1SyscallBoundary {
+    match carrick_kernel::el1_delegation::settle_el1_boundary_for(slot, dispatcher) {
+        Some(carrick_el1_abi::ServedBoundary::Completed) => {
+            El1SyscallBoundary::Completed(raw.args[0] as i64)
+        }
+        Some(
+            carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
+            | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
+        ) => {
+            let orig = carrick_el1_abi::get_orig_arg0(slot);
+            raw.args[0] = if orig != 0 { orig } else { x0 };
+            El1SyscallBoundary::Forward(raw)
+        }
+        None => El1SyscallBoundary::Forward(raw),
+    }
+}
+
 /// Return `current`, a ring-owned record EL1 switched onto `slot` that
 /// stopped at a plain syscall forward the host served (`value`), to the ring
 /// with that call completed: its EL0 state resumes after the `svc` with
@@ -4859,6 +4906,97 @@ mod ipc_tests {
         assert!(
             requeue_served_native_forward(&mut engine, zone, slot, host_rec, 0).is_err(),
             "host-owned record must be refused by requeue_served_native_forward"
+        );
+    }
+
+    /// #4118 Bug 3c witness: when a ring-owned switched member (e.g. Go's
+    /// `sysmon`) exits EL1 on `Action::ServedWithWork` (`ServedBoundary::Completed`,
+    /// e.g. after in-ring `gettid`), `settle_el1_syscall_boundary` must return
+    /// `Completed(x0)` directly AND clear `served_with_work` on the slot so:
+    /// 1. the already-served syscall is never re-dispatched under the root
+    ///    leader's context (which overwrote `sysmon`'s `gettid` with root's TID),
+    /// 2. `served_with_work` is never left stranded on slot 0 to hijack the
+    ///    root's very next forwarded `mmap` as a bogus `Completed(args[0])`.
+    #[test]
+    fn serial_host_settle_el1_syscall_boundary_completes_served_member_without_stranding_next_forward()
+     {
+        const SLOT: usize = 0;
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let dispatcher = SyscallDispatcher::new();
+
+        let task_ptr = (region.as_ptr() as usize
+            + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+            + SLOT * core::mem::size_of::<carrick_el1_abi::CurrentTask>())
+            as *const carrick_el1_abi::CurrentTask;
+        // SAFETY: `TestEl1Region` allocates and zero-initializes the full EL1
+        // current-task table, and `HostGlobalsLease` serializes access.
+        let current_task = unsafe { &*task_ptr };
+
+        // 1. Ring-owned member exits via Action::ServedWithWork after in-ring
+        //    gettid (178) placed member TID 11941 in x0.
+        current_task.linux.record_completed_with_work();
+        assert!(carrick_el1_abi::peek_served_with_work(SLOT));
+        let member_gettid = carrick_hal::RawSyscall {
+            current_guest_sp: Some(0x7fff_0000),
+            number: carrick_abi::CanonicalNr(178),
+            native_number: carrick_abi::NativeNr(178),
+            args: [11941, 0, 0, 0, 0, 0],
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        };
+        assert_eq!(
+            settle_el1_syscall_boundary(SLOT, &dispatcher, member_gettid),
+            El1SyscallBoundary::Completed(11941),
+            "ring-completed ServedWithWork exit must complete with EL1's x0, never re-dispatch"
+        );
+        assert!(
+            !carrick_el1_abi::peek_served_with_work(SLOT),
+            "settling the member's ServedWithWork must clear the slot's flag"
+        );
+
+        // 2. Root's next real forwarded syscall (mmap 222) must see Forward,
+        //    never a stranded Completed from the switched member.
+        let root_mmap = carrick_hal::RawSyscall {
+            current_guest_sp: Some(0x7fff_1000),
+            number: carrick_abi::CanonicalNr(222),
+            native_number: carrick_abi::NativeNr(222),
+            args: [0x33c6_911b_6000, 0x10000, 3, 0x22, u64::MAX, 0],
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        };
+        assert_eq!(
+            settle_el1_syscall_boundary(SLOT, &dispatcher, root_mmap),
+            El1SyscallBoundary::Forward(root_mmap),
+            "root's subsequent mmap must forward untouched"
+        );
+
+        // 3. ForwardOriginal restores orig_arg0 before host dispatch.
+        current_task
+            .linux
+            .record_forward_work(0xabcd_ef01_2345_6789);
+        let orig_forward = carrick_hal::RawSyscall {
+            current_guest_sp: Some(0x7fff_2000),
+            number: carrick_abi::CanonicalNr(222),
+            native_number: carrick_abi::NativeNr(222),
+            args: [0x1111, 0x2000, 3, 0x22, u64::MAX, 0],
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        };
+        let mut expected = orig_forward;
+        expected.args[0] = 0xabcd_ef01_2345_6789;
+        assert_eq!(
+            settle_el1_syscall_boundary(SLOT, &dispatcher, orig_forward),
+            El1SyscallBoundary::Forward(expected),
+            "ForwardOriginal must restore orig_arg0 before forwarding"
+        );
+
+        // 4. ReplayOriginal (commit owed) also restores orig_arg0.
+        current_task.linux.record_commit_owed(0x9876_5432_10fe_dcba);
+        let mut expected_replay = orig_forward;
+        expected_replay.args[0] = 0x9876_5432_10fe_dcba;
+        assert_eq!(
+            settle_el1_syscall_boundary(SLOT, &dispatcher, orig_forward),
+            El1SyscallBoundary::Forward(expected_replay),
+            "ReplayOriginal must restore orig_arg0 before forwarding"
         );
     }
 }

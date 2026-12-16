@@ -1510,6 +1510,16 @@ impl SoftA64ExitService {
         let lifecycle = context.thread().control_lease().lifecycle();
         let siblings = !lifecycle.live_is_sole_uncontested() || lifecycle.exit_wait().is_some();
         if requeued && matches!(next, Ok(Some(_))) {
+            {
+                let dispatcher =
+                    self.host.dispatcher.lock().map_err(|_| {
+                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                    })?;
+                let _ = carrick_kernel::el1_delegation::settle_el1_boundary_for(
+                    SOFT_A64_SEAT_SLOT,
+                    &dispatcher,
+                );
+            }
             lane.seat_mut()
                 .engine_mut()?
                 .discard_terminal_syscall_continuation()?;
@@ -1593,39 +1603,55 @@ impl SoftA64ExitService {
             TrapError::Hypervisor("soft A64 member forward without zone slot".into())
         })?;
         let stopped_mm = zone_tables.record(current).identity().mm;
+        let slot_index = usize::from(slot.raw());
         let mut dispatcher = self
             .host
             .dispatcher
             .lock()
             .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-        let SoftSeatView {
-            engine,
-            zone,
-            context: root,
-            ..
-        } = lane.seat_mut().view()?;
-        let context = bound.as_ref().or(root).ok_or_else(|| {
-            TrapError::Hypervisor("soft A64 member forward has no process context".into())
-        })?;
-        let served = super::forward::serve_member_forward(
-            &mut dispatcher,
-            zone.and_then(SoftZone::participation_mut),
-            context,
-            engine,
-            &self.host.reporter,
-            usize::from(slot.raw()),
-            stopped_mm,
-            raw,
-        )?;
-        drop(dispatcher);
-        let value = match served {
-            Ok(value) => value,
-            Err(refusal) => {
-                self.host.stats.record_authority_refusal(refusal)?;
-                return Err(TrapError::Hypervisor(refusal.to_string()));
-            }
-        };
-        self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+        let value =
+            match crate::vcpu_loop::zone::settle_el1_syscall_boundary(slot_index, &dispatcher, raw)
+            {
+                crate::vcpu_loop::zone::El1SyscallBoundary::Completed(value) => {
+                    drop(dispatcher);
+                    self.report(|report| report.reply_census.ring_completed += 1)?;
+                    value
+                }
+                crate::vcpu_loop::zone::El1SyscallBoundary::Forward(raw) => {
+                    let SoftSeatView {
+                        engine,
+                        zone,
+                        context: root,
+                        ..
+                    } = lane.seat_mut().view()?;
+                    let context = bound.as_ref().or(root).ok_or_else(|| {
+                        TrapError::Hypervisor(
+                            "soft A64 member forward has no process context".into(),
+                        )
+                    })?;
+                    let served = super::forward::serve_member_forward(
+                        &mut dispatcher,
+                        zone.and_then(SoftZone::participation_mut),
+                        context,
+                        engine,
+                        &self.host.reporter,
+                        slot_index,
+                        stopped_mm,
+                        raw,
+                    )?;
+                    drop(dispatcher);
+                    let value = match served {
+                        Ok(value) => value,
+                        Err(refusal) => {
+                            self.host.stats.record_authority_refusal(refusal)?;
+                            return Err(TrapError::Hypervisor(refusal.to_string()));
+                        }
+                    };
+                    self.report(|report| report.reply_census.kernel_dispatched += 1)?;
+                    value
+                }
+            };
+        let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
         crate::vcpu_loop::zone::requeue_served_native_forward(
             engine,
             zone_tables,
@@ -1685,6 +1711,21 @@ impl SoftA64ExitService {
             let slot = lane.seat().zone_slot().ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 switched exit without zone slot".into())
             })?;
+            let boundary = carrick_kernel::el1_delegation::settle_el1_boundary_for(
+                usize::from(slot.raw()),
+                &dispatcher,
+            );
+            let exit = match exit {
+                crate::vcpu_loop::zone::ZoneExit::Syscall { .. } => {
+                    crate::vcpu_loop::zone::ZoneExit::Syscall {
+                        completed: matches!(
+                            boundary,
+                            Some(carrick_el1_abi::ServedBoundary::Completed)
+                        ),
+                    }
+                }
+                other => other,
+            };
             let engine = lane.seat_mut().engine_mut()?;
             crate::vcpu_loop::zone::handback_switched_current(
                 engine,
@@ -3211,7 +3252,7 @@ impl SoftA64ExitService {
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
         binding: &Arc<SoftA64TaskBinding>,
         task: SoftA64Task,
-        mut raw: RawSyscall,
+        raw: RawSyscall,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<ExecutorExit, TrapError> {
         let mut dispatcher = self
@@ -3221,27 +3262,20 @@ impl SoftA64ExitService {
             .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
         // EL1 served the call in ring, or hands back its original first
         // argument for the host to serve.
-        match carrick_kernel::el1_delegation::settle_el1_boundary_for(
+        let mut raw = match crate::vcpu_loop::zone::settle_el1_syscall_boundary(
             SOFT_A64_SEAT_SLOT,
             &dispatcher,
+            raw,
         ) {
-            Some(carrick_el1_abi::ServedBoundary::Completed) => {
+            crate::vcpu_loop::zone::El1SyscallBoundary::Completed(value) => {
                 drop(dispatcher);
                 self.report(|report| report.reply_census.ring_completed += 1)?;
                 let frame = SoftA64ForwardFrame::of(&raw);
-                let value = raw.args[0] as i64;
                 lane.seat_mut().complete_forward(task, frame, value)?;
                 return lane.loaded_syscall_boundary();
             }
-            Some(
-                carrick_el1_abi::ServedBoundary::ReplayOriginal { x0 }
-                | carrick_el1_abi::ServedBoundary::ForwardOriginal { x0 },
-            ) => {
-                let orig = carrick_el1_abi::get_orig_arg0(SOFT_A64_SEAT_SLOT);
-                raw.args[0] = if orig != 0 { orig } else { x0 };
-            }
-            None => {}
-        }
+            crate::vcpu_loop::zone::El1SyscallBoundary::Forward(raw) => raw,
+        };
         let frame = SoftA64ForwardFrame::of(&raw);
         let context = binding.fresh_context()?;
         let mut request = SyscallRequest::from_raw(raw);
@@ -3802,6 +3836,21 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
                     self.host.dispatcher.lock().map_err(|_| {
                         TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
                     })?;
+                let boundary = carrick_kernel::el1_delegation::settle_el1_boundary_for(
+                    usize::from(slot.raw()),
+                    &dispatcher,
+                );
+                let exit = match exit {
+                    crate::vcpu_loop::zone::ZoneExit::Syscall { .. } => {
+                        crate::vcpu_loop::zone::ZoneExit::Syscall {
+                            completed: matches!(
+                                boundary,
+                                Some(carrick_el1_abi::ServedBoundary::Completed)
+                            ),
+                        }
+                    }
+                    other => other,
+                };
                 let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
                 crate::vcpu_loop::zone::handback_switched_current(
                     engine,
