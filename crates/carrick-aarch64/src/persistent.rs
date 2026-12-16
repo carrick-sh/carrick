@@ -856,11 +856,12 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
 
         // Lock order: host guard before guest queue, never inverted.
         let mut guard = acquire_offer_guard()?;
-        let queue = zone
-            .object_wait(key, &ShortLockSpin, &deliver_wake)
-            .map_err(|_| {
-                TrapError::Hypervisor("retained native service queue unavailable".into())
-            })?;
+        let Ok(queue) = zone.object_wait(key, &ShortLockSpin, &deliver_wake) else {
+            let _ = on_cancel(guard, reply);
+            return Err(TrapError::Hypervisor(
+                "retained native service queue unavailable".into(),
+            ));
+        };
         let mut offer_error: Option<TrapError> = None;
         let delivery = self
             .ticket
@@ -927,13 +928,22 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         on_cancel: impl FnOnce(),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
         let request = self.request();
-        let Some(RetainedServiceReply::Exec { manifest, .. }) = self.reply else {
+        let Some(RetainedServiceReply::Exec {
+            manifest,
+            _pin: reply_pin,
+        }) = self.reply
+        else {
             return Err(TrapError::Hypervisor(
                 "retained native service missing exec manifest reply".into(),
             ));
         };
+        let key = carrick_sched_core::object_wait::ObjectWaitKey::native_service(
+            request.identity.birth.record,
+        )
+        .ok_or_else(|| TrapError::Hypervisor("retained native service lost wait key".into()))?;
         // SAFETY: intake resolved and pinned the complete aligned manifest;
-        // completion has not yet released it.
+        // `reply_pin` keeps any dynamic metadata extent alive through the
+        // sealed write below.
         let sealed = unsafe { manifest.as_ref() }
             .seal(request.identity, receipt, backing, entry)
             .filter(|sealed| {
@@ -951,10 +961,6 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         let slot = self.slot;
         let deliver = self.deliver;
         let ticket = self.ticket;
-        let key = carrick_sched_core::object_wait::ObjectWaitKey::native_service(
-            request.identity.birth.record,
-        )
-        .ok_or_else(|| TrapError::Hypervisor("retained native service lost wait key".into()))?;
         let deliver_wake = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
             '_,
             carrick_el1_abi::Aarch64ParkedContext,
@@ -966,16 +972,20 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
                 .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
                 .cast::<carrick_el1_abi::ZoneTables>()
         };
-        let queue = zone
-            .object_wait(key, &carrick_sched_core::ShortLockSpin, &deliver_wake)
-            .map_err(|_| {
-                TrapError::Hypervisor("retained native service exec queue unavailable".into())
-            })?;
+        let Ok(queue) = zone.object_wait(key, &carrick_sched_core::ShortLockSpin, &deliver_wake)
+        else {
+            on_cancel();
+            return Err(TrapError::Hypervisor(
+                "retained native service exec queue unavailable".into(),
+            ));
+        };
         let delivery = ticket.publish_exec_prepared(receipt, (), |_, ()| {
-            // SAFETY: `self.reply` retains the pinned aligned manifest until
-            // `publish_exec_prepared` releases the cell.
+            // SAFETY: `reply_pin` (or the retained EL1 region for bootstrap
+            // metadata) keeps the aligned manifest mapped until this write
+            // finishes.
             unsafe { manifest.as_ptr().write(sealed) };
         });
+        drop(reply_pin);
         let queue = match delivery {
             Ok(()) => queue,
             Err((_, ticket, ())) => {
@@ -2225,5 +2235,178 @@ mod retained_native_service_tests {
                 Ok(ServiceResult::Refused)
             );
         }
+    }
+
+    #[test]
+    fn publish_exec_prepared_retains_dynamic_manifest_pin_through_sealed_write() {
+        use carrick_core_abi::service::{
+            ExecAdoptionReceipt, ExecCapabilityId, ExecPayloadDescriptor, ExecSuccessorBacking,
+            ExecSuccessorEntry, ExecSuccessorManifest,
+        };
+        use carrick_el1_abi::{EL1_DYNAMIC_METADATA_BASE, ReservationMm};
+        use carrick_guest_arch::{
+            Asid, FrameGpa, GuestLen, GuestVa, KernelVa, NativeOrdinal, RootGpa, UserVa,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TrackedPin(Arc<AtomicBool>);
+        impl Drop for TrackedPin {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dynamic_manifest_va = EL1_DYNAMIC_METADATA_BASE + 0x2000;
+        let payload_offset = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize + 0x2000;
+        let payload_va = carrick_el1_abi::EL1_REGION_BASE + payload_offset as u64;
+        let operation = ServiceOperation::Exec {
+            capability: ExecCapabilityId::new(NonZeroU64::MIN),
+            payload: ExecPayloadDescriptor::checked(
+                GuestVa::new(payload_va),
+                GuestLen::new(64),
+                NativeOrdinal::new(221),
+            )
+            .unwrap(),
+        };
+
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let base = region.as_mut_ptr();
+        // SAFETY: zeroed aligned region owned by this test.
+        let zone = unsafe { &*(base.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>()) };
+        let task = unsafe {
+            &*(base
+                .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                .cast::<CurrentTask>())
+        };
+        let control_offset = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize + 0x1000;
+        let control_va = carrick_el1_abi::EL1_REGION_BASE + control_offset as u64;
+        let control_ptr = NonNull::new(unsafe { base.add(control_offset) })
+            .unwrap()
+            .cast::<ThreadControlSlot>();
+        let control = unsafe { control_ptr.as_ref() };
+        let generation = NonZeroU64::new(1).unwrap();
+        let identity = ThreadIdentity {
+            tid: 101,
+            serial: generation.get(),
+            mm: 1,
+            generation: SnapshotGeneration::INITIAL.raw(),
+            control_slot: control_va,
+            ..Default::default()
+        };
+        let record_id = zone.alloc_record(identity).unwrap();
+        let record = zone.record_ref(record_id);
+        assert!(zone.mark_native_owned(record_id));
+        let key = ObjectWaitKey::native_service(record).unwrap();
+        zone.bind_object_wait(key, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+        unsafe {
+            zone.record(record_id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+        control.reset_for_host_birth(BlockedMask(0)).unwrap();
+        let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+        custody.commit_registration();
+        custody.commit_native_signal_owner();
+        core::mem::forget(custody);
+        control.bind_zone_record(record);
+        let birth = ServiceBirth {
+            origin: ServiceOrigin::Descendant,
+            process: TaskKey {
+                id: TaskId::from_registry_allocation(NonZeroI32::new(101).unwrap()),
+                serial: TaskSerial::from_registry_allocation(generation),
+            },
+            thread: EntryThreadGeneration::from_raw(generation.get()),
+            record,
+            mm: unsafe {
+                El1MmHandle::from_admitted_owner(
+                    NonZeroU64::MIN,
+                    ReservationMm::new(1).unwrap(),
+                    NonZeroU64::MIN,
+                )
+            },
+        };
+        control.service.bind(birth).unwrap();
+        let request = control
+            .service
+            .publish_with_reply(
+                birth,
+                SnapshotGeneration::INITIAL,
+                operation,
+                None,
+                Some(KernelVa::new(dynamic_manifest_va)),
+            )
+            .unwrap();
+        task.service_notice
+            .publish(request.identity.into())
+            .unwrap();
+
+        let successor_mm = ReservationMm::new(9).unwrap();
+        let root_generation = NonZeroU64::new(42).unwrap();
+        let mut manifest_box = Box::new(ExecSuccessorManifest::propose(
+            request.identity,
+            successor_mm,
+            root_generation,
+        ));
+        let manifest_ptr = NonNull::from(&mut *manifest_box).cast::<u8>();
+        let pin_dropped = Arc::new(AtomicBool::new(false));
+        let pin_flag = Arc::clone(&pin_dropped);
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        let service = unsafe {
+            RetainedNativeService::<TrackedPin, ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |addr, _len, _align| {
+                    assert_eq!(addr, dynamic_manifest_va);
+                    Ok((manifest_ptr, TrackedPin(Arc::clone(&pin_flag))))
+                },
+            )
+        }
+        .unwrap()
+        .expect("pending Exec notice");
+
+        let receipt = ExecAdoptionReceipt::checked(NonZeroU64::new(77).unwrap()).unwrap();
+        let backing = ExecSuccessorBacking {
+            root: RootGpa::page_aligned(FrameGpa::new(0x40_0000)).unwrap(),
+            asid: Asid::from_registry_allocation(core::num::NonZeroU16::new(5).unwrap()),
+            asid_generation: NonZeroU64::new(3).unwrap(),
+        };
+        let entry = ExecSuccessorEntry {
+            entry: UserVa::new(0x40_1000),
+            stack_pointer: UserVa::new(0x7fff_0000),
+        };
+        let mut pin_live_at_seal = false;
+        service
+            .publish_exec_prepared(
+                receipt,
+                successor_mm,
+                root_generation,
+                backing,
+                entry,
+                || {
+                    pin_live_at_seal = !pin_dropped.load(Ordering::Acquire);
+                    Ok(())
+                },
+                || panic!("uncontested exec publish must not cancel"),
+            )
+            .expect("publish_exec_prepared must succeed");
+        assert!(
+            pin_live_at_seal,
+            "dynamic ExecSuccessorManifest pin must stay live through on_seal and sealed write"
+        );
+        assert!(
+            pin_dropped.load(Ordering::Acquire),
+            "dynamic ExecSuccessorManifest pin must drop once publish_exec_prepared finishes"
+        );
+        let view = manifest_box
+            .open(request.identity, receipt)
+            .expect("sealed manifest written while pinned");
+        assert_eq!(view.successor_mm, successor_mm);
+        assert_eq!(view.root_generation, root_generation);
     }
 }

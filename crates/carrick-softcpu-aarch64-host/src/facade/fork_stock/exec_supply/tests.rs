@@ -802,6 +802,178 @@ fn soft_exec_settle_op12_retires_unpublished_predecessor_and_frees_successor_on_
     );
 }
 
+/// #4170 P0-2: Op 12 (`GRANT_OP_EXEC_SETTLE`) on soft A64 when the replaced
+/// predecessor is still published in `zone.spaces` commits `NativeExecOwner`
+/// settlement ONCE, transitions the receipt from `adopted` to
+/// `release_permitted` in `ExecPredecessorCustody`, and answers
+/// `[METADATA_GRANT_SUCCESS, 1, 0, 0]` (`ExecSettleOutcome::Deferred`, never
+/// `DENIED`). Once the predecessor is unpublished, op 10
+/// (`GRANT_OP_CHILD_RECLAIM`) drains `release_permitted` and releases the
+/// predecessor physically ONCE (`[METADATA_GRANT_SUCCESS, 1, 0, 0]`).
+#[test]
+fn soft_exec_settle_op12_defers_published_predecessor_and_drains_on_reclaim() {
+    use carrick_el1_abi::GRANT_OP_CHILD_RECLAIM;
+
+    let mut c = ExecCarrier::new();
+    let succ_mm = ReservationMm::new(SUCCESSOR_MM).unwrap();
+    let succ_gen = NonZeroU64::new(SUCCESSOR_GEN).unwrap();
+    let (svc, id, ctrl, manifest_va) =
+        c.take_exec_service(c.child_owner, succ_mm, succ_gen, 0x3000, 0x4000, 0x5000);
+
+    let (image, _) = sample_exec_image("/bin/deferred_predecessor");
+    let mut image_slot = Some(image);
+    serve_soft_native_child_exec(&mut c.stage2, &c.stock, svc, |_, _, _| {
+        Ok(image_slot.take().unwrap())
+    })
+    .unwrap();
+    let Ok(ServiceResult::ExecPrepared(receipt)) = (unsafe { &*ctrl }).service.consume(id) else {
+        panic!("expected ExecPrepared");
+    };
+    let manifest = unsafe {
+        &*c.region
+            .add((manifest_va.raw() - EL1_REGION_BASE) as usize)
+            .cast::<ExecSuccessorManifest>()
+    };
+    let view = manifest.open(id, receipt).unwrap();
+    let succ_space = c.zone().spaces.publish_closed(SUCCESSOR_MM, 0, 0).unwrap();
+    assert!(c.zone().spaces.mark_initial_bindable(succ_space));
+    let noop_wake = |_, _| None;
+
+    c.install_stopped_lane(
+        CHILD_MM,
+        c.child_ttbr0,
+        id.birth.thread.raw(),
+        id.execution.raw(),
+        CHILD_GEN,
+    );
+    let adopt =
+        NativeExecAdoption::new(receipt, manifest_va, ExecPredecessorCustody::Replace).unwrap();
+    let adopt_va = c.write_stack_record(adopt);
+    let adopt_reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_EXEC_ADOPT,
+        [adopt_va.raw(), u64::from(CPU), 0, 0],
+        c.child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(adopt_reply[0], METADATA_GRANT_SUCCESS);
+    assert_eq!(c.stock.exec_predecessor_counts(), (1, 0));
+    c.zone().spaces.open(succ_space);
+
+    let succ_ttbr = (u64::from(view.asid.raw()) << 48) | view.root.address().raw();
+    c.install_stopped_lane(
+        SUCCESSOR_MM,
+        succ_ttbr,
+        id.birth.thread.raw(),
+        id.execution.raw(),
+        SUCCESSOR_GEN,
+    );
+
+    // Predecessor `CHILD_MM` is STILL published in `zone.spaces`: op 12 commits
+    // exec settlement once and returns Deferred (`[SUCCESS, 1, 0, 0]`).
+    let deferred = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_EXEC_SETTLE,
+        [
+            CHILD_MM,
+            SUCCESSOR_MM,
+            u64::from(CPU),
+            ExecCommitEffects::COMPLETE.bits(),
+        ],
+        succ_ttbr,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        deferred,
+        [METADATA_GRANT_SUCCESS, 1, 0, 0],
+        "op 12 with published predecessor must answer Deferred ([SUCCESS, 1, 0, 0]), never DENIED"
+    );
+    assert_eq!(c.stock.exec_owner_census().settled, 1);
+    assert_eq!(
+        c.stock.exec_predecessor_counts(),
+        (0, 1),
+        "deferred predecessor must move adopted -> release_permitted"
+    );
+
+    // Replay of op 12 is refused (`DENIED`) and does not double-count `settled`.
+    let replay = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_EXEC_SETTLE,
+        [
+            CHILD_MM,
+            SUCCESSOR_MM,
+            u64::from(CPU),
+            ExecCommitEffects::COMPLETE.bits(),
+        ],
+        succ_ttbr,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(replay[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(c.stock.exec_owner_census().settled, 1);
+    assert_eq!(c.stock.exec_predecessor_counts(), (0, 1));
+
+    // Unpublish predecessor `CHILD_MM`, then invoke op 10 (`GRANT_OP_CHILD_RECLAIM`)
+    // on an idle Retired lane: `drain_soft_exec_predecessors_locked` releases the
+    // deferred predecessor physically ONCE and reports X1 = 1!
+    let child_idx = c.zone().spaces.find(CHILD_MM).unwrap();
+    c.zone().spaces.close(child_idx);
+    c.zone().spaces.free(child_idx);
+
+    const IDLE_TTBR: u64 = 0x2d_001f_8000;
+    c.zone().spaces.set_idle_ttbr(IDLE_TTBR);
+    let slot0 = SlotId::new(CPU as u8);
+    assert!(c.zone().occupancy.replace(
+        carrick_sched_core::ExecutionSlot::zone(slot0),
+        SUCCESSOR_MM,
+        0
+    ));
+    let retire_id = ThreadIdentity {
+        tid: 41,
+        generation: id.execution.raw(),
+        mm: SUCCESSOR_MM,
+        serial: id.birth.thread.raw(),
+        ..Default::default()
+    };
+    c.zone().publish_terminal(slot0, retire_id);
+    assert!(c.zone().accept_terminal(slot0, retire_id));
+
+    let reclaim_reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [SUCCESSOR_MM, 0, u64::from(CPU), 0],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reclaim_reply,
+        [METADATA_GRANT_SUCCESS, 1, 0, 0],
+        "op 10 reclaim must drain the deferred exec predecessor once"
+    );
+    assert_eq!(
+        c.stock.exec_predecessor_counts(),
+        (0, 0),
+        "drained exec predecessor must leave release_permitted empty"
+    );
+    // Only the live successor remains for teardown (predecessor already drained!).
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+}
+
 #[test]
 fn soft_exec_cancel_op13_publish_cancel_loader_error_and_teardown_release_all_windows() {
     let mut c = ExecCarrier::new();

@@ -633,6 +633,8 @@ unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for MmAccessLiveResolve
                 .is_some_and(|end| end <= pool_end)
             && let Some(identity) = self.custody.stage2_record_covering(base, requested_len)
             && let Some(snapshot) = self.custody.stage2_record_snapshot(identity.record_id)
+            && identity.vm_generation == snapshot.vm_generation
+            && self.custody.setup_generation() == Some(snapshot.vm_generation)
             && snapshot.mapped
             && !snapshot.retirement_requested
             && let Some(entry) = self
