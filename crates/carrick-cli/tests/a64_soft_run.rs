@@ -2349,3 +2349,103 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
         started.elapsed()
     );
 }
+
+/// Compile one static AArch64 fixture into an existing rootfs directory at `/name`.
+fn compile_fixture_into(rootfs: &Path, source: &str, name: &str) {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(source);
+    let elf = rootfs.join(name);
+    let compile = Command::from_std(carrick_test_support::static_fixture_cc_command(
+        &source, &elf,
+    ))
+    .timeout(Duration::from_secs(30))
+    .output()
+    .expect("run cc");
+    assert!(
+        compile.status.success(),
+        "compile {}: {}; stderr: {}",
+        source.display(),
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+}
+
+/// #4102 L6a-2 PR 3: two live processes on soft AArch64 — parent forks a child,
+/// child mutates COW global data and stack and exits 42, parent waits via wait4,
+/// verifies COW isolation and its own root COW write, and exits 0.
+#[test]
+fn soft_run_fork_child_writes_cow_and_parent_waits() {
+    let rootfs = fixture_rootfs("a64_fork_wait.c", "fork_wait");
+    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "soft_run_fork_child_writes_cow_and_parent_waits failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
+        out.status
+    );
+    assert!(
+        stdout.contains("CHILD_COW\n") && stdout.contains("PARENT_OK\n"),
+        "expected CHILD_COW and PARENT_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
+/// #4102 L6a-2 PR 3: two live processes on soft AArch64 — parent forks a child,
+/// child calls execve("/exec_helper") through ServiceOperation::Exec + ops 11-12,
+/// helper prints EXEC_HELPER and exits 55, parent reaps exit 55 via wait4.
+#[test]
+fn soft_run_fork_child_execs_helper_and_parent_waits() {
+    let rootfs = fixture_rootfs("a64_fork_exec_wait.c", "fork_exec_wait");
+    compile_fixture_into(rootfs.path(), "a64_exec_helper.S", "exec_helper");
+    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_exec_wait");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "soft_run_fork_child_execs_helper_and_parent_waits failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
+        out.status
+    );
+    assert!(
+        stdout.contains("EXEC_HELPER\n") && stdout.contains("PARENT_EXEC_OK\n"),
+        "expected EXEC_HELPER and PARENT_EXEC_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}
+
+/// #4102 L6a-2 PR 3: fork + exit_group beside a live sibling CLONE_THREAD worker
+/// on soft AArch64 — sibling blocks on a ring pipe while parent forks a child,
+/// child exits 37 via exit_group, parent reaps child via wait4 and then wakes
+/// and joins the live sibling thread via clear_child_tid futex.
+#[test]
+fn soft_run_fork_beside_live_sibling_thread() {
+    let rootfs = fixture_rootfs("a64_fork_live_thread.c", "fork_live_thread");
+    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_live_thread");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "soft_run_fork_beside_live_sibling_thread failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
+        out.status
+    );
+    assert!(
+        stdout.contains("FORK_CHILD\n")
+            && stdout.contains("WORKER_DONE\n")
+            && stdout.contains("FORK_THREAD_OK\n"),
+        "expected FORK_CHILD, WORKER_DONE, and FORK_THREAD_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "must execute through the shared executor pool: {record}"
+    );
+}

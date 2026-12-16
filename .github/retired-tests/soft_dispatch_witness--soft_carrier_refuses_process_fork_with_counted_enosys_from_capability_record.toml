@@ -1,0 +1,4 @@
+test = "soft_dispatch_witness::soft_carrier_refuses_process_fork_with_counted_enosys_from_capability_record"
+reason = "#4102 (L6a-2 PR 3): SoftAarch64Vmm::PROFILE now declares ProcessFork::Native and CowSupply::GuestGrant, so process fork is served natively instead of returning counted ENOSYS; capability refusal of ProcessFork::Refused remains witnessed by carrick-personality-linux and carrick-el1-linux."
+replaced_by = "a64_soft_run::soft_run_fork_child_writes_cow_and_parent_waits"
+pr = 4145

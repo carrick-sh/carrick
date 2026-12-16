@@ -5425,7 +5425,11 @@ where
     /// (#3901). Every policy row stays at the ARM default.
     const PROFILE: carrick_hal::carrier::CarrierProfile = carrick_hal::carrier::CarrierProfile {
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
-        policies: carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies,
+        policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
+            process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,
+            cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
+        },
     };
 
     fn carrier_counter_frequency(&self) -> Result<carrick_guest_arch::CounterFrequency, TrapError> {
