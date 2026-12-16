@@ -649,6 +649,34 @@ impl<V: Aarch64PersistentCarrier> HvpatchTaskEngineBindingState<V> {
     }
 }
 
+impl<V: Aarch64PersistentCarrier> HvpatchPersistentExecutor<V> {
+    fn new_unloaded(
+        executor_id: ExecutorId,
+        lifecycle_mappings: Option<Arc<ExecutorLifecycleMappings<V>>>,
+        lifecycle: V,
+        vcpu: V::Vcpu,
+        vcpu_identity: V::VcpuIdentity,
+        owner_token: V::OwnerToken,
+    ) -> Self {
+        Self {
+            executor_id,
+            lifecycle_mappings,
+            lifecycle: Some(lifecycle),
+            vcpu: Some(vcpu),
+            current: None,
+            binding: None,
+            cow_invalidation_observer: None,
+            loaded_task_only: None,
+            receipt: ExecutorCpuReceipt::default(),
+            vcpu_identity,
+            owner_token,
+            residency_generation: ResidencyGeneration::INITIAL,
+            resident_task: None,
+            bound_cpu: None,
+        }
+    }
+}
+
 impl<V: Aarch64PersistentCarrier> PersistentExecutorFactory
     for HvpatchPersistentExecutorFactory<V>
 {
@@ -664,22 +692,14 @@ impl<V: Aarch64PersistentCarrier> PersistentExecutorFactory
         carrick_kernel::kernel::publish_idle_root(V::carrier_maintenance_ttbr(&lifecycle)?);
         let vcpu_identity = V::persistent_vcpu_identity(&vcpu);
         let owner_token = V::current_owner_token();
-        Ok(HvpatchPersistentExecutor {
-            executor_id: executor,
-            lifecycle_mappings: self.lifecycle_mappings.clone(),
-            lifecycle: Some(lifecycle),
-            vcpu: Some(vcpu),
-            current: None,
-            binding: None,
-            cow_invalidation_observer: None,
-            loaded_task_only: None,
-            receipt: ExecutorCpuReceipt::default(),
+        Ok(HvpatchPersistentExecutor::new_unloaded(
+            executor,
+            self.lifecycle_mappings.clone(),
+            lifecycle,
+            vcpu,
             vcpu_identity,
             owner_token,
-            residency_generation: ResidencyGeneration::INITIAL,
-            resident_task: None,
-            bound_cpu: None,
-        })
+        ))
     }
 }
 
@@ -2936,9 +2956,7 @@ mod persistent_native_member_forward_tests {
     /// exits still return `TrapError::Hypervisor`.
     #[test]
     fn serial_host_wait_in_guest_classifies_native_member_syscall_and_preserves_host_error() {
-        use super::{
-            ExecutorCpuReceipt, HvpatchPersistentExecutor, PersistentExecutor, ResidencyGeneration,
-        };
+        use super::{HvpatchPersistentExecutor, PersistentExecutor};
         use crate::vcpu_loop::executor::ExecutorId;
         use carrick_aarch64::persistent::{
             Aarch64CarrierMetadata, Aarch64ExecutorFactory, Aarch64NativeService,
@@ -3670,29 +3688,21 @@ mod persistent_native_member_forward_tests {
 
         let slot = carrick_el1_abi::SlotId::from_index(0).unwrap();
         let make_executor = |switch_record: Option<carrick_el1_abi::RecordId>, native_nr| {
-            HvpatchPersistentExecutor {
-                executor_id: ExecutorId::for_transitional_thread(
-                    carrick_hal::ThreadId::synthetic_for_tests(1),
-                )
-                .unwrap(),
-                lifecycle: Some(TestIdleCarrier {
+            let mut executor = HvpatchPersistentExecutor::new_unloaded(
+                ExecutorId::for_transitional_thread(carrick_hal::ThreadId::synthetic_for_tests(1))
+                    .unwrap(),
+                None,
+                TestIdleCarrier {
                     slot,
                     native_nr,
                     switch_record,
-                }),
-                vcpu: Some(TestVcpu { slot: 0 }),
-                current: None,
-                binding: None,
-                cow_invalidation_observer: None,
-                loaded_task_only: None,
-                receipt: ExecutorCpuReceipt::default(),
-                vcpu_identity: 1,
-                owner_token: 1,
-                residency_generation: ResidencyGeneration::INITIAL,
-                resident_task: None,
-                bound_cpu: Some(0),
-                lifecycle_mappings: None,
-            }
+                },
+                TestVcpu { slot: 0 },
+                1,
+                1,
+            );
+            executor.note_bound_cpu(Some(0));
+            executor
         };
 
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();

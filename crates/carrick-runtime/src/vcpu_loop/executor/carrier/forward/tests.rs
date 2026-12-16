@@ -1195,7 +1195,6 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
     };
     use carrick_el1_abi::MetadataResolutionError;
-    use carrick_guest_mem::GuestVa;
     use carrick_hal::retained_metadata::{
         RetainedMetadataBacking, RetainedMetadataExtent, RetainedMetadataMapper,
     };
@@ -1218,19 +1217,14 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         }
     }
     struct TestExtent {
-        base: GuestVa,
+        extent: carrick_el1_abi::MetadataExtent,
         backing: Arc<dyn RetainedMetadataBacking>,
     }
     impl RetainedMetadataExtent for TestExtent {
         type Pin = TestPin;
         fn pin(&self) -> Result<TestPin, MetadataResolutionError> {
             Ok(TestPin {
-                extent: carrick_el1_abi::MetadataExtent::new(
-                    self.base.raw(),
-                    self.backing.mapped_len() as u64,
-                    1,
-                )
-                .ok_or(MetadataResolutionError::InvalidExtent)?,
+                extent: self.extent,
                 host: std::ptr::NonNull::new(self.backing.host_base().as_mut_ptr())
                     .ok_or(MetadataResolutionError::InvalidExtent)?,
             })
@@ -1292,12 +1286,13 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
             backing: Arc<dyn RetainedMetadataBacking>,
         ) -> Result<TestExtent, MetadataResolutionError> {
             let idx = self.next_index.fetch_add(1, Ordering::AcqRel);
-            Ok(TestExtent {
-                base: GuestVa::new(
-                    carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + (idx as u64) * 0x10_0000,
-                ),
-                backing,
-            })
+            let extent = carrick_el1_abi::MetadataExtent::new(
+                carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + (idx as u64) * 0x10_0000,
+                backing.mapped_len() as u64,
+                1,
+            )
+            .ok_or(MetadataResolutionError::InvalidExtent)?;
+            Ok(TestExtent { extent, backing })
         }
     }
 
