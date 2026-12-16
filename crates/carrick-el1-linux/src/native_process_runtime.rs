@@ -15672,6 +15672,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             !core::ptr::eq(resources.control, self.control) || resources.members.len() > 1
         })
     }
+    fn realtime_offset(&self) -> Option<u64> {
+        self.source.zone.realtime_offset()
+    }
     fn clock_sleep(
         &mut self,
         request: carrick_personality_linux::sleep::SleepRequest,
