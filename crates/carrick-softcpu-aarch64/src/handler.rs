@@ -30,9 +30,9 @@ use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::aarch64::stage1_walk::Aarch64Fault;
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
 #[cfg(not(all(test, feature = "loom")))]
-use core::sync::atomic::{AtomicU64, Ordering as HostOrdering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as HostOrdering};
 #[cfg(all(test, feature = "loom"))]
-use loom::sync::atomic::{AtomicU64, Ordering as HostOrdering};
+use loom::sync::atomic::{AtomicBool, AtomicU64, Ordering as HostOrdering};
 
 #[inline]
 fn exclusive_spin_hint() {
@@ -189,8 +189,10 @@ const EXCLUSIVE_STRIPE_COUNT: usize = 1024;
 #[cfg(all(test, feature = "loom"))]
 const EXCLUSIVE_STRIPE_COUNT: usize = 4;
 
-const STRIPE_LOCK_BIT: u64 = 1;
-const STRIPE_GEN_STEP: u64 = 2;
+#[cfg(not(all(test, feature = "loom")))]
+const EXCLUSIVE_WATCH_SLOTS: usize = 8;
+#[cfg(all(test, feature = "loom"))]
+const EXCLUSIVE_WATCH_SLOTS: usize = 2;
 
 /// Width and layout of an Armv8-A Load-Exclusive / Store-Exclusive transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,8 +244,10 @@ pub struct ExclusiveToken(ExclusiveTokenInner);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExclusiveTokenInner {
-    /// Even 63-bit write generation sampled from [`ExclusiveGranuleTable`].
-    Granule(u64),
+    /// Exact 64-byte granule reservation watch in [`ExclusiveGranuleTable`],
+    /// keyed by the aligned granule PA, stripe watch slot, and monotonic
+    /// non-zero ticket.
+    Granule { granule: u64, ticket: u64, slot: u8 },
     /// Exclusivity cannot be proven (e.g., a host-shared ABI page mutated by
     /// raw host atomics outside [`ExclusiveGranuleTable`]): `StoreExclusive`
     /// fails closed (`status = 1`) without mutating memory.
@@ -305,32 +309,129 @@ impl StripeLockSet {
 
 enum HeldStripes {
     Empty,
-    One(usize, u64),
-    Two([(usize, u64); 2]),
-    Many(Vec<(usize, u64)>),
+    One(usize),
+    Two([usize; 2]),
+    Many(Vec<usize>),
 }
 
 struct StripeGuard<'a> {
     table: &'a ExclusiveGranuleTable,
     held: HeldStripes,
-    advance: bool,
+    /// When `Some((first_granule, last_granule))`, drop invalidates every active
+    /// watch slot in the held stripes whose exact 64-byte granule PA falls
+    /// within `[first_granule, last_granule]` before releasing the stripe locks.
+    invalidate_granules: Option<(u64, u64)>,
 }
 
 impl Drop for StripeGuard<'_> {
     fn drop(&mut self) {
-        let delta = if self.advance { STRIPE_GEN_STEP } else { 0 };
+        let invalidate = |idx: usize| {
+            let stripe = &self.table.stripes[idx];
+            if let Some((first_granule, last_granule)) = self.invalidate_granules {
+                stripe.invalidate_range_locked(first_granule, last_granule);
+            }
+            stripe.lock.store(false, HostOrdering::Release);
+        };
         match &self.held {
             HeldStripes::Empty => {}
-            HeldStripes::One(idx, epoch) => {
-                self.table.stripes[*idx].store(epoch.wrapping_add(delta), HostOrdering::Release);
-            }
-            HeldStripes::Two([(i0, g0), (i1, g1)]) => {
-                self.table.stripes[*i1].store(g1.wrapping_add(delta), HostOrdering::Release);
-                self.table.stripes[*i0].store(g0.wrapping_add(delta), HostOrdering::Release);
+            HeldStripes::One(idx) => invalidate(*idx),
+            HeldStripes::Two([i0, i1]) => {
+                invalidate(*i1);
+                invalidate(*i0);
             }
             HeldStripes::Many(entries) => {
-                for &(idx, epoch) in entries.iter().rev() {
-                    self.table.stripes[idx].store(epoch.wrapping_add(delta), HostOrdering::Release);
+                for &idx in entries.iter().rev() {
+                    invalidate(idx);
+                }
+            }
+        }
+    }
+}
+
+/// One active 64-byte granule reservation slot inside an [`ExclusiveStripe`].
+///
+/// Accessed exclusively while the owning stripe's `lock` is held, using
+/// `Relaxed` atomics so `carrick-softcpu-aarch64` stays `#![forbid(unsafe_code)]`
+/// and `loom`-verifiable.
+#[derive(Debug)]
+struct GranuleWatchSlot {
+    /// Aligned 64-byte granule PA (`pa & EXCLUSIVE_GRANULE_MASK`), valid iff
+    /// `ticket != 0`.
+    granule: AtomicU64,
+    /// Non-zero monotonic ticket within the stripe; `0` means vacant/invalidated.
+    ticket: AtomicU64,
+}
+
+impl GranuleWatchSlot {
+    fn new() -> Self {
+        Self {
+            granule: AtomicU64::new(0),
+            ticket: AtomicU64::new(0),
+        }
+    }
+}
+
+/// One hash stripe of [`ExclusiveGranuleTable`]: mutual exclusion for all
+/// guest accesses hashing to this stripe plus a fixed bank of exact-granule
+/// reservation watches so writes to a different granule (`+64 KiB`) never
+/// alias or revoke an unrelated open reservation.
+#[derive(Debug)]
+struct ExclusiveStripe {
+    lock: AtomicBool,
+    next_ticket: AtomicU64,
+    evict_cursor: AtomicU64,
+    watches: [GranuleWatchSlot; EXCLUSIVE_WATCH_SLOTS],
+}
+
+impl ExclusiveStripe {
+    fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            next_ticket: AtomicU64::new(0),
+            evict_cursor: AtomicU64::new(0),
+            watches: core::array::from_fn(|_| GranuleWatchSlot::new()),
+        }
+    }
+
+    fn acquire_watch_locked(&self, granule: u64) -> (u8, u64) {
+        let mut vacant = None;
+        for (slot, watch) in self.watches.iter().enumerate() {
+            let ticket = watch.ticket.load(HostOrdering::Relaxed);
+            if ticket != 0 {
+                if watch.granule.load(HostOrdering::Relaxed) == granule {
+                    return (slot as u8, ticket);
+                }
+            } else if vacant.is_none() {
+                vacant = Some(slot);
+            }
+        }
+        let slot = match vacant {
+            Some(slot) => slot,
+            None => {
+                let cursor = self.evict_cursor.load(HostOrdering::Relaxed);
+                self.evict_cursor
+                    .store(cursor.wrapping_add(1), HostOrdering::Relaxed);
+                (cursor as usize) % EXCLUSIVE_WATCH_SLOTS
+            }
+        };
+        let next = self.next_ticket.load(HostOrdering::Relaxed).wrapping_add(1);
+        let ticket = if next == 0 { 1 } else { next };
+        self.next_ticket.store(ticket, HostOrdering::Relaxed);
+        self.watches[slot]
+            .granule
+            .store(granule, HostOrdering::Relaxed);
+        self.watches[slot]
+            .ticket
+            .store(ticket, HostOrdering::Relaxed);
+        (slot as u8, ticket)
+    }
+
+    fn invalidate_range_locked(&self, first_granule: u64, last_granule: u64) {
+        for watch in &self.watches {
+            if watch.ticket.load(HostOrdering::Relaxed) != 0 {
+                let g = watch.granule.load(HostOrdering::Relaxed);
+                if g >= first_granule && g <= last_granule {
+                    watch.ticket.store(0, HostOrdering::Relaxed);
                 }
             }
         }
@@ -340,17 +441,19 @@ impl Drop for StripeGuard<'_> {
 /// Shared striped 64-byte granule monitor and mutual-exclusion table
 /// (Arm ARM DDI 0487 B2.9.4 Global Exclusive Monitor).
 ///
-/// Every stripe holds a single `AtomicU64` whose bit 0 is an exclusive
-/// critical-section lock and whose upper 63 bits form a monotonic even write
-/// generation. Any write to a 64-byte physical granule acquires its stripe(s)
-/// in strictly ascending order and advances the generation by `+2`, invalidating
-/// every peer reservation on that granule — including A→B→A writes and writes
-/// to a different word in the same 64-byte granule — while strictly ordering
-/// mixed-width guest accesses (including 128-bit `LDXP`/`STXP` vs 64-bit or
-/// 1-byte accesses) with happens-before edges.
+/// Every stripe holds a mutual-exclusion lock plus a bank of exact-granule
+/// reservation watches keyed by aligned 64-byte physical granule PA and a
+/// monotonic non-zero ticket. Any write to `[pa, pa + len)` acquires every
+/// touched stripe in ascending index order and invalidates ONLY active watches
+/// whose granule PA falls within `[first_granule, last_granule]`:
+/// - Writes to the same 64-byte granule (including A→A, A→B→A, and writes to
+///   other words in the same 64-byte granule) always invalidate the watch.
+/// - Writes to a different 64-byte granule that hashes to the same stripe
+///   (e.g. `+64 KiB`) leave the watch untouched and never cause false `STLXR`
+///   failures or livelock under a continuous unrelated writer.
 #[derive(Debug)]
 pub struct ExclusiveGranuleTable {
-    stripes: Box<[AtomicU64]>,
+    stripes: Box<[ExclusiveStripe]>,
 }
 
 impl Default for ExclusiveGranuleTable {
@@ -364,7 +467,7 @@ impl ExclusiveGranuleTable {
     pub fn new() -> Self {
         let mut stripes = Vec::with_capacity(EXCLUSIVE_STRIPE_COUNT);
         for _ in 0..EXCLUSIVE_STRIPE_COUNT {
-            stripes.push(AtomicU64::new(0));
+            stripes.push(ExclusiveStripe::new());
         }
         Self {
             stripes: stripes.into_boxed_slice(),
@@ -376,24 +479,24 @@ impl ExclusiveGranuleTable {
         ((pa >> EXCLUSIVE_GRANULE_SHIFT) as usize) & (EXCLUSIVE_STRIPE_COUNT - 1)
     }
 
-    fn lock_stripe(&self, idx: usize) -> u64 {
-        let stripe = &self.stripes[idx];
-        loop {
-            let observed = stripe.load(HostOrdering::Relaxed);
-            if observed & STRIPE_LOCK_BIT != 0 {
+    #[inline]
+    const fn granule_range(pa: u64, len: usize) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let first = pa & EXCLUSIVE_GRANULE_MASK;
+        let last = pa.saturating_add(len as u64 - 1) & EXCLUSIVE_GRANULE_MASK;
+        Some((first, last))
+    }
+
+    fn lock_stripe(&self, idx: usize) {
+        let lock = &self.stripes[idx].lock;
+        while lock
+            .compare_exchange_weak(false, true, HostOrdering::Acquire, HostOrdering::Relaxed)
+            .is_err()
+        {
+            while lock.load(HostOrdering::Relaxed) {
                 exclusive_spin_hint();
-                continue;
-            }
-            if stripe
-                .compare_exchange_weak(
-                    observed,
-                    observed | STRIPE_LOCK_BIT,
-                    HostOrdering::Acquire,
-                    HostOrdering::Relaxed,
-                )
-                .is_ok()
-            {
-                return observed;
             }
         }
     }
@@ -401,16 +504,20 @@ impl ExclusiveGranuleTable {
     fn lock_range(&self, pa: u64, len: usize) -> StripeGuard<'_> {
         let held = match StripeLockSet::for_range(pa, len) {
             StripeLockSet::Empty => HeldStripes::Empty,
-            StripeLockSet::One(idx) => HeldStripes::One(idx, self.lock_stripe(idx)),
+            StripeLockSet::One(idx) => {
+                self.lock_stripe(idx);
+                HeldStripes::One(idx)
+            }
             StripeLockSet::Two([i0, i1]) => {
-                let g0 = self.lock_stripe(i0);
-                let g1 = self.lock_stripe(i1);
-                HeldStripes::Two([(i0, g0), (i1, g1)])
+                self.lock_stripe(i0);
+                self.lock_stripe(i1);
+                HeldStripes::Two([i0, i1])
             }
             StripeLockSet::Many(idxs) => {
                 let mut locked = Vec::with_capacity(idxs.len());
                 for idx in idxs {
-                    locked.push((idx, self.lock_stripe(idx)));
+                    self.lock_stripe(idx);
+                    locked.push(idx);
                 }
                 HeldStripes::Many(locked)
             }
@@ -418,34 +525,41 @@ impl ExclusiveGranuleTable {
         StripeGuard {
             table: self,
             held,
-            advance: false,
+            invalidate_granules: None,
         }
     }
 
     /// Acquire the single 64-byte granule stripe containing `pa` for a
-    /// `LoadExclusive`, minting an [`ExclusiveToken`] for its exact observed
-    /// write generation. Releases the stripe without advancing its generation.
+    /// `LoadExclusive`, registering an exact-granule watch and minting an
+    /// [`ExclusiveToken`] bound to `(granule, slot, ticket)`.
     pub fn with_read_lock<R>(&self, pa: u64, f: impl FnOnce(ExclusiveToken) -> R) -> R {
-        let idx = Self::stripe_index(pa);
-        let epoch = self.lock_stripe(idx);
+        let granule = pa & EXCLUSIVE_GRANULE_MASK;
+        let idx = Self::stripe_index(granule);
+        self.lock_stripe(idx);
         let _guard = StripeGuard {
             table: self,
-            held: HeldStripes::One(idx, epoch),
-            advance: false,
+            held: HeldStripes::One(idx),
+            invalidate_granules: None,
         };
-        f(ExclusiveToken(ExclusiveTokenInner::Granule(epoch)))
+        let (slot, ticket) = self.stripes[idx].acquire_watch_locked(granule);
+        f(ExclusiveToken(ExclusiveTokenInner::Granule {
+            granule,
+            ticket,
+            slot,
+        }))
     }
 
     /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
-    /// order for a synchronized read, releasing without advancing generation.
+    /// order for a synchronized read, releasing without invalidating watches.
     pub fn with_read_range<R>(&self, pa: u64, len: usize, f: impl FnOnce() -> R) -> R {
         let _guard = self.lock_range(pa, len);
         f()
     }
 
     /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
-    /// order for a write. Advances the generation by `+2` iff `f` returns `Ok`;
-    /// on `Err` or panic, unlocks without bumping the generation.
+    /// order for a write. Invalidates exact-granule watches overlapping
+    /// `[pa, pa + len)` iff `f` returns `Ok`; on `Err` or panic, unlocks
+    /// without invalidating any watch.
     pub fn with_write_range<R, E>(
         &self,
         pa: u64,
@@ -454,62 +568,61 @@ impl ExclusiveGranuleTable {
     ) -> Result<R, E> {
         let mut guard = self.lock_range(pa, len);
         let value = f()?;
-        guard.advance = true;
+        guard.invalidate_granules = Self::granule_range(pa, len);
         Ok(value)
     }
 
-    /// Advance the write generation of every granule stripe covering
-    /// `[pa, pa + len)` (used after a host-shared ABI atomic write so any
-    /// guest monitor observing that stripe is invalidated).
+    /// Invalidate exact-granule watches overlapping `[pa, pa + len)` (used
+    /// after a host-shared ABI atomic write so any guest monitor observing
+    /// those granules is invalidated).
     pub fn bump_write_range(&self, pa: u64, len: usize) {
         let mut guard = self.lock_range(pa, len);
-        guard.advance = true;
+        guard.invalidate_granules = Self::granule_range(pa, len);
     }
 
     /// Attempt to commit a `StoreExclusive` at `pa` under `token`.
     ///
-    /// Returns `Ok(None)` without calling `f` if `token` is unprovable or if
-    /// ANY observer wrote ANY byte in the 64-byte granule since `token` was
-    /// minted (including A→B→A and writes to another word in the granule).
-    /// Otherwise holds exclusive mutual exclusion on the granule stripe while
-    /// `f` runs, advancing the generation by `+2` iff `f` returns `Ok`.
+    /// Returns `Ok(None)` without calling `f` if `token` is unprovable, if
+    /// `pa`'s 64-byte granule does not match `token`, or if ANY observer wrote
+    /// ANY byte in that exact 64-byte granule since `token` was minted
+    /// (including A→B→A and writes to another word in the granule).
+    /// Otherwise holds exclusive mutual exclusion on the granule's stripe while
+    /// `f` runs, invalidating the granule watch iff `f` returns `Ok`.
     pub fn try_exclusive_commit<R, E>(
         &self,
         pa: u64,
         token: ExclusiveToken,
         f: impl FnOnce() -> Result<R, E>,
     ) -> Result<Option<R>, E> {
-        let ExclusiveTokenInner::Granule(expected) = token.0 else {
+        let ExclusiveTokenInner::Granule {
+            granule,
+            ticket,
+            slot,
+        } = token.0
+        else {
             return Ok(None);
         };
-        let idx = Self::stripe_index(pa);
-        let stripe = &self.stripes[idx];
-        loop {
-            match stripe.compare_exchange_weak(
-                expected,
-                expected | STRIPE_LOCK_BIT,
-                HostOrdering::Acquire,
-                HostOrdering::Acquire,
-            ) {
-                Ok(_) => {
-                    let mut guard = StripeGuard {
-                        table: self,
-                        held: HeldStripes::One(idx, expected),
-                        advance: false,
-                    };
-                    let value = f()?;
-                    guard.advance = true;
-                    return Ok(Some(value));
-                }
-                Err(observed) if observed == (expected | STRIPE_LOCK_BIT) => {
-                    // Another thread transiently holds the read/commit lock at
-                    // this exact generation; wait for it to either release at
-                    // `expected` (reader) or advance to `expected + 2` (writer).
-                    exclusive_spin_hint();
-                }
-                Err(_) => return Ok(None),
-            }
+        let target_granule = pa & EXCLUSIVE_GRANULE_MASK;
+        let slot_idx = usize::from(slot);
+        if target_granule != granule || slot_idx >= EXCLUSIVE_WATCH_SLOTS || ticket == 0 {
+            return Ok(None);
         }
+        let idx = Self::stripe_index(granule);
+        self.lock_stripe(idx);
+        let mut guard = StripeGuard {
+            table: self,
+            held: HeldStripes::One(idx),
+            invalidate_granules: None,
+        };
+        let watch = &self.stripes[idx].watches[slot_idx];
+        if watch.ticket.load(HostOrdering::Relaxed) != ticket
+            || watch.granule.load(HostOrdering::Relaxed) != granule
+        {
+            return Ok(None);
+        }
+        let value = f()?;
+        guard.invalidate_granules = Some((granule, granule));
+        Ok(Some(value))
     }
 }
 
