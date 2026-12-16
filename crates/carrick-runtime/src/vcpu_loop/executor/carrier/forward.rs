@@ -743,7 +743,18 @@ pub(in crate::vcpu_loop) fn classify_owner_syscall_outcome(
     OwnerSyscallSettlement,
     Option<crate::vcpu_loop::binding::OwnedSyscallResume>,
 ) {
-    let (routed, copyin_resume) = crate::vcpu_loop::binding::owner_copyin_route(outcome);
+    let (routed, copyin_resume) = match outcome.split_suspended_owner() {
+        Ok(route) => {
+            let (action, operation) = route.into_parts();
+            (
+                action.into_dispatch_outcome(),
+                Some(
+                    crate::vcpu_loop::binding::OwnedSyscallResume::from_suspended_owner(operation),
+                ),
+            )
+        }
+        Err(other) => (other, None),
+    };
     let step = match routed {
         DispatchOutcome::IpcLockContended(pending) => {
             OwnerSyscallSettlement::IpcLockContended(pending)
