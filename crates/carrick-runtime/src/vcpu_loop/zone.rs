@@ -719,7 +719,7 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
             slot,
             zone.record_ref(current),
             None,
-            "hvf_loaded",
+            "persistent_loaded",
         )
         .into_runtime_error());
     }
@@ -1087,7 +1087,7 @@ where
                     slot,
                     zone.record_ref(current),
                     None,
-                    "hvf_loaded",
+                    "persistent_loaded",
                 )
                 .into_runtime_error()
                 .into());
@@ -4935,7 +4935,7 @@ mod ipc_tests {
             matches!(
                 err,
                 RuntimeError::NativeMemberForwardUnsupported {
-                    lane: "hvf_loaded",
+                    lane: "persistent_loaded",
                     slot: 0,
                     record,
                     incarnation,
