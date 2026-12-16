@@ -839,20 +839,6 @@ pub(crate) trait PersistentExecutor: 'static {
     }
 }
 
-/// Global count of ring-owned member EL0 crossings refused on HVF lanes
-/// (#4118 P0 #1 / #4125): HVF does not yet route ring-owned member forwards
-/// through the shared member-service owner, so both loaded and idle HVF exits
-/// fail closed with a typed, counted, named outcome instead of a hypervisor
-/// error or host-custody transfer.
-static HVF_NATIVE_MEMBER_FORWARD_REFUSED: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-
-/// Total count of HVF ring-owned member forward refusals recorded in this host
-/// process.
-pub(crate) fn native_member_forward_refusal_count() -> u64 {
-    HVF_NATIVE_MEMBER_FORWARD_REFUSED.load(std::sync::atomic::Ordering::Acquire)
-}
-
 /// Typed, counted, named refusal for a ring-owned thread-group member crossing
 /// surfaced on an HVF lane that does not yet serve native-owned member
 /// forwards (#4118 P0 #1 / #4125).
@@ -865,15 +851,18 @@ pub(crate) struct NativeMemberForwardRefusal {
 }
 
 impl NativeMemberForwardRefusal {
-    /// Record one refusal in the process-wide counter and construct its typed
-    /// outcome.
+    /// Record one refusal in the carrier's per-zone counter and construct its
+    /// typed outcome.
     pub(crate) fn record(
+        zone: &carrick_el1_abi::ZoneTables,
         slot: carrick_el1_abi::SlotId,
         record: carrick_el1_abi::RecordRef,
         native: Option<u64>,
         lane: &'static str,
     ) -> Self {
-        HVF_NATIVE_MEMBER_FORWARD_REFUSED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        zone.counters
+            .native_member_forward_refusals
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Self {
             lane,
             slot,
@@ -934,6 +923,7 @@ pub(crate) fn classify_hvf_idle_el0_exit(
         ) {
             return Ok(GuestIdleExit::NativeMemberForwardUnsupported(
                 NativeMemberForwardRefusal::record(
+                    zone,
                     slot,
                     zone.record_ref(record),
                     native,
@@ -2814,9 +2804,7 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
 
 #[cfg(test)]
 mod hvf_native_member_forward_tests {
-    use super::{
-        GuestIdleExit, TrapError, classify_hvf_idle_el0_exit, native_member_forward_refusal_count,
-    };
+    use super::{GuestIdleExit, TrapError, classify_hvf_idle_el0_exit};
 
     fn zeroed_zone() -> Box<carrick_el1_abi::ZoneTables> {
         let layout = std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>();
@@ -2866,7 +2854,6 @@ mod hvf_native_member_forward_tests {
             resume_pc: 0x4004,
             current_guest_sp: None,
         };
-        let before = native_member_forward_refusal_count();
         let outcome = classify_hvf_idle_el0_exit(&zone, slot, syscall_exit)
             .expect("native-owned member forward on HVF idle must return typed outcome, not TrapError::Hypervisor");
         let GuestIdleExit::NativeMemberForwardUnsupported(refusal) = outcome else {
@@ -2877,9 +2864,11 @@ mod hvf_native_member_forward_tests {
         assert_eq!(refusal.record, zone.record_ref(member));
         assert_eq!(refusal.native, Some(64));
         assert_eq!(
-            native_member_forward_refusal_count() - before,
+            zone.counters
+                .native_member_forward_refusals
+                .load(std::sync::atomic::Ordering::Acquire),
             1,
-            "refusal counter must increment by exactly 1"
+            "per-carrier zone refusal counter must increment by exactly 1"
         );
         assert!(
             matches!(
@@ -2910,7 +2899,6 @@ mod hvf_native_member_forward_tests {
                 .is_queued()
         );
         assert_eq!(host_zone.switch_in(slot, &passes), Some(host_rec));
-        let before_host = native_member_forward_refusal_count();
         let err = classify_hvf_idle_el0_exit(
             &host_zone,
             slot,
@@ -2931,8 +2919,11 @@ mod hvf_native_member_forward_tests {
         .expect_err("host-owned unexpected idle EL0 exit must stay TrapError::Hypervisor");
         assert!(matches!(err, TrapError::Hypervisor(_)));
         assert_eq!(
-            native_member_forward_refusal_count(),
-            before_host,
+            host_zone
+                .counters
+                .native_member_forward_refusals
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
             "host-owned idle EL0 exit must not increment native-member refusal counter"
         );
     }

@@ -734,6 +734,7 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
         // #4125): refuse with a typed, counted, named outcome before settling
         // boundary or transferring custody to host adoption.
         return Err(executor::backend::NativeMemberForwardRefusal::record(
+            zone,
             slot,
             zone.record_ref(current),
             None,
@@ -1101,6 +1102,7 @@ where
                 // closed with the typed, counted, named refusal instead of
                 // handing a hostless member to host adoption.
                 return Err(executor::backend::NativeMemberForwardRefusal::record(
+                    zone,
                     slot,
                     zone.record_ref(current),
                     None,
@@ -4938,7 +4940,6 @@ mod ipc_tests {
 
         let mut engine = super::super::tests::CrashCaptureTestEngine::default();
         let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
-        let before = executor::backend::native_member_forward_refusal_count();
         let adoptions_before = zone
             .counters
             .exit_adoptions
@@ -4966,9 +4967,11 @@ mod ipc_tests {
             "expected typed NativeMemberForwardUnsupported, got {err:?}"
         );
         assert_eq!(
-            executor::backend::native_member_forward_refusal_count() - before,
+            zone.counters
+                .native_member_forward_refusals
+                .load(std::sync::atomic::Ordering::Acquire),
             1,
-            "refusal counter must increment by exactly 1"
+            "per-carrier zone refusal counter must increment by exactly 1"
         );
         assert_eq!(
             zone.counters
