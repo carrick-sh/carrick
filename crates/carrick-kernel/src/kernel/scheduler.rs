@@ -11072,28 +11072,21 @@ mod tests {
         }
 
         struct ZoneRegion {
-            pointer: std::ptr::NonNull<u8>,
-            layout: std::alloc::Layout,
+            _region: carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
         }
 
         impl ZoneRegion {
             fn new() -> Self {
                 assert_eq!(carrick_el1_abi::get_el1_region_host_ptr(), 0);
-                let size = carrick_el1_abi::EL1_REGION_SIZE as usize;
-                let layout = std::alloc::Layout::from_size_align(size, size).unwrap();
-                // SAFETY: the layout is nonzero and every zone field admits zero.
-                let pointer = std::ptr::NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) })
-                    .expect("allocate synthetic EL1 region");
-                carrick_el1_abi::record_el1_region_host_ptr(pointer.as_ptr() as usize);
-                Self { pointer, layout }
+                let region = carrick_test_support::TestEl1Region::zeroed();
+                carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
+                Self { _region: region }
             }
         }
 
         impl Drop for ZoneRegion {
             fn drop(&mut self) {
                 carrick_el1_abi::record_el1_region_host_ptr(0);
-                // SAFETY: all test users have been dropped and the global view cleared.
-                unsafe { std::alloc::dealloc(self.pointer.as_ptr(), self.layout) };
             }
         }
 
@@ -11848,10 +11841,10 @@ mod tests {
             use carrick_sched_core::{
                 CarrierZoneWake, OwedPasses, ParkedContextWords, SlotId as ZoneSlot, ZoneTables,
             };
-            struct Carrier(&'static ZoneTables<ParkedContextWords>);
+            struct Carrier(carrick_test_support::ZeroedBox<ZoneTables<ParkedContextWords>>);
             impl CarrierZoneWake<ParkedContextWords> for Carrier {
                 fn zone(&self) -> &ZoneTables<ParkedContextWords> {
-                    self.0
+                    &self.0
                 }
                 fn resched(&self, _: ZoneSlot) {}
                 fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
@@ -11859,11 +11852,11 @@ mod tests {
                 }
             }
             const MM: u64 = 0x4142_2000;
-            let layout = std::alloc::Layout::new::<ZoneTables<ParkedContextWords>>();
-            // SAFETY: the shared zone ABI's empty state is all-zero; the
-            // fixture leaks it for the 'static carrier binding.
-            let zone: &'static ZoneTables<ParkedContextWords> =
-                unsafe { &*std::alloc::alloc_zeroed(layout).cast() };
+            // SAFETY: all-zero is the valid empty zone.
+            let carrier = Arc::new(Carrier(unsafe {
+                carrick_test_support::ZeroedBox::new_zeroed()
+            }));
+            let zone = carrier.zone();
             let slot = ZoneSlot::new(0);
             zone.drive(slot, 1, &OwedPasses::new());
             zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
@@ -11891,7 +11884,13 @@ mod tests {
                 .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
             publish(&root, 48);
             let owner = Arc::new(crate::el1_ipc::HostIpc::new(1 << 20).unwrap());
-            assert!(owner.bind_carrier_zone(Arc::new(Carrier(zone))).is_ok());
+            assert!(
+                owner
+                    .bind_carrier_zone(
+                        Arc::clone(&carrier) as Arc<dyn CarrierZoneWake<ParkedContextWords>>
+                    )
+                    .is_ok()
+            );
             kernel.install_ipc_for_test(owner);
             assert!(
                 crate::el1_zone::zone().is_none(),
@@ -11934,10 +11933,10 @@ mod tests {
             use carrick_sched_core::{
                 CarrierZoneWake, OwedPasses, ParkedContextWords, SlotId as ZoneSlot, ZoneTables,
             };
-            struct Carrier(&'static ZoneTables<ParkedContextWords>);
+            struct Carrier(carrick_test_support::ZeroedBox<ZoneTables<ParkedContextWords>>);
             impl CarrierZoneWake<ParkedContextWords> for Carrier {
                 fn zone(&self) -> &ZoneTables<ParkedContextWords> {
-                    self.0
+                    &self.0
                 }
                 fn resched(&self, _: ZoneSlot) {}
                 fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
@@ -11945,11 +11944,11 @@ mod tests {
                 }
             }
             const MM: u64 = 0x4142_2100;
-            let layout = std::alloc::Layout::new::<ZoneTables<ParkedContextWords>>();
-            // SAFETY: the shared zone ABI's empty state is all-zero; the
-            // fixture leaks it for the 'static carrier binding.
-            let zone: &'static ZoneTables<ParkedContextWords> =
-                unsafe { &*std::alloc::alloc_zeroed(layout).cast() };
+            // SAFETY: all-zero is the valid empty zone.
+            let carrier = Arc::new(Carrier(unsafe {
+                carrick_test_support::ZeroedBox::new_zeroed()
+            }));
+            let zone = carrier.zone();
             let slot = ZoneSlot::new(0);
             zone.drive(slot, 1, &OwedPasses::new());
             zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
@@ -11959,7 +11958,13 @@ mod tests {
                 .set_affinity(CpuAffinity::single(GuestCpuId::new(0)));
             publish(&root, 49);
             let owner = Arc::new(crate::el1_ipc::HostIpc::new(1 << 20).unwrap());
-            assert!(owner.bind_carrier_zone(Arc::new(Carrier(zone))).is_ok());
+            assert!(
+                owner
+                    .bind_carrier_zone(
+                        Arc::clone(&carrier) as Arc<dyn CarrierZoneWake<ParkedContextWords>>
+                    )
+                    .is_ok()
+            );
             kernel.install_ipc_for_test(owner);
             assert!(
                 crate::el1_zone::zone().is_none(),
