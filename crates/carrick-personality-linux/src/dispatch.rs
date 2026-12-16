@@ -1732,11 +1732,10 @@ enum CompletionAuthority<'a, C: EntryContext> {
 /// Whether a call has an in-ring family. ARM admits unported crossings;
 /// x86 admits every forwarding completion through its eight-crossing set.
 /// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
-/// ring-owned signal call (#4078), thread/group exit (#2941), or `clone`
-/// (#4174) under owed host work, so either ISA settles that work and rewinds
-/// to rerun in ring rather than forwarding the call to a host that cannot
-/// serve it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// ring-owned signal call (#4078), thread/group exit (#2941), or
+/// `clone`/`fork` (#4142) under owed host work, so either ISA settles that
+/// work and rewinds to rerun in ring rather than forwarding the call to a
+/// host that cannot serve it.#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
     FamilyFallback,
@@ -1877,11 +1876,10 @@ fn finish<'a, C: EntryContext + 'a>(
             return CompletionRoute::Served;
         }
     }
-    // A ring-owned signal, exit, or clone call declined solely for owed host
-    // work never crosses to the host: settle the work through the shared rerun
-    // path so the venue rewinds onto its syscall instruction and re-enters
-    // the ring owner once clear (#4078, #2941, #4174).
-    if result == FamilyCompletion::Forward
+    // A ring-owned signal, exit, or clone/fork call declined solely for owed
+    // host work never crosses to the host: settle the work through the shared
+    // rerun path so the venue rewinds onto its syscall instruction and
+    // re-enters the ring owner once clear (#4078, #2941, #4142).    if result == FamilyCompletion::Forward
         && run.forward_reason == ForwardReason::RingOwedWorkRerun
         && rerun_declined_for_work(true, pending)
     {
@@ -2133,14 +2131,17 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                     family,
                     Family::Signal(_)
                         | Family::Lifecycle(
-                            LifecycleCall::Exit | LifecycleCall::ExitGroup | LifecycleCall::Clone
+                            LifecycleCall::Exit
+                                | LifecycleCall::ExitGroup
+                                | LifecycleCall::Clone
+                                | LifecycleCall::Fork
                         )
                 ) {
-                    // A ring-owned signal, terminal, or clone call declined
-                    // solely for owed host work settles that work through the
-                    // shared rerun path rather than forwarding to a host that
-                    // cannot serve it (#4078, #2941, #4174).
-                    ForwardReason::RingOwedWorkRerun
+                    // A ring-owned terminal or clone/fork is never replayed
+                    // across the host work boundary: the carrier refuses a
+                    // member's exit (#2941) and soft A64 never handles a
+                    // host-replayed thread clone (#4142). Settle owed work
+                    // and rewind so the rerun enters the ring owner cleanly.                    ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
                 },
