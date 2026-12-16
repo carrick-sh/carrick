@@ -919,3 +919,461 @@ fn soft_exec_cancel_op13_publish_cancel_loader_error_and_teardown_release_all_wi
     assert_eq!(c.stock.exec_owner_census().carrier_exit, 1);
     let _ = (GRANT_OP_CHILD_RETIRE, NativeChildRetire::new);
 }
+
+/// #4145 P0-6: A refused exec adoption (op 11) must never leave a bound
+/// successor root in `zone.spaces` or an adopted preparation in `ExecPreparations`.
+/// Covers both:
+///   (1) Deterministic stock rejection on a quarantined predecessor via op 11
+///       (validate-before-mutate: root stays unbound, sealed row intact, census
+///       unchanged, subsequent cancel frees ASID & stage-2 windows cleanly).
+///   (2) Late `commit_stock` refusal inside `serve_exec_adopt` (exact rollback:
+///       `unbind_initial_root` clears ttbr0/ttbr1 back to 0, `abort_adopted`
+///       reverts `adopted` 1 -> 0 / `refused` 0 -> 1 and empties settling, and
+///       `release_refused_physical` unmaps every prepared stage-2 window).
+#[test]
+fn soft_exec_adopt_op11_refused_by_stock_leaves_root_unbound_and_preparation_consistent() {
+    use carrick_aarch64::fork_crossing::{RetainedRingRead, serve_exec_adopt};
+    use carrick_el1_abi::EL1_REGION_SIZE;
+
+    // --- Part 1: Quarantined predecessor refused via production op-11 crossing ---
+    let mut c = ExecCarrier::new();
+    let baseline_extents = c.stage2.core.reserved_extents().count();
+    let succ_mm = ReservationMm::new(SUCCESSOR_MM).unwrap();
+    let succ_gen = NonZeroU64::new(SUCCESSOR_GEN).unwrap();
+    let (svc, id, ctrl, manifest_va) =
+        c.take_exec_service(c.child_owner, succ_mm, succ_gen, 0x3000, 0x4000, 0x5000);
+    let (image, _) = sample_exec_image("/bin/refused_precheck");
+    let mut image_slot = Some(image);
+    serve_soft_native_child_exec(&mut c.stage2, &c.stock, svc, |_, _, _| {
+        Ok(image_slot.take().unwrap())
+    })
+    .unwrap();
+    let receipt = match unsafe { &*ctrl }.service.consume(id) {
+        Ok(ServiceResult::ExecPrepared(receipt)) => receipt,
+        other => panic!("expected ExecPrepared, got {other:?}"),
+    };
+
+    let succ_space = c.zone().spaces.publish_closed(SUCCESSOR_MM, 0, 0).unwrap();
+    assert!(c.zone().spaces.mark_initial_bindable(succ_space));
+    c.install_stopped_lane(
+        CHILD_MM,
+        c.child_ttbr0,
+        id.birth.thread.raw(),
+        id.execution.raw(),
+        CHILD_GEN,
+    );
+
+    // Quarantine predecessor CHILD_MM AFTER preparing the exec successor.
+    let abi_region = unsafe { RetainedAbiRegion::new(c.region, EL1_REGION_SIZE as usize) }.unwrap();
+    let child_exec = stopped_execution(abi_region, CpuId::new(CPU), c.child_ttbr0).unwrap();
+    let mut retire = NativeChildRetire::new(child_exec.binding, child_exec.context).unwrap();
+    c.stock.with_owner_mut(|owner| {
+        owner
+            .retire_child(child_exec, &mut retire)
+            .expect("quarantine predecessor child");
+    });
+
+    let noop_wake = |_, _| None;
+    let adopt =
+        NativeExecAdoption::new(receipt, manifest_va, ExecPredecessorCustody::Replace).unwrap();
+    let adopt_va = c.write_stack_record(adopt);
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_EXEC_ADOPT,
+        [adopt_va.raw(), u64::from(CPU), 0, 0],
+        c.child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "op 11 on quarantined predecessor must return DENIED"
+    );
+    assert!(
+        c.zone()
+            .spaces
+            .closed_grant(succ_space, SUCCESSOR_MM)
+            .is_none(),
+        "refused op 11 must leave successor root unbound (closed_grant == None)"
+    );
+    assert!(
+        c.zone()
+            .spaces
+            .can_bind_initial_root(succ_space, SUCCESSOR_MM, 0x1000, 0x1000),
+        "refused op 11 must preserve initial-bindable gate on successor space"
+    );
+    let census = c.stock.exec_owner_census();
+    assert_eq!(
+        census.adopted, 0,
+        "refused op 11 must not increment adopted"
+    );
+    assert_eq!(
+        census.refused, 0,
+        "pre-validated refusal keeps sealed row intact"
+    );
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+    assert_eq!(c.stage2.core.reserved_extents().count(), baseline_extents);
+    assert_eq!(c.stock.exec_owner_census().carrier_exit, 1);
+
+    // --- Part 2: Late `commit_stock` failure unwinds bound root + adopted preparation ---
+    let mut c2 = ExecCarrier::new();
+    let baseline_extents2 = c2.stage2.core.reserved_extents().count();
+    let (svc2, id2, ctrl2, manifest_va2) =
+        c2.take_exec_service(c2.child_owner, succ_mm, succ_gen, 0x3200, 0x4200, 0x5200);
+    let (image2, _) = sample_exec_image("/bin/refused_late");
+    let mut image_slot2 = Some(image2);
+    serve_soft_native_child_exec(&mut c2.stage2, &c2.stock, svc2, |_, _, _| {
+        Ok(image_slot2.take().unwrap())
+    })
+    .unwrap();
+    let receipt2 = match unsafe { &*ctrl2 }.service.consume(id2) {
+        Ok(ServiceResult::ExecPrepared(receipt)) => receipt,
+        other => panic!("expected ExecPrepared, got {other:?}"),
+    };
+    let succ_space2 = c2.zone().spaces.publish_closed(SUCCESSOR_MM, 0, 0).unwrap();
+    assert!(c2.zone().spaces.mark_initial_bindable(succ_space2));
+    c2.install_stopped_lane(
+        CHILD_MM,
+        c2.child_ttbr0,
+        id2.birth.thread.raw(),
+        id2.execution.raw(),
+        CHILD_GEN,
+    );
+    let adopt2 =
+        NativeExecAdoption::new(receipt2, manifest_va2, ExecPredecessorCustody::Replace).unwrap();
+    let adopt_va2 = c2.write_stack_record(adopt2);
+    let abi_region2 =
+        unsafe { RetainedAbiRegion::new(c2.region, EL1_REGION_SIZE as usize) }.unwrap();
+    let carrier_id2 = c2.stage2.core.carrier().raw();
+    let stage2_cell = core::cell::RefCell::new(&mut c2.stage2);
+    let mut released_physical = false;
+    let late_reply = serve_exec_adopt(
+        abi_region2,
+        CpuId::new(CPU),
+        adopt_va2,
+        u64::from(CPU),
+        c2.child_ttbr0,
+        carrier_id2,
+        |va| {
+            let offset = usize::try_from(va.raw().checked_sub(EL1_REGION_BASE)?).ok()?;
+            let ptr = abi_region2.record_ptr::<ExecSuccessorManifest>(offset)?;
+            // SAFETY: bootstrap metadata manifest inside this test's mapped EL1 region.
+            unsafe { RetainedRingRead::new(NonNull::new(ptr)?, None::<()>) }
+        },
+        |receipt, manifest, execution| {
+            c2.stock
+                .validate_exec_preparation(receipt, manifest, execution)
+        },
+        |_execution, _successor, _custody| Ok(()),
+        |receipt, manifest, execution| c2.stock.take_exec_preparation(receipt, manifest, execution),
+        |receipt| {
+            c2.stock.abort_exec_adopted_refusal(receipt);
+        },
+        |_execution, _successor, _root, _asid, physical, _custody| Err(Box::new(physical)),
+        |_receipt| {},
+        |_commit| {},
+        |unadopted| unadopted.release_in(&mut stage2_cell.borrow_mut()),
+        |physical, _asid| {
+            released_physical = true;
+            super::release_soft_child_physical(physical, &mut stage2_cell.borrow_mut());
+        },
+    )
+    .unwrap();
+    assert_eq!(late_reply[0], METADATA_GRANT_ERR_DENIED);
+    assert!(
+        released_physical,
+        "late commit_stock refusal must release prepared physical windows"
+    );
+    assert!(
+        c2.zone()
+            .spaces
+            .closed_grant(succ_space2, SUCCESSOR_MM)
+            .is_none(),
+        "late commit_stock refusal must unbind_initial_root back to unbound (closed_grant == None)"
+    );
+    assert!(
+        c2.zone()
+            .spaces
+            .can_bind_initial_root(succ_space2, SUCCESSOR_MM, 0x1000, 0x1000),
+        "late commit_stock refusal must restore initial-bindable gate on successor space"
+    );
+    let census2 = c2.stock.exec_owner_census();
+    assert_eq!(
+        census2.adopted, 0,
+        "late commit_stock refusal must undo adopted census (1 -> 0)"
+    );
+    assert_eq!(
+        census2.refused, 1,
+        "late commit_stock refusal must record refused census"
+    );
+    assert_eq!(
+        c2.stage2.core.reserved_extents().count(),
+        baseline_extents2,
+        "late commit_stock refusal must leave zero leaked stage-2 extents"
+    );
+}
+
+/// #4145 P0-7: Descendant `ServiceOperation::HostFile` authenticates both the
+/// run's `ExecCapabilityId` (registered via op 14) and live-descendant source
+/// custody BEFORE invoking the file dispatcher. Foreign capabilities and
+/// stale/quarantined children are refused without calling `serve` or mutating
+/// `ForkHostBackingCustody`.
+#[test]
+fn soft_descendant_host_file_refuses_foreign_capability_and_stale_owner() {
+    use carrick_aarch64::persistent::RetainedNativeService;
+    use carrick_aarch64::persistent::host_file::{
+        HostFileHeader, HostFileOp, encode as encode_host_file, record_len as host_file_record_len,
+    };
+    use carrick_el1_abi::service::HostFilePayloadDescriptor;
+    use carrick_el1_abi::{EL1_REGION_SIZE, HostBackingIdentity};
+    use carrick_hal::fork_stock::{
+        HostBackingRead, HostBackingReadError, HostBackingRetention, NativeHostFileReply,
+    };
+
+    struct DummyBacking(HostBackingIdentity);
+    impl HostBackingRetention for DummyBacking {
+        fn identity(&self) -> HostBackingIdentity {
+            self.0
+        }
+        fn read(&self, _: HostBackingRead) -> Result<Vec<u8>, HostBackingReadError> {
+            Ok(vec![0xab; 4096])
+        }
+    }
+
+    let mut c = ExecCarrier::new();
+    let child_owner = c.child_owner;
+    let valid_cap = ExecCapabilityId::new(NonZeroU64::new(0x55aa_1122).unwrap());
+    let foreign_cap = ExecCapabilityId::new(NonZeroU64::new(0x9999_8888).unwrap());
+    c.stock
+        .install_root_fork_seed(valid_cap, |_record| (true, None));
+    assert!(c.stock.authenticate_exec_capability(valid_cap));
+    assert!(!c.stock.authenticate_exec_capability(foreign_cap));
+
+    let make_host_file_service = |c: &mut ExecCarrier,
+                                  owner: El1MmHandle,
+                                  cap: ExecCapabilityId,
+                                  op: HostFileOp,
+                                  off: u64| {
+        let seq = c.next_seq;
+        c.next_seq += 1;
+        let control_va = EL1_BOOTSTRAP_METADATA_BASE + off;
+        let payload_va = EL1_BOOTSTRAP_METADATA_BASE + off + 0x1000;
+        let control_ptr = unsafe {
+            c.region
+                .add((control_va - EL1_REGION_BASE) as usize)
+                .cast::<ThreadControlSlot>()
+        };
+        let payload_ptr = unsafe { c.region.add((payload_va - EL1_REGION_BASE) as usize) };
+        let payload_len = host_file_record_len(0, 64).unwrap();
+        unsafe {
+            core::ptr::write_bytes(control_ptr, 0, 1);
+            let slice = core::slice::from_raw_parts_mut(payload_ptr, payload_len);
+            slice.fill(0);
+            encode_host_file(
+                slice,
+                HostFileHeader {
+                    op,
+                    table: [0; 3],
+                    fd: 3,
+                    flags: 0,
+                    args: [0; 4],
+                },
+                &[],
+                64,
+            )
+            .unwrap();
+        }
+        let control = unsafe { &*control_ptr };
+        let identity = ThreadIdentity {
+            tid: 200 + seq,
+            generation: SnapshotGeneration::INITIAL.raw(),
+            mm: owner.mm().raw(),
+            serial: seq,
+            control_slot: control_va,
+            ..Default::default()
+        };
+        let record_id = c.zone().alloc_record(identity).unwrap();
+        let record_ref = c.zone().record_ref(record_id);
+        assert!(c.zone().mark_native_owned(record_id));
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        c.zone()
+            .bind_object_wait(key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        unsafe {
+            c.zone()
+                .record(record_id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+        control.reset_for_host_birth(BlockedMask(0)).unwrap();
+        let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+        custody.commit_registration();
+        custody.commit_native_signal_owner();
+        core::mem::forget(custody);
+        control.bind_zone_record(record_ref);
+        let birth = ServiceBirth {
+            origin: ServiceOrigin::Descendant,
+            process: TaskKey {
+                id: TaskId::from_registry_allocation(NonZeroI32::new(2).unwrap()),
+                serial: TaskSerial::from_registry_allocation(NonZeroU64::new(seq).unwrap()),
+            },
+            thread: EntryThreadGeneration::from_raw(seq),
+            record: record_ref,
+            mm: owner,
+        };
+        control.service.bind(birth).unwrap();
+        let op_desc = ServiceOperation::HostFile {
+            capability: cap,
+            payload: HostFilePayloadDescriptor::checked(
+                GuestVa::new(payload_va),
+                GuestLen::new(payload_len as u64),
+                NativeOrdinal::new(222),
+            )
+            .unwrap(),
+        };
+        let request = control
+            .service
+            .publish_with_reply(birth, SnapshotGeneration::INITIAL, op_desc, None, None)
+            .unwrap();
+        let task = unsafe {
+            &*c.region
+                .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                .cast::<CurrentTask>()
+        };
+        task.service_notice
+            .publish(request.identity.into())
+            .unwrap();
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                NonNull::new(c.region).unwrap(),
+                (),
+                c.stage2.core.carrier().raw(),
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap host-file payload must not pin dynamic metadata"),
+            )
+        }
+        .unwrap()
+        .expect("host-file service taken");
+        (service, request.identity, control_ptr)
+    };
+
+    // 1. Foreign ExecCapabilityId -> refused BEFORE calling `serve`, source custody unchanged.
+    let (svc_foreign, id_foreign, ctrl_foreign) = make_host_file_service(
+        &mut c,
+        child_owner,
+        foreign_cap,
+        HostFileOp::MapPrivate,
+        0x3000,
+    );
+    let mut serve_calls = 0usize;
+    let mut source_calls = 0usize;
+    let _ = svc_foreign
+        .supply_host_file_with_sources(
+            |cap| c.stock.authenticate_exec_capability(cap).then_some(cap),
+            |f| {
+                source_calls += 1;
+                c.stock.with_live_child_sources(c.child_owner, f)
+            },
+            |_cap, _req, _bytes, _exe| {
+                serve_calls += 1;
+                Ok(NativeHostFileReply::Replied(None))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        serve_calls, 0,
+        "foreign capability must NEVER invoke HostFile serve"
+    );
+    assert_eq!(
+        source_calls, 0,
+        "foreign capability must refuse before source lookup"
+    );
+    assert!(matches!(
+        unsafe { &*ctrl_foreign }.service.consume(id_foreign),
+        Ok(ServiceResult::Refused)
+    ));
+
+    // 2. Live child with valid capability -> source admission + serve invoked; MapPrivate retains source.
+    let (svc_live, id_live, ctrl_live) = make_host_file_service(
+        &mut c,
+        child_owner,
+        valid_cap,
+        HostFileOp::MapPrivate,
+        0x5000,
+    );
+    let backing_id =
+        HostBackingIdentity::new(NonZeroU64::new(7).unwrap(), NonZeroU64::new(11).unwrap(), 0);
+    let _ = svc_live
+        .supply_host_file_with_sources(
+            |cap| c.stock.authenticate_exec_capability(cap).then_some(cap),
+            |f| c.stock.with_live_child_sources(c.child_owner, f),
+            |cap, _req, _bytes, _exe| {
+                assert_eq!(cap, valid_cap);
+                serve_calls += 1;
+                Ok(NativeHostFileReply::Replied(Some(Arc::new(DummyBacking(
+                    backing_id,
+                )))))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        serve_calls, 1,
+        "authenticated live child must reach HostFile serve"
+    );
+    assert!(matches!(
+        unsafe { &*ctrl_live }.service.consume(id_live),
+        Ok(ServiceResult::Supplied)
+    ));
+    let retained = c
+        .stock
+        .with_live_child_sources(c.child_owner, |sources| {
+            sources.retain(backing_id, || None).is_some()
+        })
+        .unwrap();
+    assert!(
+        retained,
+        "live child MapPrivate must retain returned backing source"
+    );
+
+    // 3. Quarantine child -> stale owner with valid capability MUST be refused BEFORE `serve`!
+    let abi_region = unsafe { RetainedAbiRegion::new(c.region, EL1_REGION_SIZE as usize) }.unwrap();
+    c.install_stopped_lane(CHILD_MM, c.child_ttbr0, 1, 1, CHILD_GEN);
+    let child_exec = stopped_execution(abi_region, CpuId::new(CPU), c.child_ttbr0).unwrap();
+    let mut retire = NativeChildRetire::new(child_exec.binding, child_exec.context).unwrap();
+    c.stock.with_owner_mut(|owner| {
+        owner
+            .retire_child(child_exec, &mut retire)
+            .expect("quarantine child");
+    });
+
+    let (svc_stale, id_stale, ctrl_stale) = make_host_file_service(
+        &mut c,
+        child_owner,
+        valid_cap,
+        HostFileOp::MapPrivate,
+        0x7000,
+    );
+    let _ = svc_stale
+        .supply_host_file_with_sources(
+            |cap| c.stock.authenticate_exec_capability(cap).then_some(cap),
+            |f| c.stock.with_live_child_sources(c.child_owner, f),
+            |_cap, _req, _bytes, _exe| {
+                serve_calls += 1;
+                Ok(NativeHostFileReply::Replied(None))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        serve_calls, 1,
+        "quarantined/stale descendant must NEVER invoke HostFile serve"
+    );
+    assert!(matches!(
+        unsafe { &*ctrl_stale }.service.consume(id_stale),
+        Ok(ServiceResult::Refused)
+    ));
+}

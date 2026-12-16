@@ -86,6 +86,7 @@ struct FaultCarrier {
     stock: SoftForkStock,
     region: *mut u8,
     child_owner: El1MmHandle,
+    child_ttbr0: u64,
     next_seq: u64,
 }
 
@@ -303,6 +304,7 @@ impl FaultCarrier {
             stock,
             region,
             child_owner: completion.child,
+            child_ttbr0,
             next_seq: 10,
         }
     }
@@ -1094,4 +1096,466 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     for ipa in ready {
         assert!(c.stage2.core.live_extent_at(ipa).is_none());
     }
+}
+
+/// #4145 P0-2: With GuestGrant enabled, stale child incarnations, quarantined
+/// children, and stale root generations are strictly DENIED on op 6 and NotCow
+/// on forwarded EL0 root COW — never falling through to root authority, leaving
+/// selections, COW grant pool, and custody unchanged.
+#[test]
+fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
+    use carrick_el1_abi::{GRANT_OP_COW_SUPPLY, METADATA_GRANT_ERR_NATIVE_SERVICE};
+    use carrick_guest_arch::ContextGeneration;
+
+    let mut c = FaultCarrier::new(true);
+    let carrier_id = c.stage2.core.carrier().raw();
+    let fault_va = 0x7000_2000u64;
+    let noop_wake = |_, _| None;
+    let slots = unsafe {
+        &*c.region
+            .add(EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    let slot = slots.grant(CPU as usize).unwrap();
+    let base_window = |mm: u64, inc: u64, seq: u64| PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: carrier_id,
+            mm: ReservationMm::new(mm).unwrap(),
+            incarnation: NonZeroU64::new(inc).unwrap(),
+            sequence: NonZeroU64::new(seq).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+
+    // 1. Switch CPU 0 to CHILD_MM under child_ttbr0, publish a STALE child incarnation
+    //    (999 != child_owner.incarnation()). With GuestGrant enabled, op 6 MUST deny
+    //    (never fall through to root authority).
+    let child_ttbr0 = c.child_ttbr0;
+    let child_inc = c.child_owner.incarnation().get();
+    let cpu0_task = unsafe {
+        &*c.region
+            .add(EL1_CURRENT_TASKS_OFFSET as usize)
+            .cast::<CurrentTask>()
+    };
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), CHILD_MM)
+        .unwrap();
+    cpu0_task.mm.key.store(CHILD_MM, Ordering::Release);
+    cpu0_task.publish_root_generation(ContextGeneration::new(c.child_owner.incarnation()));
+
+    let stale_child_window = base_window(CHILD_MM, 999, 60);
+    assert!(slot.publish_cow_fault_selection(60, stale_child_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "stale child incarnation must be DENIED with GuestGrant enabled, never fall through to root"
+    );
+    assert!(slot.take_cow_fault_selection(stale_child_window));
+    assert_eq!(c.cow_pool().ready(CHILD_MM).count(), 0);
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+
+    // 1b. Forwarded EL0 root COW with CHILD_MM returns NotCow and allocates nothing.
+    let child_el0_window = base_window(CHILD_MM, child_inc, 61);
+    assert!(slot.publish_cow_fault_selection(61, child_el0_window));
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            CHILD_MM,
+            fault_va,
+            child_ttbr0,
+            true,
+        )
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
+    );
+    assert!(slot.take_cow_fault_selection(child_el0_window));
+    assert_eq!(c.cow_pool().ready(CHILD_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+
+    // 1c. Positive child control: exact live child incarnation returns NATIVE_SERVICE.
+    let live_child_window = base_window(CHILD_MM, child_inc, 62);
+    assert!(slot.publish_cow_fault_selection(62, live_child_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_ERR_NATIVE_SERVICE);
+    assert!(slot.take_cow_fault_selection(live_child_window));
+
+    // 2. Quarantine CHILD_MM: even with its previously valid incarnation, op 6 MUST deny
+    //    (never fall through to root authority).
+    let abi_region =
+        unsafe { RetainedAbiRegion::new(c.region, carrick_el1_abi::EL1_REGION_SIZE as usize) }
+            .unwrap();
+    let child_exec = stopped_execution(abi_region, CpuId::new(CPU), child_ttbr0).unwrap();
+    let mut retire =
+        carrick_el1_abi::NativeChildRetire::new(child_exec.binding, child_exec.context).unwrap();
+    c.stock.with_owner_mut(|owner| {
+        owner
+            .retire_child(child_exec, &mut retire)
+            .expect("quarantine child");
+    });
+    let quarantined_window = base_window(CHILD_MM, child_inc, 63);
+    assert!(slot.publish_cow_fault_selection(63, quarantined_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "quarantined child must be DENIED with GuestGrant enabled"
+    );
+    assert!(slot.take_cow_fault_selection(quarantined_window));
+    assert_eq!(c.cow_pool().ready(CHILD_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+
+    // 3. Switch CPU 0 back to PARENT_MM under TTBR0: stale root incarnation (888 != ROOT_GENERATION)
+    //    MUST be DENIED on op 6 AND NotCow on forwarded EL0 root COW, leaving selection & grants intact.
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), PARENT_MM)
+        .unwrap();
+    cpu0_task.mm.key.store(PARENT_MM, Ordering::Release);
+    cpu0_task.publish_root_generation(ContextGeneration::new(
+        NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+    ));
+    let stale_root_window = base_window(PARENT_MM, 888, 64);
+    assert!(slot.publish_cow_fault_selection(64, stale_root_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "stale root incarnation must be DENIED on op 6"
+    );
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va,
+            TTBR0,
+            true,
+        )
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
+        "stale root incarnation must return NotCow on forwarded EL0 root COW"
+    );
+    assert!(slot.take_cow_fault_selection(stale_root_window));
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+
+    // 4. Positive root control: exact live root incarnation succeeds and refills REFILL_GRANTS.
+    let live_root_window = base_window(PARENT_MM, test_lane::ROOT_GENERATION, 65);
+    assert!(slot.publish_cow_fault_selection(65, live_root_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
+    assert_eq!(
+        c.cow_pool().ready(PARENT_MM).count(),
+        NativePhysicalGrants::<()>::REFILL_GRANTS
+    );
+}
+
+/// #4145 P0-3: Root COW editor contention ("not now") is NEVER turned into a
+/// guest fault/denial. Witness Busy once followed by success on BOTH production
+/// entries: op 6 (returns METADATA_GRANT_ERR_NATIVE_SERVICE preserving selection,
+/// then METADATA_GRANT_SUCCESS) and forwarded EL0 root COW selected + unselected
+/// paths (returns SoftRootCowOutcome::Contended(wait) with PortalWaitCause::Editor,
+/// then SoftRootCowOutcome::Supplied).
+#[test]
+fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
+    use carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE;
+    use carrick_sched_core::EditorHolder;
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+
+    let mut c = FaultCarrier::new(true);
+    let carrier_id = c.stage2.core.carrier().raw();
+    let fault_va = 0x7000_3000u64;
+    let noop_wake = |_, _| None;
+    let slots = unsafe {
+        &*c.region
+            .add(EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    let slot = slots.grant(CPU as usize).unwrap();
+    let zone = unsafe { &*c.region.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>() };
+    let space_idx = zone.spaces.find(PARENT_MM).unwrap();
+
+    let deliver = |_: &ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = owned.into_parts();
+    };
+    let access = SpaceAccess::notified(SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&deliver),
+    });
+
+    let mk_window = |seq: u64| PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: carrier_id,
+            mm: ReservationMm::new(PARENT_MM).unwrap(),
+            incarnation: NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+            sequence: NonZeroU64::new(seq).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+
+    // 1. Root op 6: Busy once -> METADATA_GRANT_ERR_NATIVE_SERVICE (selection intact!),
+    //    drop editor -> rerun succeeds (METADATA_GRANT_SUCCESS, pool refilled).
+    let op6_window = mk_window(70);
+    assert!(slot.publish_cow_fault_selection(70, op6_window));
+    {
+        let _editor = access
+            .try_begin_edit(
+                space_idx,
+                PARENT_MM,
+                EditorHolder::from_slot(SlotId::new(1)),
+            )
+            .expect("acquire contending EL1 root editor");
+        let reply = service_soft_fork_lifecycle_grant(
+            &mut c.stage2,
+            &c.aperture,
+            &c.stock,
+            CpuId::new(CPU),
+            GRANT_OP_COW_SUPPLY,
+            [fault_va, u64::from(CPU), 0, 0],
+            TTBR0,
+            noop_wake,
+        )
+        .unwrap();
+        assert_eq!(
+            reply[0], METADATA_GRANT_ERR_NATIVE_SERVICE,
+            "root op-6 editor contention must defer via NATIVE_SERVICE, never DENIED"
+        );
+        assert!(
+            slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+                .is_some(),
+            "contended op-6 must preserve pending COW selection for retry"
+        );
+        assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    }
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
+    assert_eq!(
+        c.cow_pool().ready(PARENT_MM).count(),
+        NativePhysicalGrants::<()>::REFILL_GRANTS
+    );
+
+    // 2. Forwarded EL0 root COW (selected path): Busy once -> SoftRootCowOutcome::Contended(wait)
+    //    with Editor release ticket (selection & bound_selections intact!), drop editor -> Supplied!
+    assert!(c.zone().spaces.bind_selection(PARENT_MM));
+    assert_eq!(c.zone().spaces.bound_selections(space_idx), 1);
+    let el0_window = mk_window(71);
+    assert!(slot.publish_cow_fault_selection(71, el0_window));
+    {
+        let _editor = access
+            .try_begin_edit(
+                space_idx,
+                PARENT_MM,
+                EditorHolder::from_slot(SlotId::new(1)),
+            )
+            .expect("acquire contending EL1 root editor");
+        let outcome = try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va + 0x20,
+            TTBR0,
+            true,
+        )
+        .unwrap();
+        match outcome {
+            SoftRootCowOutcome::Contended(wait) => {
+                assert_eq!(wait.handle().mm().raw(), PARENT_MM);
+                assert_eq!(wait.cause(), PortalWaitCause::Editor);
+            }
+            other => panic!("expected Contended(Editor), got {other:?}"),
+        }
+        assert!(
+            slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+                .is_some()
+        );
+        assert_eq!(c.zone().spaces.bound_selections(space_idx), 1);
+    }
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va + 0x20,
+            TTBR0,
+            true,
+        )
+        .unwrap(),
+        SoftRootCowOutcome::Supplied,
+    );
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
+    assert_eq!(c.zone().spaces.bound_selections(space_idx), 0);
+
+    // 3. Forwarded EL0 root COW (unselected armed-leaf path): Busy once -> Contended(Editor),
+    //    drop editor -> Supplied!
+    let mut c2 = FaultCarrier::new(true);
+    let root_gpa = TTBR0 & super::AARCH64_ROOT_ADDRESS_MASK;
+    let rw = MemPerms {
+        read: true,
+        write: true,
+        exec: false,
+    };
+    let (l0, l1, l2, l3) = (
+        root_gpa,
+        root_gpa + GUEST_PAGE_BYTES,
+        root_gpa + 2 * GUEST_PAGE_BYTES,
+        root_gpa + 3 * GUEST_PAGE_BYTES,
+    );
+    c2.stage2
+        .map_owned_anonymous(l0, 4 * GUEST_PAGE_BYTES, rw, false)
+        .unwrap();
+    let cow_va = 0x0000_00ff_fffe_f000u64;
+    let write_desc = |stage2: &mut SoftStage2, table_gpa: u64, va: u64, shift: u64, desc: u64| {
+        let entry_gpa = table_gpa + ((va >> shift) & 511) * 8;
+        stage2
+            .write_gpa_bytes(entry_gpa, &desc.to_le_bytes())
+            .unwrap();
+    };
+    write_desc(&mut c2.stage2, l0, cow_va, 39, l1 | 0x3);
+    write_desc(&mut c2.stage2, l1, cow_va, 30, l2 | 0x3);
+    write_desc(&mut c2.stage2, l2, cow_va, 21, l3 | 0x3);
+    let cow_leaf =
+        FRAME | 0x3 | (1u64 << 10) | (0b11u64 << 6) | (1u64 << 55) | (1u64 << 56) | (1u64 << 57);
+    write_desc(&mut c2.stage2, l3, cow_va, 12, cow_leaf);
+
+    let zone2 = unsafe { &*c2.region.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>() };
+    let space_idx2 = zone2.spaces.find(PARENT_MM).unwrap();
+    {
+        let deliver2 = |_: &ZoneTables,
+                        _: carrick_sched_core::Waker,
+                        owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| {
+            let _ = owned.into_parts();
+        };
+        let access2 = SpaceAccess::notified(SpaceReleaseVenue {
+            zone: zone2,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver2),
+        });
+        let _editor2 = access2
+            .try_begin_edit(
+                space_idx2,
+                PARENT_MM,
+                EditorHolder::from_slot(SlotId::new(1)),
+            )
+            .expect("acquire contending EL1 root editor");
+        match try_serve_soft_root_el0_cow_fault(
+            &mut c2.stage2,
+            &c2.stock,
+            PARENT_MM,
+            cow_va + 0x10,
+            TTBR0,
+            true,
+        )
+        .unwrap()
+        {
+            SoftRootCowOutcome::Contended(wait) => {
+                assert_eq!(wait.handle().mm().raw(), PARENT_MM);
+                assert_eq!(wait.cause(), PortalWaitCause::Editor);
+            }
+            other => panic!("expected Contended(Editor) on unselected root COW, got {other:?}"),
+        }
+        assert_eq!(c2.cow_pool().ready(PARENT_MM).count(), 0);
+    }
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c2.stage2,
+            &c2.stock,
+            PARENT_MM,
+            cow_va + 0x10,
+            TTBR0,
+            true,
+        )
+        .unwrap(),
+        SoftRootCowOutcome::Supplied,
+    );
+    assert_eq!(
+        c2.cow_pool().ready(PARENT_MM).count(),
+        NativePhysicalGrants::<()>::REFILL_GRANTS
+    );
 }

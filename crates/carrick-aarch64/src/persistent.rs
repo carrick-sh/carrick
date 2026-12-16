@@ -13,6 +13,8 @@
 //! here take that state only through its public methods and the carrier's
 //! parked-task key.
 
+pub use carrick_core_abi::host_file;
+
 use carrick_hal::TrapError;
 
 use crate::engine::{Aarch64EngineCore, Aarch64TaskEngineState};

@@ -1810,7 +1810,32 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
     };
     let noop_wake = |_, _| None;
 
-    // Op 5 Negative 1: wrong TTBR0 -> DENIED, child stays live (not quarantined).
+    // P0-4: Seed a real READY COW grant for CHILD_MM before any op-5 refusal.
+    // Unauthenticated retirement attempts (wrong TTBR0, wrong CPU, mismatched
+    // record generation) must NOT release COW grants before authenticating.
+    let cow_pool = unsafe {
+        &*carrier
+            .region
+            .add(carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET as usize)
+            .cast::<carrick_el1_abi::CowGrantPool>()
+    };
+    let seeded_grant = cow_pool
+        .publish_with_tables(
+            CHILD_MM,
+            0x3_0000_0000,
+            carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+                frame_id: NonZeroU64::new(11).unwrap(),
+                mapping_id: NonZeroU64::new(22).unwrap(),
+                owner_generation: NonZeroU64::new(33).unwrap(),
+                inventory_revision: NonZeroU64::new(44).unwrap(),
+            },
+            carrick_el1_abi::CowSplitTables::NONE,
+        )
+        .expect("seed READY COW grant for CHILD_MM");
+    assert_eq!(cow_pool.ready(CHILD_MM).count(), 1);
+    let _ = seeded_grant;
+
+    // Op 5 Negative 1: wrong TTBR0 -> DENIED, child stays live AND READY COW grant byte-identical.
     arm_retire(&carrier);
     let reply = super::service_soft_fork_lifecycle_grant(
         &mut carrier.stage2,
@@ -1829,8 +1854,13 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
             .stock
             .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine())
     );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        1,
+        "wrong-TTBR0 op-5 denial must NOT release CHILD_MM's READY COW grant"
+    );
 
-    // Op 5 Negative 2: wrong claimed CPU -> DENIED.
+    // Op 5 Negative 2: wrong claimed CPU -> DENIED, READY COW grant intact.
     arm_retire(&carrier);
     let reply = super::service_soft_fork_lifecycle_grant(
         &mut carrier.stage2,
@@ -1844,8 +1874,45 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
     )
     .unwrap();
     assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+    assert_eq!(cow_pool.ready(CHILD_MM).count(), 1);
 
-    // Op 5 Negative 3: misaligned/off-stack record -> INVALID.
+    // Op 5 Negative 2b: mismatched NativeChildRetire record generation -> DENIED, READY COW grant intact!
+    let mut bad_ctx = child_ctx;
+    bad_ctx.generation = ContextGeneration::new(NonZeroU64::new(9999).unwrap());
+    let bad_retire_rec = NativeChildRetire::new(child_binding, bad_ctx).unwrap();
+    // SAFETY: CPU 0's stack inside mapped EL1 region.
+    unsafe {
+        carrier
+            .at::<NativeChildRetire>(retire_va)
+            .write(bad_retire_rec)
+    };
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "mismatched NativeChildRetire generation must be DENIED"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine())
+    );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        1,
+        "refused op-5 (mismatched record) must NOT release CHILD_MM's READY COW grant"
+    );
+
+    // Op 5 Negative 3: misaligned/off-stack record -> INVALID, READY COW grant intact.
     let reply = super::service_soft_fork_lifecycle_grant(
         &mut carrier.stage2,
         &carrier.aperture,
@@ -1858,8 +1925,10 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
     )
     .unwrap();
     assert_eq!(reply[0], METADATA_GRANT_ERR_INVALID);
+    assert_eq!(cow_pool.ready(CHILD_MM).count(), 1);
 
-    // Op 5 Positive: exact TTBR0 + PendingRetirement -> SUCCESS (quarantines child & accepts terminal).
+    // Op 5 Positive: exact TTBR0 + PendingRetirement -> SUCCESS (quarantines child,
+    // accepts terminal, AND releases CHILD_MM's READY COW grant).
     arm_retire(&carrier);
     let reply = super::service_soft_fork_lifecycle_grant(
         &mut carrier.stage2,
@@ -1881,6 +1950,11 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
             .stock
             .with_owner(&carrier.aperture, |owner, _| owner.has_quarantine()),
         "op 5 did not quarantine the retired child"
+    );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        0,
+        "authenticated op-5 child retire must release CHILD_MM's READY COW grant"
     );
 
     // Op 5 Negative 4: replay after terminal accepted (now Retired phase) -> DENIED.
@@ -2022,4 +2096,304 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
             .stock
             .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine())
     );
+}
+
+/// #4145 P0-5: `GRANT_OP_RETURN_SETTLE` (op 15) on soft A64 routes through the
+/// shared ARM owner `serve_return_settlement`: settles a live native child's
+/// owed return (clearing the retired stage-1 leaf and acknowledging the return
+/// journal) AND releases the single-flight `SettlementClaim` in its epilogue so
+/// a subsequent settlement claim succeeds without parking on Reservations.
+#[test]
+fn soft_return_settlement_op15_settles_owed_returns_and_releases_claim() {
+    use carrick_core::mm::reservation::{Decision, Placement, RetiredReservationTable};
+    use carrick_el1_abi::{
+        EL1_RESERVATIONS_OFFSET, GRANT_OP_RETURN_SETTLE, ReservationBackingReceipt,
+        ReservationCompletion, ReservationProtection, ReservationRange, SettlementDoorbellReply,
+    };
+    use carrick_guest_arch::{ContextGeneration, FrameGpa, RootGpa, SlotId};
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+
+    let mut carrier = carrier();
+    let mut request = carrier.request();
+    request.child_bytes = 4 * GUEST_PAGE_BYTES;
+    let (word, mut exchange) = carrier.cross(ForkStockExchange::new(request).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+    let loan = exchange.take(request).unwrap().unwrap();
+    let completion = PortalForkCompletion {
+        request: loan.request,
+        // SAFETY: ring-admitted test child handle on this carrier.
+        child: unsafe {
+            El1MmHandle::from_admitted_owner(
+                carrier.stage2.core.carrier().raw(),
+                ReservationMm::new(CHILD_MM).unwrap(),
+                NonZeroU64::MIN,
+            )
+        },
+        parent_generation: ReservationGeneration::INITIAL,
+        child_tables_used: 4 * GUEST_PAGE_BYTES,
+        parent_tables_used: 0,
+    };
+    let row = PortalForkCustody::Frame {
+        va: 0x20_0000,
+        ipa: FRAME,
+        len: GUEST_PAGE_BYTES,
+        shared: false,
+    };
+    let rows_va = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE + 0x1000;
+    // SAFETY: bootstrap metadata slot inside mapped EL1 region.
+    unsafe { carrier.at::<[u64; 4]>(rows_va).write(row.words()) };
+    let (rword, _) = carrier
+        .cross(ForkStockSettlement::reserve(loan, completion, KernelVa::new(rows_va), 1).unwrap());
+    assert_eq!(rword, METADATA_GRANT_SUCCESS);
+    let (cword, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(cword, METADATA_GRANT_SUCCESS);
+
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let child_ttbr0 = (u64::from(loan.asid.unwrap().raw()) << 48) | child_root.address().raw();
+    let child_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(CHILD_MM, child_ttbr0, child_ttbr0)
+        .unwrap();
+    carrier.zone().spaces.open(child_space);
+    let child_slot_idx = child_space.index();
+
+    // Build a 4-level stage-1 page-table chain inside `child_tables` (l0..l3)
+    // with one invalid retired terminal leaf (SW_RETIRED = 1<<55) at 0x20_0000.
+    let l0 = child_root.address().raw();
+    let l1 = l0 + GUEST_PAGE_BYTES;
+    let l2 = l0 + 2 * GUEST_PAGE_BYTES;
+    let l3 = l0 + 3 * GUEST_PAGE_BYTES;
+    let owed_va = 0x20_0000u64;
+    let write_desc = |stage2: &mut SoftStage2, table_gpa: u64, va: u64, shift: u64, desc: u64| {
+        let entry_gpa = table_gpa + ((va >> shift) & 511) * 8;
+        stage2
+            .write_gpa_bytes(entry_gpa, &desc.to_le_bytes())
+            .unwrap();
+    };
+    write_desc(&mut carrier.stage2, l0, owed_va, 39, l1 | 0x3);
+    write_desc(&mut carrier.stage2, l1, owed_va, 30, l2 | 0x3);
+    write_desc(&mut carrier.stage2, l2, owed_va, 21, l3 | 0x3);
+    let retired_leaf = FRAME | (1u64 << 55) | (1u64 << 56); // INVALID + SW_RETIRED + SW_EL1_PRIVATE
+    write_desc(&mut carrier.stage2, l3, owed_va, 12, retired_leaf);
+    let leaf_gpa = l3 + ((owed_va >> 12) & 511) * 8;
+
+    // Journal an owed return for LIVE CHILD_MM in SharedReservations and claim
+    // single-flight return settlement (matching EL1's memory.rs:1884).
+    let child_mm = ReservationMm::new(CHILD_MM).unwrap();
+    // SAFETY: zeroed reservations table inside mapped EL1 region.
+    let res_table = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<TestSharedReservations>()
+    };
+    let retired_view: &RetiredReservationTable = unsafe {
+        &*carrier
+            .region
+            .add(EL1_RESERVATIONS_OFFSET as usize)
+            .cast::<RetiredReservationTable>()
+    };
+    let layout = test_reservation_layout();
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let zone = unsafe {
+        &*carrier
+            .region
+            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let space_access = || {
+        SpaceAccess::notified(SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver),
+        })
+    };
+    res_table.publish(child_slot_idx, child_mm, layout).unwrap();
+    let claim = {
+        let mut root = res_table
+            .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+            .unwrap();
+        root.finish_import().unwrap();
+        let Decision::Work(map_req) = root
+            .mmap(
+                Placement::Fixed(owed_va),
+                0x4000,
+                ReservationProtection::READ_WRITE,
+            )
+            .unwrap()
+        else {
+            panic!("expected mmap reservation transaction");
+        };
+        let map_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                map_req,
+                ReservationBackingReceipt {
+                    receipt: map_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete(map_receipt).unwrap();
+        let owed_range = ReservationRange::new(owed_va, owed_va + GUEST_PAGE_BYTES).unwrap();
+        let Decision::Work(unmap_req) = root.munmap(owed_range).unwrap() else {
+            panic!("expected munmap reservation transaction");
+        };
+        let rslot = root.reserve_return(unmap_req.range).unwrap();
+        let unmap_receipt = unsafe {
+            ReservationCompletion::after_descriptor_and_backing_commit(
+                unmap_req,
+                ReservationBackingReceipt {
+                    receipt: unmap_req.sequence.raw(),
+                    granted_bytes: 0,
+                    returned_bytes: 0,
+                },
+            )
+        }
+        .unwrap();
+        root.complete_deferring_return(unmap_receipt, rslot)
+            .unwrap();
+        let claim = root
+            .claim_return_settlement(CPU)
+            .expect("initial single-flight claim must succeed");
+        assert!(
+            root.claim_return_settlement(CPU).is_none(),
+            "while claim is outstanding, a second claim must be refused"
+        );
+        claim
+    };
+
+    // Position CPU 0 on live CHILD_MM under child_ttbr0.
+    let slot0 = SlotId::new(CPU as u8);
+    carrier.zone().install_space(slot0, CHILD_MM).unwrap();
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.mm
+        .key
+        .store(CHILD_MM, core::sync::atomic::Ordering::Release);
+    task.publish_root_generation(ContextGeneration::new(completion.child.incarnation()));
+    let noop_wake = |_, _| None;
+
+    // Negative: wrong TTBR0 (root instead of child) -> Stale answer, retired leaf & claim untouched.
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_RETURN_SETTLE,
+        [CHILD_MM, claim.word(), u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
+    assert_eq!(
+        SettlementDoorbellReply::from_raw(reply[1]),
+        Some(SettlementDoorbellReply::Stale),
+        "wrong-TTBR0 op-15 must answer SettlementDoorbellReply::Stale"
+    );
+    let mut untouched = [0u8; 8];
+    carrier
+        .stage2
+        .read_gpa_bytes(leaf_gpa, &mut untouched)
+        .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(untouched),
+        retired_leaf,
+        "stale op-15 must leave the retired stage-1 leaf untouched"
+    );
+    assert!(
+        retired_view.mm_has_owed_returns(child_mm),
+        "stale op-15 must leave CHILD_MM's owed returns untouched"
+    );
+    // The doorbell epilogue always releases the single-flight claim even on Stale
+    // so a stale caller never strands future settlements (#4145 P0-5); re-claim it
+    // for the authenticated child doorbell below.
+    let claim = {
+        let mut root = res_table
+            .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+            .unwrap();
+        root.claim_return_settlement(CPU)
+            .expect("stale op-15 epilogue must release the single-flight claim")
+    };
+
+    // Positive: authenticated op 15 -> SUCCESS + SettlementDoorbellReply::Settled,
+    // retired terminal leaf cleared, owed returns drained, AND claim released!
+    let reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_RETURN_SETTLE,
+        [CHILD_MM, claim.word(), u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_SUCCESS,
+        "op 15 return settlement must succeed for live native child"
+    );
+    assert_eq!(
+        SettlementDoorbellReply::from_raw(reply[1]),
+        Some(SettlementDoorbellReply::Settled),
+        "op 15 must answer SettlementDoorbellReply::Settled"
+    );
+    let mut leaf_bytes = [0u8; 8];
+    carrier
+        .stage2
+        .read_gpa_bytes(leaf_gpa, &mut leaf_bytes)
+        .unwrap();
+    assert_eq!(
+        u64::from_le_bytes(leaf_bytes),
+        0,
+        "op 15 must clear the retired stage-1 leaf"
+    );
+    assert!(
+        !retired_view.mm_has_owed_returns(child_mm),
+        "op 15 must drain CHILD_MM's owed returns"
+    );
+    // Epilogue proof: a second single-flight settlement claim succeeds immediately!
+    let second_claim = {
+        let mut root = res_table
+            .lock_in(space_access(), child_slot_idx, child_mm, CPU)
+            .unwrap();
+        root.claim_return_settlement(CPU)
+            .expect("op-15 epilogue must release the single-flight settlement claim")
+    };
+    let reply2 = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_RETURN_SETTLE,
+        [CHILD_MM, second_claim.word(), u64::from(CPU), 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply2[0], METADATA_GRANT_SUCCESS);
+    assert_eq!(
+        SettlementDoorbellReply::from_raw(reply2[1]),
+        Some(SettlementDoorbellReply::Settled)
+    );
+    assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 1);
 }
