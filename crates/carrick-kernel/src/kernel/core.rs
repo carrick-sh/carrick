@@ -661,7 +661,7 @@ pub struct Kernel {
     /// (`need_resched`, `should_preempt`, `observe_demand`) can read the
     /// carrier-scoped zone without acquiring `ipc` under `preemption` (#4142).
     ipc_once: std::sync::OnceLock<Arc<crate::el1_ipc::HostIpc>>,
-    /// The carrier scheduler currently driven by a [`PreemptionDriver`] for
+    /// The carrier scheduler currently driven by a `PreemptionDriver` for
     /// this kernel. Per-kernel (not process-global), so concurrent CPL0
     /// carriers deliver `WORK_PORT` zone-demand notices only to their own
     /// scheduler (#4142 review P0-2).
