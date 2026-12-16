@@ -5909,7 +5909,7 @@ pub(crate) mod tests {
                         state.service_kernel_context = Some(root.retain_exact());
                         (
                             DispatchOutcome::OwnerMemoryWait { wait, committed: 0 },
-                            binding::OwnedSyscallResume::CopyoutRedispatch,
+                            Some(binding::OwnedSyscallResume::CopyoutRedispatch),
                         )
                     } else if let Some((owner, object, _, raw)) = &ipc {
                         use carrick_kernel::kernel::continuation::ipc as host_ipc;
@@ -5952,7 +5952,7 @@ pub(crate) mod tests {
                         else {
                             panic!("read must retain its exact operation on refusal");
                         };
-                        (outcome, binding::OwnedSyscallResume::Ipc(pending))
+                        (outcome, Some(binding::OwnedSyscallResume::Ipc(pending)))
                     } else if completion_copyout {
                         use carrick_kernel::kernel::continuation::{
                             ContinuationCompletion, GuestOutputRange, fold_continuation_completion,
@@ -6074,8 +6074,12 @@ pub(crate) mod tests {
                             matches!(&first, DispatchOutcome::OutputSuspended(_)),
                             "interrupted remainder must suspend, retaining errno 4: {first:?}"
                         );
-                        let (first, resume) = binding::owner_copyin_route(first);
-                        (first, resume.unwrap())
+                        if physical {
+                            (first, None)
+                        } else {
+                            let (first, resume) = binding::owner_copyin_route(first);
+                            (first, Some(resume.unwrap()))
+                        }
                     } else {
                         let first = if recvfrom {
                             let mut running = scheduler.take(&registration).unwrap();
@@ -6104,14 +6108,32 @@ pub(crate) mod tests {
                                 .service_threaded_syscall(&kernel, &mut engine, frame, None)
                                 .unwrap()
                         };
-                        let (first, resume) = binding::owner_copyin_route(first);
-                        (
-                            first,
-                            resume.unwrap_or(binding::OwnedSyscallResume::CopyoutRedispatch),
-                        )
+                        if physical && matches!(&first, DispatchOutcome::OutputSuspended(_)) {
+                            (first, None)
+                        } else {
+                            let (first, resume) = binding::owner_copyin_route(first);
+                            (
+                                first,
+                                Some(
+                                    resume
+                                        .unwrap_or(binding::OwnedSyscallResume::CopyoutRedispatch),
+                                ),
+                            )
+                        }
                     };
                     if physical {
-                        assert!(matches!(first, DispatchOutcome::OwnerPhysicalWait { .. }));
+                        assert!(
+                            matches!(&first, DispatchOutcome::OwnerPhysicalWait { .. })
+                                || matches!(
+                                    &first,
+                                    DispatchOutcome::OutputSuspended(pending)
+                                        if matches!(
+                                            pending.wait(),
+                                            carrick_guest_mem::MemoryReadWait::Physical(_)
+                                        )
+                                ),
+                            "physical dependency must surface as OwnerPhysicalWait or physical OutputSuspended: {first:?}",
+                        );
                     } else {
                         assert_eq!(
                             first,
@@ -6220,21 +6242,18 @@ pub(crate) mod tests {
                             &scheduler,
                         ));
                     if physical {
-                        let first = match resume {
-                            binding::OwnedSyscallResume::Ipc(pending) => {
+                        match resume {
+                            Some(binding::OwnedSyscallResume::Ipc(pending)) => {
                                 job.state.pending_ipc_owner = Some(pending);
-                                first
                             }
-                            binding::OwnedSyscallResume::Output(pending) => {
-                                let DispatchOutcome::OwnerPhysicalWait { wait, .. } = first else {
-                                    panic!("physical dependency")
-                                };
-                                DispatchOutcome::OutputSuspended(Box::new(
-                                    carrick_kernel::kernel::continuation::output::SuspendedOutputCompletion::new(
-                                        *pending, carrick_guest_mem::MemoryReadWait::Physical(wait))))
+                            None => {
+                                assert!(
+                                    matches!(&first, DispatchOutcome::OutputSuspended(_)),
+                                    "unsplit physical route must be OutputSuspended: {first:?}"
+                                );
                             }
                             _ => panic!("retained output operation"),
-                        };
+                        }
                         assert!(matches!(
                             job.route_outcome(&mut engine, &mut control, frame, first)
                                 .unwrap(),
@@ -6269,7 +6288,13 @@ pub(crate) mod tests {
                                 )
                             }
                         } else {
-                            job.owner_memory_park(&mut engine, &mut control, frame, wait, resume)
+                            job.owner_memory_park(
+                                &mut engine,
+                                &mut control,
+                                frame,
+                                wait,
+                                resume.expect("non-physical route retains resume"),
+                            )
                         }
                         .unwrap();
                         let executor::ExecutorExit::BlockedContinuation {
