@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -63,8 +63,8 @@ use carrick_softcpu_aarch64::dispatch::{
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    CodeGeneration, Event, ExclusiveMonitor, GuestMemory as SoftGuestMemory, InlineRunMemory,
-    MemoryFault,
+    AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor,
+    GuestMemory as SoftGuestMemory, InlineRunMemory, MemoryFault,
 };
 use carrick_softcpu_aarch64::state::{
     CounterSource, CpuState, ProgramCounter, Pstate, RegisterValue, SavedPstate, Sctlr,
@@ -2146,17 +2146,104 @@ impl SoftStage2 {
             }
             let win_offset = (at - window.start) as usize;
             // SAFETY: `window_for_range` verified `chunk_len` bytes from `win_offset`.
+            // Naturally aligned 1/2/4/8-byte accesses use host relaxed atomics so
+            // handler loads against shared guest memory (e.g. `ZoneTables`) are
+            // single-copy atomic and free of Rust data races.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    window.host.as_ptr().add(win_offset).cast_const(),
-                    bytes.as_mut_ptr(),
-                    chunk_len,
-                );
+                let src = window.host.as_ptr().add(win_offset).cast_const();
+                match chunk_len {
+                    1 => {
+                        bytes[0] = (&*src.cast::<AtomicU8>()).load(Ordering::Relaxed);
+                    }
+                    2 if (src as usize).is_multiple_of(2) => {
+                        let v = (&*src.cast::<AtomicU16>()).load(Ordering::Relaxed);
+                        bytes[..2].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    4 if (src as usize).is_multiple_of(4) => {
+                        let v = (&*src.cast::<AtomicU32>()).load(Ordering::Relaxed);
+                        bytes[..4].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    8 if (src as usize).is_multiple_of(8) => {
+                        let v = (&*src.cast::<AtomicU64>()).load(Ordering::Relaxed);
+                        bytes[..8].copy_from_slice(&v.to_ne_bytes());
+                    }
+                    _ => {
+                        core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), chunk_len);
+                    }
+                }
             }
             bytes = &mut bytes[chunk_len..];
             at += chunk_len as u64;
         }
         Ok(())
+    }
+
+    /// Validate stage-2 mapping, natural alignment, host-pointer alignment, and
+    /// read/write permissions for an atomic access of `size` bytes, invalidating
+    /// code tracking on the target frame only after all checks pass.
+    fn prepare_atomic_ptr(
+        &mut self,
+        address: VirtualAddress,
+        size: usize,
+        require_read: bool,
+        require_write: bool,
+    ) -> Result<*mut u8, MemoryFault> {
+        let primary_access = if require_write {
+            Stage2AbortAccess::Write
+        } else {
+            Stage2AbortAccess::Read
+        };
+        if self.extents.is_terminal() || !address.0.is_multiple_of(size as u64) {
+            self.last_abort = Some(Stage2Abort {
+                gpa: address.0,
+                access: primary_access,
+                reason: Stage2AbortReason::Unmapped,
+            });
+            return Err(MemoryFault { address });
+        }
+        let Some(window) = self.window_for_range(address.0, size) else {
+            self.last_abort = Some(Stage2Abort {
+                gpa: address.0,
+                access: primary_access,
+                reason: Stage2AbortReason::Unmapped,
+            });
+            return Err(MemoryFault { address });
+        };
+        let frame = address.0 & !(GUEST_PAGE_BYTES - 1);
+        let perms = self.perms_for_frame(window, frame);
+        if require_write && !perms.write {
+            self.last_abort = Some(Stage2Abort {
+                gpa: address.0,
+                access: Stage2AbortAccess::Write,
+                reason: Stage2AbortReason::PermissionDenied,
+            });
+            return Err(MemoryFault { address });
+        }
+        if require_read && !perms.read {
+            self.last_abort = Some(Stage2Abort {
+                gpa: address.0,
+                access: Stage2AbortAccess::Read,
+                reason: Stage2AbortReason::PermissionDenied,
+            });
+            return Err(MemoryFault { address });
+        }
+        let win_offset = (address.0 - window.start) as usize;
+        // SAFETY: `window_for_range` verified `size` live bytes starting at `win_offset`.
+        let ptr = unsafe { window.host.as_ptr().add(win_offset) };
+        if !(ptr as usize).is_multiple_of(size) {
+            self.last_abort = Some(Stage2Abort {
+                gpa: address.0,
+                access: primary_access,
+                reason: Stage2AbortReason::Unmapped,
+            });
+            return Err(MemoryFault { address });
+        }
+        if require_write {
+            self.extents
+                .invalidate_host_written_page(FrameGpa::new(frame), OWNER)
+                .map_err(|_| MemoryFault { address })?;
+        }
+        Ok(ptr)
     }
     /// Resolve one 4 KiB frame into a pinned [`carrick_softmmu::InlineRamPage`]
     /// bound to lifetime `'m`.
@@ -2210,6 +2297,73 @@ impl SoftStage2 {
     }
 }
 
+fn atomic_load_ordering(ordering: AtomicOrdering) -> Ordering {
+    match ordering {
+        AtomicOrdering::Relaxed | AtomicOrdering::Release => Ordering::Relaxed,
+        AtomicOrdering::Acquire | AtomicOrdering::AcqRel => Ordering::Acquire,
+    }
+}
+
+fn atomic_store_ordering(ordering: AtomicOrdering) -> Ordering {
+    match ordering {
+        AtomicOrdering::Relaxed | AtomicOrdering::Acquire => Ordering::Relaxed,
+        AtomicOrdering::Release | AtomicOrdering::AcqRel => Ordering::Release,
+    }
+}
+
+fn atomic_rmw_ordering(ordering: AtomicOrdering) -> Ordering {
+    match ordering {
+        AtomicOrdering::Relaxed => Ordering::Relaxed,
+        AtomicOrdering::Acquire => Ordering::Acquire,
+        AtomicOrdering::Release => Ordering::Release,
+        AtomicOrdering::AcqRel => Ordering::AcqRel,
+    }
+}
+
+unsafe fn host_atomic_load_u128(ptr: *const u8, ordering: AtomicOrdering) -> (u64, u64) {
+    let ord = atomic_load_ordering(ordering);
+    // SAFETY: Caller verified `ptr` is 16-byte aligned and points to 16 live
+    // readable bytes. Reading two `AtomicU64` words never writes memory (safe
+    // on read-only stage-2 pages); any concurrent modification to either half
+    // before `STXP`/`STLXP` is caught atomically by hardware 128-bit CAS in
+    // `host_atomic_compare_exchange_u128`.
+    unsafe {
+        let lo = (&*ptr.cast::<AtomicU64>()).load(ord);
+        let hi = (&*ptr.add(8).cast::<AtomicU64>()).load(ord);
+        (lo, hi)
+    }
+}
+
+unsafe fn host_atomic_compare_exchange_u128(
+    ptr: *mut u8,
+    expected: (u64, u64),
+    desired: (u64, u64),
+    success: AtomicOrdering,
+    failure: AtomicOrdering,
+) -> bool {
+    const {
+        assert!(size_of::<portable_atomic::AtomicU128>() == 16);
+        assert!(align_of::<portable_atomic::AtomicU128>() == 16);
+    };
+    #[cfg(target_arch = "aarch64")]
+    const {
+        assert!(portable_atomic::AtomicU128::is_always_lock_free());
+    };
+    let exp = u128::from(expected.0) | (u128::from(expected.1) << 64);
+    let des = u128::from(desired.0) | (u128::from(desired.1) << 64);
+    let succ = atomic_rmw_ordering(success);
+    let fail = atomic_load_ordering(failure);
+    // SAFETY: Caller verified `ptr` is 16-byte aligned and points to 16 live
+    // readable and writable bytes; `portable_atomic::AtomicU128` has exact
+    // 16-byte size and alignment and uses hardware 128-bit CAS (`ldaxp`/`stlxp`
+    // or `casp` on AArch64; runtime-detected `lock cmpxchg16b` on x86_64).
+    unsafe {
+        (&*ptr.cast::<portable_atomic::AtomicU128>())
+            .compare_exchange(exp, des, succ, fail)
+            .is_ok()
+    }
+}
+
 /// Private rank-2 run view over `&'run mut SoftStage2`.
 ///
 /// Implements ONLY [`InlineRunMemory<'run>`] (never `GuestMemory`, never
@@ -2250,6 +2404,68 @@ impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
         self.0.write(address, bytes)
+    }
+
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.0.atomic_load(address, width, ordering)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.0.atomic_store(address, width, value, ordering)
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.0
+            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.0.atomic_fetch_add(address, width, addend, ordering)
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        self.0.atomic_load_u128(address, ordering)
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.0
+            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -2385,18 +2601,175 @@ impl SoftGuestMemory for SoftStage2 {
             };
             let win_offset = (at - window.start) as usize;
             // SAFETY: permissions and bounds were verified above, and code
-            // generations were invalidated prior to mutation.
+            // generations were invalidated prior to mutation. Naturally aligned
+            // 1/2/4/8-byte writes use host relaxed atomics so handler stores
+            // against shared guest memory are single-copy atomic and free of
+            // Rust data races.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    window.host.as_ptr().add(win_offset),
-                    chunk_len,
-                );
+                let dst = window.host.as_ptr().add(win_offset);
+                match chunk_len {
+                    1 => {
+                        (&*dst.cast::<AtomicU8>()).store(bytes[0], Ordering::Relaxed);
+                    }
+                    2 if (dst as usize).is_multiple_of(2) => {
+                        let v = u16::from_ne_bytes([bytes[0], bytes[1]]);
+                        (&*dst.cast::<AtomicU16>()).store(v, Ordering::Relaxed);
+                    }
+                    4 if (dst as usize).is_multiple_of(4) => {
+                        let v = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        (&*dst.cast::<AtomicU32>()).store(v, Ordering::Relaxed);
+                    }
+                    8 if (dst as usize).is_multiple_of(8) => {
+                        let v = u64::from_ne_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+                            bytes[7],
+                        ]);
+                        (&*dst.cast::<AtomicU64>()).store(v, Ordering::Relaxed);
+                    }
+                    _ => {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, chunk_len);
+                    }
+                }
             }
             bytes = &bytes[chunk_len..];
             at += chunk_len as u64;
         }
         Ok(())
+    }
+
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, false)?;
+        let ord = atomic_load_ordering(ordering);
+        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
+        // bytes and natural host alignment.
+        let value = unsafe {
+            match width {
+                AtomicWidth::U8 => u64::from((&*ptr.cast::<AtomicU8>()).load(ord)),
+                AtomicWidth::U16 => u64::from((&*ptr.cast::<AtomicU16>()).load(ord)),
+                AtomicWidth::U32 => u64::from((&*ptr.cast::<AtomicU32>()).load(ord)),
+                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).load(ord),
+            }
+        };
+        Ok(value)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, width.bytes(), false, true)?;
+        let ord = atomic_store_ordering(ordering);
+        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live writable
+        // bytes, natural host alignment, and code-page invalidation.
+        unsafe {
+            match width {
+                AtomicWidth::U8 => (&*ptr.cast::<AtomicU8>()).store(value as u8, ord),
+                AtomicWidth::U16 => (&*ptr.cast::<AtomicU16>()).store(value as u16, ord),
+                AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>()).store(value as u32, ord),
+                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).store(value, ord),
+            }
+        }
+        Ok(())
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, true)?;
+        let succ = atomic_rmw_ordering(success);
+        let fail = atomic_load_ordering(failure);
+        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
+        // and writable bytes, natural host alignment, and code-page invalidation.
+        let ok = unsafe {
+            match width {
+                AtomicWidth::U8 => (&*ptr.cast::<AtomicU8>())
+                    .compare_exchange(expected as u8, desired as u8, succ, fail)
+                    .is_ok(),
+                AtomicWidth::U16 => (&*ptr.cast::<AtomicU16>())
+                    .compare_exchange(expected as u16, desired as u16, succ, fail)
+                    .is_ok(),
+                AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>())
+                    .compare_exchange(expected as u32, desired as u32, succ, fail)
+                    .is_ok(),
+                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>())
+                    .compare_exchange(expected, desired, succ, fail)
+                    .is_ok(),
+            }
+        };
+        Ok(ok)
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, true)?;
+        let ord = atomic_rmw_ordering(ordering);
+        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
+        // and writable bytes, natural host alignment, and code-page invalidation.
+        let old = unsafe {
+            match width {
+                AtomicWidth::U8 => {
+                    u64::from((&*ptr.cast::<AtomicU8>()).fetch_add(addend as u8, ord))
+                }
+                AtomicWidth::U16 => {
+                    u64::from((&*ptr.cast::<AtomicU16>()).fetch_add(addend as u16, ord))
+                }
+                AtomicWidth::U32 => {
+                    u64::from((&*ptr.cast::<AtomicU32>()).fetch_add(addend as u32, ord))
+                }
+                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).fetch_add(addend, ord),
+            }
+        };
+        Ok(old)
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, 16, true, false)?;
+        // SAFETY: `prepare_atomic_ptr` verified 16 live readable bytes and
+        // 16-byte host alignment.
+        Ok(unsafe { host_atomic_load_u128(ptr.cast_const(), ordering) })
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let ptr = self.prepare_atomic_ptr(address, 16, true, true)?;
+        // SAFETY: `prepare_atomic_ptr` verified 16 live readable and writable
+        // bytes, 16-byte host alignment, and code-page invalidation.
+        Ok(unsafe { host_atomic_compare_exchange_u128(ptr, expected, desired, success, failure) })
     }
 
     fn inline_ram_page(

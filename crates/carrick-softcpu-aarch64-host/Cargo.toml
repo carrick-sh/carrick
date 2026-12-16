@@ -32,6 +32,7 @@ carrick-softcpu-aarch64 = { path = "../carrick-softcpu-aarch64" }
 carrick-softmmu = { path = "../carrick-softmmu", features = ["std"] }
 carrick-vfs = { path = "../carrick-vfs" }
 libc.workspace = true
+portable-atomic = "1.13.1"
 
 [dev-dependencies]
 carrick-kernel = { path = "../carrick-kernel", features = ["test-support"] }

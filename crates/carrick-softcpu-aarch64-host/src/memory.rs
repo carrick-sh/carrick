@@ -10,7 +10,9 @@ use crate::facade::SoftStage2;
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_hal::trap::TrapError;
-use carrick_softcpu_aarch64::handler::{CodeGeneration, GuestMemory, InlineRunMemory, MemoryFault};
+use carrick_softcpu_aarch64::handler::{
+    AtomicOrdering, AtomicWidth, CodeGeneration, GuestMemory, InlineRunMemory, MemoryFault,
+};
 use carrick_softcpu_aarch64::state::VirtualAddress;
 use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
 
@@ -281,6 +283,69 @@ impl GuestMemory for SoftMemory {
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
         self.stage2.write(address, bytes)
+    }
+
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.stage2.atomic_load(address, width, ordering)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.stage2.atomic_store(address, width, value, ordering)
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.stage2
+            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.stage2
+            .atomic_fetch_add(address, width, addend, ordering)
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        self.stage2.atomic_load_u128(address, ordering)
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.stage2
+            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
     }
 
     fn inline_ram_page(
@@ -1717,7 +1782,7 @@ mod tests",
                             .0;
                         let val = if sf { raw } else { raw & 0xffff_ffff };
                         let taken = val != 0;
-                        return Ok(block
+                        return block
                             .exits()
                             .iter()
                             .position(|e| match (taken, e) {
@@ -1729,7 +1794,7 @@ mod tests",
                                 }
                                 _ => false,
                             })
-                            .ok_or("cbnz exit missing")?);
+                            .ok_or("cbnz exit missing");
                     }
                 }
                 match block.terminator() {
