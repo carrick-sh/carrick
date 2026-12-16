@@ -2447,3 +2447,203 @@ fn soft_return_settlement_op15_settles_owed_returns_and_releases_claim() {
     );
     assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 1);
 }
+
+/// #4170 P0-1: Op 5 (`GRANT_OP_CHILD_RETIRE`) on soft A64 never polls
+/// `active_editor` with `yield_now()` and never collapses `EditorBusy` into
+/// `DENIED`. While an admitted EL1 editor holds the closed space, the
+/// production `service_soft_fork_lifecycle_grant` entry answers
+/// `[METADATA_GRANT_ERR_BUSY, SpaceWaitCause::Editor, rev, 0]` immediately
+/// (returning on the same thread without hanging), keeps the wire record
+/// pending and READY COW grants intact, and succeeds on retry once the editor
+/// drops.
+#[test]
+fn soft_op5_child_retire_editor_busy_returns_busy_without_polling_then_succeeds() {
+    use carrick_el1_abi::{
+        EL1_COW_GRANT_POOL_OFFSET, EntryMmKey, GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_BUSY,
+        NativeChildRetire, PortalWaitCause,
+    };
+    use carrick_guest_arch::{AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa};
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+    use carrick_sched_core::{EditorHolder, SlotId, ThreadIdentity};
+
+    let mut carrier = carrier();
+    let loan = carrier.loan();
+    let completion = carrier.completion(loan);
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+
+    let child_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let child_ttbr0 = (u64::from(loan.asid.unwrap().raw()) << 48) | child_root.address().raw();
+    let child_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(CHILD_MM, child_ttbr0, child_ttbr0)
+        .unwrap();
+    carrier.zone().spaces.open(child_space);
+    carrier.admit_notifications(CHILD_MM);
+
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    // SAFETY: mapped EL1 region stays at a stable address inside `carrier.stage2`
+    // for the lifetime of this test.
+    let zone = unsafe {
+        &*carrier
+            .region
+            .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+            .cast::<carrick_el1_abi::ZoneTables>()
+    };
+    let space_access = SpaceAccess::notified(SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&deliver),
+    });
+
+    // Position CPU 0 in PendingRetirement terminal phase for CHILD_MM.
+    let slot0 = SlotId::new(CPU as u8);
+    let mut child_binding = carrier.execution().binding;
+    child_binding.mm = EntryMmKey::from_raw(CHILD_MM);
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.mm
+        .key
+        .store(CHILD_MM, core::sync::atomic::Ordering::Release);
+    task.publish_root_generation(ContextGeneration::new(completion.child.incarnation()));
+    carrier.zone().publish_terminal(
+        slot0,
+        ThreadIdentity {
+            tid: child_binding.task.raw(),
+            generation: child_binding.generation.raw(),
+            mm: CHILD_MM,
+            serial: child_binding.thread_generation.raw(),
+            ..Default::default()
+        },
+    );
+
+    let child_ctx = AddressContext {
+        root: child_root,
+        mm: MmGeneration::new(NonZeroU64::new(CHILD_MM).unwrap()),
+        generation: ContextGeneration::new(completion.child.incarnation()),
+    };
+    let retire_va = Carrier::record_va();
+    let retire_rec = NativeChildRetire::new(child_binding, child_ctx).unwrap();
+    // SAFETY: CPU 0's stack inside mapped EL1 region.
+    unsafe { carrier.at::<NativeChildRetire>(retire_va).write(retire_rec) };
+
+    let cow_pool = unsafe {
+        &*carrier
+            .region
+            .add(EL1_COW_GRANT_POOL_OFFSET as usize)
+            .cast::<carrick_el1_abi::CowGrantPool>()
+    };
+    assert!(
+        cow_pool
+            .publish_with_tables(
+                CHILD_MM,
+                0x3_0000_0000,
+                carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+                    frame_id: NonZeroU64::new(11).unwrap(),
+                    mapping_id: NonZeroU64::new(22).unwrap(),
+                    owner_generation: NonZeroU64::new(33).unwrap(),
+                    inventory_revision: NonZeroU64::new(44).unwrap(),
+                },
+                carrick_el1_abi::CowSplitTables::NONE,
+            )
+            .is_some()
+    );
+    assert_eq!(cow_pool.ready(CHILD_MM).count(), 1);
+    let noop_wake = |_, _| None;
+
+    // Acquire an EL1 editor before closing the gate, then close the gate so
+    // the retiring space is `GATE_CLOSED` with an active editor held on THIS
+    // thread. Any host-side `yield_now()` polling loop would deadlock here.
+    let editor = space_access
+        .try_begin_edit(
+            child_space,
+            CHILD_MM,
+            EditorHolder::from_slot(SlotId::new(1)),
+        )
+        .expect("acquire contending EL1 editor on child space");
+    carrier.zone().spaces.close(child_space);
+
+    let busy_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        busy_reply[0], METADATA_GRANT_ERR_BUSY,
+        "contended op 5 must return METADATA_GRANT_ERR_BUSY immediately, never DENIED or polling"
+    );
+    assert_eq!(
+        busy_reply[1],
+        PortalWaitCause::Editor.encode(),
+        "contended op 5 must report PortalWaitCause::Editor"
+    );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        1,
+        "contended op 5 must leave READY COW grants intact"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine()),
+        "contended op 5 must leave child live (not quarantined)"
+    );
+
+    // Release the editor and rerun op 5 WITHOUT re-arming `NativeChildRetire`:
+    // proves the wire record stayed pending across EditorBusy.
+    drop(editor);
+    let ok_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0, 0],
+        child_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        ok_reply[0], METADATA_GRANT_SUCCESS,
+        "op 5 retry after editor release must succeed with the preserved pending record"
+    );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        0,
+        "successful op 5 must release CHILD_MM's READY COW grants"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| owner.has_quarantine()),
+        "successful op 5 must quarantine CHILD_MM"
+    );
+    assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 1);
+}
