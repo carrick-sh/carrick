@@ -12873,6 +12873,88 @@ fn adopt_born_record_early_returns_release_activation_custody() {
             "omitted retirement must release Claim::Activating"
         );
     }
+
+    // 6. Non-zero generation cannot mint FirstEntryActivation at all (claim is
+    // `Claim::Host`, never `Claim::FirstEntryHost`), enforced by construction.
+    {
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: 19_980,
+                serial: 919_980,
+                mm: 1,
+                file_table: 1,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        assert!(
+            zone.claim_current_first_entry_activation(record).is_none(),
+            "non-zero generation must not mint FirstEntryActivation"
+        );
+    }
+
+    // 7. Stale / recycled incarnation (!zone.live(record)) returns Ok(false)
+    // cleanly without turning into a fatal release error and without disturbing
+    // the newer occupant of the recycled slot.
+    {
+        let (kernel, _root) = bootstrap(19_981);
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let zone = make_zone();
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: 19_982,
+                serial: 919_982,
+                mm: 1,
+                file_table: 1,
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let stale_record = zone.record_ref(id);
+        let stale_custody = zone
+            .claim_current_first_entry_activation(stale_record)
+            .unwrap();
+        zone.free_record(id);
+        let recycled_id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: 19_983,
+                serial: 919_983,
+                mm: 1,
+                file_table: 1,
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        assert_eq!(recycled_id, id, "freed slot should be recycled");
+        let newer_record = zone.record_ref(recycled_id);
+        assert_ne!(
+            newer_record.incarnation, stale_record.incarnation,
+            "recycled slot must advance incarnation"
+        );
+        let outcome = super::adopt_born_record(&scheduler, zone, stale_custody);
+        assert!(
+            matches!(outcome, Ok(false)),
+            "stale incarnation must return Ok(false), not Fatal"
+        );
+        assert_eq!(
+            zone.record(recycled_id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: newer_record.incarnation,
+            },
+            "stale incarnation release must not touch recycled slot's newer incarnation"
+        );
+    }
 }
 
 /// #4157: two live worker threads racing `probe_zone_runnable` over two live
