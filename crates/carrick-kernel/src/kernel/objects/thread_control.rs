@@ -205,7 +205,7 @@ impl ThreadLedgerActivityLease {
                 padding: [0; PAGE_BYTES
                     - std::mem::size_of::<carrick_el1_abi::ThreadLedgerActivity>()],
             },
-            page.0.pool.clone(),
+            page.page.pool.clone(),
         )))
     }
     pub fn backing_base(&self) -> HostVa {
@@ -227,10 +227,17 @@ impl Deref for ThreadLedgerActivityLease {
 
 /// Pins a process's lifecycle page without retaining the task/kernel graph.
 #[derive(Clone, Debug)]
-pub struct ThreadLifecycleLease(
-    Arc<SharedAbiPage<LifecycleBacking>>,
-    Arc<std::sync::OnceLock<ThreadLedgerActivityLease>>,
-);
+pub struct ThreadLifecycleLease {
+    page: Arc<SharedAbiPage<LifecycleBacking>>,
+    activity: Arc<std::sync::OnceLock<ThreadLedgerActivityLease>>,
+    /// Immutable owning process identity, bound once when the process's
+    /// `ThreadControlArena` claims this page. Fork children receive a fresh
+    /// lease with their own `owner`.
+    owner: Arc<std::sync::OnceLock<TaskKey>>,
+    /// Guest EL1 VA where the active carrier mapped this lifecycle page
+    /// (`CarrierLifecycleMappings::publish`), or 0 until mapped.
+    guest_page: Arc<std::sync::atomic::AtomicU64>,
+}
 
 impl carrick_core::cancellation::CancellationOwner for ThreadLifecycleLease {
     type Word = std::sync::atomic::AtomicU32;
@@ -246,7 +253,7 @@ impl ThreadLifecycleLease {
     }
 
     pub(in crate::kernel) fn for_fork(&self) -> Self {
-        let child = Self::in_pool(self.0.pool.clone(), self.1.clone());
+        let child = Self::in_pool(self.page.pool.clone(), self.activity.clone());
         // The child runs on its parent's carrier until one stamps it again.
         child.publish_thread_executors(self.thread_executors());
         // Host-only service includes inherited seccomp authority. Terminal
@@ -261,8 +268,8 @@ impl ThreadLifecycleLease {
         pool: Arc<AbiPagePool>,
         activity: Arc<std::sync::OnceLock<ThreadLedgerActivityLease>>,
     ) -> Self {
-        let page = Self(
-            Arc::new(SharedAbiPage::new(
+        let page = Self {
+            page: Arc::new(SharedAbiPage::new(
                 LifecycleBacking {
                     slot: carrick_el1_abi::LifecycleSlot::with_hatches(*LIFECYCLE_HATCHES),
                     padding: [0; PAGE_BYTES
@@ -271,8 +278,10 @@ impl ThreadLifecycleLease {
                 pool,
             )),
             activity,
-        );
-        if let Some(activity) = page.1.get() {
+            owner: Arc::new(std::sync::OnceLock::new()),
+            guest_page: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        if let Some(activity) = page.activity.get() {
             // SAFETY: the page lease retains its immutable activity owner.
             unsafe {
                 page.bind_host_activity(std::ptr::from_ref(&**activity));
@@ -282,9 +291,9 @@ impl ThreadLifecycleLease {
     }
 
     pub(in crate::kernel) fn bind_activity(&self, activity: ThreadLedgerActivityLease) {
-        if self.1.set(activity.clone()).is_err()
+        if self.activity.set(activity.clone()).is_err()
             && self
-                .1
+                .activity
                 .get()
                 .is_none_or(|old| old.activity_address() != activity.activity_address())
         {
@@ -299,11 +308,33 @@ impl ThreadLifecycleLease {
         }
     }
     pub fn ledger_activity(&self) -> Option<ThreadLedgerActivityLease> {
-        self.1.get().cloned()
+        self.activity.get().cloned()
+    }
+
+    pub(in crate::kernel) fn bind_owner_task(&self, owner: TaskKey) {
+        let _ = self.owner.set(owner);
+    }
+
+    /// The owning process `TaskKey` bound when its control arena claimed this
+    /// lifecycle page.
+    pub fn owner_task(&self) -> Option<TaskKey> {
+        self.owner.get().copied()
+    }
+
+    /// Record the EL1 guest VA where the active carrier mapped this page.
+    pub fn record_guest_page(&self, address: carrick_guest_mem::GuestVa) {
+        self.guest_page
+            .store(address.raw(), std::sync::atomic::Ordering::Release);
+    }
+
+    /// The EL1 guest VA where the active carrier mapped this page, if mapped.
+    pub fn guest_page(&self) -> Option<carrick_guest_mem::GuestVa> {
+        let raw = self.guest_page.load(std::sync::atomic::Ordering::Acquire);
+        (raw != 0).then(|| carrick_guest_mem::GuestVa::new(raw))
     }
 
     pub fn backing_base(&self) -> HostVa {
-        HostVa::new(self.0.slab.base().addr())
+        HostVa::new(self.page.slab.base().addr())
     }
 
     pub const fn backing_len(&self) -> usize {
@@ -311,14 +342,14 @@ impl ThreadLifecycleLease {
     }
 
     pub fn page_address(&self) -> HostVa {
-        HostVa::new(std::ptr::from_ref(&**self.0).addr())
+        HostVa::new(std::ptr::from_ref(&**self.page).addr())
     }
 }
 
 impl Deref for ThreadLifecycleLease {
     type Target = ThreadLifecyclePage;
     fn deref(&self) -> &Self::Target {
-        self.0.slot.page()
+        self.page.slot.page()
     }
 }
 
@@ -353,6 +384,7 @@ impl ThreadControlArena {
         owner: TaskKey,
         lifecycle: ThreadLifecycleLease,
     ) -> Self {
+        lifecycle.bind_owner_task(owner);
         Self(Arc::new(Arena {
             owner,
             lifecycle,
@@ -397,7 +429,7 @@ impl ThreadControlArena {
                         ControlPage {
                             slots: [const { ThreadControlSlot::new() }; SLOTS],
                         },
-                        self.0.lifecycle.0.pool.clone(),
+                        self.0.lifecycle.page.pool.clone(),
                     ),
                 });
                 free.extend((0..SLOTS - 1).map(|index| FreeSlot {

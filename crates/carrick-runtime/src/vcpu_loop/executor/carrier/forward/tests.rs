@@ -1170,48 +1170,146 @@ mod deferred_sink {
     }
 }
 
-/// #4125: a ring-owned member's plain forward is served under the bound
-/// process's host context only when its address context is that process's
-/// (x86's member authentication, #2832). A stopped task on any other MM is an
-/// in-zone task with no host context: its forward is the typed
-/// `HostTaskContext` refusal before EL1's boundary is taken or anything is
-/// dispatched, never a call served under another process's fd table. Red if
-/// the authentication is removed: the foreign `write(1, ..)` reaches the
-/// dispatcher and returns a guest result instead of the refusal. The control:
-/// the same entry serves a member on the bound MM under the bound process's
-/// context (its `getpid` is the bound process's), so the refusal is the
-/// address context's alone.
+/// #4125 / #4118 P0 #4: a ring-owned member's plain forward is served under
+/// the bound process's host context only when its typed stopped identity
+/// matches the bound process's `TaskKey` (including `TaskSerial` generation),
+/// MM, file table, carrier-mapped `lifecycle_page`, issued execution
+/// generation, and `native_owned` ownership.
+///
+/// Negative witnesses cover:
+/// 1. Foreign MM.
+/// 2. Same MM, foreign task generation (`TaskSerial` mismatch on the same PID).
+/// 3. Same MM, foreign `lifecycle_page` / unmapped `owner_task: None` (a
+///    `vfork` child borrowing its parent's MM).
+/// 4. Same MM, unissued execution generation (`0`).
+/// 5. Same MM, host-owned record (`native_owned: false`).
+///
+/// Every refused call (`umask(0o077)` and `write(1, ..)`) fails closed with
+/// `HostTaskContext` BEFORE dispatch and leaves the bound process's state
+/// (verified via `umask`) byte-identical. The positive control serves the
+/// exact bound member (`getpid` and `umask`).
 #[test]
 fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
     let (_kernel, context) = bootstrap(4125);
+    let page = context.lifecycle_page();
+    let bound_lifecycle_page = 0xFFFF_0000_0040_1000_u64;
+    page.record_guest_page(carrick_guest_mem::GuestVa::new(bound_lifecycle_page));
+    // SAFETY: test exercises member forward authentication on a ring-stocked process.
+    page.begin_ring_stock_admission(unsafe {
+        carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+    })
+    .expect("fresh page admits ring stock")
+    .commit();
+
     let bound_mm = context.shared().mm().id().raw();
-    let foreign_mm = bound_mm ^ 0x8000_0000_0000_0001;
+    let bound_files = context.resources().files().id().raw();
+    let bound_task = context.task().key();
+    let bound_member = StoppedMemberIdentity {
+        owner_task: Some(bound_task),
+        mm: bound_mm,
+        file_table: bound_files,
+        lifecycle_page: bound_lifecycle_page,
+        execution_generation: 1,
+        native_owned: true,
+    };
+    let foreign_mm = StoppedMemberIdentity {
+        mm: bound_mm ^ 0x8000_0000_0000_0001,
+        ..bound_member
+    };
+    let foreign_generation = StoppedMemberIdentity {
+        owner_task: Some(carrick_kernel::kernel::TaskKey {
+            id: bound_task.id,
+            serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                bound_task.serial.raw().wrapping_add(1).max(1),
+            )
+            .unwrap(),
+        }),
+        ..bound_member
+    };
+    let vfork_child_same_mm = StoppedMemberIdentity {
+        owner_task: None,
+        lifecycle_page: bound_lifecycle_page + 0x4000,
+        ..bound_member
+    };
+    let unissued_generation = StoppedMemberIdentity {
+        execution_generation: 0,
+        ..bound_member
+    };
+    let host_owned_record = StoppedMemberIdentity {
+        native_owned: false,
+        ..bound_member
+    };
+
     let mut dispatcher = SyscallDispatcher::new();
     let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x4000, vec![0x5a; 16]);
-    let write = carrick_hal::RawSyscall {
+    let initial_umask = context.resources().credentials().umask();
+    assert_ne!(
+        initial_umask, 0o077,
+        "control umask must differ from mutant value"
+    );
+
+    let umask_call = carrick_hal::RawSyscall {
+        current_guest_sp: None,
+        number: carrick_abi::CanonicalNr(166),
+        args: [0o077, 0, 0, 0, 0, 0],
+        guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        native_number: carrick_abi::NativeNr(166),
+    };
+    let write_call = carrick_hal::RawSyscall {
         current_guest_sp: None,
         number: carrick_abi::CanonicalNr(64),
         args: [1, 0x4000, 4, 0, 0, 0],
         guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
         native_number: carrick_abi::NativeNr(64),
     };
-    let served = serve_member_forward(
-        &mut dispatcher,
-        None,
-        &context,
-        &mut memory,
-        &CompatReporter::default(),
-        0,
-        foreign_mm,
-        write,
-    )
-    .expect("an authentication refusal breaks no invariant");
+
+    for (label, rejected) in [
+        ("foreign MM", foreign_mm),
+        ("same MM foreign TaskSerial generation", foreign_generation),
+        ("same MM vfork child lifecycle_page", vfork_child_same_mm),
+        ("same MM unissued execution generation", unissued_generation),
+        ("same MM host-owned record", host_owned_record),
+    ] {
+        let served_write = serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            rejected,
+            write_call,
+        )
+        .expect("an authentication refusal breaks no invariant");
+        assert_eq!(
+            served_write,
+            Err(ForwardAuthorityRefusal::HostTaskContext { native: 64 }),
+            "{label}: write must be refused before dispatch"
+        );
+        let served_umask = serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            rejected,
+            umask_call,
+        )
+        .expect("an authentication refusal breaks no invariant");
+        assert_eq!(
+            served_umask,
+            Err(ForwardAuthorityRefusal::HostTaskContext { native: 166 }),
+            "{label}: umask must be refused before dispatch"
+        );
+        assert_eq!(
+            context.resources().credentials().umask(),
+            initial_umask,
+            "{label}: refused member forward must leave bound process state unchanged"
+        );
+    }
+
     assert_eq!(
-        served,
-        Err(ForwardAuthorityRefusal::HostTaskContext { native: 64 }),
-        "a member on a foreign address context was served under the bound process's context"
-    );
-    let mut getpid = |mm| {
         serve_member_forward(
             &mut dispatcher,
             None,
@@ -1219,7 +1317,42 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
             &mut memory,
             &CompatReporter::default(),
             0,
-            mm,
+            bound_member,
+            umask_call,
+        )
+        .expect("bound member umask breaks no invariant"),
+        Ok(i64::from(initial_umask)),
+        "positive control: none of the refused calls mutated umask; bound member observes initial_umask"
+    );
+    let restore_umask = carrick_hal::RawSyscall {
+        args: [u64::from(initial_umask), 0, 0, 0, 0, 0],
+        ..umask_call
+    };
+    assert_eq!(
+        serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            bound_member,
+            restore_umask,
+        )
+        .expect("bound member restore umask breaks no invariant"),
+        Ok(0o077),
+        "positive control: bound member umask actually mutated the process umask to 0o077"
+    );
+
+    let mut getpid = |stopped| {
+        serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            stopped,
             carrick_hal::RawSyscall {
                 current_guest_sp: None,
                 number: carrick_abi::CanonicalNr(172),
@@ -1231,14 +1364,19 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         .expect("a member's getpid breaks no invariant")
     };
     assert_eq!(
-        getpid(bound_mm),
+        getpid(bound_member),
         Ok(i64::from(context.task().key().id.raw())),
-        "a member on the bound MM is served under the bound process's context"
+        "a bound ring-owned member is served under the bound process's context"
+    );
+    assert_eq!(
+        getpid(foreign_generation),
+        Err(ForwardAuthorityRefusal::HostTaskContext { native: 172 }),
+        "same-MM foreign generation is refused for every call"
     );
     assert_eq!(
         getpid(foreign_mm),
         Err(ForwardAuthorityRefusal::HostTaskContext { native: 172 }),
-        "the foreign refusal holds for every call, not only a write"
+        "foreign MM is refused for every call"
     );
 }
 

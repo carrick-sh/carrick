@@ -864,15 +864,44 @@ pub(crate) fn settle_dispatched<H>(
     })
 }
 
+/// Typed identity of a stopped ring-owned member requesting a plain forward
+/// under a bound process's host context (#4125, #4118).
+///
+/// Same MM alone is never authority: a `vfork` child can share its parent's MM
+/// while remaining a distinct task with its own lifecycle page, credentials and
+/// file table, and a recycled task slot has a different `TaskSerial`
+/// generation. Every component of [`MemberProcessKey`] (`owner_task` with its
+/// `TaskSerial` generation, `mm`, `file_table`, and carrier-mapped
+/// `lifecycle_page`), plus `native_owned` and an issued `execution_generation`,
+/// must match the bound `KernelContext` before EL1's boundary or syscall
+/// dispatch runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StoppedMemberIdentity {
+    pub(crate) owner_task: Option<carrick_kernel::kernel::TaskKey>,
+    pub(crate) mm: u64,
+    pub(crate) file_table: u64,
+    pub(crate) lifecycle_page: u64,
+    pub(crate) execution_generation: u64,
+    pub(crate) native_owned: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MemberProcessKey {
+    task: carrick_kernel::kernel::TaskKey,
+    mm: u64,
+    file_table: u64,
+    lifecycle_page: u64,
+}
+
 /// Serve `raw`, the plain forward of a ring-owned member of the bound
 /// process that stopped its CPU, under that process's host task context: the
 /// one member crossing x86 CPL0 serves for a stopped
 /// [`StoppedSubject::Member`] (#2780), here for an ARM member the ring holds
-/// (#4125). `stopped_mm` is the member's address context and `bound_mm` the
-/// bound process's: as x86's forward execution authenticates a member, the
-/// address context is what ties it to this image (an `execve` leaves the
-/// process on a new MM with one thread), so any other MM is an in-zone task
-/// with no host context, refused.
+/// (#4125). `stopped` carries the member's typed zone identity and
+/// carrier-resolved owning `TaskKey` (including `TaskSerial` generation): a
+/// `vfork` child borrowing the same MM or a stale/foreign task generation fails
+/// closed with [`ForwardAuthorityRefusal::HostTaskContext`] before EL1's
+/// boundary is taken or anything is dispatched.
 ///
 /// EL1 settles its boundary first (`slot`): a call it completed in ring
 /// returns its own result, and a forward of the original call re-runs with
@@ -887,13 +916,41 @@ pub(crate) fn serve_member_forward(
     memory: &mut impl CurrentMmMemory,
     reporter: &CompatReporter,
     slot: usize,
-    stopped_mm: u64,
+    stopped: StoppedMemberIdentity,
     raw: carrick_hal::RawSyscall,
 ) -> Result<Result<i64, ForwardAuthorityRefusal>, TrapError> {
     let native = raw.native_number.0;
-    let bound_mm = context.shared().mm().id().raw();
+    let bound_page = context.lifecycle_page();
+    let Some(bound_lifecycle_page) = bound_page.guest_page().map(|va| va.raw()) else {
+        return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));
+    };
+    if !stopped.native_owned
+        || stopped.execution_generation == 0
+        || stopped.lifecycle_page == 0
+        || !bound_page.ring_stocked()
+        || bound_page
+            .owner_task()
+            .is_some_and(|owner| owner != context.task().key())
+    {
+        return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));
+    }
+    let Some(stopped_owner) = stopped.owner_task else {
+        return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));
+    };
+    let stopped_key = MemberProcessKey {
+        task: stopped_owner,
+        mm: stopped.mm,
+        file_table: stopped.file_table,
+        lifecycle_page: stopped.lifecycle_page,
+    };
+    let bound_key = MemberProcessKey {
+        task: context.task().key(),
+        mm: context.shared().mm().id().raw(),
+        file_table: context.resources().files().id().raw(),
+        lifecycle_page: bound_lifecycle_page,
+    };
     let Some(HostContextCrossing::Member) =
-        ForwardAuthority::of(stopped_mm, bound_mm, StoppedSubject::Member)
+        ForwardAuthority::of(stopped_key, bound_key, StoppedSubject::Member)
             .host_context_crossing(false)
     else {
         return Ok(Err(ForwardAuthorityRefusal::HostTaskContext { native }));

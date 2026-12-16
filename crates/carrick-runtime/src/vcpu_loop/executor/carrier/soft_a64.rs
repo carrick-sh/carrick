@@ -1602,7 +1602,19 @@ impl SoftA64ExitService {
         let slot = lane.seat().zone_slot().ok_or_else(|| {
             TrapError::Hypervisor("soft A64 member forward without zone slot".into())
         })?;
-        let stopped_mm = zone_tables.record(current).identity().mm;
+        let record = zone_tables.record(current);
+        let identity = record.identity();
+        let stopped = super::forward::StoppedMemberIdentity {
+            owner_task: lane
+                .seat()
+                .carrier()?
+                .owner_of_lifecycle_page(identity.lifecycle_page),
+            mm: identity.mm,
+            file_table: identity.file_table,
+            lifecycle_page: identity.lifecycle_page,
+            execution_generation: identity.generation,
+            native_owned: record.is_native_owned(),
+        };
         let slot_index = usize::from(slot.raw());
         let mut dispatcher = self
             .host
@@ -1633,7 +1645,7 @@ impl SoftA64ExitService {
                     engine,
                     &self.host.reporter,
                     slot_index,
-                    stopped_mm,
+                    stopped,
                     raw,
                 )?;
                 drop(dispatcher);

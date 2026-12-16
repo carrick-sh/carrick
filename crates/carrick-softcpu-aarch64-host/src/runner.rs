@@ -1506,6 +1506,21 @@ where
         self.engine.as_ref()
     }
 
+    /// Resolve the owning host process `TaskKey` (`TaskId` + `TaskSerial`) for
+    /// a stopped zone record's `lifecycle_page` guest VA from this carrier's
+    /// retained lifecycle mappings (#4118).
+    pub fn owner_of_lifecycle_page(
+        &self,
+        guest_page: u64,
+    ) -> Option<carrick_kernel::kernel::TaskKey> {
+        self.custody
+            .as_ref()?
+            .scope
+            .lifecycle
+            .as_ref()?
+            .owner_of_guest_page(guest_page)
+    }
+
     /// Validate the stamp on this engine's own mapping before dispatch.
     /// Bare images use the policy that bring-up stamps on zoned images.
     pub fn dispatch_capabilities(
