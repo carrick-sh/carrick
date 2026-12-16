@@ -202,6 +202,7 @@ vm_free = [
   "carrick-kernel::dispatch::native_files::tests::native_open_proc_cpu_topology_matches_carrier_guest_cpus (#3834: OpenSink::Native populates OpenContext::guest_cpus from the carrier kernel so native /proc/cpuinfo and /proc/stat match OpenSink::Task for non-default GuestCpuCount on both ISAs)",
   "carrick-kernel::vfs::proc::tests::proc_open_needs_caller_task_classifies_trailing_slash_and_subtrees (#3834: ProcVfs::open_needs_caller_task treats non-normalized /proc/ and task/namespace subtrees as task-relative while allowing kernel-wide nodes)",
   "carrick-runtime::vcpu_loop::executor::cpl0::tests::malformed_host_file_record_does_not_count_as_a_venue_refusal",
+  "carrick-el1-linux::aarch64_process_tests::native_child_handoff_tests::arm_native_host_file_read_inline_completion_drains_copyout_and_returns_count + carrick-el1-linux::native_process_runtime::host_test_support::x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout (#4164: inline-completed HostFile output calls drain copyout_ready through the shared DrainedServiceExit funnel on both ARM begin_native_service and x86 begin_host_file_call instead of resuming EL0 with untouched arg0)",
 ]
 
 embed = [
