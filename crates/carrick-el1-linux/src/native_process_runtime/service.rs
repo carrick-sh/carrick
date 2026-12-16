@@ -2109,6 +2109,22 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// initial host root retains its filesystem custody in the carrier
     /// (#1714 option A, #2142): its request crosses unsealed and resolves
     /// under the root's own capability.
+    ///
+    /// External crates must enter through this drained entry rather than the
+    /// crate-private undrained `begin_exec_service` helper (#4164):
+    ///
+    /// ```compile_fail,E0624
+    /// use carrick_el1_linux::native_process_runtime::{
+    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall, ProcessContext,
+    /// };
+    /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
+    ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
+    ///     payload: Box<[u8]>,
+    ///     call: NativeServiceCall<'_>,
+    /// ) {
+    ///     let _ = entry.begin_exec_service(payload, None, call);
+    /// }
+    /// ```
     pub fn begin_exec_call(
         &mut self,
         payload: Box<[u8]>,

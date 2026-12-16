@@ -3003,21 +3003,21 @@ fn native_clock_sample_retains_reply_across_copyout_busy() {
     assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
 }
 
-/// #4164: `begin_clock_sample` (shared across both ISAs, here driven on x86
-/// `ParkedContextWords`) must drain `copyout_ready` when the carrier completes
-/// `ServiceOperation::Clock` inline before park; without `drain_copyout`,
-/// `begin_clock_sample` returned `Ok(NativeResume::NoPending)` and silently
-/// dropped the 16-byte timespec output.
 #[cfg(test)]
-#[test]
-fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
+fn begin_clock_sample_inline_completion_drains_copyout_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+    ordinal: u64,
+) {
     use carrick_core_abi::clock::{CLOCK_RECORD_BYTES, ClockCapabilityId};
     use carrick_core_abi::service::{ServiceCell, ServiceOperation};
     use carrick_kernel::clock_service::ClockResourceService;
     use carrick_kernel::kernel::container::ClockDomain;
     use std::time::{Duration, UNIX_EPOCH};
 
-    let fixture = native_exec_fixture();
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
     let source = BornInZoneSource {
         zone: fixture.zone,
         slot: fixture.slot,
@@ -3064,7 +3064,7 @@ fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
                 source,
                 fixture.task,
                 fixture.address,
-                &words(fixture.address),
+                &(fixture.make_words)(fixture.address),
                 &mut service,
             )
             .unwrap();
@@ -3073,7 +3073,7 @@ fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
                 ClockCapabilityId::new(NonZeroU64::MIN),
                 carrick_abi::LINUX_CLOCK_REALTIME,
                 out_va,
-                carrick_guest_arch::NativeOrdinal::new(228),
+                carrick_guest_arch::NativeOrdinal::new(ordinal),
             )
             .unwrap()
     };
@@ -3110,6 +3110,32 @@ fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
             .has_member_wait(&fixture.record)
     );
     assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
+}
+
+/// #4164: `begin_clock_sample` on ARM (`Aarch64ParkedContext`) must drain
+/// `copyout_ready` when the carrier completes `ServiceOperation::Clock` inline
+/// before park; without `drain_copyout`, it returned `Ok(NoPending)` and
+/// dropped the 16-byte timespec output.
+#[cfg(test)]
+#[test]
+fn arm_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
+    begin_clock_sample_inline_completion_drains_copyout_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words, 113);
+}
+
+/// #4164: `begin_clock_sample` on x86 (`ParkedContextWords`) must drain
+/// `copyout_ready` when the carrier completes `ServiceOperation::Clock` inline
+/// before park; without `drain_copyout`, it returned `Ok(NoPending)` and
+/// dropped the 16-byte timespec output.
+#[cfg(test)]
+#[test]
+fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
+    begin_clock_sample_inline_completion_drains_copyout_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words, 228);
 }
 
 /// #4164: x86 `begin_entropy_call` and `begin_host_file_call` drive the shared
