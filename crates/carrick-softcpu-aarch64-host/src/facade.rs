@@ -4900,6 +4900,21 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// successor image and import its lazy rows into the successor's
     /// reservation root, stages its stage-2 windows and stage-1 tables in
     /// `AARCH64_STAGE1_TABLE_POOL_BASE`, and publishes the sealed manifest.
+    ///
+    /// Consumes a linear [`crate::runner::SoftNativeService`] (not `Copy` or
+    /// `Clone`, unsafe to construct); safe external code cannot serve the same
+    /// ticket twice or reach the crate-private custody helpers:
+    /// ```compile_fail,E0382
+    /// use carrick_softcpu_aarch64_host::{SoftAarch64Vmm, SoftNativeExecImage};
+    /// use carrick_softcpu_aarch64_host::runner::SoftNativeService;
+    /// fn serve_twice<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(
+    ///     vmm: &SoftAarch64Vmm<X>,
+    ///     service: SoftNativeService,
+    /// ) {
+    ///     let _ = vmm.serve_native_child_exec(service, |_, _, _| Err(carrick_el1_abi::service::ServiceFailureCode::MINIMUM));
+    ///     let _ = vmm.serve_native_child_exec(service, |_, _, _| Err(carrick_el1_abi::service::ServiceFailureCode::MINIMUM));
+    /// }
+    /// ```
     pub fn serve_native_child_exec(
         &self,
         service: crate::runner::SoftNativeService,
@@ -4923,6 +4938,19 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
 
     /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,
     /// `Prepared`, `Cow`, or unselected) under this carrier's stage-2 borrow.
+    ///
+    /// Consumes the linear [`crate::runner::SoftNativeService`] by value:
+    /// ```compile_fail,E0382
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// use carrick_softcpu_aarch64_host::runner::SoftNativeService;
+    /// fn serve_twice<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(
+    ///     vmm: &SoftAarch64Vmm<X>,
+    ///     service: SoftNativeService,
+    /// ) {
+    ///     let _ = vmm.serve_native_child_fault(service);
+    ///     let _ = vmm.serve_native_child_fault(service);
+    /// }
+    /// ```
     pub fn serve_native_child_fault(
         &self,
         service: crate::runner::SoftNativeService,
@@ -4939,6 +4967,15 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// Serve the carrier root MM's `ServiceOperation::Fault` with
     /// `ServiceFaultSupply::Cow` (refilling `CowGrantPool` under row-7
     /// admission and editor exclusion).
+    ///
+    /// External crates cannot call the crate-private bare-MM helper
+    /// `try_serve_root_cow_fault` directly:
+    /// ```compile_fail,E0624
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn bypass<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
+    ///     let _ = vmm.try_serve_root_cow_fault(1, 0x4000, 0x10000, true);
+    /// }
+    /// ```
     pub fn serve_native_root_cow_fault(
         &self,
         service: crate::runner::SoftNativeService,
@@ -4957,6 +4994,64 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         )
     }
 
+    /// Serve a native-owned thread's `ServiceOperation::HostFile` ticket under
+    /// this carrier's capability and live descendant byte-source custody:
+    /// verifies `capability == expected_capability` AND the carrier's
+    /// registered run `ExecCapabilityId`, authenticates descendant source
+    /// custody under the child's sealed incarnation before invoking `serve`,
+    /// and retains any returned private-mapping byte source linearly.
+    ///
+    /// External crates cannot directly borrow `&mut ForkHostBackingCustody`
+    /// via the crate-private `with_live_child_sources` helper:
+    /// ```compile_fail,E0624
+    /// use carrick_el1_abi::El1MmHandle;
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn mutate_sources<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(
+    ///     vmm: &SoftAarch64Vmm<X>,
+    ///     owner: El1MmHandle,
+    /// ) {
+    ///     let _ = vmm.with_live_child_sources(owner, |_| ());
+    /// }
+    /// ```
+    pub fn serve_native_host_file(
+        &self,
+        service: crate::runner::SoftNativeService,
+        expected_capability: carrick_el1_abi::service::ExecCapabilityId,
+        serve: impl FnOnce(
+            carrick_el1_abi::service::ServiceRequest,
+            &mut [u8],
+            Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
+        ) -> Result<
+            carrick_hal::fork_stock::NativeHostFileReply,
+            carrick_hal::fork_stock::NativeHostFileRefused,
+        >,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        let request = service.request();
+        let is_descendant = matches!(
+            request.identity.birth.origin,
+            carrick_el1_abi::service::ServiceOrigin::Descendant
+        );
+        let owner = request.identity.birth.mm;
+        let stock = &self.stage2.fork_stock;
+        service.supply_host_file_with_sources(
+            |capability| {
+                (capability == expected_capability
+                    && stock.authenticate_exec_capability(capability))
+                .then_some(())
+            },
+            |edit| {
+                if !is_descendant {
+                    return None;
+                }
+                stock.with_live_child_sources(owner, |sources| {
+                    edit(sources);
+                })
+            },
+            |(), request, record, executable| serve(request, record, executable),
+        )
+    }
+
     /// Inspect a forwarded root `TrapError::EL0Fault` and refill `CowGrantPool`
     /// when EL1 either published a pending COW fault selection on slot 0 or
     /// forwarded a host-owned write permission fault on a COW-armed leaf.
@@ -4964,7 +5059,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// [`carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait`] with the
     /// release ticket so the caller waits and reruns instead of falling through
     /// to a guest fault (#4145 P0-3).
-    pub fn try_serve_root_cow_fault(
+    pub(crate) fn try_serve_root_cow_fault(
         &self,
         root_mm: u64,
         far: u64,
@@ -5003,7 +5098,8 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
 
     /// Authenticate `capability` against the carrier's registered run
     /// `ExecCapabilityId` (#4145 P0-7).
-    pub fn authenticate_exec_capability(
+    #[allow(dead_code)]
+    pub(crate) fn authenticate_exec_capability(
         &self,
         capability: carrick_el1_abi::service::ExecCapabilityId,
     ) -> bool {
@@ -5014,7 +5110,8 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
 
     /// Access an authenticated live native child's retained byte sources and
     /// executable identity under its sealed `ChildIncarnation`.
-    pub fn with_live_child_sources<R>(
+    #[allow(dead_code)]
+    pub(crate) fn with_live_child_sources<R>(
         &self,
         owner: carrick_el1_abi::El1MmHandle,
         f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
@@ -5404,7 +5501,9 @@ where
 {
     /// Table arena source allocating 2 MiB stage-1 table pool slots for the
     /// soft root's relocated primary root and any extension arenas.
-    pub fn table_arena_source(&self) -> Box<dyn carrick_mmu_core::aarch64::TableArenaSource> {
+    pub(crate) fn table_arena_source(
+        &self,
+    ) -> Box<dyn carrick_mmu_core::aarch64::TableArenaSource> {
         Box::new(SoftStage1ArenaSource {
             stage2: Arc::clone(&self.stage2),
         })

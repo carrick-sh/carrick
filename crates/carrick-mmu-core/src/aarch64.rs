@@ -2092,6 +2092,14 @@ pub fn walk_descriptors(bytes: &[u8], base: u64, va: u64) -> [u64; 4] {
 /// - Whenever `resolve_table(table_pa)` returns `Some(ptr)`, `ptr` must point
 ///   at a live 8-byte-aligned mapping of at least `PT_PAGE` (4096) bytes
 ///   starting at PA `table_pa`, valid for the duration of this walk.
+///
+/// Safe code cannot invoke this raw-pointer walker without `unsafe`:
+/// ```compile_fail,E0133
+/// use carrick_mmu_core::aarch64::walk_descriptors_host_with;
+/// fn safe_walk(ptr: *const u8) -> [u64; 4] {
+///     walk_descriptors_host_with(ptr, 4096, 0x1000, 0x1000, |_| None)
+/// }
+/// ```
 pub unsafe fn walk_descriptors_host_with(
     host: *const u8,
     len: usize,
