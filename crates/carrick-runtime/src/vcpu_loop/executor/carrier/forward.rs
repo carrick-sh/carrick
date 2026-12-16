@@ -729,13 +729,27 @@ pub(crate) fn block_forward<F, H: Copy>(
     outcome: DispatchOutcome,
     frame: Option<F>,
 ) -> Result<ExecutorExit, TrapError> {
+    let site = if frame.is_some() {
+        "service_forward"
+    } else {
+        "resume_retained_forward"
+    };
     let blocked = block_on_continuation(
         context,
         submission,
         BlockedContinuationRequest::from(request),
         outcome,
         futex,
-    )?;
+    )
+    .map_err(|error| {
+        let retained_occupied = retained.is_retained().ok();
+        match error {
+            TrapError::Hypervisor(msg) => TrapError::Hypervisor(format!(
+                "{msg} (site={site} retained_occupied={retained_occupied:?})"
+            )),
+            other => other,
+        }
+    })?;
     if let Some(frame) = frame {
         retained.retain(RetainedForward { frame, request })?;
     }

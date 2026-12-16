@@ -3749,7 +3749,32 @@ fn drive_root_pool<X: PoolExecutor>(
             let mut previous: Option<(u64, String)> = None;
             loop {
                 match completed.recv_timeout(STALL_REPORT_AFTER) {
-                    Ok(settled) => break Ok(settled),
+                    Ok(settled) => {
+                        if let Err(ref error) = settled {
+                            let elapsed_s = started.elapsed().as_secs();
+                            let current = stalled(&scheduler, &root_thread, &directory);
+                            let mut report = String::with_capacity(current.len() * 2 + 256);
+                            use std::fmt::Write as _;
+                            let _ = writeln!(
+                                report,
+                                "=== stall snapshot (worker died @ +{elapsed_s}s: {error}) ==="
+                            );
+                            report.push_str(&current);
+                            if let Some((prev_s, prev_body)) = previous.as_ref() {
+                                let _ = writeln!(
+                                    report,
+                                    "\n=== stall snapshot (previous @ +{prev_s}s) ==="
+                                );
+                                for line in prev_body.lines() {
+                                    report.push_str("  ");
+                                    report.push_str(line);
+                                    report.push('\n');
+                                }
+                            }
+                            let _ = std::fs::write(path, report);
+                        }
+                        break Ok(settled);
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                         let elapsed_s = started.elapsed().as_secs();
                         let current = stalled(&scheduler, &root_thread, &directory);
