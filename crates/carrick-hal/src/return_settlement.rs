@@ -297,6 +297,93 @@ pub fn settle_cow_then_returns<V: ExclusionSettlement>(
     venue.settle_owed_returns(excluded, &cow)
 }
 
+/// Proof that an MM's EL1 editor is excluded AND its COW completions, retired
+/// fork holders, and owed returns have already been settled under this exact
+/// exclusion (#1482 item 1).
+///
+/// Only [`try_settled_exclusion`] constructs one, immediately after
+/// `try_exclude_editor` succeeds and [`settle_cow_then_returns`] completes.
+/// External code cannot forge one from a raw `SpaceExclusion` or clone it:
+///
+/// ```compile_fail,E0451
+/// use carrick_hal::return_settlement::SettledSpaceExclusion;
+/// fn forge<'a>(
+///     exclusion: carrick_sched_core::spaces::notification::SpaceExclusion<'a>,
+/// ) -> SettledSpaceExclusion<'a> {
+///     SettledSpaceExclusion { exclusion }
+/// }
+/// ```
+///
+/// ```compile_fail,E0599
+/// use carrick_hal::return_settlement::SettledSpaceExclusion;
+/// fn duplicate<'a>(exclusion: &SettledSpaceExclusion<'a>) -> SettledSpaceExclusion<'a> {
+///     exclusion.clone()
+/// }
+/// ```
+#[must_use]
+pub struct SettledSpaceExclusion<
+    'a,
+    C: Copy + Send + Sync + zerocopy::FromZeros = carrick_sched_core::ThreadCtx,
+> {
+    exclusion: carrick_sched_core::spaces::notification::SpaceExclusion<'a, C>,
+}
+
+impl<C: Copy + Send + Sync + zerocopy::FromZeros> SettledSpaceExclusion<'_, C> {
+    /// The editor-exclusion proof, guaranteed to have already settled the
+    /// MM's COW completions, retired fork holders, and owed returns under
+    /// this exclusion.
+    pub fn proof(&self) -> &carrick_sched_core::ExcludedEditor<'_> {
+        self.exclusion.proof()
+    }
+}
+
+/// Why [`try_settled_exclusion`] did not return a settled exclusion.
+#[derive(Debug, Eq, PartialEq)]
+pub enum SettledExclusionError<E> {
+    /// `try_exclude_editor` refused the exclusion (`Busy` or `Stale`).
+    /// No settlement step ran.
+    Refused(carrick_sched_core::spaces::notification::ExclusionRefusal),
+    /// Exclusion succeeded, then settlement failed; the exclusion has already
+    /// been released before returning this error.
+    Settlement(E),
+}
+
+/// Result of [`try_settled_exclusion`]: either the settled exclusion proof
+/// paired with the venue's settlement return value, or a refusal/error.
+pub type SettledExclusionResult<'a, C, V> = Result<
+    (
+        SettledSpaceExclusion<'a, C>,
+        <V as ExclusionSettlement>::Returns,
+    ),
+    SettledExclusionError<<V as ExclusionSettlement>::Error>,
+>;
+
+/// Exclude an MM's EL1 editor and settle its COW completions, retired fork
+/// holders, and owed returns through [`settle_cow_then_returns`] in one
+/// inseparable step (#1482 item 1).
+///
+/// This is the sole constructor of [`SettledSpaceExclusion`], and `V::Returns`
+/// is an unconstrained type parameter that only [`settle_cow_then_returns`]
+/// produces, so callers cannot observe [`SettledSpaceExclusion::proof`]
+/// without running the full settlement sequence first.
+pub fn try_settled_exclusion<'a, C, V>(
+    access: carrick_sched_core::spaces::notification::SpaceAccess<'a, C>,
+    index: carrick_sched_core::spaces::SpaceIndex,
+    key: u64,
+    venue: &mut V,
+) -> SettledExclusionResult<'a, C, V>
+where
+    C: Copy + Send + Sync + zerocopy::FromZeros,
+    V: ExclusionSettlement,
+{
+    let exclusion = access
+        .try_exclude_editor(index, key)
+        .map_err(SettledExclusionError::Refused)?;
+    let settled = settle_cow_then_returns(venue, exclusion.proof())
+        .map_err(SettledExclusionError::Settlement)?;
+    Ok((SettledSpaceExclusion { exclusion }, settled))
+}
+
 /// The settlement every exclusion of a ring-owned MM runs (#1369 slice 3),
 /// under that exclusion and the MM's settlement lock, after its COW
 /// completions ([`CowSettled`]): at most one

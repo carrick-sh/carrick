@@ -549,8 +549,8 @@ fn every_native_exclusion_site_settles_owed_returns() {
             None,
         ),
         (
-            "carrick-aarch64/src/fork_crossing.rs",
-            Some("settle_arm_exclusion(exclusion.proof(),"),
+            "carrick-hal/src/return_settlement.rs",
+            Some("settle_cow_then_returns(venue, exclusion.proof())"),
         ),
         (
             "carrick-x86-cpl0-host/src/cpl0_return_settlement.rs",
@@ -599,14 +599,160 @@ fn every_native_exclusion_site_settles_owed_returns() {
             let mut exclusions = source.match_indices("try_exclude_editor(").peekable();
             while let Some((exclusion, _)) = exclusions.next() {
                 let end = exclusions.peek().map_or(source.len(), |(next, _)| *next);
-                let compact: String = source[exclusion..end].split_whitespace().collect();
                 assert!(
-                    compact.contains(settlement),
-                    "{file} excludes an editor at byte {exclusion} without settling owed returns with `{settlement}` after it"
+                    source[exclusion..end].contains(settlement),
+                    "{file} excludes an editor at byte {exclusion} without settling owed returns after it"
                 );
             }
         }
     }
+}
+
+/// Typed exclusion-settlement witness (#4170 Round-4 P0-2): `try_settled_exclusion`
+/// runs COW -> reclaim -> owed returns before returning `SettledSpaceExclusion`,
+/// runs zero settlement steps on `Busy`/`Stale` refusal, and lowers the gate if
+/// settlement returns an error.
+#[test]
+fn try_settled_exclusion_settles_before_exposing_proof_and_releases_on_error() {
+    use carrick_sched_core::spaces::notification::{
+        ExclusionRefusal, SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+    use carrick_sched_core::{Waker, ZoneTables};
+
+    fn deliver(
+        _: &ZoneTables,
+        _: Waker,
+        effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_>,
+    ) {
+        let _ = effects.defer_handbacks();
+    }
+
+    struct RecordingVenue {
+        steps: Vec<&'static str>,
+        fail_on: Option<&'static str>,
+    }
+    impl ExclusionSettlement for RecordingVenue {
+        type Error = &'static str;
+        type Returns = u64;
+        fn settle_cow_completions(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), &'static str> {
+            assert_eq!(excluded.key(), 42);
+            self.steps.push("cow");
+            if self.fail_on == Some("cow") {
+                return Err("cow_failed");
+            }
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), &'static str> {
+            assert_eq!(excluded.key(), 42);
+            self.steps.push("reclaim");
+            if self.fail_on == Some("reclaim") {
+                return Err("reclaim_failed");
+            }
+            Ok(())
+        }
+        fn settle_owed_returns(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+            cow: &CowSettled<'_>,
+        ) -> Result<u64, &'static str> {
+            assert_eq!(excluded.key(), 42);
+            assert_eq!(cow.mm(), 42);
+            self.steps.push("returns");
+            if self.fail_on == Some("returns") {
+                return Err("returns_failed");
+            }
+            Ok(0x5E77_1E00)
+        }
+    }
+
+    // SAFETY: ZoneTables is atomics and plain zero-valid data; allocate off-stack.
+    let zone: Box<ZoneTables> = unsafe {
+        let ptr =
+            std::alloc::alloc_zeroed(std::alloc::Layout::new::<ZoneTables>()).cast::<ZoneTables>();
+        assert!(!ptr.is_null());
+        Box::from_raw(ptr)
+    };
+    let index = zone.spaces.publish_closed(42, 0x1000, 0x1000).unwrap();
+    zone.spaces.open(index);
+    let access = SpaceAccess::notified(SpaceReleaseVenue {
+        zone: &zone,
+        waker: Waker::Host,
+        deliver: SpaceWakeDelivery::Function(deliver),
+    });
+    let holder = carrick_sched_core::EditorHolder::from_slot(carrick_guest_arch::SlotId::new(0));
+
+    // 1. Busy refusal: active editor blocks exclusion; zero settlement steps run.
+    let editor = zone.spaces.try_begin_edit(index, 42, holder).unwrap();
+    let mut busy_venue = RecordingVenue {
+        steps: Vec::new(),
+        fail_on: None,
+    };
+    let err = try_settled_exclusion(access, index, 42, &mut busy_venue).err();
+    assert_eq!(
+        err,
+        Some(SettledExclusionError::Refused(ExclusionRefusal::Busy))
+    );
+    assert!(
+        busy_venue.steps.is_empty(),
+        "Busy refusal must run no settlement step"
+    );
+    drop(editor);
+
+    // 2. Stale refusal: wrong key runs zero settlement steps.
+    let mut stale_venue = RecordingVenue {
+        steps: Vec::new(),
+        fail_on: None,
+    };
+    let err = try_settled_exclusion(access, index, 99, &mut stale_venue).err();
+    assert_eq!(
+        err,
+        Some(SettledExclusionError::Refused(ExclusionRefusal::Stale))
+    );
+    assert!(stale_venue.steps.is_empty());
+
+    // 3. Settlement error drops the exclusion so a new editor can enter cleanly.
+    let mut failing_venue = RecordingVenue {
+        steps: Vec::new(),
+        fail_on: Some("returns"),
+    };
+    let err = try_settled_exclusion(access, index, 42, &mut failing_venue).err();
+    assert_eq!(
+        err,
+        Some(SettledExclusionError::Settlement("returns_failed"))
+    );
+    assert_eq!(failing_venue.steps, ["cow", "reclaim", "returns"]);
+    let editor_after_err = zone
+        .spaces
+        .try_begin_edit(index, 42, holder)
+        .expect("failed settlement must lower the exclusion gate before returning");
+    drop(editor_after_err);
+
+    // 4. Success settles all three stages BEFORE returning `SettledSpaceExclusion`,
+    //    holds the exclusion gate raised while live, and lowers it on drop.
+    let mut ok_venue = RecordingVenue {
+        steps: Vec::new(),
+        fail_on: None,
+    };
+    let (settled, value) = try_settled_exclusion(access, index, 42, &mut ok_venue).unwrap();
+    assert_eq!(value, 0x5E77_1E00);
+    assert_eq!(ok_venue.steps, ["cow", "reclaim", "returns"]);
+    assert_eq!(settled.proof().key(), 42);
+    assert!(
+        zone.spaces.try_begin_edit(index, 42, holder).is_none(),
+        "SettledSpaceExclusion must keep the editor excluded while held"
+    );
+    drop(settled);
+    let editor_after_drop = zone
+        .spaces
+        .try_begin_edit(index, 42, holder)
+        .expect("dropping SettledSpaceExclusion must lower the gate");
+    drop(editor_after_drop);
 }
 
 /// A recording drain venue for [`drain_owed_return_table`]: a shared table of
