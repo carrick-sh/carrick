@@ -140,9 +140,10 @@ fn ldadd_all_operands_and_reserved_neighbours() {
                             continue;
                         }
                         let w = 0x38200000 | size << 30 | ordering << 22 | rs << 16 | rn << 5 | rt;
-                        let Instruction::AtomicAdd(a) = decode_instruction(w) else {
+                        let Instruction::AtomicRmw(a) = decode_instruction(w) else {
                             panic!("{w:08x}")
                         };
+                        assert_eq!(a.op, carrick_softcpu_aarch64::AtomicRmwOp::Add);
                         assert_eq!(a.size.bytes(), 1 << size);
                         assert_eq!(a.acquire, ordering & 2 != 0);
                         assert_eq!(a.release, ordering & 1 != 0);
@@ -177,13 +178,33 @@ fn ldadd_all_operands_and_reserved_neighbours() {
                             assert!(
                                 !matches!(
                                     decode_instruction(w ^ (1 << bit)),
-                                    Instruction::AtomicAdd(_)
+                                    Instruction::AtomicRmw(_)
                                 ),
                                 "{w:08x} bit {bit}"
                             );
                         }
-                        // Other LSE operations are outside this typed leaf.
-                        for opc in 1..16 {
+                        // All 9 ARMv8.1 LSE RMW opcodes (0..=8) decode to typed AtomicRmwOp;
+                        // opc 9..=15 remain Unallocated.
+                        let expected_ops = [
+                            carrick_softcpu_aarch64::AtomicRmwOp::Add,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Clear,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Xor,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Set,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Smax,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Smin,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Umax,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Umin,
+                            carrick_softcpu_aarch64::AtomicRmwOp::Swap,
+                        ];
+                        for (opc, &expected_op) in expected_ops.iter().enumerate().skip(1) {
+                            let Instruction::AtomicRmw(rmw) =
+                                decode_instruction(w | (opc as u32) << 12)
+                            else {
+                                panic!("expected AtomicRmw for opc={opc}");
+                            };
+                            assert_eq!(rmw.op, expected_op);
+                        }
+                        for opc in 9..16 {
                             assert_eq!(decode_instruction(w | opc << 12), Instruction::Unallocated);
                         }
                         expected.push(format!(
@@ -208,6 +229,70 @@ fn ldadd_all_operands_and_reserved_neighbours() {
         "LDADD: {} words; zero operand/class mismatches",
         words.len()
     );
+}
+
+#[test]
+fn cas_exact_encoding_and_neighbours() {
+    for size in 0..4u32 {
+        for acquire in [false, true] {
+            for release in [false, true] {
+                for rs in [0u32, 1, 15, 30, 31] {
+                    for rn in [0u32, 3, 30, 31] {
+                        for rt in [0u32, 2, 17, 31] {
+                            let w = 0x08a0_7c00
+                                | (size << 30)
+                                | (u32::from(acquire) << 22)
+                                | (rs << 16)
+                                | (u32::from(release) << 15)
+                                | (rn << 5)
+                                | rt;
+                            let Instruction::AtomicCas(cas) = decode_instruction(w) else {
+                                panic!("expected AtomicCas for {w:08x}");
+                            };
+                            assert_eq!(cas.size.bytes(), 1 << size);
+                            assert_eq!(cas.acquire, acquire);
+                            assert_eq!(cas.release, release);
+                            let wide = size == 3;
+                            assert_eq!(
+                                reg_text(cas.compare, wide),
+                                if rs == 31 {
+                                    if wide { "xzr".into() } else { "wzr".into() }
+                                } else {
+                                    format!("{}{rs}", if wide { 'x' } else { 'w' })
+                                }
+                            );
+                            assert_eq!(
+                                reg_text(cas.value, wide),
+                                if rt == 31 {
+                                    if wide { "xzr".into() } else { "wzr".into() }
+                                } else {
+                                    format!("{}{rt}", if wide { 'x' } else { 'w' })
+                                }
+                            );
+                            assert_eq!(
+                                reg_text(cas.base, true),
+                                if rn == 31 {
+                                    "sp".into()
+                                } else {
+                                    format!("x{rn}")
+                                }
+                            );
+                            // Flipping any fixed bit in [29:23], 21, or [14:10] must leave AtomicCas.
+                            for bit in [29, 28, 27, 26, 25, 24, 23, 21, 14, 13, 12, 11, 10] {
+                                assert!(
+                                    !matches!(
+                                        decode_instruction(w ^ (1 << bit)),
+                                        Instruction::AtomicCas(_)
+                                    ),
+                                    "{w:08x} bit {bit}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

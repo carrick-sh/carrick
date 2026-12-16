@@ -110,13 +110,29 @@ fn acquire_release_and_exclusive_forms_are_typed() {
 
 #[test]
 fn atomic_transfer_reserved_fields_fail_shut() {
-    for word in [0xc85f0020, 0xc8407c20, 0xc89f7c20, 0xc8bffc20, 0x087f0020] {
+    // Reserved/unsupported encodings:
+    // - 0xc85f0020: non-pair LDXR with rt2 != 31
+    // - 0xc8407c20: LDXR with rs != 31
+    // - 0xc89f7c20: STLLR (LORegions, unsupported)
+    // - 0xc8bff820: CAS encoding with rt2 == 30 != 31
+    // - 0x087f0020: byte-pair LDXP (size < 2)
+    // - 0x48207c20: CASP (128-bit pair CAS, unsupported)
+    for word in [
+        0xc85f0020, 0xc8407c20, 0xc89f7c20, 0xc8bff820, 0x087f0020, 0x48207c20,
+    ] {
         assert_eq!(
             decode_instruction(word),
             Instruction::Unallocated,
             "{word:08x}"
         );
     }
+    // 0xc8bffc20 is valid ARMv8.1 LSE `casl xzr, x0, [x1]`.
+    let Instruction::AtomicCas(cas) = decode_instruction(0xc8bffc20) else {
+        panic!("expected AtomicCas for 0xc8bffc20 (casl xzr, x0, [x1])");
+    };
+    assert_eq!(cas.size.bytes(), 8);
+    assert!(!cas.acquire);
+    assert!(cas.release);
 }
 
 /// Arm ARM DDI0487G.a C7.2.332: shift = S ? scale : 0.
