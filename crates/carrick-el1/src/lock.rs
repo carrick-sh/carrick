@@ -49,6 +49,46 @@ pub struct IrqSpinGuard<'a, T> {
     _irq: crate::substrate::sched::hw::IrqGuard,
 }
 
+#[cfg(all(test, not(target_os = "none")))]
+mod test_contention_observer {
+    use core::cell::RefCell;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    type Slot = Option<(usize, Arc<AtomicUsize>)>;
+
+    std::thread_local! {
+        static OBSERVER: RefCell<Slot> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct ContentionObserverGuard {
+        previous: Slot,
+    }
+
+    impl Drop for ContentionObserverGuard {
+        fn drop(&mut self) {
+            OBSERVER.with(|slot| {
+                *slot.borrow_mut() = self.previous.take();
+            });
+        }
+    }
+
+    pub(crate) fn install(lock_addr: usize, counter: Arc<AtomicUsize>) -> ContentionObserverGuard {
+        let previous = OBSERVER.with(|slot| slot.borrow_mut().replace((lock_addr, counter)));
+        ContentionObserverGuard { previous }
+    }
+
+    pub(crate) fn note(lock_addr: usize) {
+        OBSERVER.with(|slot| {
+            if let Some((target_addr, counter)) = slot.borrow().as_ref()
+                && *target_addr == lock_addr
+            {
+                counter.fetch_add(1, Ordering::Release);
+            }
+        });
+    }
+}
+
 impl<T> SpinLock<T> {
     pub const fn new(data: T) -> Self {
         Self {
@@ -65,8 +105,23 @@ impl<T> SpinLock<T> {
             .map(|_| SpinLockGuard { lock: self })
     }
 
+    #[cfg(all(test, not(target_os = "none")))]
+    pub(crate) fn observe_contention(
+        &self,
+        counter: std::sync::Arc<core::sync::atomic::AtomicUsize>,
+    ) -> test_contention_observer::ContentionObserverGuard {
+        test_contention_observer::install(core::ptr::from_ref(self) as usize, counter)
+    }
+
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
+        #[cfg(all(test, not(target_os = "none")))]
+        let mut noted_contention = false;
         while self.locked.swap(true, Ordering::Acquire) {
+            #[cfg(all(test, not(target_os = "none")))]
+            if !noted_contention {
+                noted_contention = true;
+                test_contention_observer::note(core::ptr::from_ref(self) as usize);
+            }
             while self.locked.load(Ordering::Relaxed) {
                 masked_wait_relax();
             }
