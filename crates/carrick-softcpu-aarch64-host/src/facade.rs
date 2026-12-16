@@ -708,6 +708,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
+pub use fork_stock::SoftNativeExecImage;
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -1365,6 +1366,58 @@ impl SoftStage2 {
             base,
             owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
         ))
+    }
+
+    /// Allocate one 2 MiB-aligned stage-1 root table slot inside `[pool_start, pool_end)`
+    /// (the EL1-mapped `AARCH64_STAGE1_TABLE_POOL_BASE` aperture), returning its
+    /// host bytes, `RootGpa`, and linear [`owner_fork::SoftNativeOwner`] token.
+    pub(crate) fn allocate_owned_table_slot(
+        &mut self,
+        pool_start: u64,
+        pool_end: u64,
+    ) -> Result<
+        (
+            NonNull<u8>,
+            carrick_guest_arch::RootGpa,
+            owner_fork::SoftNativeOwner,
+        ),
+        TrapError,
+    > {
+        let align = carrick_aarch64::stage1_authority::STAGE1_TABLE_ARENA_SIZE;
+        let mut cursor = pool_start.next_multiple_of(align);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, pool_end, align)
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft exec stage-1 table pool exhausted".into())
+                })?;
+            if found.is_multiple_of(align) {
+                break found;
+            }
+            cursor = found.next_multiple_of(align);
+        };
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let host = self.map_owned_anonymous(base, align, rw, true)?;
+        let (extent, token) = match self.core.live_extent_at(base) {
+            Some(live) => (live.extent, live.id.token()),
+            None => {
+                let _ = self.unmap_stage2(base, align);
+                return Err(TrapError::Hypervisor(
+                    "soft exec table slot missing live extent".into(),
+                ));
+            }
+        };
+        let Some(root) = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)) else {
+            let _ = self.unmap_stage2(base, align);
+            return Err(TrapError::Hypervisor(
+                "soft exec table slot unaligned".into(),
+            ));
+        };
+        Ok((host, root, owner_fork::SoftNativeOwner::new(extent, token)))
     }
 
     /// Register an installed window with the code-generation table; a
@@ -3151,6 +3204,9 @@ where
                                             | carrick_el1_abi::GRANT_OP_COW_SUPPLY
                                             | carrick_el1_abi::GRANT_OP_WAIT_CHANNEL_WAKE
                                             | carrick_el1_abi::GRANT_OP_CHILD_RECLAIM
+                                            | carrick_el1_abi::GRANT_OP_EXEC_ADOPT
+                                            | carrick_el1_abi::GRANT_OP_EXEC_SETTLE
+                                            | carrick_el1_abi::GRANT_OP_EXEC_CANCEL
                                     ) =>
                                 {
                                     return InlineSessionStep::Done(
@@ -3348,7 +3404,12 @@ where
                         quanta += 1;
                     }
                     SessionOutcome::ForkLifecycleGrant(op) => {
-                        let args = [self.read_gpr(1)?, self.read_gpr(2)?, self.read_gpr(3)?];
+                        let args = [
+                            self.read_gpr(1)?,
+                            self.read_gpr(2)?,
+                            self.read_gpr(3)?,
+                            self.read_gpr(4)?,
+                        ];
                         let reply = fork_stock::service_soft_fork_lifecycle_grant(
                             &mut stage2,
                             &stage2_owner.aperture,
@@ -4762,6 +4823,32 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         self.stage2
             .fork_stock
             .install_root_host_backing_retainer(retainer);
+    }
+
+    /// Serve a native forked child's `ServiceOperation::Exec` ticket on soft
+    /// A64: claims an exec receipt, runs `prepare_image` to build the AArch64
+    /// successor image and import its lazy rows into the successor's
+    /// reservation root, stages its stage-2 windows and stage-1 tables in
+    /// `AARCH64_STAGE1_TABLE_POOL_BASE`, and publishes the sealed manifest.
+    pub fn serve_native_child_exec(
+        &self,
+        service: crate::runner::SoftNativeService,
+        prepare_image: impl FnOnce(
+            carrick_el1_abi::service::ServiceRequest,
+            &[u8],
+            carrick_el1_abi::ReservationMm,
+        ) -> Result<
+            SoftNativeExecImage,
+            carrick_el1_abi::service::ServiceFailureCode,
+        >,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_child_exec(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            service,
+            prepare_image,
+        )
     }
 
     /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,

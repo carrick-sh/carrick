@@ -26,9 +26,11 @@ use carrick_el1_abi::{
 };
 use carrick_guest_arch::{FrameGpa, RootGpa};
 use carrick_guest_mem::HostVa;
-use carrick_hal::asid::AsidAllocator;
+use carrick_hal::asid::{AsidAllocator, AsidGeneration};
+use carrick_hal::exec_owner::{ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason};
 use carrick_hal::fork_stock::{
-    ForkStock, NativeForkBacking, NativeForkInstallError, NativeForkStockResources,
+    BorrowedExecCommit, BorrowedExecSettlements, ExecPredecessorReceipt, ForkStock, GrantExecution,
+    NativeForkBacking, NativeForkInstallError, NativeForkStockResources,
     NativeForkTableReservation,
 };
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
@@ -170,6 +172,9 @@ pub(crate) struct SoftForkStock {
     root_fork_seed: Mutex<Option<SoftRootForkSeed>>,
     root_host_backing: Mutex<Option<RootHostBackingRetainer>>,
     return_settlement: carrick_hal::return_settlement::SettlementLock,
+    exec_preparations: Mutex<ExecPreparations<exec_supply::PreparedSoftExecSuccessor>>,
+    borrowed_execs: Mutex<BorrowedExecSettlements<(), AsidGeneration>>,
+    exec_predecessors: Mutex<Vec<ExecPredecessorReceipt<AsidGeneration>>>,
 }
 
 impl SoftForkStock {
@@ -189,11 +194,223 @@ impl SoftForkStock {
             root_fork_seed: Mutex::new(None),
             root_host_backing: Mutex::new(None),
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
+            exec_preparations: Mutex::new(ExecPreparations::default()),
+            borrowed_execs: Mutex::new(BorrowedExecSettlements::default()),
+            exec_predecessors: Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn carrier(&self) -> NonZeroU64 {
         self.carrier
+    }
+
+    pub(super) fn claim_exec_preparation(
+        &self,
+        identity: carrick_el1_abi::service::ServiceIdentity,
+        successor: carrick_el1_abi::ReservationMm,
+        root_generation: NonZeroU64,
+    ) -> Result<carrick_el1_abi::service::ExecAdoptionReceipt, ExecOwnerError> {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim(identity, successor, root_generation)
+            .map(|claim| claim.receipt())
+    }
+
+    pub(super) fn seal_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        prepared: exec_supply::PreparedSoftExecSuccessor,
+    ) -> Result<(), exec_supply::PreparedSoftExecSuccessor> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Err((_err, prepared)) = owner.stage(receipt, prepared) {
+            return Err(prepared);
+        }
+        if owner.seal(receipt).is_err() {
+            if let Ok(retired) = owner.retire(receipt, ExecRetireReason::Refused)
+                && let ExecRetained::Staged(prepared) = retired.held
+            {
+                return Err(prepared);
+            }
+            unreachable!("just-staged exec preparation must retire cleanly");
+        }
+        Ok(())
+    }
+
+    pub(super) fn retire_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        reason: ExecRetireReason,
+        stage2: &mut SoftStage2,
+    ) -> bool {
+        let retired = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire(receipt, reason);
+        let Ok(retired) = retired else {
+            return false;
+        };
+        if let ExecRetained::Staged(prepared) = retired.held {
+            prepared.release_in(stage2);
+        }
+        true
+    }
+
+    pub(super) fn validate_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        manifest: &carrick_el1_abi::service::ExecSuccessorManifest,
+        execution: GrantExecution,
+    ) -> Option<carrick_el1_abi::service::ExecSuccessorManifestView> {
+        let owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_validate_exec_preparation(
+            &owner,
+            self.carrier,
+            receipt,
+            manifest,
+            execution,
+        )
+    }
+
+    pub(super) fn take_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        manifest: &carrick_el1_abi::service::ExecSuccessorManifest,
+        execution: GrantExecution,
+    ) -> Option<(
+        exec_supply::PreparedSoftExecSuccessor,
+        carrick_el1_abi::service::ExecSuccessorManifestView,
+    )> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_take_exec_preparation(
+            &mut owner,
+            self.carrier,
+            receipt,
+            manifest,
+            execution,
+        )
+    }
+
+    pub(super) fn cancel_exec_preparation(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+        execution: GrantExecution,
+    ) -> Option<exec_supply::PreparedSoftExecSuccessor> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_cancel_exec_preparation(
+            &mut owner,
+            self.carrier,
+            receipt,
+            execution,
+        )
+    }
+
+    pub(super) fn route_exec_settlement(
+        &self,
+        predecessor: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+        effects: carrick_el1_abi::ExecCommitEffects,
+    ) -> Option<carrick_hal::exec_owner::SettledExec> {
+        let mut owner = self
+            .exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        carrick_aarch64::fork_crossing::arm_route_exec_settlement(
+            &mut owner,
+            predecessor,
+            successor,
+            effects,
+        )
+    }
+
+    pub(super) fn abandon_exec_settling(&self, successor: carrick_el1_abi::ReservationMm) {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abandon_settling(successor);
+    }
+
+    pub(super) fn record_exec_predecessor(&self, receipt: ExecPredecessorReceipt<AsidGeneration>) {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(receipt);
+    }
+
+    pub(super) fn find_exec_predecessor(
+        &self,
+        predecessor: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .find(|r| r.predecessor() == predecessor && r.successor() == successor)
+    }
+
+    pub(super) fn find_exec_predecessor_by_successor(
+        &self,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .copied()
+            .find(|r| r.successor() == successor)
+    }
+
+    pub(super) fn remove_exec_predecessor(
+        &self,
+        receipt: ExecPredecessorReceipt<AsidGeneration>,
+    ) -> bool {
+        let mut receipts = self
+            .exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(index) = receipts.iter().position(|candidate| *candidate == receipt) else {
+            return false;
+        };
+        receipts.swap_remove(index);
+        true
+    }
+
+    pub(super) fn record_borrowed_exec(&self, commit: BorrowedExecCommit<AsidGeneration>) {
+        self.borrowed_execs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt((), commit);
+    }
+
+    pub(super) fn borrowed_execs(
+        &self,
+    ) -> MutexGuard<'_, BorrowedExecSettlements<(), AsidGeneration>> {
+        self.borrowed_execs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_owner_census(&self) -> carrick_hal::exec_owner::ExecOwnerCensus {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .census()
     }
 
     pub(super) fn return_settlement(&self) -> &carrick_hal::return_settlement::SettlementLock {
@@ -327,6 +544,27 @@ impl SoftForkStock {
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        // Retire every unadopted native-exec preparation linearly before
+        // draining fork custody so all staged/sealed stage-2 windows and
+        // unpublished ASIDs are released cleanly before stage-2 teardown.
+        let retired_execs = self
+            .exec_preparations
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .retire_at_carrier_exit();
+        for retired in retired_execs {
+            if let ExecRetained::Staged(prepared) = retired.held {
+                prepared.release_in(stage2);
+            }
+        }
+        self.exec_predecessors
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        *self
+            .borrowed_execs
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner()) = BorrowedExecSettlements::default();
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
         state.root_executables = Default::default();
         if let Some(root_cow) = state.root_cow.take() {
@@ -446,8 +684,11 @@ impl SoftForkStock {
 }
 
 mod crossing;
+mod exec_supply;
 mod fault_supply;
 pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
+pub use exec_supply::SoftNativeExecImage;
+pub(crate) use exec_supply::serve_soft_native_child_exec;
 pub(crate) use fault_supply::{
     serve_soft_native_child_fault, serve_soft_native_root_cow_fault,
     try_serve_soft_root_el0_cow_fault,

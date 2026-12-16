@@ -1149,6 +1149,12 @@ impl SoftA64ExitService {
         ) {
             return self.finish_host_file_service(lane, service);
         }
+        if matches!(
+            service.request().operation,
+            carrick_core_abi::service::ServiceOperation::Exec { .. }
+        ) {
+            return self.finish_exec_service(lane, service);
+        }
         let thread_stock = matches!(
             service.request().operation,
             carrick_core_abi::service::ServiceOperation::CarrierWork {
@@ -1297,6 +1303,33 @@ impl SoftA64ExitService {
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
         }
+        Ok(())
+    }
+
+    /// Serve a native forked child's `ServiceOperation::Exec` ticket on soft
+    /// A64 through `SoftAarch64Vmm::serve_native_child_exec`.
+    fn finish_exec_service<X: PoolExecutor>(
+        &self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        service: SoftNativeService,
+    ) -> Result<(), TrapError> {
+        let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+        let effects =
+            engine
+                .vm()
+                .serve_native_child_exec(service, |request, payload, successor| {
+                    let dispatcher = self.host.dispatcher.lock().map_err(|_| {
+                        carrick_core_abi::service::ServiceFailureCode::new(12)
+                            .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
+                    })?;
+                    crate::runtime::exec::prepare_soft_aarch64_native_exec(
+                        &dispatcher,
+                        request,
+                        payload,
+                        successor,
+                    )
+                })?;
+        let _ = effects;
         Ok(())
     }
 
@@ -2988,6 +3021,13 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
                 carrick_core_abi::service::ServiceOperation::HostFile { .. }
             ) {
                 self.finish_host_file_service(lane, service)?;
+                return Ok(IdleStop::Idle);
+            }
+            if matches!(
+                service.request().operation,
+                carrick_core_abi::service::ServiceOperation::Exec { .. }
+            ) {
+                self.finish_exec_service(lane, service)?;
                 return Ok(IdleStop::Idle);
             }
             if matches!(

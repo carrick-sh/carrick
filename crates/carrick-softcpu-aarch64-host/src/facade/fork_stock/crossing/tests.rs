@@ -1307,7 +1307,7 @@ fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_ch
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_ROOT_FORK_SEED,
-        [seed_va, u64::from(CPU) + 1, 0],
+        [seed_va, u64::from(CPU) + 1, 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1322,7 +1322,7 @@ fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_ch
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_ROOT_FORK_SEED,
-        [seed_va, u64::from(CPU), 0],
+        [seed_va, u64::from(CPU), 0, 0],
         TTBR0 + 4096,
         noop_wake,
     )
@@ -1338,7 +1338,7 @@ fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_ch
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_ROOT_FORK_SEED,
-        [seed_va, u64::from(CPU), 0],
+        [seed_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1355,7 +1355,7 @@ fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_ch
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_ROOT_FORK_SEED,
-        [seed_va, u64::from(CPU), 0],
+        [seed_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1371,7 +1371,7 @@ fn soft_op14_root_fork_seed_serves_exact_capability_and_binds_executable_into_ch
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_ROOT_FORK_SEED,
-        [seed_va, u64::from(CPU), 0],
+        [seed_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1478,7 +1478,7 @@ fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_ref
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU), 0],
+        [fault_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1517,7 +1517,7 @@ fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_ref
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU), 0],
+        [fault_va, u64::from(CPU), 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1545,7 +1545,7 @@ fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_ref
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU), 0],
+        [fault_va, u64::from(CPU), 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1562,7 +1562,7 @@ fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_ref
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU), 0],
+        [fault_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1576,7 +1576,7 @@ fn soft_op6_cow_supply_routes_authenticated_live_child_to_native_service_and_ref
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU) + 1, 0],
+        [fault_va, u64::from(CPU) + 1, 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1818,7 +1818,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RETIRE,
-        [retire_va, u64::from(CPU), 0],
+        [retire_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )
@@ -1838,7 +1838,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RETIRE,
-        [retire_va, u64::from(CPU) + 1, 0],
+        [retire_va, u64::from(CPU) + 1, 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1852,7 +1852,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RETIRE,
-        [EL1_REGION_BASE + 8, u64::from(CPU), 0],
+        [EL1_REGION_BASE + 8, u64::from(CPU), 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1867,7 +1867,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RETIRE,
-        [retire_va, u64::from(CPU), 0],
+        [retire_va, u64::from(CPU), 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1891,7 +1891,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RETIRE,
-        [retire_va, u64::from(CPU), 0],
+        [retire_va, u64::from(CPU), 0, 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1916,7 +1916,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_WAIT_CHANNEL_WAKE,
-        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU)],
+        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU), 0],
         child_ttbr0,
         |mm, addr| {
             woken.push((mm.raw(), addr.get()));
@@ -1934,7 +1934,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_WAIT_CHANNEL_WAKE,
-        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU)],
+        [CHILD_MM, 0x7fff_1234_0000, u64::from(CPU), 0],
         IDLE_TTBR,
         |mm, addr| {
             woken.push((mm.raw(), addr.get()));
@@ -1952,7 +1952,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RECLAIM,
-        [CHILD_MM, 0, u64::from(CPU)],
+        [CHILD_MM, 0, u64::from(CPU), 0],
         IDLE_TTBR,
         noop_wake,
     )
@@ -1972,7 +1972,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RECLAIM,
-        [CHILD_MM, 0, u64::from(CPU)],
+        [CHILD_MM, 0, u64::from(CPU), 0],
         child_ttbr0,
         noop_wake,
     )
@@ -1987,7 +1987,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RECLAIM,
-        [PARENT_MM, 0, u64::from(CPU)],
+        [PARENT_MM, 0, u64::from(CPU), 0],
         IDLE_TTBR,
         noop_wake,
     )
@@ -2002,7 +2002,7 @@ fn soft_ops_5_7_10_retire_wake_and_reclaim_child_end_to_end_and_refuse_wrong_pha
         &carrier.stock,
         CpuId::new(CPU),
         GRANT_OP_CHILD_RECLAIM,
-        [CHILD_MM, 0, u64::from(CPU)],
+        [CHILD_MM, 0, u64::from(CPU), 0],
         IDLE_TTBR,
         noop_wake,
     )

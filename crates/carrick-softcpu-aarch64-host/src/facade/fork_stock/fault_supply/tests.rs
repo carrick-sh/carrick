@@ -811,7 +811,7 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
             &c.stock,
             CpuId::new(CPU),
             GRANT_OP_COW_SUPPLY,
-            [fault_va, u64::from(CPU), 0],
+            [fault_va, u64::from(CPU), 0, 0],
             TTBR0,
             noop_wake,
         )
@@ -861,7 +861,7 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
         &c.stock,
         CpuId::new(CPU),
         GRANT_OP_COW_SUPPLY,
-        [fault_va, u64::from(CPU), 0],
+        [fault_va, u64::from(CPU), 0, 0],
         TTBR0,
         noop_wake,
     )

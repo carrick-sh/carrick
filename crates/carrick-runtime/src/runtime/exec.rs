@@ -141,6 +141,110 @@ fn prepare_native_exec_image(
     )
 }
 
+/// Prepare one soft AArch64 native forked child's `execve` successor image.
+/// Always parses `EM_AARCH64` (even when hosted on an x86_64 test machine),
+/// attaches the AArch64 vDSO and calibrated vvar epoch, imports lazy ELF rows
+/// into `successor`'s reservation root, and retains the executable identity
+/// and lazy byte sources for the soft carrier.
+#[cfg(any(
+    feature = "carrier-pool-test-control",
+    all(
+        feature = "platform-linux",
+        target_os = "linux",
+        target_arch = "aarch64"
+    )
+))]
+pub(crate) fn prepare_soft_aarch64_native_exec(
+    dispatcher: &SyscallDispatcher,
+    request: carrick_core_abi::service::ServiceRequest,
+    payload: &[u8],
+    successor: carrick_el1_abi::ReservationMm,
+) -> Result<
+    carrick_softcpu_aarch64_host::SoftNativeExecImage,
+    carrick_core_abi::service::ServiceFailureCode,
+> {
+    use carrick_hal::GuestArch as _;
+    let fail = |errno: LinuxErrno| {
+        carrick_core_abi::service::ServiceFailureCode::new(errno.get() as u32)
+            .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
+    };
+    let carrick_core_abi::service::ServiceOperation::Exec { capability, .. } = request.operation
+    else {
+        return Err(carrick_hal::native_exec::UNROUTED_EXEC);
+    };
+    if !matches!(
+        request.identity.birth.origin,
+        carrick_core_abi::service::ServiceOrigin::Descendant
+    ) {
+        return Err(carrick_hal::native_exec::UNROUTED_EXEC);
+    }
+    let cap = capture_native_exec_capability(dispatcher).map_err(fail)?;
+    if cap.id != capability {
+        return Err(carrick_hal::native_exec::UNROUTED_EXEC);
+    }
+    let loaded = prepare_native_exec(
+        &cap,
+        NativeExecAuthority::Sealed,
+        payload,
+        |table, fd| dispatcher.native_descriptor_exec_source(table, fd),
+        |files, target, argv, env| {
+            let ResolvedExecTarget {
+                path,
+                execfn,
+                descriptor,
+                argv,
+                source,
+                direct_aarch64: _,
+            } = resolve_exec_target(files, target, argv)?;
+            let acquire_source = |p: &str| acquire_filesystem_exec_source(files, p);
+            let raw_bytes = source.read_all().map_err(host_io_errno)?;
+            let raw = AddressSpace::load_elf_bytes_with_reader_for(
+                &raw_bytes,
+                &|interpreter| acquire_source(interpreter).ok()?.read_all().ok(),
+                carrick_hal::aarch64_arch::Aarch64GuestArch::elf_machine(),
+            )
+            .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
+            .with_main_file_path(path.clone());
+            let base = carrick_kernel::vdso_policy::with_vmm_vdso_for_clock::<
+                carrick_hal::aarch64_arch::Aarch64GuestArch,
+            >(raw, &cap.loader.clock, cap.loader.requires_syscall_traps)
+            .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+            let mut image = base
+                .with_linux_initial_stack_execfn_page_size(
+                    argv,
+                    env,
+                    if descriptor {
+                        execfn.as_bytes()
+                    } else {
+                        path.as_bytes()
+                    },
+                    cap.loader.linux_page_size,
+                )
+                .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+            cap.loader
+                .clock
+                .publish_vvar_realtime_offset(&mut image)
+                .map_err(|_| crate::linux_abi::LINUX_EIO)?;
+            Ok(LoadedExecImage {
+                image,
+                source,
+                binfmt_argv: None,
+            })
+        },
+    )
+    .map_err(fail)?;
+    let successor_image = dispatcher
+        .prepare_native_successor(&loaded.image, successor)
+        .map_err(fail)?;
+    let executable = dispatcher.retain_native_executable(loaded.source);
+    Ok(carrick_softcpu_aarch64_host::SoftNativeExecImage {
+        address_space: loaded.image,
+        lazy_regions: successor_image.lazy_regions,
+        sources: successor_image.sources,
+        executable,
+    })
+}
+
 /// The x86 CPL0 successor of a native child's exec: the same request,
 /// resolution and checks as [`prepare_native_exec_image`], loaded as the
 /// image the CPL0 build maps (#1093 S4c slice c).

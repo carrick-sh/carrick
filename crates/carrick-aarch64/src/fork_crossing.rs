@@ -1720,6 +1720,465 @@ impl<'a> StoppedForkCrossing<'a> {
     }
 }
 
+/// Carrier-neutral view of a prepared AArch64 native-exec successor staged in
+/// [`carrick_hal::exec_owner::ExecPreparations`]. Both HVF and soft A64
+/// implement this trait so ops 11–13 (`GRANT_OP_EXEC_ADOPT`,
+/// `GRANT_OP_EXEC_SETTLE`, `GRANT_OP_EXEC_CANCEL`) run through one shared
+/// crossing implementation.
+pub trait ArmPreparedExecSuccessor<C> {
+    fn root(&self) -> carrick_guest_arch::RootGpa;
+    fn entry(&self) -> u64;
+    fn stack_pointer(&self) -> u64;
+    fn consume(self) -> (C, carrick_hal::asid::AsidGeneration);
+}
+
+/// Validate a sealed native-exec preparation against its ring manifest and
+/// stopped execution without consuming it.
+pub fn arm_validate_exec_preparation<P, C>(
+    owner: &carrick_hal::exec_owner::ExecPreparations<P>,
+    carrier: core::num::NonZeroU64,
+    receipt: carrick_core_abi::service::ExecAdoptionReceipt,
+    manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+    execution: GrantExecution,
+) -> Option<carrick_core_abi::service::ExecSuccessorManifestView>
+where
+    P: ArmPreparedExecSuccessor<C>,
+{
+    let (claim, prepared) = owner.sealed(receipt)?;
+    let view = manifest.open(claim.identity(), receipt)?;
+    if !claim.names_execution(carrier, execution)
+        || prepared.root() != view.root
+        || prepared.entry() != view.entry.raw()
+        || prepared.stack_pointer() != view.stack_pointer.raw()
+    {
+        return None;
+    }
+    Some(view)
+}
+
+/// Consume a sealed native-exec preparation authenticated against `manifest`
+/// and `execution`.
+pub fn arm_take_exec_preparation<P, C>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+    carrier: core::num::NonZeroU64,
+    receipt: carrick_core_abi::service::ExecAdoptionReceipt,
+    manifest: &carrick_core_abi::service::ExecSuccessorManifest,
+    execution: GrantExecution,
+) -> Option<(P, carrick_core_abi::service::ExecSuccessorManifestView)>
+where
+    P: ArmPreparedExecSuccessor<C>,
+{
+    let (claim, _) = owner.sealed(receipt)?;
+    let view = manifest.open(claim.identity(), receipt)?;
+    if !claim.names_execution(carrier, execution) {
+        return None;
+    }
+    let predecessor = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())?;
+    let adoption = owner.adopt(receipt, predecessor).ok()?;
+    Some((adoption.data, view))
+}
+
+/// Cancel a sealed native-exec preparation only when it names `execution`'s
+/// exact MM incarnation on `carrier`, returning its retained successor payload
+/// so the caller can release it linearly outside the owner's lock.
+pub fn arm_cancel_exec_preparation<P>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+    carrier: core::num::NonZeroU64,
+    receipt: carrick_core_abi::service::ExecAdoptionReceipt,
+    execution: GrantExecution,
+) -> Option<P> {
+    if !owner
+        .sealed(receipt)
+        .is_some_and(|(claim, _)| claim.predecessor_is(carrier, execution))
+    {
+        return None;
+    }
+    owner.cancel(receipt).ok().map(|(data, _, _)| data)
+}
+
+/// Route a native-exec settlement through the exec owner on a root-custody
+/// ARM lane (HVF or soft A64).
+pub fn arm_route_exec_settlement<P>(
+    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
+    predecessor: carrick_el1_abi::ReservationMm,
+    successor: carrick_el1_abi::ReservationMm,
+    effects: carrick_el1_abi::ExecCommitEffects,
+) -> Option<carrick_hal::exec_owner::SettledExec> {
+    use carrick_hal::exec_owner::{ExecSettleLane, ExecSettlement};
+    match owner.settle(predecessor, successor, effects, ExecSettleLane::RootCustody) {
+        Ok(ExecSettlement::Child(settled)) => Some(settled),
+        Ok(ExecSettlement::Root(root)) => Some(root.consume()),
+        Ok(ExecSettlement::NotHere) | Err(_) => None,
+    }
+}
+
+/// Serve op 13 (`GRANT_OP_EXEC_CANCEL`) on any AArch64 carrier (HVF, soft).
+/// Validates the stopped execution and cancels the sealed preparation; any
+/// cancelled successor payload is handed to `release_cancelled` so callers
+/// with linear stage-2 ownership (soft) release every window before returning.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_exec_cancel<P>(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    address: carrick_guest_arch::KernelVa,
+    claimed_cpu: u64,
+    ttbr0: u64,
+    cancel: impl FnOnce(carrick_core_abi::service::ExecAdoptionReceipt, GrantExecution) -> Option<P>,
+    release_cancelled: impl FnOnce(P),
+) -> [u64; 4] {
+    let refused = [carrick_el1_abi::METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if claimed_cpu != u64::from(cpu.raw()) {
+        return refused;
+    }
+    let Some(pointer) =
+        abi_stack_ptr::<carrick_el1_abi::NativeExecCancellation>(region, cpu, address)
+    else {
+        return [carrick_el1_abi::METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+    };
+    // SAFETY: the stopped CPU exclusively retains its aligned crossing record.
+    let request = unsafe { &mut *pointer };
+    let Some(receipt) = request.request() else {
+        return [carrick_el1_abi::METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+    };
+    let Some(execution) = crate::stopped_abi::stopped_execution(region, cpu, ttbr0) else {
+        request.refuse();
+        return refused;
+    };
+    let Some(cancelled) = cancel(receipt, execution) else {
+        request.refuse();
+        return refused;
+    };
+    release_cancelled(cancelled);
+    if !request.accept() {
+        return [carrick_el1_abi::METADATA_GRANT_ERR_INVALID, 0, 0, 0];
+    }
+    [carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0]
+}
+
+/// Serve op 11 (`GRANT_OP_EXEC_ADOPT`) on any AArch64 carrier (HVF, soft).
+///
+/// Validates the stopped execution, retains the ring's
+/// [`carrick_core_abi::service::ExecSuccessorManifest`], binds the successor's
+/// initial root in `zone.spaces`, consumes the sealed preparation, and commits
+/// the ownership transfer through the carrier's fork stock. Every refusal path
+/// after consumption releases the taken preparation or physical custody
+/// linearly so nothing leaks on failure.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_exec_adopt<P, C, Pin>(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    address: carrick_guest_arch::KernelVa,
+    claimed_cpu: u64,
+    ttbr0: u64,
+    carrier: core::num::NonZeroU64,
+    retain_manifest: impl FnOnce(
+        carrick_guest_arch::KernelVa,
+    ) -> Option<(
+        core::ptr::NonNull<carrick_core_abi::service::ExecSuccessorManifest>,
+        Pin,
+    )>,
+    validate_preparation: impl FnOnce(
+        carrick_core_abi::service::ExecAdoptionReceipt,
+        &carrick_core_abi::service::ExecSuccessorManifest,
+        GrantExecution,
+    )
+        -> Option<carrick_core_abi::service::ExecSuccessorManifestView>,
+    take_preparation: impl FnOnce(
+        carrick_core_abi::service::ExecAdoptionReceipt,
+        &carrick_core_abi::service::ExecSuccessorManifest,
+        GrantExecution,
+    )
+        -> Option<(P, carrick_core_abi::service::ExecSuccessorManifestView)>,
+    commit_stock: impl FnOnce(
+        GrantExecution,
+        carrick_el1_abi::El1MmHandle,
+        carrick_guest_arch::RootGpa,
+        carrick_hal::asid::AsidGeneration,
+        C,
+        carrick_el1_abi::ExecPredecessorCustody,
+    ) -> Result<
+        carrick_hal::fork_stock::ExecCommit<carrick_hal::asid::AsidGeneration>,
+        C,
+    >,
+    record_predecessor: impl FnOnce(
+        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+    ),
+    record_borrowed: impl FnOnce(
+        carrick_hal::fork_stock::BorrowedExecCommit<carrick_hal::asid::AsidGeneration>,
+    ),
+    release_unadopted: impl FnOnce(P),
+    release_refused_physical: impl FnOnce(C, carrick_hal::asid::AsidGeneration),
+) -> Result<[u64; 4], carrick_hal::TrapError>
+where
+    P: ArmPreparedExecSuccessor<C>,
+{
+    let refused = [carrick_el1_abi::METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if claimed_cpu != u64::from(cpu.raw()) {
+        return Ok(refused);
+    }
+    let Some(pointer) = abi_stack_ptr::<carrick_el1_abi::NativeExecAdoption>(region, cpu, address)
+    else {
+        return Ok([carrick_el1_abi::METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    };
+    // SAFETY: the stopped CPU exclusively retains its aligned crossing record.
+    let request = unsafe { &mut *pointer };
+    let Some(request) = request.claim() else {
+        return Ok([carrick_el1_abi::METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
+    };
+    let receipt = request.receipt();
+    let manifest_address = request.manifest();
+    let predecessor_custody = request.predecessor();
+    let Some(execution) = crate::stopped_abi::stopped_execution(region, cpu, ttbr0) else {
+        request.refuse();
+        return Ok(refused);
+    };
+    let Some((manifest_ptr, _manifest_pin)) = retain_manifest(manifest_address) else {
+        request.refuse();
+        return Ok(refused);
+    };
+    // SAFETY: `retain_manifest` pins the complete aligned ring-owned record
+    // through this synchronous crossing.
+    let manifest = unsafe { manifest_ptr.as_ref() };
+    let Some(successor) = validate_preparation(receipt, manifest, execution) else {
+        request.refuse();
+        return Ok(refused);
+    };
+    let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        request.refuse();
+        return Ok(refused);
+    };
+    let Some(index) = zone.spaces.find(successor.successor_mm.raw()) else {
+        request.refuse();
+        return Ok(refused);
+    };
+    let expected_ttbr = (u64::from(successor.asid.raw()) << 48) | successor.root.address().raw();
+    if !zone.spaces.bind_initial_root(
+        index,
+        successor.successor_mm.raw(),
+        expected_ttbr,
+        expected_ttbr,
+    ) || zone
+        .spaces
+        .closed_grant(index, successor.successor_mm.raw())
+        .is_none_or(|grant| grant.ttbr0 != expected_ttbr || grant.ttbr1 != expected_ttbr)
+    {
+        request.refuse();
+        return Ok(refused);
+    }
+    let Some((prepared, consumed_successor)) = take_preparation(receipt, manifest, execution)
+    else {
+        request.refuse();
+        return Ok(refused);
+    };
+    if consumed_successor != successor {
+        release_unadopted(prepared);
+        request.refuse();
+        return Ok(refused);
+    }
+    let (physical, asid) = prepared.consume();
+    // SAFETY: the ring's reservation/retirement owner chose and published this
+    // exact closed successor incarnation before crossing. The sealed manifest
+    // binds the chosen incarnation to both this receipt and the stopped
+    // predecessor while the checks above authenticate the host-retained root,
+    // ASID, and MM key.
+    let successor_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            successor.successor_mm,
+            successor.root_generation,
+        )
+    };
+    match commit_stock(
+        execution,
+        successor_handle,
+        successor.root,
+        asid,
+        physical,
+        predecessor_custody,
+    ) {
+        Ok(carrick_hal::fork_stock::ExecCommit::Replaced(receipt)) => {
+            record_predecessor(receipt);
+            request.accept();
+            Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
+        }
+        Ok(carrick_hal::fork_stock::ExecCommit::Borrowed(commit)) => {
+            record_borrowed(commit);
+            request.accept();
+            Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
+        }
+        Err(physical) => {
+            release_refused_physical(physical, asid);
+            request.refuse();
+            Ok(refused)
+        }
+    }
+}
+
+/// Settle one retained native-exec predecessor MM after the ring has removed
+/// its reservation owner and every scheduler slot published its absence.
+/// Shared between op 12 (`GRANT_OP_EXEC_SETTLE`) and op 5 teardown on both
+/// HVF and soft A64.
+///
+/// # Safety
+/// Every table page in `stock` must belong to the carrier `venue` resolves.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn settle_arm_exec_predecessor<Tag, C, L, V, S, R>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<Tag, C>,
+    ledger: &mut L,
+    venue: &V,
+    sink: &mut S,
+    resolver: &R,
+    inventory: &dyn carrick_hal::PhysicalFrameInventory,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<Tag::Tag>,
+) -> Result<bool, carrick_hal::fork_stock::ForkStockServiceError>
+where
+    Tag: carrick_hal::fork_stock::ChildAddressTags,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+    S: carrick_hal::fork_stock::ForkCustodySink<C>,
+    R: carrick_core_abi::MetadataExtentResolver,
+{
+    use carrick_hal::fork_stock::SlotAbsence;
+    let predecessor = receipt.predecessor();
+    if zone.spaces.find(predecessor.raw()).is_some() {
+        return Ok(false);
+    }
+    let Some(absence) = SlotAbsence::scan(
+        predecessor,
+        (0..carrick_sched_core::ZONE_SLOTS)
+            .filter_map(carrick_guest_arch::SlotId::from_index)
+            .map(|slot| zone.installed_space(slot)),
+    ) else {
+        return Ok(false);
+    };
+    let Some(resolved_residency) = resolve_custody_residency(region, resolver) else {
+        return Ok(false);
+    };
+    let Some(residency) = resolved_residency.view() else {
+        return Ok(false);
+    };
+    let Some(returns) = region.retired_reservations() else {
+        return Ok(false);
+    };
+    stock
+        .settle_exec_predecessor(
+            ledger,
+            receipt,
+            absence,
+            |pages| {
+                // SAFETY: the stock owner issues only quarantined tables of a
+                // retired MM after every slot published its absence.
+                unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(venue, pages) }
+            },
+            |_, absence| {
+                carrick_hal::fork_stock::release_unpublished_child_mm(
+                    &zone.spaces,
+                    inventory,
+                    &residency,
+                    returns,
+                    absence,
+                )
+            },
+            sink,
+        )
+        .map(|()| true)
+}
+
+/// Serve op 12 (`GRANT_OP_EXEC_SETTLE`) on any AArch64 carrier (HVF, soft).
+/// Validates the stopped successor execution and commit effects, routes
+/// settlement through the exec owner, and dispatches either direct predecessor
+/// retirement or borrowed-vfork settlement + quarantine drain.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_exec_settle(
+    region: RetainedAbiRegion<'_>,
+    cpu: carrick_guest_arch::CpuId,
+    predecessor_raw: u64,
+    successor_raw: u64,
+    claimed_cpu: u64,
+    effects_raw: u64,
+    ttbr0: u64,
+    find_predecessor: impl FnOnce(
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ReservationMm,
+    ) -> Option<
+        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+    >,
+    route_settlement: impl FnOnce(
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ExecCommitEffects,
+    ) -> Option<carrick_hal::exec_owner::SettledExec>,
+    settle_predecessor: impl FnOnce(
+        &carrick_el1_abi::ZoneTables,
+        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+    ) -> bool,
+    settle_borrowed: impl FnOnce(
+        &carrick_el1_abi::ZoneTables,
+        GrantExecution,
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ExecCommitEffects,
+        &mut dyn FnMut(
+            carrick_el1_abi::ReservationMm,
+            carrick_el1_abi::ReservationMm,
+            carrick_el1_abi::ExecCommitEffects,
+        ) -> Option<carrick_hal::exec_owner::SettledExec>,
+    ) -> Result<bool, carrick_hal::TrapError>,
+) -> Result<[u64; 4], carrick_hal::TrapError> {
+    let denied = [carrick_el1_abi::METADATA_GRANT_ERR_DENIED, 0, 0, 0];
+    if claimed_cpu != u64::from(cpu.raw()) {
+        return Ok(denied);
+    }
+    let Some(predecessor) = carrick_el1_abi::ReservationMm::new(predecessor_raw) else {
+        return Ok(denied);
+    };
+    let Some(successor) = carrick_el1_abi::ReservationMm::new(successor_raw) else {
+        return Ok(denied);
+    };
+    let Some(effects) = carrick_el1_abi::ExecCommitEffects::from_bits(effects_raw) else {
+        return Ok(denied);
+    };
+    let Some(execution) = crate::stopped_abi::stopped_execution(region, cpu, ttbr0) else {
+        return Ok(denied);
+    };
+    if execution.binding.mm.raw() != successor.raw()
+        || execution.context.mm.raw().get() != successor.raw()
+    {
+        return Ok(denied);
+    }
+    let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return Ok(denied);
+    };
+    let mut route_once = Some(route_settlement);
+    let mut call_route = |p, s, e| route_once.take().and_then(|f| f(p, s, e));
+    let Some(receipt) = find_predecessor(predecessor, successor) else {
+        return Ok(
+            if settle_borrowed(
+                zone,
+                execution,
+                predecessor,
+                successor,
+                effects,
+                &mut call_route,
+            )? {
+                [carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0]
+            } else {
+                denied
+            },
+        );
+    };
+    if call_route(predecessor, successor, effects).is_none() {
+        return Ok(denied);
+    }
+    Ok(if settle_predecessor(zone, receipt) {
+        [carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0]
+    } else {
+        denied
+    })
+}
+
 #[cfg(test)]
 #[path = "fork_crossing_tests.rs"]
 mod tests;

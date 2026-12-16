@@ -28,16 +28,18 @@ use std::sync::{Arc, MutexGuard};
 use carrick_aarch64::fork_crossing::{
     CowSupplyDecision, ForkStockReply, StoppedForkCrossing, classify_native_cow_supply,
     reclaim_fork_stock, retain_custody_rows, serve_child_descriptor_settlement,
-    serve_child_reclaim, serve_child_retire, serve_root_fork_seed, serve_wait_channel_wake,
+    serve_child_reclaim, serve_child_retire, serve_exec_adopt, serve_exec_cancel,
+    serve_exec_settle, serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
 use carrick_el1_abi::{
-    AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, EntryMmKey,
-    ForkCapacityResource, ForkStockRefusal, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
-    GRANT_OP_COW_SUPPLY, GRANT_OP_ROOT_FORK_SEED, GRANT_OP_WAIT_CHANNEL_WAKE,
-    METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NATIVE_SERVICE,
-    ReservationMm, VforkBorrower, VforkLifecycleKind,
+    AARCH64_KERNEL_CONTROL_SIZE, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE,
+    EL1_DYNAMIC_METADATA_BASE, EL1_REGION_BASE, EL1_REGION_SIZE, EntryMmKey, ForkCapacityResource,
+    ForkStockRefusal, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE, GRANT_OP_COW_SUPPLY,
+    GRANT_OP_EXEC_ADOPT, GRANT_OP_EXEC_CANCEL, GRANT_OP_EXEC_SETTLE, GRANT_OP_ROOT_FORK_SEED,
+    GRANT_OP_WAIT_CHANNEL_WAKE, METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID,
+    METADATA_GRANT_ERR_NATIVE_SERVICE, ReservationMm, VforkBorrower, VforkLifecycleKind,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::fork_stock::crossing::{
@@ -94,11 +96,80 @@ pub(crate) fn service_soft_fork_stock(
     serve_fork_stock_crossing(&mut crossing).map(ForkStockReply::word)
 }
 
-/// Serve one fork/child lifecycle metadata-grant crossing on soft A64:
+/// Resolve and retain an aligned ring-owned `T` at `address`, whether it lives
+/// in the fixed EL1 bootstrap metadata region or a dynamically granted extent
+/// in `aperture`.
+fn retain_soft_ring_record<T>(
+    region: RetainedAbiRegion<'_>,
+    aperture: &SoftAperture,
+    address: KernelVa,
+) -> Option<(
+    core::ptr::NonNull<T>,
+    Option<crate::facade::SoftMetadataPin>,
+)> {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
+        let (ptr, pin) = aperture.pin_range(address.raw(), size, align).ok()?;
+        return Some((ptr.cast::<T>(), Some(pin)));
+    }
+    let boot_end = EL1_BOOTSTRAP_METADATA_BASE.checked_add(EL1_BOOTSTRAP_METADATA_SIZE)?;
+    let end = address.raw().checked_add(u64::try_from(size).ok()?)?;
+    if address.raw() < EL1_BOOTSTRAP_METADATA_BASE || end > boot_end {
+        return None;
+    }
+    let offset = usize::try_from(address.raw().checked_sub(EL1_REGION_BASE)?).ok()?;
+    let ptr = region.record_ptr::<T>(offset)?;
+    Some((core::ptr::NonNull::new(ptr)?, None))
+}
+
+/// Settle one retained native-exec predecessor MM on soft A64 after its
+/// address space was unpublished and absent from every scheduler slot.
+fn settle_soft_exec_predecessor(
+    stage2: &SoftCrossingStage2<'_>,
+    aperture: &SoftAperture,
+    stock: &SoftForkStock,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+) -> bool {
+    let settled = {
+        let mut state = stock.lock();
+        let Some(inventory) = state.inventory() else {
+            return false;
+        };
+        // SAFETY: all stock table arenas belong to `stage2`'s carrier.
+        unsafe {
+            settle_arm_exec_predecessor(
+                &mut state.owner,
+                &mut NoTableLedger,
+                stage2,
+                &mut &*stage2,
+                aperture,
+                &*inventory,
+                region,
+                zone,
+                receipt,
+            )
+        }
+    };
+    match settled {
+        Ok(true) => stock.remove_exec_predecessor(receipt),
+        Ok(false) => false,
+        Err(ForkStockServiceError::BrokenRelease(broken)) => soft_carrier_broken(format_args!(
+            "soft exec predecessor settlement found a broken invariant at {}",
+            broken.site()
+        )),
+        Err(_) => false,
+    }
+}
+
+/// Serve one fork/child/exec lifecycle metadata-grant crossing on soft A64:
 /// op 14 (`GRANT_OP_ROOT_FORK_SEED`), op 5 (`GRANT_OP_CHILD_RETIRE`),
-/// op 6 (`GRANT_OP_COW_SUPPLY`), op 7 (`GRANT_OP_WAIT_CHANNEL_WAKE`), or
-/// op 10 (`GRANT_OP_CHILD_RECLAIM`), through the shared ARM crossing handlers
-/// in `carrick_aarch64::fork_crossing`.
+/// op 6 (`GRANT_OP_COW_SUPPLY`), op 7 (`GRANT_OP_WAIT_CHANNEL_WAKE`),
+/// op 10 (`GRANT_OP_CHILD_RECLAIM`), op 11 (`GRANT_OP_EXEC_ADOPT`),
+/// op 12 (`GRANT_OP_EXEC_SETTLE`), or op 13 (`GRANT_OP_EXEC_CANCEL`),
+/// through the shared ARM crossing handlers in `carrick_aarch64::fork_crossing`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn service_soft_fork_lifecycle_grant(
     stage2: &mut SoftStage2,
@@ -106,7 +177,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
     stock: &SoftForkStock,
     cpu: CpuId,
     op: u64,
-    args: [u64; 3],
+    args: [u64; 4],
     ttbr0: u64,
     wake_channel: impl FnOnce(EntryMmKey, NonZeroU64) -> Option<u32>,
 ) -> Result<[u64; 4], TrapError> {
@@ -120,6 +191,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
     let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
         return Ok([METADATA_GRANT_ERR_INVALID, 0, 0, 0]);
     };
+    let args3 = [args[0], args[1], args[2]];
     match op {
         GRANT_OP_ROOT_FORK_SEED => Ok(serve_root_fork_seed(
             region,
@@ -141,6 +213,137 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 }
             },
         )),
+        GRANT_OP_EXEC_ADOPT => {
+            let carrier = stock.carrier();
+            let stage2 = core::cell::RefCell::new(stage2);
+            serve_exec_adopt(
+                region,
+                cpu,
+                KernelVa::new(args[0]),
+                args[1],
+                ttbr0,
+                carrier,
+                |manifest_address| {
+                    retain_soft_ring_record::<carrick_el1_abi::service::ExecSuccessorManifest>(
+                        region,
+                        aperture,
+                        manifest_address,
+                    )
+                },
+                |receipt, manifest, execution| {
+                    stock.validate_exec_preparation(receipt, manifest, execution)
+                },
+                |receipt, manifest, execution| {
+                    stock.take_exec_preparation(receipt, manifest, execution)
+                },
+                |execution, successor_handle, root, asid, physical, predecessor_custody| {
+                    let mut state = stock.lock();
+                    state
+                        .owner
+                        .replace_execution_for_exec_with_tag(
+                            execution,
+                            successor_handle,
+                            root,
+                            asid,
+                            physical,
+                            predecessor_custody,
+                        )
+                        .map_err(|(_error, physical)| physical)
+                },
+                |receipt| stock.record_exec_predecessor(receipt),
+                |commit| stock.record_borrowed_exec(commit),
+                |unadopted| unadopted.release_in(&mut stage2.borrow_mut()),
+                |physical, _asid| {
+                    super::exec_supply::release_soft_child_physical(
+                        physical,
+                        &mut stage2.borrow_mut(),
+                    );
+                },
+            )
+        }
+        GRANT_OP_EXEC_CANCEL => Ok(serve_exec_cancel(
+            region,
+            cpu,
+            KernelVa::new(args[0]),
+            args[1],
+            ttbr0,
+            |receipt, execution| stock.cancel_exec_preparation(receipt, execution),
+            |cancelled| cancelled.release_in(stage2),
+        )),
+        GRANT_OP_EXEC_SETTLE => {
+            let crossing_stage2 = SoftCrossingStage2::new(stage2);
+            serve_exec_settle(
+                region,
+                cpu,
+                args[0],
+                args[1],
+                args[2],
+                args[3],
+                ttbr0,
+                |predecessor, successor| stock.find_exec_predecessor(predecessor, successor),
+                |predecessor, successor, effects| {
+                    stock.route_exec_settlement(predecessor, successor, effects)
+                },
+                |zone, receipt| {
+                    settle_soft_exec_predecessor(
+                        &crossing_stage2,
+                        aperture,
+                        stock,
+                        region,
+                        zone,
+                        receipt,
+                    )
+                },
+                |zone, execution, predecessor, successor, effects, route| {
+                    let mut borrowed = stock.borrowed_execs();
+                    if !borrowed.owes(&(), predecessor, successor) {
+                        return Ok(false);
+                    }
+                    if route(predecessor, successor, effects).is_none() {
+                        return Ok(false);
+                    }
+                    let spent = borrowed.settle(&(), predecessor, successor);
+                    drop(borrowed);
+                    if let Some(commit) = spent {
+                        let mut state = stock.lock();
+                        let Ok(settlement) = state.owner.settle_borrowed_exec(commit, effects)
+                        else {
+                            return Ok(false);
+                        };
+                        let inventory = state.inventory();
+                        settlement.finish_drain(|| {
+                            let active = ReservationMm::new(execution.binding.mm.raw())
+                                .ok_or_else(|| {
+                                    TrapError::Hypervisor(
+                                        "soft borrowed exec settlement without active mm".into(),
+                                    )
+                                })?;
+                            // SAFETY: `crossing_stage2` retains the stock's arenas RW.
+                            unsafe {
+                                reclaim_fork_stock(
+                                    &mut state.owner,
+                                    &mut NoTableLedger,
+                                    &crossing_stage2,
+                                    aperture,
+                                    inventory.as_deref(),
+                                    region,
+                                    zone,
+                                    active.into(),
+                                    &mut &crossing_stage2,
+                                )
+                            }
+                            .map(|_| ())
+                            .map_err(|error| {
+                                TrapError::Hypervisor(format!(
+                                    "soft borrowed exec quarantine drain: {error:?}"
+                                ))
+                            })
+                        })?;
+                    }
+                    Ok(true)
+                },
+            )
+        }
         GRANT_OP_COW_SUPPLY => {
             let decision = {
                 let state = stock.lock();
@@ -172,7 +375,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 &crossing_stage2,
                 stock.return_settlement(),
                 cpu,
-                args,
+                args3,
                 ttbr0,
                 &carrick_kernel::el1_zone::complete_host_object_wake,
                 |region, execution, excluded| {
@@ -187,7 +390,26 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     }
                     Ok(())
                 },
-                |_, _, _| true,
+                |region, zone, execution| {
+                    let successor_mm = ReservationMm::new(execution.binding.mm.raw());
+                    if let Some(receipt) =
+                        successor_mm.and_then(|s| stock.find_exec_predecessor_by_successor(s))
+                        && !settle_soft_exec_predecessor(
+                            &crossing_stage2,
+                            aperture,
+                            stock,
+                            region,
+                            zone,
+                            receipt,
+                        )
+                    {
+                        return false;
+                    }
+                    if let Some(successor) = successor_mm {
+                        stock.abandon_exec_settling(successor);
+                    }
+                    true
+                },
                 |execution, retire| stock.lock().owner.retire_child(execution, retire),
             )
         }
@@ -207,7 +429,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     inventory.as_deref(),
                     region,
                     cpu,
-                    args,
+                    args3,
                     ttbr0,
                     &mut &crossing_stage2,
                 )
@@ -225,7 +447,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
         GRANT_OP_WAIT_CHANNEL_WAKE => Ok(serve_wait_channel_wake(
             region,
             cpu,
-            args,
+            args3,
             ttbr0,
             wake_channel,
         )),
