@@ -1892,28 +1892,23 @@ mod tests",
         }
         put(&mut memory, DATA, &0u64.to_le_bytes());
 
-        let start = Arc::new(AtomicBool::new(false));
-        let start_host = Arc::clone(&start);
-        let peer = std::thread::spawn(move || {
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
+        let peer = std::thread::spawn(move || -> u64 {
             // SAFETY: `memory` outlives `peer.join()`; `DATA` is 4 KiB aligned.
             let word = unsafe { &*(data_host_addr as *const AtomicU64) };
-            while !start_host.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            for _ in 0..ITERS {
-                let mut cur = word.load(Ordering::Acquire);
-                loop {
-                    match word.compare_exchange_weak(
-                        cur,
-                        cur.wrapping_add(1),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(obs) => cur = obs,
+            let mut adds = 0u64;
+            while !done_host.load(Ordering::Acquire) {
+                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
                     }
+                    core::hint::spin_loop();
                 }
             }
+            adds
         });
         let mut cpu = make_cpu(CODE, DATA, ITERS);
         let mut monitor = ExclusiveMonitor::default();
@@ -1921,21 +1916,22 @@ mod tests",
         let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
         let control = RunControl::default();
         let mut tenure = Tenure::new(HandoffRule::DEFAULT);
-        start.store(true, Ordering::Release);
         let report = run_controlled(
             &mut cpu,
             &mut monitor,
             &mut memory,
             &mut exec,
             BlockLimits::default(),
-            ITERS * 64,
+            ITERS * 256,
             Controls {
                 control: &control,
                 tenure: &mut tenure,
             },
             &mut cache,
         );
-        peer.join().unwrap();
+        done.store(true, Ordering::Release);
+        let host_adds = peer.join().unwrap();
+        assert!(host_adds > 0, "host peer must contend concurrently");
         assert!(matches!(
             report.stop,
             Stop::Event {
@@ -1947,7 +1943,7 @@ mod tests",
         memory.read(VirtualAddress(DATA), &mut final_bytes).unwrap();
         assert_eq!(
             u64::from_le_bytes(final_bytes),
-            2 * ITERS,
+            ITERS + host_adds,
             "64-bit LDAXR/STLXR lost updates against concurrent host AtomicU64"
         );
 
@@ -1962,22 +1958,27 @@ mod tests",
             put(&mut memory, CODE + 0x100 + 4 * i as u64, &w.to_le_bytes());
         }
         put(&mut memory, DATA + 0x40, &0u64.to_le_bytes());
-        let start = Arc::new(AtomicBool::new(false));
-        let start_host = Arc::clone(&start);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
         let peer_addr = data_host_addr + 0x40;
-        let peer = std::thread::spawn(move || {
+        let peer = std::thread::spawn(move || -> u64 {
             // SAFETY: `memory` outlives `peer.join()`; offset 0x40 is 8-byte aligned.
             let word = unsafe { &*(peer_addr as *const AtomicU64) };
-            while !start_host.load(Ordering::Acquire) {
-                core::hint::spin_loop();
+            let mut adds = 0u64;
+            while !done_host.load(Ordering::Acquire) {
+                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
             }
-            for _ in 0..ITERS {
-                word.fetch_add(1, Ordering::AcqRel);
-            }
+            adds
         });
         let mut cpu = make_cpu(CODE + 0x100, DATA + 0x40, ITERS);
         cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
-        start.store(true, Ordering::Release);
         let report = run_controlled(
             &mut cpu,
             &mut monitor,
@@ -1991,7 +1992,9 @@ mod tests",
             },
             &mut cache,
         );
-        peer.join().unwrap();
+        done.store(true, Ordering::Release);
+        let host_adds = peer.join().unwrap();
+        assert!(host_adds > 0, "host peer must contend concurrently");
         assert!(matches!(
             report.stop,
             Stop::Event {
@@ -2004,7 +2007,7 @@ mod tests",
             .unwrap();
         assert_eq!(
             u64::from_le_bytes(final_bytes),
-            2 * ITERS,
+            ITERS + host_adds,
             "LDADDAL lost updates against concurrent host AtomicU64::fetch_add"
         );
 
@@ -2025,35 +2028,42 @@ mod tests",
         }
         put(&mut memory, DATA + 0x80, &0u64.to_le_bytes());
         put(&mut memory, DATA + 0x88, &0u64.to_le_bytes());
-        let start = Arc::new(AtomicBool::new(false));
-        let start_host = Arc::clone(&start);
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
         let peer_hi_addr = data_host_addr + 0x88;
-        let peer = std::thread::spawn(move || {
+        let peer = std::thread::spawn(move || -> u64 {
             // SAFETY: `memory` outlives `peer.join()`; offset 0x88 is 8-byte aligned.
             let hi = unsafe { &*(peer_hi_addr as *const AtomicU64) };
-            while !start_host.load(Ordering::Acquire) {
-                core::hint::spin_loop();
+            let mut adds = 0u64;
+            while !done_host.load(Ordering::Acquire) {
+                let after = hi.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if hi.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
             }
-            for _ in 0..ITERS {
-                hi.fetch_add(1, Ordering::AcqRel);
-            }
+            adds
         });
         let mut cpu = make_cpu(CODE + 0x200, DATA + 0x80, ITERS);
-        start.store(true, Ordering::Release);
         let report = run_controlled(
             &mut cpu,
             &mut monitor,
             &mut memory,
             &mut exec,
             BlockLimits::default(),
-            ITERS * 64,
+            ITERS * 256,
             Controls {
                 control: &control,
                 tenure: &mut tenure,
             },
             &mut cache,
         );
-        peer.join().unwrap();
+        done.store(true, Ordering::Release);
+        let host_adds = peer.join().unwrap();
+        assert!(host_adds > 0, "host peer must contend concurrently");
         assert!(matches!(
             report.stop,
             Stop::Event {
@@ -2071,7 +2081,7 @@ mod tests",
             .unwrap();
         assert_eq!(
             (u64::from_le_bytes(lo_bytes), u64::from_le_bytes(hi_bytes)),
-            (ITERS, 2 * ITERS),
+            (ITERS, ITERS + host_adds),
             "128-bit LDAXP/STLXP lost updates against concurrent host AtomicU64 on upper word"
         );
 
