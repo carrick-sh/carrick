@@ -213,46 +213,38 @@ fn service_terminal_operation(
                 TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
             })
         },
-        |_region, _auth, excluded| {
+        |_region, _committed, excluded| {
             if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
                 pool.release_mm(excluded);
             }
         },
-        |region, zone, auth| {
-            use carrick_aarch64::fork_crossing::{
-                ChildRetirePredecessorOutcome, ExecPredecessorRelease,
-            };
+        |region, zone, committed| {
+            use carrick_aarch64::fork_crossing::ExecPredecessorRelease;
             let adopted = custody
                 .native_exec_predecessors
                 .lock()
-                .permit_for_retiring_child(auth);
+                .permit_for_retiring_child(committed);
             if let Some(permitted) = adopted {
                 match settle_native_exec_predecessor(custody, region, zone, permitted) {
-                    ExecPredecessorRelease::Released => ChildRetirePredecessorOutcome::Ready,
-                    ExecPredecessorRelease::NotNow(permitted, _) => {
+                    ExecPredecessorRelease::Released => {}
+                    ExecPredecessorRelease::NotNow(permitted, _)
+                    | ExecPredecessorRelease::Refused(permitted) => {
                         custody
                             .native_exec_predecessors
                             .lock()
                             .defer_permitted(permitted);
-                        ChildRetirePredecessorOutcome::Ready
-                    }
-                    ExecPredecessorRelease::Refused(permitted) => {
-                        custody
-                            .native_exec_predecessors
-                            .lock()
-                            .defer_permitted(permitted);
-                        ChildRetirePredecessorOutcome::Refused
                     }
                 }
-            } else {
-                ChildRetirePredecessorOutcome::Ready
             }
         },
-        |auth| {
+        |committed| {
             custody
                 .native_exec_preparations
                 .lock()
-                .abandon_settling(auth.owner().mm());
+                .abandon_settling_incarnation(
+                    committed.owner().mm(),
+                    committed.owner().incarnation(),
+                );
         },
         |auth| {
             custody
@@ -2261,6 +2253,9 @@ fn service_native_exec_adopt(
                 .native_exec_predecessors
                 .lock()
                 .adopt_borrowed(adoption, commit)
+                .map_err(|_| {
+                    TrapError::Hypervisor("borrowed exec predecessor custody mismatch".into())
+                })
         },
         drop,
         |physical, _asid| drop(physical),
@@ -2334,16 +2329,17 @@ fn service_native_exec_settle(
             custody.route_native_exec_settlement(predecessor, successor, effects)
         },
         |zone, execution, settled, effects| {
-            let spent = custody
+            let commit = match custody
                 .native_exec_predecessors
                 .lock()
-                .settle_borrowed(settled);
-            let Some(commit) = spent else {
-                return Ok(None);
+                .settle_borrowed(settled)
+            {
+                Ok(commit) => commit,
+                Err(settled) => return Ok(Err(settled)),
             };
             let mut stock = custody.fork_stock.lock();
             let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
-                return Ok(Some(false));
+                return Ok(Ok(false));
             };
             settlement.finish_drain(|| {
                 let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
@@ -2364,7 +2360,7 @@ fn service_native_exec_settle(
                     TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
                 })
             })?;
-            Ok(Some(true))
+            Ok(Ok(true))
         },
         |settled| {
             custody

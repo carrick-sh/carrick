@@ -1072,11 +1072,18 @@ enum ChildCustodyAccess {
 /// no caller can copy or forge another stock's identity. Zero is permanent
 /// exhaustion and never matches any stock (even itself). Every stock-minted
 /// key ([`ChildIncarnation`], [`BorrowedExecCommit`], [`ExecPredecessorReceipt`])
-/// carries its issuer's `StockId`, so a token minted by stock A is refused by
-/// stock B even when both share carrier, MM, root, incarnation, and sequence
-/// counters.
+/// Process-unique identity of one [`ForkStock`] instance. Every minted token
+/// (`ChildIncarnation`, `ExecPredecessorReceipt`, `BorrowedExecCommit`,
+/// `CommittedChildRetire`) carries its issuer's `StockId`, so a token minted
+/// by stock A is refused by stock B even when both share carrier, MM, root,
+/// incarnation, and sequence counters.
+///
+/// Private field: external code cannot forge a `StockId`:
+/// ```compile_fail,E0451
+/// let _forged = carrick_hal::fork_stock::StockId(1);
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StockId(u64);
+pub struct StockId(u64);
 
 impl StockId {
     fn next() -> Self {
@@ -1432,6 +1439,9 @@ impl Drop for BorrowedExecDrain {
 /// Linear one-shot identity for an adopted exec predecessor awaiting owner
 /// settlement. Neither `Copy` nor `Clone`: adopting a receipt once consumes it
 /// so it cannot be duplicated into [`ExecPredecessorCustody`] or settled twice.
+/// Carries the issuing [`StockId`], exact [`ChildIncarnation`], and exact
+/// [`carrick_el1_abi::El1MmHandle`] of the successor so retirement custody
+/// matches the exact authenticated child identity rather than a bare MM number.
 /// Only the issuing [`ForkStock`] can construct one:
 ///
 /// ```compile_fail,E0451
@@ -1441,6 +1451,7 @@ impl Drop for BorrowedExecDrain {
 ///     sequence: core::num::NonZeroU64::MIN,
 ///     predecessor: mm,
 ///     successor: mm,
+///     successor_child: unreachable!(),
 ///     successor_tag: (),
 /// };
 /// ```
@@ -1448,15 +1459,16 @@ impl Drop for BorrowedExecDrain {
 /// Duplicating a receipt across two `adopt` calls is rejected at compile time:
 ///
 /// ```compile_fail,E0382
-/// use carrick_core_abi::service::ExecAdoptionReceipt;
+/// use carrick_hal::exec_owner::AdoptedExecCustody;
 /// use carrick_hal::fork_stock::{ExecPredecessorCustody, ExecPredecessorReceipt};
 /// fn duplicate(
 ///     q: &mut ExecPredecessorCustody<()>,
-///     a: ExecAdoptionReceipt,
+///     a1: AdoptedExecCustody,
+///     a2: AdoptedExecCustody,
 ///     r: ExecPredecessorReceipt<()>,
 /// ) {
-///     let _ = q.adopt(a, r);
-///     let _ = q.adopt(a, r);
+///     let _ = q.adopt(a1, r);
+///     let _ = q.adopt(a2, r);
 /// }
 /// ```
 #[must_use = "adopt an exec predecessor receipt into `ExecPredecessorCustody`"]
@@ -1466,6 +1478,7 @@ pub struct ExecPredecessorReceipt<T> {
     sequence: NonZeroU64,
     predecessor: ReservationMm,
     successor: ReservationMm,
+    successor_child: ChildIncarnation,
     successor_tag: T,
 }
 
@@ -1485,10 +1498,10 @@ impl<T: Copy> ExecPredecessorReceipt<T> {
 
 /// Linear release-permitted exec predecessor proof. Neither `Copy` nor `Clone`
 /// and opaque outside `carrick_hal::fork_stock`: can ONLY be minted by
-/// [`ExecPredecessorCustody::permit_release`] (spending a [`crate::exec_owner::SettledExec`]
-/// from [`crate::exec_owner::ExecPreparations::settle`]) or
-/// [`ExecPredecessorCustody::permit_for_retiring_child`] (from an
-/// [`AuthenticatedChildRetire`]).
+/// [`ExecPredecessorCustody::permit_release`] (spending a linear, branded
+/// [`crate::exec_owner::SettledExec`] from [`crate::exec_owner::ExecPreparations::settle`])
+/// or [`ExecPredecessorCustody::permit_for_retiring_child`] (from a
+/// [`CommittedChildRetire`] minted after retirement commits).
 ///
 /// Safe external code cannot forge one:
 ///
@@ -1538,102 +1551,161 @@ impl<T: Copy> PermittedExecPredecessor<T> {
 }
 
 /// One fork-stock predecessor receipt still owned by an adopted exec.
-/// Its [`carrick_core_abi::service::ExecAdoptionReceipt`] binds physical
-/// custody to the exact exec-owner settlement that may make it
-/// release-permitted; slot absence alone cannot move it.
+/// Its cross-carrier [`crate::exec_owner::ExecCustodyBrand`] binds physical
+/// custody to the exact issuing exec owner, task, snapshot generation, and
+/// successor generation that may authorize release.
 #[derive(Debug)]
 struct AdoptedExecPredecessor<T> {
-    adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+    brand: crate::exec_owner::ExecCustodyBrand,
     stock: ExecPredecessorReceipt<T>,
 }
 
 /// One carrier-owned exec predecessor custody state shared by ARM (HVF, soft
-/// A64) and x86 CPL0 (#4170 P0-2 / P0-3).
+/// A64) and x86 CPL0 (#4170 Round 3).
 ///
-/// Separates three typed phases:
-/// 1. `adopted`: fork-stock predecessors bound to their exact
-///    [`carrick_core_abi::service::ExecAdoptionReceipt`] while awaiting
-///    exec-owner settlement or authenticated retiring-successor teardown.
-/// 2. `release_permitted`: opaque linear [`PermittedExecPredecessor`] tokens
-///    whose release was authorized by a sealed [`crate::exec_owner::SettledExec`]
-///    or [`AuthenticatedChildRetire`]; generic drains inspect ONLY this queue.
-/// 3. `borrowed`: borrowed vfork exec commits bound to their exact
-///    [`carrick_core_abi::service::ExecAdoptionReceipt`], which owe no
-///    predecessor release and never enter `release_permitted`.
+/// Bound at construction to its exact owning
+/// [`crate::exec_owner::ExecOwnerId`] and [`StockId`] (no unbranded `Default`):
+/// every adoption, settlement, and retirement transition authenticates the
+/// cross-carrier brand / child incarnation rather than bare numeric receipts
+/// or MM numbers.
+///
+/// Unbranded default construction is refused:
+/// ```compile_fail,E0599
+/// use carrick_hal::fork_stock::ExecPredecessorCustody;
+/// let _q = ExecPredecessorCustody::<()>::default();
+/// ```
+///
+/// Passing a bare numeric `ExecAdoptionReceipt` to `adopt` is refused:
+/// ```compile_fail,E0308
+/// use carrick_core_abi::service::ExecAdoptionReceipt;
+/// use carrick_hal::fork_stock::{ExecPredecessorCustody, ExecPredecessorReceipt};
+/// fn bare_receipt(
+///     q: &mut ExecPredecessorCustody<()>,
+///     r: ExecAdoptionReceipt,
+///     s: ExecPredecessorReceipt<()>,
+/// ) {
+///     let _ = q.adopt(r, s);
+/// }
+/// ```
+///
+/// Passing an uncommitted `AuthenticatedChildRetire` to
+/// `permit_for_retiring_child` is refused — retirement must commit first:
+/// ```compile_fail,E0308
+/// use carrick_hal::fork_stock::{AuthenticatedChildRetire, ExecPredecessorCustody};
+/// fn before_commit(q: &mut ExecPredecessorCustody<()>, auth: &AuthenticatedChildRetire<'_>) {
+///     let _ = q.permit_for_retiring_child(auth);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct ExecPredecessorCustody<T> {
+    exec_owner: crate::exec_owner::ExecOwnerId,
+    stock: StockId,
     adopted: Vec<AdoptedExecPredecessor<T>>,
     release_permitted: Vec<PermittedExecPredecessor<T>>,
-    borrowed: BorrowedExecSettlements<carrick_core_abi::service::ExecAdoptionReceipt, T>,
-}
-
-impl<T> Default for ExecPredecessorCustody<T> {
-    fn default() -> Self {
-        Self::new()
-    }
+    borrowed: BorrowedExecSettlements<crate::exec_owner::ExecCustodyBrand, T>,
 }
 
 impl<T> ExecPredecessorCustody<T> {
-    pub const fn new() -> Self {
+    /// Construct one custody queue bound strictly to `exec_owner` and `stock`.
+    pub const fn new(exec_owner: crate::exec_owner::ExecOwnerId, stock: StockId) -> Self {
         Self {
+            exec_owner,
+            stock,
             adopted: Vec::new(),
             release_permitted: Vec::new(),
             borrowed: BorrowedExecSettlements::new(),
         }
     }
 
-    /// Record one adopted exec predecessor bound to its exact adoption receipt.
-    /// Validates before mutating: refuses a duplicate adoption receipt,
-    /// predecessor MM, or successor MM without changing custody, returning the
-    /// linear receipt back to the caller.
+    /// Record one adopted exec predecessor bound to its exact cross-carrier
+    /// [`crate::exec_owner::AdoptedExecCustody`] proof and [`StockId`].
+    /// Validates every owner brand, stock identity, MM/generation match, and
+    /// uniqueness precondition BEFORE mutating; returns both linear proofs on
+    /// refusal with custody byte-identical.
     pub fn adopt(
         &mut self,
-        adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+        adoption: crate::exec_owner::AdoptedExecCustody,
         stock: ExecPredecessorReceipt<T>,
-    ) -> Result<(), ExecPredecessorReceipt<T>>
+    ) -> Result<
+        (),
+        Box<(
+            crate::exec_owner::AdoptedExecCustody,
+            ExecPredecessorReceipt<T>,
+        )>,
+    >
     where
         T: Copy,
     {
-        if self.adopted.iter().any(|owned| {
-            owned.adoption == adoption
-                || owned.stock.predecessor() == stock.predecessor()
-                || owned.stock.successor() == stock.successor()
-        }) {
-            return Err(stock);
+        if !adoption.owner_id().matches(self.exec_owner)
+            || !stock.stock.matches(self.stock)
+            || adoption.predecessor() != stock.predecessor
+            || adoption.successor() != stock.successor
+            || adoption.successor_generation() != stock.successor_child.incarnation
+        {
+            return Err(Box::new((adoption, stock)));
         }
-        self.adopted
-            .push(AdoptedExecPredecessor { adoption, stock });
+        let brand = adoption.brand();
+        if self.adopted.iter().any(|owned| {
+            owned.brand == brand
+                || owned.brand.receipt() == brand.receipt()
+                || owned.stock.predecessor == stock.predecessor
+                || owned.stock.successor == stock.successor
+        }) {
+            return Err(Box::new((adoption, stock)));
+        }
+        self.adopted.push(AdoptedExecPredecessor { brand, stock });
         Ok(())
     }
 
     /// Record one adopted borrowed-vfork exec commit bound to its exact
-    /// adoption receipt.
+    /// [`crate::exec_owner::AdoptedExecCustody`] proof and [`StockId`].
+    /// Refuses cross-owner, cross-stock, or mismatched pairs before mutating.
     pub fn adopt_borrowed(
         &mut self,
-        adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+        adoption: crate::exec_owner::AdoptedExecCustody,
         commit: BorrowedExecCommit<T>,
-    ) where
-        T: Copy,
-    {
-        self.borrowed.adopt(adoption, commit);
-    }
-
-    /// Spend a borrowed exec's settlement once using the sealed
-    /// [`crate::exec_owner::SettledExec`] from
-    /// [`crate::exec_owner::ExecPreparations::settle`]. Anything else leaves
-    /// every row unchanged.
-    pub fn settle_borrowed(
-        &mut self,
-        settled: crate::exec_owner::SettledExec,
-    ) -> Option<BorrowedExecCommit<T>>
+    ) -> Result<(), Box<(crate::exec_owner::AdoptedExecCustody, BorrowedExecCommit<T>)>>
     where
         T: Copy,
     {
-        self.borrowed.settle(
-            &settled.receipt(),
-            settled.predecessor(),
-            settled.successor(),
-        )
+        if !adoption.owner_id().matches(self.exec_owner)
+            || !commit.stock.matches(self.stock)
+            || adoption.predecessor() != commit.lender
+            || adoption.successor() != commit.successor
+        {
+            return Err(Box::new((adoption, commit)));
+        }
+        let brand = adoption.brand();
+        if self.borrowed.owes(&brand, commit.lender, commit.successor) {
+            return Err(Box::new((adoption, commit)));
+        }
+        self.borrowed.adopt(brand, commit);
+        Ok(())
+    }
+
+    /// Spend a borrowed exec's linear [`crate::exec_owner::SettledExec`] once,
+    /// authenticating the owning `ExecOwnerId`, exact `ExecCustodyBrand`
+    /// (receipt + `TaskKey` + snapshot generation + successor generation),
+    /// lender, and successor. Returns `Err(settled)` with every row unchanged
+    /// when `settled` does not name a borrowed commit in this queue.
+    pub fn settle_borrowed(
+        &mut self,
+        settled: crate::exec_owner::SettledExec,
+    ) -> Result<BorrowedExecCommit<T>, crate::exec_owner::SettledExec>
+    where
+        T: Copy,
+    {
+        if !settled.owner_id().matches(self.exec_owner) {
+            return Err(settled);
+        }
+        let brand = settled.brand();
+        match self
+            .borrowed
+            .settle(&brand, settled.predecessor(), settled.successor())
+        {
+            Some(commit) => Ok(commit),
+            None => Err(settled),
+        }
     }
 
     /// Whether an adopted predecessor exists for `(predecessor, successor)`
@@ -1656,10 +1728,12 @@ impl<T> ExecPredecessorCustody<T> {
         self.borrowed.has_pair(predecessor, successor)
     }
 
-    /// Spend the exact exec-owner settlement proof once, transitioning ONLY its
-    /// matching adopted predecessor into an opaque linear
-    /// [`PermittedExecPredecessor`]. Returns `None` with custody unchanged on
-    /// any receipt, predecessor, or successor mismatch.
+    /// Spend the exact linear, owner-branded [`crate::exec_owner::SettledExec`]
+    /// proof once, transitioning ONLY its matching adopted predecessor into an
+    /// opaque linear [`PermittedExecPredecessor`]. Refuses any cross-owner
+    /// `ExecOwnerId`, `ExecCustodyBrand` (`TaskKey`, snapshot generation,
+    /// receipt, successor generation), predecessor, or successor mismatch with
+    /// custody byte-identical.
     pub fn permit_release(
         &mut self,
         settled: crate::exec_owner::SettledExec,
@@ -1667,10 +1741,14 @@ impl<T> ExecPredecessorCustody<T> {
     where
         T: Copy,
     {
+        if !settled.owner_id().matches(self.exec_owner) {
+            return None;
+        }
+        let brand = settled.brand();
         let idx = self.adopted.iter().position(|owned| {
-            owned.adoption == settled.receipt()
-                && owned.stock.predecessor() == settled.predecessor()
-                && owned.stock.successor() == settled.successor()
+            owned.brand == brand
+                && owned.stock.predecessor == settled.predecessor()
+                && owned.stock.successor == settled.successor()
         })?;
         let owned = self.adopted.swap_remove(idx);
         Some(PermittedExecPredecessor {
@@ -1678,9 +1756,9 @@ impl<T> ExecPredecessorCustody<T> {
         })
     }
 
-    /// Spend the exact exec-owner settlement proof once and enqueue the
-    /// resulting [`PermittedExecPredecessor`] into `release_permitted` for
-    /// drain-driven release (used by x86 CPL0).
+    /// Spend the exact linear [`crate::exec_owner::SettledExec`] proof once
+    /// and enqueue the resulting [`PermittedExecPredecessor`] into
+    /// `release_permitted` for drain-driven release (used by x86 CPL0).
     pub fn permit_release_queued(&mut self, settled: crate::exec_owner::SettledExec) -> bool
     where
         T: Copy,
@@ -1692,22 +1770,27 @@ impl<T> ExecPredecessorCustody<T> {
         true
     }
 
-    /// Transition any still-adopted predecessor for an authenticated retiring
+    /// Transition any still-adopted predecessor for a committed retiring
     /// successor into [`PermittedExecPredecessor`] (op-5 child retire after an
-    /// aborted exec adoption before op 12). Requires the carrier's
-    /// [`AuthenticatedChildRetire`] proof rather than a bare MM key.
+    /// aborted exec adoption before op 12).
+    ///
+    /// Requires a [`CommittedChildRetire`] proof minted ONLY AFTER
+    /// [`ForkStock::commit_authenticated_child_retire`] quarantined the child,
+    /// and selects strictly by `(StockId, ChildIncarnation, El1MmHandle)` —
+    /// never by bare successor MM number.
     pub fn permit_for_retiring_child(
         &mut self,
-        auth: &AuthenticatedChildRetire<'_>,
+        committed: &CommittedChildRetire,
     ) -> Option<PermittedExecPredecessor<T>>
     where
         T: Copy,
     {
-        let successor = auth.owner().mm();
-        let idx = self
-            .adopted
-            .iter()
-            .position(|owned| owned.stock.successor() == successor)?;
+        if !committed.child.stock.matches(self.stock) {
+            return None;
+        }
+        let idx = self.adopted.iter().position(|owned| {
+            owned.stock.stock.matches(self.stock) && owned.stock.successor_child == committed.child
+        })?;
         let owned = self.adopted.swap_remove(idx);
         Some(PermittedExecPredecessor {
             receipt: owned.stock,
@@ -2587,6 +2670,45 @@ impl<'r> AuthenticatedChildRetire<'r> {
     }
 }
 
+/// Linear proof minted ONLY by [`ForkStock::commit_authenticated_child_retire`]
+/// AFTER the retiring child has been quarantined in its owning [`ForkStock`]
+/// and its wire record accepted.
+///
+/// Neither `Copy` nor `Clone`: post-commit COW pool release and
+/// [`ExecPredecessorCustody::permit_for_retiring_child`] require this proof so
+/// neither can execute on an uncommitted or refused retirement (#4170 Round 3).
+///
+/// Safe external code cannot forge a `CommittedChildRetire`:
+/// ```compile_fail,E0451
+/// use carrick_hal::fork_stock::CommittedChildRetire;
+/// fn forge() -> CommittedChildRetire {
+///     CommittedChildRetire {
+///         child: todo!(),
+///         owner: todo!(),
+///         execution: todo!(),
+///     }
+/// }
+/// ```
+#[must_use = "use committed retirement proof for post-commit release and predecessor drain"]
+#[derive(Debug, Eq, PartialEq)]
+pub struct CommittedChildRetire {
+    child: ChildIncarnation,
+    owner: carrick_el1_abi::El1MmHandle,
+    execution: GrantExecution,
+}
+
+impl CommittedChildRetire {
+    /// The committed retiring child's owner handle (carrier, MM, incarnation).
+    pub const fn owner(&self) -> carrick_el1_abi::El1MmHandle {
+        self.owner
+    }
+
+    /// The stopped execution that committed this retirement.
+    pub const fn execution(&self) -> GrantExecution {
+        self.execution
+    }
+}
+
 /// The carrier's bounded fork stock, pending loans and child quarantine.
 #[derive(Debug)]
 pub struct ForkStock<T: ChildAddressTags, C = ()> {
@@ -2657,6 +2779,12 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             tags,
             counters: ForkStockCounters::default(),
         }
+    }
+
+    /// Process-unique identity of this stock for binding its paired
+    /// [`ExecPredecessorCustody`] queue.
+    pub const fn stock_id(&self) -> StockId {
+        self.stock
     }
 
     pub fn carrier(&self) -> NonZeroU64 {
@@ -4726,6 +4854,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             physical: predecessor_physical,
             released: false,
         };
+        let successor_child_incarnation = ChildIncarnation {
+            stock: self.stock,
+            key: successor_key,
+            carrier: self.carrier,
+            mm: successor_mm,
+            root: successor_root,
+            incarnation: successor.incarnation(),
+        };
         insert_vacant(&mut self.exec_predecessors, sequence, pending);
         self.next_exec_predecessor = next;
         Ok(ExecCommit::Replaced(ExecPredecessorReceipt {
@@ -4733,6 +4869,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             sequence,
             predecessor: predecessor_mm,
             successor: successor_mm,
+            successor_child: successor_child_incarnation,
             successor_tag,
         }))
     }
@@ -5823,7 +5960,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     pub fn commit_authenticated_child_retire(
         &mut self,
         auth: AuthenticatedChildRetire<'_>,
-    ) -> Result<(), ForkStockServiceError> {
+    ) -> Result<CommittedChildRetire, ForkStockServiceError> {
         if !auth
             .retire
             .request_matches(auth.execution.binding, auth.execution.context)
@@ -5844,7 +5981,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if !self.quarantine_live_child(auth.child) {
             return Err(ForkStockServiceError::StaleExecution);
         }
-        Ok(())
+        Ok(CommittedChildRetire {
+            child: auth.child,
+            owner: auth.owner,
+            execution: auth.execution,
+        })
     }
 
     /// The executing child has left the shared owner graph: quarantine its
@@ -5859,7 +6000,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         retire: &mut NativeChildRetire,
     ) -> Result<(), ForkStockServiceError> {
         let auth = self.authenticate_child_retire(execution, retire)?;
-        self.commit_authenticated_child_retire(auth)
+        let _committed = self.commit_authenticated_child_retire(auth)?;
+        Ok(())
     }
 
     /// Drain quarantine. A child MM is reclaimed only when it is not

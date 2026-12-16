@@ -5746,11 +5746,24 @@ mod forward_execution_tests {
             .expect("a root exec owes its predecessor");
         assert_eq!(stock_receipt.predecessor(), predecessor);
         assert_eq!(stock_receipt.successor(), successor);
+        // A proof minted by a distinct ExecPreparations owner is refused by the
+        // fixture's carrier-bound queue before mutating it; then bind the
+        // fixture queue to this test's owner for the settlement path.
+        let (adoption_custody, stock_receipt) = *fixture
+            .custody
+            .0
+            .exec_predecessors
+            .adopt(adoption.custody, stock_receipt)
+            .expect_err("foreign ExecOwnerId adoption proof must be refused");
+        fixture.custody.0.exec_predecessors = exec_service::ExecPredecessorCustody::new(
+            owner.owner_id(),
+            fixture.custody.0.fork_stock.stock_id(),
+        );
         fixture
             .custody
             .0
             .exec_predecessors
-            .adopt(adoption.mm.receipt(), stock_receipt)
+            .adopt(adoption_custody, stock_receipt)
             .expect("adopt unique predecessor receipt");
 
         let zone =
@@ -5792,14 +5805,16 @@ mod forward_execution_tests {
         else {
             panic!("initial exec settles as root custody");
         };
+        let (settled, custody) = settlement.split_predecessor();
         assert!(
             fixture
                 .custody
                 .0
                 .exec_predecessors
-                .permit_release_queued(settlement.settled()),
+                .permit_release_queued(settled),
             "the exact typed settlement grants release authority"
         );
+        custody.consume();
         assert_eq!(fixture.custody.0.exec_predecessors.adopted_len(), 0);
         assert_eq!(
             fixture.custody.0.exec_predecessors.release_permitted_len(),
@@ -6066,11 +6081,15 @@ mod forward_execution_tests {
         owner.stage(receipt, ()).expect("child exec stage");
         owner.seal(receipt).expect("child exec seal");
         let adoption = owner.adopt(receipt, child).expect("child exec adoption");
+        fixture.custody.0.exec_predecessors = exec_service::ExecPredecessorCustody::new(
+            owner.owner_id(),
+            fixture.custody.0.fork_stock.stock_id(),
+        );
         fixture
             .custody
             .0
             .exec_predecessors
-            .adopt(adoption.mm.receipt(), stock_receipt)
+            .adopt(adoption.custody, stock_receipt)
             .expect("adopt unique predecessor receipt");
         let carrick_hal::exec_owner::ExecSettlement::Child(settled) = owner
             .settle(
@@ -10505,6 +10524,9 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
                 .map_err(|error| fail(format!("boot stdio admission: {error:?}")))?;
         }
         let mm_core = anonymous_owner::new_mm_core(memory.identity());
+        let exec_owner = exec_service::X86ExecOwner::default();
+        let exec_predecessors =
+            exec_service::ExecPredecessorCustody::new(exec_owner.owner_id(), fork_stock.stock_id());
         Ok(Self(Cpl0HostCustody {
             child_bindings: CarrierChildBindings::default(),
             _vm: memory,
@@ -10531,8 +10553,8 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             maintenance_root: None,
             anonymous_next_gpa: FrameGpa::new(DYNAMIC_GRANT_GPA),
             large_page_windows: 0,
-            exec_owner: exec_service::X86ExecOwner::default(),
-            exec_predecessors: exec_service::ExecPredecessorCustody::default(),
+            exec_owner,
+            exec_predecessors,
             root_exec_load: None,
             anonymous_pending: [const { None }; CPL0_MAX_CPUS],
             mm_core,

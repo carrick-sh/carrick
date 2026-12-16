@@ -2040,15 +2040,6 @@ impl ChildRetireOutcome {
     }
 }
 
-/// Whether op-5 predecessor drain allowed retirement to proceed (`Ready`,
-/// including when a `NotNow` receipt stays queued in `release_permitted` for
-/// the next drain) or encountered a stale/broken carrier state (`Refused`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChildRetirePredecessorOutcome {
-    Ready,
-    Refused,
-}
-
 /// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on any AArch64 carrier (HVF, soft):
 ///
 /// 1. Authenticates the stopped CPU's pending-retirement binding, root, and
@@ -2060,18 +2051,22 @@ pub enum ChildRetirePredecessorOutcome {
 /// 2. Attempts immediate editor exclusion through
 ///    [`with_arm_mm_excluded_contending`] with the real pending-loan state
 ///    (`loan_pending`):
-///    - When no editor is held, settles COW completions and owed returns and
-///      releases unused `CowGrantPool` records immediately under exclusion.
+///    - When no editor is held, settles already-completed COW receipts and
+///      unrelated quarantine, then commits retirement FIRST (`commit_retire` →
+///      [`carrick_hal::fork_stock::CommittedChildRetire`]). Only AFTER commit
+///      succeeds does `release_pool` release unused READY `CowGrantPool`
+///      records; any refusal leaves both the COW pool and
+///      `ExecPredecessorCustody` byte-identical (#4170 Round 3 P0-3).
 ///    - When an editor is still held (`ArmExcludedOutcome::Wait`), NEVER polls
 ///      the host and NEVER denies/fatals the already-`PendingRetirement` guest:
-///      quarantines the child (absorbing pending descriptor and COW split
-///      tables) and defers `CowGrantPool::release_mm` to [`reclaim_fork_stock`]
-///      once `spaces.unpublished(mm)` proves no EL1 editor can exist (#4170
-///      P0-1, matching x86 CPL0's single-lane quarantine-then-reclaim model).
-/// 3. Drains any owed exec predecessor through `settle_predecessor` (deferring
-///    `NotNow` receipts into `release_permitted` for the next drain rather
-///    than denying retirement), abandons any unsettled exec row, and commits
-///    `AuthenticatedChildRetire` + terminal acceptance.
+///      commits retirement (`commit_retire` → `CommittedChildRetire`) and
+///      defers `CowGrantPool::release_mm` to [`reclaim_fork_stock`] once
+///      `spaces.unpublished(mm)` proves no EL1 editor can exist (#4170 P0-1).
+/// 3. Strictly AFTER `commit_retire` has produced
+///    [`carrick_hal::fork_stock::CommittedChildRetire`],
+///    abandons any unsettled exec row and drains/defers any owed exec
+///    predecessor keyed on the committed child's exact
+///    `(StockId, ChildIncarnation, El1MmHandle)` (#4170 Round 3 P0-2 & P0-3).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child_retire(
     crossing: &mut StoppedAbiCrossing<'_>,
@@ -2104,18 +2099,21 @@ pub fn serve_child_retire(
     ) -> Result<(), carrick_hal::TrapError>,
     release_pool: impl FnOnce(
         RetainedAbiRegion<'_>,
-        &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
+        &carrick_hal::fork_stock::CommittedChildRetire,
         &carrick_sched_core::ExcludedEditor<'_>,
     ),
     settle_predecessor: impl FnOnce(
         RetainedAbiRegion<'_>,
         &carrick_el1_abi::ZoneTables,
-        &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
-    ) -> ChildRetirePredecessorOutcome,
-    abandon_settling: impl FnOnce(&carrick_hal::fork_stock::AuthenticatedChildRetire<'_>),
+        &carrick_hal::fork_stock::CommittedChildRetire,
+    ),
+    abandon_settling: impl FnOnce(&carrick_hal::fork_stock::CommittedChildRetire),
     commit_retire: impl FnOnce(
         carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
-    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError>,
+    ) -> Result<
+        carrick_hal::fork_stock::CommittedChildRetire,
+        carrick_hal::fork_stock::ForkStockServiceError,
+    >,
 ) -> Result<ChildRetireOutcome, carrick_hal::TrapError> {
     let denied = [METADATA_GRANT_ERR_DENIED, 0, 0, 0];
     let region = crossing.region();
@@ -2173,6 +2171,8 @@ pub fn serve_child_retire(
         Err(_) => return Ok(ChildRetireOutcome::Served(denied)),
     };
     let handle = auth.owner();
+    let auth = core::cell::RefCell::new(Some(auth));
+    let mut commit_retire = Some(commit_retire);
     let mut loan_pending = Some(loan_pending);
     let excluded_outcome = with_arm_mm_excluded_contending(
         region,
@@ -2181,28 +2181,50 @@ pub fn serve_child_retire(
         lock,
         handle,
         deliver,
-        |excluded| settle_cow(region, &auth, excluded),
+        |excluded| {
+            let auth_borrow = auth.borrow();
+            let auth_ref = auth_borrow.as_ref().ok_or_else(|| {
+                carrick_hal::TrapError::Hypervisor("child retire auth missing".into())
+            })?;
+            settle_cow(region, auth_ref, excluded)
+        },
         reclaim_retired,
         |mm| {
             let pending = loan_pending.take().is_some_and(|check| check(mm));
-            Some((auth.execution().context.root, pending))
+            Some((execution.context.root, pending))
         },
         |excluded| {
-            release_pool(region, &auth, excluded);
-            Ok(())
+            // Commit retirement BEFORE releasing READY COW pool grants so any
+            // refusal leaves both the COW pool and predecessor custody intact.
+            let (Some(auth), Some(commit)) = (auth.borrow_mut().take(), commit_retire.take())
+            else {
+                return Ok(None);
+            };
+            let Ok(committed) = commit(auth) else {
+                return Ok(None);
+            };
+            release_pool(region, &committed, excluded);
+            Ok(Some(committed))
         },
     )?;
-    let deferred_pool_release = matches!(excluded_outcome, ArmExcludedOutcome::Wait(_));
-    // Drain any owed exec predecessor (keeping `NotNow` in `release_permitted`
-    // for the next drain) and abandon settling BEFORE committing quarantine.
-    if settle_predecessor(region, zone, &auth) == ChildRetirePredecessorOutcome::Refused {
-        auth.refuse_stale();
-        return Ok(ChildRetireOutcome::Served(denied));
-    }
-    abandon_settling(&auth);
-    if commit_retire(auth).is_err() {
-        return Ok(ChildRetireOutcome::Served(denied));
-    }
+    let (committed, deferred_pool_release) = match excluded_outcome {
+        ArmExcludedOutcome::Served(Some(committed)) => (committed, false),
+        ArmExcludedOutcome::Served(None) => return Ok(ChildRetireOutcome::Served(denied)),
+        ArmExcludedOutcome::Wait(_) => {
+            let (Some(auth), Some(commit)) = (auth.borrow_mut().take(), commit_retire.take())
+            else {
+                return Ok(ChildRetireOutcome::Served(denied));
+            };
+            let Ok(committed) = commit(auth) else {
+                return Ok(ChildRetireOutcome::Served(denied));
+            };
+            (committed, true)
+        }
+    };
+    // Post-commit cleanup only: `committed` proves the child is quarantined
+    // and its wire record accepted before predecessor custody transitions.
+    abandon_settling(&committed);
+    settle_predecessor(region, zone, &committed);
     let identity = carrick_sched_core::ThreadIdentity {
         tid: execution.binding.task.raw(),
         generation: execution.binding.generation.raw(),
@@ -2510,14 +2532,19 @@ where
 }
 
 /// Consume a sealed native-exec preparation authenticated against `manifest`
-/// and `execution`.
+/// and `execution`, returning its staged successor payload, authenticated
+/// manifest view, and linear owner-branded [`carrick_hal::exec_owner::AdoptedExecCustody`].
 pub fn arm_take_exec_preparation<P, C>(
     owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
     carrier: core::num::NonZeroU64,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     manifest: &carrick_core_abi::service::ExecSuccessorManifest,
     execution: GrantExecution,
-) -> Option<(P, carrick_core_abi::service::ExecSuccessorManifestView)>
+) -> Option<(
+    P,
+    carrick_core_abi::service::ExecSuccessorManifestView,
+    carrick_hal::exec_owner::AdoptedExecCustody,
+)>
 where
     P: ArmPreparedExecSuccessor<C>,
 {
@@ -2528,7 +2555,7 @@ where
     }
     let predecessor = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())?;
     let adoption = owner.adopt(receipt, predecessor).ok()?;
-    Some((adoption.data, view))
+    Some((adoption.data, view, adoption.custody))
 }
 
 /// Cancel a sealed native-exec preparation only when it names `execution`'s
@@ -2647,8 +2674,11 @@ pub fn serve_exec_adopt<'a, P, C, Pin>(
         carrick_core_abi::service::ExecAdoptionReceipt,
         &carrick_core_abi::service::ExecSuccessorManifest,
         GrantExecution,
-    )
-        -> Option<(P, carrick_core_abi::service::ExecSuccessorManifestView)>,
+    ) -> Option<(
+        P,
+        carrick_core_abi::service::ExecSuccessorManifestView,
+        carrick_hal::exec_owner::AdoptedExecCustody,
+    )>,
     abort_adopted: impl FnOnce(carrick_core_abi::service::ExecAdoptionReceipt),
     commit_stock: impl FnOnce(
         GrantExecution,
@@ -2662,13 +2692,13 @@ pub fn serve_exec_adopt<'a, P, C, Pin>(
         Box<C>,
     >,
     record_predecessor: impl FnOnce(
-        carrick_core_abi::service::ExecAdoptionReceipt,
+        carrick_hal::exec_owner::AdoptedExecCustody,
         carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
     ) -> Result<(), carrick_hal::TrapError>,
     record_borrowed: impl FnOnce(
-        carrick_core_abi::service::ExecAdoptionReceipt,
+        carrick_hal::exec_owner::AdoptedExecCustody,
         carrick_hal::fork_stock::BorrowedExecCommit<carrick_hal::asid::AsidGeneration>,
-    ),
+    ) -> Result<(), carrick_hal::TrapError>,
     release_unadopted: impl FnOnce(P),
     release_refused_physical: impl FnOnce(C, carrick_hal::asid::AsidGeneration),
 ) -> Result<[u64; 4], carrick_hal::TrapError>
@@ -2761,7 +2791,8 @@ where
         request.refuse();
         return Ok(refused);
     }
-    let Some((prepared, consumed_successor)) = take_preparation(receipt, manifest, execution)
+    let Some((prepared, consumed_successor, adopted_custody)) =
+        take_preparation(receipt, manifest, execution)
     else {
         let _ = initial_binding.unbind();
         request.refuse();
@@ -2784,7 +2815,7 @@ where
         predecessor_custody,
     ) {
         Ok(carrick_hal::fork_stock::ExecCommit::Replaced(stock_receipt)) => {
-            if let Err(error) = record_predecessor(receipt, stock_receipt) {
+            if let Err(error) = record_predecessor(adopted_custody, stock_receipt) {
                 let _ = initial_binding.unbind();
                 request.refuse();
                 return Err(error);
@@ -2794,8 +2825,12 @@ where
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
         Ok(carrick_hal::fork_stock::ExecCommit::Borrowed(commit)) => {
+            if let Err(error) = record_borrowed(adopted_custody, commit) {
+                let _ = initial_binding.unbind();
+                request.refuse();
+                return Err(error);
+            }
             initial_binding.commit();
-            record_borrowed(receipt, commit);
             request.accept();
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
@@ -3034,7 +3069,10 @@ pub fn serve_exec_settle(
         GrantExecution,
         carrick_hal::exec_owner::SettledExec,
         carrick_el1_abi::ExecCommitEffects,
-    ) -> Result<Option<bool>, carrick_hal::TrapError>,
+    ) -> Result<
+        Result<bool, carrick_hal::exec_owner::SettledExec>,
+        carrick_hal::TrapError,
+    >,
     permit_predecessor: impl FnOnce(
         carrick_hal::exec_owner::SettledExec,
     ) -> Option<
@@ -3077,13 +3115,16 @@ pub fn serve_exec_settle(
     let Some(settled) = complete_settlement(predecessor, successor, effects) else {
         return Ok(ExecSettleOutcome::Denied);
     };
-    if let Some(borrowed_ok) = settle_borrowed(zone, execution, settled, effects)? {
-        return Ok(if borrowed_ok {
-            ExecSettleOutcome::Settled
-        } else {
-            ExecSettleOutcome::Denied
-        });
-    }
+    let settled = match settle_borrowed(zone, execution, settled, effects)? {
+        Ok(borrowed_ok) => {
+            return Ok(if borrowed_ok {
+                ExecSettleOutcome::Settled
+            } else {
+                ExecSettleOutcome::Denied
+            });
+        }
+        Err(settled) => settled,
+    };
     let Some(permitted) = permit_predecessor(settled) else {
         return Ok(ExecSettleOutcome::Denied);
     };
