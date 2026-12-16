@@ -1254,3 +1254,112 @@ fn store_exclusive_fails_when_memory_changes_between_ldxr_and_stxr() {
     );
     assert_eq!(r.memory.get(addr), 0x8000_4444_5555_6666);
 }
+
+#[test]
+fn store_exclusive_fails_on_aba_and_same_granule_peer_writes() {
+    // Arm ARM DDI 0487 B2.9.2 / B2.9.4: any coherent observer write to the
+    // 64-byte Exclusives Reservation Granule (including A->B->A restoring the
+    // original value, or a write to another word in the same 64-byte granule)
+    // must clear the reservation and cause STXR/STXP to return status = 1
+    // without modifying memory. A write to a different 64-byte granule must
+    // still allow STXR to succeed.
+    let mut r = Rig::el1();
+    let addr = 0x10000u64;
+    r.set(0, addr);
+
+    // 1. A->B->A peer write on 1-byte LDXRB/STXRB.
+    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap();
+    assert_eq!(r.run(0x085f_7c01), Outcome::Continue); // ldxrb w1, [x0]
+    assert_eq!(r.get(1), 0x81);
+    r.memory.write(VirtualAddress(addr), &[0xa5]).unwrap(); // A -> B
+    r.memory.write(VirtualAddress(addr), &[0x81]).unwrap(); // B -> A
+    r.set(1, 0xff);
+    assert_eq!(r.run(0x0802_7c01), Outcome::Continue); // stxrb w2, w1, [x0]
+    assert_eq!(r.get(2), 1, "stxrb must fail after A->B->A peer writes");
+    assert_eq!(r.memory.get(addr) & 0xff, 0x81);
+    assert!(!r.monitor.is_open());
+
+    // 2. A->B->A peer write on 8-byte LDAXR/STLXR.
+    let orig = 0x8000_1111_2222_3333u64;
+    r.memory
+        .write(VirtualAddress(addr), &orig.to_le_bytes())
+        .unwrap();
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    assert_eq!(r.get(1), orig);
+    r.memory
+        .write(
+            VirtualAddress(addr),
+            &0x9000_cafe_babe_0001u64.to_le_bytes(),
+        )
+        .unwrap();
+    r.memory
+        .write(VirtualAddress(addr), &orig.to_le_bytes())
+        .unwrap();
+    r.set(1, 0xaaaa_bbbb_cccc_dddd);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(r.get(2), 1, "stlxr X must fail after A->B->A peer writes");
+    assert_eq!(r.memory.get(addr), orig);
+
+    // 3. A->B->A peer write on 128-bit LDAXP/STLXP.
+    let lo = 0x8000_aaaa_bbbb_0001u64;
+    let hi = 0x8000_cccc_dddd_0002u64;
+    r.memory
+        .write(VirtualAddress(addr), &lo.to_le_bytes())
+        .unwrap();
+    r.memory
+        .write(VirtualAddress(addr + 8), &hi.to_le_bytes())
+        .unwrap();
+    assert_eq!(r.run(0xc87f_8c01), Outcome::Continue); // ldaxp x1, x3, [x0]
+    r.memory
+        .write(
+            VirtualAddress(addr + 8),
+            &0x9000_ffff_eeee_0003u64.to_le_bytes(),
+        )
+        .unwrap();
+    r.memory
+        .write(VirtualAddress(addr + 8), &hi.to_le_bytes())
+        .unwrap();
+    r.set(1, 0x1111_2222_3333_4444);
+    r.set(3, 0x5555_6666_7777_8888);
+    assert_eq!(r.run(0xc822_8c01), Outcome::Continue); // stlxp w2, x1, x3, [x0]
+    assert_eq!(r.get(2), 1, "stlxp X must fail after A->B->A peer writes");
+    assert_eq!((r.memory.get(addr), r.memory.get(addr + 8)), (lo, hi));
+
+    // 4. Same-granule, different-word peer write (addr + 56, inside 64B granule).
+    r.memory
+        .write(VirtualAddress(addr), &orig.to_le_bytes())
+        .unwrap();
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    r.memory
+        .write(
+            VirtualAddress(addr + 56),
+            &0xdead_beef_cafe_0001u64.to_le_bytes(),
+        )
+        .unwrap();
+    r.set(1, 0x7777_6666_5555_4444);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stlxr must fail after peer write to another word in the same 64-byte granule"
+    );
+    assert_eq!(r.memory.get(addr), orig);
+
+    // 5. Different 64-byte granule peer write (addr + 64) still permits STLXR.
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    r.memory
+        .write(
+            VirtualAddress(addr + 64),
+            &0x1234_5678_9abc_def0u64.to_le_bytes(),
+        )
+        .unwrap();
+    let updated = 0x8000_9999_8888_7777u64;
+    r.set(1, updated);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(
+        r.get(2),
+        0,
+        "stlxr must succeed when peer writes a different 64-byte granule"
+    );
+    assert_eq!(r.memory.get(addr), updated);
+}
