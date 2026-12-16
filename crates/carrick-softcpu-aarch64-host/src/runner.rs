@@ -8,7 +8,6 @@
 //! `carrick-personality-linux` without fixture syscall replies.
 
 use std::borrow::Cow;
-use std::mem::offset_of;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
@@ -17,10 +16,10 @@ use std::time::{Duration, Instant};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
 use carrick_el1_abi::{
-    Counters, CurrentTask, EL1_COUNTERS_BASE, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET,
-    El1TaskId, IpcWindow, MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration,
-    clear_current_task_record, get_el1_region_host_ptr, ipc_table_map_host,
-    record_el1_region_host_ptr, record_ipc_window_host,
+    Counters, CurrentTask, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, El1TaskId, IpcWindow,
+    MmPortalSlots, SignalFrameCustody, SlotId, SnapshotGeneration, clear_current_task_record,
+    get_el1_region_host_ptr, ipc_table_map_host, record_el1_region_host_ptr,
+    record_ipc_window_host,
 };
 use carrick_guest_arch::ContextGeneration;
 use carrick_guest_mem::GuestMemory;
@@ -843,28 +842,22 @@ fn patch_stack_auxv_hwcap2(image: &mut AddressSpace) -> Result<Vec<u8>, String> 
     Ok(bytes[auxv_start..cursor].to_vec())
 }
 
-/// One per-ordinal EL1 counter array at `offset` in [`Counters`].
-fn sample_el1_counter_array<X>(engine: &SoftAarch64Engine<X>, offset: usize) -> Option<Vec<u64>>
+/// One per-ordinal EL1 counter slice from [`Counters`], sampled through typed
+/// `&AtomicU64` loads (never raw `read_gpa` byte copies).
+fn sample_el1_counter_slice<X>(
+    engine: &SoftAarch64Engine<X>,
+    select: impl FnOnce(&Counters) -> &[core::sync::atomic::AtomicU64],
+) -> Option<Vec<u64>>
 where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    use carrick_aarch64::Aarch64Vmm as _;
-
-    let bytes = engine
-        .backend()
-        .read_gpa(EL1_COUNTERS_BASE + offset as u64, 512 * 8)
-        .ok()?;
-    Some(
-        bytes
-            .chunks_exact(8)
-            .map(|word| {
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(word);
-                u64::from_le_bytes(raw)
-            })
-            .collect(),
-    )
+    engine.backend().with_el1_counters(|counters| {
+        select(counters)
+            .iter()
+            .map(|word| word.load(Ordering::Relaxed))
+            .collect()
+    })
 }
 
 /// The nonzero `(aarch64_nr, syscall_name, count)` entries of `counts`.
@@ -890,8 +883,8 @@ where
     X::Error: core::fmt::Debug,
 {
     let (Some(ring), Some(venue)) = (
-        sample_el1_counter_array(engine, offset_of!(Counters, refused)),
-        sample_el1_counter_array(engine, offset_of!(Counters, venue_refused)),
+        sample_el1_counter_slice(engine, |counters| &counters.refused[..512]),
+        sample_el1_counter_slice(engine, |counters| &counters.venue_refused[..512]),
     ) else {
         return Vec::new();
     };
@@ -912,23 +905,15 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    use carrick_aarch64::Aarch64Vmm as _;
     use carrick_el1_abi::LifecycleDecline;
 
-    let Ok(bytes) = engine.backend().read_gpa(
-        EL1_COUNTERS_BASE + offset_of!(Counters, lifecycle_declines) as u64,
-        LifecycleDecline::COUNT * 8,
-    ) else {
+    let Some(counts) = sample_el1_counter_slice(engine, |counters| &counters.lifecycle_declines)
+    else {
         return Vec::new();
     };
     LifecycleDecline::ALL
         .into_iter()
-        .zip(bytes.chunks_exact(8))
-        .map(|(reason, word)| {
-            let mut raw = [0u8; 8];
-            raw.copy_from_slice(word);
-            (reason, u64::from_le_bytes(raw))
-        })
+        .zip(counts)
         .filter(|&(_, count)| count != 0)
         .collect()
 }
@@ -1107,7 +1092,7 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    sample_el1_counter_array(engine, offset_of!(Counters, served))
+    sample_el1_counter_slice(engine, |counters| &counters.served)
         .map_or_else(Vec::new, |served| named_counts(served.into_iter()))
 }
 
@@ -1120,21 +1105,14 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    use carrick_aarch64::Aarch64Vmm as _;
     use carrick_el1_abi::ProcessEntrySite;
 
     let mut out = [0u64; ProcessEntrySite::COUNT];
-    let Ok(bytes) = engine.backend().read_gpa(
-        EL1_COUNTERS_BASE + offset_of!(Counters, process_entries) as u64,
-        ProcessEntrySite::COUNT * 8,
-    ) else {
-        return out;
-    };
-    for (slot, word) in out.iter_mut().zip(bytes.chunks_exact(8)) {
-        let mut raw = [0u8; 8];
-        raw.copy_from_slice(word);
-        *slot = u64::from_le_bytes(raw);
-    }
+    engine.backend().with_el1_counters(|counters| {
+        for (slot, word) in out.iter_mut().zip(&counters.process_entries) {
+            *slot = word.load(Ordering::Relaxed);
+        }
+    });
     out
 }
 
@@ -1153,14 +1131,20 @@ where
     X: SpawnExecutor + Send + 'static,
     X::Error: core::fmt::Debug,
 {
-    let total = |offset: usize| {
-        sample_el1_counter_array(engine, offset)
-            .map(|counts| counts.into_iter().fold(0u64, u64::saturating_add))
-    };
-    Some(El1RouteCensus {
-        served: total(offset_of!(Counters, served))?,
-        forwarded: total(offset_of!(Counters, forwarded))?,
-    })
+    engine
+        .backend()
+        .with_el1_counters(|counters| El1RouteCensus {
+            served: counters
+                .served
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .fold(0u64, u64::saturating_add),
+            forwarded: counters
+                .forwarded
+                .iter()
+                .map(|word| word.load(Ordering::Relaxed))
+                .fold(0u64, u64::saturating_add),
+        })
 }
 
 /// What the host published for the root task on mailbox slot 0, read from
@@ -4456,5 +4440,60 @@ mod tests {
 
         drop(retained);
         carrier.retire().expect("retire soft carrier");
+    /// P0 #1 witness: `sample_el1_*` read `Counters` through typed `&AtomicU64`
+    /// (`with_el1_counters`) while raw `read_gpa` on `EL1_COUNTERS_BASE` fails.
+    #[test]
+    fn sample_el1_counters_reads_typed_atomics_while_raw_read_gpa_refuses_counters() {
+        let (_guard, carrier) = boot_fork_stock_witness("/soft-typed-counters");
+        let engine = carrier.engine.as_ref().expect("booted engine");
+
+        // Raw `read_gpa` over `EL1_COUNTERS_BASE` must be refused.
+        assert!(
+            engine
+                .backend()
+                .read_gpa(carrick_el1_abi::EL1_COUNTERS_BASE, 8)
+                .is_err(),
+            "raw read_gpa on HostSharedAbi Counters must be refused"
+        );
+
+        // Stamp distinct asymmetric values through typed `&AtomicU64`.
+        engine
+            .backend()
+            .with_el1_counters(|counters| {
+                counters.served[64].store(0x8000_0001_0000_0007, Ordering::Release);
+                counters.forwarded[64].store(0x0000_0000_0000_0013, Ordering::Release);
+                counters.refused[64].store(0x0000_0000_0000_0005, Ordering::Release);
+                counters.venue_refused[64].store(0x0000_0000_0000_0002, Ordering::Release);
+                counters.lifecycle_declines[0].store(0x0000_0000_0000_0029, Ordering::Release);
+                counters.process_entries[0].store(0x0000_0000_0000_003b, Ordering::Release);
+            })
+            .expect("typed Counters access");
+
+        let served = sample_el1_served(engine);
+        assert!(
+            served
+                .iter()
+                .any(|&(nr, _, count)| nr == 64 && count == 0x8000_0001_0000_0007),
+            "sample_el1_served must read typed AtomicU64, got {served:?}"
+        );
+        let enosys = sample_el1_counted_enosys(engine);
+        assert!(
+            enosys.iter().any(|&(nr, _, count)| nr == 64 && count == 7),
+            "sample_el1_counted_enosys must sum refused + venue_refused via typed atomics, got {enosys:?}"
+        );
+        let declines = sample_el1_lifecycle_declines(engine);
+        assert!(
+            declines.iter().any(|&(reason, count)| reason
+                == carrick_el1_abi::LifecycleDecline::ALL[0]
+                && count == 0x29),
+            "sample_el1_lifecycle_declines must read typed atomics, got {declines:?}"
+        );
+        let entries = sample_el1_process_entries(engine);
+        assert_eq!(entries[0], 0x3b);
+        let routes = sample_el1_routes(engine).expect("sample_el1_routes");
+        assert!(routes.served >= 0x8000_0001_0000_0007);
+        assert!(routes.forwarded >= 0x13);
+
+        carrier.retire().expect("retire carrier");
     }
 }

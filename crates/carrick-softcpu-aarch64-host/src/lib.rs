@@ -9,9 +9,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod facade;
+mod host_shared_abi;
 mod memory;
 pub mod rootfs_command;
 pub mod runner;
+
+pub use carrick_guest_arch::host_shared_abi::HostSharedAtomicWidth;
 
 pub use facade::{
     GUEST_PAGE_BYTES, HandoffCensus, MappingGeometry, SOFT_ALIAS_GPA_BASE, SoftA64Kick,

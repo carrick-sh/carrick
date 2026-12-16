@@ -2102,17 +2102,25 @@ fn standalone_soft_driver_reads_its_own_stamped_zone() {
 #[test]
 fn standalone_soft_driver_refuses_a_mapped_zone_without_stamp() {
     use carrick_hal::GuestVmBackend as _;
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
     let _carrier_lock = lock_soft_carrier_test();
     let engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
-    engine
+    let slot_ptr = engine
         .backend()
-        .write_gpa(
+        .host_ptr(
             carrick_el1_abi::EL1_ZONE_BASE
                 + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64,
-            &[0u8; 24],
+            32,
         )
-        .expect("clear the mapped zone's carrier record");
+        .expect("mapped carrier capability slot");
+    // SAFETY: `CarrierCapabilitiesSlot` layout is state(AtomicU32 @0),
+    // facts(AtomicU64 @8), frequency(AtomicU64 @16), policies(AtomicU64 @24).
+    unsafe {
+        (&*slot_ptr.cast::<AtomicU32>()).store(0, Ordering::Release);
+        (&*slot_ptr.add(8).cast::<AtomicU64>()).store(0, Ordering::Release);
+        (&*slot_ptr.add(16).cast::<AtomicU64>()).store(0, Ordering::Release);
+    }
     let result =
         carrick_softcpu_aarch64_host::SoftSeatCarrier::bare(engine).dispatch_capabilities(0);
     let Err(error) = result else {
@@ -2127,15 +2135,23 @@ fn standalone_soft_driver_refuses_a_mapped_zone_without_stamp() {
 #[test]
 fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
     use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
-    engine
+    let slot_ptr = engine
         .backend()
-        .write_gpa(
+        .host_ptr(
             carrick_el1_abi::EL1_ZONE_BASE
                 + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64,
-            &[0u8; 24],
+            32,
         )
-        .expect("clear carrier capability slot before first entry");
+        .expect("mapped carrier capability slot");
+    // SAFETY: `CarrierCapabilitiesSlot` layout is state(AtomicU32 @0),
+    // facts(AtomicU64 @8), frequency(AtomicU64 @16), policies(AtomicU64 @24).
+    unsafe {
+        (&*slot_ptr.cast::<AtomicU32>()).store(0, Ordering::Release);
+        (&*slot_ptr.add(8).cast::<AtomicU64>()).store(0, Ordering::Release);
+        (&*slot_ptr.add(16).cast::<AtomicU64>()).store(0, Ordering::Release);
+    }
     let pointer = engine
         .backend()
         .host_ptr(
@@ -2163,6 +2179,7 @@ fn unstamped_soft_carrier_fails_closed_before_guest_entry() {
 #[test]
 fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
     use carrick_hal::{GuestVmBackend as _, SyscallTrap as _};
+    use core::sync::atomic::{AtomicU64, Ordering};
     let mut engine = bring_up_with_idle_wait_on(&[], TerminatorExecutor);
     let slot = carrick_el1_abi::EL1_ZONE_BASE
         + carrick_el1_abi::ZoneTables::carrier_capabilities_offset() as u64;
@@ -2178,10 +2195,12 @@ fn soft_carrier_refuses_a_stamp_advertising_exec_it_does_not_implement() {
     let stamped = zone.carrier_capabilities().expect("boot stamp");
     // Rewrite only the policy word (slot offset 24): exec row = NativeSuccessor.
     let policies = (stamped.encode_policies() & !(0xf << 4)) | (1 << 4);
-    engine
+    let policy_ptr = engine
         .backend()
-        .write_gpa(slot + 24, &policies.to_ne_bytes())
-        .expect("rewrite the stopped carrier's policy word");
+        .host_ptr(slot + 24, 8)
+        .expect("mapped policy word");
+    // SAFETY: aligned `AtomicU64` field `CarrierCapabilitiesSlot::policies`.
+    unsafe { (&*policy_ptr.cast::<AtomicU64>()).store(policies, Ordering::Release) };
     let conflicting = zone.carrier_capabilities().expect("still decodable");
     assert_eq!(
         conflicting.exec_venue(),
