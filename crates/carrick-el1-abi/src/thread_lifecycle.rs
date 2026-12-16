@@ -2548,7 +2548,7 @@ impl ThreadLifecyclePage {
             == 0
     }
 
-    fn try_claim_host_stock(&self) -> Result<(), TransitionError> {
+    fn try_claim_host_stock(&self) -> bool {
         self.serving
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
                 if bits & (SERVING_RING_STOCK | SERVING_RING_STOCK_CLAIMING) != 0 {
@@ -2556,8 +2556,7 @@ impl ThreadLifecyclePage {
                 }
                 Some(bits | SERVING_HOST_STOCK)
             })
-            .map(|_| ())
-            .map_err(|_| TransitionError::WrongState(EntryState::Reserved))
+            .is_ok()
     }
 
     /// The executors the mapping carrier published; unknown means refusal.
@@ -2729,32 +2728,15 @@ impl ThreadLifecyclePage {
     /// Kernel: issue `identity` into a `Vacant`, `Reaped` or `Revoked` entry,
     /// bumping the generation. Returns the reference to the new incarnation.
     ///
-    /// Synchronizes atomically against ring-stock admission: refuses without
-    /// mutating the page if a ring stock claim is in flight or committed, and
-    /// claims host-stock ownership (`SERVING_HOST_STOCK`) before publishing.
+    /// Synchronizes atomically against ring-stock admission inside
+    /// [`Self::stock_with_control`]: refuses without mutating the page if a
+    /// ring stock claim is in flight or committed, and claims host-stock
+    /// ownership (`SERVING_HOST_STOCK`) before publishing.
     pub fn stock(
         &self,
         index: usize,
         identity: EntryIdentity,
     ) -> Result<EntryRef, TransitionError> {
-        // Validate every precondition before mutating `serving` so an invalid
-        // call never stamps `SERVING_HOST_STOCK` on an unclaimed page.
-        let _ = self.entry(index)?;
-        let _ = self
-            .control_word(index)
-            .ok_or(TransitionError::NoSuchEntry)?;
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
-        let (_, state) = self.state(index).ok_or(TransitionError::NoSuchEntry)?;
-        if !matches!(
-            state,
-            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
-        ) {
-            return Err(TransitionError::WrongState(state));
-        }
-        self.try_claim_host_stock()?;
         self.stock_with_control(index, identity, None)
     }
     /// Publish identity and its retained control address as one stock entry.
@@ -2764,10 +2746,27 @@ impl ThreadLifecyclePage {
         identity: EntryIdentity,
         control: Option<carrick_guest_arch::KernelVa>,
     ) -> Result<EntryRef, TransitionError> {
+        let host_stock = control.is_none();
         let e = self.entry(index)?;
         let control_word = self
             .control_word(index)
             .ok_or(TransitionError::NoSuchEntry)?;
+        if host_stock {
+            let gate = self.gate();
+            if gate != GateState::Open {
+                return Err(TransitionError::GateClosed(gate));
+            }
+            let (_, state) = unpack(e.state.load(Ordering::Acquire));
+            if !matches!(
+                state,
+                EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
+            ) {
+                return Err(TransitionError::WrongState(state));
+            }
+            if !self.try_claim_host_stock() {
+                return Err(TransitionError::GateClosed(GateState::HostOnly));
+            }
+        }
         let reference = self.reserve_stock(index)?;
         let next = reference.generation();
         e.tid.store(identity.tid, Ordering::Relaxed);
