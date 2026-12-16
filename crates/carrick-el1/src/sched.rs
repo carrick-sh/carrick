@@ -1136,7 +1136,10 @@ impl<C: ThreadCpu, U: UserWord> Sched<'_, C, U> {
         let (zone, slot) = (self.zone, self.slot);
         let now = self.cpu.now();
         self.expire_slot_timer(now, timeout_result);
-        if zone.slot(slot).queued() != 0 {
+        if self.task.linux.has_pending_host_work() {
+            return carrick_el1_abi::Action::Forward;
+        }
+        if zone.slot(slot).queued() != 0 && !zone.slot_host_loaded_on_scheduler(slot) {
             let mut since = zone.slot(slot).queued_since();
             if since == 0 {
                 // Queued from another vCPU: the slice starts now.
@@ -1402,7 +1405,10 @@ impl<C: ThreadCpu, U: UserWord> WakeMechanics for Sched<'_, C, U> {
     }
     fn arm_slice_timer(&mut self) {
         let s = self.zone.slot(self.slot);
-        if s.timer_cval() == 0 && s.queued() != 0 {
+        if !self.zone.slot_host_loaded_on_scheduler(self.slot)
+            && s.timer_cval() == 0
+            && s.queued() != 0
+        {
             slice_start::owe(self.slot);
         }
         self.program_timer(true);
@@ -1560,7 +1566,7 @@ impl El1Exit {
 /// a single EL0 instruction retires.
 fn refresh_started_slice(zone: &ZoneTables, slot: SlotId, cpu: &mut impl ThreadCpu) {
     let s = zone.slot(slot);
-    if s.queued() == 0 {
+    if s.queued() == 0 || zone.slot_host_loaded_on_scheduler(slot) {
         return;
     }
     let now = cpu.now();

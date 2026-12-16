@@ -14622,3 +14622,49 @@ fn kvm_carrier_zone_queued_member_preempts_host_loaded_leader_through_neutral_de
         outcome.physical.capture_physical_state().zone_census
     );
 }
+
+/// #4118 / #4142 Bug 1 (real KVM x86 witness): a never-yielding,
+/// compute-spinning leader (zero syscalls in its spin loop) is terminated
+/// promptly by a sibling member's `exit_group(42)` through the one terminal
+/// owner, on both 2 vCPUs (running leader preempted immediately by Closing
+/// kick) and pinned 1 vCPU (shared slot).
+#[test]
+fn serial_host_kvm_closing_terminates_spinning_leader_promptly() {
+    if !in_bounded_child(
+        "serial_host_kvm_closing_terminates_spinning_leader_promptly",
+        Duration::from_secs(15),
+    ) {
+        return;
+    }
+    let elf = native_exit_fixture("native_closing_spinning_leader.S");
+    let dir = tempfile::tempdir().expect("closing spinning leader oracle dir");
+    let oracle = dir.path().join("native_closing_spinning_leader");
+    carrick_test_support::executable::write_executable_mode(&oracle, &elf, 0o700);
+    let native = std::process::Command::new("timeout")
+        .arg("10")
+        .arg(&oracle)
+        .status()
+        .expect("run native closing spinning leader oracle");
+    assert_eq!(native.code(), Some(42), "native oracle: {native:?}");
+
+    for (label, affinity) in [
+        ("2-vCPU (ROOT_AFFINITY_ANY)", ROOT_AFFINITY_ANY),
+        ("1-vCPU pinned (ROOT_AFFINITY_LOADED)", ROOT_AFFINITY_LOADED),
+    ] {
+        let outcome = try_run_pool_fixture_with_root_affinity(&elf, 256, affinity)
+            .unwrap_or_else(|err| panic!("KVM {label} closing spinning leader failed: {err:?}"));
+        assert_eq!(outcome.teardown_death, None, "{label}: teardown death");
+        assert_eq!(
+            outcome.run.exit_code,
+            42,
+            "{label}: expected exit 42, got {}; stderr={}",
+            outcome.run.exit_code,
+            String::from_utf8_lossy(&outcome.run.stderr)
+        );
+        assert!(
+            outcome.run.stderr.is_empty(),
+            "{label}: unexpected stderr: {}",
+            String::from_utf8_lossy(&outcome.run.stderr)
+        );
+    }
+}

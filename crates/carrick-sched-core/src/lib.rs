@@ -2624,7 +2624,15 @@ impl WakeEffects {
             mechanics.mark_pending_host_work();
         }
         if self.queued_own {
-            mechanics.arm_slice_timer();
+            if zone.slot_host_loaded_on_scheduler(waker) {
+                // One owner, no second slice clock for host-loaded slots
+                // (#4141): hand the new zone demand to the neutral scheduler
+                // through the host boundary instead of arming the ring's
+                // competing 2 ms slice clock.
+                mechanics.mark_pending_host_work();
+            } else {
+                mechanics.arm_slice_timer();
+            }
         }
     }
 }
@@ -6757,17 +6765,36 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         transfer.publish()
     }
 
+    /// Whether `slot` is currently running a host-loaded thread on a CPU bound
+    /// to the neutral scheduler (`current == None`, `installed_space != 0`,
+    /// `driver != None`, `bound_cpu != None`).
+    ///
+    /// For such a slot, the neutral scheduler's preemption driver is the single
+    /// owner of fairness preemption against zone-queued members (#4141): neither
+    /// the ring's `PREEMPT_SLICE_NS` timer nor ARM's `GIC_RESCHED_INTID` entry
+    /// check runs a competing slice clock. Ring-owned / switched-in threads
+    /// (`current.is_some()`), idle slots (`installed_space == 0`), and unbound
+    /// slots (`bound_cpu.is_none()`) keep the ring's own slice clock.
+    pub fn slot_host_loaded_on_scheduler(&self, slot: SlotId) -> bool {
+        let s = self.slot(slot);
+        s.current().is_none()
+            && self.installed_space(slot) != 0
+            && s.driver().is_some()
+            && s.bound_cpu().is_some()
+    }
+
     /// The end of the running thread's slice on `slot` while a thread waits
     /// on its run queue, in the caller's counter ticks; `None` with nothing
-    /// queued. A wait not yet stamped (queued from another vCPU) starts at
-    /// `now`. The one slice policy every ISA's timer programs
+    /// queued or when the neutral scheduler owns fairness for a host-loaded
+    /// slot (#4141). A wait not yet stamped (queued from another vCPU) starts
+    /// at `now`. The one slice policy every ISA's timer programs
     /// ([`PREEMPT_SLICE_NS`] converted to `slice_ticks`): a thread queued
     /// behind a running one that never parks (a syscall poller) gets its
     /// turn when the slice ends, never only when some other interrupt
     /// arrives (#2360, #2306).
     pub fn slice_end(&self, slot: SlotId, now: u64, slice_ticks: u64) -> Option<u64> {
         let s = self.slot(slot);
-        if s.queued() == 0 {
+        if s.queued() == 0 || self.slot_host_loaded_on_scheduler(slot) {
             return None;
         }
         let mut since = s.queued_since();

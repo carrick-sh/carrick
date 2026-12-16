@@ -825,11 +825,17 @@ fn soft_run_two_threads_pipe_wait_resumes_ipc_custody() {
 /// and no forwarded read or poll.
 #[test]
 fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
-    let record = assert_thread_fixture(
-        "a64_thread_epoll_wait.c",
-        "thread_epoll_wait",
-        b"EPOLL\n",
-        "two soft A64 threads did not resume blocking ring epoll_pwait through IPC custody",
+    let rootfs = fixture_rootfs("a64_thread_epoll_wait.c", "thread_epoll_wait");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded_with_release(rootfs.path(), "/thread_epoll_wait", THREAD_RUN_BOUND, true);
+    assert_eq!(
+        (status, out.as_slice(), stall.as_deref()),
+        (Some(42), b"EPOLL\n".as_slice(), None),
+        "two soft A64 threads did not resume blocking ring epoll_pwait through IPC custody: {record}; stderr: {stderr}"
+    );
+    assert!(
+        executor_entries(&record) > 0,
+        "the soft threads did not run in the shared executor pool: {record}"
     );
     assert!(
         ipc_custody_resumes(&record) >= 1,
@@ -844,11 +850,30 @@ fn soft_run_two_threads_epoll_pwait_resumes_ipc_custody() {
         "epoll_pwait row: the writer did not wake the epoll waiter in ring: {record}"
     );
     assert_eq!(
-        forwarded_syscall_count(&record, 22),
+        ipc_ring_wait(&record, "leaves"),
         0,
-        "ring-first epoll_pwait(22) forwarded calls to the host instead of serving in ring: {record}"
+        "epoll_pwait row: a pipe/epoll call left the ring for the host: {record}"
     );
-    assert_no_host_pipe_or_poll(&record, "epoll_pwait row");
+    assert_eq!(
+        ipc_ring_wait(&record, "woke_deferred"),
+        0,
+        "epoll_pwait row: a ring wake was left to the host: {record}"
+    );
+    // Exactly 1 forwarded read(63): the worker's single-byte host stdin
+    // release barrier after ReportWatch observed root's ZoneParkedObjectWait.
+    // Root's ring pipe read must never leave the ring (leaves == 0 above).
+    assert_eq!(
+        forwarded_syscall_count(&record, 63),
+        1,
+        "epoll_pwait row: expected exactly 1 forwarded read(63) for the stdin release barrier: {record}"
+    );
+    for (nr, name) in [(22, "epoll_pwait"), (72, "pselect6"), (73, "ppoll")] {
+        assert_eq!(
+            forwarded_syscall_count(&record, nr),
+            0,
+            "epoll_pwait row: {name}({nr}) was forwarded to the host instead of waiting in ring: {record}"
+        );
+    }
 }
 
 /// #3901 N1 / IPC convergence: zero-sleep three-thread protocol reading from
