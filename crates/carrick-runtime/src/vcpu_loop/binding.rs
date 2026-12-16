@@ -14152,6 +14152,178 @@ mod tests {
     }
 
     #[test]
+    fn serial_host_vfork_resume_restores_parent_identity_and_returns_child_pid() {
+        use carrick_kernel::kernel::continuation::{
+            BlockedContinuation, ContinuationCapture, RestartClass,
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let (runtime, scheduler, kernel, parent, process, _) =
+            test_carrier_graph_with_dispatcher!(72_887, SyscallDispatcher::new());
+        parent
+            .thread()
+            .set_affinity(carrick_hal::CpuAffinity::all(1));
+        let registration = scheduler
+            .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+            .unwrap();
+        let running = scheduler.try_take(&registration).unwrap().unwrap();
+        let (child, wait) = parent
+            .kernel()
+            .reserve_fork(
+                &parent,
+                carrick_kernel::kernel::ClonePlan::from_flags(
+                    carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::VFORK,
+                )
+                .unwrap(),
+                "vfork release witness".to_owned(),
+                None,
+            )
+            .unwrap()
+            .prepare_reference(ThreadId::synthetic_for_tests(72_888))
+            .unwrap()
+            .commit()
+            .unwrap()
+            .into_parts()
+            .unwrap();
+        let parent = parent
+            .task_binding()
+            .capture(parent.thread().key().tid)
+            .unwrap();
+        let parent_pid = kernel.dispatcher.identity_snapshot(&parent).pid;
+        let child_pid = kernel.dispatcher.identity_snapshot(&child).pid;
+        assert_ne!(parent_pid, child_pid);
+        let frame = carrick_hal::RawSyscall {
+            current_guest_sp: None,
+            number: carrick_abi::CanonicalNr(220),
+            native_number: carrick_abi::NativeNr(220),
+            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+            args: [
+                (carrick_abi::LinuxCloneFlags::VM | carrick_abi::LinuxCloneFlags::VFORK).bits(),
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        };
+        let request = SyscallRequest::from_raw(frame);
+        let continuation = BlockedContinuation::from_vfork_parent(
+            ContinuationCapture::from_lease(
+                &parent,
+                running.lease(),
+                request,
+                RestartClass::RestartSyscall,
+            )
+            .unwrap(),
+            child.task().key(),
+            wait.unwrap(),
+        )
+        .unwrap();
+        let wait_service = runtime.continuation_services(parent.kernel()).1;
+        let enrolled = wait_service.prepare_registration(&continuation);
+        scheduler
+            .settle_blocked_continuation(running, continuation, enrolled)
+            .unwrap();
+        assert!(scheduler.try_take(&registration).unwrap().is_none());
+        parent
+            .kernel()
+            .exit_task(
+                child.task().key().id,
+                carrick_kernel::kernel::LinuxWaitStatus::from_wait_encoding(0),
+                None,
+            )
+            .unwrap();
+        let mut running = scheduler
+            .try_take(&registration)
+            .unwrap()
+            .expect("child exit wakes vfork parent");
+
+        let tid = parent.thread().registry_id();
+        let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+            Arc::new(ThreadRegistry::new(tid)),
+            Arc::new(FutexTable::new()),
+            Arc::new(NoopPlatformFutex),
+            Arc::new(|_| Arc::new(NoopPlatformFutex)),
+            kernel.process_fork_barrier.clone(),
+            kernel.crash_capture.clone(),
+            Some(Arc::clone(parent.thread())),
+            Some(process.pid()),
+            parent.thread().key().tid,
+            kernel.fatal_signal.current_generation(),
+            tid,
+            VcpuThreadRegistry::default(),
+            Arc::new(carrick_hal::GenericVcpuRegistry::new()),
+            carrick_hal::InGuestFlag::for_guest_thread(),
+            1_000,
+        );
+        state.service_kernel_context = Some(parent.retain_exact());
+        state.guest_execution = Some(
+            kernel
+                .dispatcher
+                .enter_mm_executor_for_thread(
+                    Some(Arc::clone(parent.thread())),
+                    state.kicker.clone(),
+                    tid,
+                    test_execution_slot(),
+                )
+                .unwrap(),
+        );
+        state.syscall_completion = SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+            PreparedSyscall {
+                request,
+                original_args: request.args,
+            },
+            parent.retain_exact(),
+            None,
+        ));
+        let mut job = suffix_failure_test_job(
+            &kernel,
+            state,
+            HvpatchProductionPhase::ResumeBlocked {
+                frame,
+                vfork_child_pid: Some(i32::try_from(child_pid).unwrap()),
+            },
+            None,
+        );
+        let want_parent_pid =
+            crate::memory::LINUX_IDENTITY_PAGE_BASE + crate::memory::IDENTITY_OFF_PID;
+        let mut engine = CrashCaptureTestEngine::default();
+        engine
+            .guest_memory
+            .insert(want_parent_pid, child_pid.to_le_bytes().to_vec());
+        let publish = |_, _| unreachable!();
+        let mut submission = executor::ExecutorSubmissionContext {
+            registration: None,
+            scheduler: &scheduler,
+            publish_test_descendant: &publish,
+            current: None,
+            authority: executor::ExecutionLeaseAuthoritySlot::from(Some(running.take_lease())),
+            exec_replacement: None,
+        };
+        let need_resched = AtomicBool::new(false);
+        let mut control = executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+        assert!(matches!(
+            job.poll_with_engine(&mut engine, &mut control).unwrap(),
+            executor::ExecutorExit::Syscall
+        ));
+        assert_eq!(engine.completed_syscalls, [i64::from(child_pid)]);
+        if carrick_kernel::syscall_shim_enabled() {
+            assert_eq!(
+                engine.guest_memory[&want_parent_pid],
+                parent_pid.to_le_bytes(),
+                "vfork parent identity must be restored on release"
+            );
+        }
+        running
+            .restore_lease(control.submission.take_execution_lease().unwrap())
+            .unwrap();
+        scheduler.settle_exited(running).unwrap();
+        scheduler.unregister_executor(&registration).unwrap();
+        scheduler.close();
+    }
+
+    #[test]
     fn persistent_exec_terminal_check_precedes_blocked_vfork_resume() {
         let source = include_str!("binding.rs");
         let poll = source
