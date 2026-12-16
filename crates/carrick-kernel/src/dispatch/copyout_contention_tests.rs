@@ -4,8 +4,8 @@
 //! PREPARE, COMMIT and CANCEL against real descriptors and mmap-backed bytes.
 //! It intentionally supports only the single-page record used by this witness.
 
-use super::*;
-use carrick_abi::{LinuxCloneFlags, syscall::nr};
+use super::{DispatchOutcome, OpenDescription, SyscallArgs, SyscallDispatcher, SyscallRequest};
+use carrick_abi::{KernelAbi, LinuxCloneFlags, syscall::nr};
 use carrick_el1::fault::{NoopCowResolver, NoopPreparedResolver};
 use carrick_el1_abi::{
     El1MmHandle, PortalPreparedPermit, PortalRetainedData, PortalTransferRequest,
@@ -23,6 +23,7 @@ use carrick_host::host_mapping::{HostMappingKind, OwnedHostMapping};
 use carrick_mmu_core::aarch64::descriptor_txn::CallerInvalidatesAsid;
 use std::cell::Cell;
 use std::num::NonZeroU64;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -888,11 +889,9 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
         ContinuationCompletion, GuestOutputRange, fold_continuation_completion,
     };
     use carrick_guest_mem::{
-        GuestWriteRange, MemoryError, MemoryPrepareError, MemoryReadSuspension, MemoryReadWait,
-        OwnedMemoryWait, OwnedReadContinuation, PhysicalMemoryWait, PreparedGuestWrite,
-        UserMemoryVenue,
+        MemoryReadSuspension, MemoryReadWait, OwnedMemoryWait, OwnedReadContinuation,
+        PhysicalMemoryWait,
     };
-    use std::sync::Arc;
 
     #[derive(Debug)]
     struct StaticPhysicalWait;
@@ -961,6 +960,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     }
     impl CurrentMmMemory for SuspendingMemory {}
 
+    const BASE_VA: u64 = 0x2000_0000;
     let mut dispatcher = SyscallDispatcher::new();
     let root = dispatcher.capture_one_task_context().unwrap();
     let mm_id = root.shared().mm().id();
@@ -984,14 +984,14 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     let mut write_mem = SuspendingMemory {
         wait: MemoryReadWait::Owner(wait),
         physical_prepare: None,
-        inner: crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]),
+        inner: crate::dispatch::LinearMemory::new(BASE_VA, vec![0; 0x2000]),
         suspend_reads: true,
         suspend_prepares: false,
     };
     let write_outcome = dispatcher
         .dispatch(
             &root,
-            req(nr::WRITE, [1, VA + 0x100, 4, 0, 0, 0]),
+            req(nr::WRITE, [1, BASE_VA + 0x100, 4, 0, 0, 0]),
             &mut write_mem,
             &reporter,
         )
@@ -1019,7 +1019,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     let sleep_outcome = dispatcher
         .dispatch(
             &root,
-            req(nr::NANOSLEEP, [VA + 0x100, 0, 0, 0, 0, 0]),
+            req(nr::NANOSLEEP, [BASE_VA + 0x100, 0, 0, 0, 0, 0]),
             &mut write_mem,
             &reporter,
         )
@@ -1041,12 +1041,12 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     ));
 
     // 3. Real pipe READV output suspension -> PipeReadSuspended -> split_suspended_owner.
-    let mut pipe_mem = crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]);
+    let mut pipe_mem = crate::dispatch::LinearMemory::new(BASE_VA, vec![0; 0x2000]);
     assert_eq!(
         dispatcher
             .dispatch(
                 &root,
-                req(nr::PIPE2, [VA + 0x20, 0, 0, 0, 0, 0]),
+                req(nr::PIPE2, [BASE_VA + 0x20, 0, 0, 0, 0, 0]),
                 &mut pipe_mem,
                 &reporter
             )
@@ -1055,24 +1055,24 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     );
     let rfd = i32::from_le_bytes(
         pipe_mem
-            .read_bytes(VA + 0x20, 4)
+            .read_bytes(BASE_VA + 0x20, 4)
             .unwrap()
             .try_into()
             .unwrap(),
     );
     let wfd = i32::from_le_bytes(
         pipe_mem
-            .read_bytes(VA + 0x24, 4)
+            .read_bytes(BASE_VA + 0x24, 4)
             .unwrap()
             .try_into()
             .unwrap(),
     );
-    pipe_mem.write_bytes(VA + 0x80, b"xyzw").unwrap();
+    pipe_mem.write_bytes(BASE_VA + 0x80, b"xyzw").unwrap();
     assert_eq!(
         dispatcher
             .dispatch(
                 &root,
-                req(nr::WRITE, [wfd as u64, VA + 0x80, 4, 0, 0, 0]),
+                req(nr::WRITE, [wfd as u64, BASE_VA + 0x80, 4, 0, 0, 0]),
                 &mut pipe_mem,
                 &reporter,
             )
@@ -1080,10 +1080,12 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
         DispatchOutcome::Returned { value: 4 }
     );
     let iov = carrick_abi::LinuxIovec {
-        iov_base: VA + 0x200,
+        iov_base: BASE_VA + 0x200,
         iov_len: 4,
     };
-    pipe_mem.write_bytes(VA + 0x40, &iov.abi_bytes()).unwrap();
+    pipe_mem
+        .write_bytes(BASE_VA + 0x40, iov.abi_bytes())
+        .unwrap();
     let mut pipe_refuse = SuspendingMemory {
         wait: MemoryReadWait::Owner(wait),
         physical_prepare: None,
@@ -1094,7 +1096,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     let pipe_outcome = dispatcher
         .dispatch(
             &root,
-            req(nr::READV, [rfd as u64, VA + 0x40, 1, 0, 0, 0]),
+            req(nr::READV, [rfd as u64, BASE_VA + 0x40, 1, 0, 0, 0]),
             &mut pipe_refuse,
             &reporter,
         )
@@ -1121,7 +1123,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     let mut out_mem = SuspendingMemory {
         wait: MemoryReadWait::Physical(OwnedMemoryWait(Arc::clone(&physical_dep))),
         physical_prepare: Some(OwnedMemoryWait(Arc::clone(&physical_dep))),
-        inner: crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]),
+        inner: crate::dispatch::LinearMemory::new(BASE_VA, vec![0; 0x2000]),
         suspend_reads: false,
         suspend_prepares: true,
     };
@@ -1129,7 +1131,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
         0,
         vec![
             GuestOutputRange::new(
-                carrick_guest_mem::GuestVa::new(VA + 0x300),
+                carrick_guest_mem::GuestVa::new(BASE_VA + 0x300),
                 8,
                 mm_id,
                 mm_id.raw(),
@@ -1188,14 +1190,14 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     dispatcher.set_fs_backend(Box::new(
         carrick_vfs::fs_backend::HostFsBackend::from_path(dir.path()).unwrap(),
     ));
-    let mut fd_mem = crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]);
-    fd_mem.write_bytes(VA + 0x10, b"/data\0").unwrap();
+    let mut fd_mem = crate::dispatch::LinearMemory::new(BASE_VA, vec![0; 0x2000]);
+    fd_mem.write_bytes(BASE_VA + 0x10, b"/data\0").unwrap();
     let DispatchOutcome::Returned { value: fd } = dispatcher
         .dispatch(
             &root,
             req(
                 nr::OPENAT,
-                [carrick_abi::LINUX_AT_FDCWD, VA + 0x10, 0, 0, 0, 0],
+                [carrick_abi::LINUX_AT_FDCWD, BASE_VA + 0x10, 0, 0, 0, 0],
             ),
             &mut fd_mem,
             &reporter,
@@ -1206,20 +1208,23 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     };
     let fd = fd as u64;
 
-    let pread = req(nr::PREAD64, [fd, VA + 0x100, 10, 4, 0, 0]);
+    let pread = req(nr::PREAD64, [fd, BASE_VA + 0x100, 10, 4, 0, 0]);
     let first = dispatcher
         .dispatch(&root, pread, &mut fd_mem, &reporter)
         .unwrap();
     assert_eq!(first, DispatchOutcome::Returned { value: 10 });
-    assert_eq!(fd_mem.read_bytes(VA + 0x100, 10).unwrap(), b"456789ABCD");
+    assert_eq!(
+        fd_mem.read_bytes(BASE_VA + 0x100, 10).unwrap(),
+        b"456789ABCD"
+    );
 
     // Now simulate a partial prefix (6 bytes committed) followed by a later fault at an unmapped VA.
     let mut progress = OwnerReadProgress::new().checked_add(6).unwrap();
-    let mut fault_pread = req(nr::PREAD64, [fd, VA + 0x1ffe, 10, 4, 0, 0]);
+    let mut fault_pread = req(nr::PREAD64, [fd, BASE_VA + 0x1ffe, 10, 4, 0, 0]);
     progress
         .adjust_redispatch_request(&mut fault_pread)
         .expect("adjust PREAD64 request");
-    assert_eq!(fault_pread.args.0[1], VA + 0x2004);
+    assert_eq!(fault_pread.args.0[1], BASE_VA + 0x2004);
     assert_eq!(fault_pread.args.0[2], 4);
     assert_eq!(fault_pread.args.0[3], 10);
     let remainder = dispatcher
@@ -1235,7 +1240,7 @@ fn exercise_production_dispatch_contention_and_owner_read_progress(
     let zero_fault = dispatcher
         .dispatch(
             &root,
-            req(nr::PREAD64, [fd, VA + 0x4000, 4, 0, 0, 0]),
+            req(nr::PREAD64, [fd, BASE_VA + 0x4000, 4, 0, 0, 0]),
             &mut fd_mem,
             &reporter,
         )

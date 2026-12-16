@@ -15247,7 +15247,7 @@ mod tests {
                             iov_base: 0x2200,
                             iov_len: 4,
                         };
-                        pipe_mem.write_bytes(0x2040, &iov.abi_bytes()).unwrap();
+                        pipe_mem.write_bytes(0x2040, iov.abi_bytes()).unwrap();
                         let mut mem = RefusingMemory {
                             wait,
                             inner: pipe_mem,
