@@ -1706,17 +1706,40 @@ mod tests {
             backend_ops.contains("materialize_process_without_vcpu"),
             "production HVPatch process ops omitted task-only materialization"
         );
-        assert!(
-            (production.contains("bootstrap_hvpatch_process_child(")
-                || lifecycle.contains("bootstrap_hvpatch_process_child("))
-                && (production.contains("refresh_fork_process_state")
-                    || lifecycle.contains("refresh_fork_process_state"))
-                && (production.contains("stamp_identity_page")
-                    || lifecycle.contains("stamp_identity_page"))
-                && (production.contains("stamp_ns_visible_guest_tid")
-                    || lifecycle.contains("stamp_ns_visible_guest_tid")),
-            "process child refresh/identity/tid bootstrap is not mandatory on first load"
-        );
+        let first_child_load = production
+            .split_once("HvpatchProductionPhase::BootstrapProcessChild(bootstrap) =>")
+            .expect("production child bootstrap phase")
+            .1
+            .split_once("HvpatchProductionPhase::BootstrapThreadChild =>")
+            .expect("end production process-child bootstrap")
+            .0;
+        assert!(first_child_load.contains("bootstrap_hvpatch_process_child("));
+        let child_bootstrap = lifecycle
+            .split_once("fn bootstrap_hvpatch_process_child<")
+            .expect("first-load process bootstrap implementation")
+            .1
+            .split_once("pub(crate) fn bootstrap_hvpatch_process_child_identity(")
+            .expect("end first-load process bootstrap")
+            .0;
+        for required in [
+            "refresh_fork_process_state()",
+            "bootstrap_hvpatch_process_child_identity(engine, &kernel.dispatcher, context, shares_mm)?",
+            "stamp_ns_visible_guest_tid(engine, context)",
+        ] {
+            assert!(
+                child_bootstrap.contains(required),
+                "child bootstrap omitted {required}"
+            );
+        }
+        let child_identity = lifecycle
+            .split_once("fn bootstrap_hvpatch_process_child_identity_with(")
+            .expect("child identity implementation")
+            .1
+            .split_once("pub(crate) fn bootstrap_hvpatch_process_child_tid(")
+            .expect("end child identity implementation")
+            .0;
+        assert!(child_identity.contains("close_identity_gate(memory, base)"));
+        assert!(child_identity.contains("stamp_identity_values("));
         for required in [
             "begin_persistent_process_terminal",
             "finalize_persistent_process_terminal",
@@ -1729,7 +1752,6 @@ mod tests {
             "ExecutorExit::Quiesced",
             "notify_quiesced_progress",
             "stamp_ns_visible_guest_tid",
-            "restore vfork parent identity page",
             "try_claim_persistent_process_exit",
             "clone_admission.subscribe_change",
             "withdraw_persistent_terminal_owner_runtime",
@@ -1749,6 +1771,31 @@ mod tests {
             .split_once("impl<E: ThreadedEngine + 'static> ProductionHvpatchLoopPoll")
             .expect("end persistent production poll")
             .0;
+        let vfork_resume = poll
+            .split_once("HvpatchProductionPhase::ResumeBlocked {")
+            .expect("production blocked resume phase")
+            .1
+            .split_once("HvpatchProductionPhase::ExecSiblingDrain")
+            .expect("end production blocked resume phase")
+            .0;
+        assert!(vfork_resume.contains("executor::carrier::forward::settle_vfork_release("));
+        let shared_vfork = include_str!("../executor/carrier/forward.rs")
+            .split_once("fn settle_vfork_release<")
+            .expect("shared vfork release implementation")
+            .1
+            .split_once("pub(crate) struct SeatForwardHost")
+            .expect("end shared vfork release implementation")
+            .0;
+        let restore = shared_vfork
+            .find("stamp_identity_page(memory, dispatcher, parent)")
+            .expect("vfork release must restore the parent identity");
+        let child_pid = shared_vfork
+            .find("DispatchOutcome::returned_i32(child_pid)")
+            .expect("vfork release must return the child PID");
+        assert!(
+            restore < child_pid,
+            "restore the parent identity before returning the PID"
+        );
         let terminal_stop = poll
             .find("thread_should_finish_for_exec_replacement")
             .expect("run-top exact terminal stop");
