@@ -6912,7 +6912,7 @@ where
         self.frame_cow_authority.clone()
     }
 
-    fn backs_high_va_first_touch(&self) -> bool {
+    fn backs_external_first_touch(&self) -> bool {
         true
     }
 
