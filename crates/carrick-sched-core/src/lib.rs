@@ -2201,6 +2201,10 @@ pub struct ZoneCounters {
     /// acquisition, however long it then waits. The observable "Busy once"
     /// a held-bucket witness orders its release on (#3191).
     pub bucket_contentions: AtomicU64,
+    /// Ring-owned thread-group member EL0 crossings refused on a backend (HVF)
+    /// that does not yet route native-owned member forwards through the shared
+    /// member-service owner (#4118 P0 #1 / #4125).
+    pub native_member_forward_refusals: AtomicU64,
 }
 
 /// [`ZoneTables::retire_exited_space`] found a different address space
