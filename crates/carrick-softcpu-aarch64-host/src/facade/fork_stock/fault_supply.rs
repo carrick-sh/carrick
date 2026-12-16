@@ -11,9 +11,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use carrick_aarch64::fork_crossing::{
-    AARCH64_ROOT_ADDRESS_MASK, ArmExcludedOutcome, AuthenticatedRootCow, ExcludedEditor,
-    WakeEffects, answer_arm_absent_file_source, arm_cow_fault_split,
-    with_arm_mm_excluded_contending,
+    AARCH64_ROOT_ADDRESS_MASK, ArmChildBackingStage, ArmExcludedOutcome, AuthenticatedRootCow,
+    ExcludedEditor, WakeEffects, answer_arm_absent_file_source, arm_cow_fault_split,
+    stage_arm_child_backing_reply, supply_arm_child_cow_grants, with_arm_mm_excluded_contending,
 };
 use carrick_aarch64::persistent::{
     Aarch64NativeService as _, RetainedNativeService, release_taken_fault_selection,
@@ -24,7 +24,7 @@ use carrick_core::mm::reservation::AbsentFileSourceAnswer;
 use carrick_el1_abi::service::{ServiceFaultSupply, ServiceOperation};
 use carrick_el1_abi::{
     COW_GRANT_SIZE, CowSupplyAdmission, EL1_MM_PORTAL_OFFSET, EL1_REGION_BASE, EL1_REGION_SIZE,
-    El1MmHandle, MmPortalSlots, PortalGrantWindow, ReservationProtection, ZoneTables,
+    El1MmHandle, MmPortalSlots, PortalGrantWindow, ZoneTables,
 };
 use carrick_guest_arch::{ContextGeneration, CpuId, FrameGpa, MmGeneration, RootGpa};
 use carrick_hal::fork_stock::{HostBackingRead, HostBackingReadError, NoTableLedger};
@@ -266,55 +266,43 @@ fn supply_child_backing<P: Send + 'static, R: Send + 'static>(
     } else {
         None
     };
-    let publication_len = bytes
-        .as_ref()
-        .map_or(window.range.len(), |bytes| bytes.len() as u64);
-    if window.fault_page >= window.range.start() + publication_len {
-        return service.complete_backing_fault();
-    }
-    let data_len = publication_len.next_multiple_of(COW_GRANT_SIZE);
-    let executable = window.protection.permits(ReservationProtection::EXECUTE);
-    let leaf_perms = MemPerms {
-        read: true,
-        write: window.protection.permits(ReservationProtection::WRITE),
-        exec: executable,
-    };
     let staged = {
         let Some(reply) = service.fault_reply_slot() else {
             return service.refuse();
         };
         let crossing = SoftCrossingStage2::new(stage2);
         let mut state = stock.lock();
-        if state.owner.live_child_root(handle) != Some(root) {
-            None
-        } else {
-            state.owner.stage_native_backing_reply(
-                &mut NoTableLedger,
-                handle,
-                root,
-                reply,
-                window,
-                publication_len,
-                |frame_owner, rollback| {
-                    let mut s2 = crossing.stage2();
-                    allocate_soft_grant_backing(
-                        &mut s2,
-                        Arc::clone(&inventory),
-                        frame_owner,
-                        rollback,
-                        data_len,
-                        bytes.as_deref(),
-                        leaf_perms,
-                        executable,
-                    )
-                    .map(|(_, unpublished)| unpublished)
-                },
-                |backing| backing.release_unused_in(&mut crossing.stage2()),
-            )?
-        }
+        stage_arm_child_backing_reply(
+            &mut state.owner,
+            &mut NoTableLedger,
+            handle,
+            root,
+            reply,
+            window,
+            bytes.as_deref(),
+            |frame_owner, rollback, data_len, leaf_perms, payload| {
+                let mut s2 = crossing.stage2();
+                allocate_soft_grant_backing(
+                    &mut s2,
+                    Arc::clone(&inventory),
+                    frame_owner,
+                    rollback,
+                    data_len,
+                    payload,
+                    leaf_perms,
+                    leaf_perms.exec,
+                )
+                .map(|(_, unpublished)| unpublished)
+            },
+            |backing| backing.release_unused_in(&mut crossing.stage2()),
+        )?
     };
-    let Some(txn) = staged else {
-        return service.refuse();
+    let txn = match staged {
+        ArmChildBackingStage::Refused | ArmChildBackingStage::Staged(None) => {
+            return service.refuse();
+        }
+        ArmChildBackingStage::Eof => return service.complete_backing_fault(),
+        ArmChildBackingStage::Staged(Some(txn)) => txn,
     };
     publish_staged_child_reply(stage2, stock, service, handle, root, txn)
 }
@@ -390,46 +378,33 @@ fn supply_child_cow<P: Send + 'static, R: Send + 'static>(
             },
             |excluded| {
                 let mut state = stock.lock();
-                let Some(root) = state.owner.live_child_root(handle) else {
-                    return Ok(false);
-                };
                 let inventory = state.inventory().ok_or_else(stale)?;
-                let split_tables =
-                    arm_cow_fault_split(&crossing, root, window.fault_page).unwrap_or(0);
-                let refill = NativePhysicalGrants::<SoftNativeOwner>::cow_refill_count(
+                let admission = CowSupplyAdmission::of_zone(zone).ok_or_else(stale)?;
+                Ok(supply_arm_child_cow_grants(
+                    &mut state.owner,
+                    &mut NoTableLedger,
+                    &crossing,
+                    handle,
                     pool,
-                    handle.mm().raw(),
-                    split_tables,
-                );
-                if refill > 0 {
-                    let admission = CowSupplyAdmission::of_zone(zone).ok_or_else(stale)?;
-                    for _ in 0..refill {
-                        state.owner.publish_native_cow_grant(
-                            &mut NoTableLedger,
-                            handle,
-                            root,
-                            pool,
-                            admission,
-                            excluded,
-                            split_tables,
-                            |frame_owner, rollback| {
-                                let mut s2 = crossing.stage2();
-                                allocate_soft_grant_backing(
-                                    &mut s2,
-                                    Arc::clone(&inventory),
-                                    frame_owner,
-                                    rollback,
-                                    COW_GRANT_SIZE,
-                                    None,
-                                    COW_GRANT_PERMISSIONS,
-                                    false,
-                                )
-                            },
-                            |backing| backing.release_unused_in(&mut crossing.stage2()),
-                        )?;
-                    }
-                }
-                Ok(true)
+                    admission,
+                    excluded,
+                    window.fault_page,
+                    |frame_owner, rollback| {
+                        let mut s2 = crossing.stage2();
+                        allocate_soft_grant_backing(
+                            &mut s2,
+                            Arc::clone(&inventory),
+                            frame_owner,
+                            rollback,
+                            COW_GRANT_SIZE,
+                            None,
+                            COW_GRANT_PERMISSIONS,
+                            false,
+                        )
+                    },
+                    |backing| backing.release_unused_in(&mut crossing.stage2()),
+                )?
+                .unwrap_or(false))
             },
         )?
     };
