@@ -76,6 +76,7 @@ pub struct CountingMmapMemory {
     /// read or write, refuses on `Gate` until the gate is lowered.
     pub(crate) owner_gate: Cell<Option<carrick_el1_abi::PortalOwnerWait>>,
     pub(crate) defer_anon: bool,
+    pub(crate) lazy_high_va: bool,
     pub(crate) discard_anon: bool,
     /// An owner-admitted engine: generic `zero_backing` refuses, as
     /// `carrick-aarch64`'s does once the MM's protections have an owner.
@@ -148,6 +149,7 @@ impl CountingMmapMemory {
             write_refusal: Cell::new(None),
             owner_gate: Cell::new(None),
             defer_anon: false,
+            lazy_high_va: false,
             discard_anon: false,
             owner_refuses_zero_backing: false,
             fail_protect_non_zero: Cell::new(false),
@@ -331,6 +333,10 @@ impl GuestMemory for CountingMmapMemory {
         self.defer_anon
     }
 
+    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
+        self.lazy_high_va
+    }
+
     fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
         let offset = self.range_offset(address, length)?;
         if let Some(wait) = self.owner_gate.get() {
@@ -492,6 +498,10 @@ impl GuestMemory for Stage1MmapMemory {
 
     fn supports_lazy_anonymous_mmap(&self) -> bool {
         self.inner.defer_anon
+    }
+
+    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
+        self.inner.lazy_high_va
     }
 
     fn set_mapping_protection(

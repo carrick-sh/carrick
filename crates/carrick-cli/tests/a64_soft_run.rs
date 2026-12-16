@@ -2509,3 +2509,47 @@ fn soft_run_root_sibling_fd_reuse_has_no_ebusy_or_enosys() {
         "root/sibling file operations must have zero counted ENOSYS: {record}"
     );
 }
+
+/// #4118 Bug (b): ring-born sibling calling exit_group(42) while the root
+/// leader is parked on a host-forwarded non-private FUTEX_WAIT (Enrolled host
+/// BlockedContinuation, zone_wait == None) retires cleanly without fatal
+/// `carrier wake event: MissingContinuation`.
+#[test]
+fn soft_run_closing_wakes_host_futex_leader_without_missing_continuation() {
+    let record = assert_thread_fixture(
+        "a64_closing_host_futex_exit_group.c",
+        "closing_host_futex_exit_group",
+        b"C\n",
+        "Closing wake_control on host-blocked FUTEX_WAIT leader failed with MissingContinuation",
+    );
+    assert!(
+        record["carrier_error"].is_null(),
+        "Closing wake_control must produce zero carrier_error: {record}"
+    );
+}
+
+/// #4118 Go arena high-VA MAP_FIXED + MADV_DONTNEED + ring-born sibling
+/// getrandom witness: Go's `sysReserveOS` (64 MiB PROT_NONE at 0x14000000000)
+/// followed by `sysMapOS` (4 MiB MAP_FIXED RW) and `sysUnusedOS`
+/// (`MADV_DONTNEED`) must keep the high-VA sub-range root-owned so a ring-born
+/// `CLONE_THREAD` sibling calling `getrandom(278)` or `mmap(MAP_FIXED)` on
+/// discarded/untouched pages resolves first-touch backing rather than failing
+/// with `-EFAULT` (`Refusal::ForeignMapping`) or `SeatUnserved(HostAlias)`.
+#[test]
+fn soft_run_sibling_high_va_go_arena_getrandom_succeeds() {
+    let record = assert_thread_fixture(
+        "a64_sibling_high_va_getrandom.c",
+        "sibling_high_va_getrandom",
+        b"G\n",
+        "ring-born sibling getrandom/mmap on high-VA Go arena failed with -EFAULT or carrier error",
+    );
+    assert!(
+        record["carrier_error"].is_null(),
+        "sibling high-VA Go arena witness must have zero carrier_error: {record}"
+    );
+    assert_eq!(
+        record["counted_enosys"].as_array().map(Vec::len),
+        Some(0),
+        "sibling high-VA Go arena witness must have zero counted ENOSYS: {record}"
+    );
+}

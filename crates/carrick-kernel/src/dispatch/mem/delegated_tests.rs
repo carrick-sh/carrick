@@ -9275,6 +9275,190 @@ fn delegated_outside_hint_go_arena_fixed_subranges_keep_owner_authority() {
     }
 }
 
+/// #4118 / #3294: a non-sparse backend that materializes high-VA root
+/// reservations on first touch (`supports_lazy_anonymous_mmap() == false`,
+/// `supports_lazy_high_va_anonymous_mmap() == true`, i.e., soft AArch64) must
+/// keep Go's `sysMapOS` (`MAP_FIXED` RW sub-range inside a 64 MiB `PROT_NONE`
+/// high-VA reservation at `0x140_0000_0000`) as a root-owned anonymous node
+/// rather than demoting it to an opaque `MapHostAlias` row (which made ring
+/// user-copy `fork_transfer_fault_plan` return `Refusal::ForeignMapping` ->
+/// `-EFAULT` on `getrandom` after `madvise(MADV_DONTNEED)`).
+///
+/// Negative controls:
+/// 1. A backend with neither `supports_lazy_anonymous_mmap` nor
+///    `supports_lazy_high_va_anonymous_mmap` still takes `MapHostAlias`.
+/// 2. A `lazy_high_va`-only backend does NOT take `lazy_fixed_external_owner`
+///    for a below-`LINUX_HIGH_VA_THRESHOLD` (`0x70_0000_0000`) `MAP_FIXED`.
+#[test]
+fn delegated_go_arena_map_fixed_retains_root_owner_and_fault_plan_on_high_va_first_touch_backend() {
+    const ARENA_BYTES: u64 = 64 * 1024 * 1024;
+    const CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+    const HIGH_HINT: u64 = 0x0140_0000_0000;
+    const LOW_OUTSIDE_HINT: u64 = 0x70_0000_0000;
+    const TARGET_PAGE: u64 = HIGH_HINT + 0xf6_000;
+    let fixed_flags = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS | LINUX_MAP_FIXED;
+    let rw = LINUX_PROT_READ | LINUX_PROT_WRITE;
+
+    // Positive witness: soft-AArch64 capability profile (non-sparse low arena,
+    // high-VA first-touch lazy backing).
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = Root::admit(&dispatcher);
+    let mut memory = CountingMmapMemory::new(TARGET_PAGE, PAGE as usize);
+    memory.defer_anon = false;
+    memory.lazy_high_va = true;
+    memory.discard_anon = true;
+    memory.fail_protect_non_zero.set(true);
+
+    let reserved = returned(host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        HIGH_HINT,
+        ARENA_BYTES,
+        0,
+        LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS,
+        -1,
+    )) as u64;
+    assert_eq!(reserved, HIGH_HINT);
+
+    memory.owner_protect_log.borrow_mut().clear();
+    memory.protect_log.borrow_mut().clear();
+    let fixed_outcome = host_mmap(
+        &mut dispatcher,
+        &mut memory,
+        HIGH_HINT,
+        CHUNK_BYTES,
+        rw,
+        fixed_flags,
+        -1,
+    );
+    assert!(
+        matches!(fixed_outcome, DispatchOutcome::Returned { value } if value as u64 == HIGH_HINT),
+        "soft-A64 high-VA Go sysMapOS MAP_FIXED must stay root-owned (Returned), not demote to MapHostAlias: got {fixed_outcome:?}"
+    );
+    assert_eq!(memory.zero_backing_calls.get(), 0);
+    assert!(
+        memory.protect_log.borrow().is_empty(),
+        "high-VA MAP_FIXED must publish via protect_owner_reserved_range, not eager protect_range"
+    );
+
+    let sub_node = root
+        .lock()
+        .mapping(TARGET_PAGE)
+        .expect("Go sysMapOS sub-range stays in root");
+    assert!(
+        sub_node.anonymous,
+        "high-VA MAP_FIXED sub-range must remain anonymous root-owned (not opaque host row)"
+    );
+    assert_eq!(sub_node.protection, ReservationProtection::READ_WRITE);
+    assert!(
+        sub_node
+            .flags
+            .contains(ReservationNodeFlags::PLACED_OUTSIDE_LAYOUT)
+    );
+
+    // Ring user-copy (e.g. `begin_entropy_service` -> `MmPortal::select`)
+    // must get a valid fault plan rather than `Refusal::ForeignMapping` -> `-EFAULT`.
+    assert!(
+        root.lock()
+            .fork_transfer_fault_plan(TARGET_PAGE + 0x40, PAGE, ReservationProtection::WRITE, None)
+            .is_ok(),
+        "ring user-copy fault plan on untouched high-VA Go chunk must succeed"
+    );
+
+    // After Go `sysUnusedOS` (`madvise(MADV_DONTNEED)`), the page remains
+    // root-owned and ring user-copy fault planning + host first-touch plan
+    // still succeed.
+    assert_eq!(
+        returned(call(
+            &mut dispatcher,
+            &mut memory,
+            SYS_MADVISE,
+            [TARGET_PAGE, PAGE, carrick_abi::LINUX_MADV_DONTNEED, 0, 0, 0]
+        )),
+        0
+    );
+    assert!(
+        root.lock()
+            .fork_transfer_fault_plan(TARGET_PAGE + 0x40, PAGE, ReservationProtection::WRITE, None)
+            .is_ok(),
+        "ring user-copy fault plan after MADV_DONTNEED must succeed (no Refusal::ForeignMapping)"
+    );
+    let has_first_touch_plan = dispatcher
+        .with_mm_executor_mutation(|disp, mutation| {
+            let permit = mutation.host_alias_permit();
+            disp.resident_fault_plan(&permit, TARGET_PAGE + 0x40)
+                .expect("resident fault plan uncontended")
+                .is_some()
+        })
+        .expect("mm mutation");
+    assert!(
+        has_first_touch_plan,
+        "host first-touch plan must remain armed for discarded high-VA root page"
+    );
+
+    // Negative control 1: backend without lazy high-VA capability still uses MapHostAlias.
+    let mut no_lazy_disp = SyscallDispatcher::new();
+    let _no_lazy_root = Root::admit(&no_lazy_disp);
+    let mut no_lazy_mem = CountingMmapMemory::new(HIGH_HINT, PAGE as usize);
+    assert_eq!(
+        returned(host_mmap(
+            &mut no_lazy_disp,
+            &mut no_lazy_mem,
+            HIGH_HINT,
+            ARENA_BYTES,
+            0,
+            LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS,
+            -1,
+        )) as u64,
+        HIGH_HINT
+    );
+    let no_lazy_outcome = host_mmap(
+        &mut no_lazy_disp,
+        &mut no_lazy_mem,
+        HIGH_HINT,
+        CHUNK_BYTES,
+        rw,
+        fixed_flags,
+        -1,
+    );
+    assert!(
+        matches!(no_lazy_outcome, DispatchOutcome::MapHostAlias { .. }),
+        "backend without lazy high-VA backing must still lower MAP_FIXED to MapHostAlias: got {no_lazy_outcome:?}"
+    );
+
+    // Negative control 2: below LINUX_HIGH_VA_THRESHOLD on a lazy_high_va-only
+    // backend must NOT take lazy_fixed_external_owner.
+    let mut low_disp = SyscallDispatcher::new();
+    let _low_root = Root::admit(&low_disp);
+    let mut low_mem = CountingMmapMemory::new(0, 0);
+    low_mem.lazy_high_va = true;
+    assert_eq!(
+        returned(host_mmap(
+            &mut low_disp,
+            &mut low_mem,
+            LOW_OUTSIDE_HINT,
+            ARENA_BYTES,
+            0,
+            LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS,
+            -1,
+        )) as u64,
+        LOW_OUTSIDE_HINT
+    );
+    let low_outcome = host_mmap(
+        &mut low_disp,
+        &mut low_mem,
+        LOW_OUTSIDE_HINT,
+        CHUNK_BYTES,
+        rw,
+        fixed_flags,
+        -1,
+    );
+    assert!(
+        matches!(low_outcome, DispatchOutcome::MapHostAlias { .. }),
+        "below-LINUX_HIGH_VA_THRESHOLD MAP_FIXED on lazy_high_va-only backend must still use MapHostAlias: got {low_outcome:?}"
+    );
+}
+
 /// When a genuinely host-served edit (such as `mprotect(PROT_GROWSDOWN)` or
 /// `mmap(MAP_PRIVATE | MAP_ANONYMOUS | MAP_DROPPABLE | MAP_FIXED)`) splits an
 /// outside-layout root reservation, `MemState::demote_root_rows` converts the

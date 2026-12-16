@@ -903,3 +903,85 @@ fn soft_high_va_pipe_syscalls_on_untouched_pages() {
     );
     assert!(run.terminating_fault.is_none());
 }
+
+/// #4118 / #3294 witness: Go's allocator (`sysReserveOS` 64 MiB `PROT_NONE` at
+/// `0x140_0000_0000`, `sysMapOS` 4 MiB `MAP_FIXED` RW sub-range, then
+/// `sysUnusedOS` `MADV_DONTNEED`) on the soft AArch64 carrier must keep the
+/// committed sub-range lazy and root-owned rather than demoting it to an eager
+/// 4 MiB `MapHostAlias` opaque row (which broke ring-owned `getrandom`
+/// copyout preparation with `Refusal::ForeignMapping` -> `-EFAULT` after
+/// `MADV_DONTNEED` and leaked the 4 MiB alias window).
+#[test]
+fn soft_high_va_go_arena_map_fixed_stays_lazy_and_reclaims_aliases() {
+    let _guard = lock_soft_carrier_test();
+    const ARENA_BASE: u64 = 0x140_0000_0000;
+    const ARENA_LEN: u64 = 64 * 1024 * 1024;
+    const CHUNK_LEN: u64 = 4 * 1024 * 1024;
+    const TOUCH_PAGE: u64 = ARENA_BASE + 0xf6_000;
+    const SENTINEL: u64 = 0x1122_3344_5566_7788;
+
+    let ops = vec![
+        // 1. Go sysReserveOS: 64 MiB PROT_NONE outside-layout reservation.
+        syscall(
+            NR_MMAP,
+            [
+                ARENA_BASE,
+                ARENA_LEN,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                !0,
+                0,
+            ],
+            Some(ARENA_BASE),
+        ),
+        // 2. Go sysMapOS: 4 MiB MAP_FIXED RW inside the reservation.
+        syscall(
+            NR_MMAP,
+            [
+                ARENA_BASE,
+                CHUNK_LEN,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                !0,
+                0,
+            ],
+            Some(ARENA_BASE),
+        ),
+        // 3. Touch one page inside the 4 MiB chunk, then discard only that page.
+        GuestOp::Store {
+            va: TOUCH_PAGE,
+            val: SENTINEL,
+        },
+        syscall(
+            NR_MADVISE,
+            [TOUCH_PAGE, 0x1000, MADV_DONTNEED, 0, 0, 0],
+            Some(0),
+        ),
+        // 4. Re-read sees zero (fresh backing), then discard again so zero
+        //    aliases remain live at exit without munmap.
+        GuestOp::Load {
+            va: TOUCH_PAGE,
+            expect: 0,
+        },
+        syscall(
+            NR_MADVISE,
+            [TOUCH_PAGE, 0x1000, MADV_DONTNEED, 0, 0, 0],
+            Some(0),
+        ),
+        syscall(NR_EXIT_GROUP, [0; 6], None),
+    ];
+
+    let run = run_ops("/soft-high-va-go-arena", ops)
+        .unwrap_or_else(|e| panic!("soft high-VA Go arena witness failed: {e}"));
+    assert_eq!(
+        run.exit_code, 0,
+        "guest exit code (fault={:?})",
+        run.terminating_fault
+    );
+    assert!(run.terminating_fault.is_none());
+    assert_eq!(
+        run.engine.backend().live_host_alias_count(),
+        0,
+        "Go sysMapOS MAP_FIXED must stay lazy per-page root backing (not an eager 4 MiB MapHostAlias)"
+    );
+}
