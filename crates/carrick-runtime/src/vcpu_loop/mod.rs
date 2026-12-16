@@ -3787,12 +3787,25 @@ pub(crate) mod tests {
         pub(crate) exec_support: bool,
         pub(crate) alias_support: bool,
         pub(crate) alias_guest_lane: bool,
+        pub(crate) alias_flip_lane_during_map: bool,
         pub(crate) alias_drop_commit: bool,
         pub(crate) alias_fail_map: Option<String>,
         pub(crate) alias_inventory: Option<carrick_hal::FrameInventoryReservation>,
+        pub(crate) alias_claimed_frame: Option<carrick_hal::FrameId>,
+        pub(crate) alias_last_reservation:
+            Option<(carrick_hal::KernelTransactionId, carrick_hal::FrameId)>,
+        pub(crate) alias_reservation_kernel: Option<Arc<carrick_kernel::kernel::Kernel>>,
+        pub(crate) alias_reservation_live_during_failed_map: bool,
         pub(crate) alias_inventory_arms: usize,
         pub(crate) alias_inventory_abandons: usize,
-        pub(crate) alias_map_calls: Vec<(carrick_guest_mem::GuestVa, u64, bool)>,
+        pub(crate) alias_event_log: std::cell::RefCell<Vec<&'static str>>,
+        pub(crate) alias_map_calls: Vec<(
+            carrick_guest_mem::GuestVa,
+            carrick_guest_mem::Gpa,
+            u64,
+            Vec<u8>,
+            bool,
+        )>,
         pub(crate) alias_guest_lane_context: Option<carrick_kernel::kernel::KernelContext>,
         pub(crate) snapshot_cpu: Option<carrick_hal::threaded::GuestCpuState>,
         pub(crate) frame_cow_owner_inventory: Option<Arc<dyn carrick_hal::FrameCowOwnerInventory>>,
@@ -4219,8 +4232,11 @@ pub(crate) mod tests {
 
         fn begin_alias_inventory(
             &mut self,
-            reservation: carrick_hal::FrameInventoryReservation,
+            mut reservation: carrick_hal::FrameInventoryReservation,
         ) -> Result<(), TrapError> {
+            self.alias_event_log
+                .borrow_mut()
+                .push("begin_alias_inventory");
             if !self.alias_support {
                 drop(reservation);
                 return Err(TrapError::Hypervisor(
@@ -4228,6 +4244,12 @@ pub(crate) mod tests {
                 ));
             }
             self.alias_inventory_arms += 1;
+            let tx = reservation.transaction();
+            let frame = reservation
+                .claim_frame()
+                .expect("test alias reservation has frame candidate");
+            self.alias_last_reservation = Some((tx, frame));
+            self.alias_claimed_frame = Some(frame);
             if self.alias_inventory.replace(reservation).is_some() {
                 return Err(TrapError::Hypervisor(
                     "overlapping test alias inventory transaction".to_owned(),
@@ -4237,13 +4259,19 @@ pub(crate) mod tests {
         }
 
         fn take_alias_inventory(&mut self) -> Option<carrick_hal::FrameInventoryCommit<()>> {
+            self.alias_event_log
+                .borrow_mut()
+                .push("take_alias_inventory");
             let mut reservation = self.alias_inventory.take()?;
+            let frame = self
+                .alias_claimed_frame
+                .take()
+                .unwrap_or_else(|| reservation.claim_frame().expect("test alias frame"));
             if self.alias_drop_commit {
                 if self.alias_guest_lane
                     && let Some(context) = &self.alias_guest_lane_context
                 {
                     let transaction = reservation.transaction();
-                    let frame = reservation.claim_frame().expect("test alias frame");
                     let mapping = reservation.claim_mapping().expect("test alias mapping");
                     let generation = carrick_hal::MappingGeneration::from_backend_counter(
                         std::num::NonZeroU64::new(1).unwrap(),
@@ -4279,7 +4307,6 @@ pub(crate) mod tests {
                 return None;
             }
             let transaction = reservation.transaction();
-            let frame = reservation.claim_frame().expect("test alias frame");
             let mapping = reservation.claim_mapping().expect("test alias mapping");
             let generation = carrick_hal::MappingGeneration::from_backend_counter(
                 std::num::NonZeroU64::new(1).unwrap(),
@@ -4312,20 +4339,38 @@ pub(crate) mod tests {
         }
 
         fn abandon_alias_inventory(&mut self) -> bool {
+            self.alias_event_log
+                .borrow_mut()
+                .push("abandon_alias_inventory");
             self.alias_inventory_abandons += 1;
+            self.alias_claimed_frame = None;
             self.alias_inventory.take().is_some()
         }
 
         fn map_host_alias(
             &mut self,
             va: carrick_guest_mem::GuestVa,
-            _ipa: carrick_guest_mem::Gpa,
+            ipa: carrick_guest_mem::Gpa,
             len: u64,
-            _payload: &[u8],
+            payload: &[u8],
             backing: carrick_hal::HostAliasBacking,
         ) -> Result<carrick_hal::HostAliasLeafAccess, TrapError> {
-            self.alias_map_calls.push((va, len, backing.is_shared()));
+            self.alias_event_log.borrow_mut().push("map_host_alias");
+            if self.alias_flip_lane_during_map {
+                self.alias_guest_lane = !self.alias_guest_lane;
+            }
+            self.alias_map_calls
+                .push((va, ipa, len, payload.to_vec(), backing.is_shared()));
             if let Some(reason) = self.alias_fail_map.take() {
+                if let (Some(kernel), Some((tx, frame))) = (
+                    self.alias_reservation_kernel.as_ref(),
+                    self.alias_last_reservation,
+                ) {
+                    self.alias_reservation_live_during_failed_map = kernel
+                        .frame_inventory()
+                        .pending_reservation_for_frame(frame)
+                        == Some(tx);
+                }
                 return Err(TrapError::Hypervisor(reason));
             }
             Ok(carrick_hal::HostAliasLeafAccess::new(true, false))
@@ -4450,6 +4495,9 @@ pub(crate) mod tests {
         }
 
         fn live_descriptor_owner(&self) -> carrick_mmu_core::aarch64::LiveDescriptorOwner {
+            self.alias_event_log
+                .borrow_mut()
+                .push("live_descriptor_owner");
             if self.alias_guest_lane {
                 carrick_mmu_core::aarch64::LiveDescriptorOwner::Guest
             } else {
@@ -6993,8 +7041,78 @@ pub(crate) mod tests {
         );
         assert!(engine.alias_map_calls.is_empty());
 
-        // Host-lane MapHostAlias success via high-VA mmap.
+        // Host-lane MapHostAlias success via private file-backed high-VA mmap:
+        // - witnesses non-empty file payload reaching engine.map_host_alias verbatim;
+        // - flips alias_guest_lane DURING map_host_alias to prove live_descriptor_owner()
+        //   is captured strictly before engine.map_host_alias runs (moving the read after
+        //   map_host_alias breaks both this runtime witness and binding.rs's source gate).
+        let marker = b"vcpu-loop-alias-payload-witness!\xde\xad\xbe\xef";
+        engine
+            .guest_memory
+            .insert(0x4100, b"vcpu-alias-memfd\0".to_vec());
+        engine.guest_memory.insert(0x4200, marker.to_vec());
+        let memfd_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                prepare(
+                    &kernel,
+                    &root,
+                    carrick_abi::syscall::nr::MEMFD_CREATE.raw(),
+                    [0x4100, 0, 0, 0, 0, 0],
+                ),
+                &mut mm_executor,
+                None,
+            )
+            .expect("memfd_create succeeds");
+        let DispatchOutcome::Returned { value: memfd_raw } = memfd_split.into_outcome() else {
+            panic!("memfd_create must return an fd");
+        };
+        assert!(memfd_raw >= 0, "memfd_create failed: {memfd_raw}");
+        let memfd = memfd_raw as u64;
+        assert_eq!(
+            state
+                .redispatch_threaded_syscall_for_executor_inner(
+                    &kernel,
+                    &mut engine,
+                    prepare(
+                        &kernel,
+                        &root,
+                        carrick_abi::syscall::nr::WRITE.raw(),
+                        [memfd, 0x4200, marker.len() as u64, 0, 0, 0],
+                    ),
+                    &mut mm_executor,
+                    None,
+                )
+                .expect("write marker to memfd")
+                .into_outcome(),
+            DispatchOutcome::Returned {
+                value: marker.len() as i64
+            }
+        );
+        assert_eq!(
+            state
+                .redispatch_threaded_syscall_for_executor_inner(
+                    &kernel,
+                    &mut engine,
+                    prepare(
+                        &kernel,
+                        &root,
+                        carrick_abi::syscall::nr::FTRUNCATE.raw(),
+                        [memfd, 0x8000, 0, 0, 0, 0],
+                    ),
+                    &mut mm_executor,
+                    None,
+                )
+                .expect("ftruncate memfd")
+                .into_outcome(),
+            DispatchOutcome::Returned { value: 0 }
+        );
+
         let alias_va: u64 = 0x0000_0100_0000_0000;
+        engine.alias_event_log.borrow_mut().clear();
+        engine.alias_flip_lane_during_map = true;
+        engine.alias_reservation_kernel = Some(Arc::clone(root.kernel()));
         let mmap_prepared = prepare(
             &kernel,
             &root,
@@ -7003,10 +7121,8 @@ pub(crate) mod tests {
                 alias_va,
                 0x4000,
                 carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
-                carrick_abi::LINUX_MAP_PRIVATE
-                    | carrick_abi::LINUX_MAP_ANONYMOUS
-                    | carrick_abi::LINUX_MAP_FIXED,
-                u64::MAX,
+                carrick_abi::LINUX_MAP_PRIVATE | carrick_abi::LINUX_MAP_FIXED,
+                memfd,
                 0,
             ],
         );
@@ -7018,7 +7134,20 @@ pub(crate) mod tests {
                 &mut mm_executor,
                 None,
             )
-            .expect("host-lane MapHostAlias installs");
+            .expect("host-lane MapHostAlias installs even if lane flips during map_host_alias");
+        // Restore host lane after the flip-during-map ordering probe.
+        engine.alias_flip_lane_during_map = false;
+        engine.alias_guest_lane = false;
+        assert_eq!(
+            *engine.alias_event_log.borrow(),
+            vec![
+                "live_descriptor_owner",
+                "begin_alias_inventory",
+                "map_host_alias",
+                "take_alias_inventory",
+            ],
+            "descriptor owner must be read strictly before engine.map_host_alias runs"
+        );
         let BlockingDispatchSplit::NonBlocking(mmap_nb) = mmap_split else {
             panic!("installed MapHostAlias must return BlockingDispatchSplit::NonBlocking");
         };
@@ -7028,10 +7157,19 @@ pub(crate) mod tests {
                 value: alias_va as i64
             }
         );
+        assert_eq!(engine.alias_map_calls.len(), 1);
+        let (seen_va, seen_ipa, seen_len, seen_payload, seen_shared) = &engine.alias_map_calls[0];
+        assert_eq!(*seen_va, carrick_guest_mem::GuestVa::new(alias_va));
+        assert_ne!(seen_ipa.raw(), 0);
+        assert_ne!(seen_ipa.raw(), alias_va);
+        assert_eq!(*seen_len, 0x4000);
+        assert_eq!(seen_payload.len(), 0x4000);
         assert_eq!(
-            engine.alias_map_calls,
-            vec![(carrick_guest_mem::GuestVa::new(alias_va), 0x4000, false)]
+            &seen_payload[..marker.len()],
+            marker,
+            "non-empty file payload must reach engine.map_host_alias verbatim"
         );
+        assert!(!*seen_shared);
         assert_eq!(engine.alias_inventory_arms, 1);
         assert_eq!(
             root.kernel()
@@ -7043,10 +7181,79 @@ pub(crate) mod tests {
             "host-lane alias install must publish frame inventory to the exact MM"
         );
 
-        // Failed engine.map_host_alias lowers to ENOMEM and abandons both backend
-        // staging and kernel frame-inventory reservation so a subsequent mmap succeeds.
+        // Lazy-alias mprotect through the production entry returns 0 (distinct from va).
+        let lazy_va: u64 = 0x0000_0100_0000_8000;
+        assert_eq!(
+            state
+                .redispatch_threaded_syscall_for_executor_inner(
+                    &kernel,
+                    &mut engine,
+                    prepare(
+                        &kernel,
+                        &root,
+                        carrick_abi::syscall::nr::MMAP.raw(),
+                        [
+                            lazy_va,
+                            0x4000,
+                            carrick_abi::LinuxProtFlags::empty().bits(),
+                            carrick_abi::LINUX_MAP_PRIVATE
+                                | carrick_abi::LINUX_MAP_ANONYMOUS
+                                | carrick_abi::LINUX_MAP_FIXED,
+                            u64::MAX,
+                            0,
+                        ],
+                    ),
+                    &mut mm_executor,
+                    None,
+                )
+                .expect("lazy PROT_NONE reservation succeeds")
+                .into_outcome(),
+            DispatchOutcome::Returned {
+                value: lazy_va as i64
+            }
+        );
+        let mprotect_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                prepare(
+                    &kernel,
+                    &root,
+                    carrick_abi::syscall::nr::MPROTECT.raw(),
+                    [
+                        lazy_va,
+                        0x4000,
+                        carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                        0,
+                        0,
+                        0,
+                    ],
+                ),
+                &mut mm_executor,
+                None,
+            )
+            .expect("lazy-alias mprotect installs");
+        assert_eq!(
+            mprotect_split.into_outcome(),
+            DispatchOutcome::Returned { value: 0 },
+            "mprotect host-alias install must preserve success_retval == 0 (distinct from va)"
+        );
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .snapshot_for_mm(root.shared().mm().id())
+                .mappings
+                .len(),
+            2,
+            "lazy-alias mprotect must publish a second mapping into frame inventory"
+        );
+
+        // Failed engine.map_host_alias lowers to ENOMEM and abandons BOTH backend
+        // staging AND the kernel frame-inventory reservation, so a subsequent mmap
+        // on the same MM (even at the same VA) succeeds.
         let fail_va: u64 = 0x0000_0100_0001_0000;
         engine.alias_fail_map = Some("injected stage-2 map exhaustion".to_owned());
+        engine.alias_reservation_live_during_failed_map = false;
         let fail_prepared = prepare(
             &kernel,
             &root,
@@ -7080,6 +7287,24 @@ pub(crate) mod tests {
                 value: carrick_abi::LINUX_ENOMEM.guest_retval()
             }
         );
+        let (failed_tx, failed_frame) = engine
+            .alias_last_reservation
+            .expect("failed alias install must have reserved a kernel frame candidate");
+        assert!(
+            engine.alias_reservation_live_during_failed_map,
+            "kernel reservation must have been live in frame_inventory before map_host_alias failed"
+        );
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .pending_reservation_for_frame(failed_frame),
+            None,
+            "failed alias install must abandon the kernel frame-inventory reservation"
+        );
+        assert!(
+            !root.kernel().frame_inventory().abandon(failed_tx),
+            "abandoned kernel reservation transaction must no longer exist in frame_inventory"
+        );
         assert_eq!(engine.alias_inventory_abandons, 1);
         assert!(engine.alias_inventory.is_none());
         assert_eq!(
@@ -7088,25 +7313,77 @@ pub(crate) mod tests {
                 .snapshot_for_mm(root.shared().mm().id())
                 .mappings
                 .len(),
-            1,
-            "failed alias install must leave frame inventory unchanged"
+            2,
+            "failed alias install must leave published frame inventory unchanged"
         );
 
-        // Host-lane missing commit (None, false) refuses with InventoryCommitMissing.
+        // Promised successful follow-on mapping on the exact same MM and VA
+        // after rollback (proves backend staging, kernel reservation, and
+        // dispatcher pending VMA transaction were all cleanly abandoned).
+        let follow_on_prepared = prepare(
+            &kernel,
+            &root,
+            carrick_abi::syscall::nr::MMAP.raw(),
+            [
+                fail_va,
+                0x4000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+                carrick_abi::LINUX_MAP_SHARED
+                    | carrick_abi::LINUX_MAP_ANONYMOUS
+                    | carrick_abi::LINUX_MAP_FIXED,
+                u64::MAX,
+                0,
+            ],
+        );
+        let follow_on_split = state
+            .redispatch_threaded_syscall_for_executor_inner(
+                &kernel,
+                &mut engine,
+                follow_on_prepared,
+                &mut mm_executor,
+                None,
+            )
+            .expect("follow-on mmap after rollback must succeed");
+        assert_eq!(
+            follow_on_split.into_outcome(),
+            DispatchOutcome::Returned {
+                value: fail_va as i64
+            }
+        );
+        let (_, follow_on_frame) = engine
+            .alias_last_reservation
+            .expect("follow-on reservation");
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .pending_reservation_for_frame(follow_on_frame),
+            None,
+            "committed follow-on reservation must be consumed by apply"
+        );
+        assert_eq!(
+            root.kernel()
+                .frame_inventory()
+                .snapshot_for_mm(root.shared().mm().id())
+                .mappings
+                .len(),
+            3,
+            "follow-on mmap must publish a new mapping into frame inventory"
+        );
+
+        // Host-lane missing commit (None, false) on a shared PROT_NONE file mapping
+        // refuses with InventoryCommitMissing and preserves prot_none == true in
+        // the post-mortem record.
         engine.alias_drop_commit = true;
-        let missing_va: u64 = 0x0000_0100_0002_0000;
         let missing_prepared = prepare(
             &kernel,
             &root,
             carrick_abi::syscall::nr::MMAP.raw(),
             [
-                missing_va,
-                0x4000,
-                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
-                carrick_abi::LINUX_MAP_PRIVATE
-                    | carrick_abi::LINUX_MAP_ANONYMOUS
-                    | carrick_abi::LINUX_MAP_FIXED,
-                u64::MAX,
+                0,
+                0x8000,
+                carrick_abi::LinuxProtFlags::empty().bits(),
+                carrick_abi::LINUX_MAP_SHARED,
+                memfd,
                 0,
             ],
         );
@@ -7127,11 +7404,13 @@ pub(crate) mod tests {
                         post_mortem.reason,
                         AbortReason::HvpatchAliasInstall {
                             site: Site::InventoryCommitMissing,
+                            prot_none: true,
+                            shared: true,
                             ..
                         }
                     )
             ),
-            "expected InventoryCommitMissing refusal, got {err:?}"
+            "expected InventoryCommitMissing refusal with prot_none=true & shared=true, got {err:?}"
         );
 
         // 2. Guest-lane: backend-applied commit (None, true) succeeds; unapplied
