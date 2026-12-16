@@ -1465,6 +1465,106 @@ impl<T: Copy> ExecPredecessorReceipt<T> {
     }
 }
 
+/// Carrier-owned queue separating adopted exec predecessors (awaiting op-12
+/// settlement or retiring-successor teardown) from release-permitted
+/// predecessors (exec settled; physical reclamation runs now and retries on
+/// subsequent drains if a transfer pin or occupied slot temporarily answers
+/// `NotNow`, #4170 P0-2). Mirrors x86 CPL0's `ExecPredecessorCustody`.
+#[derive(Debug)]
+pub struct ExecPredecessorCustody<T> {
+    adopted: Vec<ExecPredecessorReceipt<T>>,
+    release_permitted: Vec<ExecPredecessorReceipt<T>>,
+}
+
+impl<T> Default for ExecPredecessorCustody<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ExecPredecessorCustody<T> {
+    pub const fn new() -> Self {
+        Self {
+            adopted: Vec::new(),
+            release_permitted: Vec::new(),
+        }
+    }
+
+    /// Record one adopted exec predecessor awaiting op-12 settlement.
+    pub fn adopt(&mut self, receipt: ExecPredecessorReceipt<T>) {
+        self.adopted.push(receipt);
+    }
+
+    /// Whether an adopted receipt exists for `(predecessor, successor)` without
+    /// consuming it.
+    pub fn has_adopted(&self, predecessor: ReservationMm, successor: ReservationMm) -> bool
+    where
+        T: Copy,
+    {
+        self.adopted
+            .iter()
+            .any(|r| r.predecessor() == predecessor && r.successor() == successor)
+    }
+
+    /// Transition the exact `(predecessor, successor)` adopted receipt into
+    /// release-permitted custody (called ONLY after `NativeExecOwner::settle`
+    /// has committed the exec settlement). Returns the receipt for an immediate
+    /// release attempt; if that attempt answers `NotNow`, the caller parks it
+    /// in [`Self::defer_permitted`] for the next drain.
+    pub fn permit_release(
+        &mut self,
+        predecessor: ReservationMm,
+        successor: ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<T>>
+    where
+        T: Copy,
+    {
+        let idx = self
+            .adopted
+            .iter()
+            .position(|r| r.predecessor() == predecessor && r.successor() == successor)?;
+        Some(self.adopted.swap_remove(idx))
+    }
+
+    /// Transition any still-adopted predecessor for a retiring `successor`
+    /// into release-permitted custody (for op-5 child retire after an aborted
+    /// exec adoption before op 12).
+    pub fn permit_by_successor(
+        &mut self,
+        successor: ReservationMm,
+    ) -> Option<ExecPredecessorReceipt<T>>
+    where
+        T: Copy,
+    {
+        let idx = self
+            .adopted
+            .iter()
+            .position(|r| r.successor() == successor)?;
+        Some(self.adopted.swap_remove(idx))
+    }
+
+    /// Park a permitted receipt whose physical release temporarily answered
+    /// `NotNow` (`SpaceStillPublished`, `SlotStillOccupied`, or
+    /// `ReleaseWait::NextDrain`) so the next drain retries it.
+    pub fn defer_permitted(&mut self, receipt: ExecPredecessorReceipt<T>) {
+        self.release_permitted.push(receipt);
+    }
+
+    /// Take all currently release-permitted receipts for a drain pass without
+    /// holding this mutex across `ForkStock` operations.
+    pub fn take_permitted(&mut self) -> Vec<ExecPredecessorReceipt<T>> {
+        core::mem::take(&mut self.release_permitted)
+    }
+
+    pub fn adopted_len(&self) -> usize {
+        self.adopted.len()
+    }
+
+    pub fn release_permitted_len(&self) -> usize {
+        self.release_permitted.len()
+    }
+}
+
 /// Monotonic counters for diagnostics and the counted-`EAGAIN` contract.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ForkStockCounters {

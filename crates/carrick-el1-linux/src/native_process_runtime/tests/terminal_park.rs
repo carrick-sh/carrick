@@ -3795,3 +3795,439 @@ fn host_retired_member_fold_leaves_no_marker_aarch64() {
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
     >(arm_syscall_words);
 }
+
+/// #4170 P0-1 EL1 witness (both ISAs): when a non-root process exits while a
+/// contending `SpaceEditor` holds its retiring MM, `exit_with_status` closes
+/// the space gate, parks the exit owner on `SpaceWaitCause::Editor` in
+/// `zone.object_wait` (releasing its execution slot; never host polling), stays
+/// unselectable while the editor is held, and once the editor drops, wakes,
+/// validates its `OperationToken`, reruns `exit_with_status`, and calls
+/// `retire_mm` cleanly.
+#[cfg(test)]
+fn exit_quiesces_held_space_editor_via_object_wait<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let mm_raw = fixture.address.mm.raw().get();
+    let root_raw = fixture.address.root.address().raw();
+    // Mark this process non-root so exit owns MM retirement.
+    let elsewhere = carrick_sched_core::process::TaskKey {
+        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+            core::num::NonZeroI32::new(999).unwrap(),
+        ),
+        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(999).unwrap(),
+    };
+    fixture.runtime.graph.lock().root_key = elsewhere;
+    // Publish the child space entry and admit notifications for SpaceWaitCause::Editor.
+    let space_index = fixture.zone.spaces.find(mm_raw).unwrap_or_else(|| {
+        let idx = fixture
+            .zone
+            .spaces
+            .publish_closed(mm_raw, root_raw, root_raw)
+            .expect("publish child space");
+        fixture.zone.spaces.open(idx);
+        idx
+    });
+    let space_entry = fixture
+        .zone
+        .space_entry(core::num::NonZeroU64::new(mm_raw).unwrap())
+        .expect("space entry present");
+    let _ = space_entry.admit_notifications(
+        core::num::NonZeroU64::MIN,
+        &carrick_sched_core::BoundedSpin(0),
+        &|effects| {
+            let _ = effects.defer_handbacks();
+        },
+    );
+    // Hold a real contending SpaceEditor whose drop delivers wakes to the zone.
+    let deliver =
+        |zone: &carrick_sched_core::ZoneTables<C>,
+         _: carrick_sched_core::Waker,
+         effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>| {
+            crate::sched::object_wait::deliver_completion(zone, fixture.slot, effects);
+        };
+    let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone: fixture.zone,
+            waker: carrick_sched_core::Waker::El1 { slot: fixture.slot },
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &deliver,
+            ),
+        },
+    );
+    let held_editor = access
+        .try_begin_edit(
+            space_index,
+            mm_raw,
+            carrick_sched_core::EditorHolder::from_slot(carrick_guest_arch::SlotId::new(1)),
+        )
+        .expect("acquire contending SpaceEditor");
+
+    let _ = super::take_vfork_venue();
+    let saved = make_words(fixture.address);
+    let mut service = fixture.service();
+    {
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            owner.exit_group(0),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(owner.take_run_failure().is_none());
+        assert!(
+            owner.take_handoff_receipt().is_some(),
+            "parking on SpaceWaitCause::Editor must release execution capacity with a handoff receipt"
+        );
+    }
+    assert!(
+        fixture.zone.slot(fixture.slot).current().is_none(),
+        "exiting owner must release its CPU slot while parked on SpaceWaitCause::Editor"
+    );
+    assert!(
+        fixture
+            .zone
+            .spaces
+            .closed_grant(space_index, mm_raw)
+            .is_some(),
+        "quiesce_exit_mm_editor must close the space gate before parking"
+    );
+    assert!(
+        super::take_vfork_venue().retires.is_empty(),
+        "retire_mm must not run while SpaceEditor is still held"
+    );
+    assert!(
+        fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .is_none(),
+        "parked exit owner must stay unselectable while SpaceEditor is held"
+    );
+
+    // Dropping SpaceEditor publishes SpaceWaitCause::Editor and wakes the exit owner.
+    drop(held_editor);
+    let woken = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .expect("SpaceEditor::drop must wake the parked exit owner");
+    assert_eq!(woken, fixture.record.id);
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let resumed_words = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    {
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &resumed_words,
+                &mut service,
+            )
+            .unwrap();
+        let outcome = owner
+            .resume_pending_lifecycle()
+            .expect("woken exit owner must resume pending exit");
+        assert!(matches!(outcome, LifecycleOutcome::Transferred { .. }));
+        assert!(owner.take_run_failure().is_none());
+    }
+    assert_eq!(
+        super::take_vfork_venue().retires,
+        [mm_raw],
+        "woken exit owner must retire its MM cleanly once SpaceEditor dropped"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn exit_quiesces_held_space_editor_via_object_wait_x86() {
+    exit_quiesces_held_space_editor_via_object_wait::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn exit_quiesces_held_space_editor_via_object_wait_aarch64() {
+    exit_quiesces_held_space_editor_via_object_wait::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
+}
+
+/// #4170 P0-1 negative witness (both ISAs): if the `OperationToken` on a woken
+/// `editor_wait` exit record is stripped or has a mismatched generation,
+/// `resume_pending_lifecycle` refuses it as `Stale` and never retires the MM.
+#[cfg(test)]
+fn exit_resume_refuses_mismatched_editor_wait_token<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+    foreign: bool,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let mm_raw = fixture.address.mm.raw().get();
+    let root_raw = fixture.address.root.address().raw();
+    let elsewhere = carrick_sched_core::process::TaskKey {
+        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+            core::num::NonZeroI32::new(999).unwrap(),
+        ),
+        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(999).unwrap(),
+    };
+    fixture.runtime.graph.lock().root_key = elsewhere;
+    let space_index = fixture.zone.spaces.find(mm_raw).unwrap_or_else(|| {
+        let idx = fixture
+            .zone
+            .spaces
+            .publish_closed(mm_raw, root_raw, root_raw)
+            .expect("publish child space");
+        fixture.zone.spaces.open(idx);
+        idx
+    });
+    let space_entry = fixture
+        .zone
+        .space_entry(core::num::NonZeroU64::new(mm_raw).unwrap())
+        .expect("space entry present");
+    let _ = space_entry.admit_notifications(
+        core::num::NonZeroU64::MIN,
+        &carrick_sched_core::BoundedSpin(0),
+        &|effects| {
+            let _ = effects.defer_handbacks();
+        },
+    );
+    let deliver =
+        |zone: &carrick_sched_core::ZoneTables<C>,
+         _: carrick_sched_core::Waker,
+         effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<'_, C>| {
+            crate::sched::object_wait::deliver_completion(zone, fixture.slot, effects);
+        };
+    let held_editor = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone: fixture.zone,
+            waker: carrick_sched_core::Waker::El1 { slot: fixture.slot },
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &deliver,
+            ),
+        },
+    )
+    .try_begin_edit(
+        space_index,
+        mm_raw,
+        carrick_sched_core::EditorHolder::from_slot(carrick_guest_arch::SlotId::new(1)),
+    )
+    .expect("acquire contending SpaceEditor");
+
+    let _ = super::take_vfork_venue();
+    let saved = make_words(fixture.address);
+    let mut service = fixture.service();
+    {
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            owner.exit_group(0),
+            LifecycleOutcome::Transferred { .. }
+        ));
+    }
+    drop(held_editor);
+    let woken = fixture
+        .zone
+        .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+        .expect("SpaceEditor::drop wakes exit owner");
+    assert_eq!(woken, fixture.record.id);
+    let identity = fixture.zone.record(fixture.record.id).identity();
+    let token = carrick_core::wait::take_object_operation(fixture.zone, fixture.slot, identity)
+        .unwrap()
+        .expect("parked exit retained its editor_wait token");
+    if foreign {
+        let planted = carrick_sched_core::object_wait::OperationToken::new(
+            token.index(),
+            token.generation().wrapping_add(1).max(1),
+        )
+        .unwrap();
+        carrick_core::wait::restore_object_operation(fixture.zone, fixture.slot, identity, planted)
+            .unwrap();
+    }
+    // SAFETY: `switch_in` handed this selected record exclusively to this lane.
+    let resumed_words = unsafe { fixture.runtime.record_binding(fixture.record) }
+        .unwrap()
+        .words;
+    let mut owner = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &resumed_words,
+            &mut service,
+        )
+        .unwrap();
+    let _ = owner.resume_pending_lifecycle();
+    assert!(
+        owner.take_run_failure().is_some(),
+        "missing or foreign editor_wait token must fail with Stale"
+    );
+    assert!(
+        super::take_vfork_venue().retires.is_empty(),
+        "refused resume must not retire the MM"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn exit_resume_refuses_mismatched_editor_wait_token_x86() {
+    for foreign in [false, true] {
+        exit_resume_refuses_mismatched_editor_wait_token::<
+            super::ParkedContextWords,
+            carrick_mmu_core::x86::owner_mmu::X86Mmu,
+        >(words, foreign);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn exit_resume_refuses_mismatched_editor_wait_token_aarch64() {
+    for foreign in [false, true] {
+        exit_resume_refuses_mismatched_editor_wait_token::<
+            carrick_sched_core::Aarch64ParkedContext,
+            carrick_mmu_core::owner_mmu::Aarch64Mmu,
+        >(arm_syscall_words, foreign);
+    }
+}
+
+/// #4170 P0-1 vfork guard witness (both ISAs): when a non-root process exits
+/// while a live vfork borrower still shares its MM, `quiesce_exit_mm_editor`
+/// must NOT close the shared space gate and must NOT retire the MM.
+#[cfg(test)]
+fn exit_with_active_vfork_loan_does_not_close_shared_space<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let mm_raw = fixture.address.mm.raw().get();
+    let root_raw = fixture.address.root.address().raw();
+    let mm_key = carrick_el1_abi::ReservationMm::new(mm_raw).unwrap();
+    let owner_key = fixture.runtime.graph.lock().root_key;
+    let elsewhere = carrick_sched_core::process::TaskKey {
+        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+            core::num::NonZeroI32::new(998).unwrap(),
+        ),
+        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(998).unwrap(),
+    };
+    let borrower_key = carrick_sched_core::process::TaskKey {
+        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+            core::num::NonZeroI32::new(999).unwrap(),
+        ),
+        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(999).unwrap(),
+    };
+    {
+        let mut graph = fixture.runtime.graph.lock();
+        graph.root_key = elsewhere;
+        graph
+            .vfork_loans
+            .lend_on(owner_key, mm_key, borrower_key)
+            .expect("lend MM to vfork borrower");
+    }
+    let space_index = fixture.zone.spaces.find(mm_raw).unwrap_or_else(|| {
+        let idx = fixture
+            .zone
+            .spaces
+            .publish_closed(mm_raw, root_raw, root_raw)
+            .expect("publish shared space");
+        fixture.zone.spaces.open(idx);
+        idx
+    });
+    let _ = super::take_vfork_venue();
+    let saved = make_words(fixture.address);
+    let mut service = fixture.service();
+    let mut owner = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot: fixture.slot,
+            },
+            fixture.task,
+            fixture.address,
+            &saved,
+            &mut service,
+        )
+        .unwrap();
+    assert!(matches!(
+        owner.exit_group(0),
+        LifecycleOutcome::Transferred { .. }
+    ));
+    assert!(owner.take_run_failure().is_none());
+    assert!(
+        fixture
+            .zone
+            .spaces
+            .closed_grant(space_index, mm_raw)
+            .is_none(),
+        "exiting a vfork lender while a borrower holds the MM must not close the shared space gate"
+    );
+    assert!(
+        super::take_vfork_venue().retires.is_empty(),
+        "exiting a vfork lender while a borrower holds the MM must orphan, never retire, the MM"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn exit_with_active_vfork_loan_does_not_close_shared_space_x86() {
+    exit_with_active_vfork_loan_does_not_close_shared_space::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn exit_with_active_vfork_loan_does_not_close_shared_space_aarch64() {
+    exit_with_active_vfork_loan_does_not_close_shared_space::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
+}

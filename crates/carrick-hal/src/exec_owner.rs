@@ -895,50 +895,6 @@ impl<D, P, A> ExecPreparations<D, P, A> {
             .collect()
     }
 
-    /// Validate the ring's settlement of `predecessor` → `successor` WITHOUT
-    /// consuming the settling entry or incrementing `settled` (#4145 P0-7).
-    ///
-    /// Call this BEFORE a deferrable predecessor release (such as
-    /// `ForkStock::settle_exec_predecessor`, which returns `ReleaseNotNow` while
-    /// a transfer pin is held). A missing entry returns `Err(Unknown)`, a peer
-    /// root exec returns `Ok(NotHere)`, and incomplete effects consume the
-    /// settling entry and return `Err(ShortEffects)` (the ring kills the
-    /// process). Complete effects leave the settling entry intact so a later
-    /// retry after `ReleaseNotNow` can still obtain and complete it once
-    /// through [`Self::settle`].
-    pub fn validate_settle(
-        &mut self,
-        predecessor: ReservationMm,
-        successor: ReservationMm,
-        effects: ExecCommitEffects,
-        lane: ExecSettleLane,
-    ) -> Result<ExecSettlement, ExecSettleRefusal> {
-        let index = self
-            .settling
-            .iter()
-            .position(|exec| exec.predecessor == predecessor && exec.successor == successor)
-            .ok_or(ExecSettleRefusal::Unknown)?;
-        let exec = self.settling[index];
-        if exec.origin == ServiceOrigin::Initial && lane == ExecSettleLane::Peer {
-            self.census.handed_back += 1;
-            return Ok(ExecSettlement::NotHere);
-        }
-        if !effects.is_complete() {
-            self.settling.swap_remove(index);
-            self.census.short_effects += 1;
-            return Err(ExecSettleRefusal::ShortEffects(effects));
-        }
-        let settled = SettledExec {
-            receipt: exec.receipt,
-            predecessor,
-            successor,
-        };
-        Ok(match exec.origin {
-            ServiceOrigin::Initial => ExecSettlement::Root(RootExecSettlement { settled }),
-            ServiceOrigin::Descendant => ExecSettlement::Child(settled),
-        })
-    }
-
     /// Route the ring's settlement of `predecessor` → `successor`, served on
     /// `lane` with the ring's commit `effects`. A root exec on a lane without
     /// the root's custody is handed back before anything changes. Otherwise

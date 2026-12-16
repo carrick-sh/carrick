@@ -170,14 +170,47 @@ pub fn retain_custody_rows<F: crate::fork::ForkCustody>(
     Ok(retained)
 }
 
+/// Lifetime-bound resolved EL1 frame-grant residency table whose bootstrap
+/// pointers cannot outlive the [`RetainedAbiRegion<'a>`] that backs them
+/// (#4170 P0-5).
+///
+/// An escaping `RetainedCustodyResidency` cannot outlive its `RetainedAbiRegion<'a>`:
+/// ```compile_fail
+/// use carrick_aarch64::fork_crossing::{RetainedCustodyResidency, resolve_custody_residency};
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_core_abi::MetadataExtentResolver;
+///
+/// fn escape<'a, R: MetadataExtentResolver>(
+///     region: RetainedAbiRegion<'a>,
+///     resolver: &R,
+/// ) -> Option<RetainedCustodyResidency<'static, R::Pin>> {
+///     resolve_custody_residency(region, resolver)
+/// }
+/// ```
+pub struct RetainedCustodyResidency<'a, P: carrick_core_abi::PinnedMetadataExtent> {
+    resolved: Box<carrick_el1_abi::ResolvedResidencyTable<P>>,
+    _region: core::marker::PhantomData<RetainedAbiRegion<'a>>,
+}
+
+impl<P: carrick_core_abi::PinnedMetadataExtent> RetainedCustodyResidency<'_, P> {
+    /// Borrow the resolved residency table bound to this retained region.
+    pub fn view(
+        &self,
+    ) -> Option<carrick_el1_abi::FrameGrantResidencyTable<carrick_core_abi::ResidencyRows<'_>>>
+    {
+        self.resolved.view()
+    }
+}
+
 /// Resolve the retained EL1 frame-grant residency table in `region`, pinning
-/// any dynamic metadata extents through `resolver`. Every AArch64 carrier
-/// (HVF, soft) resolves its residency table here before releasing a retired
-/// child MM or exec predecessor.
-pub fn resolve_custody_residency<R: carrick_core_abi::MetadataExtentResolver>(
-    region: RetainedAbiRegion<'_>,
+/// any dynamic metadata extents through `resolver` and binding the returned
+/// [`RetainedCustodyResidency<'a, _>`] to `region`'s lifetime `'a` (#4170 P0-5).
+/// Every AArch64 carrier (HVF, soft) resolves its residency table here before
+/// releasing a retired child MM or exec predecessor.
+pub fn resolve_custody_residency<'a, R: carrick_core_abi::MetadataExtentResolver>(
+    region: RetainedAbiRegion<'a>,
     resolver: &R,
-) -> Option<Box<carrick_el1_abi::ResolvedResidencyTable<R::Pin>>> {
+) -> Option<RetainedCustodyResidency<'a, R::Pin>> {
     let pointer = region.record_ptr::<carrick_el1_abi::FrameGrantResidencyTable>(
         carrick_el1_abi::EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize,
     )?;
@@ -186,7 +219,8 @@ pub fn resolve_custody_residency<R: carrick_core_abi::MetadataExtentResolver>(
     let bootstrap_host = core::ptr::NonNull::new(bootstrap_host)?;
     let mut resolved = Box::new(carrick_el1_abi::ResolvedResidencyTable::new());
     // SAFETY: `pointer` and `bootstrap_host` belong to the retained EL1
-    // region for `'region`, and `resolver` pins any dynamic extents for the
+    // region for `'a`, `RetainedCustodyResidency<'a, R::Pin>` binds its
+    // lifetime to `'a`, and `resolver` pins any dynamic extents for the
     // carrier's live generation.
     unsafe {
         resolved
@@ -201,7 +235,10 @@ pub fn resolve_custody_residency<R: carrick_core_abi::MetadataExtentResolver>(
             )
             .ok()?;
     }
-    Some(resolved)
+    Some(RetainedCustodyResidency {
+        resolved,
+        _region: core::marker::PhantomData,
+    })
 }
 
 /// Reclaim quarantined children from `stock` on AArch64: once a quarantined
@@ -1954,11 +1991,33 @@ pub fn serve_wait_channel_wake(
 }
 
 /// Typed outcome of op 5 (`GRANT_OP_CHILD_RETIRE`).
+/// Outcome of op 5 (`GRANT_OP_CHILD_RETIRE`) on any AArch64 carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildRetireOutcome {
+    /// Crossing completed (wire reply is `SUCCESS`, `DENIED`, or `INVALID`).
     Served([u64; 4]),
+    /// Contention: an admitted EL1 editor still holds the retiring MM; nothing
+    /// was quarantined or released, and the wire record remains pending
+    /// (#4170 P0-1). Never polled in the host wrapper and never collapsed to
+    /// `DENIED`.
     EditorBusy(carrick_el1_abi::PortalOwnerWait),
-    PredecessorBusy(ExecPredecessorWait),
+}
+
+impl ChildRetireOutcome {
+    /// Encode the crossing reply registers (`X0..X3`) for HVC #6.
+    /// `EditorBusy` carries `METADATA_GRANT_ERR_BUSY` plus the holder's
+    /// observed `(cause, revision)` — never `METADATA_GRANT_ERR_DENIED`.
+    pub const fn wire_reply(self) -> [u64; 4] {
+        match self {
+            Self::Served(reply) => reply,
+            Self::EditorBusy(wait) => [
+                carrick_el1_abi::METADATA_GRANT_ERR_BUSY,
+                wait.cause().encode(),
+                wait.revision(),
+                0,
+            ],
+        }
+    }
 }
 
 /// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on any AArch64 carrier (HVF, soft):
@@ -1972,13 +2031,13 @@ pub enum ChildRetireOutcome {
 /// 2. Acquires editor exclusion through [`with_arm_mm_excluded_contending`]
 ///    with the real pending-loan state (`loan_pending`): contention (`Busy`)
 ///    keeps the wire record pending and returns [`ChildRetireOutcome::EditorBusy`]
-///    with the holder's release ticket instead of converting contention to
-///    fatal `DENIED` (#4145 P0-5).
-/// 3. Under exclusion, settles COW completions and owed returns first, runs
-///    fallible predecessor cleanup (`settle_predecessor`), and ONLY once every
-///    fallible step succeeded releases unused pool grants
-///    (`release_pool_and_abandon_settling`) and commits
-///    `AuthenticatedChildRetire` + terminal zone acceptance (#4145 P0-5).
+///    (`METADATA_GRANT_ERR_BUSY`) with the holder's release ticket instead of
+///    polling or converting contention to `DENIED` (#4170 P0-1).
+/// 3. Under exclusion, settles COW completions and owed returns first, drains
+///    any owed exec predecessor through `settle_predecessor` (deferring
+///    `NotNow` receipts into `release_permitted` for the next drain rather
+///    than denying retirement), releases unused COW pool grants and abandons
+///    settling, and commits `AuthenticatedChildRetire` + terminal acceptance.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child_retire(
     crossing: &mut StoppedAbiCrossing<'_>,
@@ -2080,7 +2139,6 @@ pub fn serve_child_retire(
     };
     enum PredecessorVerdict {
         Ready,
-        NotNow(ExecPredecessorWait),
         Refused,
     }
     let handle = auth.owner();
@@ -2100,14 +2158,16 @@ pub fn serve_child_retire(
         },
         |excluded| {
             // Only release unused COW pool grants and abandon settling AFTER
-            // COW settlement, owed-return settlement, and predecessor cleanup
-            // have all succeeded (#4145 P0-5).
+            // COW settlement, owed-return settlement, and predecessor drain
+            // have run (#4145 P0-5, #4170 P0-1). A `NotNow` predecessor stays
+            // parked in `ExecPredecessorCustody::release_permitted` for the
+            // next drain (op 10 reclaim / op 3 loan / teardown), never turning
+            // transient pin/slot contention into guest denial.
             match settle_predecessor(region, zone, &auth) {
-                ExecPredecessorRelease::Released => {
+                ExecPredecessorRelease::Released | ExecPredecessorRelease::NotNow(_) => {
                     release_pool_and_abandon_settling(region, &auth, excluded);
                     Ok(PredecessorVerdict::Ready)
                 }
-                ExecPredecessorRelease::NotNow(wait) => Ok(PredecessorVerdict::NotNow(wait)),
                 ExecPredecessorRelease::Refused => Ok(PredecessorVerdict::Refused),
             }
         },
@@ -2115,13 +2175,9 @@ pub fn serve_child_retire(
     match excluded_outcome {
         ArmExcludedOutcome::Wait(wait) => {
             // Contention is "not now": keep the wire record pending and stock
-            // untouched so the caller can wait and retry.
+            // untouched so the caller can wait on the holder's release and rerun.
             auth.defer();
             return Ok(ChildRetireOutcome::EditorBusy(wait));
-        }
-        ArmExcludedOutcome::Served(PredecessorVerdict::NotNow(wait)) => {
-            auth.defer();
-            return Ok(ChildRetireOutcome::PredecessorBusy(wait));
         }
         ArmExcludedOutcome::Served(PredecessorVerdict::Refused) => {
             auth.refuse_stale();
@@ -2479,24 +2535,8 @@ pub fn arm_cancel_exec_preparation<P>(
     owner.cancel(receipt).ok().map(|(data, _, _)| data)
 }
 
-/// Validate a native-exec settlement on a root-custody ARM lane WITHOUT
-/// consuming the settling entry or incrementing `settled` (#4145 P0-7).
-pub fn arm_validate_exec_settlement<P>(
-    owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
-    predecessor: carrick_el1_abi::ReservationMm,
-    successor: carrick_el1_abi::ReservationMm,
-    effects: carrick_el1_abi::ExecCommitEffects,
-) -> Option<carrick_hal::exec_owner::SettledExec> {
-    use carrick_hal::exec_owner::{ExecSettleLane, ExecSettlement};
-    match owner.validate_settle(predecessor, successor, effects, ExecSettleLane::RootCustody) {
-        Ok(ExecSettlement::Child(settled)) => Some(settled),
-        Ok(ExecSettlement::Root(root)) => Some(root.consume()),
-        Ok(ExecSettlement::NotHere) | Err(_) => None,
-    }
-}
-
 /// Consume a native-exec settlement through the exec owner on a root-custody
-/// ARM lane (HVF or soft A64) after predecessor release has succeeded.
+/// ARM lane (HVF or soft A64) once authenticated.
 pub fn arm_route_exec_settlement<P>(
     owner: &mut carrick_hal::exec_owner::ExecPreparations<P>,
     predecessor: carrick_el1_abi::ReservationMm,
@@ -2701,18 +2741,18 @@ where
         .closed_grant(index, successor.successor_mm.raw())
         .is_none_or(|grant| grant.ttbr0 != expected_ttbr || grant.ttbr1 != expected_ttbr)
     {
-        let _ = zone.spaces.unbind_initial_root(initial_binding);
+        let _ = initial_binding.unbind();
         request.refuse();
         return Ok(refused);
     }
     let Some((prepared, consumed_successor)) = take_preparation(receipt, manifest, execution)
     else {
-        let _ = zone.spaces.unbind_initial_root(initial_binding);
+        let _ = initial_binding.unbind();
         request.refuse();
         return Ok(refused);
     };
     if consumed_successor != successor {
-        let _ = zone.spaces.unbind_initial_root(initial_binding);
+        let _ = initial_binding.unbind();
         abort_adopted(receipt);
         release_unadopted(prepared);
         request.refuse();
@@ -2740,7 +2780,7 @@ where
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
         Err(physical) => {
-            let _ = zone.spaces.unbind_initial_root(initial_binding);
+            let _ = initial_binding.unbind();
             abort_adopted(receipt);
             release_refused_physical(*physical, asid);
             request.refuse();
@@ -2750,8 +2790,10 @@ where
 }
 
 /// Why a native-exec predecessor cannot be released right now ("not now",
-/// never fatal; the caller keeps its settling entry intact and retries after
-/// the blocking publication, slot occupancy, or release wait clears, #4145 P0-7).
+/// never fatal; the permitted receipt stays in
+/// [`carrick_hal::fork_stock::ExecPredecessorCustody`] and retries on the next
+/// drain after the blocking publication, slot occupancy, or release wait
+/// clears, #4145 P0-7, #4170 P0-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecPredecessorWait {
     /// Predecessor space is still published in `ZoneTables::spaces`.
@@ -2774,8 +2816,17 @@ pub enum ExecPredecessorRelease {
 /// Typed outcome of op 12 (`GRANT_OP_EXEC_SETTLE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecSettleOutcome {
+    /// Exec settlement committed and the predecessor's physical resources were
+    /// reclaimed immediately (`X0 = SUCCESS, X1 = 0`).
     Settled,
-    NotNow(ExecPredecessorWait),
+    /// Exec settlement committed cleanly, and the predecessor receipt remains
+    /// queued in `release_permitted` for the next drain because a transient
+    /// publication, occupied slot, or transfer pin answered `NotNow`
+    /// (`X0 = SUCCESS, X1 = 1` — distinct from `Settled` and never `Denied`,
+    /// mirroring x86 CPL0's `ExecPredecessorCustody`, #4170 P0-2).
+    Deferred(ExecPredecessorWait),
+    /// Unauthenticated crossing, unknown exec, or short commit effects
+    /// (`X0 = DENIED`).
     Denied,
 }
 
@@ -2783,7 +2834,8 @@ impl ExecSettleOutcome {
     pub const fn wire_reply(self) -> [u64; 4] {
         match self {
             Self::Settled => [carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0],
-            Self::NotNow(_) | Self::Denied => [carrick_el1_abi::METADATA_GRANT_ERR_DENIED, 0, 0, 0],
+            Self::Deferred(_) => [carrick_el1_abi::METADATA_GRANT_SUCCESS, 1, 0, 0],
+            Self::Denied => [carrick_el1_abi::METADATA_GRANT_ERR_DENIED, 0, 0, 0],
         }
     }
 }
@@ -2907,13 +2959,16 @@ where
 
 /// Serve op 12 (`GRANT_OP_EXEC_SETTLE`) on any AArch64 carrier (HVF, soft).
 ///
-/// Validates the stopped successor execution and commit effects WITHOUT
-/// consuming the settling entry first (`validate_settlement`), attempts
-/// predecessor release (`settle_predecessor`), and consumes the settling entry
-/// (`complete_settlement`) ONLY after release succeeds. A deferrable
-/// [`ExecPredecessorRelease::NotNow`] leaves the settling entry, census, and
-/// predecessor receipt intact so a retry after the blocking pin/slot clears
-/// succeeds exactly once (#4145 P0-7).
+/// Mirrors x86 CPL0's `ExecPredecessorCustody` (`cpl0_exec.rs:2068-2244`):
+/// authenticates the stopped successor execution, commits `NativeExecOwner::settle`
+/// ONCE (`complete_settlement`), transitions the adopted predecessor receipt
+/// into release-permitted custody (`permit_predecessor`), and attempts
+/// physical release (`settle_predecessor`). If a transient transfer pin,
+/// occupied slot, or still-published space answers `NotNow(wait)`, the receipt
+/// is parked via `defer_predecessor` in `release_permitted` and op 12 answers
+/// [`ExecSettleOutcome::Deferred`] (`X0 = SUCCESS, X1 = 1` — never `DENIED`)
+/// so subsequent drains retry physical release until it succeeds once
+/// (#4170 P0-2).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_exec_settle(
     region: RetainedAbiRegion<'_>,
@@ -2923,26 +2978,28 @@ pub fn serve_exec_settle(
     claimed_cpu: u64,
     effects_raw: u64,
     ttbr0: u64,
-    find_predecessor: impl FnOnce(
+    has_adopted_predecessor: impl FnOnce(
         carrick_el1_abi::ReservationMm,
         carrick_el1_abi::ReservationMm,
-    ) -> Option<
-        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-    >,
-    validate_settlement: impl FnOnce(
-        carrick_el1_abi::ReservationMm,
-        carrick_el1_abi::ReservationMm,
-        carrick_el1_abi::ExecCommitEffects,
-    ) -> Option<carrick_hal::exec_owner::SettledExec>,
+    ) -> bool,
     complete_settlement: impl FnOnce(
         carrick_el1_abi::ReservationMm,
         carrick_el1_abi::ReservationMm,
         carrick_el1_abi::ExecCommitEffects,
     ) -> Option<carrick_hal::exec_owner::SettledExec>,
+    permit_predecessor: impl FnOnce(
+        carrick_el1_abi::ReservationMm,
+        carrick_el1_abi::ReservationMm,
+    ) -> Option<
+        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+    >,
     settle_predecessor: impl FnOnce(
         &carrick_el1_abi::ZoneTables,
         carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
     ) -> ExecPredecessorRelease,
+    defer_predecessor: impl FnOnce(
+        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+    ),
     settle_borrowed: impl FnOnce(
         &carrick_el1_abi::ZoneTables,
         GrantExecution,
@@ -2981,7 +3038,7 @@ pub fn serve_exec_settle(
     };
     let mut complete_once = Some(complete_settlement);
     let mut call_complete = |p, s, e| complete_once.take().and_then(|f| f(p, s, e));
-    let Some(receipt) = find_predecessor(predecessor, successor) else {
+    if !has_adopted_predecessor(predecessor, successor) {
         return Ok(
             if settle_borrowed(
                 zone,
@@ -2996,20 +3053,49 @@ pub fn serve_exec_settle(
                 ExecSettleOutcome::Denied
             },
         );
-    };
-    if validate_settlement(predecessor, successor, effects).is_none() {
+    }
+    if call_complete(predecessor, successor, effects).is_none() {
         return Ok(ExecSettleOutcome::Denied);
     }
+    let Some(receipt) = permit_predecessor(predecessor, successor) else {
+        return Ok(ExecSettleOutcome::Denied);
+    };
     match settle_predecessor(zone, receipt) {
-        ExecPredecessorRelease::Released => {
-            if call_complete(predecessor, successor, effects).is_none() {
-                return Ok(ExecSettleOutcome::Denied);
-            }
-            Ok(ExecSettleOutcome::Settled)
+        ExecPredecessorRelease::Released => Ok(ExecSettleOutcome::Settled),
+        ExecPredecessorRelease::NotNow(wait) => {
+            defer_predecessor(receipt);
+            Ok(ExecSettleOutcome::Deferred(wait))
         }
-        ExecPredecessorRelease::NotNow(wait) => Ok(ExecSettleOutcome::NotNow(wait)),
-        ExecPredecessorRelease::Refused => Ok(ExecSettleOutcome::Denied),
+        ExecPredecessorRelease::Refused => {
+            defer_predecessor(receipt);
+            Ok(ExecSettleOutcome::Denied)
+        }
     }
+}
+
+/// Drain every release-permitted exec predecessor receipt from `permitted`,
+/// re-parking any receipt whose physical release still answers `NotNow`
+/// through `defer` so subsequent drains retry until released once (#4170 P0-2).
+/// Returns `(released, deferred)`.
+pub fn drain_arm_exec_predecessors<T: Copy>(
+    permitted: Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<T>>,
+    mut attempt: impl FnMut(
+        carrick_hal::fork_stock::ExecPredecessorReceipt<T>,
+    ) -> ExecPredecessorRelease,
+    mut defer: impl FnMut(carrick_hal::fork_stock::ExecPredecessorReceipt<T>),
+) -> (usize, usize) {
+    let mut released = 0usize;
+    let mut deferred = 0usize;
+    for receipt in permitted {
+        match attempt(receipt) {
+            ExecPredecessorRelease::Released => released += 1,
+            ExecPredecessorRelease::NotNow(_) | ExecPredecessorRelease::Refused => {
+                defer(receipt);
+                deferred += 1;
+            }
+        }
+    }
+    (released, deferred)
 }
 
 #[cfg(test)]

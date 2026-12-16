@@ -3879,7 +3879,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
 
     /// Whether a host requester holds this lane's exact running record: its
     /// OnCpuRequested claim on this slot refuses every new park.
-    fn host_requested_current(&self) -> bool {
+    pub(super) fn host_requested_current(&self) -> bool {
         carrick_core::entry::host_requested_running(self.binding, self.source, self.record.id)
     }
 

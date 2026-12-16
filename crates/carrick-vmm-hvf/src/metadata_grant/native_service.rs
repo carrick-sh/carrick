@@ -546,10 +546,6 @@ impl NativeService {
             >,
         ),
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        use carrick_mmu_core::aarch64::descriptor_txn::{
-            DescriptorOp, DescriptorTxn, DescriptorTxnId, MAX_TABLE_GRANTS, PageSpan,
-        };
-        use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
         let Some(NativeServiceReply::Fault(reply)) = self.reply else {
             return self.refuse();
         };
@@ -617,194 +613,68 @@ impl NativeService {
         {
             return self.refuse();
         }
-        let physical = stock
-            .owner
-            .child_physical_mut(handle.mm(), root)
-            .ok_or_else(|| stale())?;
         let publication_len = bytes
             .as_ref()
             .map_or(window.range.len(), |bytes| bytes.len() as u64);
         if window.fault_page >= window.range.start() + publication_len {
             return self.finish(None, false, true);
         }
-        let owner = carrick_hal::GuestFrameOwner {
-            native_mm: carrick_guest_arch::MmGeneration::new(
-                core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
-            ),
-            root_generation: carrick_guest_arch::ContextGeneration::new(handle.incarnation()),
-        };
-        let (grants, rollback) =
-            carrick_hal::physical_grants::NativePreparedSupplyCustody::prepared_supply(
-                physical, owner,
-            );
-        if grants.owner() != owner || grants.failed() || rollback.failed() {
-            return Err(stale());
-        }
         // SAFETY: intake retains this authenticated request-owned reply.
         let reply_slot = unsafe { reply.as_ref() };
-        if !grants.backing_reply_available(reply_slot, window) {
-            drop(stock);
-            return self.refuse();
-        }
         let data_len = publication_len.next_multiple_of(carrick_el1_abi::COW_GRANT_SIZE);
         let executable = window
             .protection
             .permits(carrick_el1_abi::ReservationProtection::EXECUTE);
-        // Like the existing private-backing adapter, preserve physical COW
-        // and later executable-publication capacity. The exact MM's inventory
-        // and stage-1 publication below retain the selected access policy.
-        let perms = carrick_hal::physical_grants::COW_GRANT_PERMISSIONS;
-        let length = data_len;
-        let (host, ipa, generation) = crate::trap::allocate_grant_extent(&custody, perms, length)?;
-        let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
-            carrier: Arc::downgrade(&custody),
-            ipa,
-            generation,
-            length,
-            retained_owner: Default::default(),
-        });
-        custody
-            .native_frame_backings
-            .lock()
-            .insert((ipa, generation), Arc::downgrade(&retained));
-        if let Some(bytes) = bytes {
-            // SAFETY: retained writable allocation contains this bounded data span.
-            unsafe {
-                core::ptr::copy_nonoverlapping(bytes.as_ptr(), host, bytes.len());
-            }
-        }
-        if executable {
-            crate::trap::invalidate_instruction_cache(host, data_len);
-        }
-        let staged_result =
-            carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
-                Arc::clone(&rollback),
-                inventory,
-                [carrick_guest_arch::FrameGpa::new(ipa)],
-                0,
-                data_len,
-                owner,
-                carrick_hal::MemPerms {
-                    read: true,
-                    write: window
-                        .protection
-                        .permits(carrick_el1_abi::ReservationProtection::WRITE),
-                    exec: executable,
-                },
-            );
-        let staged = match staged_result {
-            Ok(staged) => staged,
-            Err(error) => {
-                // Staging can fail after applying inventory. Its guard then
-                // attempts undo; an unknown undo already retained the receipt.
-                // Couple this allocation to that failure custody before any
-                // backend release can discard its bytes.
-                if rollback.failed() {
-                    rollback.retain_allocation(retained);
-                    stock
-                        .owner
-                        .quarantine_native_supply(handle, root)
-                        .map_err(|_| stale())?;
-                    return Err(error);
-                }
-                match retained.release_unused() {
-                    Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released) => {}
-                    Ok(
-                        carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement,
-                    ) => {
-                        rollback.retain_until_mm_retirement(retained);
-                    }
-                    Err(release_error) => {
-                        rollback.retain_allocation(retained);
-                        stock
-                            .owner
-                            .quarantine_native_supply(handle, root)
-                            .map_err(|_| stale())?;
-                        return Err(release_error);
-                    }
-                }
-                return Err(error);
-            }
+        let inventory_perms = carrick_hal::MemPerms {
+            read: true,
+            write: window
+                .protection
+                .permits(carrick_el1_abi::ReservationProtection::WRITE),
+            exec: executable,
         };
-        let unpublished = staged.with_backing(retained);
-        let data = *unpublished.grants().first().ok_or_else(|| stale())?;
-        let table_reservation = match stock.owner.reserve_native_descriptor_tables(
-            &mut crate::fork_stock::fork_table_accounting(&custody),
+        let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
+        let staged = stock.owner.stage_native_backing_reply(
+            &mut ledger,
             handle,
             root,
-            MAX_TABLE_GRANTS,
-        ) {
-            Ok(reservation) => reservation,
-            Err(_) => {
-                if let Err(error) =
-                    unpublished.abort_with_release(|backing| backing.release_unused())
-                {
-                    stock
-                        .owner
-                        .quarantine_native_supply(handle, root)
-                        .map_err(|_| stale())?;
-                    return Err(error);
+            reply_slot,
+            window,
+            publication_len,
+            |owner, rollback| {
+                // Like the existing private-backing adapter, preserve physical COW
+                // and later executable-publication capacity. The exact MM's inventory
+                // and stage-1 publication below retain the selected access policy.
+                let (host, ipa, generation) = crate::trap::allocate_grant_extent(
+                    &custody,
+                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
+                    data_len,
+                )?;
+                if let Some(bytes) = bytes.as_deref() {
+                    // SAFETY: retained writable allocation contains this bounded data span.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), host, bytes.len());
+                    }
                 }
-                drop(stock);
-                return self.refuse();
-            }
-        };
-        let txn = DescriptorTxn {
-            id: DescriptorTxnId {
-                mm_key: core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(|| stale())?,
-                generation: window.operation.sequence,
+                if executable {
+                    crate::trap::invalidate_instruction_cache(host, data_len);
+                }
+                stage_hvf_backing_extent(
+                    &custody,
+                    Arc::clone(&inventory),
+                    rollback,
+                    owner,
+                    ipa,
+                    generation,
+                    data_len,
+                    inventory_perms,
+                )
             },
-            root: SubstrateGpa(root.address().raw()),
-            op: DescriptorOp::Prepare {
-                publication: GuestLeafPublication {
-                    va: window.range.start(),
-                    ipa: data.gpa.raw(),
-                    len: publication_len,
-                    writable: window
-                        .protection
-                        .permits(carrick_el1_abi::ReservationProtection::WRITE),
-                    executable,
-                },
-                resident: PageSpan::new(window.fault_page, 4096),
-                backing: data.identity,
-            },
-            tables: table_reservation.descriptor_tables(),
-        };
-        if stock
-            .owner
-            .track_native_descriptor_tables(
-                &mut crate::fork_stock::fork_table_accounting(&custody),
-                table_reservation,
-                txn,
-            )
-            .is_err()
-        {
-            if let Err(error) = unpublished.abort_with_release(|backing| backing.release_unused()) {
-                stock
-                    .owner
-                    .quarantine_native_supply(handle, root)
-                    .map_err(|_| stale())?;
-                return Err(error);
-            }
+            |backing| backing.release_unused(),
+        )?;
+        let Some(txn) = staged else {
             drop(stock);
             return self.refuse();
-        }
-        let staged = stock
-            .owner
-            .child_physical_mut(handle.mm(), root)
-            .ok_or_else(|| stale())?
-            .supplied()
-            .ok_or_else(|| stale())?
-            .stage_backing_reply(reply_slot, window, txn, unpublished, |backing| {
-                backing.release_unused()
-            });
-        if let Err(error) = staged {
-            stock
-                .owner
-                .quarantine_native_supply(handle, root)
-                .map_err(|_| stale())?;
-            return Err(error);
-        }
+        };
         drop(stock);
         self.finish_backing_supply(handle, root, reply_slot, &txn)
     }
@@ -1395,29 +1265,19 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                                     &custody,
                                     carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
                                 )?;
-                                let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
-                                    carrier: Arc::downgrade(&custody),
+                                let unpublished = stage_hvf_backing_extent(
+                                    &custody,
+                                    Arc::clone(&inventory),
+                                    rollback,
+                                    owner,
                                     ipa,
                                     generation,
-                                    length: carrick_el1_abi::COW_GRANT_SIZE,
-                                    retained_owner: Default::default(),
-                                });
-                                custody
-                                    .native_frame_backings
-                                    .lock()
-                                    .insert((ipa, generation), Arc::downgrade(&retained));
-                                let staged = carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
-                                    rollback,
-                                    Arc::clone(&inventory),
-                                    [carrick_guest_arch::FrameGpa::new(ipa)],
-                                    0,
                                     carrick_el1_abi::COW_GRANT_SIZE,
-                                    owner,
                                     carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
                                 )?;
-                                Ok((ipa, staged.with_backing(retained)))
+                                Ok((ipa, unpublished))
                             },
-                            |_| Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released),
+                            |backing| backing.release_unused(),
                         )?;
                     }
                 }
@@ -2014,6 +1874,68 @@ pub(super) fn retain_reply<T>(
     address: carrick_guest_arch::KernelVa,
 ) -> Result<(core::ptr::NonNull<T>, Option<HostMetadataExtentPin>), TrapError> {
     retain_ring_record(custody, region, address).map_err(|_| stale())
+}
+
+/// Stage one freshly allocated HVF frame extent into `inventory` and attach
+/// its `NativeFrameBacking` custody. On staging failure, couples `retained` to
+/// `rollback` failure custody if inventory undo was indeterminate, or releases
+/// it linearly (retaining until MM retirement when pins defer unmap).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn stage_hvf_backing_extent(
+    custody: &Arc<crate::trap::CarrierVmCustody>,
+    inventory: Arc<dyn carrick_hal::PhysicalFrameInventory>,
+    rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+    owner: carrick_hal::GuestFrameOwner,
+    ipa: u64,
+    generation: u64,
+    length: u64,
+    inventory_perms: carrick_hal::MemPerms,
+) -> Result<
+    carrick_hal::physical_grants::UnpublishedPhysicalGrant<
+        Arc<crate::fork_stock::NativeFrameBacking>,
+    >,
+    TrapError,
+> {
+    let retained = Arc::new(crate::fork_stock::NativeFrameBacking {
+        carrier: Arc::downgrade(custody),
+        ipa,
+        generation,
+        length,
+        retained_owner: Default::default(),
+    });
+    custody
+        .native_frame_backings
+        .lock()
+        .insert((ipa, generation), Arc::downgrade(&retained));
+    match carrick_hal::physical_grants::StagedPhysicalGrants::stage_with_permissions(
+        Arc::clone(&rollback),
+        inventory,
+        [carrick_guest_arch::FrameGpa::new(ipa)],
+        0,
+        length,
+        owner,
+        inventory_perms,
+    ) {
+        Ok(staged) => Ok(staged.with_backing(retained)),
+        Err(error) => {
+            if rollback.failed() {
+                rollback.retain_allocation(retained);
+                return Err(error);
+            }
+            match retained.release_unused() {
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::Released) => {}
+                Ok(carrick_hal::physical_grants::PhysicalGrantRelease::RetainUntilMmRetirement) => {
+                    rollback.retain_until_mm_retirement(retained);
+                }
+                Err(release_error) => {
+                    rollback.retain_allocation(retained);
+                    return Err(release_error);
+                }
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1453,8 +1453,15 @@ impl ForkStockCrossing for HvcForkStockCrossing {
     fn cross_child_retire(&self, record_gpa: u64, cpu: u64) -> Result<(), NativeProcessError> {
         #[cfg(all(target_os = "none", target_arch = "aarch64"))]
         {
-            carrick_el1::isa::aarch64::cross_hvc_child_retire(record_gpa, cpu)
-                .map_err(|_| NativeProcessError::Fault)
+            match carrick_el1::isa::aarch64::cross_hvc_child_retire(record_gpa, cpu) {
+                carrick_el1::isa::aarch64::ChildRetireHvcOutcome::Served => Ok(()),
+                carrick_el1::isa::aarch64::ChildRetireHvcOutcome::EditorHeld => {
+                    Err(NativeProcessError::Busy)
+                }
+                carrick_el1::isa::aarch64::ChildRetireHvcOutcome::Denied => {
+                    Err(NativeProcessError::Fault)
+                }
+            }
         }
         #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
         {

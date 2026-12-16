@@ -813,14 +813,13 @@ pub(crate) mod tests {
                 record.write(ForkStockExchange::new(request).unwrap());
             }
         }
+        // SAFETY: test exclusively owns `exec.cpu`'s stopped EL1 stack.
+        let crossing = unsafe { crate::metadata_grant::StoppedAbiCrossing::new(bytes, exec.cpu) };
         for bad in [
             KernelVa::new(address.raw() + 1),
             KernelVa::new(address.raw() + carrick_el1_abi::EL1_STACK_SIZE - 64),
         ] {
-            assert!(
-                crate::metadata_grant::abi_stack_ptr::<ForkStockExchange>(bytes, exec.cpu, bad)
-                    .is_none()
-            );
+            assert!(crossing.stack_record::<ForkStockExchange>(bad).is_none());
         }
         let reply = crate::metadata_grant::service_native_fork_stock(
             &custody,

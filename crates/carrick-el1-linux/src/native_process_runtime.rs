@@ -2670,6 +2670,9 @@ struct PendingExit<'a> {
             carrick_core::terminal::Closing,
         >,
     >,
+    /// Exact `SpaceWaitCause::Editor` queue key when this exit owner parked to
+    /// wait for a concurrent `SpaceEditor` on its retiring MM to drop (#4170).
+    editor_wait: Option<carrick_sched_core::object_wait::ObjectWaitKey>,
 }
 
 struct PendingExecAdoption<'a> {
@@ -9663,17 +9666,34 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     /// Exit keeps its original status and cannot become a guest syscall return.
     #[inline(never)]
     pub fn resume_pending_lifecycle(&mut self) -> Option<LifecycleOutcome> {
-        let owner_exit = self
-            .runtime
-            .graph
-            .lock()
-            .pending
-            .exit(&self.key)
-            .filter(|pending| core::ptr::eq(pending.caller.control(), self.control))
-            .and_then(|pending| match pending.operation {
-                PendingCloseOperation::Exit { status, entry } => Some((status, entry)),
-                PendingCloseOperation::Exec(_) => None,
-            });
+        let (owner_exit, editor_wait) = {
+            let mut graph = self.runtime.graph.lock();
+            let pending = graph
+                .pending
+                .exit_mut(&self.key)
+                .filter(|pending| core::ptr::eq(pending.caller.control(), self.control));
+            match pending {
+                Some(pending) => match pending.operation {
+                    PendingCloseOperation::Exit { status, entry } => {
+                        (Some((status, entry)), pending.editor_wait.take())
+                    }
+                    PendingCloseOperation::Exec(_) => (None, None),
+                },
+                None => (None, None),
+            }
+        };
+        if let Some(expected) = editor_wait {
+            match carrick_core::wait::take_object_operation(
+                self.source.zone,
+                self.source.slot,
+                self.source.zone.record(self.record.id).identity(),
+            ) {
+                Ok(Some(token))
+                    if token.index() == u64::from(expected.index())
+                        && token.generation() == expected.generation() => {}
+                _ => return Some(self.run_failed(NativeFailure::Stale.run_failure_reason())),
+            }
+        }
         let record = self.source.zone.record(self.record.id);
         let continuation = matches!(
             record.resume_disposition(),
@@ -11037,6 +11057,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                         outstanding,
                         members,
                         custody: Some(custody),
+                        editor_wait: None,
                     },
                 );
             } else if incoming_exec {
@@ -11265,6 +11286,143 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }))
     }
 
+    fn clear_exit_editor_wait(&self, key: carrick_sched_core::object_wait::ObjectWaitKey) {
+        if let Some(pending) = self.runtime.graph.lock().pending.exit_mut(&self.key)
+            && pending.editor_wait == Some(key)
+        {
+            pending.editor_wait = None;
+        }
+    }
+
+    /// Quiesce any active `SpaceEditor` on a child MM this exiting process is
+    /// about to retire (#4170 P0-1): close the space gate so no new editor can
+    /// be admitted, observe `SpaceWaitCause::Editor`, and if an editor is still
+    /// held, park this exit owner on `SpaceWaitCause::Editor` in
+    /// `zone.object_wait` (releasing its execution slot; zero host polling).
+    /// When the holder drops `SpaceEditor`, it publishes `SpaceWaitCause::Editor`
+    /// and wakes this owner to rerun `exit_with_status`.
+    #[inline(never)]
+    fn quiesce_exit_mm_editor(
+        &mut self,
+        page: &ThreadLifecyclePage,
+        entry: OwnerEntry,
+    ) -> Result<Option<LifecycleOutcome>, NativeFailure> {
+        use carrick_sched_core::object_wait::{
+            ObjectStateSnapshot, ObjectWaitError, OperationToken,
+        };
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
+        let Some(mm_nonzero) = core::num::NonZeroU64::new(self.binding.mm.raw()) else {
+            return Ok(None);
+        };
+        let Some(mm_key) = carrick_el1_abi::ReservationMm::new(mm_nonzero.get()) else {
+            return Ok(None);
+        };
+        let ready_to_retire = {
+            let graph = self.runtime.graph.lock();
+            let receipts_ready = graph
+                .pending
+                .exit(&self.key)
+                .is_some_and(|pending| pending.completed_receipts(page).is_some());
+            receipts_ready
+                && graph
+                    .vfork_loans
+                    .exit_will_retire_mm(self.key, mm_key, false)
+        };
+        if !ready_to_retire {
+            return Ok(None);
+        }
+        let zone = self.source.zone;
+        let Some(index) = zone.spaces.find(mm_nonzero.get()) else {
+            return Ok(None);
+        };
+        zone.spaces.close(index);
+        if zone.spaces.active_editor(index).is_none() {
+            return Ok(None);
+        }
+        let Some(space_entry) = zone.space_entry(mm_nonzero) else {
+            return Ok(None);
+        };
+        let Ok(source) = space_entry.live_notifications() else {
+            if zone.spaces.active_editor(index).is_some() {
+                self.yield_owner_checkpoint(entry)?;
+                return Ok(Some(LifecycleOutcome::Transferred {
+                    progress: carrick_core::Served::Idle,
+                    result: SyscallResult::new(0),
+                }));
+            }
+            return Ok(None);
+        };
+        loop {
+            let observed = source.observe(SpaceWaitCause::Editor);
+            if zone.spaces.active_editor(index).is_none() {
+                return Ok(None);
+            }
+            let key = source.key(SpaceWaitCause::Editor);
+            let Some(token) = OperationToken::new(u64::from(key.index()), key.generation()) else {
+                return Err(NativeFailure::Quarantined);
+            };
+            // SAFETY: `observed` was sampled from `source` before probing
+            // `active_editor(index)` above; `park_object_record_rechecked`
+            // revalidates both the revision and `active_editor(index).is_some()`
+            // under the queue guard.
+            let snapshot = unsafe { ObjectStateSnapshot::before_object_probe(observed) };
+            let request = carrick_core::wait::ObjectParkRequest::owner_from_locked_snapshot(
+                key, snapshot, token, entry,
+            );
+            let record = self.record;
+            let parked = carrick_core::wait::park_object_record_rechecked(
+                zone,
+                self.source.slot,
+                request,
+                &|owned| {
+                    crate::sched::object_wait::deliver_completion(zone, self.source.slot, owned);
+                },
+                || {
+                    let mut graph = self.runtime.graph.lock();
+                    let pending = graph
+                        .pending
+                        .exit_mut(&self.key)
+                        .ok_or(ObjectWaitError::Stale)?;
+                    if pending.editor_wait.is_some() {
+                        return Err(ObjectWaitError::Occupied);
+                    }
+                    pending.editor_wait = Some(key);
+                    // SAFETY: this slot owns the admitted native record and saved context.
+                    unsafe {
+                        *zone.record(record.id).ctx_mut() = *self.words;
+                    }
+                    Ok((record.id, false))
+                },
+                || zone.spaces.active_editor(index).is_some(),
+            );
+            match parked {
+                Ok(mut parked) => {
+                    self.handoff = parked.take_receipt();
+                    return Ok(Some(LifecycleOutcome::Transferred {
+                        progress: carrick_core::Served::Idle,
+                        result: SyscallResult::new(0),
+                    }));
+                }
+                Err((ObjectWaitError::Changed, _)) => {
+                    self.clear_exit_editor_wait(key);
+                    continue;
+                }
+                Err((ObjectWaitError::Occupied, _)) if self.host_requested_current() => {
+                    self.clear_exit_editor_wait(key);
+                    self.yield_owner_checkpoint(entry)?;
+                    return Ok(Some(LifecycleOutcome::Transferred {
+                        progress: carrick_core::Served::Idle,
+                        result: SyscallResult::new(0),
+                    }));
+                }
+                Err(_) => {
+                    self.clear_exit_editor_wait(key);
+                    return Err(NativeFailure::Quarantined);
+                }
+            }
+        }
+    }
+
     #[inline(never)]
     fn exit_with_status(
         &mut self,
@@ -11316,6 +11474,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // #3250: an abort this process owes runs while its MM is still
             // live, before the exit publishes, so the loan returns to stock.
             if let Some(outcome) = self.exit_owed_fork_abort(entry)? {
+                return Ok(outcome);
+            }
+            // #4170 P0-1: if this exit will retire a child MM, close its space
+            // gate and park on `SpaceWaitCause::Editor` while any editor holds
+            // it (releasing execution capacity; never host polling).
+            if !root_exit && let Some(outcome) = self.quiesce_exit_mm_editor(page, entry)? {
                 return Ok(outcome);
             }
             let attempt = {

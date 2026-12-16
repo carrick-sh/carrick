@@ -128,6 +128,71 @@ pub struct StoppedAbiCrossing<'a> {
     cpu: carrick_guest_arch::CpuId,
 }
 
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Sealed marker for AArch64 EL1 stack ABI wire records whose in-place
+/// representation consists solely of plain integer/byte words (so every bit
+/// pattern is a valid Rust value) and whose accessors validate magic/state
+/// before producing Rust domain types (#4170 P0-4).
+///
+/// Safe external code cannot pass arbitrary types such as `bool` or
+/// `NonZeroU64` to [`StoppedAbiCrossing::stack_record`]:
+/// ```compile_fail,E0277
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_guest_arch::KernelVa;
+/// fn invalid_bool(crossing: &StoppedAbiCrossing<'_>, address: KernelVa) {
+///     let _: Option<&bool> = crossing.stack_record::<bool>(address);
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use core::num::NonZeroU64;
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_guest_arch::KernelVa;
+/// fn invalid_nonzero(crossing: &StoppedAbiCrossing<'_>, address: KernelVa) {
+///     let _: Option<&NonZeroU64> = crossing.stack_record::<NonZeroU64>(address);
+/// }
+/// ```
+///
+/// External crates cannot implement `StoppedStackRecord`:
+/// ```compile_fail,E0277
+/// use carrick_aarch64::stopped_abi::StoppedStackRecord;
+/// struct Foreign(u64);
+/// unsafe impl StoppedStackRecord for Foreign {}
+/// ```
+///
+/// # Safety
+/// Every bit pattern of `Self` must be a valid Rust value (no niches, `bool`,
+/// references, or padding invariants relied upon by `&Self` / `&mut Self`).
+pub unsafe trait StoppedStackRecord: sealed::Sealed {}
+
+macro_rules! impl_stopped_stack_record {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
+            // SAFETY: `$ty` is an ABI wire record composed purely of plain
+            // integer/byte arrays (`[u64; N]` or `{ bytes: [u8; 256], len: u32 }`),
+            // so every bit pattern is a valid Rust value.
+            unsafe impl StoppedStackRecord for $ty {}
+        )+
+    };
+}
+
+impl_stopped_stack_record!(
+    carrick_core_abi::NativeRootExit,
+    carrick_core_abi::NativeRunFailure,
+    carrick_el1_abi::NativeDiagnostic,
+    carrick_el1_abi::NativeChildRetire,
+    carrick_el1_abi::NativeExecAdoption,
+    carrick_el1_abi::NativeExecCancellation,
+    carrick_el1_abi::ForkStockExchange,
+    carrick_el1_abi::ForkStockSettlement,
+    carrick_el1_abi::NativeDescriptorSettlement,
+    carrick_el1_abi::VforkLifecycleExchange,
+);
+
 impl<'a> StoppedAbiCrossing<'a> {
     /// Claim exclusive access to `cpu`'s stopped EL1 ABI stack inside `region`
     /// for one synchronous host crossing.
@@ -148,51 +213,52 @@ impl<'a> StoppedAbiCrossing<'a> {
         self.cpu
     }
 
-    /// Borrow a complete aligned stack record immutably for the lifetime of
+    /// Borrow a complete aligned wire record immutably for the lifetime of
     /// `&self`, preventing any overlapping `&mut self` crossing handler.
-    pub fn stack_record<T>(&self, address: carrick_guest_arch::KernelVa) -> Option<&T> {
+    pub fn stack_record<T: StoppedStackRecord>(
+        &self,
+        address: carrick_guest_arch::KernelVa,
+    ) -> Option<&T> {
         let pointer = abi_stack_ptr::<T>(self.region, self.cpu, address)?;
-        // SAFETY: `self` exclusively holds `cpu`'s stopped stack for `&self`.
+        // SAFETY: `self` exclusively holds `cpu`'s stopped stack for `&self`,
+        // and `T: StoppedStackRecord` admits every bit pattern.
         Some(unsafe { &*pointer })
     }
 
-    /// Borrow a complete aligned stack record mutably for the lifetime of
+    /// Borrow a complete aligned wire record mutably for the lifetime of
     /// `&mut self`, preventing overlapping readers and callback re-entry.
-    pub(crate) fn stack_record_mut<T>(
+    pub(crate) fn stack_record_mut<T: StoppedStackRecord>(
         &mut self,
         address: carrick_guest_arch::KernelVa,
     ) -> Option<&mut T> {
         let pointer = abi_stack_ptr::<T>(self.region, self.cpu, address)?;
-        // SAFETY: `&mut self` exclusively holds `cpu`'s stopped stack.
+        // SAFETY: `&mut self` exclusively holds `cpu`'s stopped stack, and
+        // `T: StoppedStackRecord` admits every bit pattern.
         Some(unsafe { &mut *pointer })
     }
 }
 
-/// Read only a complete aligned terminal record on the stopped CPU's ABI stack.
-pub fn root_stack_record<'a>(
-    region: RetainedAbiRegion<'a>,
-    cpu: carrick_guest_arch::CpuId,
+/// Read only a complete aligned terminal record on the stopped CPU's ABI stack
+/// through its exclusive [`StoppedAbiCrossing`] borrow.
+pub fn root_stack_record<'c>(
+    crossing: &'c StoppedAbiCrossing<'_>,
     address: carrick_guest_arch::KernelVa,
-) -> Option<&'a carrick_core_abi::NativeRootExit> {
-    let pointer = abi_stack_ptr::<carrick_core_abi::NativeRootExit>(region, cpu, address)?;
-    // SAFETY: complete aligned immutable record on a retained stopped stack.
-    Some(unsafe { &*pointer })
+) -> Option<&'c carrick_core_abi::NativeRootExit> {
+    crossing.stack_record::<carrick_core_abi::NativeRootExit>(address)
 }
 
-/// Read only a complete aligned diagnostic record on the stopped CPU's ABI stack.
-pub fn diagnostic_stack_record<'a>(
-    region: RetainedAbiRegion<'a>,
-    cpu: carrick_guest_arch::CpuId,
+/// Read only a complete aligned diagnostic record on the stopped CPU's ABI stack
+/// through its exclusive [`StoppedAbiCrossing`] borrow.
+pub fn diagnostic_stack_record<'c>(
+    crossing: &'c StoppedAbiCrossing<'_>,
     address: carrick_guest_arch::KernelVa,
-) -> Option<&'a carrick_el1_abi::NativeDiagnostic> {
-    let pointer = abi_stack_ptr::<carrick_el1_abi::NativeDiagnostic>(region, cpu, address)?;
-    // SAFETY: complete aligned immutable diagnostic record on a stopped stack.
-    Some(unsafe { &*pointer })
+) -> Option<&'c carrick_el1_abi::NativeDiagnostic> {
+    crossing.stack_record::<carrick_el1_abi::NativeDiagnostic>(address)
 }
 
 /// Resolve only this CPU's complete aligned kernel-stack record. The address
 /// type cannot be passed to the physical table-frame resolver.
-pub fn abi_stack_ptr<T>(
+pub(crate) fn abi_stack_ptr<T>(
     region: RetainedAbiRegion<'_>,
     cpu: carrick_guest_arch::CpuId,
     address: carrick_guest_arch::KernelVa,
@@ -523,19 +589,23 @@ mod tests {
                     .unwrap(),
                 );
         }
-        let record = root_stack_record(region, cpu, address).unwrap();
+        // SAFETY: test exclusively owns this stopped CPU's EL1 stack.
+        let crossing = unsafe { StoppedAbiCrossing::new(region, cpu) };
+        let record = root_stack_record(&crossing, address).unwrap();
         assert_eq!(
             record.status_for(execution.binding),
             Some(carrick_sched_core::process::TerminationStatus::exited(7))
         );
+        // SAFETY: test exclusively owns CPU 2's stopped EL1 stack.
+        let other_crossing =
+            unsafe { StoppedAbiCrossing::new(region, carrick_guest_arch::CpuId::new(2)) };
         assert!(
-            root_stack_record(region, carrick_guest_arch::CpuId::new(2), address).is_none(),
+            root_stack_record(&other_crossing, address).is_none(),
             "another CPU's stack never names this record"
         );
         assert!(
             root_stack_record(
-                region,
-                cpu,
+                &crossing,
                 carrick_guest_arch::KernelVa::new(address.raw() + 4)
             )
             .is_none(),

@@ -221,6 +221,31 @@ impl VforkLoans {
         }
     }
 
+    /// Read-only preview of whether `depart_on(task, mm, root)` will retire
+    /// this MM (`ExitMm::Retire` or `ExitMm::Inherit`) with no other live
+    /// holder remaining. Used before closing the space gate in
+    /// `quiesce_exit_mm_editor` so a still-shared vfork MM is never closed.
+    pub(super) fn exit_will_retire_mm(&self, task: TaskKey, mm: ReservationMm, root: bool) -> bool {
+        if root {
+            return false;
+        }
+        let Some(loan) = self.by_borrower.get(&task) else {
+            return self.tenancy_of(MmOwner { task, mm }) == MmTenancy::Owned;
+        };
+        if !self.orphaned.contains_key(&loan.mm_owner) {
+            return false;
+        }
+        let other_holders = self
+            .by_borrower
+            .0
+            .iter()
+            .filter(|(borrower, other)| {
+                *borrower != task && other.mm_owner == loan.mm_owner && !other.departed
+            })
+            .count();
+        other_holders == 0
+    }
+
     /// `task`'s exit gives up its hold on the MM it runs on, and learns
     /// in the same step what that leaves it to do. Holding and deciding
     /// are one operation under the graph lock, so of any holders leaving
