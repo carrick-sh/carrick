@@ -4887,14 +4887,15 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         )
     }
 
-    /// If EL1 published a pending COW fault selection on slot 0 for the root
-    /// MM's forwarded EL0 fault at `far`, refill `CowGrantPool`, consume the
-    /// selection, release `bound_selections`, and return `Ok(true)`.
+    /// Inspect a forwarded root `TrapError::EL0Fault` and refill `CowGrantPool`
+    /// when EL1 either published a pending COW fault selection on slot 0 or
+    /// forwarded a host-owned write permission fault on a COW-armed leaf.
     pub fn try_serve_root_cow_fault(
         &self,
         root_mm: u64,
         far: u64,
         ttbr0: u64,
+        is_write_permission: bool,
     ) -> Result<bool, TrapError> {
         let mut stage2 = self.stage2.arbiter.borrow_when_released();
         fork_stock::try_serve_soft_root_el0_cow_fault(
@@ -4903,6 +4904,7 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
             root_mm,
             far,
             ttbr0,
+            is_write_permission,
         )
     }
 

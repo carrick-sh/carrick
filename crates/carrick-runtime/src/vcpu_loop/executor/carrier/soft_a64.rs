@@ -1329,7 +1329,9 @@ impl SoftA64ExitService {
                         successor,
                     )
                 })?;
-        let _ = effects;
+        for target in effects.sgi_slots() {
+            carrick_kernel::el1_zone::resched_slot(target);
+        }
         Ok(())
     }
 

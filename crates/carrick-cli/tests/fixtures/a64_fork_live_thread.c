@@ -36,8 +36,8 @@ typedef unsigned int u32;
 #define CLONE_FILES 0x00000400UL
 #define CLONE_SIGHAND 0x00000800UL
 #define CLONE_THREAD 0x00010000UL
+#define CLONE_SYSVSEM 0x00040000UL
 #define CLONE_CHILD_CLEARTID 0x00200000UL
-#define CLONE_CHILD_SETTID 0x01000000UL
 
 #define FUTEX_WAIT 0UL
 #define EINTR 4
@@ -132,7 +132,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
 
 static i64 spawn_worker(void) {
     u64 flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-                | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID;
+                | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID;
     u64 stack_top = (u64)(worker_stack + sizeof(worker_stack));
     register u64 x0 __asm__("x0") = flags;
     register u64 x1 __asm__("x1") = stack_top;

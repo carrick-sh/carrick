@@ -2503,6 +2503,10 @@ where
             syndrome,
         }));
     }
+    let access = carrick_aarch64::esr::el0_fault_access(syndrome);
+    let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
+    let is_write_permission = access == Some(carrick_mmu_core::aarch64::LeafAccess::Write)
+        && fault_kind == Some(carrick_mmu_core::aarch64::Stage1FaultKind::Permission);
     let root_mm = pre_ctx.shared().mm().id().raw();
     let ttbr0 = engine
         .vcpu()
@@ -2510,13 +2514,11 @@ where
         .map_err(|e| format!("read soft root TTBR0 for COW check: {e}"))?;
     if engine
         .vm()
-        .try_serve_root_cow_fault(root_mm, far, ttbr0)
+        .try_serve_root_cow_fault(root_mm, far, ttbr0, is_write_permission)
         .map_err(|e| format!("serve soft root COW fault: {e}"))?
     {
         return Ok(SoftEl0FaultVerdict::Resumed);
     }
-    let access = carrick_aarch64::esr::el0_fault_access(syndrome);
-    let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
     let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(
         engine,
         dispatcher,

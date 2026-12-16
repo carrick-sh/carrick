@@ -801,9 +801,10 @@ fn soft_refused_structural_copy_hands_back_both_pins() {
 /// custody, as op 3's reserve retains it.
 fn child_custody_over(stage2: &mut SoftStage2, va: u64, ipa: u64, len: u64) -> SoftChildPhysical {
     let request = request(stage2);
+    let crossing = SoftCrossingStage2::new(stage2);
     let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
         &SOFT_OWNER_FORK_SEAL,
-        SoftOwnerForkBackend::new(stage2),
+        SoftOwnerForkBackend::new(&crossing),
         Arc::new(|_, _| None),
     );
     let row = custody

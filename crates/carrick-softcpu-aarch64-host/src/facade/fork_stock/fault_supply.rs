@@ -624,17 +624,26 @@ pub(crate) fn serve_soft_root_cow_op6(
     Ok(slot.take_cow_fault_selection(window))
 }
 
-/// Inspect slot 0's `MmPortalSlots` after a forwarded root `TrapError::EL0Fault`:
-/// if EL1 published a COW fault selection for `(root_mm, far)`, refill the
-/// root's `CowGrantPool`, consume the selection, release its `bound_selections`
-/// count (which EL1's `SpaceEditor::publish_selection` incremented), and return
-/// `Ok(true)` so the guest retries the write in ring.
+/// Serve a forwarded root `TrapError::EL0Fault` COW write fault on soft A64:
+///
+/// 1. When EL1 published a COW fault selection in slot 0's `MmPortalSlots`
+///    (native-owned / selected path), refill the root's `CowGrantPool`, consume
+///    the selection, and release its `bound_selections` count.
+/// 2. When no selection is pending and `is_write_permission` is true (the
+///    host-owned root `FaultSupply::Mailbox` path, where EL1 returns
+///    `Action::Forward` on `CowResolution::NeedsSupply` without publishing a
+///    portal selection), verify row-7 `CowSupplyAdmission`, check that the live
+///    leaf at `far` is a COW-armed writable page (`arm_cow_fault_split ==
+///    Some(0)`), verify no grant is already ready (preventing a retry loop),
+///    and refill the root's `CowGrantPool` so EL1 resolves the retried write
+///    in ring.
 pub(crate) fn try_serve_soft_root_el0_cow_fault(
     stage2: &mut SoftStage2,
     stock: &SoftForkStock,
     root_mm: u64,
     far: u64,
     ttbr0: u64,
+    is_write_permission: bool,
 ) -> Result<bool, TrapError> {
     let len = usize::try_from(EL1_REGION_SIZE)
         .map_err(|_| TrapError::Hypervisor("EL1 region exceeds usize".into()))?;
@@ -657,14 +666,8 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     let Some(slot) = slots.grant(0) else {
         return Ok(false);
     };
-    let Some((_, window)) = slot.pending_cow_fault_selection(root_mm, far) else {
-        return Ok(false);
-    };
     let carrier = stock.carrier();
-    if slots.carrier() != Some(carrier)
-        || window.operation.carrier != carrier
-        || window.fault_page != far & !4095
-    {
+    if slots.carrier() != Some(carrier) {
         return Ok(false);
     }
     let Some(root) = RootGpa::page_aligned(FrameGpa::new(ttbr0 & AARCH64_ROOT_ADDRESS_MASK)) else {
@@ -673,16 +676,82 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     let Some(pool) = region.cow_grant_pool() else {
         return Ok(false);
     };
-    // SAFETY: `window.operation` matched `slots.carrier()` and this stopped
-    // carrier's root MM.
-    let handle = unsafe {
-        El1MmHandle::from_admitted_owner(
-            window.operation.carrier,
-            window.operation.mm,
-            window.operation.incarnation,
-        )
+    if let Some((_, window)) = slot.pending_cow_fault_selection(root_mm, far) {
+        if window.operation.carrier != carrier || window.fault_page != far & !4095 {
+            return Ok(false);
+        }
+        // SAFETY: `window.operation` matched `slots.carrier()` and this stopped
+        // carrier's root MM.
+        let handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                window.operation.carrier,
+                window.operation.mm,
+                window.operation.incarnation,
+            )
+        };
+        let crossing = SoftCrossingStage2::new(stage2);
+        let Some(supplied) = with_arm_mm_excluded_now(
+            region,
+            zone,
+            &crossing,
+            stock.return_settlement(),
+            root_mm,
+            &carrick_kernel::el1_zone::complete_host_object_wake,
+            |_| Ok(()),
+            |_| None,
+            |excluded| {
+                refill_soft_root_cow_under_exclusion(
+                    &crossing,
+                    stock,
+                    zone,
+                    pool,
+                    handle,
+                    root,
+                    window.fault_page,
+                    excluded,
+                )
+            },
+        )?
+        else {
+            return Ok(false);
+        };
+        if !supplied || !slot.take_cow_fault_selection(window) {
+            return Ok(false);
+        }
+        // EL1's `fault.rs` published this selection through `SpaceEditor::publish_selection`,
+        // incrementing `bound_selections`; release the count and wake any fork waiter.
+        release_taken_fault_selection(
+            zone,
+            handle,
+            carrick_kernel::el1_zone::complete_host_object_wake,
+        )?;
+        return Ok(true);
+    }
+    if !is_write_permission || CowSupplyAdmission::of_zone(zone).is_none() {
+        return Ok(false);
+    }
+    let Some(mm) = carrick_el1_abi::ReservationMm::new(root_mm) else {
+        return Ok(false);
     };
+    if pool.ready(root_mm).any(|grant| grant.serves(0)) {
+        return Ok(false);
+    }
+    let fault_page = far & !4095;
     let crossing = SoftCrossingStage2::new(stage2);
+    if arm_cow_fault_split(&crossing, root, fault_page) != Some(0) {
+        return Ok(false);
+    }
+    let incarnation = stock
+        .lock()
+        .root_cow
+        .as_ref()
+        .map_or(NonZeroU64::MIN, |grants| {
+            grants.owner().root_generation.raw()
+        });
+    // SAFETY: `slots.carrier()` matched `stock.carrier()`, `root_mm` is this
+    // stopped carrier's root MM, and `arm_cow_fault_split` verified a live
+    // COW-armed leaf in the root's stage-1 tables.
+    let handle = unsafe { El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
     let Some(supplied) = with_arm_mm_excluded_now(
         region,
         zone,
@@ -694,31 +763,14 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
         |_| None,
         |excluded| {
             refill_soft_root_cow_under_exclusion(
-                &crossing,
-                stock,
-                zone,
-                pool,
-                handle,
-                root,
-                window.fault_page,
-                excluded,
+                &crossing, stock, zone, pool, handle, root, fault_page, excluded,
             )
         },
     )?
     else {
         return Ok(false);
     };
-    if !supplied || !slot.take_cow_fault_selection(window) {
-        return Ok(false);
-    }
-    // EL1's `fault.rs` published this selection through `SpaceEditor::publish_selection`,
-    // incrementing `bound_selections`; release the count and wake any fork waiter.
-    release_taken_fault_selection(
-        zone,
-        handle,
-        carrick_kernel::el1_zone::complete_host_object_wake,
-    )?;
-    Ok(true)
+    Ok(supplied)
 }
 
 #[cfg(test)]
