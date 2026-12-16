@@ -251,18 +251,18 @@ fn frame_publication_sites_contain_no_carrier_topology_lock() {
         "perform_foreign_cow_transaction must not acquire the carrier topology lock"
     );
 
-    // 5. install_alias in vcpu_loop/mod.rs
+    // 5. install_hvpatch_host_alias in vcpu_loop/mod.rs
     let install_alias = vcpu_loop_src
-        .split("let install_alias =")
+        .split("fn install_hvpatch_host_alias(")
         .nth(1)
-        .expect("install_alias closure exists");
+        .expect("install_hvpatch_host_alias exists");
     let install_alias_body = install_alias
-        .split("break 'service installed;")
+        .split("\n    pub(super) fn complete_returned(")
         .next()
-        .expect("install_alias body end");
+        .expect("install_hvpatch_host_alias body end");
     assert!(
         !install_alias_body.contains("acquire_topology_lock("),
-        "install_alias must not acquire the carrier topology lock"
+        "install_hvpatch_host_alias must not acquire the carrier topology lock"
     );
 }
 
@@ -297,18 +297,28 @@ fn frame_inventory_publication_and_retirement_sites_hold_registry_guard() {
         );
     };
 
-    // 1. apply_alias_frame_inventory in vcpu_loop/mod.rs (install_alias)
+    // 1. apply_hvpatch_alias_frame_inventory in vcpu_loop/mod.rs (install_hvpatch_host_alias)
+    let (_, helper_sig) = vcpu_loop_src
+        .split_once("fn apply_hvpatch_alias_frame_inventory(")
+        .expect("apply_hvpatch_alias_frame_inventory exists");
+    let (helper_sig, _) = helper_sig
+        .split_once(") -> Result<(), carrick_kernel::kernel::FrameInventoryError>")
+        .expect("apply_hvpatch_alias_frame_inventory signature ends with Result");
+    assert!(
+        helper_sig.contains("_registry: &crate::fork_quiesce::FrameRegistryGuard<'_>"),
+        "apply_hvpatch_alias_frame_inventory must require a live FrameRegistryGuard reference"
+    );
     let install_alias_block = vcpu_loop_src
-        .split("let install_alias =")
+        .split("fn install_hvpatch_host_alias(")
         .nth(1)
-        .expect("install_alias exists")
-        .split("break 'service installed;")
+        .expect("install_hvpatch_host_alias exists")
+        .split("\n    pub(super) fn complete_returned(")
         .next()
-        .expect("install_alias end");
+        .expect("install_hvpatch_host_alias end");
     assert_guard_precedes(
         install_alias_block,
-        "apply_alias_frame_inventory(&kernel_context, commit)",
-        "vcpu_loop/mod.rs install_alias",
+        "apply_hvpatch_alias_frame_inventory(kernel_context, commit, &registry)",
+        "vcpu_loop/mod.rs install_hvpatch_host_alias",
     );
 
     // 2. exec retirement apply & replacement apply in vcpu_loop/exec.rs
