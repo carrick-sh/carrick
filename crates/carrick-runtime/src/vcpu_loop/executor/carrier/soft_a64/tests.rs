@@ -1944,3 +1944,389 @@ fn soft_a64_native_fatal_owner_cancel_keeps_the_idle_park_when_the_engine_refuse
     assert_eq!(observed.ingress, Some(carrick_abi::LINUX_SIGKILL));
     assert_eq!(observed.bridge, None);
 }
+
+/// #4174: Soft A64 unified syscall settlement (`settle_syscall_decision` +
+/// `resume_pending_retry` -> `resume_owner_physical`) handles
+/// `OwnerPhysicalWait`, `SharedFutexWake`, and `OwnerCancelled` on the
+/// production Soft A64 seat without routing non-blocking outcomes into
+/// `block_on_continuation`.
+#[test]
+fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carrier_cancel() {
+    use super::super::forward::{
+        ForwardDecision, ForwardRequest, SharedForwardHost, SharedFutexForward,
+    };
+    use super::{SoftA64ForwardFrame, SoftA64NoReadiness};
+    use crate::vcpu_loop::executor::{
+        ExecutionLeaseAuthoritySlot, ExecutorExit, ExecutorSubmissionContext,
+    };
+    use carrick_guest_mem::{HostVa, OwnedMemoryWait, PhysicalMemoryWait, SharedFutexLocation};
+    use carrick_hal::threaded::GuestCpuState;
+    use carrick_kernel::dispatch::{
+        DispatchContention, OwnerMemoryAction, OwnerReadProgress, SharedFutexTarget,
+        SyscallDispatcher, SyscallRequest,
+    };
+    use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
+    use carrick_softcpu_aarch64_host::SoftA64Kick;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    fn with_pending_syscall(
+        mut state: MigratableTaskState,
+        resume_pc: u64,
+        nr: u64,
+    ) -> MigratableTaskState {
+        let GuestCpuState::Aarch64V1(v1) = state.cpu else {
+            panic!("expected Aarch64V1 state");
+        };
+        let mut updated = (*v1).clone();
+        updated.pending_resume_pc = Some(resume_pc);
+        updated.last_syscall_nr = Some(nr);
+        state.cpu = GuestCpuState::from_aarch64_v1(updated);
+        state
+    }
+
+    struct GatePhysicalWait {
+        ready: Arc<AtomicBool>,
+        waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    }
+    impl std::fmt::Debug for GatePhysicalWait {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("GatePhysicalWait")
+                .field("ready", &self.ready.load(Ordering::Acquire))
+                .finish()
+        }
+    }
+    impl PhysicalMemoryWait for GatePhysicalWait {
+        fn is_ready(&self) -> bool {
+            self.ready.load(Ordering::Acquire)
+        }
+        fn enroll(
+            &self,
+            wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+            let ready = self.ready.load(Ordering::Acquire);
+            *self.waker.lock().expect("waker") = Some(wake);
+            (Box::new(()), ready)
+        }
+    }
+
+    // 1. OwnerPhysicalWait parks in PendingOwnerPhysical (Blocked(HostWait)),
+    //    then resumes through `resume_pending_retry` -> `resume_owner_physical`
+    //    and completes the stopped forward frame with the syscall's return
+    //    value (`getpid` > 0).
+    {
+        let Bound {
+            seat,
+            context,
+            lease,
+            state,
+            binding,
+        } = bound(41741);
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+        let (completed, _rx) = std::sync::mpsc::channel();
+        let mut lane = super::super::Lane {
+            seat,
+            idle_kick: SoftA64Kick::default(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 4,
+            max_idle_exits: 4,
+            scheduler: Arc::clone(&scheduler),
+            binding: None,
+            task: None,
+            loaded_generation: None,
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        let getpid_nr = carrick_abi::syscall::nr::GETPID.raw();
+        let state = with_pending_syscall(state, 0x40_0004, getpid_nr);
+        binding
+            .load_image(lane.seat_mut(), &lease, &state)
+            .expect("load task");
+        let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+            SoftA64Seat,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(dispatcher),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+        let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                      _: carrick_kernel::kernel::objects::ExecutionGeneration|
+         -> Result<(), carrick_hal::TrapError> { unreachable!() };
+        let mut submission = ExecutorSubmissionContext {
+            scheduler: &scheduler,
+            registration: None,
+            publish_test_descendant: &reject,
+            current: None,
+            authority: ExecutionLeaseAuthoritySlot::new(Some(lease)),
+            exec_replacement: None,
+        };
+        let ready = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(GatePhysicalWait {
+            ready: Arc::clone(&ready),
+            waker: Mutex::new(None),
+        });
+        let req = SyscallRequest::new(
+            getpid_nr,
+            carrick_observability::compat::SyscallArgs([0; 6]),
+        );
+        let parked = service
+            .settle_syscall_decision(
+                &mut lane,
+                &binding,
+                binding.task(),
+                &context,
+                SoftA64ForwardFrame { number: getpid_nr },
+                req,
+                ForwardDecision::Contention(
+                    ForwardRequest::<SoftA64NoReadiness>::Syscall(req),
+                    Box::new(DispatchContention::OwnerMemory(
+                        OwnerMemoryAction::PhysicalWait {
+                            wait: OwnedMemoryWait(gate),
+                            committed: 0,
+                        },
+                    )),
+                ),
+                OwnerReadProgress::new(),
+                &mut submission,
+            )
+            .expect("OwnerPhysicalWait must park cleanly");
+        assert!(matches!(
+            parked,
+            ExecutorExit::Blocked(carrick_kernel::kernel::objects::BlockedReason::HostWait)
+        ));
+        assert!(
+            binding.pending_owner_physical().expect("slot").is_some(),
+            "OwnerPhysicalWait must install PendingOwnerPhysical"
+        );
+        ready.store(true, Ordering::Release);
+        let resumed = <super::SoftA64ExitService as super::super::IsaExitService<
+            SoftA64Seat,
+            SoftA64TaskBinding,
+        >>::resume_pending_retry(
+            &mut service,
+            &mut lane,
+            &binding,
+            binding.task(),
+            &mut submission,
+        )
+        .expect("resume_pending_retry must succeed")
+        .expect("PendingOwnerPhysical must be consumed");
+        assert!(matches!(resumed, ExecutorExit::Syscall));
+        let x0 = Aarch64Vcpu::get_reg(
+            lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
+            Reg::X(0),
+        )
+        .expect("read X0");
+        assert_eq!(
+            x0,
+            context.task().key().id.raw() as u64,
+            "resumed getpid must complete with the task's pid"
+        );
+    }
+
+    // 2. SharedFutexWake settles immediately through serve_shared_futex,
+    //    waking a real parked shared waiter and writing count == 1 into X0.
+    {
+        let Bound {
+            seat,
+            context,
+            lease,
+            state,
+            binding,
+        } = bound(41742);
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+        let (completed, _rx) = std::sync::mpsc::channel();
+        let mut lane = super::super::Lane {
+            seat,
+            idle_kick: SoftA64Kick::default(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 4,
+            max_idle_exits: 4,
+            scheduler: Arc::clone(&scheduler),
+            binding: None,
+            task: None,
+            loaded_generation: None,
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        let futex_nr = carrick_abi::syscall::nr::FUTEX.raw();
+        let state = with_pending_syscall(state, 0x40_0008, futex_nr);
+        binding
+            .load_image(lane.seat_mut(), &lease, &state)
+            .expect("load task");
+        let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
+        let word = Box::new(AtomicU32::new(1));
+        let word_addr = word.as_ref() as *const AtomicU32 as usize;
+        let loc = SharedFutexLocation::Direct {
+            word: HostVa::new(word_addr),
+            waiter_key: word_addr,
+        };
+        let key = carrick_thread::platform_futex::carrier_shared_futex_key(loc);
+        let shared = dispatcher.lock().expect("dispatcher").shared_futex();
+        let prepared = shared.table().prepare_wait(key);
+        assert!(!shared.table().is_woken(&prepared));
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+            SoftA64Seat,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(dispatcher),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+        let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                      _: carrick_kernel::kernel::objects::ExecutionGeneration|
+         -> Result<(), carrick_hal::TrapError> { unreachable!() };
+        let mut submission = ExecutorSubmissionContext {
+            scheduler: &scheduler,
+            registration: None,
+            publish_test_descendant: &reject,
+            current: None,
+            authority: ExecutionLeaseAuthoritySlot::new(Some(lease)),
+            exec_replacement: None,
+        };
+        let req = SyscallRequest::new(futex_nr, carrick_observability::compat::SyscallArgs([0; 6]));
+        let exit = service
+            .settle_syscall_decision(
+                &mut lane,
+                &binding,
+                binding.task(),
+                &context,
+                SoftA64ForwardFrame { number: futex_nr },
+                req,
+                ForwardDecision::SharedFutex(SharedFutexForward::Wake {
+                    target: SharedFutexTarget::new(loc, word_addr),
+                    count: 1,
+                }),
+                OwnerReadProgress::new(),
+                &mut submission,
+            )
+            .expect("SharedFutexWake must complete");
+        assert!(shared.table().is_woken(&prepared));
+        drop(word);
+        assert!(matches!(exit, ExecutorExit::Syscall));
+        let x0 = Aarch64Vcpu::get_reg(
+            lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
+            Reg::X(0),
+        )
+        .expect("read X0");
+        assert_eq!(x0, 1, "SharedFutexWake must complete with woken count 1");
+    }
+
+    // 3. OwnerCancelled(Carrier) discards the pending syscall continuation and
+    //    publishes GuestTerminal::Signaled(SIGKILL) cleanly.
+    {
+        let Bound {
+            seat,
+            context,
+            lease,
+            state,
+            binding,
+        } = bound(41743);
+        let scheduler = Arc::new(carrick_kernel::kernel::Scheduler::new(Arc::clone(
+            context.kernel(),
+        )));
+        let (completed, rx) = std::sync::mpsc::channel();
+        let mut lane = super::super::Lane {
+            seat,
+            idle_kick: SoftA64Kick::default(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 4,
+            max_idle_exits: 4,
+            scheduler: Arc::clone(&scheduler),
+            binding: None,
+            task: None,
+            loaded_generation: None,
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        let getpid_nr = carrick_abi::syscall::nr::GETPID.raw();
+        let state = with_pending_syscall(state, 0x40_000c, getpid_nr);
+        binding
+            .load_image(lane.seat_mut(), &lease, &state)
+            .expect("load task");
+        let dispatcher = Arc::new(Mutex::new(SyscallDispatcher::new()));
+        let capabilities =
+            carrick_softcpu_aarch64_host::soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <super::SoftA64ExitService as super::super::IsaExitService<
+            SoftA64Seat,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(dispatcher),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+        let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                      _: carrick_kernel::kernel::objects::ExecutionGeneration|
+         -> Result<(), carrick_hal::TrapError> { unreachable!() };
+        let mut submission = ExecutorSubmissionContext {
+            scheduler: &scheduler,
+            registration: None,
+            publish_test_descendant: &reject,
+            current: None,
+            authority: ExecutionLeaseAuthoritySlot::new(Some(lease)),
+            exec_replacement: None,
+        };
+        let req = SyscallRequest::new(
+            getpid_nr,
+            carrick_observability::compat::SyscallArgs([0; 6]),
+        );
+        let exit = service
+            .settle_syscall_decision(
+                &mut lane,
+                &binding,
+                binding.task(),
+                &context,
+                SoftA64ForwardFrame { number: getpid_nr },
+                req,
+                ForwardDecision::OwnerCancelled(OwnerWaitCancellation::Carrier),
+                OwnerReadProgress::new(),
+                &mut submission,
+            )
+            .expect("OwnerCancelled(Carrier) must settle");
+        assert!(matches!(exit, ExecutorExit::Exited));
+        let terminal = rx
+            .try_recv()
+            .expect("published terminal")
+            .expect("terminal");
+        assert_eq!(
+            terminal,
+            super::GuestTerminal::Signaled(
+                super::GuestDeathSignal::from_linux(carrick_abi::LINUX_SIGKILL).expect("SIGKILL")
+            )
+        );
+    }
+}

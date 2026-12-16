@@ -1336,6 +1336,45 @@ pub(crate) fn shared_futex_wake(
     i64::from(carrier_woken).max(ulock_woken.max(0))
 }
 
+/// Wake `wake` and requeue `requeue` waiters on the cross-process shared futex
+/// seam (`SharedFutexTable` + host ulock), returning `woken + requeued`.
+/// Shared by HVF (`binding.rs`) and carrier forward lowering (`forward.rs`).
+pub(crate) fn shared_futex_requeue(
+    shared: &carrick_thread::platform_futex::SharedFutexTable,
+    from: carrick_kernel::dispatch::SharedFutexTarget,
+    to: carrick_kernel::dispatch::SharedFutexTarget,
+    wake: u32,
+    requeue: u32,
+) -> i64 {
+    trace_shared_futex_requeue(0, from.waiter_key, to.waiter_key, wake, requeue, 0, 0);
+    let (carrier_woken, carrier_requeued) = shared.table().requeue(
+        carrick_thread::platform_futex::carrier_shared_futex_key(from.location),
+        carrick_thread::platform_futex::carrier_shared_futex_key(to.location),
+        wake,
+        requeue,
+    );
+    let (ulock_woken, ulock_requeued) = crate::ulock::requeue_counted(
+        from.location.wait_addr().raw(),
+        from.waiter_key,
+        to.location.wait_addr().raw(),
+        to.waiter_key,
+        wake,
+        requeue,
+    );
+    let woken = carrier_woken.max(ulock_woken);
+    let requeued = carrier_requeued.max(ulock_requeued);
+    trace_shared_futex_requeue(
+        1,
+        from.waiter_key,
+        to.waiter_key,
+        wake,
+        requeue,
+        woken,
+        requeued,
+    );
+    i64::from(woken + requeued)
+}
+
 pub(crate) fn trace_shared_futex_requeue(
     phase: u32,
     from_key: usize,
