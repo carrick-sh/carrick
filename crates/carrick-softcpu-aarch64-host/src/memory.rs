@@ -10,8 +10,10 @@ use crate::facade::SoftStage2;
 use carrick_guest_arch::FrameGpa;
 use carrick_hal::MemPerms;
 use carrick_hal::trap::TrapError;
+use carrick_softcpu_aarch64::AtomicRmwOp;
 use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, AtomicWidth, CodeGeneration, GuestMemory, InlineRunMemory, MemoryFault,
+    AtomicOrdering, AtomicWidth, CodeGeneration, ExclusiveShape, ExclusiveToken, ExclusiveValue,
+    GuestMemory, InlineRunMemory, MemoryFault,
 };
 use carrick_softcpu_aarch64::state::VirtualAddress;
 use carrick_softmmu::{ExtentTableId, PAGE_SIZE_4K};
@@ -304,7 +306,7 @@ impl GuestMemory for SoftMemory {
         self.stage2.atomic_store(address, width, value, ordering)
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -312,40 +314,42 @@ impl GuestMemory for SoftMemory {
         desired: u64,
         success: AtomicOrdering,
         failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         self.stage2
-            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
     }
 
-    fn atomic_fetch_add(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
-        addend: u64,
+        op: AtomicRmwOp,
+        operand: u64,
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         self.stage2
-            .atomic_fetch_add(address, width, addend, ordering)
+            .atomic_rmw(address, width, op, operand, ordering)
     }
 
-    fn atomic_load_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
+        shape: ExclusiveShape,
         ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        self.stage2.atomic_load_u128(address, ordering)
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        self.stage2.exclusive_load(address, shape, ordering)
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
         self.stage2
-            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
+            .exclusive_store(address, token, shape, value, ordering)
     }
 
     fn inline_ram_page(
@@ -1687,13 +1691,34 @@ mod tests",
     /// `SoftStage2RunView` + `MeasuredMemory` + `handler::execute`) concurrency
     /// witness for #4164:
     ///
-    /// Races a guest `LDAXR`/`STLXR` 64-bit CAS loop, a 2x32-bit `LDAXP`/`STLXP`
-    /// loop, a 2x64-bit 128-bit `LDAXP`/`STLXP` loop, and an `LDADDAL` RMW loop
-    /// directly against a concurrent host thread mutating the exact same
-    /// `SoftStage2` RAM page via host `AtomicU64` (modeling `ZoneTables`
-    /// `record_map`/`slot.lock`/`incarnation` races with the WaitService
-    /// reactor). Also witnesses stage-2 read-only refusal (`PermissionDenied`,
-    /// memory unchanged) and code-page invalidation on `STLXR`/`LDADDAL`.
+    /// End-to-end production-entry (`run_controlled` -> `SoftStage2RunView` ->
+    /// `MeasuredMemory` -> `handler::execute` -> `SoftStage2`) witnesses for
+    /// both coherency domains (#4168 round 19):
+    ///
+    /// 1. `GuestExclusive`: live two-thread A->B->A peer write invalidates
+    ///    `STLXR` (`status = 1`).
+    /// 2. `GuestExclusive`: live two-thread same-granule different-word (`+56`)
+    ///    peer write invalidates `STLXR` (`status = 1`), while a
+    ///    different-granule (`+64`) peer write still allows `STLXR`
+    ///    (`status = 0`).
+    /// 3. `GuestExclusive`: concurrent 64-bit `LDAXR`/`STLXR` increment loop
+    ///    against a coherent peer thread loses zero updates.
+    /// 4. `GuestExclusive`: concurrent 128-bit `LDAXP`/`STLXP` pair loop (split
+    ///    into two 64-bit ops under the granule lock — zero `AtomicU128`, zero
+    ///    mixed-size overlap) against a coherent 64-bit peer updating the upper
+    ///    word loses zero updates.
+    /// 5. `HostSharedAbi` (`ZoneTables` / `EL1_REGION_BASE` model): concurrent
+    ///    64-bit LSE `CASAL X`, 32-bit LSE `CASAL W`, and 64-bit `LDADDAL X`
+    ///    loops against a raw host thread executing plain `AtomicU64` /
+    ///    `AtomicU32` (same width, no granule lock) lose zero updates.
+    /// 6. `HostSharedAbi` negative refusal: `LDAXR`/`STLXR` and `LDAXP`/`STLXP`
+    ///    against a `HostSharedAbi` window fail closed (`status = 1`, memory
+    ///    unchanged).
+    /// 7. Stage-2 permissions: read-only stage-2 page refuses `STLXR`,
+    ///    `LDADDAL`, and `CASAL` with `Stage2AbortReason::PermissionDenied`
+    ///    without mutating memory.
+    /// 8. Code-tracked page invalidation: advances `code_epoch` on `STLXR` and
+    ///    `CASAL`, while a failed `STLXR` does not mutate memory.
     #[test]
     fn soft_stage2_atomics_are_coherent_against_concurrent_host_peer() {
         use carrick_mem::arch_sysregs::{
@@ -1712,20 +1737,22 @@ mod tests",
             BlockExit, BlockLimits, Terminator, TranslatedBlock,
         };
         use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+        use std::ptr::NonNull;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
         const PAGE: u64 = PAGE_SIZE_4K;
         const CODE: u64 = 0x1_0000;
         const DATA: u64 = 0x2_0000;
         const RO_DATA: u64 = 0x3_0000;
         const TABLES: u64 = 0x4_0000;
+        const HOST_SHARED: u64 = 0x5_0000;
         const HVC_DONE: u32 = 0xd400_0042; // hvc #2
         const ITERS: u64 = 40_000;
 
-        /// Minimal block executor that runs only the non-memory ALU/branch
-        /// prefix instructions (`ADD Xd, Xn, #1`, `SUBS Xd, Xn, #1`, `CBNZ`)
-        /// while routing every `LDAXR`/`STLXR`/`LDAXP`/`STLXP`/`LDADDAL`/`HVC`
+        /// Minimal block executor running only non-memory ALU/branch prefix
+        /// instructions (`ADD`, `SUBS`, `SUB`, `MOV`, `CBNZ`) while routing
+        /// every `LDAXR`/`STLXR`/`LDAXP`/`STLXP`/`CASAL`/`LDADDAL`/`HVC`
         /// through the real production `dispatch::run_controlled` ->
         /// `SoftStage2RunView` -> `MeasuredMemory` -> `handler::execute` path.
         struct AtomicLoopExecutor;
@@ -1773,6 +1800,32 @@ mod tests",
                             OperandRegister::Gpr(Gpr::new(rd).unwrap()),
                             RegisterValue(v.wrapping_sub(imm)),
                         );
+                    // MOV Xd, Xm (`ORR Xd, XZR, Xm`: 0xaa00_03e0)
+                    } else if (w & 0xffe0_ffe0) == 0xaa00_03e0 {
+                        let rd = (w & 31) as u8;
+                        let rm = ((w >> 16) & 31) as u8;
+                        let v = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rm).unwrap()))
+                            .0;
+                        cpu.write_operand(
+                            OperandRegister::Gpr(Gpr::new(rd).unwrap()),
+                            RegisterValue(v),
+                        );
+                    // SUB Xd, Xn, Xm (shifted register, shift=0: 0xcb00_0000)
+                    } else if (w & 0xffe0_fc00) == 0xcb00_0000 {
+                        let rd = (w & 31) as u8;
+                        let rn = ((w >> 5) & 31) as u8;
+                        let rm = ((w >> 16) & 31) as u8;
+                        let lhs = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rn).unwrap()))
+                            .0;
+                        let rhs = cpu
+                            .read_operand(OperandRegister::Gpr(Gpr::new(rm).unwrap()))
+                            .0;
+                        cpu.write_operand(
+                            OperandRegister::Gpr(Gpr::new(rd).unwrap()),
+                            RegisterValue(lhs.wrapping_sub(rhs)),
+                        );
                     // CBNZ Wt/Xt, label
                     } else if (w & 0x7f00_0000) == 0x3500_0000 {
                         let sf = (w >> 31) != 0;
@@ -1817,12 +1870,38 @@ mod tests",
             }
         }
 
+        #[repr(C, align(4096))]
+        struct HostSharedPage([u8; PAGE as usize]);
+
+        let mut host_shared_backing = Box::new(HostSharedPage([0u8; PAGE as usize]));
+        let host_shared_ptr = NonNull::new(host_shared_backing.0.as_mut_ptr()).unwrap();
+        let host_shared_addr = host_shared_ptr.as_ptr() as usize;
+
         let put = |memory: &mut SoftMemory, gpa: u64, bytes: &[u8]| {
             memory.write(VirtualAddress(gpa), bytes).unwrap();
         };
         let mut memory = SoftMemory::new().expect("allocate SoftMemory");
         for frame in [CODE, DATA, RO_DATA] {
             memory.map_zero(FrameGpa::new(frame)).unwrap();
+        }
+        // Map `HOST_SHARED` as an external shared stage-2 window (`HostSharedAbi`),
+        // modeling `EL1_REGION_BASE` / `ZoneTables` mutated by raw host atomics.
+        // SAFETY: `host_shared_backing` outlives `memory` (dropped after `memory`).
+        unsafe {
+            memory
+                .stage2_mut()
+                .map_external_stage2(
+                    HOST_SHARED,
+                    host_shared_ptr,
+                    PAGE,
+                    MemPerms {
+                        read: true,
+                        write: true,
+                        exec: false,
+                    },
+                    true,
+                )
+                .unwrap();
         }
         memory
             .stage2_mut()
@@ -1845,17 +1924,17 @@ mod tests",
         put(&mut memory, l0, &(l1 | TABLE).to_le_bytes());
         put(&mut memory, l1, &(l2 | TABLE).to_le_bytes());
         put(&mut memory, l2, &(l3 | TABLE).to_le_bytes());
-        for frame in [CODE, DATA, RO_DATA] {
+        for frame in [CODE, DATA, RO_DATA, HOST_SHARED] {
             let idx = (frame >> 12) & 511;
             put(&mut memory, l3 + idx * 8, &(frame | LEAF).to_le_bytes());
         }
 
-        // Obtain the pinned host RAM address of DATA (lives as long as `memory`).
         let data_host_addr = memory
             .inline_ram_page(FrameGpa::new(DATA), true)
             .expect("DATA writable host loan")
             .host_va()
             .raw();
+        let granules = memory.stage2().exclusive_granules();
 
         let make_cpu = |pc: u64, x0: u64, x4: u64| {
             let mut cpu = CpuState::default();
@@ -1877,7 +1956,267 @@ mod tests",
             cpu
         };
 
-        // 1. Concurrent 64-bit LDAXR/STLXR CAS increment race against host AtomicU64.
+        let mut monitor = ExclusiveMonitor::default();
+        let mut exec = AtomicLoopExecutor;
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+
+        // =====================================================================
+        // A1 & A2. Live two-thread ABA + same-granule different-word + different
+        //          granule positive witness on GuestExclusive through production
+        //          `run_controlled` -> `SoftStage2RunView` -> `handler::execute`.
+        // =====================================================================
+        let prog_ldxr_pause_stxr: [u32; 5] = [
+            0xc85f_fc01, // 0: ldaxr x1, [x0]
+            HVC_DONE,    // 4: hvc #2 (hand off to peer thread between LDXR and STXR)
+            0x9100_0421, // 8: add x1, x1, #1
+            0xc802_fc01, // 12: stlxr w2, x1, [x0]
+            HVC_DONE,    // 16: hvc #2
+        ];
+        for (i, w) in prog_ldxr_pause_stxr.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x500 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let sentinel = 0x8000_1111_2222_3333u64;
+
+        // A1: Live two-thread A->B->A peer write on [DATA].
+        put(&mut memory, DATA, &sentinel.to_le_bytes());
+        let mut cpu = make_cpu(CODE + 0x500, DATA, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert!(monitor.is_open(), "monitor must be open after LDAXR");
+
+        let g_aba = Arc::clone(&granules);
+        let aba_peer = std::thread::spawn(move || {
+            // Write A -> B -> A through the shared ExclusiveGranuleTable.
+            let _ = g_aba.with_write_range(DATA, 8, || -> Result<(), ()> {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        0x9000_cafe_babe_0001u64.to_le_bytes().as_ptr(),
+                        data_host_addr as *mut u8,
+                        8,
+                    );
+                }
+                Ok(())
+            });
+            let _ = g_aba.with_write_range(DATA, 8, || -> Result<(), ()> {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sentinel.to_le_bytes().as_ptr(),
+                        data_host_addr as *mut u8,
+                        8,
+                    );
+                }
+                Ok(())
+            });
+        });
+        aba_peer.join().unwrap();
+
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            1,
+            "live two-thread A->B->A peer write must fail STLXR (status = 1)"
+        );
+        let mut obs_bytes = [0u8; 8];
+        memory.read(VirtualAddress(DATA), &mut obs_bytes).unwrap();
+        assert_eq!(
+            u64::from_le_bytes(obs_bytes),
+            sentinel,
+            "failed STLXR after A->B->A must leave memory byte-identical"
+        );
+
+        // A2: Live two-thread same-granule different-word (+56) peer write.
+        let mut cpu = make_cpu(CODE + 0x500, DATA, 0);
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(monitor.is_open());
+
+        let g_same = Arc::clone(&granules);
+        let same_granule_peer = std::thread::spawn(move || {
+            let _ = g_same.with_write_range(DATA + 56, 8, || -> Result<(), ()> {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        0xdead_beef_cafe_0007u64.to_le_bytes().as_ptr(),
+                        (data_host_addr + 56) as *mut u8,
+                        8,
+                    );
+                }
+                Ok(())
+            });
+        });
+        same_granule_peer.join().unwrap();
+
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            1,
+            "live two-thread peer write to +56 in the same 64B granule must fail STLXR"
+        );
+        memory.read(VirtualAddress(DATA), &mut obs_bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(obs_bytes), sentinel);
+
+        // Positive control: live two-thread peer write to a DIFFERENT 64B granule (+64).
+        let mut cpu = make_cpu(CODE + 0x500, DATA, 0);
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        let g_diff = Arc::clone(&granules);
+        let diff_granule_peer = std::thread::spawn(move || {
+            let _ = g_diff.with_write_range(DATA + 64, 8, || -> Result<(), ()> {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        0x1122_3344_5566_7788u64.to_le_bytes().as_ptr(),
+                        (data_host_addr + 64) as *mut u8,
+                        8,
+                    );
+                }
+                Ok(())
+            });
+        });
+        diff_granule_peer.join().unwrap();
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            0,
+            "live two-thread peer write to +64 (different granule) must allow STLXR"
+        );
+        memory.read(VirtualAddress(DATA), &mut obs_bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(obs_bytes), sentinel + 1);
+
+        // A2b: Host `write_gpa_bytes` writing the exact same value (A->A) into
+        // the reserved granule must also advance the granule generation and
+        // invalidate `STLXR` (`status = 1`), leaving memory byte-identical.
+        let mut cpu = make_cpu(CODE + 0x500, DATA, 0);
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(monitor.is_open());
+        let same_val = sentinel + 1;
+        memory
+            .stage2_mut()
+            .write_gpa_bytes(DATA, &same_val.to_le_bytes())
+            .unwrap();
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            1,
+            "host write_gpa_bytes (even A->A) must invalidate open STLXR (status = 1)"
+        );
+        memory.read(VirtualAddress(DATA), &mut obs_bytes).unwrap();
+        assert_eq!(u64::from_le_bytes(obs_bytes), same_val);
+
+        // =====================================================================
+        // A3. Concurrent 64-bit LDAXR/STLXR increment race against coherent peer.
+        // =====================================================================
         let prog_cas64: [u32; 7] = [
             0xc85f_fc01, // 0: ldaxr x1, [x0]
             0x9100_0421, // 4: add   x1, x1, #1
@@ -1893,16 +2232,32 @@ mod tests",
         put(&mut memory, DATA, &0u64.to_le_bytes());
 
         let done = Arc::new(AtomicBool::new(false));
-        let done_host = Arc::clone(&done);
+        let done_peer = Arc::clone(&done);
+        let g_peer = Arc::clone(&granules);
         let peer = std::thread::spawn(move || -> u64 {
-            // SAFETY: `memory` outlives `peer.join()`; `DATA` is 4 KiB aligned.
-            let word = unsafe { &*(data_host_addr as *const AtomicU64) };
             let mut adds = 0u64;
-            while !done_host.load(Ordering::Acquire) {
-                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            while !done_peer.load(Ordering::Acquire) {
+                let mut after = 0u64;
+                let _ = g_peer.with_write_range(DATA, 8, || -> Result<(), ()> {
+                    unsafe {
+                        let mut buf = [0u8; 8];
+                        core::ptr::copy_nonoverlapping(
+                            data_host_addr as *const u8,
+                            buf.as_mut_ptr(),
+                            8,
+                        );
+                        after = u64::from_le_bytes(buf).wrapping_add(1);
+                        core::ptr::copy_nonoverlapping(
+                            after.to_le_bytes().as_ptr(),
+                            data_host_addr as *mut u8,
+                            8,
+                        );
+                    }
+                    Ok(())
+                });
                 adds += 1;
-                for _ in 0..4096 {
-                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                for _ in 0..256 {
+                    if done_peer.load(Ordering::Acquire) {
                         break;
                     }
                     core::hint::spin_loop();
@@ -1911,11 +2266,6 @@ mod tests",
             adds
         });
         let mut cpu = make_cpu(CODE, DATA, ITERS);
-        let mut monitor = ExclusiveMonitor::default();
-        let mut exec = AtomicLoopExecutor;
-        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
-        let control = RunControl::default();
-        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
         let report = run_controlled(
             &mut cpu,
             &mut monitor,
@@ -1930,8 +2280,8 @@ mod tests",
             &mut cache,
         );
         done.store(true, Ordering::Release);
-        let host_adds = peer.join().unwrap();
-        assert!(host_adds > 0, "host peer must contend concurrently");
+        let peer_adds = peer.join().unwrap();
+        assert!(peer_adds > 0, "coherent peer must contend concurrently");
         assert!(matches!(
             report.stop,
             Stop::Event {
@@ -1943,76 +2293,14 @@ mod tests",
         memory.read(VirtualAddress(DATA), &mut final_bytes).unwrap();
         assert_eq!(
             u64::from_le_bytes(final_bytes),
-            ITERS + host_adds,
-            "64-bit LDAXR/STLXR lost updates against concurrent host AtomicU64"
+            ITERS + peer_adds,
+            "64-bit LDAXR/STLXR lost updates against coherent peer"
         );
 
-        // 2. Concurrent LDADDAL RMW increment race against host AtomicU64.
-        let prog_ldadd: [u32; 4] = [
-            0xf8e1_0002, // 0: ldaddal x1, x2, [x0]
-            0xf100_0484, // 4: subs x4, x4, #1
-            0xb5ff_ffc4, // 8: cbnz x4, -8 (-> 0)
-            HVC_DONE,    // 12: hvc #2
-        ];
-        for (i, w) in prog_ldadd.into_iter().enumerate() {
-            put(&mut memory, CODE + 0x100 + 4 * i as u64, &w.to_le_bytes());
-        }
-        put(&mut memory, DATA + 0x40, &0u64.to_le_bytes());
-        let done = Arc::new(AtomicBool::new(false));
-        let done_host = Arc::clone(&done);
-        let peer_addr = data_host_addr + 0x40;
-        let peer = std::thread::spawn(move || -> u64 {
-            // SAFETY: `memory` outlives `peer.join()`; offset 0x40 is 8-byte aligned.
-            let word = unsafe { &*(peer_addr as *const AtomicU64) };
-            let mut adds = 0u64;
-            while !done_host.load(Ordering::Acquire) {
-                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-                adds += 1;
-                for _ in 0..4096 {
-                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
-            }
-            adds
-        });
-        let mut cpu = make_cpu(CODE + 0x100, DATA + 0x40, ITERS);
-        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
-        let report = run_controlled(
-            &mut cpu,
-            &mut monitor,
-            &mut memory,
-            &mut exec,
-            BlockLimits::default(),
-            ITERS * 16,
-            Controls {
-                control: &control,
-                tenure: &mut tenure,
-            },
-            &mut cache,
-        );
-        done.store(true, Ordering::Release);
-        let host_adds = peer.join().unwrap();
-        assert!(host_adds > 0, "host peer must contend concurrently");
-        assert!(matches!(
-            report.stop,
-            Stop::Event {
-                event: Event::ProviderExit(_),
-                ..
-            }
-        ));
-        memory
-            .read(VirtualAddress(DATA + 0x40), &mut final_bytes)
-            .unwrap();
-        assert_eq!(
-            u64::from_le_bytes(final_bytes),
-            ITERS + host_adds,
-            "LDADDAL lost updates against concurrent host AtomicU64::fetch_add"
-        );
-
-        // 3. Concurrent 128-bit LDAXP/STLXP pair increment race against host AtomicU64
-        //    updating the high 64-bit word (proving full 128-bit atomicity!).
+        // =====================================================================
+        // A4. Concurrent 128-bit LDAXP/STLXP pair increment race against coherent
+        //     64-bit peer on the upper word (+8): ZERO AtomicU128, ZERO UB!
+        // =====================================================================
         let prog_cas128: [u32; 8] = [
             0xc87f_8c01, // 0: ldaxp x1, x3, [x0]
             0x9100_0421, // 4: add   x1, x1, #1
@@ -2029,17 +2317,32 @@ mod tests",
         put(&mut memory, DATA + 0x80, &0u64.to_le_bytes());
         put(&mut memory, DATA + 0x88, &0u64.to_le_bytes());
         let done = Arc::new(AtomicBool::new(false));
-        let done_host = Arc::clone(&done);
+        let done_peer = Arc::clone(&done);
+        let g_peer128 = Arc::clone(&granules);
         let peer_hi_addr = data_host_addr + 0x88;
         let peer = std::thread::spawn(move || -> u64 {
-            // SAFETY: `memory` outlives `peer.join()`; offset 0x88 is 8-byte aligned.
-            let hi = unsafe { &*(peer_hi_addr as *const AtomicU64) };
             let mut adds = 0u64;
-            while !done_host.load(Ordering::Acquire) {
-                let after = hi.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+            while !done_peer.load(Ordering::Acquire) {
+                let _ = g_peer128.with_write_range(DATA + 0x88, 8, || -> Result<(), ()> {
+                    unsafe {
+                        let mut buf = [0u8; 8];
+                        core::ptr::copy_nonoverlapping(
+                            peer_hi_addr as *const u8,
+                            buf.as_mut_ptr(),
+                            8,
+                        );
+                        let next = u64::from_le_bytes(buf).wrapping_add(1);
+                        core::ptr::copy_nonoverlapping(
+                            next.to_le_bytes().as_ptr(),
+                            peer_hi_addr as *mut u8,
+                            8,
+                        );
+                    }
+                    Ok(())
+                });
                 adds += 1;
-                for _ in 0..4096 {
-                    if hi.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                for _ in 0..256 {
+                    if done_peer.load(Ordering::Acquire) {
                         break;
                     }
                     core::hint::spin_loop();
@@ -2062,8 +2365,11 @@ mod tests",
             &mut cache,
         );
         done.store(true, Ordering::Release);
-        let host_adds = peer.join().unwrap();
-        assert!(host_adds > 0, "host peer must contend concurrently");
+        let peer_adds = peer.join().unwrap();
+        assert!(
+            peer_adds > 0,
+            "coherent 64-bit peer must contend concurrently"
+        );
         assert!(matches!(
             report.stop,
             Stop::Event {
@@ -2081,12 +2387,313 @@ mod tests",
             .unwrap();
         assert_eq!(
             (u64::from_le_bytes(lo_bytes), u64::from_le_bytes(hi_bytes)),
-            (ITERS, ITERS + host_adds),
-            "128-bit LDAXP/STLXP lost updates against concurrent host AtomicU64 on upper word"
+            (ITERS, ITERS + peer_adds),
+            "128-bit LDAXP/STLXP lost updates against coherent 64-bit peer on upper word"
         );
 
-        // 4. Negative witness: stage-2 read-only page refuses STLXR and LDADDAL
-        //    with Stage2AbortReason::PermissionDenied and leaves memory intact.
+        // =====================================================================
+        // B1–B3. HostSharedAbi (ZoneTables model): raw host AtomicU64/AtomicU32
+        //        racing directly against guest LSE CASAL X, CASAL W, and LDADDAL X.
+        // =====================================================================
+        let prog_casal64: [u32; 10] = [
+            0x9100_0423, // 0: add   x3, x1, #1
+            0xaa01_03e2, // 4: mov   x2, x1
+            0xc8e2_fc03, // 8: casal x2, x3, [x0]
+            0xcb01_0045, // 12: sub  x5, x2, x1
+            0xaa02_03e1, // 16: mov  x1, x2
+            0xb5ff_ff65, // 20: cbnz x5, -20 (-> 0)
+            0x9100_0421, // 24: add  x1, x1, #1
+            0xf100_0484, // 28: subs x4, x4, #1
+            0xb5ff_ff04, // 32: cbnz x4, -32 (-> 0)
+            HVC_DONE,    // 36: hvc  #2
+        ];
+        for (i, w) in prog_casal64.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x600 + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, HOST_SHARED, &0u64.to_le_bytes());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
+        let peer = std::thread::spawn(move || -> u64 {
+            // SAFETY: `host_shared_backing` outlives `peer.join()`; 4 KiB aligned.
+            let word = unsafe { &*(host_shared_addr as *const AtomicU64) };
+            let mut adds = 0u64;
+            while !done_host.load(Ordering::Acquire) {
+                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            adds
+        });
+        let mut cpu = make_cpu(CODE + 0x600, HOST_SHARED, ITERS);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 256,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        done.store(true, Ordering::Release);
+        let host_adds = peer.join().unwrap();
+        assert!(
+            host_adds > 0,
+            "host AtomicU64 peer must contend concurrently"
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        memory
+            .read(VirtualAddress(HOST_SHARED), &mut final_bytes)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(final_bytes),
+            ITERS + host_adds,
+            "64-bit LSE CASAL lost updates against concurrent raw host AtomicU64"
+        );
+
+        // B2: 32-bit LSE CASAL W against raw host AtomicU32 (same 32-bit width!).
+        let prog_casal32: [u32; 10] = [
+            0x9100_0423, // 0: add   x3, x1, #1
+            0xaa01_03e2, // 4: mov   x2, x1
+            0x88e2_fc03, // 8: casal w2, w3, [x0]
+            0xcb01_0045, // 12: sub  x5, x2, x1
+            0xaa02_03e1, // 16: mov  x1, x2
+            0xb5ff_ff65, // 20: cbnz x5, -20 (-> 0)
+            0x9100_0421, // 24: add  x1, x1, #1
+            0xf100_0484, // 28: subs x4, x4, #1
+            0xb5ff_ff04, // 32: cbnz x4, -32 (-> 0)
+            HVC_DONE,    // 36: hvc  #2
+        ];
+        for (i, w) in prog_casal32.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x640 + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, HOST_SHARED + 0x20, &0u32.to_le_bytes());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
+        let peer_u32_addr = host_shared_addr + 0x20;
+        let peer = std::thread::spawn(move || -> u32 {
+            // SAFETY: `host_shared_backing` outlives `peer.join()`; offset 0x20 is 4-byte aligned.
+            let word = unsafe { &*(peer_u32_addr as *const AtomicU32) };
+            let mut adds = 0u32;
+            while !done_host.load(Ordering::Acquire) {
+                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            adds
+        });
+        let mut cpu = make_cpu(CODE + 0x640, HOST_SHARED + 0x20, ITERS);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 256,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        done.store(true, Ordering::Release);
+        let host_adds32 = peer.join().unwrap();
+        assert!(
+            host_adds32 > 0,
+            "host AtomicU32 peer must contend concurrently"
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        let mut final_u32 = [0u8; 4];
+        memory
+            .read(VirtualAddress(HOST_SHARED + 0x20), &mut final_u32)
+            .unwrap();
+        assert_eq!(
+            u32::from_le_bytes(final_u32),
+            (ITERS as u32).wrapping_add(host_adds32),
+            "32-bit LSE CASAL lost updates against concurrent raw host AtomicU32"
+        );
+
+        // B3: Concurrent LDADDAL X RMW increment race against raw host AtomicU64.
+        let prog_ldadd: [u32; 4] = [
+            0xf8e1_0002, // 0: ldaddal x1, x2, [x0]
+            0xf100_0484, // 4: subs x4, x4, #1
+            0xb5ff_ffc4, // 8: cbnz x4, -8 (-> 0)
+            HVC_DONE,    // 12: hvc #2
+        ];
+        for (i, w) in prog_ldadd.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x100 + 4 * i as u64, &w.to_le_bytes());
+        }
+        put(&mut memory, HOST_SHARED + 0x40, &0u64.to_le_bytes());
+        let done = Arc::new(AtomicBool::new(false));
+        let done_host = Arc::clone(&done);
+        let peer_addr = host_shared_addr + 0x40;
+        let peer = std::thread::spawn(move || -> u64 {
+            // SAFETY: `host_shared_backing` outlives `peer.join()`; offset 0x40 is 8-byte aligned.
+            let word = unsafe { &*(peer_addr as *const AtomicU64) };
+            let mut adds = 0u64;
+            while !done_host.load(Ordering::Acquire) {
+                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                adds += 1;
+                for _ in 0..4096 {
+                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+            }
+            adds
+        });
+        let mut cpu = make_cpu(CODE + 0x100, HOST_SHARED + 0x40, ITERS);
+        cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            ITERS * 16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        done.store(true, Ordering::Release);
+        let host_adds = peer.join().unwrap();
+        assert!(
+            host_adds > 0,
+            "host AtomicU64 peer must contend concurrently"
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(_),
+                ..
+            }
+        ));
+        memory
+            .read(VirtualAddress(HOST_SHARED + 0x40), &mut final_bytes)
+            .unwrap();
+        assert_eq!(
+            u64::from_le_bytes(final_bytes),
+            ITERS + host_adds,
+            "LDADDAL lost updates against concurrent raw host AtomicU64::fetch_add"
+        );
+
+        // B4: Negative witness — HostSharedAbi refuses STLXR and 128-bit STLXP
+        //     (status = 1, memory byte-identical).
+        let shared_orig_lo = 0x8000_aaaa_bbbb_0001u64;
+        let shared_orig_hi = 0x8000_cccc_dddd_0002u64;
+        put(
+            &mut memory,
+            HOST_SHARED + 0x80,
+            &shared_orig_lo.to_le_bytes(),
+        );
+        put(
+            &mut memory,
+            HOST_SHARED + 0x88,
+            &shared_orig_hi.to_le_bytes(),
+        );
+        let prog_shared_stxr: [u32; 4] = [
+            0xc85f_fc01, // ldaxr x1, [x0]
+            0x9100_0421, // add x1, x1, #1
+            0xc802_fc01, // stlxr w2, x1, [x0]
+            HVC_DONE,
+        ];
+        for (i, w) in prog_shared_stxr.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x700 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let mut cpu = make_cpu(CODE + 0x700, HOST_SHARED + 0x80, 0);
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            1,
+            "HostSharedAbi must refuse STLXR (status = 1)"
+        );
+        let prog_shared_stxp: [u32; 5] = [
+            0xc87f_8c01, // ldaxp x1, x3, [x0]
+            0x9100_0421, // add x1, x1, #1
+            0x9100_0463, // add x3, x3, #1
+            0xc822_8c01, // stlxp w2, x1, x3, [x0]
+            HVC_DONE,
+        ];
+        for (i, w) in prog_shared_stxp.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x740 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let mut cpu = make_cpu(CODE + 0x740, HOST_SHARED + 0x80, 0);
+        let _ = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            16,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                .0,
+            1,
+            "HostSharedAbi must refuse 128-bit STLXP (status = 1)"
+        );
+        memory
+            .read(VirtualAddress(HOST_SHARED + 0x80), &mut lo_bytes)
+            .unwrap();
+        memory
+            .read(VirtualAddress(HOST_SHARED + 0x88), &mut hi_bytes)
+            .unwrap();
+        assert_eq!(
+            (u64::from_le_bytes(lo_bytes), u64::from_le_bytes(hi_bytes)),
+            (shared_orig_lo, shared_orig_hi),
+            "refused STLXR/STLXP on HostSharedAbi must leave memory byte-identical"
+        );
+
+        // =====================================================================
+        // C1. Negative witness: stage-2 read-only page refuses STLXR, LDADDAL,
+        //     and CASAL with Stage2AbortReason::PermissionDenied.
+        // =====================================================================
         let prog_ro_stxr: [u32; 3] = [
             0xc85f_fc01, // ldaxr x1, [x0]
             0xc802_fc01, // stlxr w2, x1, [x0]
@@ -2173,8 +2780,50 @@ mod tests",
             })
         );
 
-        // 5. Code-page invalidation witness: STLXR writing to a code-tracked
-        //    page must advance code_generation and code_epoch.
+        let prog_ro_casal: [u32; 2] = [0xc8e2_fc03, HVC_DONE];
+        for (i, w) in prog_ro_casal.into_iter().enumerate() {
+            put(&mut memory, CODE + 0x380 + 4 * i as u64, &w.to_le_bytes());
+        }
+        let mut cpu = make_cpu(CODE + 0x380, RO_DATA, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut memory,
+            &mut exec,
+            BlockLimits::default(),
+            8,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::MemoryFault(carrick_softcpu_aarch64::handler::MemoryFault {
+                        address,
+                    }),
+                    ..
+                } if address == VirtualAddress(RO_DATA)
+            ),
+            "CASAL to stage-2 read-only page must fault, got {:?}",
+            report.stop
+        );
+        assert_eq!(
+            memory.stage2().last_abort(),
+            Some(crate::facade::Stage2Abort {
+                gpa: RO_DATA,
+                access: Stage2AbortAccess::Write,
+                reason: Stage2AbortReason::PermissionDenied,
+            })
+        );
+
+        // =====================================================================
+        // C2. Code-page invalidation witness: STLXR writing to a code-tracked
+        //     page must advance code_epoch.
+        // =====================================================================
         let code_target = CODE + 0x800;
         let gen_before = memory
             .mark_code_page(FrameGpa::new(CODE))
@@ -2225,5 +2874,9 @@ mod tests",
             memory.code_epoch() > epoch_after_put && epoch_after_put > epoch_before,
             "STLXR to code-tracked page must bump code_epoch"
         );
+
+        // Drop `memory` explicitly before `host_shared_backing` leaves scope.
+        drop(memory);
+        drop(host_shared_backing);
     }
 }

@@ -705,7 +705,6 @@ dependencies = [
  "carrick-softmmu",
  "carrick-vfs",
  "libc",
- "portable-atomic",
 ]
 
 [[package]]

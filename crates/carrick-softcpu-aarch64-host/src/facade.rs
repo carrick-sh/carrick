@@ -63,15 +63,16 @@ use carrick_softcpu_aarch64::dispatch::{
 };
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor,
-    GuestMemory as SoftGuestMemory, InlineRunMemory, MemoryFault,
+    AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveGranuleTable, ExclusiveMonitor,
+    ExclusiveShape, ExclusiveToken, ExclusiveValue, GuestMemory as SoftGuestMemory,
+    InlineRunMemory, MemoryFault, apply_atomic_rmw,
 };
 use carrick_softcpu_aarch64::state::{
     CounterSource, CpuState, ProgramCounter, Pstate, RegisterValue, SavedPstate, Sctlr,
     StackPointer, SystemValue, VirtualAddress,
 };
 use carrick_softcpu_aarch64::translate::BlockLimits;
-use carrick_softcpu_aarch64::{Gpr, Hint, OperandRegister};
+use carrick_softcpu_aarch64::{AtomicRmwOp, Gpr, Hint, OperandRegister};
 use carrick_softmmu::arbiter::{HandoffSeat, SeatArbiter};
 use carrick_softmmu::block_cache::{CodeFootprint, ResidencyBudget, ResidencyCensus};
 use carrick_softmmu::{ExtentRecord, ExtentTable, OwnerGeneration, PAGE_SIZE_4K};
@@ -603,6 +604,26 @@ impl WindowBacking {
     }
 }
 
+/// Memory coherency domain for one stage-2 window (#4168 round 19).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage2Coherency {
+    /// Guest-owned memory: every concurrent writer synchronizes through
+    /// `SoftStage2`'s `ExclusiveGranuleTable`. Exclusives (`LDXR`/`STXR`/
+    /// `LDXP`/`STXP`) observe every peer write to the 64-byte granule
+    /// (including A->B->A and same-granule other-word writes), and all widths
+    /// (1/2/4/8/16 bytes) are strictly happens-before ordered under the
+    /// granule lock with zero mixed-size concurrent atomics.
+    GuestExclusive,
+    /// Host-concurrent ABI memory (`LINUX_EL1_KERNEL_BASE` / `ZoneTables`,
+    /// `EL1_IPC_*`, `RetainedMetadata`, `FD_CEILING`): host threads directly
+    /// access typed `AtomicBool`/`AtomicU32`/`AtomicU64` fields outside
+    /// `ExclusiveGranuleTable`. Guest accesses use same-width host scalar
+    /// atomics (ARMv8.1 LSE `CAS`/`SWP`/`LDADD`/`LDCLR`/`LDSET`/`LDEOR`/
+    /// `LD*MAX`/`LD*MIN`, `LDAR`/`STLR`, aligned `LDR`/`STR`), never cast to
+    /// `AtomicU128`, and `StoreExclusive` fails closed (`status = 1`).
+    HostSharedAbi,
+}
+
 /// What one soft stage-2 window's backend mapping owns in the carrier core:
 /// its host backing and its default permissions. The core keeps it until
 /// the window's unmap or the carrier's destroy.
@@ -610,6 +631,7 @@ struct WindowHost {
     default_perms: MemPerms,
     shared: bool,
     access: HostAccess,
+    coherency: Stage2Coherency,
     _backing: WindowBacking,
 }
 
@@ -650,6 +672,7 @@ struct WindowTemplate {
     default_perms: MemPerms,
     shared: bool,
     access: HostAccess,
+    coherency: Stage2Coherency,
 }
 
 impl WindowTemplate {
@@ -658,6 +681,7 @@ impl WindowTemplate {
             default_perms: host.default_perms,
             shared: host.shared,
             access: host.access,
+            coherency: host.coherency,
         }
     }
 
@@ -666,6 +690,7 @@ impl WindowTemplate {
             default_perms: self.default_perms,
             shared: self.shared,
             access: self.access,
+            coherency: self.coherency,
             _backing: backing,
         }
     }
@@ -696,6 +721,7 @@ struct Stage2Window {
     default_perms: MemPerms,
     shared: bool,
     access: HostAccess,
+    coherency: Stage2Coherency,
 }
 
 /// The soft carrier's one answer to a broken invariant of its records: a
@@ -974,6 +1000,7 @@ pub struct SoftStage2 {
     /// entries invalidate across vCPUs and host exits.
     tlb_generation: u64,
     last_abort: Option<Stage2Abort>,
+    granules: Arc<ExclusiveGranuleTable>,
     _ipc_pin: Option<Arc<dyn IpcWindowBacking>>,
 }
 
@@ -1012,8 +1039,15 @@ impl SoftStage2 {
             page_perms: BTreeMap::new(),
             tlb_generation: 1,
             last_abort: None,
+            granules: Arc::new(ExclusiveGranuleTable::new()),
             _ipc_pin: None,
         })
+    }
+
+    /// Shared 64-byte granule monitor backing `GuestExclusive` reservations.
+    #[cfg(test)]
+    pub(crate) fn exclusive_granules(&self) -> Arc<ExclusiveGranuleTable> {
+        Arc::clone(&self.granules)
     }
 
     fn bump_tlb_generation(&mut self) {
@@ -1123,6 +1157,7 @@ impl SoftStage2 {
             default_perms: view.host.default_perms,
             shared: view.host.shared,
             access: view.host.access,
+            coherency: view.host.coherency,
         };
         if len == 0 {
             (gpa <= window.end).then_some(window)
@@ -1240,6 +1275,23 @@ impl SoftStage2 {
         perms: MemPerms,
         shared: bool,
     ) -> Result<NonNull<u8>, TrapError> {
+        self.map_owned_anonymous_with_coherency(
+            gpa,
+            len,
+            perms,
+            shared,
+            Stage2Coherency::GuestExclusive,
+        )
+    }
+
+    fn map_owned_anonymous_with_coherency(
+        &mut self,
+        gpa: u64,
+        len: u64,
+        perms: MemPerms,
+        shared: bool,
+        coherency: Stage2Coherency,
+    ) -> Result<NonNull<u8>, TrapError> {
         let guest_len = self
             .geometry
             .align_up_guest(len)
@@ -1266,6 +1318,7 @@ impl SoftStage2 {
                 default_perms: perms,
                 shared,
                 access: HostAccess::ReadWrite,
+                coherency,
                 _backing: backing,
             },
         )?;
@@ -1682,6 +1735,7 @@ impl SoftStage2 {
                 default_perms: perms,
                 shared,
                 access,
+                coherency: Stage2Coherency::GuestExclusive,
                 _backing: backing,
             },
         )?;
@@ -1733,6 +1787,11 @@ impl SoftStage2 {
             .checked_add(guest_len)
             .ok_or_else(|| TrapError::Hypervisor("external stage-2 GPA overflow".to_owned()))?;
         let extent = Self::checked_window_extent(gpa, end)?;
+        let coherency = if shared || access == HostAccess::RetainedMetadata {
+            Stage2Coherency::HostSharedAbi
+        } else {
+            Stage2Coherency::GuestExclusive
+        };
         self.install_window(
             extent,
             host,
@@ -1740,6 +1799,7 @@ impl SoftStage2 {
                 default_perms: perms,
                 shared,
                 access,
+                coherency,
                 _backing: WindowBacking::External,
             },
         )?;
@@ -2046,15 +2106,17 @@ impl SoftStage2 {
                 dst.len()
             ))
         })?;
-        // SAFETY: `host_ptr` verified `dst.len()` readable bytes in one live window.
-        unsafe {
+        // SAFETY: `host_ptr` verified `dst.len()` readable bytes in one live
+        // window; the granule stripe lock(s) order against concurrent writers.
+        self.granules.with_read_range(gpa, dst.len(), || unsafe {
             core::ptr::copy_nonoverlapping(src.cast_const(), dst.as_mut_ptr(), dst.len());
-        }
+        });
         Ok(())
     }
 
     /// Host-side write to guest physical memory; revokes `ExtentTable` code
-    /// generations for every touched 4 KiB frame before mutating bytes.
+    /// generations for every touched 4 KiB frame and advances every touched
+    /// `ExclusiveGranuleTable` stripe before returning.
     pub fn write_gpa_bytes(&mut self, gpa: u64, bytes: &[u8]) -> Result<(), TrapError> {
         if bytes.is_empty() {
             return Ok(());
@@ -2081,10 +2143,17 @@ impl SoftStage2 {
                 })?;
             frame += GUEST_PAGE_BYTES;
         }
-        // SAFETY: `host_ptr` verified `bytes.len()` writable bytes in one live window.
-        unsafe {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        }
+        // SAFETY: `host_ptr` verified `bytes.len()` writable bytes in one live
+        // window; advancing every touched granule stripe invalidates any open
+        // guest exclusive reservation on those granules (including A->A writes).
+        let _ = self
+            .granules
+            .with_write_range(gpa, bytes.len(), || -> Result<(), ()> {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                }
+                Ok(())
+            });
         Ok(())
     }
 
@@ -2145,30 +2214,48 @@ impl SoftStage2 {
                 });
             }
             let win_offset = (at - window.start) as usize;
-            // SAFETY: `window_for_range` verified `chunk_len` bytes from `win_offset`.
-            // Naturally aligned 1/2/4/8-byte accesses use host relaxed atomics so
-            // handler loads against shared guest memory (e.g. `ZoneTables`) are
-            // single-copy atomic and free of Rust data races.
-            unsafe {
-                let src = window.host.as_ptr().add(win_offset).cast_const();
-                match chunk_len {
-                    1 => {
-                        bytes[0] = (&*src.cast::<AtomicU8>()).load(Ordering::Relaxed);
-                    }
-                    2 if (src as usize).is_multiple_of(2) => {
-                        let v = (&*src.cast::<AtomicU16>()).load(Ordering::Relaxed);
-                        bytes[..2].copy_from_slice(&v.to_ne_bytes());
-                    }
-                    4 if (src as usize).is_multiple_of(4) => {
-                        let v = (&*src.cast::<AtomicU32>()).load(Ordering::Relaxed);
-                        bytes[..4].copy_from_slice(&v.to_ne_bytes());
-                    }
-                    8 if (src as usize).is_multiple_of(8) => {
-                        let v = (&*src.cast::<AtomicU64>()).load(Ordering::Relaxed);
-                        bytes[..8].copy_from_slice(&v.to_ne_bytes());
-                    }
-                    _ => {
-                        core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), chunk_len);
+            let src = unsafe { window.host.as_ptr().add(win_offset).cast_const() };
+            match window.coherency {
+                Stage2Coherency::GuestExclusive => {
+                    // SAFETY: `window_for_range` verified `chunk_len` live bytes from
+                    // `win_offset`; the granule stripe lock(s) establish happens-before
+                    // against every concurrent guest writer on those granules, and
+                    // naturally aligned 4-byte reads use relaxed `AtomicU32` so a
+                    // `MAP_SHARED` futex word stays same-width with `shared_futex_location`.
+                    self.granules.with_read_range(at, chunk_len, || unsafe {
+                        if chunk_len == 4 && (src as usize).is_multiple_of(4) {
+                            let v = (&*src.cast::<AtomicU32>()).load(Ordering::Relaxed);
+                            bytes[..4].copy_from_slice(&v.to_ne_bytes());
+                        } else {
+                            core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), chunk_len);
+                        }
+                    });
+                }
+                Stage2Coherency::HostSharedAbi => {
+                    // SAFETY: `window_for_range` verified `chunk_len` live bytes from
+                    // `win_offset`. Naturally aligned 1/2/4/8-byte accesses use same-width
+                    // host relaxed atomics matching `ZoneTables`/`IpcWindow` ABI fields.
+                    unsafe {
+                        match chunk_len {
+                            1 => {
+                                bytes[0] = (&*src.cast::<AtomicU8>()).load(Ordering::Relaxed);
+                            }
+                            2 if (src as usize).is_multiple_of(2) => {
+                                let v = (&*src.cast::<AtomicU16>()).load(Ordering::Relaxed);
+                                bytes[..2].copy_from_slice(&v.to_ne_bytes());
+                            }
+                            4 if (src as usize).is_multiple_of(4) => {
+                                let v = (&*src.cast::<AtomicU32>()).load(Ordering::Relaxed);
+                                bytes[..4].copy_from_slice(&v.to_ne_bytes());
+                            }
+                            8 if (src as usize).is_multiple_of(8) => {
+                                let v = (&*src.cast::<AtomicU64>()).load(Ordering::Relaxed);
+                                bytes[..8].copy_from_slice(&v.to_ne_bytes());
+                            }
+                            _ => {
+                                core::ptr::copy_nonoverlapping(src, bytes.as_mut_ptr(), chunk_len);
+                            }
+                        }
                     }
                 }
             }
@@ -2179,15 +2266,17 @@ impl SoftStage2 {
     }
 
     /// Validate stage-2 mapping, natural alignment, host-pointer alignment, and
-    /// read/write permissions for an atomic access of `size` bytes, invalidating
-    /// code tracking on the target frame only after all checks pass.
-    fn prepare_atomic_ptr(
+    /// read/write permissions for an atomic or exclusive access of `size` bytes,
+    /// invalidating code tracking on the target frame only when requested and
+    /// only after every validation check passes.
+    fn prepare_atomic_access(
         &mut self,
         address: VirtualAddress,
         size: usize,
         require_read: bool,
         require_write: bool,
-    ) -> Result<*mut u8, MemoryFault> {
+        invalidate_code: bool,
+    ) -> Result<(*mut u8, FrameGpa, Stage2Coherency), MemoryFault> {
         let primary_access = if require_write {
             Stage2AbortAccess::Write
         } else {
@@ -2238,12 +2327,13 @@ impl SoftStage2 {
             });
             return Err(MemoryFault { address });
         }
-        if require_write {
+        let frame_gpa = FrameGpa::new(frame);
+        if invalidate_code {
             self.extents
-                .invalidate_host_written_page(FrameGpa::new(frame), OWNER)
+                .invalidate_host_written_page(frame_gpa, OWNER)
                 .map_err(|_| MemoryFault { address })?;
         }
-        Ok(ptr)
+        Ok((ptr, frame_gpa, window.coherency))
     }
     /// Resolve one 4 KiB frame into a pinned [`carrick_softmmu::InlineRamPage`]
     /// bound to lifetime `'m`.
@@ -2320,47 +2410,240 @@ fn atomic_rmw_ordering(ordering: AtomicOrdering) -> Ordering {
     }
 }
 
-unsafe fn host_atomic_load_u128(ptr: *const u8, ordering: AtomicOrdering) -> (u64, u64) {
-    let ord = atomic_load_ordering(ordering);
-    // SAFETY: Caller verified `ptr` is 16-byte aligned and points to 16 live
-    // readable bytes. Reading two `AtomicU64` words never writes memory (safe
-    // on read-only stage-2 pages); any concurrent modification to either half
-    // before `STXP`/`STLXP` is caught atomically by hardware 128-bit CAS in
-    // `host_atomic_compare_exchange_u128`.
+/// Read a naturally aligned `width`-byte scalar from `GuestExclusive` memory
+/// while holding its `ExclusiveGranuleTable` stripe lock. Uses `AtomicU32` for
+/// 4-byte accesses so `MAP_SHARED` futex reads stay same-width with host
+/// `shared_futex_location`; all other widths use plain little-endian copies
+/// strictly synchronized by the granule lock (zero mixed-size atomic overlap).
+unsafe fn guest_locked_read_scalar(ptr: *const u8, width: AtomicWidth) -> u64 {
     unsafe {
-        let lo = (&*ptr.cast::<AtomicU64>()).load(ord);
-        let hi = (&*ptr.add(8).cast::<AtomicU64>()).load(ord);
-        (lo, hi)
+        match width {
+            AtomicWidth::U32 => u64::from((&*ptr.cast::<AtomicU32>()).load(Ordering::Relaxed)),
+            _ => {
+                let mut buf = [0u8; 8];
+                core::ptr::copy_nonoverlapping(ptr, buf.as_mut_ptr(), width.bytes());
+                u64::from_le_bytes(buf)
+            }
+        }
     }
 }
 
-unsafe fn host_atomic_compare_exchange_u128(
+/// Write a naturally aligned `width`-byte scalar to `GuestExclusive` memory
+/// while holding its `ExclusiveGranuleTable` stripe lock.
+unsafe fn guest_locked_write_scalar(ptr: *mut u8, width: AtomicWidth, value: u64) {
+    unsafe {
+        match width {
+            AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>()).store(value as u32, Ordering::Relaxed),
+            _ => {
+                let bytes = value.to_le_bytes();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, width.bytes());
+            }
+        }
+    }
+}
+
+/// Execute one same-width scalar atomic load on `HostSharedAbi` memory.
+unsafe fn host_shared_atomic_load(
+    ptr: *const u8,
+    width: AtomicWidth,
+    ordering: AtomicOrdering,
+) -> u64 {
+    let ord = atomic_load_ordering(ordering);
+    unsafe {
+        match width {
+            AtomicWidth::U8 => u64::from((&*ptr.cast::<AtomicU8>()).load(ord)),
+            AtomicWidth::U16 => u64::from((&*ptr.cast::<AtomicU16>()).load(ord)),
+            AtomicWidth::U32 => u64::from((&*ptr.cast::<AtomicU32>()).load(ord)),
+            AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).load(ord),
+        }
+    }
+}
+
+/// Execute one same-width scalar atomic store on `HostSharedAbi` memory.
+unsafe fn host_shared_atomic_store(
     ptr: *mut u8,
-    expected: (u64, u64),
-    desired: (u64, u64),
+    width: AtomicWidth,
+    value: u64,
+    ordering: AtomicOrdering,
+) {
+    let ord = atomic_store_ordering(ordering);
+    unsafe {
+        match width {
+            AtomicWidth::U8 => (&*ptr.cast::<AtomicU8>()).store(value as u8, ord),
+            AtomicWidth::U16 => (&*ptr.cast::<AtomicU16>()).store(value as u16, ord),
+            AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>()).store(value as u32, ord),
+            AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).store(value, ord),
+        }
+    }
+}
+
+/// Execute one same-width scalar CAS on `HostSharedAbi` memory, returning the
+/// previous zero-extended value observed in memory.
+unsafe fn host_shared_atomic_cas(
+    ptr: *mut u8,
+    width: AtomicWidth,
+    expected: u64,
+    desired: u64,
     success: AtomicOrdering,
     failure: AtomicOrdering,
-) -> bool {
-    const {
-        assert!(size_of::<portable_atomic::AtomicU128>() == 16);
-        assert!(align_of::<portable_atomic::AtomicU128>() == 16);
-    };
-    #[cfg(target_arch = "aarch64")]
-    const {
-        assert!(portable_atomic::AtomicU128::is_always_lock_free());
-    };
-    let exp = u128::from(expected.0) | (u128::from(expected.1) << 64);
-    let des = u128::from(desired.0) | (u128::from(desired.1) << 64);
+) -> u64 {
     let succ = atomic_rmw_ordering(success);
     let fail = atomic_load_ordering(failure);
-    // SAFETY: Caller verified `ptr` is 16-byte aligned and points to 16 live
-    // readable and writable bytes; `portable_atomic::AtomicU128` has exact
-    // 16-byte size and alignment and uses hardware 128-bit CAS (`ldaxp`/`stlxp`
-    // or `casp` on AArch64; runtime-detected `lock cmpxchg16b` on x86_64).
     unsafe {
-        (&*ptr.cast::<portable_atomic::AtomicU128>())
-            .compare_exchange(exp, des, succ, fail)
-            .is_ok()
+        match width {
+            AtomicWidth::U8 => {
+                let old = match (&*ptr.cast::<AtomicU8>()).compare_exchange(
+                    expected as u8,
+                    desired as u8,
+                    succ,
+                    fail,
+                ) {
+                    Ok(v) | Err(v) => v,
+                };
+                u64::from(old)
+            }
+            AtomicWidth::U16 => {
+                let old = match (&*ptr.cast::<AtomicU16>()).compare_exchange(
+                    expected as u16,
+                    desired as u16,
+                    succ,
+                    fail,
+                ) {
+                    Ok(v) | Err(v) => v,
+                };
+                u64::from(old)
+            }
+            AtomicWidth::U32 => {
+                let old = match (&*ptr.cast::<AtomicU32>()).compare_exchange(
+                    expected as u32,
+                    desired as u32,
+                    succ,
+                    fail,
+                ) {
+                    Ok(v) | Err(v) => v,
+                };
+                u64::from(old)
+            }
+            AtomicWidth::U64 => {
+                match (&*ptr.cast::<AtomicU64>()).compare_exchange(expected, desired, succ, fail) {
+                    Ok(v) | Err(v) => v,
+                }
+            }
+        }
+    }
+}
+
+/// Execute one same-width ARMv8.1 LSE RMW operation on `HostSharedAbi` memory
+/// without ever retyping or widening the atomic access.
+unsafe fn host_shared_atomic_rmw(
+    ptr: *mut u8,
+    width: AtomicWidth,
+    op: AtomicRmwOp,
+    operand: u64,
+    ordering: AtomicOrdering,
+) -> u64 {
+    let ord = atomic_rmw_ordering(ordering);
+    let fail_ord = atomic_load_ordering(ordering);
+    unsafe {
+        match width {
+            AtomicWidth::U8 => {
+                let a = &*ptr.cast::<AtomicU8>();
+                let v = operand as u8;
+                u64::from(match op {
+                    AtomicRmwOp::Add => a.fetch_add(v, ord),
+                    AtomicRmwOp::Clear => a.fetch_and(!v, ord),
+                    AtomicRmwOp::Xor => a.fetch_xor(v, ord),
+                    AtomicRmwOp::Set => a.fetch_or(v, ord),
+                    AtomicRmwOp::Swap => a.swap(v, ord),
+                    AtomicRmwOp::Umax => a.fetch_max(v, ord),
+                    AtomicRmwOp::Umin => a.fetch_min(v, ord),
+                    AtomicRmwOp::Smax | AtomicRmwOp::Smin => {
+                        let mut cur = a.load(Ordering::Relaxed);
+                        loop {
+                            let next =
+                                apply_atomic_rmw(AtomicWidth::U8, op, u64::from(cur), operand)
+                                    as u8;
+                            match a.compare_exchange_weak(cur, next, ord, fail_ord) {
+                                Ok(old) => break old,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                })
+            }
+            AtomicWidth::U16 => {
+                let a = &*ptr.cast::<AtomicU16>();
+                let v = operand as u16;
+                u64::from(match op {
+                    AtomicRmwOp::Add => a.fetch_add(v, ord),
+                    AtomicRmwOp::Clear => a.fetch_and(!v, ord),
+                    AtomicRmwOp::Xor => a.fetch_xor(v, ord),
+                    AtomicRmwOp::Set => a.fetch_or(v, ord),
+                    AtomicRmwOp::Swap => a.swap(v, ord),
+                    AtomicRmwOp::Umax => a.fetch_max(v, ord),
+                    AtomicRmwOp::Umin => a.fetch_min(v, ord),
+                    AtomicRmwOp::Smax | AtomicRmwOp::Smin => {
+                        let mut cur = a.load(Ordering::Relaxed);
+                        loop {
+                            let next =
+                                apply_atomic_rmw(AtomicWidth::U16, op, u64::from(cur), operand)
+                                    as u16;
+                            match a.compare_exchange_weak(cur, next, ord, fail_ord) {
+                                Ok(old) => break old,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                })
+            }
+            AtomicWidth::U32 => {
+                let a = &*ptr.cast::<AtomicU32>();
+                let v = operand as u32;
+                u64::from(match op {
+                    AtomicRmwOp::Add => a.fetch_add(v, ord),
+                    AtomicRmwOp::Clear => a.fetch_and(!v, ord),
+                    AtomicRmwOp::Xor => a.fetch_xor(v, ord),
+                    AtomicRmwOp::Set => a.fetch_or(v, ord),
+                    AtomicRmwOp::Swap => a.swap(v, ord),
+                    AtomicRmwOp::Umax => a.fetch_max(v, ord),
+                    AtomicRmwOp::Umin => a.fetch_min(v, ord),
+                    AtomicRmwOp::Smax | AtomicRmwOp::Smin => {
+                        let mut cur = a.load(Ordering::Relaxed);
+                        loop {
+                            let next =
+                                apply_atomic_rmw(AtomicWidth::U32, op, u64::from(cur), operand)
+                                    as u32;
+                            match a.compare_exchange_weak(cur, next, ord, fail_ord) {
+                                Ok(old) => break old,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                })
+            }
+            AtomicWidth::U64 => {
+                let a = &*ptr.cast::<AtomicU64>();
+                match op {
+                    AtomicRmwOp::Add => a.fetch_add(operand, ord),
+                    AtomicRmwOp::Clear => a.fetch_and(!operand, ord),
+                    AtomicRmwOp::Xor => a.fetch_xor(operand, ord),
+                    AtomicRmwOp::Set => a.fetch_or(operand, ord),
+                    AtomicRmwOp::Swap => a.swap(operand, ord),
+                    AtomicRmwOp::Umax => a.fetch_max(operand, ord),
+                    AtomicRmwOp::Umin => a.fetch_min(operand, ord),
+                    AtomicRmwOp::Smax | AtomicRmwOp::Smin => {
+                        let mut cur = a.load(Ordering::Relaxed);
+                        loop {
+                            let next = apply_atomic_rmw(AtomicWidth::U64, op, cur, operand);
+                            match a.compare_exchange_weak(cur, next, ord, fail_ord) {
+                                Ok(old) => break old,
+                                Err(observed) => cur = observed,
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2425,7 +2708,7 @@ impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
         self.0.atomic_store(address, width, value, ordering)
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -2433,39 +2716,41 @@ impl<'run> InlineRunMemory<'run> for SoftStage2RunView<'run> {
         desired: u64,
         success: AtomicOrdering,
         failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         self.0
-            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
     }
 
-    fn atomic_fetch_add(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
-        addend: u64,
+        op: AtomicRmwOp,
+        operand: u64,
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.0.atomic_fetch_add(address, width, addend, ordering)
+        self.0.atomic_rmw(address, width, op, operand, ordering)
     }
 
-    fn atomic_load_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
+        shape: ExclusiveShape,
         ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        self.0.atomic_load_u128(address, ordering)
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        self.0.exclusive_load(address, shape, ordering)
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
         self.0
-            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
+            .exclusive_store(address, token, shape, value, ordering)
     }
 
     fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
@@ -2600,35 +2885,60 @@ impl SoftGuestMemory for SoftStage2 {
                 });
             };
             let win_offset = (at - window.start) as usize;
-            // SAFETY: permissions and bounds were verified above, and code
-            // generations were invalidated prior to mutation. Naturally aligned
-            // 1/2/4/8-byte writes use host relaxed atomics so handler stores
-            // against shared guest memory are single-copy atomic and free of
-            // Rust data races.
-            unsafe {
-                let dst = window.host.as_ptr().add(win_offset);
-                match chunk_len {
-                    1 => {
-                        (&*dst.cast::<AtomicU8>()).store(bytes[0], Ordering::Relaxed);
+            let dst = unsafe { window.host.as_ptr().add(win_offset) };
+            match window.coherency {
+                Stage2Coherency::GuestExclusive => {
+                    // SAFETY: permissions, bounds, and code invalidation were verified above.
+                    // The granule stripe lock(s) strictly serialize this write against every
+                    // concurrent guest reader/writer and advance the 64-byte granule
+                    // generation by +2 so peer exclusive reservations fail.
+                    let _ = self
+                        .granules
+                        .with_write_range(at, chunk_len, || -> Result<(), ()> {
+                            unsafe {
+                                if chunk_len == 4 && (dst as usize).is_multiple_of(4) {
+                                    let v = u32::from_ne_bytes([
+                                        bytes[0], bytes[1], bytes[2], bytes[3],
+                                    ]);
+                                    (&*dst.cast::<AtomicU32>()).store(v, Ordering::Relaxed);
+                                } else {
+                                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, chunk_len);
+                                }
+                            }
+                            Ok(())
+                        });
+                }
+                Stage2Coherency::HostSharedAbi => {
+                    // SAFETY: permissions, bounds, and code invalidation were verified above.
+                    // Naturally aligned 1/2/4/8-byte writes use same-width relaxed scalar
+                    // atomics matching `ZoneTables`/`IpcWindow` ABI fields.
+                    unsafe {
+                        match chunk_len {
+                            1 => {
+                                (&*dst.cast::<AtomicU8>()).store(bytes[0], Ordering::Relaxed);
+                            }
+                            2 if (dst as usize).is_multiple_of(2) => {
+                                let v = u16::from_ne_bytes([bytes[0], bytes[1]]);
+                                (&*dst.cast::<AtomicU16>()).store(v, Ordering::Relaxed);
+                            }
+                            4 if (dst as usize).is_multiple_of(4) => {
+                                let v =
+                                    u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                                (&*dst.cast::<AtomicU32>()).store(v, Ordering::Relaxed);
+                            }
+                            8 if (dst as usize).is_multiple_of(8) => {
+                                let v = u64::from_ne_bytes([
+                                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                                    bytes[6], bytes[7],
+                                ]);
+                                (&*dst.cast::<AtomicU64>()).store(v, Ordering::Relaxed);
+                            }
+                            _ => {
+                                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, chunk_len);
+                            }
+                        }
                     }
-                    2 if (dst as usize).is_multiple_of(2) => {
-                        let v = u16::from_ne_bytes([bytes[0], bytes[1]]);
-                        (&*dst.cast::<AtomicU16>()).store(v, Ordering::Relaxed);
-                    }
-                    4 if (dst as usize).is_multiple_of(4) => {
-                        let v = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                        (&*dst.cast::<AtomicU32>()).store(v, Ordering::Relaxed);
-                    }
-                    8 if (dst as usize).is_multiple_of(8) => {
-                        let v = u64::from_ne_bytes([
-                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-                            bytes[7],
-                        ]);
-                        (&*dst.cast::<AtomicU64>()).store(v, Ordering::Relaxed);
-                    }
-                    _ => {
-                        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, chunk_len);
-                    }
+                    self.granules.bump_write_range(at, chunk_len);
                 }
             }
             bytes = &bytes[chunk_len..];
@@ -2644,17 +2954,18 @@ impl SoftGuestMemory for SoftStage2 {
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, false)?;
-        let ord = atomic_load_ordering(ordering);
-        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
-        // bytes and natural host alignment.
-        let value = unsafe {
-            match width {
-                AtomicWidth::U8 => u64::from((&*ptr.cast::<AtomicU8>()).load(ord)),
-                AtomicWidth::U16 => u64::from((&*ptr.cast::<AtomicU16>()).load(ord)),
-                AtomicWidth::U32 => u64::from((&*ptr.cast::<AtomicU32>()).load(ord)),
-                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).load(ord),
+        let (ptr, _frame, coherency) =
+            self.prepare_atomic_access(address, width.bytes(), true, false, false)?;
+        let value = match coherency {
+            Stage2Coherency::GuestExclusive => {
+                self.granules
+                    .with_read_range(address.0, width.bytes(), || unsafe {
+                        guest_locked_read_scalar(ptr.cast_const(), width)
+                    })
             }
+            Stage2Coherency::HostSharedAbi => unsafe {
+                host_shared_atomic_load(ptr.cast_const(), width, ordering)
+            },
         };
         Ok(value)
     }
@@ -2667,22 +2978,28 @@ impl SoftGuestMemory for SoftStage2 {
         ordering: AtomicOrdering,
     ) -> Result<(), MemoryFault> {
         const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, width.bytes(), false, true)?;
-        let ord = atomic_store_ordering(ordering);
-        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live writable
-        // bytes, natural host alignment, and code-page invalidation.
-        unsafe {
-            match width {
-                AtomicWidth::U8 => (&*ptr.cast::<AtomicU8>()).store(value as u8, ord),
-                AtomicWidth::U16 => (&*ptr.cast::<AtomicU16>()).store(value as u16, ord),
-                AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>()).store(value as u32, ord),
-                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).store(value, ord),
+        let (ptr, _frame, coherency) =
+            self.prepare_atomic_access(address, width.bytes(), false, true, true)?;
+        match coherency {
+            Stage2Coherency::GuestExclusive => {
+                let _ = self.granules.with_write_range(
+                    address.0,
+                    width.bytes(),
+                    || -> Result<(), ()> {
+                        unsafe { guest_locked_write_scalar(ptr, width, value) };
+                        Ok(())
+                    },
+                );
+            }
+            Stage2Coherency::HostSharedAbi => {
+                unsafe { host_shared_atomic_store(ptr, width, value, ordering) };
+                self.granules.bump_write_range(address.0, width.bytes());
             }
         }
         Ok(())
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -2690,86 +3007,191 @@ impl SoftGuestMemory for SoftStage2 {
         desired: u64,
         success: AtomicOrdering,
         failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
-        const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, true)?;
-        let succ = atomic_rmw_ordering(success);
-        let fail = atomic_load_ordering(failure);
-        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
-        // and writable bytes, natural host alignment, and code-page invalidation.
-        let ok = unsafe {
-            match width {
-                AtomicWidth::U8 => (&*ptr.cast::<AtomicU8>())
-                    .compare_exchange(expected as u8, desired as u8, succ, fail)
-                    .is_ok(),
-                AtomicWidth::U16 => (&*ptr.cast::<AtomicU16>())
-                    .compare_exchange(expected as u16, desired as u16, succ, fail)
-                    .is_ok(),
-                AtomicWidth::U32 => (&*ptr.cast::<AtomicU32>())
-                    .compare_exchange(expected as u32, desired as u32, succ, fail)
-                    .is_ok(),
-                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>())
-                    .compare_exchange(expected, desired, succ, fail)
-                    .is_ok(),
-            }
-        };
-        Ok(ok)
-    }
-
-    fn atomic_fetch_add(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        addend: u64,
-        ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, width.bytes(), true, true)?;
-        let ord = atomic_rmw_ordering(ordering);
-        // SAFETY: `prepare_atomic_ptr` verified `width.bytes()` live readable
-        // and writable bytes, natural host alignment, and code-page invalidation.
-        let old = unsafe {
-            match width {
-                AtomicWidth::U8 => {
-                    u64::from((&*ptr.cast::<AtomicU8>()).fetch_add(addend as u8, ord))
-                }
-                AtomicWidth::U16 => {
-                    u64::from((&*ptr.cast::<AtomicU16>()).fetch_add(addend as u16, ord))
-                }
-                AtomicWidth::U32 => {
-                    u64::from((&*ptr.cast::<AtomicU32>()).fetch_add(addend as u32, ord))
-                }
-                AtomicWidth::U64 => (&*ptr.cast::<AtomicU64>()).fetch_add(addend, ord),
+        let (ptr, _frame, coherency) =
+            self.prepare_atomic_access(address, width.bytes(), true, true, true)?;
+        let old = match coherency {
+            Stage2Coherency::GuestExclusive => {
+                let mut observed = 0u64;
+                let _ = self.granules.with_write_range(
+                    address.0,
+                    width.bytes(),
+                    || -> Result<(), ()> {
+                        let cur = unsafe { guest_locked_read_scalar(ptr.cast_const(), width) };
+                        observed = cur;
+                        if cur == (expected & width.mask()) {
+                            unsafe { guest_locked_write_scalar(ptr, width, desired) };
+                        }
+                        Ok(())
+                    },
+                );
+                observed
+            }
+            Stage2Coherency::HostSharedAbi => {
+                let old = unsafe {
+                    host_shared_atomic_cas(ptr, width, expected, desired, success, failure)
+                };
+                self.granules.bump_write_range(address.0, width.bytes());
+                old
             }
         };
         Ok(old)
     }
 
-    fn atomic_load_u128(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
+        width: AtomicWidth,
+        op: AtomicRmwOp,
+        operand: u64,
         ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, 16, true, false)?;
-        // SAFETY: `prepare_atomic_ptr` verified 16 live readable bytes and
-        // 16-byte host alignment.
-        Ok(unsafe { host_atomic_load_u128(ptr.cast_const(), ordering) })
+        let (ptr, _frame, coherency) =
+            self.prepare_atomic_access(address, width.bytes(), true, true, true)?;
+        let old = match coherency {
+            Stage2Coherency::GuestExclusive => {
+                let mut prev = 0u64;
+                let _ = self.granules.with_write_range(
+                    address.0,
+                    width.bytes(),
+                    || -> Result<(), ()> {
+                        let cur = unsafe { guest_locked_read_scalar(ptr.cast_const(), width) };
+                        prev = cur;
+                        let next = apply_atomic_rmw(width, op, cur, operand);
+                        unsafe { guest_locked_write_scalar(ptr, width, next) };
+                        Ok(())
+                    },
+                );
+                prev
+            }
+            Stage2Coherency::HostSharedAbi => {
+                let old = unsafe { host_shared_atomic_rmw(ptr, width, op, operand, ordering) };
+                self.granules.bump_write_range(address.0, width.bytes());
+                old
+            }
+        };
+        Ok(old)
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
+        shape: ExclusiveShape,
+        ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        const { assert!(cfg!(target_endian = "little")) };
+        let (ptr, _frame, coherency) =
+            self.prepare_atomic_access(address, shape.bytes(), true, false, false)?;
+        match coherency {
+            Stage2Coherency::GuestExclusive => {
+                Ok(self.granules.with_read_lock(address.0, |token| {
+                    let value = match shape {
+                        ExclusiveShape::Scalar(width) => ExclusiveValue::Scalar(unsafe {
+                            guest_locked_read_scalar(ptr.cast_const(), width)
+                        }),
+                        ExclusiveShape::PairU64 => {
+                            let lo = unsafe {
+                                guest_locked_read_scalar(ptr.cast_const(), AtomicWidth::U32)
+                            } as u32;
+                            let hi = unsafe {
+                                guest_locked_read_scalar(ptr.add(4).cast_const(), AtomicWidth::U32)
+                            } as u32;
+                            ExclusiveValue::PairU64(lo, hi)
+                        }
+                        ExclusiveShape::PairU128 => {
+                            let lo = unsafe {
+                                guest_locked_read_scalar(ptr.cast_const(), AtomicWidth::U64)
+                            };
+                            let hi = unsafe {
+                                guest_locked_read_scalar(ptr.add(8).cast_const(), AtomicWidth::U64)
+                            };
+                            ExclusiveValue::PairU128(lo, hi)
+                        }
+                    };
+                    (value, token)
+                }))
+            }
+            Stage2Coherency::HostSharedAbi => {
+                // Host-shared ABI tables are mutated by raw host `AtomicU32`/`AtomicU64`
+                // outside `ExclusiveGranuleTable`, so exclusivity cannot be proven:
+                // load with same-width scalar atomics (never `AtomicU128`) and return
+                // an unprovable token so `StoreExclusive` fails closed (`status = 1`).
+                let value = match shape {
+                    ExclusiveShape::Scalar(width) => ExclusiveValue::Scalar(unsafe {
+                        host_shared_atomic_load(ptr.cast_const(), width, ordering)
+                    }),
+                    ExclusiveShape::PairU64 => {
+                        let lo = unsafe {
+                            host_shared_atomic_load(ptr.cast_const(), AtomicWidth::U32, ordering)
+                        } as u32;
+                        let hi = unsafe {
+                            host_shared_atomic_load(
+                                ptr.add(4).cast_const(),
+                                AtomicWidth::U32,
+                                ordering,
+                            )
+                        } as u32;
+                        ExclusiveValue::PairU64(lo, hi)
+                    }
+                    ExclusiveShape::PairU128 => {
+                        let lo = unsafe {
+                            host_shared_atomic_load(ptr.cast_const(), AtomicWidth::U64, ordering)
+                        };
+                        let hi = unsafe {
+                            host_shared_atomic_load(
+                                ptr.add(8).cast_const(),
+                                AtomicWidth::U64,
+                                ordering,
+                            )
+                        };
+                        ExclusiveValue::PairU128(lo, hi)
+                    }
+                };
+                Ok((value, ExclusiveToken::unprovable()))
+            }
+        }
+    }
+
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        _ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
         const { assert!(cfg!(target_endian = "little")) };
-        let ptr = self.prepare_atomic_ptr(address, 16, true, true)?;
-        // SAFETY: `prepare_atomic_ptr` verified 16 live readable and writable
-        // bytes, 16-byte host alignment, and code-page invalidation.
-        Ok(unsafe { host_atomic_compare_exchange_u128(ptr, expected, desired, success, failure) })
+        // Validate mapping, natural alignment, permissions, and host alignment
+        // before attempting commit or touching code generations.
+        let (ptr, frame, coherency) =
+            self.prepare_atomic_access(address, shape.bytes(), true, true, false)?;
+        if coherency != Stage2Coherency::GuestExclusive {
+            return Ok(false);
+        }
+        let extents = &mut self.extents;
+        let committed = self.granules.try_exclusive_commit(address.0, token, || {
+            extents
+                .invalidate_host_written_page(frame, OWNER)
+                .map_err(|_| MemoryFault { address })?;
+            match (shape, value) {
+                (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(val)) => unsafe {
+                    guest_locked_write_scalar(ptr, width, val);
+                },
+                (ExclusiveShape::PairU64, ExclusiveValue::PairU64(lo, hi)) => unsafe {
+                    guest_locked_write_scalar(ptr, AtomicWidth::U32, u64::from(lo));
+                    guest_locked_write_scalar(ptr.add(4), AtomicWidth::U32, u64::from(hi));
+                },
+                (ExclusiveShape::PairU128, ExclusiveValue::PairU128(lo, hi)) => unsafe {
+                    guest_locked_write_scalar(ptr, AtomicWidth::U64, lo);
+                    guest_locked_write_scalar(ptr.add(8), AtomicWidth::U64, hi);
+                },
+                _ => return Ok(()),
+            }
+            Ok(())
+        })?;
+        Ok(committed.is_some())
     }
 
     fn inline_ram_page(
@@ -5743,7 +6165,18 @@ fn populate_stage2_for_image(
             write: region.perms.write,
             exec: region.perms.execute,
         };
-        stage2.map_owned_anonymous(region.start, len, perms, region.shared)?;
+        let coherency = if region.start == LINUX_EL1_KERNEL_BASE {
+            Stage2Coherency::HostSharedAbi
+        } else {
+            Stage2Coherency::GuestExclusive
+        };
+        stage2.map_owned_anonymous_with_coherency(
+            region.start,
+            len,
+            perms,
+            region.shared,
+            coherency,
+        )?;
         let (init_off, bytes) = region.shared_initialized_bytes();
         if !bytes.is_empty() {
             let init_gpa = region
@@ -5787,7 +6220,7 @@ fn populate_stage2_for_image(
             .is_none()
         {
             let maint_tables = stage1_carrier_maintenance_page_tables();
-            stage2.map_owned_anonymous(
+            stage2.map_owned_anonymous_with_coherency(
                 LINUX_CARRIER_MAINT_ROOT_BASE,
                 maint_tables.len() as u64,
                 MemPerms {
@@ -5796,6 +6229,7 @@ fn populate_stage2_for_image(
                     exec: false,
                 },
                 true,
+                Stage2Coherency::HostSharedAbi,
             )?;
             stage2.write_gpa_bytes(LINUX_CARRIER_MAINT_ROOT_BASE, &maint_tables)?;
         }
@@ -5803,7 +6237,7 @@ fn populate_stage2_for_image(
             .host_ptr(LINUX_FD_CEILING_CONTROL_BASE, PAGE_BYTES_USIZE)
             .is_none()
         {
-            stage2.map_owned_anonymous(
+            stage2.map_owned_anonymous_with_coherency(
                 LINUX_FD_CEILING_CONTROL_BASE,
                 LINUX_FD_CEILING_CONTROL_SIZE,
                 MemPerms {
@@ -5812,6 +6246,7 @@ fn populate_stage2_for_image(
                     exec: false,
                 },
                 true,
+                Stage2Coherency::HostSharedAbi,
             )?;
         }
     }
