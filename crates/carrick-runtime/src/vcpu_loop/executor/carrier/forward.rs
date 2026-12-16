@@ -275,7 +275,8 @@ pub(crate) fn serve_shared_futex(
 #[derive(Debug)]
 pub(crate) struct ZoneFutexWaitForward {
     pub(crate) queue: carrick_kernel::el1_zone::ZoneFutexQueue,
-    pub(crate) uaddr: carrick_personality_linux::sched::MmFutexKey,
+    pub(crate) guest_address: carrick_guest_arch::UserVa,
+    pub(crate) scheduler_address: u64,
     pub(crate) value: u32,
     pub(crate) bitset: u32,
     pub(crate) timeout: Option<std::time::Duration>,
@@ -354,7 +355,8 @@ pub(crate) enum NeutralOutcome<R = ForwardAuthorityRefusal> {
     /// An owner-memory wait cancelled by group exit, native SIGKILL, or carrier
     /// abort.
     OwnerCancelled(OwnerWaitCancellation),
-    /// A proven blocking outcome owned by [`BlockedContinuation`].
+    /// A proven blocking outcome owned by
+    /// [`carrick_kernel::kernel::continuation::BlockedContinuation`].
     Blocking(Box<BlockingDispatchOutcome>),
     /// An outcome no host crossing can produce: a typed invariant refusal
     /// the caller counts before the run fails closed.
@@ -468,7 +470,8 @@ pub(crate) fn serve_neutral(outcome: DispatchOutcome) -> Result<NeutralOutcome, 
             return Ok(NeutralOutcome::ZoneFutexWait(Box::new(
                 ZoneFutexWaitForward {
                     queue,
-                    uaddr,
+                    guest_address: uaddr.guest_address(),
+                    scheduler_address: uaddr.scheduler_address(),
                     value,
                     bitset,
                     timeout,

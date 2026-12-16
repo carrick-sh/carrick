@@ -2887,7 +2887,8 @@ impl SoftA64ExitService {
                 ForwardDecision::ZoneFutexWait(req, wait) => {
                     let ZoneFutexWaitForward {
                         queue,
-                        uaddr,
+                        guest_address,
+                        scheduler_address,
                         value,
                         bitset,
                         timeout,
@@ -2916,8 +2917,8 @@ impl SoftA64ExitService {
                         context,
                         generation,
                         queue,
-                        uaddr.guest_address(),
-                        uaddr.scheduler_address(),
+                        guest_address,
+                        scheduler_address,
                         value,
                         bitset,
                         index,
