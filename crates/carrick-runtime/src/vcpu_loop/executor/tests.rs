@@ -12325,7 +12325,7 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
     // `ServiceHead` arms, an `OwnerContinuation(Syscall)` record whose frame fails
     // `host_resume` (non-EL0 pstate) is refused, unadopted, byte-identical, and
     // released back to `Claim::FirstEntryHost`.
-    for (arm, pid) in [
+    for (entry_arm, pid) in [
         (FirstEntryArm::PendingAdoption, 19_963),
         (FirstEntryArm::ServiceHead, 19_975),
     ] {
@@ -12368,7 +12368,7 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
             control_slot: 1,
         };
         let passes = carrick_sched_core::OwedPasses::new();
-        let (record, saved_before) = match arm {
+        let (record, saved_before) = match entry_arm {
             FirstEntryArm::PendingAdoption => {
                 let id = zone.alloc_record(identity).unwrap();
                 // SAFETY: unpublished record owned by this test.
@@ -12471,35 +12471,35 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
                 Err(super::NextError::Fatal(ref why))
                     if why.contains("owned zone continuation cannot resume on host")
             ),
-            "{arm:?}: invalid OwnerContinuation must be refused at first entry: got {outcome_desc}, \
+            "{entry_arm:?}: invalid OwnerContinuation must be refused at first entry: got {outcome_desc}, \
              claim={:?}, disposition={:?}",
             zone.record(record.id).claim(),
             zone.record(record.id).resume_disposition()
         );
         assert!(
             frames.lock().is_empty(),
-            "{arm:?}: refused invalid owner continuation must not adopt"
+            "{entry_arm:?}: refused invalid owner continuation must not adopt"
         );
         assert!(
             sibling.thread().execution_state().generation().is_none(),
-            "{arm:?}: refused thread must remain unadopted"
+            "{entry_arm:?}: refused thread must remain unadopted"
         );
         assert!(
             zone.live(record).is_some(),
-            "{arm:?}: refused record must not be retired"
+            "{entry_arm:?}: refused record must not be retired"
         );
         assert_eq!(
             zone.record(record.id).claim(),
             carrick_el1_abi::Claim::FirstEntryHost {
                 incarnation: record.incarnation,
             },
-            "{arm:?}: refusal must release Claim::Activating back to Claim::FirstEntryHost"
+            "{entry_arm:?}: refusal must release Claim::Activating back to Claim::FirstEntryHost"
         );
         // SAFETY: record is host-owned in this single-threaded test.
         let saved_after = unsafe { *zone.record(record.id).ctx_mut() };
         assert_eq!(
             saved_after, saved_before,
-            "{arm:?}: refused first entry must leave saved context byte-identical"
+            "{entry_arm:?}: refused first entry must leave saved context byte-identical"
         );
     }
 }
