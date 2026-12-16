@@ -6328,20 +6328,38 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
     );
     // Ring 0 immediately after `swapgs`, before `mov rsp, gs:[0]` switches off user RSP.
     assert_eq!(
-        classify(KERNEL_CS, SYSCALL_ENTRY + 3, 0xffff_fefe_80, BINDING_GS, 0),
+        classify(
+            KERNEL_CS,
+            SYSCALL_ENTRY + 3,
+            0x00ff_fffe_fe80,
+            BINDING_GS,
+            0
+        ),
         StoppedCpl0Stack::SyscallPrologue
     );
     assert_eq!(
-        classify(KERNEL_CS, SYSCALL_ENTRY + 12, 0xffff_fefe_80, BINDING_GS, 0),
+        classify(
+            KERNEL_CS,
+            SYSCALL_ENTRY + 12,
+            0x00ff_fffe_fe80,
+            BINDING_GS,
+            0
+        ),
         StoppedCpl0Stack::SyscallPrologue
     );
     // User RSP outside the syscall prologue window or zero RSP still fails loud.
     assert_eq!(
-        classify(KERNEL_CS, SYSCALL_ENTRY + 32, 0xffff_fefe_80, BINDING_GS, 0),
+        classify(
+            KERNEL_CS,
+            SYSCALL_ENTRY + 32,
+            0x00ff_fffe_fe80,
+            BINDING_GS,
+            0
+        ),
         StoppedCpl0Stack::OutsideKnownStacks
     );
     assert_eq!(
-        classify(KERNEL_CS, KERNEL_RIP, 0xffff_fefe_80, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, 0x00ff_fffe_fe80, BINDING_GS, 0),
         StoppedCpl0Stack::OutsideKnownStacks
     );
     assert_eq!(
