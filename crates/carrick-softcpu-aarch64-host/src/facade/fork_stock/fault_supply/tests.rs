@@ -1286,6 +1286,59 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
     assert!(c.stock.lock().root_cow.is_none());
 
+    // 3b. Unregistered root MM (not in ForkStock's registered root table,
+    //     even with matching zone space, live notification incarnation, and
+    //     matching portal window) MUST be DENIED on op 6 by positive root
+    //     authentication (`is_live_registered_root`), leaving stock untouched.
+    const UNREGISTERED_MM: u64 = 999;
+    let unreg_space = c
+        .zone()
+        .spaces
+        .publish_closed(UNREGISTERED_MM, TTBR0, TTBR0)
+        .unwrap();
+    c.zone().spaces.open(unreg_space);
+    c.zone()
+        .space_entry(NonZeroU64::new(UNREGISTERED_MM).unwrap())
+        .unwrap()
+        .admit_notifications(NonZeroU64::MIN, &ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), UNREGISTERED_MM)
+        .unwrap();
+    cpu0_task.mm.key.store(UNREGISTERED_MM, Ordering::Release);
+    cpu0_task.publish_root_generation(ContextGeneration::new(NonZeroU64::MIN));
+    let unreg_window = base_window(UNREGISTERED_MM, 1, 66);
+    assert!(slot.publish_cow_fault_selection(66, unreg_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        reply[0], METADATA_GRANT_ERR_DENIED,
+        "unregistered root MM must be DENIED on op 6 by positive root authentication"
+    );
+    assert!(slot.take_cow_fault_selection(unreg_window));
+    assert_eq!(c.cow_pool().ready(UNREGISTERED_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+
+    // Restore CPU 0 to live registered PARENT_MM for positive control.
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), PARENT_MM)
+        .unwrap();
+    cpu0_task.mm.key.store(PARENT_MM, Ordering::Release);
+    cpu0_task.publish_root_generation(ContextGeneration::new(
+        NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+    ));
+
     // 4. Positive root control: exact live root incarnation succeeds and refills REFILL_GRANTS.
     let live_root_window = base_window(PARENT_MM, test_lane::ROOT_GENERATION, 65);
     assert!(slot.publish_cow_fault_selection(65, live_root_window));
