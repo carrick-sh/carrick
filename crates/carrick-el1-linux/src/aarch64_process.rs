@@ -737,15 +737,20 @@ fn admit_entry_runtime(
     // The root's own births are the ring's, as on x86 and for every native
     // fork child (#4114): the shared stock owner stocks the page and grows
     // it past its own entries. Every ARM carrier lays the page in a slot.
-    // A root that reaches its first process entry with host-born members
-    // already on the page (imported above) keeps the host ledger's stock:
-    // those entries have that owner, and the page never gets two (#2751).
-    if let Some(controls) = page.slot_controls()
-        && carrick_core::lifecycle::stock::fresh_root_page(page).is_ok()
-    {
-        runtime.admit_thread_stock(NativeLifecycleResources { page, controls })?;
-    }
+    // Admission is an atomic owner handoff synchronized against host
+    // replenishment: if the host ledger already owns or stocked the page,
+    // `admit_root_thread_stock_if_unclaimed` returns `Ok(None)` without
+    // mutating the page; otherwise `stock_claim` stays transient until
+    // `register_root` succeeds, rolling back on any failure (#2751, #4118).
+    let stock_claim = if let Some(controls) = page.slot_controls() {
+        runtime.admit_root_thread_stock_if_unclaimed(NativeLifecycleResources { page, controls })?
+    } else {
+        None
+    };
     REGISTRY.register_root(runtime.clone(), source, task, address)?;
+    if let Some(claim) = stock_claim {
+        claim.commit();
+    }
     Ok((runtime, address))
 }
 
