@@ -817,3 +817,67 @@ mod tests {
         assert_eq!(copy.exhausted[5].load(Ordering::Relaxed), 1);
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for ForkRefusalCensus {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        counts,
+                        attempts,
+                        finals,
+                        untyped,
+                        rerun_causes,
+                        completed,
+                        intent_marks,
+                        intent_give_ups,
+                        rows,
+                        claimed,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for KernelHeapGauge {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        capacity_bytes,
+                        live_bytes,
+                        high_water_bytes,
+                        misses,
+                        exhausted,
+                        last_miss_bytes,
+                        last_miss_largest_free,
+                        last_miss_live_bytes,
+                        least_largest_free_at_miss_plus_one,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for CapacityCensus {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [fork_refusals, fault_selection_steps, kernel_heap],
+                }
+            );
+        }
+    }
+}

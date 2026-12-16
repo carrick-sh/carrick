@@ -201,3 +201,22 @@ mod layout_manifest {
         );
     }
 }
+
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalExecutableSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        carrick_guest_arch::describe_host_shared_fields!(
+            base_offset,
+            sink,
+            Self {
+                atomic: [state],
+                non_atomic: [request],
+            }
+        );
+    }
+}

@@ -3484,3 +3484,100 @@ mod tests {
         }
     }
 }
+
+#[cfg(not(target_os = "none"))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for FrameGrantResidencyRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        state,
+                        mm_key,
+                        semantic_base,
+                        physical_ipa,
+                        len,
+                        mapping_id,
+                        frame_id,
+                        owner_generation,
+                        inventory_revision,
+                        committed,
+                        transfer_pins,
+                        index,
+                        class_rows,
+                    ],
+                    non_atomic: [_reserved],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ResidencySegment {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [slots, dirty],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for SegmentLocationWire {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [guest_base, extent_base, extent_size, extent_token],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ResidencyDirectory {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        publishing,
+                        count,
+                        entries,
+                        retirement_epoch,
+                        transfer_ids,
+                        lease_releases,
+                        resplits,
+                    ],
+                    non_atomic: [reserved],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ResidencyStorage {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [bootstrap, directory],
+                }
+            );
+        }
+    }
+
+    impl<S: HostSharedAbiLayout> HostSharedAbiLayout for FrameGrantResidencyTable<S> {
+        fn describe_host_shared_abi<K: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut K) {
+            describe_host_shared_fields!(base_offset, sink, Self { atomic: [storage] });
+        }
+    }
+}
