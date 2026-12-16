@@ -40,12 +40,155 @@ pub struct MemoryFault {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeGeneration(pub u64);
 
+/// Naturally aligned scalar width for host-coherent atomic memory operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicWidth {
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl AtomicWidth {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 4,
+            Self::U64 => 8,
+        }
+    }
+
+    pub const fn mask(self) -> u64 {
+        match self {
+            Self::U8 => 0xff,
+            Self::U16 => 0xffff,
+            Self::U32 => 0xffff_ffff,
+            Self::U64 => u64::MAX,
+        }
+    }
+
+    pub(crate) const fn from_memory_size(size: MemorySize) -> Option<Self> {
+        match size {
+            MemorySize::Byte => Some(Self::U8),
+            MemorySize::Half => Some(Self::U16),
+            MemorySize::Word => Some(Self::U32),
+            MemorySize::Double => Some(Self::U64),
+            MemorySize::Quad => None,
+        }
+    }
+}
+
+/// Memory ordering for host-coherent atomic memory operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtomicOrdering {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+}
+
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
 pub trait GuestMemory {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
+
+    /// Naturally aligned, host-coherent atomic load of `width` bytes.
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        _ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        let mut bytes = [0u8; 8];
+        self.read(address, &mut bytes[..width.bytes()])?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// Naturally aligned, host-coherent atomic store of `width` bytes.
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        _ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.write(address, &value.to_le_bytes()[..width.bytes()])
+    }
+
+    /// Naturally aligned, host-coherent compare-and-swap of `width` bytes.
+    /// Returns `Ok(true)` iff memory equalled `expected` (truncated to `width`)
+    /// and was atomically replaced with `desired`.
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        _success: AtomicOrdering,
+        _failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        let current = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
+        if current != (expected & width.mask()) {
+            return Ok(false);
+        }
+        self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
+        Ok(true)
+    }
+
+    /// Naturally aligned, host-coherent atomic fetch-add of `width` bytes.
+    /// Returns the previous zero-extended value.
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        _ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        let old = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
+        let next = old.wrapping_add(addend) & width.mask();
+        self.atomic_store(address, width, next, AtomicOrdering::Relaxed)?;
+        Ok(old)
+    }
+
+    /// 16-byte aligned, host-coherent 128-bit load returning `(lo, hi)`.
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        _ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        let mut bytes = [0u8; 16];
+        self.read(address, &mut bytes)?;
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        Ok((lo, hi))
+    }
+
+    /// 16-byte aligned, host-coherent 128-bit compare-and-swap over `(lo, hi)`.
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        _success: AtomicOrdering,
+        _failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        let current = self.atomic_load_u128(address, AtomicOrdering::Relaxed)?;
+        if current != expected {
+            return Ok(false);
+        }
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&desired.0.to_le_bytes());
+        bytes[8..16].copy_from_slice(&desired.1.to_le_bytes());
+        self.write(address, &bytes)?;
+        Ok(true)
+    }
 
     /// Fetch instruction bytes from a physical address. Defaults to
     /// [`Self::read`] for flat memory providers; stage-2 memory providers
@@ -209,6 +352,92 @@ pub trait InlineRunMemory<'run> {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
 
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        _ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        let mut bytes = [0u8; 8];
+        self.read(address, &mut bytes[..width.bytes()])?;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        _ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.write(address, &value.to_le_bytes()[..width.bytes()])
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        _success: AtomicOrdering,
+        _failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        let current = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
+        if current != (expected & width.mask()) {
+            return Ok(false);
+        }
+        self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
+        Ok(true)
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        _ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        let old = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
+        let next = old.wrapping_add(addend) & width.mask();
+        self.atomic_store(address, width, next, AtomicOrdering::Relaxed)?;
+        Ok(old)
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        _ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        let mut bytes = [0u8; 16];
+        self.read(address, &mut bytes)?;
+        let lo = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        Ok((lo, hi))
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        _success: AtomicOrdering,
+        _failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        let current = self.atomic_load_u128(address, AtomicOrdering::Relaxed)?;
+        if current != expected {
+            return Ok(false);
+        }
+        let mut bytes = [0u8; 16];
+        bytes[0..8].copy_from_slice(&desired.0.to_le_bytes());
+        bytes[8..16].copy_from_slice(&desired.1.to_le_bytes());
+        self.write(address, &bytes)?;
+        Ok(true)
+    }
+
     fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.read(address, bytes)
     }
@@ -265,6 +494,68 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
         self.0.write(address, bytes)
     }
 
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.0.atomic_load(address, width, ordering)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.0.atomic_store(address, width, value, ordering)
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.0
+            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.0.atomic_fetch_add(address, width, addend, ordering)
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        self.0.atomic_load_u128(address, ordering)
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.0
+            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
+    }
+
     fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
         self.0.fetch(address, bytes)
     }
@@ -302,19 +593,56 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
     }
 }
 
+/// 64-byte exclusive reservation granule mask (matching `DC_ZVA_BYTES` /
+/// `CTR_EL0.ERG`).
+const EXCLUSIVE_GRANULE_MASK: u64 = !63;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusiveAccess {
+    Scalar { width: AtomicWidth, expected: u64 },
+    PairU64 { expected: u64 },
+    PairU128 { expected: (u64, u64) },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExclusiveReservation {
+    va: u64,
+    pa: u64,
+    access: ExclusiveAccess,
+}
+
 /// The virtual per-CPU exclusive monitor (D1.7 local monitor): a host
-/// reservation never survives a handler, so the monitor is ours.
+/// reservation never survives a handler, so the monitor records the guest VA,
+/// translated physical address, access shape, and observed value so that
+/// `StoreExclusive` commits via host-coherent CAS against concurrent host
+/// threads (e.g. `WaitService` mutating `ZoneTables`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
-    reservation: Option<(u64, u8)>,
+    reservation: Option<ExclusiveReservation>,
 }
 
 impl ExclusiveMonitor {
     pub fn clear(&mut self) {
         self.reservation = None;
     }
+
     pub fn is_open(&self) -> bool {
         self.reservation.is_some()
+    }
+
+    fn invalidate_range(&mut self, pa: u64, len: usize) {
+        let Some(res) = self.reservation else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let res_granule = res.pa & EXCLUSIVE_GRANULE_MASK;
+        let first = pa & EXCLUSIVE_GRANULE_MASK;
+        let last = pa.saturating_add(len as u64 - 1) & EXCLUSIVE_GRANULE_MASK;
+        if res_granule >= first && res_granule <= last {
+            self.reservation = None;
+        }
     }
 }
 
@@ -506,7 +834,7 @@ pub fn execute(
             if cpu.pstate.el == ExceptionLevel::El0 && !cpu.el1.sctlr.dze() {
                 return sys_trap(cpu, i.word(), rt);
             }
-            let result = dc_zva(cpu, memory, operand(cpu, rt));
+            let result = dc_zva(cpu, monitor, memory, operand(cpu, rt));
             finish_memory(cpu, result.map(Some))
         }
         Instruction::SystemOperation(op) => {
@@ -678,6 +1006,7 @@ fn finish_memory(cpu: &mut CpuState, result: Result<Option<()>, MemoryAccessErro
 /// Device memory and flat mode (`SCTLR_EL1.M == 0`) with `Alignment`.
 fn dc_zva(
     cpu: &CpuState,
+    monitor: &mut ExclusiveMonitor,
     memory: &mut impl GuestMemory,
     address: u64,
 ) -> Result<(), MemoryAccessError> {
@@ -696,6 +1025,7 @@ fn dc_zva(
     }
     let base = pa & !(DC_ZVA_BYTES as u64 - 1);
     memory.write(VirtualAddress(base), &[0; DC_ZVA_BYTES])?;
+    monitor.invalidate_range(base, DC_ZVA_BYTES);
     Ok(())
 }
 
@@ -846,34 +1176,18 @@ impl DataAccessor {
         Ok(([(pa, first), (next, len - first)], 2))
     }
 
-    fn load(
+    fn translate_aligned(
         &self,
         cpu: &CpuState,
         memory: &mut impl GuestMemory,
         address: u64,
-        size: MemorySize,
+        access: LeafAccess,
     ) -> Result<u64, MemoryAccessError> {
-        let mut bytes = [0; 8];
-        let n = usize::from(size.bytes());
-        self.read_checked(cpu, memory, address, &mut bytes[..n], 1)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn store(
-        &self,
-        cpu: &CpuState,
-        memory: &mut impl GuestMemory,
-        address: u64,
-        size: MemorySize,
-        value: u64,
-    ) -> Result<(), MemoryAccessError> {
-        self.write_checked(
-            cpu,
-            memory,
-            address,
-            &value.to_le_bytes()[..usize::from(size.bytes())],
-            1,
-        )
+        if !mmu::enabled(cpu) {
+            return Ok(address);
+        }
+        let (pa, _) = mmu::translate_with_type(cpu, memory, address, access, self.class)?;
+        Ok(pa)
     }
 
     fn read_checked(
@@ -897,6 +1211,7 @@ impl DataAccessor {
     fn write_checked(
         &self,
         cpu: &CpuState,
+        monitor: &mut ExclusiveMonitor,
         memory: &mut impl GuestMemory,
         address: u64,
         bytes: &[u8],
@@ -907,6 +1222,7 @@ impl DataAccessor {
         let mut at = 0;
         for &(pa, len) in &pieces[..count] {
             memory.write(VirtualAddress(pa), &bytes[at..at + len])?;
+            monitor.invalidate_range(pa, len);
             at += len;
         }
         Ok(())
@@ -1007,6 +1323,7 @@ fn check_alignment(address: u64, bytes: u64, access: DataAccess) -> Result<(), M
 /// wraps from V31 to V0. Stage-1 faults precede any load result or writeback.
 fn structure_access(
     cpu: &mut CpuState,
+    monitor: &mut ExclusiveMonitor,
     memory: &mut impl GuestMemory,
     m: StructureMemory,
 ) -> Result<(), MemoryAccessError> {
@@ -1064,7 +1381,14 @@ fn structure_access(
         }
     }
     if access == DataAccess::Write {
-        data.write_checked(cpu, memory, address, &buffer[..len], element as u64)?;
+        data.write_checked(
+            cpu,
+            monitor,
+            memory,
+            address,
+            &buffer[..len],
+            element as u64,
+        )?;
     }
     match m.writeback {
         StructureWriteback::None => {}
@@ -1088,7 +1412,7 @@ fn memory_operation(
 ) -> Result<Option<()>, MemoryAccessError> {
     match i.instruction() {
         Instruction::Prefetch => {}
-        Instruction::StructureMemory(m) => structure_access(cpu, memory, m)?,
+        Instruction::StructureMemory(m) => structure_access(cpu, monitor, memory, m)?,
         Instruction::ScalarMemory(m) | Instruction::UnprivilegedMemory(m) => {
             let data = DataAccessor {
                 class: if matches!(i.instruction(), Instruction::UnprivilegedMemory(_)) {
@@ -1139,6 +1463,7 @@ fn memory_operation(
             if access == DataAccess::Write {
                 data.write_checked(
                     cpu,
+                    monitor,
                     memory,
                     address,
                     &register_bytes(cpu, m.register)[..size],
@@ -1176,6 +1501,7 @@ fn memory_operation(
                 data.pieces_checked(cpu, memory, address, 2 * size, step, LeafAccess::Write)?;
                 data.write_checked(
                     cpu,
+                    monitor,
                     memory,
                     address,
                     &register_bytes(cpu, p.first)[..size],
@@ -1183,6 +1509,7 @@ fn memory_operation(
                 )?;
                 data.write_checked(
                     cpu,
+                    monitor,
                     memory,
                     next_address,
                     &register_bytes(cpu, p.second)[..size],
@@ -1201,11 +1528,14 @@ fn memory_operation(
             }
         }
         Instruction::AtomicTransfer(t) => {
+            let Some(width) = AtomicWidth::from_memory_size(t.size) else {
+                return Ok(None);
+            };
             let data = DataAccessor {
                 class: AccessClass::Ordinary,
             };
             let address = operand(cpu, t.base);
-            let step = u64::from(t.size.bytes());
+            let step = width.bytes() as u64;
             let count = if t.second.is_some() { 2 } else { 1 };
             // An exclusive pair checks its full size. Check before the
             // reservation test, the early-fault choice permitted by STXR.
@@ -1217,54 +1547,152 @@ fn memory_operation(
                     DataAccess::Write
                 }
             };
-            check_alignment(address, step * u64::from(count), access)?;
+            check_alignment(address, step * count, access)?;
             match t.kind {
-                AtomicTransferKind::LoadAcquire | AtomicTransferKind::LoadExclusive { .. } => {
-                    let a = data.load(cpu, memory, address, t.size)?;
-                    let c = match t.second {
-                        Some(_) => data.load(cpu, memory, address.wrapping_add(step), t.size)?,
-                        None => 0,
-                    };
-                    set_operand(cpu, t.first, a);
-                    if let Some(second) = t.second {
-                        set_operand(cpu, second, c);
-                    }
-                    if matches!(t.kind, AtomicTransferKind::LoadExclusive { .. }) {
-                        monitor.reservation = Some((address, t.size.bytes() * count));
-                    }
+                AtomicTransferKind::LoadAcquire => {
+                    let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Read)?;
+                    let value =
+                        memory.atomic_load(VirtualAddress(pa), width, AtomicOrdering::Acquire)?;
+                    set_operand(cpu, t.first, value);
                 }
                 AtomicTransferKind::StoreRelease => {
-                    data.store(cpu, memory, address, t.size, operand(cpu, t.first))?;
+                    let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
+                    memory.atomic_store(
+                        VirtualAddress(pa),
+                        width,
+                        operand(cpu, t.first),
+                        AtomicOrdering::Release,
+                    )?;
+                    monitor.invalidate_range(pa, width.bytes());
                 }
-                AtomicTransferKind::StoreExclusive { status, .. } => {
-                    let held = monitor.reservation == Some((address, t.size.bytes() * count));
-                    if held {
-                        data.store(cpu, memory, address, t.size, operand(cpu, t.first))?;
-                        if let Some(second) = t.second {
-                            data.store(
-                                cpu,
-                                memory,
-                                address.wrapping_add(step),
-                                t.size,
-                                operand(cpu, second),
-                            )?;
+                AtomicTransferKind::LoadExclusive { acquire } => {
+                    let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Read)?;
+                    let ordering = if acquire {
+                        AtomicOrdering::Acquire
+                    } else {
+                        AtomicOrdering::Relaxed
+                    };
+                    let reservation = match (t.second, width) {
+                        (None, width) => {
+                            let val = memory.atomic_load(VirtualAddress(pa), width, ordering)?;
+                            set_operand(cpu, t.first, val);
+                            ExclusiveAccess::Scalar {
+                                width,
+                                expected: val,
+                            }
                         }
-                    }
+                        (Some(second), AtomicWidth::U32) => {
+                            let packed = memory.atomic_load(
+                                VirtualAddress(pa),
+                                AtomicWidth::U64,
+                                ordering,
+                            )?;
+                            set_operand(cpu, t.first, packed & 0xffff_ffff);
+                            set_operand(cpu, second, packed >> 32);
+                            ExclusiveAccess::PairU64 { expected: packed }
+                        }
+                        (Some(second), AtomicWidth::U64) => {
+                            let (lo, hi) = memory.atomic_load_u128(VirtualAddress(pa), ordering)?;
+                            set_operand(cpu, t.first, lo);
+                            set_operand(cpu, second, hi);
+                            ExclusiveAccess::PairU128 { expected: (lo, hi) }
+                        }
+                        (Some(_), _) => return Ok(None),
+                    };
+                    monitor.reservation = Some(ExclusiveReservation {
+                        va: address,
+                        pa,
+                        access: reservation,
+                    });
+                }
+                AtomicTransferKind::StoreExclusive { release, status } => {
+                    let success_ord = if release {
+                        AtomicOrdering::Release
+                    } else {
+                        AtomicOrdering::Relaxed
+                    };
+                    let matched = monitor.reservation.filter(|res| {
+                        res.va == address
+                            && match (t.second, width, res.access) {
+                                (None, w, ExclusiveAccess::Scalar { width: rw, .. }) => w == rw,
+                                (Some(_), AtomicWidth::U32, ExclusiveAccess::PairU64 { .. }) => {
+                                    true
+                                }
+                                (Some(_), AtomicWidth::U64, ExclusiveAccess::PairU128 { .. }) => {
+                                    true
+                                }
+                                _ => false,
+                            }
+                    });
+                    let succeeded = if let Some(res) = matched {
+                        let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
+                        if pa != res.pa {
+                            false
+                        } else {
+                            match (t.second, res.access) {
+                                (None, ExclusiveAccess::Scalar { width, expected }) => memory
+                                    .atomic_compare_exchange(
+                                        VirtualAddress(pa),
+                                        width,
+                                        expected,
+                                        operand(cpu, t.first),
+                                        success_ord,
+                                        AtomicOrdering::Relaxed,
+                                    )?,
+                                (Some(second), ExclusiveAccess::PairU64 { expected }) => {
+                                    let lo = operand(cpu, t.first) & 0xffff_ffff;
+                                    let hi = operand(cpu, second) & 0xffff_ffff;
+                                    let desired = lo | (hi << 32);
+                                    memory.atomic_compare_exchange(
+                                        VirtualAddress(pa),
+                                        AtomicWidth::U64,
+                                        expected,
+                                        desired,
+                                        success_ord,
+                                        AtomicOrdering::Relaxed,
+                                    )?
+                                }
+                                (Some(second), ExclusiveAccess::PairU128 { expected }) => {
+                                    let desired = (operand(cpu, t.first), operand(cpu, second));
+                                    memory.atomic_compare_exchange_u128(
+                                        VirtualAddress(pa),
+                                        expected,
+                                        desired,
+                                        success_ord,
+                                        AtomicOrdering::Relaxed,
+                                    )?
+                                }
+                                _ => false,
+                            }
+                        }
+                    } else {
+                        false
+                    };
                     monitor.clear();
-                    set_operand(cpu, status, u64::from(!held));
+                    set_operand(cpu, status, u64::from(!succeeded));
                 }
             }
         }
         Instruction::AtomicAdd(a) => {
+            let Some(width) = AtomicWidth::from_memory_size(a.size) else {
+                return Ok(None);
+            };
             let address = operand(cpu, a.base);
             // TranslateAddressForAtomicAccess checks alignment as a read.
-            check_alignment(address, u64::from(a.size.bytes()), DataAccess::Read)?;
+            check_alignment(address, width.bytes() as u64, DataAccess::Read)?;
             let data = DataAccessor {
                 class: AccessClass::Ordinary,
             };
-            let old = data.load(cpu, memory, address, a.size)?;
+            let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
+            let ordering = match (a.acquires(), a.release) {
+                (false, false) => AtomicOrdering::Relaxed,
+                (true, false) => AtomicOrdering::Acquire,
+                (false, true) => AtomicOrdering::Release,
+                (true, true) => AtomicOrdering::AcqRel,
+            };
             let addend = operand(cpu, a.source);
-            data.store(cpu, memory, address, a.size, old.wrapping_add(addend))?;
+            let old = memory.atomic_fetch_add(VirtualAddress(pa), width, addend, ordering)?;
+            monitor.invalidate_range(pa, width.bytes());
             set_operand(cpu, a.destination, old);
         }
         _ => return Ok(None),

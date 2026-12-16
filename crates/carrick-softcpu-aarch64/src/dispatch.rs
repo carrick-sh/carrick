@@ -5,8 +5,8 @@
 //! the current execute translation and the memory owner's code generation.
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
-    self, CodeGeneration, Event, ExclusiveMonitor, GuestMemory, InlineRunMemory, MemoryFault,
-    Outcome, TlbiNotice,
+    self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, GuestMemory,
+    InlineRunMemory, MemoryFault, Outcome, TlbiNotice,
 };
 use crate::mmu::{
     self, AccessClass, PermissionMode, Stage1Error, Stage1MemoryType, Stage1Registers,
@@ -1734,21 +1734,11 @@ impl MeasuredMemory<'_, '_, '_> {
         self.translate_stage1_with_leaf_and_type(cpu, va, access, class)
             .map(|(pa, _, shift)| (pa, shift))
     }
-}
 
-impl GuestMemory for MeasuredMemory<'_, '_, '_> {
-    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        self.inner.read(address, bytes)
-    }
-
-    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
-        self.inner.fetch(address, bytes)
-    }
-
-    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+    fn record_code_write_range(&mut self, address: VirtualAddress, len: usize) {
         if let Some(frames) = &mut self.code_writes
-            && !bytes.is_empty()
-            && let Some(last) = address.0.checked_add(bytes.len() as u64 - 1)
+            && len > 0
+            && let Some(last) = address.0.checked_add(len as u64 - 1)
         {
             // Only tracked pages can have links. Notify after the owner has
             // handled the write and while no emitted code is running.
@@ -1761,7 +1751,99 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
                     .filter(|frame| self.inner.code_generation(*frame).is_some()),
             );
         }
+    }
+}
+
+impl GuestMemory for MeasuredMemory<'_, '_, '_> {
+    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.inner.read(address, bytes)
+    }
+
+    fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.inner.fetch(address, bytes)
+    }
+
+    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        self.record_code_write_range(address, bytes.len());
         let result = self.inner.write(address, bytes);
+        self.code_write_failed |= result.is_err();
+        result
+    }
+
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.inner.atomic_load(address, width, ordering)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        value: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.record_code_write_range(address, width.bytes());
+        let result = self.inner.atomic_store(address, width, value, ordering);
+        self.code_write_failed |= result.is_err();
+        result
+    }
+
+    fn atomic_compare_exchange(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.record_code_write_range(address, width.bytes());
+        let result = self
+            .inner
+            .atomic_compare_exchange(address, width, expected, desired, success, failure);
+        self.code_write_failed |= result.is_err();
+        result
+    }
+
+    fn atomic_fetch_add(
+        &mut self,
+        address: VirtualAddress,
+        width: AtomicWidth,
+        addend: u64,
+        ordering: AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.record_code_write_range(address, width.bytes());
+        let result = self
+            .inner
+            .atomic_fetch_add(address, width, addend, ordering);
+        self.code_write_failed |= result.is_err();
+        result
+    }
+
+    fn atomic_load_u128(
+        &mut self,
+        address: VirtualAddress,
+        ordering: AtomicOrdering,
+    ) -> Result<(u64, u64), MemoryFault> {
+        self.inner.atomic_load_u128(address, ordering)
+    }
+
+    fn atomic_compare_exchange_u128(
+        &mut self,
+        address: VirtualAddress,
+        expected: (u64, u64),
+        desired: (u64, u64),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.record_code_write_range(address, 16);
+        let result = self
+            .inner
+            .atomic_compare_exchange_u128(address, expected, desired, success, failure);
         self.code_write_failed |= result.is_err();
         result
     }

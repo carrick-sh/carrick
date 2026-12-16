@@ -1139,6 +1139,7 @@ dependencies = [
  "carrick-vfs",
  "goblin",
  "libc",
+ "portable-atomic",
  "sha2",
  "tempfile",
 ]
