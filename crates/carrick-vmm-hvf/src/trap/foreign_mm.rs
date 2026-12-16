@@ -429,9 +429,13 @@ pub(crate) struct MmAccessLiveResolver {
         parking_lot::RwLock<std::collections::BTreeMap<u64, (u64, RetainedPhysicalOwner)>>,
     /// Retained carrier fork-stock table-pool arenas (parent tables installed
     /// into this root by `owner_fork` mixed-block splits, #4145 P0-2), keyed
-    /// by requested GPA -> `(arena_ipa, entry)`.
+    /// by `(arena_ipa, record_id)` so repeated walks deduplicate per 2 MiB
+    /// arena and never drop an already-retained `Arc` while live.
     retained_pool_arenas: parking_lot::RwLock<
-        std::collections::BTreeMap<u64, (u64, std::sync::Arc<StructuralBackingCustodyEntry>)>,
+        std::collections::BTreeMap<
+            (u64, CarrierStage2RecordId),
+            std::sync::Arc<StructuralBackingCustodyEntry>,
+        >,
     >,
 }
 
@@ -656,11 +660,12 @@ unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for MmAccessLiveResolve
         {
             // SAFETY: `offset + requested_len <= snapshot.len`, `snapshot`
             // verified live mapping bounds and host address, and `entry` is
-            // retained in `self.retained_pool_arenas`.
+            // retained in `self.retained_pool_arenas` until resolver drop.
             let ptr = unsafe { entry.mapping.host_base().add(offset) };
             self.retained_pool_arenas
                 .write()
-                .insert(base, (snapshot.ipa, entry));
+                .entry((snapshot.ipa, identity.record_id))
+                .or_insert(entry);
             return Some(ptr);
         }
         None

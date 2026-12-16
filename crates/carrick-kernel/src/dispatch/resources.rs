@@ -201,6 +201,24 @@ impl NativeFsAuthority {
 /// extends `FileTable` or IPC-binding lifetimes past aperture retirement,
 /// while still reading the root's live `FsContext` across `chdir`/`chroot`
 /// and refusing a recycled thread identity.
+///
+/// External code cannot construct a `WeakHostRootForkSeed` directly (fields
+/// are private) or capture one from a numeric TID instead of `&KernelContext`:
+/// ```compile_fail,E0451
+/// use carrick_kernel::dispatch::resources::WeakHostRootForkSeed;
+/// fn forge() -> WeakHostRootForkSeed {
+///     WeakHostRootForkSeed {
+///         thread: std::sync::Weak::new(),
+///         key: todo!(),
+///     }
+/// }
+/// ```
+/// ```compile_fail,E0308
+/// use carrick_kernel::dispatch::resources::WeakHostRootForkSeed;
+/// fn forge_from_tid() -> WeakHostRootForkSeed {
+///     WeakHostRootForkSeed::capture(&1i32)
+/// }
+/// ```
 #[derive(Clone)]
 pub struct WeakHostRootForkSeed {
     thread: std::sync::Weak<crate::kernel::objects::Thread>,

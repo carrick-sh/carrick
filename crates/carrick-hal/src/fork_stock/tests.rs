@@ -556,9 +556,63 @@ fn registered_root_cow_split_tables_reserve_settle_and_cancel_unused_on_release(
     let stale_owner =
         unsafe { El1MmHandle::from_admitted_owner(CARRIER, root_mm, NonZeroU64::new(2).unwrap()) };
     stock.register_root(root_owner, root_gpa).unwrap();
+    assert!(stock.is_live_registered_root(root_owner, root_gpa));
+    assert!(!stock.is_live_registered_root(stale_owner, root_gpa));
+
+    // Negative: stale-incarnation NativePhysicalGrants is refused by both
+    // `settle_registered_root_cow_grants` and `settle_excluded_root_cow_grants`.
+    let pool_stale = CowGrantPool::new();
+    let spaces_stale = AddressSpaces::new();
+    let excluded_stale = spaces_stale.unpublished(root_mm.raw()).unwrap();
+    let mut stale_grants =
+        crate::physical_grants::NativePhysicalGrants::<()>::new(crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(root_mm.raw()).unwrap(),
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(stale_owner.incarnation()),
+        });
+    assert!(
+        stock
+            .settle_registered_root_cow_grants(
+                &mut NoTableLedger,
+                root_owner,
+                root_gpa,
+                &mut stale_grants,
+                &pool_stale,
+                &excluded_stale,
+            )
+            .is_err(),
+        "stale-incarnation NativePhysicalGrants must be refused on root COW settlement"
+    );
+    assert!(
+        stock
+            .settle_excluded_root_cow_grants(
+                &mut NoTableLedger,
+                &mut stale_grants,
+                &pool_stale,
+                &excluded_stale,
+            )
+            .is_err(),
+        "stale-incarnation NativePhysicalGrants must be refused on excluded root COW settlement"
+    );
+    let mut live_grants =
+        crate::physical_grants::NativePhysicalGrants::<()>::new(crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(root_mm.raw()).unwrap(),
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(root_owner.incarnation()),
+        });
     assert_eq!(
-        stock.registered_root_owner(root_mm),
-        Some((root_owner, root_gpa))
+        stock
+            .settle_excluded_root_cow_grants(
+                &mut NoTableLedger,
+                &mut live_grants,
+                &pool_stale,
+                &excluded_stale,
+            )
+            .unwrap(),
+        Some(0),
+        "live-incarnation NativePhysicalGrants settles cleanly on registered root"
     );
 
     let stock_before = stock.table_stock().len();

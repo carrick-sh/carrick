@@ -228,6 +228,7 @@ impl SoftForkStock {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Err((_err, prepared)) = owner.stage(receipt, prepared) {
+            let _ = owner.retire(receipt, ExecRetireReason::Refused);
             return Err(Box::new(prepared));
         }
         if owner.seal(receipt).is_err() {

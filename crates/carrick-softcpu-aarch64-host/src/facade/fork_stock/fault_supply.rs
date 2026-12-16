@@ -817,18 +817,10 @@ pub(crate) fn settle_soft_guest_cow_completions(
     let super::SoftForkStockState {
         owner, root_cow, ..
     } = &mut *state;
-    if let Some((root_owner, root)) = owner.registered_root_owner(mm)
-        && let Some(grants) = root_cow.as_mut()
-        && grants.owner().native_mm.raw().get() == excluded.key()
+    if let Some(grants) = root_cow.as_mut()
+        && let Some(_) =
+            owner.settle_excluded_root_cow_grants(&mut NoTableLedger, grants, pool, excluded)?
     {
-        owner.settle_registered_root_cow_grants(
-            &mut NoTableLedger,
-            root_owner,
-            root,
-            grants,
-            pool,
-            excluded,
-        )?;
         return Ok(());
     }
     Err(TrapError::Hypervisor(format!(
