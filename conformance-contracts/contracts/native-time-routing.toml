@@ -66,6 +66,7 @@ vm_free = [
   "carrick-el1-linux::aarch64_process_tests::native_exec_pipe_tests::serial_host_native_child_future_absolute_clock_nanosleep_expires_at_deadline",
   "carrick-el1-linux::aarch64_process_tests::native_exec_pipe_tests::serial_host_native_child_future_absolute_clock_nanosleep_eintr_leaves_rem",
   "carrick-el1-linux::aarch64_process_tests::native_fork_child_clock_nanosleep_clocks_and_flags_match_linux",
+  "carrick-el1-linux::aarch64_process_tests::native_fork_child_clock_nanosleep_realtime_abstime_uses_zone_calibration",
   "carrick-el1-linux::aarch64_process_tests::native_root_nanosleep_keeps_its_host_continuation",
   "carrick-personality-linux::sleep::tests::sleep_clocks_match_linux",
   "carrick-personality-linux::sleep::tests::timespecs_validate_and_round_trip",

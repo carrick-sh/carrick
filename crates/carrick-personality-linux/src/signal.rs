@@ -458,6 +458,13 @@ pub trait ProcessSignals {
         false
     }
 
+    /// The zone's published realtime calibration (`CLOCK_REALTIME` minus the
+    /// guest counter epoch). `None` leaves `CLOCK_REALTIME` `TIMER_ABSTIME`
+    /// sleeps unserved in ring, matching `FUTEX_CLOCK_REALTIME`.
+    fn realtime_offset(&self) -> Option<u64> {
+        None
+    }
+
     /// Sleep in this owner's signal-interruptible member wait until the
     /// deadline. The outcome is the call's: 0 once the deadline has passed,
     /// a transferred park, or `EINTR` whose relative `remaining` output the

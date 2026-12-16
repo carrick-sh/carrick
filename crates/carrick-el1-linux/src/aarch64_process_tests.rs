@@ -2972,6 +2972,25 @@ fn native_fork_child_clock_nanosleep_realtime_abstime_uses_zone_calibration() {
         (-14, 0),
         "calibrated CLOCK_REALTIME TIMER_ABSTIME must serve in ring"
     );
+    // CLOCK_TAI TIMER_ABSTIME remains unserved even when realtime_offset is published.
+    let tai = native_fork_child_time_result_with(
+        number,
+        carrick_syscall_abi::LINUX_CLOCK_TAI,
+        carrick_syscall_abi::LINUX_TIMER_ABSTIME,
+        |fixture| {
+            fixture
+                .zone
+                .publish_counter_frequency(CounterFrequency::new(
+                    NonZeroU64::new(1_000_000_000).unwrap(),
+                ));
+            fixture.zone.publish_realtime_offset(OFFSET_NS);
+        },
+    );
+    assert_eq!(
+        tai,
+        (-38, 1),
+        "CLOCK_TAI TIMER_ABSTIME must remain unserved"
+    );
 }
 
 #[test]

@@ -253,7 +253,13 @@ pub fn invoke(
     };
     if absolute {
         match clock {
-            SleepClock::Realtime => return None,
+            SleepClock::Realtime => {
+                if clock_id as u32 as u64 != LINUX_CLOCK_REALTIME
+                    || native.process_signals()?.realtime_offset().is_none()
+                {
+                    return None;
+                }
+            }
             SleepClock::Boottime if isa == GuestIsa::X86_64 => return None,
             SleepClock::Monotonic | SleepClock::Boottime => {}
         }
@@ -272,10 +278,13 @@ pub fn invoke(
         Ok(nanos) => nanos,
         Err(errno) => return returned(errno.guest_retval()),
     };
-    let deadline = match absolute {
-        false if nanos == 0 => return returned(0),
-        false => SleepDeadline::Relative(nanos),
-        true => SleepDeadline::Absolute(AbsoluteDeadline::Monotonic(nanos)),
+    let deadline = match (absolute, clock) {
+        (false, _) if nanos == 0 => return returned(0),
+        (false, _) => SleepDeadline::Relative(nanos),
+        (true, SleepClock::Realtime) => SleepDeadline::Absolute(AbsoluteDeadline::Realtime(nanos)),
+        (true, SleepClock::Monotonic | SleepClock::Boottime) => {
+            SleepDeadline::Absolute(AbsoluteDeadline::Monotonic(nanos))
+        }
     };
     // An absolute sleep never writes `rem` (clock_nanosleep(2)).
     let remaining = (!absolute && remaining != 0).then_some(UserVa::new(remaining));
