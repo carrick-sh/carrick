@@ -43,7 +43,7 @@ use carrick_guest_arch::{ExecutionGeneration, TaskIdentity, TaskSerial};
 use carrick_hal::exec_lock_order::{Exclusive, ExecCrossingOrder};
 use carrick_hal::exec_owner::{
     ExecParkWake, ExecPreparations, ExecRetained, ExecRetireReason, ExecSettleLane,
-    ExecSettleRefusal, ExecSettlement, ParkedProbe, SettledExec, StockParked,
+    ExecSettleRefusal, ExecSettlement, ParkedProbe, StockParked,
 };
 use carrick_hal::fork_stock::GrantExecution;
 use carrick_hal::fork_stock::{
@@ -1207,86 +1207,10 @@ pub(in crate::cpl0_boot) type NativeExecContinuation = (
 pub(in crate::cpl0_boot) type X86ExecOwner =
     ExecPreparations<X86ExecPreparation<CarrierExecData>, NativeExecContinuation, RootExecLoad>;
 
-/// One fork-stock predecessor receipt that is still owned by an adopted exec.
-/// Its exec-owner receipt binds the physical custody to the exact settlement
-/// that may make it release-permitted; slot absence alone cannot move it.
-struct AdoptedExecPredecessor {
-    adoption: ExecAdoptionReceipt,
-    stock: carrick_hal::fork_stock::ExecPredecessorReceipt<()>,
-}
-
-/// The x86 carrier's two typed predecessor-custody phases. Generic quarantine
-/// draining can inspect only `release_permitted`; successful exec-owner
-/// settlement is the sole transition out of `adopted`.
-#[derive(::core::default::Default)]
-pub(in crate::cpl0_boot) struct ExecPredecessorCustody {
-    adopted: Vec<AdoptedExecPredecessor>,
-    release_permitted: Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<()>>,
-    /// #3799: adopted execs of borrowing vfork children, in the ledger
-    /// every carrier shares. Each names its lender and owes no predecessor
-    /// release, so it never reaches `release_permitted`.
-    borrowed: carrick_hal::fork_stock::BorrowedExecSettlements<ExecAdoptionReceipt, ()>,
-}
-
-impl ExecPredecessorCustody {
-    pub(in crate::cpl0_boot) fn adopt_borrowed(
-        &mut self,
-        adoption: ExecAdoptionReceipt,
-        commit: carrick_hal::fork_stock::BorrowedExecCommit<()>,
-    ) {
-        self.borrowed.adopt(adoption, commit);
-    }
-
-    /// Spend a borrowed exec's settlement once. True only for the exact
-    /// adoption, lender and successor a borrowed commit recorded; anything
-    /// else leaves the rows unchanged.
-    pub(in crate::cpl0_boot) fn settle_borrowed(
-        &mut self,
-        settled: SettledExec,
-    ) -> Option<carrick_hal::fork_stock::BorrowedExecCommit<()>> {
-        self.borrowed
-            .settle(&settled.receipt, settled.predecessor, settled.successor)
-    }
-
-    pub(in crate::cpl0_boot) fn adopt(
-        &mut self,
-        adoption: ExecAdoptionReceipt,
-        stock: carrick_hal::fork_stock::ExecPredecessorReceipt<()>,
-    ) {
-        debug_assert!(!self.adopted.iter().any(|owned| {
-            owned.adoption == adoption
-                || owned.stock.predecessor() == stock.predecessor()
-                || owned.stock.successor() == stock.successor()
-        }));
-        self.adopted
-            .push(AdoptedExecPredecessor { adoption, stock });
-    }
-
-    /// Spend the exact exec-owner settlement authority once, moving only its
-    /// matching fork-stock receipt into the phase a generic drain may release.
-    pub(in crate::cpl0_boot) fn permit_release(&mut self, settled: SettledExec) -> bool {
-        let Some(index) = self.adopted.iter().position(|owned| {
-            owned.adoption == settled.receipt
-                && owned.stock.predecessor() == settled.predecessor
-                && owned.stock.successor() == settled.successor
-        }) else {
-            return false;
-        };
-        let owned = self.adopted.swap_remove(index);
-        self.release_permitted.push(owned.stock);
-        true
-    }
-
-    #[cfg(test)]
-    pub(in crate::cpl0_boot) fn adopted_len(&self) -> usize {
-        self.adopted.len()
-    }
-
-    #[cfg(test)]
-    pub(in crate::cpl0_boot) fn release_permitted_len(&self) -> usize {
-        self.release_permitted.len()
-    }
-}
+/// One shared exec-predecessor custody owner (`carrick_hal::fork_stock`) driven
+/// identically by x86 CPL0 and AArch64 carriers (#4170 P0-2 / P0-3).
+pub(in crate::cpl0_boot) type ExecPredecessorCustody =
+    carrick_hal::fork_stock::ExecPredecessorCustody<()>;
 
 /// What the run root's loader resolved for the Kernel's half of its exec
 /// (the executable identity the root's `/proc` reports). The carrier never
@@ -1867,7 +1791,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?;
         match committed {
             carrick_hal::fork_stock::ExecCommit::Replaced(replaced) => {
-                self.exec_predecessors.adopt(receipt, replaced);
+                if self.exec_predecessors.adopt(receipt, replaced).is_err() {
+                    return Err(fail("duplicate exec predecessor adoption custody"));
+                }
             }
             carrick_hal::fork_stock::ExecCommit::Borrowed(borrowed) => {
                 self.exec_predecessors.adopt_borrowed(receipt, borrowed);
@@ -2078,7 +2004,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 // settlement only retires the adoption row, and its neutral
                 // quarantine-drain verdict runs once the successor is bound.
                 borrowed_commit = self.exec_predecessors.settle_borrowed(settlement);
-                if borrowed_commit.is_none() && !self.exec_predecessors.permit_release(settlement) {
+                if borrowed_commit.is_none()
+                    && !self.exec_predecessors.permit_release_queued(settlement)
+                {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 true
@@ -2086,7 +2014,9 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             Ok(ExecSettlement::Root(settlement)) => {
                 let settled = settlement.settled();
                 borrowed_commit = self.exec_predecessors.settle_borrowed(settled);
-                if borrowed_commit.is_none() && !self.exec_predecessors.permit_release(settled) {
+                if borrowed_commit.is_none()
+                    && !self.exec_predecessors.permit_release_queued(settled)
+                {
                     return Err(fail("exec settlement without its predecessor custody"));
                 }
                 // The executor consumes the root's settlement: it commits
@@ -2197,19 +2127,19 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         let inventory = Arc::clone(&self.frame_inventory);
         let children = self.child_bindings.clone();
         let zero = [0u8; 4096];
-        for receipt in core::mem::take(&mut self.exec_predecessors.release_permitted) {
+        for permitted in self.exec_predecessors.take_permitted() {
             let Some(absence) = carrick_hal::fork_stock::SlotAbsence::scan(
-                receipt.predecessor(),
+                permitted.predecessor(),
                 installed.iter().copied(),
             ) else {
-                self.exec_predecessors.release_permitted.push(receipt);
+                self.exec_predecessors.defer_permitted(permitted);
                 continue;
             };
             let memory = std::cell::RefCell::new(&mut self._vm);
             let mms = std::cell::RefCell::new(&mut self.mm_core);
             let settled = self.fork_stock.settle_exec_predecessor(
                 &mut carrick_hal::fork_stock::NoTableLedger,
-                receipt,
+                permitted,
                 absence,
                 |tables| {
                     let mut memory = memory.borrow_mut();
@@ -2234,10 +2164,14 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             );
             match settled {
                 Ok(()) => {}
-                Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) => {
+                Err((
+                    permitted,
+                    carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken),
+                )) => {
+                    self.exec_predecessors.defer_permitted(permitted);
                     return Err(anonymous_owner::broken_release_fatal(broken));
                 }
-                Err(_) => self.exec_predecessors.release_permitted.push(receipt),
+                Err((permitted, _)) => self.exec_predecessors.defer_permitted(permitted),
             }
         }
         Ok(())

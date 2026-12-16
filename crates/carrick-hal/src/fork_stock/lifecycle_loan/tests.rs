@@ -377,7 +377,7 @@ fn a_retired_or_exec_replaced_mm_lends_nothing() {
     assert_eq!(stock.lifecycle_stock().len(), records);
     // Replaced by an exec whose predecessor is still unsettled.
     let (mut stock, lender, _) = lender_stock();
-    stock
+    let _ = stock
         .replace_for_exec_with_tables(
             ExecPredecessorForm::Child,
             lender,
@@ -1132,7 +1132,7 @@ fn a_borrowed_exec_commit_refuses_a_foreign_mm_or_id_without_change() {
     assert_eq!(stock.counters(), before);
     assert_eq!(stock.table_stock().len(), tables);
     // The rightful borrower still commits it.
-    borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+    let _ = borrowed_exec(&mut stock, grant.id, borrower).unwrap();
 }
 
 /// AArch64 commits with the tag its successor preparation already took: a
@@ -1221,7 +1221,7 @@ fn a_lenders_reclaim_waits_for_its_borrowers_exec_commit() {
     assert!(stock.is_quarantined(mm(LENDER_MM)));
     assert!(cleared.borrow().is_empty(), "no lender table was cleared");
     assert_eq!(stock.counters().lender_reclaim_deferrals, 1);
-    borrowed_exec(&mut stock, grant.id, borrower).unwrap();
+    let _ = borrowed_exec(&mut stock, grant.id, borrower).unwrap();
     assert_eq!(reclaim(&mut stock, |_| true, &cleared), 1);
     assert!(!stock.is_quarantined(mm(LENDER_MM)));
     assert_eq!(stock.counters().lender_reclaim_deferrals, 1);

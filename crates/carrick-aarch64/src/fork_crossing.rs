@@ -241,6 +241,32 @@ pub fn resolve_custody_residency<'a, R: carrick_core_abi::MetadataExtentResolver
     })
 }
 
+/// Release an unpublished ARM child MM's COW pool records, frame inventory,
+/// residency rows, and owed returns once `spaces.unpublished(mm)` proves no
+/// EL1 editor can exist (#4170 P0-1).
+fn release_unpublished_arm_child_mm(
+    region: RetainedAbiRegion<'_>,
+    spaces: &carrick_sched_core::AddressSpaces,
+    inventory: &dyn carrick_hal::PhysicalFrameInventory,
+    residency: &carrick_el1_abi::FrameGrantResidencyTable<
+        impl carrick_el1_abi::FrameGrantResidencyAccess,
+    >,
+    returns: &dyn carrick_core_abi::mm::RetiredReturns,
+    absence: &carrick_hal::fork_stock::SlotAbsence,
+) -> carrick_core_abi::mm::ReleaseOutcome {
+    match spaces.unpublished(absence.mm().raw()) {
+        Some(absent) => {
+            if let Some(pool) = region.cow_grant_pool() {
+                pool.release_mm(&absent);
+            }
+            carrick_hal::fork_stock::release_child_mm(inventory, residency, returns, &absent)
+        }
+        None => carrick_core_abi::mm::ReleaseOutcome::NotNow(
+            carrick_core_abi::mm::ReleaseWait::Unpublish,
+        ),
+    }
+}
+
 /// Reclaim quarantined children from `stock` on AArch64: once a quarantined
 /// child MM is no longer published in `zone.spaces` and absent from every
 /// zone slot, clear its quarantined table frames and lifecycle record, retire
@@ -343,7 +369,8 @@ pub unsafe fn reclaim_fork_stock<
                 .is_some_and(|window| window.clear(life))
         },
         |absence| {
-            carrick_hal::fork_stock::release_unpublished_child_mm(
+            release_unpublished_arm_child_mm(
+                region,
                 &zone.spaces,
                 inventory,
                 &residency,
@@ -1990,34 +2017,36 @@ pub fn serve_wait_channel_wake(
     }
 }
 
-/// Typed outcome of op 5 (`GRANT_OP_CHILD_RETIRE`).
 /// Outcome of op 5 (`GRANT_OP_CHILD_RETIRE`) on any AArch64 carrier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChildRetireOutcome {
-    /// Crossing completed (wire reply is `SUCCESS`, `DENIED`, or `INVALID`).
+    /// Crossing completed after immediate editor exclusion (wire reply is
+    /// `SUCCESS`, `DENIED`, or `INVALID`).
     Served([u64; 4]),
-    /// Contention: an admitted EL1 editor still holds the retiring MM; nothing
-    /// was quarantined or released, and the wire record remains pending
-    /// (#4170 P0-1). Never polled in the host wrapper and never collapsed to
-    /// `DENIED`.
-    EditorBusy(carrick_el1_abi::PortalOwnerWait),
+    /// An active EL1 `SpaceEditor` contended at op 5: the child was quarantined
+    /// and terminal acceptance committed cleanly without polling, denial, or
+    /// guest `fatal()`, deferring `CowGrantPool::release_mm` until
+    /// `reclaim_fork_stock` observes `spaces.unpublished(mm)` (#4170 P0-1).
+    QuarantinedDeferredPoolRelease,
 }
 
 impl ChildRetireOutcome {
     /// Encode the crossing reply registers (`X0..X3`) for HVC #6.
-    /// `EditorBusy` carries `METADATA_GRANT_ERR_BUSY` plus the holder's
-    /// observed `(cause, revision)` — never `METADATA_GRANT_ERR_DENIED`.
     pub const fn wire_reply(self) -> [u64; 4] {
         match self {
             Self::Served(reply) => reply,
-            Self::EditorBusy(wait) => [
-                carrick_el1_abi::METADATA_GRANT_ERR_BUSY,
-                wait.cause().encode(),
-                wait.revision(),
-                0,
-            ],
+            Self::QuarantinedDeferredPoolRelease => [METADATA_GRANT_SUCCESS, 0, 0, 0],
         }
     }
+}
+
+/// Whether op-5 predecessor drain allowed retirement to proceed (`Ready`,
+/// including when a `NotNow` receipt stays queued in `release_permitted` for
+/// the next drain) or encountered a stale/broken carrier state (`Refused`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildRetirePredecessorOutcome {
+    Ready,
+    Refused,
 }
 
 /// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on any AArch64 carrier (HVF, soft):
@@ -2028,16 +2057,21 @@ impl ChildRetireOutcome {
 ///    [`carrick_hal::fork_stock::AuthenticatedChildRetire`], which exclusively
 ///    borrows that exact wire record so record substitution at commit is
 ///    unrepresentable, #4145 P0-1 & P0-4).
-/// 2. Acquires editor exclusion through [`with_arm_mm_excluded_contending`]
-///    with the real pending-loan state (`loan_pending`): contention (`Busy`)
-///    keeps the wire record pending and returns [`ChildRetireOutcome::EditorBusy`]
-///    (`METADATA_GRANT_ERR_BUSY`) with the holder's release ticket instead of
-///    polling or converting contention to `DENIED` (#4170 P0-1).
-/// 3. Under exclusion, settles COW completions and owed returns first, drains
-///    any owed exec predecessor through `settle_predecessor` (deferring
+/// 2. Attempts immediate editor exclusion through
+///    [`with_arm_mm_excluded_contending`] with the real pending-loan state
+///    (`loan_pending`):
+///    - When no editor is held, settles COW completions and owed returns and
+///      releases unused `CowGrantPool` records immediately under exclusion.
+///    - When an editor is still held (`ArmExcludedOutcome::Wait`), NEVER polls
+///      the host and NEVER denies/fatals the already-`PendingRetirement` guest:
+///      quarantines the child (absorbing pending descriptor and COW split
+///      tables) and defers `CowGrantPool::release_mm` to [`reclaim_fork_stock`]
+///      once `spaces.unpublished(mm)` proves no EL1 editor can exist (#4170
+///      P0-1, matching x86 CPL0's single-lane quarantine-then-reclaim model).
+/// 3. Drains any owed exec predecessor through `settle_predecessor` (deferring
 ///    `NotNow` receipts into `release_permitted` for the next drain rather
-///    than denying retirement), releases unused COW pool grants and abandons
-///    settling, and commits `AuthenticatedChildRetire` + terminal acceptance.
+///    than denying retirement), abandons any unsettled exec row, and commits
+///    `AuthenticatedChildRetire` + terminal acceptance.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child_retire(
     crossing: &mut StoppedAbiCrossing<'_>,
@@ -2068,16 +2102,17 @@ pub fn serve_child_retire(
     reclaim_retired: impl FnOnce(
         &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError>,
-    settle_predecessor: impl FnOnce(
-        RetainedAbiRegion<'_>,
-        &carrick_el1_abi::ZoneTables,
-        &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
-    ) -> ExecPredecessorRelease,
-    release_pool_and_abandon_settling: impl FnOnce(
+    release_pool: impl FnOnce(
         RetainedAbiRegion<'_>,
         &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
         &carrick_sched_core::ExcludedEditor<'_>,
     ),
+    settle_predecessor: impl FnOnce(
+        RetainedAbiRegion<'_>,
+        &carrick_el1_abi::ZoneTables,
+        &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
+    ) -> ChildRetirePredecessorOutcome,
+    abandon_settling: impl FnOnce(&carrick_hal::fork_stock::AuthenticatedChildRetire<'_>),
     commit_retire: impl FnOnce(
         carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
     ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError>,
@@ -2137,10 +2172,6 @@ pub fn serve_child_retire(
         Ok(auth) => auth,
         Err(_) => return Ok(ChildRetireOutcome::Served(denied)),
     };
-    enum PredecessorVerdict {
-        Ready,
-        Refused,
-    }
     let handle = auth.owner();
     let mut loan_pending = Some(loan_pending);
     let excluded_outcome = with_arm_mm_excluded_contending(
@@ -2157,34 +2188,18 @@ pub fn serve_child_retire(
             Some((auth.execution().context.root, pending))
         },
         |excluded| {
-            // Only release unused COW pool grants and abandon settling AFTER
-            // COW settlement, owed-return settlement, and predecessor drain
-            // have run (#4145 P0-5, #4170 P0-1). A `NotNow` predecessor stays
-            // parked in `ExecPredecessorCustody::release_permitted` for the
-            // next drain (op 10 reclaim / op 3 loan / teardown), never turning
-            // transient pin/slot contention into guest denial.
-            match settle_predecessor(region, zone, &auth) {
-                ExecPredecessorRelease::Released | ExecPredecessorRelease::NotNow(_) => {
-                    release_pool_and_abandon_settling(region, &auth, excluded);
-                    Ok(PredecessorVerdict::Ready)
-                }
-                ExecPredecessorRelease::Refused => Ok(PredecessorVerdict::Refused),
-            }
+            release_pool(region, &auth, excluded);
+            Ok(())
         },
     )?;
-    match excluded_outcome {
-        ArmExcludedOutcome::Wait(wait) => {
-            // Contention is "not now": keep the wire record pending and stock
-            // untouched so the caller can wait on the holder's release and rerun.
-            auth.defer();
-            return Ok(ChildRetireOutcome::EditorBusy(wait));
-        }
-        ArmExcludedOutcome::Served(PredecessorVerdict::Refused) => {
-            auth.refuse_stale();
-            return Ok(ChildRetireOutcome::Served(denied));
-        }
-        ArmExcludedOutcome::Served(PredecessorVerdict::Ready) => {}
+    let deferred_pool_release = matches!(excluded_outcome, ArmExcludedOutcome::Wait(_));
+    // Drain any owed exec predecessor (keeping `NotNow` in `release_permitted`
+    // for the next drain) and abandon settling BEFORE committing quarantine.
+    if settle_predecessor(region, zone, &auth) == ChildRetirePredecessorOutcome::Refused {
+        auth.refuse_stale();
+        return Ok(ChildRetireOutcome::Served(denied));
     }
+    abandon_settling(&auth);
     if commit_retire(auth).is_err() {
         return Ok(ChildRetireOutcome::Served(denied));
     }
@@ -2198,12 +2213,11 @@ pub fn serve_child_retire(
     if !zone.accept_terminal(slot, identity) {
         return Ok(ChildRetireOutcome::Served(denied));
     }
-    Ok(ChildRetireOutcome::Served([
-        METADATA_GRANT_SUCCESS,
-        0,
-        0,
-        0,
-    ]))
+    Ok(if deferred_pool_release {
+        ChildRetireOutcome::QuarantinedDeferredPoolRelease
+    } else {
+        ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0])
+    })
 }
 
 /// The wire records a fork-stock crossing names. Each is a `repr(C)` array
@@ -2648,9 +2662,11 @@ pub fn serve_exec_adopt<'a, P, C, Pin>(
         Box<C>,
     >,
     record_predecessor: impl FnOnce(
+        carrick_core_abi::service::ExecAdoptionReceipt,
         carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-    ),
+    ) -> Result<(), carrick_hal::TrapError>,
     record_borrowed: impl FnOnce(
+        carrick_core_abi::service::ExecAdoptionReceipt,
         carrick_hal::fork_stock::BorrowedExecCommit<carrick_hal::asid::AsidGeneration>,
     ),
     release_unadopted: impl FnOnce(P),
@@ -2767,15 +2783,19 @@ where
         physical,
         predecessor_custody,
     ) {
-        Ok(carrick_hal::fork_stock::ExecCommit::Replaced(receipt)) => {
+        Ok(carrick_hal::fork_stock::ExecCommit::Replaced(stock_receipt)) => {
+            if let Err(error) = record_predecessor(receipt, stock_receipt) {
+                let _ = initial_binding.unbind();
+                request.refuse();
+                return Err(error);
+            }
             initial_binding.commit();
-            record_predecessor(receipt);
             request.accept();
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
         Ok(carrick_hal::fork_stock::ExecCommit::Borrowed(commit)) => {
             initial_binding.commit();
-            record_borrowed(commit);
+            record_borrowed(receipt, commit);
             request.accept();
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
@@ -2805,12 +2825,20 @@ pub enum ExecPredecessorWait {
     Release(carrick_core_abi::mm::ReleaseWait),
 }
 
-/// Typed result of attempting to release one retained native-exec predecessor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecPredecessorRelease {
+/// Typed linear result of attempting to release one release-permitted
+/// native-exec predecessor. `Released` consumes the linear
+/// [`carrick_hal::fork_stock::PermittedExecPredecessor`]; `NotNow` and
+/// `Refused` return it so the caller parks it back in
+/// [`carrick_hal::fork_stock::ExecPredecessorCustody::defer_permitted`].
+#[must_use = "re-park a deferred or refused `PermittedExecPredecessor` in `ExecPredecessorCustody`"]
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExecPredecessorRelease<T> {
     Released,
-    NotNow(ExecPredecessorWait),
-    Refused,
+    NotNow(
+        carrick_hal::fork_stock::PermittedExecPredecessor<T>,
+        ExecPredecessorWait,
+    ),
+    Refused(carrick_hal::fork_stock::PermittedExecPredecessor<T>),
 }
 
 /// Typed outcome of op 12 (`GRANT_OP_EXEC_SETTLE`).
@@ -2823,7 +2851,8 @@ pub enum ExecSettleOutcome {
     /// queued in `release_permitted` for the next drain because a transient
     /// publication, occupied slot, or transfer pin answered `NotNow`
     /// (`X0 = SUCCESS, X1 = 1` — distinct from `Settled` and never `Denied`,
-    /// mirroring x86 CPL0's `ExecPredecessorCustody`, #4170 P0-2).
+    /// sharing [`carrick_hal::fork_stock::ExecPredecessorCustody`] with x86
+    /// CPL0, #4170 P0-2 / P0-3).
     Deferred(ExecPredecessorWait),
     /// Unauthenticated crossing, unknown exec, or short commit effects
     /// (`X0 = DENIED`).
@@ -2840,10 +2869,21 @@ impl ExecSettleOutcome {
     }
 }
 
-/// Settle one retained native-exec predecessor MM after the ring has removed
-/// its reservation owner and every scheduler slot published its absence.
-/// Shared between op 12 (`GRANT_OP_EXEC_SETTLE`) and op 5 teardown on both
-/// HVF and soft A64.
+/// Result of settling one release-permitted exec predecessor through
+/// [`settle_arm_exec_predecessor`]: returns the linear token on error so the
+/// caller never loses custody.
+pub type ExecPredecessorSettleResult<T> = Result<
+    ExecPredecessorRelease<T>,
+    (
+        carrick_hal::fork_stock::PermittedExecPredecessor<T>,
+        carrick_hal::fork_stock::ForkStockServiceError,
+    ),
+>;
+
+/// Settle one release-permitted native-exec predecessor MM after the ring has
+/// removed its reservation owner and every scheduler slot published its
+/// absence. Shared between op 12 (`GRANT_OP_EXEC_SETTLE`) and op 5 teardown on
+/// both HVF and soft A64.
 ///
 /// Safe code cannot call this directly because it clears quarantined table
 /// pages through `venue`'s raw host pointers:
@@ -2856,7 +2896,7 @@ impl ExecSettleOutcome {
 /// use carrick_hal::PhysicalFrameInventory;
 /// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
 /// use carrick_hal::fork_stock::{
-///     ChildAddressTags, ExecPredecessorReceipt, ForkCustodySink, ForkStock, ForkTableLedger,
+///     ChildAddressTags, ForkCustodySink, ForkStock, ForkTableLedger, PermittedExecPredecessor,
 /// };
 /// fn call<
 ///     Tag: ChildAddressTags,
@@ -2874,10 +2914,10 @@ impl ExecSettleOutcome {
 ///     inventory: &dyn PhysicalFrameInventory,
 ///     region: RetainedAbiRegion<'_>,
 ///     zone: &ZoneTables,
-///     receipt: ExecPredecessorReceipt<Tag::Tag>,
+///     permitted: PermittedExecPredecessor<Tag::Tag>,
 /// ) {
 ///     let _ = settle_arm_exec_predecessor(
-///         stock, ledger, venue, sink, resolver, inventory, region, zone, receipt,
+///         stock, ledger, venue, sink, resolver, inventory, region, zone, permitted,
 ///     );
 /// }
 /// ```
@@ -2894,8 +2934,8 @@ pub unsafe fn settle_arm_exec_predecessor<Tag, C, L, V, S, R>(
     inventory: &dyn carrick_hal::PhysicalFrameInventory,
     region: RetainedAbiRegion<'_>,
     zone: &carrick_el1_abi::ZoneTables,
-    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<Tag::Tag>,
-) -> Result<ExecPredecessorRelease, carrick_hal::fork_stock::ForkStockServiceError>
+    permitted: carrick_hal::fork_stock::PermittedExecPredecessor<Tag::Tag>,
+) -> ExecPredecessorSettleResult<Tag::Tag>
 where
     Tag: carrick_hal::fork_stock::ChildAddressTags,
     L: carrick_hal::fork_stock::ForkTableLedger,
@@ -2904,9 +2944,10 @@ where
     R: carrick_core_abi::MetadataExtentResolver,
 {
     use carrick_hal::fork_stock::{ForkStockServiceError, SlotAbsence};
-    let predecessor = receipt.predecessor();
+    let predecessor = permitted.predecessor();
     if zone.spaces.find(predecessor.raw()).is_some() {
         return Ok(ExecPredecessorRelease::NotNow(
+            permitted,
             ExecPredecessorWait::SpaceStillPublished,
         ));
     }
@@ -2917,21 +2958,22 @@ where
             .map(|slot| zone.installed_space(slot)),
     ) else {
         return Ok(ExecPredecessorRelease::NotNow(
+            permitted,
             ExecPredecessorWait::SlotStillOccupied,
         ));
     };
     let Some(resolved_residency) = resolve_custody_residency(region, resolver) else {
-        return Ok(ExecPredecessorRelease::Refused);
+        return Ok(ExecPredecessorRelease::Refused(permitted));
     };
     let Some(residency) = resolved_residency.view() else {
-        return Ok(ExecPredecessorRelease::Refused);
+        return Ok(ExecPredecessorRelease::Refused(permitted));
     };
     let Some(returns) = region.retired_reservations() else {
-        return Ok(ExecPredecessorRelease::Refused);
+        return Ok(ExecPredecessorRelease::Refused(permitted));
     };
     match stock.settle_exec_predecessor(
         ledger,
-        receipt,
+        permitted,
         absence,
         |pages| {
             // SAFETY: the stock owner issues only quarantined tables of a
@@ -2939,7 +2981,8 @@ where
             unsafe { carrick_hal::fork_stock::frame_venue::clear_tables(venue, pages) }
         },
         |_, absence| {
-            carrick_hal::fork_stock::release_unpublished_child_mm(
+            release_unpublished_arm_child_mm(
+                region,
                 &zone.spaces,
                 inventory,
                 &residency,
@@ -2950,25 +2993,24 @@ where
         sink,
     ) {
         Ok(()) => Ok(ExecPredecessorRelease::Released),
-        Err(ForkStockServiceError::ReleaseNotNow(wait)) => Ok(ExecPredecessorRelease::NotNow(
-            ExecPredecessorWait::Release(wait),
-        )),
-        Err(error) => Err(error),
+        Err((permitted, ForkStockServiceError::ReleaseNotNow(wait))) => Ok(
+            ExecPredecessorRelease::NotNow(permitted, ExecPredecessorWait::Release(wait)),
+        ),
+        Err((permitted, error)) => Err((permitted, error)),
     }
 }
 
 /// Serve op 12 (`GRANT_OP_EXEC_SETTLE`) on any AArch64 carrier (HVF, soft).
 ///
-/// Mirrors x86 CPL0's `ExecPredecessorCustody` (`cpl0_exec.rs:2068-2244`):
-/// authenticates the stopped successor execution, commits `NativeExecOwner::settle`
-/// ONCE (`complete_settlement`), transitions the adopted predecessor receipt
-/// into release-permitted custody (`permit_predecessor`), and attempts
-/// physical release (`settle_predecessor`). If a transient transfer pin,
-/// occupied slot, or still-published space answers `NotNow(wait)`, the receipt
-/// is parked via `defer_predecessor` in `release_permitted` and op 12 answers
-/// [`ExecSettleOutcome::Deferred`] (`X0 = SUCCESS, X1 = 1` — never `DENIED`)
-/// so subsequent drains retry physical release until it succeeds once
-/// (#4170 P0-2).
+/// Shares [`carrick_hal::fork_stock::ExecPredecessorCustody`] with x86 CPL0:
+/// validates pending custody before mutating, commits `ExecPreparations::settle`
+/// ONCE to mint a sealed [`carrick_hal::exec_owner::SettledExec`], spends it
+/// either on a borrowed vfork exec (`settle_borrowed`) or to promote the exact
+/// matching adopted predecessor into an opaque linear
+/// [`carrick_hal::fork_stock::PermittedExecPredecessor`] (`permit_predecessor`),
+/// and attempts physical release (`settle_predecessor`). On transient `NotNow`,
+/// parks the returned linear token via `defer_predecessor` and answers
+/// [`ExecSettleOutcome::Deferred`] (`X0 = SUCCESS, X1 = 1`, never `DENIED`).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_exec_settle(
     region: RetainedAbiRegion<'_>,
@@ -2978,7 +3020,7 @@ pub fn serve_exec_settle(
     claimed_cpu: u64,
     effects_raw: u64,
     ttbr0: u64,
-    has_adopted_predecessor: impl FnOnce(
+    has_pending_exec: impl FnOnce(
         carrick_el1_abi::ReservationMm,
         carrick_el1_abi::ReservationMm,
     ) -> bool,
@@ -2987,31 +3029,24 @@ pub fn serve_exec_settle(
         carrick_el1_abi::ReservationMm,
         carrick_el1_abi::ExecCommitEffects,
     ) -> Option<carrick_hal::exec_owner::SettledExec>,
-    permit_predecessor: impl FnOnce(
-        carrick_el1_abi::ReservationMm,
-        carrick_el1_abi::ReservationMm,
-    ) -> Option<
-        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-    >,
-    settle_predecessor: impl FnOnce(
-        &carrick_el1_abi::ZoneTables,
-        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-    ) -> ExecPredecessorRelease,
-    defer_predecessor: impl FnOnce(
-        carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-    ),
     settle_borrowed: impl FnOnce(
         &carrick_el1_abi::ZoneTables,
         GrantExecution,
-        carrick_el1_abi::ReservationMm,
-        carrick_el1_abi::ReservationMm,
+        carrick_hal::exec_owner::SettledExec,
         carrick_el1_abi::ExecCommitEffects,
-        &mut dyn FnMut(
-            carrick_el1_abi::ReservationMm,
-            carrick_el1_abi::ReservationMm,
-            carrick_el1_abi::ExecCommitEffects,
-        ) -> Option<carrick_hal::exec_owner::SettledExec>,
-    ) -> Result<bool, carrick_hal::TrapError>,
+    ) -> Result<Option<bool>, carrick_hal::TrapError>,
+    permit_predecessor: impl FnOnce(
+        carrick_hal::exec_owner::SettledExec,
+    ) -> Option<
+        carrick_hal::fork_stock::PermittedExecPredecessor<carrick_hal::asid::AsidGeneration>,
+    >,
+    settle_predecessor: impl FnOnce(
+        &carrick_el1_abi::ZoneTables,
+        carrick_hal::fork_stock::PermittedExecPredecessor<carrick_hal::asid::AsidGeneration>,
+    ) -> ExecPredecessorRelease<carrick_hal::asid::AsidGeneration>,
+    defer_predecessor: impl FnOnce(
+        carrick_hal::fork_stock::PermittedExecPredecessor<carrick_hal::asid::AsidGeneration>,
+    ),
 ) -> Result<ExecSettleOutcome, carrick_hal::TrapError> {
     if claimed_cpu != u64::from(cpu.raw()) {
         return Ok(ExecSettleOutcome::Denied);
@@ -3036,66 +3071,220 @@ pub fn serve_exec_settle(
     let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
         return Ok(ExecSettleOutcome::Denied);
     };
-    let mut complete_once = Some(complete_settlement);
-    let mut call_complete = |p, s, e| complete_once.take().and_then(|f| f(p, s, e));
-    if !has_adopted_predecessor(predecessor, successor) {
-        return Ok(
-            if settle_borrowed(
-                zone,
-                execution,
-                predecessor,
-                successor,
-                effects,
-                &mut call_complete,
-            )? {
-                ExecSettleOutcome::Settled
-            } else {
-                ExecSettleOutcome::Denied
-            },
-        );
-    }
-    if call_complete(predecessor, successor, effects).is_none() {
+    if !has_pending_exec(predecessor, successor) {
         return Ok(ExecSettleOutcome::Denied);
     }
-    let Some(receipt) = permit_predecessor(predecessor, successor) else {
+    let Some(settled) = complete_settlement(predecessor, successor, effects) else {
         return Ok(ExecSettleOutcome::Denied);
     };
-    match settle_predecessor(zone, receipt) {
+    if let Some(borrowed_ok) = settle_borrowed(zone, execution, settled, effects)? {
+        return Ok(if borrowed_ok {
+            ExecSettleOutcome::Settled
+        } else {
+            ExecSettleOutcome::Denied
+        });
+    }
+    let Some(permitted) = permit_predecessor(settled) else {
+        return Ok(ExecSettleOutcome::Denied);
+    };
+    match settle_predecessor(zone, permitted) {
         ExecPredecessorRelease::Released => Ok(ExecSettleOutcome::Settled),
-        ExecPredecessorRelease::NotNow(wait) => {
-            defer_predecessor(receipt);
+        ExecPredecessorRelease::NotNow(permitted, wait) => {
+            defer_predecessor(permitted);
             Ok(ExecSettleOutcome::Deferred(wait))
         }
-        ExecPredecessorRelease::Refused => {
-            defer_predecessor(receipt);
+        ExecPredecessorRelease::Refused(permitted) => {
+            defer_predecessor(permitted);
             Ok(ExecSettleOutcome::Denied)
         }
     }
 }
 
-/// Drain every release-permitted exec predecessor receipt from `permitted`,
-/// re-parking any receipt whose physical release still answers `NotNow`
-/// through `defer` so subsequent drains retry until released once (#4170 P0-2).
+/// Drain every release-permitted exec predecessor token from `permitted`,
+/// re-parking any token whose physical release still answers `NotNow` through
+/// `defer` so subsequent drains retry until released once (#4170 P0-2 / P0-3).
 /// Returns `(released, deferred)`.
-pub fn drain_arm_exec_predecessors<T: Copy>(
-    permitted: Vec<carrick_hal::fork_stock::ExecPredecessorReceipt<T>>,
+pub fn drain_arm_exec_predecessors<T>(
+    permitted: Vec<carrick_hal::fork_stock::PermittedExecPredecessor<T>>,
     mut attempt: impl FnMut(
-        carrick_hal::fork_stock::ExecPredecessorReceipt<T>,
-    ) -> ExecPredecessorRelease,
-    mut defer: impl FnMut(carrick_hal::fork_stock::ExecPredecessorReceipt<T>),
+        carrick_hal::fork_stock::PermittedExecPredecessor<T>,
+    ) -> ExecPredecessorRelease<T>,
+    mut defer: impl FnMut(carrick_hal::fork_stock::PermittedExecPredecessor<T>),
 ) -> (usize, usize) {
     let mut released = 0usize;
     let mut deferred = 0usize;
-    for receipt in permitted {
-        match attempt(receipt) {
+    for token in permitted {
+        match attempt(token) {
             ExecPredecessorRelease::Released => released += 1,
-            ExecPredecessorRelease::NotNow(_) | ExecPredecessorRelease::Refused => {
-                defer(receipt);
+            ExecPredecessorRelease::NotNow(token, _) | ExecPredecessorRelease::Refused(token) => {
+                defer(token);
                 deferred += 1;
             }
         }
     }
     (released, deferred)
+}
+
+/// Shared ARM child COW fault refill orchestration (HVF + soft A64, #4170 P0-4):
+/// settles completed COW grants for the live child, inspects its stage-1 root
+/// via [`arm_cow_fault_split`] to determine required split tables, computes the
+/// exact refill count via [`carrick_hal::physical_grants::NativePhysicalGrants::cow_refill_count`],
+/// publishes each missing COW grant through
+/// [`carrick_hal::fork_stock::ForkStock::publish_native_cow_grant`], and reports
+/// whether the pool now carries a ready grant serving `split_tables`.
+///
+/// Returns `Ok(None)` when `handle` is no longer a live non-quarantined child
+/// in `stock` (refusal).
+#[allow(clippy::too_many_arguments)]
+pub fn supply_arm_child_cow_grants<T, C, L, V>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut L,
+    venue: &V,
+    handle: carrick_el1_abi::El1MmHandle,
+    pool: &carrick_el1_abi::CowGrantPool,
+    admission: carrick_el1_abi::CowSupplyAdmission,
+    excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    fault_page: u64,
+    mut allocate: impl FnMut(
+        carrick_hal::GuestFrameOwner,
+        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+    ) -> Result<
+        (
+            u64,
+            carrick_hal::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+        ),
+        carrick_hal::TrapError,
+    >,
+    mut release_unused: impl FnMut(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<Option<bool>, carrick_hal::TrapError>
+where
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativePreparedSupplyCustody,
+    C::Backing: Send + 'static,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+{
+    if stock.child_owner(handle.mm()) != Some(handle) || stock.is_quarantined(handle.mm()) {
+        return Ok(None);
+    }
+    let Some(root) = stock.child_root(handle.mm()) else {
+        return Err(carrick_hal::TrapError::Hypervisor(
+            "native COW supply missing child root".into(),
+        ));
+    };
+    stock.settle_native_cow_grants(ledger, handle, root, pool, excluded)?;
+    // A first write into an armed block needs one grant carrying its split
+    // tables (#2276); a page write refills table-less grants.
+    let split_tables = arm_cow_fault_split(venue, root, fault_page).unwrap_or(0);
+    let refill = carrick_hal::physical_grants::NativePhysicalGrants::<C::Backing>::cow_refill_count(
+        pool,
+        handle.mm().raw(),
+        split_tables,
+    );
+    for _ in 0..refill {
+        stock.publish_native_cow_grant(
+            ledger,
+            handle,
+            root,
+            pool,
+            admission,
+            excluded,
+            split_tables,
+            &mut allocate,
+            &mut release_unused,
+        )?;
+    }
+    let supplied = pool
+        .ready(handle.mm().raw())
+        .any(|grant| grant.serves(split_tables));
+    Ok(Some(supplied))
+}
+
+/// Verdict of staging one ARM child backing-fault reply (#4170 P0-4).
+#[derive(Debug)]
+pub enum ArmChildBackingStage {
+    /// Child handle/root is stale or quarantined: refuse the fault service.
+    Refused,
+    /// Fault page lies at or past the truncated/EOF publication length: deliver SIGBUS.
+    Eof,
+    /// Authenticated child staged (or `None` when the reservation window was already replaced).
+    Staged(Option<carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn>),
+}
+
+/// Shared ARM child backing-reply staging orchestration (HVF + soft A64, #4170
+/// P0-4): verifies live non-quarantined child ownership, computes bounded
+/// `publication_len` and EOF, derives `data_len` and inventory permissions from
+/// `window.protection`, and delegates to
+/// [`carrick_hal::fork_stock::ForkStock::stage_native_backing_reply`].
+#[allow(clippy::too_many_arguments)]
+pub fn stage_arm_child_backing_reply<T, C, L>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut L,
+    handle: carrick_el1_abi::El1MmHandle,
+    root: carrick_guest_arch::RootGpa,
+    reply_slot: &carrick_el1_abi::PortalGrantSlot,
+    window: carrick_el1_abi::PortalGrantWindow,
+    bytes: Option<&[u8]>,
+    allocate: impl FnOnce(
+        carrick_hal::GuestFrameOwner,
+        std::sync::Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+        u64,
+        carrick_hal::MemPerms,
+        Option<&[u8]>,
+    ) -> Result<
+        carrick_hal::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+        carrick_hal::TrapError,
+    >,
+    release_unused: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<ArmChildBackingStage, carrick_hal::TrapError>
+where
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativePreparedSupplyCustody,
+    C::Backing: Send + 'static,
+    L: carrick_hal::fork_stock::ForkTableLedger,
+{
+    if stock.child_owner(handle.mm()) != Some(handle)
+        || stock.child_root(handle.mm()) != Some(root)
+        || stock.is_quarantined(handle.mm())
+    {
+        return Ok(ArmChildBackingStage::Refused);
+    }
+    let publication_len = bytes.map_or(window.range.len(), |bytes| bytes.len() as u64);
+    if window.fault_page >= window.range.start() + publication_len {
+        return Ok(ArmChildBackingStage::Eof);
+    }
+    let data_len = publication_len.next_multiple_of(carrick_el1_abi::COW_GRANT_SIZE);
+    let executable = window
+        .protection
+        .permits(carrick_el1_abi::ReservationProtection::EXECUTE);
+    let inventory_perms = carrick_hal::MemPerms {
+        read: true,
+        write: window
+            .protection
+            .permits(carrick_el1_abi::ReservationProtection::WRITE),
+        exec: executable,
+    };
+    let staged = stock.stage_native_backing_reply(
+        ledger,
+        handle,
+        root,
+        reply_slot,
+        window,
+        publication_len,
+        |owner, rollback| allocate(owner, rollback, data_len, inventory_perms, bytes),
+        release_unused,
+    )?;
+    Ok(ArmChildBackingStage::Staged(staged))
 }
 
 #[cfg(test)]

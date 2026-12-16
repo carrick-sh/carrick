@@ -11340,17 +11340,21 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             return Ok(None);
         }
         let Some(space_entry) = zone.space_entry(mm_nonzero) else {
-            return Ok(None);
+            return if zone.spaces.active_editor(index).is_some() {
+                Err(NativeFailure::Quarantined)
+            } else {
+                Ok(None)
+            };
         };
         let Ok(source) = space_entry.live_notifications() else {
-            if zone.spaces.active_editor(index).is_some() {
-                self.yield_owner_checkpoint(entry)?;
-                return Ok(Some(LifecycleOutcome::Transferred {
-                    progress: carrick_core::Served::Idle,
-                    result: SyscallResult::new(0),
-                }));
-            }
-            return Ok(None);
+            // An active editor on a space without live notifications cannot
+            // publish `SpaceWaitCause::Editor` to wake a parked waiter; never
+            // yield an un-enrolled checkpoint (#4170 P0-1).
+            return if zone.spaces.active_editor(index).is_some() {
+                Err(NativeFailure::Quarantined)
+            } else {
+                Ok(None)
+            };
         };
         loop {
             let observed = source.observe(SpaceWaitCause::Editor);

@@ -4231,3 +4231,105 @@ fn exit_with_active_vfork_loan_does_not_close_shared_space_aarch64() {
         carrick_mmu_core::owner_mmu::Aarch64Mmu,
     >(arm_syscall_words);
 }
+
+/// P0-1 missing-notification witness: when a child MM has a held `SpaceEditor`
+/// but `live_notifications()` fails (no notification source admitted),
+/// `quiesce_exit_mm_editor` must fail closed with `NativeFailure::Quarantined`
+/// rather than yielding an un-enrolled checkpoint or entering `retire_mm`.
+#[cfg(test)]
+fn exit_quiesce_fails_closed_when_notifications_missing_with_held_editor<C, B>(
+    make_words: fn(super::AddressContext<super::RootGpa>) -> C,
+) where
+    C: super::ProcessContext + crate::dispatch::DispatchContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+{
+    let fixture: &'static super::NativeSignalFixture<C> =
+        Box::leak(Box::new(super::native_exec_fixture_for::<C, B>(make_words)));
+    let mm_raw = fixture.address.mm.raw().get();
+    let root_raw = fixture.address.root.address().raw();
+    let elsewhere = carrick_sched_core::process::TaskKey {
+        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+            core::num::NonZeroI32::new(999).unwrap(),
+        ),
+        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(999).unwrap(),
+    };
+    fixture.runtime.graph.lock().root_key = elsewhere;
+    // Publish space WITHOUT calling `admit_notifications`, so `live_notifications()` returns Err.
+    let space_index = fixture.zone.spaces.find(mm_raw).unwrap_or_else(|| {
+        let idx = fixture
+            .zone
+            .spaces
+            .publish_closed(mm_raw, root_raw, root_raw)
+            .expect("publish child space");
+        fixture.zone.spaces.open(idx);
+        idx
+    });
+    assert!(
+        fixture
+            .zone
+            .space_entry(core::num::NonZeroU64::new(mm_raw).unwrap())
+            .unwrap()
+            .live_notifications()
+            .is_err(),
+        "test fixture must have no live notification source admitted"
+    );
+    let held_editor = fixture
+        .zone
+        .spaces
+        .try_begin_edit_with_venue::<C>(
+            space_index,
+            mm_raw,
+            carrick_sched_core::EditorHolder::from_slot(carrick_guest_arch::SlotId::new(1)),
+            None,
+        )
+        .expect("acquire un-notified contending SpaceEditor");
+
+    let _ = super::take_vfork_venue();
+    let saved = make_words(fixture.address);
+    let mut service = fixture.service();
+    {
+        let mut owner = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &saved,
+                &mut service,
+            )
+            .unwrap();
+        let _outcome = owner.exit_group(0);
+        assert_eq!(
+            owner.take_run_failure().map(|cause| cause.reason),
+            Some(carrick_core_abi::NativeRunFailureReason::NativeQuarantined),
+            "missing notification source with held editor must fail closed as NativeQuarantined (never yield un-enrolled)"
+        );
+    }
+    assert!(
+        super::take_vfork_venue().retires.is_empty(),
+        "retire_mm must not run when quiesce failed closed"
+    );
+    drop(held_editor);
+}
+
+#[cfg(test)]
+#[test]
+fn exit_quiesce_fails_closed_when_notifications_missing_with_held_editor_x86() {
+    exit_quiesce_fails_closed_when_notifications_missing_with_held_editor::<
+        super::ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
+
+#[cfg(test)]
+#[test]
+fn exit_quiesce_fails_closed_when_notifications_missing_with_held_editor_aarch64() {
+    exit_quiesce_fails_closed_when_notifications_missing_with_held_editor::<
+        carrick_sched_core::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_syscall_words);
+}

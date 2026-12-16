@@ -213,44 +213,46 @@ fn service_terminal_operation(
                 TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
             })
         },
-        |region, zone, auth| {
-            let successor_mm =
-                carrick_el1_abi::ReservationMm::new(auth.execution().binding.mm.raw());
-            let adopted = successor_mm.and_then(|successor| {
-                custody
-                    .native_exec_predecessors
-                    .lock()
-                    .permit_by_successor(successor)
-            });
-            if let Some(receipt) = adopted {
-                let outcome = settle_native_exec_predecessor(custody, region, zone, receipt);
-                if matches!(
-                    outcome,
-                    carrick_aarch64::fork_crossing::ExecPredecessorRelease::NotNow(_)
-                        | carrick_aarch64::fork_crossing::ExecPredecessorRelease::Refused
-                ) {
-                    custody
-                        .native_exec_predecessors
-                        .lock()
-                        .defer_permitted(receipt);
-                }
-                outcome
-            } else {
-                carrick_aarch64::fork_crossing::ExecPredecessorRelease::Released
-            }
-        },
-        |_region, auth, excluded| {
+        |_region, _auth, excluded| {
             if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
                 pool.release_mm(excluded);
             }
-            if let Some(successor) =
-                carrick_el1_abi::ReservationMm::new(auth.execution().binding.mm.raw())
-            {
-                custody
-                    .native_exec_preparations
-                    .lock()
-                    .abandon_settling(successor);
+        },
+        |region, zone, auth| {
+            use carrick_aarch64::fork_crossing::{
+                ChildRetirePredecessorOutcome, ExecPredecessorRelease,
+            };
+            let adopted = custody
+                .native_exec_predecessors
+                .lock()
+                .permit_for_retiring_child(auth);
+            if let Some(permitted) = adopted {
+                match settle_native_exec_predecessor(custody, region, zone, permitted) {
+                    ExecPredecessorRelease::Released => ChildRetirePredecessorOutcome::Ready,
+                    ExecPredecessorRelease::NotNow(permitted, _) => {
+                        custody
+                            .native_exec_predecessors
+                            .lock()
+                            .defer_permitted(permitted);
+                        ChildRetirePredecessorOutcome::Ready
+                    }
+                    ExecPredecessorRelease::Refused(permitted) => {
+                        custody
+                            .native_exec_predecessors
+                            .lock()
+                            .defer_permitted(permitted);
+                        ChildRetirePredecessorOutcome::Refused
+                    }
+                }
+            } else {
+                ChildRetirePredecessorOutcome::Ready
             }
+        },
+        |auth| {
+            custody
+                .native_exec_preparations
+                .lock()
+                .abandon_settling(auth.owner().mm());
         },
         |auth| {
             custody
@@ -270,14 +272,14 @@ fn settle_native_exec_predecessor_locked(
     ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
     region: RetainedAbiRegion<'_>,
     zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-) -> carrick_aarch64::fork_crossing::ExecPredecessorRelease {
+    permitted: carrick_hal::fork_stock::PermittedExecPredecessor<carrick_hal::asid::AsidGeneration>,
+) -> carrick_aarch64::fork_crossing::ExecPredecessorRelease<carrick_hal::asid::AsidGeneration> {
     use carrick_aarch64::fork_crossing::ExecPredecessorRelease;
     let Some(generation) = custody.live_generation() else {
-        return ExecPredecessorRelease::Refused;
+        return ExecPredecessorRelease::Refused(permitted);
     };
     let Some(inventory) = stock.inventory() else {
-        return ExecPredecessorRelease::Refused;
+        return ExecPredecessorRelease::Refused(permitted);
     };
     let resolver = HostMetadataExtentResolver {
         custody,
@@ -295,15 +297,18 @@ fn settle_native_exec_predecessor_locked(
             &*inventory,
             region,
             zone,
-            receipt,
+            permitted,
         )
     };
     match settled {
         Ok(outcome) => outcome,
-        Err(carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken)) => {
+        Err((
+            _permitted,
+            carrick_hal::fork_stock::ForkStockServiceError::BrokenRelease(broken),
+        )) => {
             broken_release_ends_the_carrier("exec predecessor", broken);
         }
-        Err(_) => ExecPredecessorRelease::Refused,
+        Err((permitted, _)) => ExecPredecessorRelease::Refused(permitted),
     }
 }
 
@@ -312,11 +317,11 @@ fn settle_native_exec_predecessor(
     custody: &crate::trap::CarrierVmCustody,
     region: RetainedAbiRegion<'_>,
     zone: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
-    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
-) -> carrick_aarch64::fork_crossing::ExecPredecessorRelease {
+    permitted: carrick_hal::fork_stock::PermittedExecPredecessor<carrick_hal::asid::AsidGeneration>,
+) -> carrick_aarch64::fork_crossing::ExecPredecessorRelease<carrick_hal::asid::AsidGeneration> {
     let mut stock = custody.fork_stock.lock();
     let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-    settle_native_exec_predecessor_locked(custody, &mut stock, &mut ledger, region, zone, receipt)
+    settle_native_exec_predecessor_locked(custody, &mut stock, &mut ledger, region, zone, permitted)
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -2238,8 +2243,25 @@ fn service_native_exec_adopt(
                 )
                 .map_err(|(_error, physical)| Box::new(physical))
         },
-        |receipt| custody.native_exec_predecessors.lock().adopt(receipt),
-        |commit| custody.native_borrowed_execs.lock().adopt((), commit),
+        |adoption, receipt| {
+            if custody
+                .native_exec_predecessors
+                .lock()
+                .adopt(adoption, receipt)
+                .is_err()
+            {
+                return Err(TrapError::Hypervisor(
+                    "duplicate exec predecessor adoption custody".into(),
+                ));
+            }
+            Ok(())
+        },
+        |adoption, commit| {
+            custody
+                .native_exec_predecessors
+                .lock()
+                .adopt_borrowed(adoption, commit)
+        },
         drop,
         |physical, _asid| drop(physical),
     )
@@ -2304,69 +2326,62 @@ fn service_native_exec_settle(
         effects_raw,
         ttbr0,
         |predecessor, successor| {
-            custody
-                .native_exec_predecessors
-                .lock()
-                .has_adopted(predecessor, successor)
+            let predecessors = custody.native_exec_predecessors.lock();
+            predecessors.has_adopted(predecessor, successor)
+                || predecessors.has_borrowed(predecessor, successor)
         },
         |predecessor, successor, effects| {
             custody.route_native_exec_settlement(predecessor, successor, effects)
         },
-        |predecessor, successor| {
+        |zone, execution, settled, effects| {
+            let spent = custody
+                .native_exec_predecessors
+                .lock()
+                .settle_borrowed(settled);
+            let Some(commit) = spent else {
+                return Ok(None);
+            };
+            let mut stock = custody.fork_stock.lock();
+            let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
+                return Ok(Some(false));
+            };
+            settlement.finish_drain(|| {
+                let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
+                    .ok_or_else(|| {
+                        TrapError::Hypervisor("borrowed exec settlement without active mm".into())
+                    })?;
+                let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+                reclaim_fork_stock(
+                    custody,
+                    &mut stock,
+                    &mut ledger,
+                    region,
+                    zone,
+                    active.into(),
+                )
+                .map(|_| ())
+                .map_err(|error| {
+                    TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
+                })
+            })?;
+            Ok(Some(true))
+        },
+        |settled| {
             custody
                 .native_exec_predecessors
                 .lock()
-                .permit_release(predecessor, successor)
+                .permit_release(settled)
         },
-        |zone, receipt| {
-            let outcome = settle_native_exec_predecessor(custody, region, zone, receipt);
+        |zone, permitted| {
+            let outcome = settle_native_exec_predecessor(custody, region, zone, permitted);
             drain_native_exec_predecessors(custody, region, zone);
             outcome
         },
-        |receipt| {
+        |permitted| {
             custody
                 .native_exec_predecessors
                 .lock()
-                .defer_permitted(receipt);
-        },
-        |zone, execution, predecessor, successor, effects, route| {
-            let mut borrowed = custody.native_borrowed_execs.lock();
-            if !borrowed.owes(&(), predecessor, successor) {
-                return Ok(false);
-            }
-            if route(predecessor, successor, effects).is_none() {
-                return Ok(false);
-            }
-            let spent = borrowed.settle(&(), predecessor, successor);
-            drop(borrowed);
-            if let Some(commit) = spent {
-                let mut stock = custody.fork_stock.lock();
-                let Ok(settlement) = stock.owner.settle_borrowed_exec(commit, effects) else {
-                    return Ok(false);
-                };
-                settlement.finish_drain(|| {
-                    let active = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
-                        .ok_or_else(|| {
-                            TrapError::Hypervisor(
-                                "borrowed exec settlement without active mm".into(),
-                            )
-                        })?;
-                    let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-                    reclaim_fork_stock(
-                        custody,
-                        &mut stock,
-                        &mut ledger,
-                        region,
-                        zone,
-                        active.into(),
-                    )
-                    .map(|_| ())
-                    .map_err(|error| {
-                        TrapError::Hypervisor(format!("borrowed exec quarantine drain: {error:?}"))
-                    })
-                })?;
-            }
-            Ok(true)
+                .defer_permitted(permitted);
         },
     )?;
     Ok(outcome.wire_reply())
