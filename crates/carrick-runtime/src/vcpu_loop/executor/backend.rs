@@ -839,6 +839,125 @@ pub(crate) trait PersistentExecutor: 'static {
     }
 }
 
+/// Global count of ring-owned member EL0 crossings refused on HVF lanes
+/// (#4118 P0 #1 / #4125): HVF does not yet route ring-owned member forwards
+/// through the shared member-service owner, so both loaded and idle HVF exits
+/// fail closed with a typed, counted, named outcome instead of a hypervisor
+/// error or host-custody transfer.
+static HVF_NATIVE_MEMBER_FORWARD_REFUSED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Total count of HVF ring-owned member forward refusals recorded in this host
+/// process.
+pub(crate) fn native_member_forward_refusal_count() -> u64 {
+    HVF_NATIVE_MEMBER_FORWARD_REFUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Typed, counted, named refusal for a ring-owned thread-group member crossing
+/// surfaced on an HVF lane that does not yet serve native-owned member
+/// forwards (#4118 P0 #1 / #4125).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeMemberForwardRefusal {
+    pub(crate) lane: &'static str,
+    pub(crate) slot: carrick_el1_abi::SlotId,
+    pub(crate) record: carrick_el1_abi::RecordRef,
+    pub(crate) native: Option<u64>,
+}
+
+impl NativeMemberForwardRefusal {
+    /// Record one refusal in the process-wide counter and construct its typed
+    /// outcome.
+    pub(crate) fn record(
+        slot: carrick_el1_abi::SlotId,
+        record: carrick_el1_abi::RecordRef,
+        native: Option<u64>,
+        lane: &'static str,
+    ) -> Self {
+        HVF_NATIVE_MEMBER_FORWARD_REFUSED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self {
+            lane,
+            slot,
+            record,
+            native,
+        }
+    }
+
+    pub(crate) fn into_runtime_error(self) -> carrick_kernel::run_result::RuntimeError {
+        carrick_kernel::run_result::RuntimeError::NativeMemberForwardUnsupported {
+            lane: self.lane,
+            slot: self.slot.raw(),
+            record: self.record.id.raw(),
+            incarnation: self.record.incarnation,
+            native: self.native,
+        }
+    }
+}
+
+impl std::fmt::Display for NativeMemberForwardRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "native-owned member forward unsupported on {}: slot={} record={} incarnation={} native={:?}",
+            self.lane,
+            self.slot.raw(),
+            self.record.id.raw(),
+            self.record.incarnation,
+            self.native,
+        )
+    }
+}
+
+/// Classify a non-Halt, non-RootExit EL0 exit returned on an idle HVF zone
+/// slot (`Aarch64PersistentExecutor::wait_in_guest`).
+///
+/// When a ring-owned member is `current` on `slot`, refuse it with the typed,
+/// counted, named [`GuestIdleExit::NativeMemberForwardUnsupported`] outcome
+/// rather than misclassifying it as a hypervisor error (#4118 P0 #1). Any
+/// host-owned or unowned unexpected EL0 exit retains the hypervisor diagnostic.
+pub(crate) fn classify_hvf_idle_el0_exit(
+    zone: &carrick_el1_abi::ZoneTables,
+    slot: carrick_el1_abi::SlotId,
+    other: carrick_aarch64::Aarch64Exit,
+) -> Result<GuestIdleExit, TrapError> {
+    if let Some(record) = zone.slot(slot).current()
+        && zone.record(record).is_native_owned()
+    {
+        let native = match &other {
+            carrick_aarch64::Aarch64Exit::Syscall { frame, .. } => Some(frame.x8),
+            _ => None,
+        };
+        if matches!(
+            other,
+            carrick_aarch64::Aarch64Exit::Syscall { .. }
+                | carrick_aarch64::Aarch64Exit::EL0Fault { .. }
+                | carrick_aarch64::Aarch64Exit::Stage1CowFault { .. }
+        ) {
+            return Ok(GuestIdleExit::NativeMemberForwardUnsupported(
+                NativeMemberForwardRefusal::record(
+                    slot,
+                    zone.record_ref(record),
+                    native,
+                    "hvf_idle",
+                ),
+            ));
+        }
+    }
+    let held = zone.slot(slot).current().map(|record| {
+        let rec = zone.record(record);
+        (
+            zone.record_ref(record),
+            rec.claim(),
+            rec.is_native_owned(),
+            rec.identity(),
+        )
+    });
+    Err(TrapError::Hypervisor(format!(
+        "a vCPU waiting in the guest left at EL0 ({other:?}) with no host task loaded: \
+         slot={slot:?} installed_mm={} current=(reference, claim, native, identity) {held:?}",
+        zone.installed_space(slot),
+    )))
+}
+
 /// How an executor's wait in the guest ended ([`PersistentExecutor::wait_in_guest`]).
 #[derive(Debug)]
 pub(crate) enum GuestIdleExit {
@@ -862,6 +981,10 @@ pub(crate) enum GuestIdleExit {
     /// carrier lane publishes the verdict itself and returns
     /// [`Self::Idle`] instead (`CarrierExecutor::run_idle_lane`, #4123).
     RootExit(IdleRootExit),
+    /// A ring-owned thread-group member left an idle HVF vCPU at an EL0
+    /// crossing that HVF does not yet route through the shared member-service
+    /// owner (#4118 P0 #1 / #4125).
+    NativeMemberForwardUnsupported(NativeMemberForwardRefusal),
     /// No guest scheduler on this backend or carrier.
     Unsupported,
 }
@@ -2378,22 +2501,7 @@ impl<V: Aarch64PersistentCarrier> PersistentExecutor for HvpatchPersistentExecut
                     V::retire_idle_root_exit_vcpu_root(lifecycle, vcpu)
                 })?),
             ),
-            other => {
-                let held = zone.slot(slot).current().map(|record| {
-                    let rec = zone.record(record);
-                    (
-                        zone.record_ref(record),
-                        rec.claim(),
-                        rec.is_native_owned(),
-                        rec.identity(),
-                    )
-                });
-                Err(TrapError::Hypervisor(format!(
-                    "a vCPU waiting in the guest left at EL0 ({other:?}) with no host task loaded: \
-                     slot={slot:?} installed_mm={} current=(reference, claim, native, identity) {held:?}",
-                    zone.installed_space(slot),
-                )))
-            }
+            other => classify_hvf_idle_el0_exit(zone, slot, other),
         }
     }
 
@@ -2701,5 +2809,131 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
             serial.raw(),
             driver.raw()
         )),
+    }
+}
+
+#[cfg(test)]
+mod hvf_native_member_forward_tests {
+    use super::{
+        GuestIdleExit, TrapError, classify_hvf_idle_el0_exit, native_member_forward_refusal_count,
+    };
+
+    fn zeroed_zone() -> Box<carrick_el1_abi::ZoneTables> {
+        let layout = std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>();
+        // SAFETY: ZoneTables is valid when all-zero initialized.
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout).cast::<carrick_el1_abi::ZoneTables>();
+            assert!(!ptr.is_null(), "zone allocation failed");
+            Box::from_raw(ptr)
+        }
+    }
+
+    /// #4118 P0 #1: an idle HVF vCPU that exits EL0 on a ring-owned member's
+    /// plain syscall forward returns the typed, counted, named
+    /// `GuestIdleExit::NativeMemberForwardUnsupported` outcome rather than a
+    /// hypervisor error, while a host-owned unexpected EL0 exit keeps the
+    /// hypervisor diagnostic and does not bump the refusal counter.
+    #[test]
+    fn hvf_idle_el0_syscall_from_native_member_returns_typed_counted_refusal() {
+        let zone = zeroed_zone();
+        let slot = carrick_el1_abi::SlotId::from_index(0).unwrap();
+        let member = zone
+            .alloc_record(carrick_sched_core::ThreadIdentity {
+                tid: 4118,
+                serial: 4118,
+                mm: 0,
+                file_table: 3,
+                generation: 1,
+                affinity: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(zone.mark_native_owned(member));
+        let passes = carrick_sched_core::OwedPasses::new();
+        assert!(zone.requeue_preempted(slot, member, &passes).is_queued());
+        assert_eq!(zone.switch_in(slot, &passes), Some(member));
+
+        let syscall_exit = carrick_aarch64::Aarch64Exit::Syscall {
+            frame: carrick_guest_mem::Aarch64SyscallFrame {
+                x0: 1,
+                x1: 0x4000,
+                x2: 2,
+                x3: 0,
+                x4: 0,
+                x5: 0,
+                x8: 64,
+            },
+            resume_pc: 0x4004,
+            current_guest_sp: None,
+        };
+        let before = native_member_forward_refusal_count();
+        let outcome = classify_hvf_idle_el0_exit(&zone, slot, syscall_exit)
+            .expect("native-owned member forward on HVF idle must return typed outcome, not TrapError::Hypervisor");
+        let GuestIdleExit::NativeMemberForwardUnsupported(refusal) = outcome else {
+            panic!("expected NativeMemberForwardUnsupported, got {outcome:?}");
+        };
+        assert_eq!(refusal.lane, "hvf_idle");
+        assert_eq!(refusal.slot, slot);
+        assert_eq!(refusal.record, zone.record_ref(member));
+        assert_eq!(refusal.native, Some(64));
+        assert_eq!(
+            native_member_forward_refusal_count() - before,
+            1,
+            "refusal counter must increment by exactly 1"
+        );
+        assert!(
+            matches!(
+                zone.record(member).claim(),
+                carrick_sched_core::Claim::OnCpu { .. }
+            ),
+            "refusal must not transfer the native-owned member out of its slot claim"
+        );
+
+        // Negative control: a host-owned record keeps TrapError::Hypervisor and
+        // never increments the native-member refusal counter.
+        let host_zone = zeroed_zone();
+        host_zone.publish_slot(slot, 7, Some(0), 1, &passes);
+        let host_rec = host_zone
+            .alloc_record(carrick_sched_core::ThreadIdentity {
+                tid: 4119,
+                serial: 4119,
+                mm: 0,
+                file_table: 3,
+                generation: 1,
+                affinity: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            host_zone
+                .requeue_preempted(slot, host_rec, &passes)
+                .is_queued()
+        );
+        assert_eq!(host_zone.switch_in(slot, &passes), Some(host_rec));
+        let before_host = native_member_forward_refusal_count();
+        let err = classify_hvf_idle_el0_exit(
+            &host_zone,
+            slot,
+            carrick_aarch64::Aarch64Exit::Syscall {
+                frame: carrick_guest_mem::Aarch64SyscallFrame {
+                    x0: 0,
+                    x1: 0,
+                    x2: 0,
+                    x3: 0,
+                    x4: 0,
+                    x5: 0,
+                    x8: 64,
+                },
+                resume_pc: 0x4004,
+                current_guest_sp: None,
+            },
+        )
+        .expect_err("host-owned unexpected idle EL0 exit must stay TrapError::Hypervisor");
+        assert!(matches!(err, TrapError::Hypervisor(_)));
+        assert_eq!(
+            native_member_forward_refusal_count(),
+            before_host,
+            "host-owned idle EL0 exit must not increment native-member refusal counter"
+        );
     }
 }

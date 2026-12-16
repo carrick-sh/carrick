@@ -710,6 +710,18 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
     current: carrick_el1_abi::RecordId,
     exit: ZoneExit,
 ) -> Result<GuestCpuState, RuntimeError> {
+    if zone.record(current).is_native_owned() {
+        // A ring-owned member has no host thread to adopt it (#4118 P0 #1 /
+        // #4125): refuse with a typed, counted, named outcome before settling
+        // boundary or transferring custody to host adoption.
+        return Err(executor::backend::NativeMemberForwardRefusal::record(
+            slot,
+            zone.record_ref(current),
+            None,
+            "hvf_loaded",
+        )
+        .into_runtime_error());
+    }
     // Delivers what the served call owed (inotify, IPC).
     let boundary =
         carrick_kernel::el1_delegation::settle_el1_boundary_for(slot.raw().into(), dispatcher);
@@ -1063,6 +1075,21 @@ where
             };
         let state = match (current, own) {
             (None, None) => return self.own_space_installed(zone, slot).map(|()| None),
+            (Some(current), _) if zone.record(current).is_native_owned() => {
+                // HVF does not yet route a ring-owned member's plain forward
+                // through the shared member-service owner (#4118 P0 #1 /
+                // #4125; soft A64 serves it via `serve_member_forward`). Fail
+                // closed with the typed, counted, named refusal instead of
+                // handing a hostless member to host adoption.
+                return Err(executor::backend::NativeMemberForwardRefusal::record(
+                    slot,
+                    zone.record_ref(current),
+                    None,
+                    "hvf_loaded",
+                )
+                .into_runtime_error()
+                .into());
+            }
             (Some(current), _) => {
                 // Another thread is on the vCPU. Take it off with its live
                 // state; this executor claims it next. This job's thread,
@@ -4859,6 +4886,81 @@ mod ipc_tests {
         assert!(
             requeue_served_native_forward(&mut engine, zone, slot, host_rec, 0).is_err(),
             "host-owned record must be refused by requeue_served_native_forward"
+        );
+    }
+
+    /// #4118 P0 #1: on a loaded HVF lane, a switched-in native-owned member
+    /// must NEVER be transferred to host custody by `handback_switched_current`;
+    /// it returns the typed, counted, named
+    /// `RuntimeError::NativeMemberForwardUnsupported` outcome and leaves the
+    /// zone record, `exit_adoptions`, and pending adoption queue untouched.
+    #[test]
+    fn handback_switched_current_refuses_native_owned_member_without_host_adoption() {
+        let zone = Box::leak(zone());
+        let slot = SlotId::from_index(0).unwrap();
+        let passes = carrick_sched_core::OwedPasses::new();
+        let member = zone
+            .alloc_record(ThreadIdentity {
+                tid: 4125,
+                serial: 4125,
+                mm: 0,
+                file_table: 4,
+                generation: 1,
+                affinity: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(zone.mark_native_owned(member));
+        assert!(zone.requeue_preempted(slot, member, &passes).is_queued());
+        assert_eq!(zone.switch_in(slot, &passes), Some(member));
+
+        let mut engine = super::super::tests::CrashCaptureTestEngine::default();
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+        let before = executor::backend::native_member_forward_refusal_count();
+        let adoptions_before = zone
+            .counters
+            .exit_adoptions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let err = handback_switched_current(
+            &mut engine,
+            &dispatcher,
+            zone,
+            slot,
+            member,
+            ZoneExit::Syscall { completed: false },
+        )
+        .expect_err("native-owned member must never be handed back to host custody");
+        assert!(
+            matches!(
+                err,
+                RuntimeError::NativeMemberForwardUnsupported {
+                    lane: "hvf_loaded",
+                    slot: 0,
+                    record,
+                    incarnation,
+                    native: None,
+                } if record == member.raw() && incarnation == zone.record_ref(member).incarnation
+            ),
+            "expected typed NativeMemberForwardUnsupported, got {err:?}"
+        );
+        assert_eq!(
+            executor::backend::native_member_forward_refusal_count() - before,
+            1,
+            "refusal counter must increment by exactly 1"
+        );
+        assert_eq!(
+            zone.counters
+                .exit_adoptions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            adoptions_before,
+            "refused native-owned member must not increment exit_adoptions"
+        );
+        assert!(
+            matches!(
+                zone.record(member).claim(),
+                carrick_sched_core::Claim::OnCpu { .. }
+            ),
+            "refused native-owned member must remain untouched on its slot claim"
         );
     }
 }
