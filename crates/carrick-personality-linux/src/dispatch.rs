@@ -3684,6 +3684,169 @@ mod ring_first_tests {
         assert_eq!(crossing.reruns, 0, "a host crossing keeps its fallback");
         assert_eq!(crossing.forwarded.load(Ordering::Relaxed), 1);
     }
+
+    /// #4142: a `clone` (canonical 220; x86 56) entered while its task owes
+    /// host work (e.g. a zone-queue fairness kick or pending wake on a
+    /// host-loaded slot) is declined before its lifecycle owner runs. That
+    /// decline is "not now": the venue settles the work and rewinds onto its
+    /// syscall instruction so `clone` reruns in ring. It never publishes
+    /// `ForwardOriginal`, which would route a thread `clone` to the host
+    /// dispatcher (`DispatchOutcome::CloneThread`, fatal on soft A64).
+    #[test]
+    fn clone_under_owed_work_reruns_in_ring_on_either_isa() {
+        struct CloneOwedWorkVenue {
+            set: HostCrossingSet,
+            state: crate::abi::entry::LinuxTaskState,
+            native: u64,
+            result: i64,
+            reruns: u32,
+            allow_rerun: bool,
+            declined_for_work: AtomicU64,
+            refused: AtomicU64,
+            forwarded: AtomicU64,
+            served: AtomicU64,
+        }
+        impl<'a> PendingFamilies<'a> for CloneOwedWorkVenue {
+            fn guest_isa(&self) -> carrick_guest_arch::GuestIsa {
+                match self.set {
+                    HostCrossingSet::X86 => carrick_guest_arch::GuestIsa::X86_64,
+                    HostCrossingSet::Aarch64 => carrick_guest_arch::GuestIsa::Aarch64,
+                }
+            }
+            fn binding(&self) -> Option<ExecutionBinding> {
+                Some(ExecutionBinding {
+                    task: EntryTaskKey::from_raw(1),
+                    generation: SnapshotGeneration::from_raw(1),
+                    mm: EntryMmKey::from_raw(1),
+                    thread_generation: EntryThreadGeneration::from_raw(1),
+                })
+            }
+            fn task_state(&self) -> Option<&crate::abi::entry::LinuxTaskState> {
+                Some(&self.state)
+            }
+            fn crossing_set(&self) -> HostCrossingSet {
+                self.set
+            }
+            fn settles_owed_work_at_continuation_boundary(&self) -> bool {
+                self.set == HostCrossingSet::X86
+            }
+            fn ring_first_strict(&self) -> bool {
+                true
+            }
+            fn native_number(&self) -> Option<carrick_syscall_abi::NativeNr> {
+                Some(carrick_syscall_abi::NativeNr(self.native))
+            }
+            fn rerun_after_owed_work(&mut self) -> bool {
+                if self.allow_rerun {
+                    self.reruns += 1;
+                }
+                self.allow_rerun
+            }
+            fn original_argument0(&self) -> u64 {
+                CLONE_FLAGS
+            }
+            fn install_result(&mut self, result: SyscallResult) {
+                self.result = result.raw();
+            }
+            fn declined_for_work(&self, _: u64) {
+                self.declined_for_work.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_refusal(&self, _: usize) {
+                self.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_forwarded(&self, _: u64) {
+                self.forwarded.fetch_add(1, Ordering::Relaxed);
+            }
+            fn record_served(&self, _: u64) {
+                self.served.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        impl crate::lifecycle::UserCopy for CloneOwedWorkVenue {
+            fn copy_in(
+                &mut self,
+                _: &mut [u8],
+                _: carrick_guest_arch::UserVa,
+            ) -> carrick_core::user_copy::CopyOutcome {
+                carrick_core::user_copy::CopyOutcome::from_completed(false)
+            }
+            fn copy_out(
+                &mut self,
+                _: carrick_guest_arch::UserVa,
+                _: &[u8],
+            ) -> carrick_core::user_copy::CopyOutcome {
+                carrick_core::user_copy::CopyOutcome::from_completed(false)
+            }
+        }
+        fn venue(set: HostCrossingSet, native: u64, allow_rerun: bool) -> CloneOwedWorkVenue {
+            let venue = CloneOwedWorkVenue {
+                set,
+                state: crate::abi::entry::LinuxTaskState::new(),
+                native,
+                result: UNTOUCHED,
+                reruns: 0,
+                allow_rerun,
+                declined_for_work: AtomicU64::new(0),
+                refused: AtomicU64::new(0),
+                forwarded: AtomicU64::new(0),
+                served: AtomicU64::new(0),
+            };
+            venue.state.mark_pending_host_work();
+            venue
+        }
+
+        const UNTOUCHED: i64 = 0x5a5a_4142;
+        // Thread-clone flags with asymmetric high bits to catch truncation/replay.
+        const CLONE_FLAGS: u64 = 0xc0de_0000_0005_0f00;
+        for (set, native) in [
+            (HostCrossingSet::Aarch64, 220_u64),
+            (HostCrossingSet::X86, 56_u64),
+            (HostCrossingSet::X86, 57_u64),
+        ] {
+            let mut clone = venue(set, native, true);
+            assert_eq!(
+                dispatch(220, u64::MAX, &mut clone),
+                CompletionRoute::WithWork,
+                "set={set:?} native={native}: owed work settles at the boundary"
+            );
+            assert_eq!(
+                clone.reruns, 1,
+                "set={set:?} native={native}: the declined clone reruns in ring"
+            );
+            assert_eq!(
+                clone.declined_for_work.load(Ordering::Relaxed),
+                1,
+                "set={set:?} native={native}: counted once as a host-work decline"
+            );
+            assert_eq!(
+                clone.forwarded.load(Ordering::Relaxed),
+                0,
+                "set={set:?} native={native}: a declined clone never crosses to the host"
+            );
+            assert_eq!(clone.refused.load(Ordering::Relaxed), 0);
+            assert_eq!(clone.served.load(Ordering::Relaxed), 0);
+            assert_eq!(clone.result, UNTOUCHED);
+            assert_eq!(
+                clone.state.take_served_boundary(),
+                Some(crate::abi::entry::ServedBoundary::Completed),
+                "set={set:?} native={native}: Completed, never ForwardOriginal"
+            );
+            assert!(
+                clone.state.has_pending_host_work(),
+                "set={set:?} native={native}: owed work stays armed for the boundary"
+            );
+
+            // Refusal: a venue that cannot rewind never claims Completed.
+            let mut stuck = venue(set, native, false);
+            let route = dispatch(220, u64::MAX, &mut stuck);
+            assert_eq!(stuck.reruns, 0);
+            assert_ne!(
+                stuck.state.take_served_boundary(),
+                Some(crate::abi::entry::ServedBoundary::Completed),
+                "set={set:?} native={native}: no rewind, no Completed claim"
+            );
+            assert_ne!(route, CompletionRoute::Served);
+        }
+    }
 }
 
 #[cfg(test)]
