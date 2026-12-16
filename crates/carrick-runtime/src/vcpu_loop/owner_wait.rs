@@ -59,8 +59,12 @@ impl<D, R> OwnerWait<D, R> {
 /// its canonical owner-memory wait outcome and retained resume operation
 /// (#3948).
 ///
-/// Uses [`carrick_kernel::dispatch::DispatchOutcome::split_suspended_owner`]
-/// so no carrier matches `DispatchOutcome::*` variants directly.
+/// Production routing passes `DispatchOutcome` straight into
+/// [`classify_service_contention`] so all three contention families lower in
+/// one pass without a pre-split round-trip; this test helper preserves the
+/// legacy `(DispatchOutcome, Option<OwnedSyscallResume>)` tuple for existing
+/// unit witnesses.
+#[cfg(test)]
 pub(super) fn owner_copyin_route(
     outcome: carrick_kernel::dispatch::DispatchOutcome,
 ) -> (
@@ -101,18 +105,22 @@ pub(super) enum ServiceContentionRoute<R> {
 /// Classify retryable contention at the shared service boundary through
 /// [`carrick_kernel::dispatch::DispatchOutcome::into_contention`] (#3948).
 ///
-/// Rejects `IpcLockContended` (and direct `SuspendedOwner`) when `resume`
-/// already holds another retained operation so contention can never silently
-/// displace active retained state.
-pub(super) fn classify_service_contention<R>(
+/// Validates non-displacement BEFORE mutating `pending_resume`: if
+/// `pending_resume` already holds a retained operation (such as an IPC owner
+/// wait), `IpcLockContended` and `SuspendedOwner` fail closed and leave
+/// `*pending_resume` intact so its live token is neither displaced nor dropped.
+/// Only `OwnerMemory` takes `*pending_resume`; non-contention outcomes leave it
+/// untouched so cancellation paths (`OwnerCancelled`) can release it explicitly.
+pub(super) fn classify_service_contention<P, R>(
     outcome: carrick_kernel::dispatch::DispatchOutcome,
-    resume: Option<R>,
+    pending_resume: &mut Option<P>,
+    from_pending: impl FnOnce(P) -> R,
     default_resume: impl FnOnce() -> R,
     from_suspended: impl FnOnce(carrick_kernel::dispatch::SuspendedOwnerOperation) -> R,
 ) -> Result<ServiceContentionRoute<R>, carrick_kernel::run_result::RuntimeError> {
     match outcome.into_contention() {
         Ok(carrick_kernel::dispatch::DispatchContention::IpcLock(pending)) => {
-            if resume.is_some() {
+            if pending_resume.is_some() {
                 return Err(carrick_kernel::run_result::RuntimeError::Configuration(
                     "IPC lock wait would displace another retained operation".to_owned(),
                 ));
@@ -120,13 +128,14 @@ pub(super) fn classify_service_contention<R>(
             Ok(ServiceContentionRoute::IpcLock(pending))
         }
         Ok(carrick_kernel::dispatch::DispatchContention::OwnerMemory(action)) => {
-            Ok(ServiceContentionRoute::OwnerMemory {
-                action,
-                resume: resume.unwrap_or_else(default_resume),
-            })
+            let resume = pending_resume
+                .take()
+                .map(from_pending)
+                .unwrap_or_else(default_resume);
+            Ok(ServiceContentionRoute::OwnerMemory { action, resume })
         }
         Ok(carrick_kernel::dispatch::DispatchContention::SuspendedOwner(route)) => {
-            if resume.is_some() {
+            if pending_resume.is_some() {
                 return Err(carrick_kernel::run_result::RuntimeError::Configuration(
                     "suspended owner wait would displace another retained operation".to_owned(),
                 ));
@@ -466,22 +475,28 @@ mod tests {
 
         let owner = test_owner_wait();
 
-        // 1. IpcLockContended with resume=None -> Park IpcLock.
+        // 1. IpcLockContended with pending_resume=None -> Park IpcLock.
         let ipc_op = crate::vcpu_loop::ipc_lock_park_tests::contended_pipe2();
-        let routed = classify_service_contention::<u64>(
+        let mut none_pending: Option<u64> = None;
+        let routed = classify_service_contention::<u64, u64>(
             DispatchOutcome::IpcLockContended(ipc_op),
-            None,
+            &mut none_pending,
+            |p| p,
             || 99,
             |_| 88,
         )
         .expect("unoccupied IpcLockContended must route to IpcLock");
         assert!(matches!(routed, ServiceContentionRoute::IpcLock(_)));
+        assert_eq!(none_pending, None);
 
-        // 2. Negative witness: IpcLockContended with resume=Some -> fail closed.
+        // 2. Negative + validate-before-mutate witness: IpcLockContended with
+        //    pending_resume=Some fails closed AND leaves pending_resume untouched.
         let ipc_op = crate::vcpu_loop::ipc_lock_park_tests::contended_pipe2();
-        let err = classify_service_contention::<u64>(
+        let mut held = Some(42_u64);
+        let err = classify_service_contention::<u64, u64>(
             DispatchOutcome::IpcLockContended(ipc_op),
-            Some(42),
+            &mut held,
+            |p| p,
             || 99,
             |_| 88,
         )
@@ -490,15 +505,22 @@ mod tests {
             matches!(err, RuntimeError::Configuration(ref msg) if msg == "IPC lock wait would displace another retained operation"),
             "unexpected displacement error: {err:?}"
         );
+        assert_eq!(
+            held,
+            Some(42),
+            "refused IPC lock displacement must leave pending_resume untouched"
+        );
 
-        // 3. OwnerMemoryAction preserves explicit resume and falls back to default when None.
+        // 3. OwnerMemoryAction consumes explicit pending_resume and falls back to default when None.
         let action = OwnerMemoryAction::Wait {
             wait: owner,
             committed: 7,
         };
-        match classify_service_contention::<u64>(
+        let mut explicit = Some(123_u64);
+        match classify_service_contention::<u64, u64>(
             action.clone().into_dispatch_outcome(),
-            Some(123),
+            &mut explicit,
+            |p| p + 1000,
             || 99,
             |_| 88,
         )
@@ -509,13 +531,19 @@ mod tests {
                 resume,
             } => {
                 assert_eq!(got, action);
-                assert_eq!(resume, 123);
+                assert_eq!(resume, 1123);
             }
             _ => panic!("expected OwnerMemory"),
         }
-        match classify_service_contention::<u64>(
+        assert_eq!(
+            explicit, None,
+            "OwnerMemory must consume pending_resume once routed"
+        );
+        let mut absent = None;
+        match classify_service_contention::<u64, u64>(
             action.clone().into_dispatch_outcome(),
-            None,
+            &mut absent,
+            |p| p,
             || 99,
             |_| 88,
         )
@@ -530,9 +558,10 @@ mod tests {
             }
             _ => panic!("expected OwnerMemory"),
         }
+        assert_eq!(absent, None);
 
         // 4. Direct SuspendedOwner outcome (WriteCopyInSuspended) routes when unoccupied
-        //    and fails closed when resume=Some.
+        //    and fails closed WITHOUT mutating pending_resume when occupied.
         struct SuspendedWrite(carrick_el1_abi::PortalOwnerWait);
         impl GuestMemory for SuspendedWrite {
             fn read_bytes_raw(&self, _: u64, _: usize) -> Result<Vec<u8>, MemoryError> {
@@ -558,16 +587,18 @@ mod tests {
         let first = dispatcher
             .dispatch(&context, req, &mut mem, &reporter)
             .unwrap();
-        match classify_service_contention::<u64>(
+        let mut empty = None;
+        match classify_service_contention::<u64, u64>(
             first,
-            None,
+            &mut empty,
+            |p| p,
             || 99,
             |op| match op {
                 SuspendedOwnerOperation::PreparedWrite(_) => 777,
                 _ => panic!("expected PreparedWrite"),
             },
         )
-        .expect("direct SuspendedOwner with resume=None must route")
+        .expect("direct SuspendedOwner with pending_resume=None must route")
         {
             ServiceContentionRoute::OwnerMemory {
                 action: got,
@@ -584,28 +615,48 @@ mod tests {
             }
             _ => panic!("expected OwnerMemory"),
         }
+        assert_eq!(empty, None);
         let second = dispatcher
             .dispatch(&context, req, &mut mem, &reporter)
             .unwrap();
-        let err = classify_service_contention::<u64>(second, Some(55), || 99, |_| 88)
-            .expect_err("direct SuspendedOwner with resume=Some must fail closed");
+        let mut occupied = Some(55_u64);
+        let err =
+            classify_service_contention::<u64, u64>(second, &mut occupied, |p| p, || 99, |_| 88)
+                .expect_err("direct SuspendedOwner with pending_resume=Some must fail closed");
         assert!(
             matches!(err, RuntimeError::Configuration(ref msg) if msg == "suspended owner wait would displace another retained operation"),
             "unexpected suspended displacement error: {err:?}"
         );
+        assert_eq!(
+            occupied,
+            Some(55),
+            "refused suspended displacement must leave pending_resume untouched"
+        );
 
-        // 5. Non-contention outcomes pass through untouched.
+        // 5. Non-contention outcomes pass through untouched without mutating pending_resume.
         for outcome in [
             DispatchOutcome::Returned { value: 42 },
             DispatchOutcome::errno(carrick_abi::LINUX_EFAULT),
         ] {
             let expected = format!("{outcome:?}");
-            match classify_service_contention::<u64>(outcome, None, || 99, |_| 88)
-                .expect("non-contention must pass through")
+            let mut preserved = Some(33_u64);
+            match classify_service_contention::<u64, u64>(
+                outcome,
+                &mut preserved,
+                |p| p,
+                || 99,
+                |_| 88,
+            )
+            .expect("non-contention must pass through")
             {
                 ServiceContentionRoute::Other(got) => assert_eq!(format!("{got:?}"), expected),
                 _ => panic!("expected Other"),
             }
+            assert_eq!(
+                preserved,
+                Some(33),
+                "non-contention passthrough must leave pending_resume untouched"
+            );
         }
     }
 }

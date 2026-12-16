@@ -283,6 +283,7 @@ impl OwnedSyscallResume {
     }
 }
 
+#[cfg(test)]
 pub(super) use super::owner_wait::owner_copyin_route;
 
 /// One owner of the physical wait, its subscriptions and retained syscall.
@@ -3604,14 +3605,7 @@ where
         if let Some(park) = self.state.pending_ipc_park.take() {
             return self.ipc_park(engine, control, frame, park);
         }
-        let (outcome, resume) = owner_copyin_route(outcome);
-        let resume = resume.or_else(|| {
-            self.state
-                .pending_ipc_owner
-                .take()
-                .map(OwnedSyscallResume::Ipc)
-        });
-        self.service_outcome(engine, control, frame, outcome, resume)
+        self.service_outcome(engine, control, frame, outcome)
     }
 
     fn service_owner_memory_action(
@@ -3664,11 +3658,11 @@ where
         control: &mut executor::HvpatchQuantumControl<'_, '_>,
         frame: carrick_hal::RawSyscall,
         outcome: DispatchOutcome,
-        resume: Option<OwnedSyscallResume>,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
         let outcome = match super::owner_wait::classify_service_contention(
             outcome,
-            resume,
+            &mut self.state.pending_ipc_owner,
+            OwnedSyscallResume::Ipc,
             || OwnedSyscallResume::CopyoutRedispatch,
             OwnedSyscallResume::from_suspended_owner,
         )? {
@@ -15009,6 +15003,7 @@ mod tests {
             SleepCopyInSuspended,
             IpcLockContended,
             IpcLockDisplacesRetained,
+            SuspendedOwnerDisplacesRetained,
             PrefixRewritesErrno,
             ZeroPrefixPreservesErrno,
             ReturnPrefixOverflow,
@@ -15022,6 +15017,7 @@ mod tests {
             (Case::SleepCopyInSuspended, 72_914),
             (Case::IpcLockContended, 72_915),
             (Case::IpcLockDisplacesRetained, 72_916),
+            (Case::SuspendedOwnerDisplacesRetained, 72_921),
             (Case::PrefixRewritesErrno, 72_917),
             (Case::ZeroPrefixPreservesErrno, 72_918),
             (Case::ReturnPrefixOverflow, 72_919),
@@ -15321,7 +15317,7 @@ mod tests {
                         };
                         (frame, 0_u64, DispatchOutcome::IpcLockContended(op))
                     }
-                    Case::IpcLockDisplacesRetained => {
+                    Case::IpcLockDisplacesRetained | Case::SuspendedOwnerDisplacesRetained => {
                         let ipc_owner = root.kernel().ipc().unwrap();
                         let object = ipc_owner.create_pipe(65536).unwrap();
                         let ipc_region = ipc_owner.region();
@@ -15359,15 +15355,49 @@ mod tests {
                         let retained =
                             host_ipc::RetainedIpcOperation::new(root.kernel(), token).unwrap();
                         state.pending_ipc_owner = Some(retained);
-                        let op = contended_pipe2_in_zone(zone, &kernel.dispatcher, &root, tid);
-                        let frame = carrick_hal::RawSyscall {
-                            current_guest_sp: None,
-                            number: nr::PIPE2,
-                            args: [0x2800, 0, 0, 0, 0, 0],
-                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
-                            native_number: carrick_abi::NativeNr(nr::PIPE2.raw()),
-                        };
-                        (frame, 0_u64, DispatchOutcome::IpcLockContended(op))
+                        if matches!(case, Case::IpcLockDisplacesRetained) {
+                            let op = contended_pipe2_in_zone(zone, &kernel.dispatcher, &root, tid);
+                            let frame = carrick_hal::RawSyscall {
+                                current_guest_sp: None,
+                                number: nr::PIPE2,
+                                args: [0x2800, 0, 0, 0, 0, 0],
+                                guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                                native_number: carrick_abi::NativeNr(nr::PIPE2.raw()),
+                            };
+                            (frame, 0_u64, DispatchOutcome::IpcLockContended(op))
+                        } else {
+                            let mut mem = RefusingMemory {
+                                wait,
+                                inner: carrick_kernel::dispatch::LinearMemory::new(
+                                    0x2000,
+                                    vec![0; 0x2000],
+                                ),
+                                suspend_reads: true,
+                                suspend_prepares: false,
+                            };
+                            let outcome = kernel
+                                .dispatcher
+                                .dispatch_threaded(
+                                    &root,
+                                    SyscallRequest::new(
+                                        nr::WRITE.raw(),
+                                        crate::compat::SyscallArgs([1, 0x2100, 4, 0, 0, 0]),
+                                    ),
+                                    &mut mem,
+                                    &reporter,
+                                    ThreadCtx::new(tid, &registry, &futex),
+                                )
+                                .unwrap();
+                            assert!(matches!(outcome, DispatchOutcome::WriteCopyInSuspended(_)));
+                            let frame = carrick_hal::RawSyscall {
+                                current_guest_sp: None,
+                                number: nr::WRITE,
+                                args: [1, 0x2100, 4, 0, 0, 0],
+                                guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                                native_number: carrick_abi::NativeNr(nr::WRITE.raw()),
+                            };
+                            (frame, 0_u64, outcome)
+                        }
                     }
                     Case::PrefixRewritesErrno => {
                         let frame = carrick_hal::RawSyscall {
@@ -15606,6 +15636,35 @@ mod tests {
                         );
                         assert!(matches!(job.phase, HvpatchProductionPhase::Resident));
                         assert!(engine.completed_syscalls.is_empty());
+                        let kept =
+                            job.state.pending_ipc_owner.as_ref().expect(
+                                "refused IPC lock displacement must keep pending_ipc_owner",
+                            );
+                        assert!(
+                            kept.object().is_ok(),
+                            "refused IPC lock displacement must leave retained IPC token live"
+                        );
+                    }
+                    Case::SuspendedOwnerDisplacesRetained => {
+                        let err =
+                            routed.expect_err("suspended owner displacement must fail closed");
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(ref msg))
+                                    if msg == "suspended owner wait would displace another retained operation"
+                            ),
+                            "unexpected suspended displacement error: {err:?}"
+                        );
+                        assert!(matches!(job.phase, HvpatchProductionPhase::Resident));
+                        assert!(engine.completed_syscalls.is_empty());
+                        let kept = job.state.pending_ipc_owner.as_ref().expect(
+                            "refused suspended owner displacement must keep pending_ipc_owner",
+                        );
+                        assert!(
+                            kept.object().is_ok(),
+                            "refused suspended owner displacement must leave retained IPC token live"
+                        );
                     }
                     Case::PrefixRewritesErrno => {
                         let exit = routed.expect("prefix Errno rewrite must succeed");
