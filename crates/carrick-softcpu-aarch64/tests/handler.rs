@@ -4,7 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    Event, ExclusiveMonitor, GuestMemory, MemoryFault, Outcome, execute,
+    AtomicOrdering, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape, ExclusiveToken,
+    ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
 };
 use carrick_softcpu_aarch64::state::*;
 use carrick_softcpu_aarch64::translate::GuestInstruction;
@@ -14,28 +15,32 @@ use std::collections::BTreeMap;
 const PC: u64 = 0x2d04_0000_1000;
 const VBAR: u64 = 0x2d04_0000_8000;
 
-/// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page.
+/// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page,
+/// backed by `ExclusiveGranuleTable` so every peer write advances the 64-byte
+/// reservation granule generation.
 #[derive(Default)]
-struct Flat(BTreeMap<u64, u8>);
+struct Flat {
+    bytes: BTreeMap<u64, u8>,
+    granules: ExclusiveGranuleTable,
+}
 
 impl Flat {
     fn mapped(a: u64) -> bool {
         (0x10000..0x20000).contains(&a) || (PC..PC + 0x100).contains(&a)
     }
     fn put(&mut self, a: u64, v: u64) {
-        for (i, b) in v.to_le_bytes().iter().enumerate() {
-            self.0.insert(a + i as u64, *b);
-        }
+        self.write(VirtualAddress(a), &v.to_le_bytes()).unwrap();
     }
     fn get(&self, a: u64) -> u64 {
         u64::from_le_bytes(core::array::from_fn(|i| {
-            self.0.get(&(a + i as u64)).copied().unwrap_or(0)
+            self.bytes.get(&(a + i as u64)).copied().unwrap_or(0)
         }))
     }
-}
-
-impl GuestMemory for Flat {
-    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+    fn read_raw(
+        map: &BTreeMap<u64, u8>,
+        address: VirtualAddress,
+        bytes: &mut [u8],
+    ) -> Result<(), MemoryFault> {
         for (i, b) in bytes.iter_mut().enumerate() {
             let a = address.0 + i as u64;
             if !Self::mapped(a) {
@@ -43,20 +48,107 @@ impl GuestMemory for Flat {
                     address: VirtualAddress(a),
                 });
             }
-            *b = self.0.get(&a).copied().unwrap_or(0);
+            *b = map.get(&a).copied().unwrap_or(0);
         }
         Ok(())
     }
-    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+    fn write_raw(
+        map: &mut BTreeMap<u64, u8>,
+        address: VirtualAddress,
+        bytes: &[u8],
+    ) -> Result<(), MemoryFault> {
         if let Some(a) = (address.0..address.0 + bytes.len() as u64).find(|a| !Self::mapped(*a)) {
             return Err(MemoryFault {
                 address: VirtualAddress(a),
             });
         }
         for (i, b) in bytes.iter().enumerate() {
-            self.0.insert(address.0 + i as u64, *b);
+            map.insert(address.0 + i as u64, *b);
         }
         Ok(())
+    }
+}
+
+impl GuestMemory for Flat {
+    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        let map = &self.bytes;
+        self.granules.with_read_range(address.0, bytes.len(), || {
+            Self::read_raw(map, address, bytes)
+        })
+    }
+    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        let map = &mut self.bytes;
+        self.granules.with_write_range(address.0, bytes.len(), || {
+            Self::write_raw(map, address, bytes)
+        })
+    }
+    fn exclusive_load(
+        &mut self,
+        address: VirtualAddress,
+        shape: ExclusiveShape,
+        _ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        let map = &self.bytes;
+        self.granules.with_read_lock(address.0, |token| {
+            let val = match shape {
+                ExclusiveShape::Scalar(width) => {
+                    let mut buf = [0u8; 8];
+                    Self::read_raw(map, address, &mut buf[..width.bytes()])?;
+                    ExclusiveValue::Scalar(u64::from_le_bytes(buf))
+                }
+                ExclusiveShape::PairU64 => {
+                    let mut buf = [0u8; 8];
+                    Self::read_raw(map, address, &mut buf)?;
+                    let lo = u32::from_le_bytes(buf[0..4].try_into().unwrap());
+                    let hi = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+                    ExclusiveValue::PairU64(lo, hi)
+                }
+                ExclusiveShape::PairU128 => {
+                    let mut buf = [0u8; 16];
+                    Self::read_raw(map, address, &mut buf)?;
+                    let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+                    ExclusiveValue::PairU128(lo, hi)
+                }
+            };
+            Ok((val, token))
+        })
+    }
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        _ordering: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        if let Some(a) = (address.0..address.0 + shape.bytes() as u64).find(|a| !Self::mapped(*a)) {
+            return Err(MemoryFault {
+                address: VirtualAddress(a),
+            });
+        }
+        let map = &mut self.bytes;
+        let committed =
+            self.granules
+                .try_exclusive_commit(address.0, token, || match (shape, value) {
+                    (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(v)) => {
+                        Self::write_raw(map, address, &v.to_le_bytes()[..width.bytes()])
+                    }
+                    (ExclusiveShape::PairU64, ExclusiveValue::PairU64(lo, hi)) => {
+                        let mut buf = [0u8; 8];
+                        buf[0..4].copy_from_slice(&lo.to_le_bytes());
+                        buf[4..8].copy_from_slice(&hi.to_le_bytes());
+                        Self::write_raw(map, address, &buf)
+                    }
+                    (ExclusiveShape::PairU128, ExclusiveValue::PairU128(lo, hi)) => {
+                        let mut buf = [0u8; 16];
+                        buf[0..8].copy_from_slice(&lo.to_le_bytes());
+                        buf[8..16].copy_from_slice(&hi.to_le_bytes());
+                        Self::write_raw(map, address, &buf)
+                    }
+                    _ => Ok(()),
+                })?;
+        Ok(committed.is_some())
     }
 }
 
@@ -716,7 +808,7 @@ fn strict_scalar_and_pair_alignment_fault_before_memory_or_writeback() {
             Syndrome(0x9600_0021 | (u64::from(write) << 6))
         );
         assert_eq!((r.get(0), r.get(1), r.get(2)), (42, 0x10001, 43));
-        assert!(r.memory.0.is_empty());
+        assert!(r.memory.bytes.is_empty());
     }
 
     // Ordinary pair accesses check element alignment, including when A=1.
@@ -845,7 +937,7 @@ fn exclusive_ordered_and_lse_accesses_fault_with_alignment_check_disabled() {
             Syndrome(0x9200_0021 | (u64::from(write) << 6))
         );
         assert_eq!((r.get(0), r.get(2), r.get(3)), (42, 43, 44));
-        assert!(r.memory.0.is_empty());
+        assert!(r.memory.bytes.is_empty());
         assert!(!r.monitor.is_open());
     }
     // LSE is withheld at EL0. The EL1 carrier LDADD still checks alignment.
@@ -1362,4 +1454,129 @@ fn store_exclusive_fails_on_aba_and_same_granule_peer_writes() {
         "stlxr must succeed when peer writes a different 64-byte granule"
     );
     assert_eq!(r.memory.get(addr), updated);
+}
+
+#[test]
+fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
+    let mut r = Rig::el1();
+    let addr = 0x10000u64;
+    r.set(3, addr);
+
+    // 1. CASAL X (match and mismatch, with asymmetric high-bit values).
+    let init = 0x8000_cafe_1234_5678u64;
+    let next = 0x9000_dead_beef_aaaau64;
+    r.memory.put(addr, init);
+    // Mismatch: casal x1, x2, [x3] (0xc8e1_fc62) with x1 != init -> memory untouched, x1 <- old
+    r.set(1, 0x8000_0000_0000_0001);
+    r.set(2, next);
+    assert_eq!(r.run(0xc8e1_fc62), Outcome::Continue);
+    assert_eq!(
+        r.get(1),
+        init,
+        "CASAL mismatch must return observed memory value in Rs"
+    );
+    assert_eq!(
+        r.memory.get(addr),
+        init,
+        "CASAL mismatch must not overwrite memory"
+    );
+
+    // Match: casal x1, x2, [x3] with x1 == init -> memory <- next, x1 <- init
+    assert_eq!(r.run(0xc8e1_fc62), Outcome::Continue);
+    assert_eq!(r.get(1), init, "CASAL match must return old value in Rs");
+    assert_eq!(r.memory.get(addr), next, "CASAL match must store Rt");
+
+    // 2. CASB / CASH / CAS W verify sub-64 truncation & zero-extension.
+    r.memory.put(addr, 0xffff_ffff_ffff_0081);
+    r.set(1, 0x1234_0081); // low byte matches 0x81
+    r.set(2, 0x5678_00a5); // store byte 0xa5
+    assert_eq!(r.run(0x08e1_fc62), Outcome::Continue); // casalb w1, w2, [x3]
+    assert_eq!(r.get(1), 0x81, "casalb must zero-extend old byte into Ws");
+    assert_eq!(
+        r.memory.get(addr),
+        0xffff_ffff_ffff_00a5,
+        "casalb must touch only byte 0"
+    );
+
+    // 3. LDCLR, LDEOR, LDSET, LDSMAX, LDSMIN, LDUMAX, LDUMIN, SWP (64-bit).
+    r.memory.put(addr, 0x8000_0000_0000_00f0);
+    r.set(1, 0x0000_0000_0000_0030);
+    assert_eq!(r.run(0xf821_1062), Outcome::Continue); // ldclr x1, x2, [x3]
+    assert_eq!(r.get(2), 0x8000_0000_0000_00f0);
+    assert_eq!(r.memory.get(addr), 0x8000_0000_0000_00c0);
+
+    r.set(1, 0x0000_0000_0000_0005);
+    assert_eq!(r.run(0xf821_3062), Outcome::Continue); // ldset x1, x2, [x3]
+    assert_eq!(r.get(2), 0x8000_0000_0000_00c0);
+    assert_eq!(r.memory.get(addr), 0x8000_0000_0000_00c5);
+
+    r.set(1, 0x0000_0000_0000_00ff);
+    assert_eq!(r.run(0xf821_2062), Outcome::Continue); // ldeor x1, x2, [x3]
+    assert_eq!(r.get(2), 0x8000_0000_0000_00c5);
+    assert_eq!(r.memory.get(addr), 0x8000_0000_0000_003a);
+
+    // Signed vs unsigned max/min with negative i64 (0xffff_ffff_ffff_fff6 == -10i64) vs +5.
+    let neg10 = (-10i64) as u64;
+    r.memory.put(addr, neg10);
+    r.set(1, 5);
+    assert_eq!(r.run(0xf821_4062), Outcome::Continue); // ldsmax x1, x2, [x3]
+    assert_eq!(r.get(2), neg10);
+    assert_eq!(r.memory.get(addr), 5, "ldsmax(-10, 5) == 5");
+
+    r.set(1, neg10);
+    assert_eq!(r.run(0xf821_5062), Outcome::Continue); // ldsmin x1, x2, [x3]
+    assert_eq!(r.get(2), 5);
+    assert_eq!(r.memory.get(addr), neg10, "ldsmin(5, -10) == -10");
+
+    r.set(1, 5);
+    assert_eq!(r.run(0xf821_6062), Outcome::Continue); // ldumax x1, x2, [x3]
+    assert_eq!(r.get(2), neg10);
+    assert_eq!(
+        r.memory.get(addr),
+        neg10,
+        "ldumax(u64::MAX-9, 5) == u64::MAX-9"
+    );
+
+    r.set(1, 5);
+    assert_eq!(r.run(0xf821_7062), Outcome::Continue); // ldumin x1, x2, [x3]
+    assert_eq!(r.get(2), neg10);
+    assert_eq!(r.memory.get(addr), 5, "ldumin(u64::MAX-9, 5) == 5");
+
+    r.set(1, 0x8000_abcd_ef01_2345);
+    assert_eq!(r.run(0xf821_8062), Outcome::Continue); // swp x1, x2, [x3]
+    assert_eq!(r.get(2), 5);
+    assert_eq!(r.memory.get(addr), 0x8000_abcd_ef01_2345);
+
+    // 4. Local CAS / SWP invalidates open ExclusiveMonitor on the same 64B granule.
+    r.set(0, addr);
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    assert!(r.monitor.is_open());
+    r.set(1, 0x8000_abcd_ef01_2345);
+    r.set(2, 0x8000_abcd_ef01_2345); // same value CASAL
+    assert_eq!(r.run(0xc8e1_fc62), Outcome::Continue); // casal x1, x2, [x3]
+    assert!(
+        !r.monitor.is_open(),
+        "CAS on reserved granule must clear local ExclusiveMonitor"
+    );
+
+    // 5. EL0 refuses LSE CAS and RMW when ATOMICS is absent from GUEST_CPU_PROFILE.
+    let mut el0 = Rig::el0();
+    el0.set(3, addr);
+    assert_eq!(el0.run(0xc8e1_fc62), Outcome::Fault); // casal at EL0 traps UNDEF
+    assert_eq!(el0.cpu.pstate.el, ExceptionLevel::El1);
+    assert_eq!(
+        el0.cpu.el1.esr.0 >> 26,
+        0x00,
+        "EL0 CAS without ATOMICS must raise EC=0x00"
+    );
+
+    let mut el0_swp = Rig::el0();
+    el0_swp.set(3, addr);
+    assert_eq!(el0_swp.run(0xf821_8062), Outcome::Fault); // swp at EL0 traps UNDEF
+    assert_eq!(el0_swp.cpu.pstate.el, ExceptionLevel::El1);
+    assert_eq!(
+        el0_swp.cpu.el1.esr.0 >> 26,
+        0x00,
+        "EL0 SWP without ATOMICS must raise EC=0x00"
+    );
 }

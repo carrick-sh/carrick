@@ -110,7 +110,8 @@ pub fn classify_instruction(instruction: Instruction) -> InstructionClass {
         | Instruction::UnprivilegedMemory(_)
         | Instruction::PairMemory(_)
         | Instruction::AtomicTransfer(_)
-        | Instruction::AtomicAdd(_)
+        | Instruction::AtomicRmw(_)
+        | Instruction::AtomicCas(_)
         | Instruction::StructureMemory(_)
         | Instruction::Prefetch => InstructionClass::Exit(ExitReason::Memory),
         Instruction::Crc32(_) => InstructionClass::Exit(ExitReason::RegisterCompute),

@@ -1110,6 +1110,7 @@ dependencies = [
  "carrick-mem",
  "carrick-mmu-core",
  "carrick-softmmu",
+ "loom",
 ]
 
 [[package]]
@@ -1139,7 +1140,6 @@ dependencies = [
  "carrick-vfs",
  "goblin",
  "libc",
- "portable-atomic",
  "sha2",
  "tempfile",
 ]
