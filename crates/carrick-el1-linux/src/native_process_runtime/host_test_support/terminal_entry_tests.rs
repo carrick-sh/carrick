@@ -3523,3 +3523,188 @@ fn x86_carrier_work_bridge_adopts_the_installed_ipc_operation() {
         carrick_mmu_core::x86::owner_mmu::X86Mmu,
     >(words);
 }
+
+/// #4164: When a sibling's retained `Entropy` service was already supplied by
+/// the carrier before a peer's `exit_group` closes the gate, entering a new
+/// service on the closing sibling settles the retained service via
+/// `settle_retained_service_for_closing_entry`. That closing path MUST discard
+/// `copyout_ready` so `drain_and_settle_service_exit` does not run user-memory
+/// copyout on the dying member or turn terminal retirement `Left(None)` into
+/// `Returned(32)`.
+fn terminal_close_with_supplied_entropy_discards_copyout_for<
+    C: ProcessContext + 'static,
+    B: carrick_mmu_core::owner_mmu::OwnerForkMmu,
+>(
+    make_words: fn(AddressContext<RootGpa>) -> C,
+) {
+    use carrick_core_abi::service::{ServiceCell, ServiceOperation, entropy};
+
+    let fixture = native_exec_fixture_for::<C, B>(make_words);
+    let sibling = add_service_sibling(&fixture, None);
+    assert_eq!(fixture.page.live(), 2);
+    take_signal_copies();
+
+    // Sibling parks a real Entropy service (`getrandom(out_va, 32, 0)`).
+    let out_va = UserVa::new(0x0000_0140_0000_d000);
+    {
+        let mut sibling_service = fixture.service();
+        sibling_service.waker_slot = sibling.slot;
+        let mut member = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: sibling.slot,
+                },
+                sibling.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut sibling_service,
+            )
+            .unwrap();
+        let parked = member
+            .begin_entropy_call(NativeEntropyArgs {
+                address: out_va,
+                length: carrick_guest_arch::GuestLen::new(32),
+                flags: NativeEntropyFlags::from_bits_retain(0),
+            })
+            .unwrap();
+        assert!(matches!(parked, NativeResume::Left(None)));
+    }
+    assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 1);
+
+    // Carrier claims and supplies the 32-byte Entropy reply BEFORE exit_group.
+    let notice = sibling.task.service_notice.take().unwrap().unwrap();
+    let identity = fixture.zone.record(sibling.record.id).identity();
+    // SAFETY: fixture retains this exact live sibling control slot.
+    let ticket = unsafe {
+        ServiceCell::claim_notice(&sibling.control.service, notice, NonZeroU64::MIN, identity)
+    }
+    .unwrap();
+    let ServiceOperation::Entropy { payload } = ticket.request().operation else {
+        panic!("expected Entropy service request");
+    };
+    // SAFETY: pending service owns this record buffer until ACK.
+    let record = unsafe {
+        core::slice::from_raw_parts_mut(
+            payload.address().raw() as *mut u8,
+            payload.length().raw() as usize,
+        )
+    };
+    record[entropy::ENTROPY_HEADER_BYTES..entropy::ENTROPY_HEADER_BYTES + 32].fill(0x5a);
+    entropy::publish_reply(record, 32).unwrap();
+    assert!(ticket.complete(true).is_ok());
+
+    // Root calls exit_group(7), closing the gate while sibling has a supplied
+    // retained Entropy service waiting to be consumed.
+    {
+        let mut service = fixture.service();
+        let mut root = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                BornInZoneSource {
+                    zone: fixture.zone,
+                    slot: fixture.slot,
+                },
+                fixture.task,
+                fixture.address,
+                &(fixture.make_words)(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        assert!(matches!(
+            root.exit_group(7),
+            LifecycleOutcome::Transferred { .. }
+        ));
+        assert!(root.take_run_failure().is_none());
+    }
+    assert_eq!(
+        carrick_el1_abi::Lifecycle::gate(fixture.page),
+        carrick_el1_abi::GateState::Closed
+    );
+
+    // Wake sibling (notify its service object wait) and enter a new service on
+    // the closing sibling so `settle_retained_service_for_closing_entry` runs.
+    {
+        let queue = fixture
+            .zone
+            .object_wait(
+                carrick_sched_core::object_wait::ObjectWaitKey::native_service(sibling.record)
+                    .unwrap(),
+                &carrick_sched_core::ShortLockSpin,
+                &|owned| crate::sched::object_wait::deliver_host_completion(owned.zone(), owned),
+            )
+            .unwrap();
+        let _ = queue.notify_object(fixture.slot, &mut WakeEffects::default());
+    }
+    let slot = [fixture.slot, sibling.slot]
+        .into_iter()
+        .find(|slot| fixture.zone.slot(*slot).queued() != 0)
+        .expect("closing sibling must be runnable");
+    assert_eq!(
+        fixture
+            .zone
+            .switch_in(slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap(),
+        sibling.record.id
+    );
+    let saved = unsafe { fixture.runtime.record_binding(sibling.record) }
+        .unwrap()
+        .words;
+    let mut sibling_service = fixture.service();
+    sibling_service.waker_slot = slot;
+    let mut member = fixture
+        .runtime
+        .enter_registered(
+            fixture.registry,
+            BornInZoneSource {
+                zone: fixture.zone,
+                slot,
+            },
+            sibling.task,
+            fixture.address,
+            &saved,
+            &mut sibling_service,
+        )
+        .unwrap();
+    let result = member.begin_service(
+        ServiceOperation::Crossing {
+            ordinal: carrick_guest_arch::NativeOrdinal::new(222),
+        },
+        None,
+    );
+    let phase = member.native_service_phase();
+    let settled = member.drain_and_settle_service_exit(result);
+    let resumed = crate::dispatch::native_service_completion(settled, phase)
+        .unwrap_or_else(|fatal| panic!("closing service entry became {fatal:?}"));
+    assert!(
+        matches!(resumed, NativeResume::Left(None)),
+        "closing sibling must retire as Left(None) and discard supplied entropy copyout"
+    );
+    assert!(
+        take_signal_copies().is_empty(),
+        "closing sibling must not copy out user bytes after terminal close"
+    );
+    drop(member);
+
+    assert!(fixture.zone.live(sibling.record).is_none());
+    assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
+}
+
+#[test]
+fn arm_terminal_close_with_supplied_entropy_discards_copyout() {
+    terminal_close_with_supplied_entropy_discards_copyout_for::<
+        carrick_el1_abi::Aarch64ParkedContext,
+        carrick_mmu_core::owner_mmu::Aarch64Mmu,
+    >(arm_words);
+}
+
+#[test]
+fn x86_terminal_close_with_supplied_entropy_discards_copyout() {
+    terminal_close_with_supplied_entropy_discards_copyout_for::<
+        ParkedContextWords,
+        carrick_mmu_core::x86::owner_mmu::X86Mmu,
+    >(words);
+}
