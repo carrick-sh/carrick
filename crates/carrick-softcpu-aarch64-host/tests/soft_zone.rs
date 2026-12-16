@@ -2158,3 +2158,164 @@ fn soft_root_exit_group_under_pending_host_work_reruns_in_ring() {
     assert_eq!(served, 1, "exit_group must be served once in ring on rerun");
     assert_eq!(run.exit_code, i32::from(STATUS));
 }
+
+/// #4174 on soft A64: the root's thread `clone(0x003d_0f00, ...)` traps into
+/// EL1 while its task owes host work. The shared dispatcher declines it before
+/// `serve_clone` runs (`CloneDispatchHostWork`); that decline rewinds onto
+/// `svc #0` and publishes `ServedBoundary::Completed`, so the soft carrier
+/// settles the work and `clone` reruns in ring, spawning the child thread and
+/// exiting 0 with `clone` served once in ring and never forwarded.
+///
+/// Red before the fix: EL1 declined `clone(220)` with `ForwardOriginal`,
+/// forwarding `DispatchOutcome::CloneThread` to `soft_a64`, which killed the
+/// worker (`SnapshotRestoreFailed`) exactly as observed on `cpython-hashlib`
+/// (`49912104335`, `49912099221`).
+#[test]
+#[ignore = "requires CARRICK_A64_ELF pointing to the production EL1 ELF (native arm64 host)"]
+fn soft_root_thread_clone_under_pending_host_work_reruns_in_ring() {
+    use carrick_runtime::vcpu_loop::executor::carrier::soft_a64::{
+        RootLaunch, SoftSignalPublishSite, run_soft_a64_root,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    let _carrier_lock = lock_soft_carrier_test();
+    const NR_CLONE: u16 = 220;
+    const NR_EXIT: u16 = 93;
+    const NR_SCHED_YIELD: u16 = 124;
+    // Exact pthread_create flags observed on cpython-hashlib (#4174).
+    const CLONE_FLAGS: u64 = 0x003d_0f00;
+    const CHILD_STACK_OFFSET: u64 = 0x0e00;
+    const TID_OFFSET: u64 = 0x0200;
+    const SENTINEL_OFFSET: u64 = 0x0210;
+    const TLS_OFFSET: u64 = 0x0300;
+    const SENTINEL_VALUE: u16 = 0x5a;
+    const fn cbz(rt: u32, rel_words: i32) -> u32 {
+        0xb400_0000 | (((rel_words as u32) & 0x7ffff) << 5) | rt
+    }
+
+    let mut code = Vec::new();
+    // Arm the PreEntry hook on the direct EL0 entry right before clone(220).
+    code.push(movz(8, NR_GETPID, 0));
+    code.push(A64_SVC_0);
+    // clone(CLONE_FLAGS, child_stack, &tid, tls, &tid)
+    code.extend(mov32(0, CLONE_FLAGS));
+    code.extend(mov32(1, DATA_VA + CHILD_STACK_OFFSET));
+    code.extend(mov32(2, DATA_VA + TID_OFFSET));
+    code.extend(mov32(3, DATA_VA + TLS_OFFSET));
+    code.extend(mov32(4, DATA_VA + TID_OFFSET));
+    code.push(movz(8, NR_CLONE, 0));
+    code.push(A64_SVC_0);
+    let br_child = code.len();
+    code.push(A64_NOP); // patched to cbz x0, child
+
+    // Parent: wait until child writes SENTINEL_VALUE to DATA_VA + SENTINEL_OFFSET.
+    let spin_label = code.len();
+    code.extend(mov32(9, DATA_VA + SENTINEL_OFFSET));
+    code.push(ldr(10, 9, 0));
+    let br_done = code.len();
+    code.push(A64_NOP); // patched to cbnz x10, done
+    code.push(movz(8, NR_SCHED_YIELD, 0));
+    code.push(A64_SVC_0);
+    code.push(movz(11, 1, 0));
+    let br_spin = code.len();
+    code.push(cbnz(11, (spin_label as i32) - (br_spin as i32)));
+
+    let done_label = code.len();
+    code[br_done] = cbnz(10, (done_label as i32) - (br_done as i32));
+    code.push(sub_imm(0, 10, u32::from(SENTINEL_VALUE)));
+    exit_with_x0(&mut code);
+
+    let child_label = code.len();
+    code[br_child] = cbz(0, (child_label as i32) - (br_child as i32));
+    code.extend(mov32(9, DATA_VA + SENTINEL_OFFSET));
+    code.push(movz(10, SENTINEL_VALUE, 0));
+    code.push(str_imm(10, 9, 0));
+    code.push(movz(0, 0, 0));
+    code.push(movz(8, NR_EXIT, 0));
+    code.push(A64_SVC_0);
+
+    let elf = build_elf(&code, &[]);
+    let el1 = production_el1();
+    let mut config = SoftSingleProcessConfig::new(&elf, "/thread-clone-owed-work");
+    config.el1_elf_override = Some(&el1);
+
+    let el1_counters = Arc::new(Mutex::new(None));
+    let el1_counters_in_setup = Arc::clone(&el1_counters);
+    let el1_counters_in_hook = Arc::clone(&el1_counters);
+    let arm_phase = Arc::new(AtomicUsize::new(0));
+    let arm_phase_in_hook = Arc::clone(&arm_phase);
+
+    let (run, metrics) = run_soft_a64_root(
+        &config,
+        RootLaunch::for_test(
+            HostBlockRunner::new().expect("native arm64 block runner"),
+            move |engine| {
+                let retained = engine
+                    .vm()
+                    .retained_metadata()
+                    .map_err(|e| format!("retain soft EL1 metadata: {e}"))?;
+                *el1_counters_in_setup.lock().unwrap() = Some(retained);
+                Ok(())
+            },
+        )
+        .with_signal_hook(move |site, _ctx, publish| {
+            publish()?;
+            if site == SoftSignalPublishSite::PreEntry {
+                let getpid_served =
+                    el1_counters_in_hook
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|retained| {
+                            retained.el1_counters().served[usize::from(NR_GETPID)]
+                                .load(Ordering::Acquire)
+                                >= 1
+                        });
+                if getpid_served {
+                    let phase = arm_phase_in_hook.load(Ordering::Acquire);
+                    if phase < 2 {
+                        arm_phase_in_hook.store(phase + 1, Ordering::Release);
+                        carrick_el1_abi::mark_pending_host_work(0);
+                    }
+                }
+            }
+            Ok(())
+        }),
+    )
+    .expect("thread clone under owed host work must complete cleanly");
+    assert!(metrics.executor_entries > 0);
+    assert_eq!(
+        arm_phase.load(Ordering::Acquire),
+        2,
+        "witness must have armed pending_host_work on direct EL0 entry before clone"
+    );
+    let retained = el1_counters.lock().unwrap();
+    let counters = retained
+        .as_ref()
+        .expect("retained EL1 counters")
+        .el1_counters();
+    let clone_declines = counters.lifecycle_declines
+        [carrick_el1_abi::LifecycleDecline::CloneDispatchHostWork as usize]
+        .load(Ordering::Acquire);
+    let forwarded = counters.forwarded[usize::from(NR_CLONE)].load(Ordering::Acquire);
+    let served = counters.served[usize::from(NR_CLONE)].load(Ordering::Acquire);
+    println!(
+        "thread clone under pending_host_work: exit={} fault={:?} census={:?} served={served} forwarded={forwarded} clone_declines={clone_declines} counted_enosys={:?}",
+        run.exit_code, run.terminating_fault, run.reply_census, run.counted_enosys
+    );
+    assert_eq!(run.terminating_fault, None);
+    assert_eq!(run.counted_enosys, Vec::new());
+    assert!(
+        clone_declines >= 1,
+        "witness must exercise the CloneDispatchHostWork owed-work decline"
+    );
+    assert_eq!(
+        forwarded, 0,
+        "a declined thread clone must never take the ForwardOriginal host replay"
+    );
+    assert_eq!(
+        served, 1,
+        "thread clone must be served once in ring on rerun"
+    );
+    assert_eq!(run.exit_code, 0);
+}
