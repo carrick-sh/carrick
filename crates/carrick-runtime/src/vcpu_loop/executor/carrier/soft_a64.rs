@@ -4059,10 +4059,9 @@ mod terminal_owner_tests {
 mod served_boundary_tests {
     use std::sync::{Arc, Mutex};
 
-    use carrick_aarch64::Aarch64Vcpu;
     use carrick_guest_mem::GuestMemory as _;
     use carrick_hal::threaded::ThreadedEngine;
-    use carrick_hal::{CarrierCpu, Reg, ThreadId, TrapError};
+    use carrick_hal::{CarrierCpu, ThreadId, TrapError};
     use carrick_kernel::dispatch::SyscallDispatcher;
     use carrick_kernel::kernel::objects::{ExecutionGeneration, ExecutorId, MigratableTaskState};
     use carrick_mem::memory::AddressSpace;
@@ -4082,11 +4081,13 @@ mod served_boundary_tests {
 
     const CODE_VA: u64 = 0x0040_0000;
     const A64_NOP: u32 = 0xd503_201f;
-    const GETRANDOM_CODE: [u32; 5] = [
+    const GETRANDOM_CODE: [u32; 7] = [
         0xd101_03e0, // sub x0, sp, #64 (mapped writable user stack VA)
         0xd280_0401, // movz x1, #32
         0xd280_0002, // movz x2, #0
         0xd280_22c8, // movz x8, #278 (SYS_getrandom)
+        0xd400_0001, // svc #0
+        0xd280_0bc8, // movz x8, #94 (SYS_exit_group; x0 carries getrandom's real EL0 return)
         0xd400_0001, // svc #0
     ];
 
@@ -4352,7 +4353,9 @@ mod served_boundary_tests {
                     "expected LoadedStop::Kick"
                 );
 
-                // 2. The very next forwarded `getrandom(buf_va, 32, 0)` runs.
+                // 2. The very next forwarded `getrandom(buf_va, 32, 0)` runs
+                //    without manually draining `ServedBoundary` first, so an
+                //    uncleared flag propagates straight to EL0 `x0 == buf_va`.
                 let ingress = h
                     .service
                     .publish_ingress(&mut h.lane, &h.binding, task, h.generation)
@@ -4375,14 +4378,30 @@ mod served_boundary_tests {
                     )
                     .expect("service getrandom stop");
 
-                let x0 = Aarch64Vcpu::get_reg(
-                    h.lane.seat_mut().engine_mut().expect("engine").vcpu_mut(),
-                    Reg::X(0),
-                )
-                .expect("read X0");
+                // 3. Re-enter EL1 so mailbox completion reaches EL0 `x0` and
+                //    runs `exit_group(x0)`.
+                let armed_exit = h
+                    .lane
+                    .seat_mut()
+                    .arm_loaded_kick(task, &kick)
+                    .expect("arm loaded kick for exit_group");
+                let exit_stopped = h
+                    .lane
+                    .seat_mut()
+                    .run_loaded(task, &armed_exit)
+                    .expect("run guest to exit_group");
+                let exit_raw = exit_stopped
+                    .next
+                    .expect("exit_group stopped cleanly")
+                    .expect("exit_group forwarded via HVC #2");
                 assert_eq!(
-                    x0, 32,
-                    "getrandom must return 32, not stale raw.args[0] ({buf_va:#x}) from uncleared ServedBoundary"
+                    exit_raw.native_number.0,
+                    carrick_abi::syscall::nr::EXIT_GROUP.raw(),
+                    "guest must reach exit_group after getrandom"
+                );
+                assert_eq!(
+                    exit_raw.args[0], 32,
+                    "getrandom must return 32 to EL0 x0, not stale raw.args[0] ({buf_va:#x})"
                 );
                 let filled = h
                     .lane
