@@ -1038,7 +1038,9 @@ impl SoftStage2 {
         count: u64,
         width: HostSharedAtomicWidth,
     ) -> Result<(), TrapError> {
-        self.host_shared.register_uniform(gpa, count, width)
+        self.host_shared.register_uniform(gpa, count, width)?;
+        self.bump_tlb_generation();
+        Ok(())
     }
 
     /// Register every host-shared atomic ABI field of `T` starting at `gpa`.
@@ -1046,7 +1048,9 @@ impl SoftStage2 {
         &mut self,
         gpa: u64,
     ) -> Result<(), TrapError> {
-        self.host_shared.register_layout::<T>(gpa)
+        self.host_shared.register_layout::<T>(gpa)?;
+        self.bump_tlb_generation();
+        Ok(())
     }
 
     /// Inspect the mapped EL1 [`carrick_el1_abi::Counters`] struct through typed
@@ -1074,7 +1078,14 @@ impl SoftStage2 {
     }
 
     fn bump_tlb_generation(&mut self) {
-        self.tlb_generation = self.tlb_generation.checked_add(1).unwrap_or(0);
+        self.bump_tlb_generation_by(1);
+    }
+
+    fn bump_tlb_generation_by(&mut self, delta: u64) {
+        if self.tlb_generation == 0 {
+            return;
+        }
+        self.tlb_generation = self.tlb_generation.checked_add(delta).unwrap_or(0);
     }
 
     #[must_use]
@@ -1130,6 +1141,10 @@ impl SoftStage2 {
         // or the carrier drops.
         unsafe { self.map_external_window(gpa, host, len, rw, true, HostAccess::RetainedMetadata) }
             .map_err(|_| MetadataResolutionError::Busy)?;
+        let has_host_shared_layout = !matches!(
+            layout,
+            carrick_hal::retained_metadata::RetainedMetadataLayout::None
+        );
         if self
             .host_shared
             .register_retained_metadata(gpa, len, layout)
@@ -1137,6 +1152,9 @@ impl SoftStage2 {
         {
             let _ = self.unmap_stage2(gpa, len);
             return Err(MetadataResolutionError::InvalidExtent);
+        }
+        if has_host_shared_layout {
+            self.bump_tlb_generation();
         }
         let id = match aperture.record(extent, host, backing) {
             Ok(id) => id,
@@ -1880,9 +1898,11 @@ impl SoftStage2 {
             self.page_perms.remove(&key);
         }
         let extent = Self::checked_window_extent(window.start, window.end)?;
+        let prev_dyn = self.host_shared.dynamic_publication_count();
         self.host_shared
             .unregister_range(window.start, window.end - window.start);
-        self.bump_tlb_generation();
+        let cur_dyn = self.host_shared.dynamic_publication_count();
+        self.bump_tlb_generation_by(prev_dyn.saturating_sub(cur_dyn).saturating_add(1));
         self.remove_window(extent)
     }
 
@@ -1967,8 +1987,10 @@ impl SoftStage2 {
         let host_granule = usize::try_from(self.geometry.host_backing_granule)
             .map_err(|_| TrapError::Hypervisor("host granule exceeds usize".to_owned()))?;
         if !overlapping.is_empty() {
+            let prev_dyn = self.host_shared.dynamic_publication_count();
             self.host_shared.unregister_range(gpa, end - gpa);
-            self.bump_tlb_generation();
+            let cur_dyn = self.host_shared.dynamic_publication_count();
+            self.bump_tlb_generation_by(prev_dyn.saturating_sub(cur_dyn).saturating_add(1));
         }
         for extent in overlapping {
             let win_start = extent.ipa();
@@ -2520,6 +2542,7 @@ impl SoftStage2 {
         writable: bool,
     ) -> Option<carrick_softmmu::InlineRamPage<'m>> {
         if self.extents.is_terminal()
+            || self.tlb_generation() == 0
             || !frame.raw().is_multiple_of(GUEST_PAGE_BYTES)
             || self.host_shared.frame_has_host_shared(frame.raw())
         {
@@ -2969,10 +2992,12 @@ impl SoftGuestMemory for SoftStage2 {
     }
 
     fn tlb_generation(&self) -> u64 {
-        if self.extents.is_terminal() {
+        if self.extents.is_terminal() || self.tlb_generation == 0 {
             0
         } else {
             self.tlb_generation
+                .checked_add(self.host_shared.dynamic_publication_count())
+                .unwrap_or(0)
         }
     }
 
@@ -9855,7 +9880,8 @@ mod tests {
             BlockExit, BlockLimits, Terminator, TranslatedBlock,
         };
         use carrick_softcpu_aarch64::{
-            Gpr, Instruction, MemoryAddress, MemoryOperation, MemoryRegister, OperandRegister,
+            AtomicTransferKind, Gpr, Instruction, MemoryAddress, MemoryOperation, MemoryRegister,
+            OperandRegister,
         };
         use carrick_softmmu::{SoftTlb, SoftTlbEntry};
 
@@ -9973,6 +9999,30 @@ mod tests {
                             .iter()
                             .position(|e| *e == BlockExit::Handler(*i))
                             .ok_or("missing inline handler exit")?;
+                        return Ok(exit_idx);
+                    }
+                    if let Instruction::AtomicTransfer(a) = i.instruction() {
+                        let va = cpu.read_operand(a.base).0;
+                        let va_page = va & !(PAGE - 1);
+                        let idx = SoftTlb::index_for(GuestVa::new(va));
+                        let is_store = matches!(a.kind, AtomicTransferKind::StoreRelease);
+                        let entry = if is_store {
+                            memory
+                                .write_tlb()
+                                .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx))
+                        } else {
+                            memory
+                                .read_tlb()
+                                .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx))
+                        };
+                        if (entry.tag & 1) == 0 && entry.tag == va_page {
+                            return Err("host-shared STLR/LDAR must never hit SoftTlbPlane inline");
+                        }
+                        let exit_idx = block
+                            .exits()
+                            .iter()
+                            .position(|e| *e == BlockExit::Handler(*i))
+                            .ok_or("missing atomic transfer handler exit")?;
                         return Ok(exit_idx);
                     }
                     match i.instruction() {
@@ -10188,9 +10238,8 @@ mod tests {
             write_hits: 0,
         };
 
-        // Run 1 (M27): 3 stores + 3 loads on EL1_BOOTSTRAP_METADATA heap_page_a.
-        // Only the first store and first load cold-miss; the remaining 2 stores
-        // and 2 loads MUST hit SoftTlbPlane inline.
+        // Install all test programs into `CODE` upfront so later runs never
+        // mutate the code page or disturb cached `SoftTlbPlane` loans.
         let prog_heap: [u32; 7] = [
             0xf900_0001, // str x1, [x0, #0]
             0xf940_0002, // ldr x2, [x0, #0]
@@ -10205,6 +10254,41 @@ mod tests {
                 .write_gpa_bytes(CODE + 4 * i as u64, &w.to_le_bytes())
                 .expect("write prog_heap");
         }
+        let prog_midrun_publish: [u32; 5] = [
+            0xf900_0001, // 0x00: str x1, [x0, #0]  (cold miss populates write SoftTlbPlane for heap_page_a)
+            0xf900_0001, // 0x04: str x1, [x0, #0]  (hits warm write SoftTlbPlane on heap_page_a!)
+            0xc89f_fcc5, // 0x08: stlr x5, [x6]     (publishes directory.count = 1!)
+            0x3900_0007, // 0x0c: strb w7, [x0, #0] (MUST NOT hit stale write SoftTlbPlane -> abort!)
+            HVC_DONE,    // 0x10: hvc #2
+        ];
+        for (i, w) in prog_midrun_publish.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x100 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_midrun_publish");
+        }
+        let prog_warm_dyn: [u32; 3] = [
+            0xf900_0001, // str x1, [x0, #0] (cold miss populates write_tlb)
+            0xf900_0001, // str x1, [x0, #0] (hits write_tlb inline!)
+            HVC_DONE,    // hvc #2
+        ];
+        for (i, w) in prog_warm_dyn.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x200 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_warm_dyn");
+        }
+        let prog_narrow_bank: [u32; 2] = [
+            0x3900_0007, // strb w7, [x0, #0]
+            HVC_DONE,    // hvc #2
+        ];
+        for (i, w) in prog_narrow_bank.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x300 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_narrow_bank");
+        }
+
+        // Run 1 (M27): 3 stores + 3 loads on EL1_BOOTSTRAP_METADATA heap_page_a.
+        // Only the first store and first load cold-miss; the remaining 2 stores
+        // and 2 loads MUST hit SoftTlbPlane inline.
         let sentinel: u64 = 0x8000_dead_beef_cafe;
         let mut cpu = make_cpu(CODE, heap_page_a, sentinel, 0, 0, 0);
         let report = run_controlled(
@@ -10265,17 +10349,6 @@ mod tests {
                 )
                 .expect("write residency entry0 word");
         }
-        let prog_midrun_publish: [u32; 4] = [
-            0xf900_0001, // 0x00: str x1, [x0, #0]  (hits warm write SoftTlbPlane on heap_page_a!)
-            0xc89f_fcc5, // 0x04: stlr x5, [x6]     (publishes directory.count = 1!)
-            0x3900_0007, // 0x08: strb w7, [x0, #0] (MUST NOT hit stale write SoftTlbPlane -> abort!)
-            HVC_DONE,    // 0x0c: hvc #2
-        ];
-        for (i, w) in prog_midrun_publish.into_iter().enumerate() {
-            stage2
-                .write_gpa_bytes(CODE + 0x100 + 4 * i as u64, &w.to_le_bytes())
-                .expect("write prog_midrun_publish");
-        }
         exec.read_hits = 0;
         exec.write_hits = 0;
         let gen_before_publish = stage2.tlb_generation();
@@ -10311,11 +10384,11 @@ mod tests {
             matches!(
                 report.stop,
                 Stop::Event {
-                    event: Event::ProviderExit(hvc),
+                    event: Event::MemoryFault(fault),
                     ..
-                } if hvc.immediate.value() == 3
+                } if fault.address == VirtualAddress(heap_page_a)
             ),
-            "post-publish 1-byte strb to newly published ResidencySegment must abort to VBAR (hvc #3), got {report}"
+            "post-publish 1-byte strb to newly published ResidencySegment must stage-2 fault at heap_page_a, got {report}"
         );
         assert_eq!(
             stage2.last_abort().map(|a| a.reason),
@@ -10362,16 +10435,6 @@ mod tests {
         //    SoftTlbPlane on `dyn_bank_gpa`, publish the bank into
         //    `SharedReservations`, then prove run 2 flushes SoftTlbPlane and
         //    refuses a 1-byte `strb` to `ReservationNode::next_free` (AtomicU64 @+0).
-        let prog_warm_dyn: [u32; 3] = [
-            0xf900_0001, // str x1, [x0, #0] (cold miss populates write_tlb)
-            0xf900_0001, // str x1, [x0, #0] (hits write_tlb inline!)
-            HVC_DONE,    // hvc #2
-        ];
-        for (i, w) in prog_warm_dyn.into_iter().enumerate() {
-            stage2
-                .write_gpa_bytes(CODE + 0x200 + 4 * i as u64, &w.to_le_bytes())
-                .expect("write prog_warm_dyn");
-        }
         exec.read_hits = 0;
         exec.write_hits = 0;
         let mut cpu = make_cpu(CODE + 0x200, dyn_bank_gpa, sentinel, 0, 0, 0);
@@ -10457,15 +10520,6 @@ mod tests {
         );
         let bank_sentinel =
             unsafe { (&*(dyn_host_base.raw() as *const AtomicU64)).load(Ordering::Acquire) };
-        let prog_narrow_bank: [u32; 2] = [
-            0x3900_0007, // strb w7, [x0, #0]
-            HVC_DONE,    // hvc #2
-        ];
-        for (i, w) in prog_narrow_bank.into_iter().enumerate() {
-            stage2
-                .write_gpa_bytes(CODE + 0x300 + 4 * i as u64, &w.to_le_bytes())
-                .expect("write prog_narrow_bank");
-        }
         exec.write_hits = 0;
         let mut cpu = make_cpu(CODE + 0x300, dyn_bank_gpa, 0, 0, 0, 0xbb);
         let report = run_controlled(
@@ -10489,11 +10543,11 @@ mod tests {
             matches!(
                 report.stop,
                 Stop::Event {
-                    event: Event::ProviderExit(hvc),
+                    event: Event::MemoryFault(fault),
                     ..
-                } if hvc.immediate.value() == 3
+                } if fault.address == VirtualAddress(dyn_bank_gpa)
             ),
-            "1-byte strb to published ReservationNode bank in EL1_DYNAMIC_METADATA must abort (hvc #3): {report}"
+            "1-byte strb to published ReservationNode bank in EL1_DYNAMIC_METADATA must stage-2 fault at dyn_bank_gpa: {report}"
         );
         assert_eq!(
             stage2.last_abort().map(|a| a.reason),

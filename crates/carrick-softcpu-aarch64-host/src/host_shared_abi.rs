@@ -11,9 +11,8 @@ use std::sync::{Arc, OnceLock};
 
 use carrick_core::mm::reservation::ReservationNode;
 use carrick_el1_abi::{
-    EL1_BOOTSTRAP_METADATA_OFFSET, EL1_BOOTSTRAP_METADATA_SIZE, EL1_FRAME_GRANT_RESIDENCY_OFFSET,
-    FrameGrantResidencyTable, ResidencySegment, THREAD_POOL_ENTRIES, ThreadControlSlot,
-    ThreadLedgerActivity, ThreadLifecyclePage,
+    EL1_FRAME_GRANT_RESIDENCY_OFFSET, FrameGrantResidencyTable, ResidencySegment,
+    THREAD_POOL_ENTRIES, ThreadControlSlot, ThreadLedgerActivity, ThreadLifecyclePage,
 };
 use carrick_guest_arch::host_shared_abi::{
     HostSharedAbiLayout, HostSharedAbiSink, HostSharedAtomicWidth,
@@ -93,8 +92,6 @@ struct RegionEntry {
 #[derive(Clone, Copy, Debug)]
 struct BootstrapDynamic {
     el1_region_base: u64,
-    bootstrap_start: u64,
-    bootstrap_end: u64,
     /// Host pointer backing the mapped EL1 region (`SoftStage2` owns the
     /// mapping and clears `bootstrap_dynamic` if the EL1 region is unmapped).
     el1_region_host: usize,
@@ -529,10 +526,6 @@ impl HostSharedAbiTable {
         self.insert_entries(builder.finish()?)?;
         self.bootstrap_dynamic = Some(BootstrapDynamic {
             el1_region_base: region_base,
-            bootstrap_start: region_base + EL1_BOOTSTRAP_METADATA_OFFSET,
-            bootstrap_end: region_base
-                + EL1_BOOTSTRAP_METADATA_OFFSET
-                + EL1_BOOTSTRAP_METADATA_SIZE,
             el1_region_host: el1_region_host as usize,
         });
         Ok(())
@@ -738,20 +731,52 @@ impl HostSharedAbiTable {
             idx += 1;
         }
 
-        // Dynamic reservation node banks and residency segment extensions
-        // allocated out of `EL1_BOOTSTRAP_METADATA_BASE`.
-        if let Some(boot) = self.bootstrap_dynamic
-            && gpa < boot.bootstrap_end
-            && end > boot.bootstrap_start
-        {
-            let host_ptr = boot.el1_region_host as *const u8;
-            // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
-            let residency = unsafe {
-                &*host_ptr
-                    .add(EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
-                    .cast::<FrameGrantResidencyTable>()
-            };
-            let ext_count = residency.extension_count();
+        self.classify_bootstrap_dynamic(gpa, end)
+    }
+
+    /// Monotonic count of dynamically published host-shared ABI extents
+    /// (residency segment extensions + reservation node banks) referenced by
+    /// the mapped EL1 region. Folded into `SoftStage2::tlb_generation()` so
+    /// every new publication immediately invalidates stale `SoftTlbPlane`
+    /// inline loans (both mid-run on guest `STLR` and between runs on host
+    /// bank installation).
+    pub(crate) fn dynamic_publication_count(&self) -> u64 {
+        let Some(boot) = self.bootstrap_dynamic else {
+            return 0;
+        };
+        let host_ptr = boot.el1_region_host as *const u8;
+        // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
+        let residency = unsafe {
+            &*host_ptr
+                .add(EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+                .cast::<FrameGrantResidencyTable>()
+        };
+        let ext_count = residency.extension_count() as u64;
+        // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
+        let bank_count = unsafe {
+            carrick_kernel::dispatch::mem::el1_reservations::published_reservation_bank_count(
+                host_ptr,
+            )
+        } as u64;
+        ext_count.saturating_add(bank_count)
+    }
+
+    /// Classify `[gpa, end)` against all dynamically published residency
+    /// segment extensions and reservation node banks (whether allocated out of
+    /// `EL1_BOOTSTRAP_METADATA` or a dynamic metadata heap extent).
+    fn classify_bootstrap_dynamic(&self, gpa: u64, end: u64) -> HostSharedAccess {
+        let Some(boot) = self.bootstrap_dynamic else {
+            return HostSharedAccess::NonAtomic;
+        };
+        let host_ptr = boot.el1_region_host as *const u8;
+        // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
+        let residency = unsafe {
+            &*host_ptr
+                .add(EL1_FRAME_GRANT_RESIDENCY_OFFSET as usize)
+                .cast::<FrameGrantResidencyTable>()
+        };
+        let ext_count = residency.extension_count();
+        if ext_count > 0 {
             let seg_len = core::mem::size_of::<ResidencySegment>() as u64;
             for i in 0..ext_count {
                 if let Some(loc) = residency.extension_location(i)
@@ -771,27 +796,39 @@ impl HostSharedAbiTable {
                     }
                 }
             }
-            // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
-            if let Some((bank_base, bank_len)) = unsafe {
-                carrick_kernel::dispatch::mem::el1_reservations::published_reservation_bank_overlapping(
-                    host_ptr, gpa, len,
-                )
-            } && let Some(bank_end) = bank_base.checked_add(bank_len)
-            {
-                let hit = classify_strided(
-                    gpa,
-                    end,
-                    bank_base,
-                    bank_end,
-                    core::mem::size_of::<ReservationNode>() as u64,
-                    reservation_node_spans(),
-                );
-                if hit != HostSharedAccess::NonAtomic {
-                    return hit;
+        }
+        // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
+        let bank_count = unsafe {
+            carrick_kernel::dispatch::mem::el1_reservations::published_reservation_bank_count(
+                host_ptr,
+            )
+        };
+        if bank_count > 0 {
+            let node_stride = core::mem::size_of::<ReservationNode>() as u64;
+            for idx in 0..bank_count {
+                // SAFETY: `bootstrap_dynamic` is cleared when the EL1 region unmaps.
+                if let Some((bank_base, bank_len)) = unsafe {
+                    carrick_kernel::dispatch::mem::el1_reservations::published_reservation_bank_guest_range(
+                        host_ptr, idx,
+                    )
+                } && let Some(bank_end) = bank_base.checked_add(bank_len)
+                    && gpa < bank_end
+                    && end > bank_base
+                {
+                    let hit = classify_strided(
+                        gpa,
+                        end,
+                        bank_base,
+                        bank_end,
+                        node_stride,
+                        reservation_node_spans(),
+                    );
+                    if hit != HostSharedAccess::NonAtomic {
+                        return hit;
+                    }
                 }
             }
         }
-
         HostSharedAccess::NonAtomic
     }
 
@@ -814,19 +851,15 @@ impl HostSharedAbiTable {
     }
 
     /// Return `true` if the 4 KiB frame `[frame_gpa, frame_gpa + 4096)` contains
-    /// ANY host-shared atomic word, ANY dynamic ABI slab granule, or the EL1
-    /// bootstrap metadata arena (so `inline_ram_page_pinned` returns `None` and
-    /// never hands out a raw JIT pointer bypassing `SoftStage2` width checks).
+    /// ANY host-shared atomic word, ANY dynamic ABI slab granule, or ANY
+    /// dynamically published residency extension / reservation node bank (so
+    /// `inline_ram_page_pinned` returns `None` and never hands out a raw JIT
+    /// pointer bypassing `SoftStage2` width checks, while leaving non-atomic
+    /// EL1 kernel heap pages inside `EL1_BOOTSTRAP_METADATA` inline-eligible).
     pub(crate) fn frame_has_host_shared(&self, frame_gpa: u64) -> bool {
         let Some(frame_end) = frame_gpa.checked_add(GUEST_PAGE_BYTES) else {
             return true;
         };
-        if let Some(boot) = self.bootstrap_dynamic
-            && frame_gpa < boot.bootstrap_end
-            && frame_end > boot.bootstrap_start
-        {
-            return true;
-        }
         let mut idx = self.regions.partition_point(|r| r.end <= frame_gpa);
         while idx < self.regions.len() && self.regions[idx].start < frame_end {
             match &self.regions[idx].kind {
@@ -847,6 +880,6 @@ impl HostSharedAbiTable {
             }
             idx += 1;
         }
-        false
+        self.classify_bootstrap_dynamic(frame_gpa, frame_end) != HostSharedAccess::NonAtomic
     }
 }
