@@ -2319,10 +2319,9 @@ mod tests {
     fn map() -> &'static IpcTableMap {
         // SAFETY: zero-initialized atomics, alive for the test process, used
         // only through their synchronized API.
-        unsafe {
-            &*std::alloc::alloc_zeroed(std::alloc::Layout::new::<IpcTableMap>())
-                .cast::<IpcTableMap>()
-        }
+        carrick_test_support::ZeroedBox::leak(unsafe {
+            carrick_test_support::ZeroedBox::<IpcTableMap>::new_zeroed()
+        })
     }
 
     struct Fixture {
@@ -9851,7 +9850,9 @@ mod tests {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 
         struct LocalCarrierZone {
-            zone: &'static carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+            zone: carrick_test_support::ZeroedBox<
+                carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+            >,
         }
         impl carrick_sched_core::CarrierZoneWake<carrick_sched_core::ParkedContextWords>
             for LocalCarrierZone
@@ -9860,7 +9861,7 @@ mod tests {
                 &self,
             ) -> &carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>
             {
-                self.zone
+                &self.zone
             }
             fn resched(&self, _slot: carrick_el1_abi::SlotId) {}
             fn take_undelivered(&self) -> Option<carrick_sched_core::WakeUndelivered> {
@@ -9884,13 +9885,11 @@ mod tests {
         ));
         wait_service.serve_host_readiness();
 
-        let layout = std::alloc::Layout::new::<
-            carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
-        >();
         // SAFETY: the shared zone ABI's empty state is all-zero; test-only allocation.
         let zone = unsafe {
-            &*std::alloc::alloc_zeroed(layout)
-                .cast::<carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>>()
+            carrick_test_support::ZeroedBox::<
+                carrick_sched_core::ZoneTables<carrick_sched_core::ParkedContextWords>,
+            >::new_zeroed()
         };
         let carrier_zone = Arc::new(LocalCarrierZone { zone });
         let waiter_id = carrier_zone
