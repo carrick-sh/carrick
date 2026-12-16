@@ -9853,20 +9853,23 @@ mod tests {
     #[test]
     fn el1_bootstrap_heap_is_inline_eligible_and_flushes_on_dynamic_abi_publication() {
         use carrick_core::mm::reservation::{
-            HostBankGrant, HostBankInstall, ReservationGeometry, SharedReservations,
+            Charges, Decision, HostBankGrant, HostBankInstall, Mapping, MoveTarget, Placement,
+            Refusal, ReservationGeometry, ReservationNodeData, ReservationPolicy,
+            SharedReservations,
         };
         use carrick_el1_abi::{
             AnonymousHintVenue, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE,
             EL1_FRAME_GRANT_RESIDENCY_BASE, EL1_RESERVATIONS_OFFSET, EL1_ZONE_OFFSET,
-            FrameGrantResidencyTable, MetadataExtent, NO_METADATA_WAITERS, PinnedMetadataExtent,
-            ResidencySegment,
+            FileMapSharing, FrameGrantResidencyTable, GuestLen, HostBackingIdentity, Layout,
+            MetadataExtent, NO_METADATA_WAITERS, PinnedMetadataExtent, ReservationGeneration,
+            ReservationNodeFlags, ReservationPolicyAccess, ReservationPolicyPayload,
+            ReservationProtection, ReservationRange, ReservationRequest, ResidencySegment, UserVa,
         };
         use carrick_guest_arch::GuestVa;
         use carrick_hal::retained_metadata::{RetainedMetadataBacking, RetainedMetadataLayout};
         use carrick_mem::arch_sysregs::{
             MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
         };
-        use carrick_personality_linux::mm::LinuxReservationPolicy;
         use carrick_softcpu_aarch64::dispatch::{
             AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
             RunControl, Stop, Tenure, run_controlled,
@@ -10150,8 +10153,114 @@ mod tests {
             }
         }
         let aperture = SoftAperture::new().expect("aperture");
+        struct TestReservationPolicy;
+        impl ReservationPolicy for TestReservationPolicy {
+            fn validates_layout(_: Layout) -> bool {
+                true
+            }
+            fn external_anonymous_aperture(
+                _: Layout,
+                _: ReservationRange,
+                _: u64,
+                _: AnonymousHintVenue,
+            ) -> bool {
+                false
+            }
+            fn active_value(_: ReservationPolicyPayload) -> u64 {
+                0
+            }
+            fn apply_value(_: &mut ReservationPolicyPayload, _: u64) {}
+            fn admits_charges(
+                _: ReservationPolicyPayload,
+                _: Charges,
+                _: Charges,
+                _: Charges,
+            ) -> Result<(), Refusal> {
+                Ok(())
+            }
+            fn update_limits(_: &mut ReservationPolicyPayload, _: u64, _: u64) {}
+            fn update_external_charges(_: &mut ReservationPolicyPayload, _: u64, _: u64) {}
+            fn authenticates_maintenance(_: Layout, _: ReservationRequest, _: u64) -> bool {
+                false
+            }
+            fn validates_attributes(_: &ReservationNodeData, _: ReservationNodeFlags) -> bool {
+                true
+            }
+            fn inherits(_: &ReservationNodeData) -> bool {
+                true
+            }
+            fn place<M: ReservationPolicyAccess>(
+                _: &mut M,
+                _: Placement,
+                _: GuestLen,
+            ) -> Result<ReservationRange, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn mmap<M: ReservationPolicyAccess>(
+                _: &mut M,
+                _: Placement,
+                _: GuestLen,
+                _: ReservationProtection,
+            ) -> Result<Decision, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn mmap_private_file<M: ReservationPolicyAccess>(
+                _: &mut M,
+                _: Placement,
+                _: GuestLen,
+                _: ReservationProtection,
+                _: HostBackingIdentity,
+                _: FileMapSharing,
+            ) -> Result<Decision, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn mremap<M: ReservationPolicyAccess>(
+                _: &mut M,
+                _: ReservationRange,
+                _: GuestLen,
+                _: MoveTarget,
+            ) -> Result<Decision, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn brk<M: ReservationPolicyAccess>(_: &mut M, _: UserVa) -> Result<Decision, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn root_editable(_: &ReservationNodeData) -> bool {
+                false
+            }
+            fn flags(_: &ReservationNodeData) -> ReservationNodeFlags {
+                ReservationNodeFlags::ANONYMOUS
+            }
+            fn protection(_: &ReservationNodeData) -> ReservationProtection {
+                ReservationProtection::NONE
+            }
+            fn protection_ceiling(_: &ReservationNodeData) -> ReservationProtection {
+                ReservationProtection::NONE
+            }
+            fn charged_data(_: &ReservationNodeData) -> u64 {
+                0
+            }
+            fn charged_locked(_: &ReservationNodeData) -> u64 {
+                0
+            }
+            fn charges_within(_: &ReservationNodeData, _: u64, _: u64) -> Charges {
+                Charges::default()
+            }
+            fn mapping(
+                _: &ReservationNodeData,
+                _: ReservationGeneration,
+            ) -> Result<Mapping, Refusal> {
+                Err(Refusal::Invalid)
+            }
+            fn same_mapping(_: &ReservationNodeData, _: &ReservationNodeData) -> bool {
+                false
+            }
+            fn charges_data(_: ReservationNodeFlags, _: ReservationProtection) -> bool {
+                false
+            }
+        }
         let bank_len = carrick_core::mm::reservation::SharedReservations::<
-            LinuxReservationPolicy,
+            TestReservationPolicy,
             TestReservationGeometry,
         >::metadata_bank_layout()
         .size();
@@ -10486,14 +10595,14 @@ mod tests {
                 .host_ptr(
                     LINUX_EL1_KERNEL_BASE + EL1_RESERVATIONS_OFFSET,
                     core::mem::size_of::<
-                        SharedReservations<LinuxReservationPolicy, TestReservationGeometry>,
+                        SharedReservations<TestReservationPolicy, TestReservationGeometry>,
                     >(),
                 )
                 .expect("mapped SharedReservations");
             // SAFETY: aligned live EL1 SharedReservations region.
             let table = unsafe {
                 &*res_ptr
-                    .cast::<SharedReservations<LinuxReservationPolicy, TestReservationGeometry>>()
+                    .cast::<SharedReservations<TestReservationPolicy, TestReservationGeometry>>()
             };
             let observed_cap = table.node_capacity();
             let decision = table.install_host_bank(
