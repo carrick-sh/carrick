@@ -2115,8 +2115,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     ///
     /// ```compile_fail,E0624
     /// use carrick_el1_linux::native_process_runtime::{
-    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall, ProcessContext,
+    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall,
     /// };
+    /// use carrick_guest_arch::ProcessContext;
     /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
     ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
     ///     payload: Box<[u8]>,
@@ -2336,8 +2337,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     ///
     /// ```compile_fail,E0624
     /// use carrick_el1_linux::native_process_runtime::{
-    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall, ProcessContext,
+    ///     NativeProcessEntry, NativeProcessService, NativeServiceCall,
     /// };
+    /// use carrick_guest_arch::ProcessContext;
     /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
     ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
     ///     record: Box<[u8]>,
@@ -2623,9 +2625,9 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     ///
     /// ```compile_fail,E0624
     /// use carrick_el1_linux::native_process_runtime::{
-    ///     NativeEntropyFlags, NativeProcessEntry, NativeProcessService, ProcessContext,
+    ///     NativeEntropyFlags, NativeProcessEntry, NativeProcessService,
     /// };
-    /// use carrick_guest_arch::{GuestLen, UserVa};
+    /// use carrick_guest_arch::{GuestLen, ProcessContext, UserVa};
     /// fn bypass_drain<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
     ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
     /// ) {
@@ -2642,12 +2644,13 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
     ///
     /// ```compile_fail,E0624
     /// use carrick_el1_linux::native_process_runtime::{
-    ///     NativeProcessEntry, NativeProcessService, NativeResume, ProcessContext,
+    ///     NativeProcessEntry, NativeProcessService,
     /// };
+    /// use carrick_guest_arch::ProcessContext;
     /// fn bypass_settle<'r, 'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>(
     ///     entry: &mut NativeProcessEntry<'r, 'a, M, C, S>,
     /// ) {
-    ///     let _ = entry.settle_service_exit(Ok(NativeResume::NoPending));
+    ///     let _ = entry.settle_service_exit(todo!());
     /// }
     /// ```
     pub fn begin_entropy_call(
