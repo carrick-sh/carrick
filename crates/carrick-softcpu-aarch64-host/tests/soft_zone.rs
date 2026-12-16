@@ -2194,6 +2194,10 @@ fn soft_root_thread_clone_under_pending_host_work_reruns_in_ring() {
     }
 
     let mut code = Vec::new();
+    // Touch the RW data page before getpid so TidOutput::capture sees a
+    // resident writable mapping when serve_clone reruns in ring.
+    code.extend(mov32(9, DATA_VA + TID_OFFSET));
+    code.push(str_imm(31, 9, 0));
     // Arm the PreEntry hook on the direct EL0 entry right before clone(220).
     code.push(movz(8, NR_GETPID, 0));
     code.push(A64_SVC_0);

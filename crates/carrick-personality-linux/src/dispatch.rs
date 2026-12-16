@@ -1732,9 +1732,10 @@ enum CompletionAuthority<'a, C: EntryContext> {
 /// Whether a call has an in-ring family. ARM admits unported crossings;
 /// x86 admits every forwarding completion through its eight-crossing set.
 /// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
-/// ring-owned signal call (#4078) or thread/group exit (#2941) under owed
-/// host work, so either ISA settles that work and rewinds to rerun in ring
-/// rather than forwarding the call to a host that cannot serve it.
+/// ring-owned signal call (#4078), thread/group exit (#2941), or `clone`
+/// (#4174) under owed host work, so either ISA settles that work and rewinds
+/// to rerun in ring rather than forwarding the call to a host that cannot
+/// serve it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
@@ -1876,10 +1877,10 @@ fn finish<'a, C: EntryContext + 'a>(
             return CompletionRoute::Served;
         }
     }
-    // A ring-owned signal or exit call declined solely for owed host work
-    // never crosses to the host: settle the work through the shared rerun
+    // A ring-owned signal, exit, or clone call declined solely for owed host
+    // work never crosses to the host: settle the work through the shared rerun
     // path so the venue rewinds onto its syscall instruction and re-enters
-    // the ring owner once clear (#4078, #2941).
+    // the ring owner once clear (#4078, #2941, #4174).
     if result == FamilyCompletion::Forward
         && run.forward_reason == ForwardReason::RingOwedWorkRerun
         && rerun_declined_for_work(true, pending)
@@ -2131,10 +2132,14 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 } else if matches!(
                     family,
                     Family::Signal(_)
-                        | Family::Lifecycle(LifecycleCall::Exit | LifecycleCall::ExitGroup)
+                        | Family::Lifecycle(
+                            LifecycleCall::Exit | LifecycleCall::ExitGroup | LifecycleCall::Clone
+                        )
                 ) {
-                    // A ring-owned terminal is never a host crossing: the
-                    // carrier refuses a member's exit or group exit (#2941).
+                    // A ring-owned signal, terminal, or clone call declined
+                    // solely for owed host work settles that work through the
+                    // shared rerun path rather than forwarding to a host that
+                    // cannot serve it (#4078, #2941, #4174).
                     ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
@@ -3844,17 +3849,31 @@ mod ring_first_tests {
             );
             assert!(clone.state.has_pending_host_work());
 
-            // Negative witness: when the venue refuses to rewind, never
-            // falsely publish Completed for a clone that did not run.
+            // Negative witness: when the venue refuses to rewind:
+            // - On strict X86, `clone` is not an allowed host crossing, so the
+            //   crossing table refuses it with `-ENOSYS` counted once and
+            //   carries that refusal through `Completed`.
+            // - On AArch64 and non-strict X86, the call did not run, so the
+            //   venue must never install a result or falsely claim `Completed`.
             let mut stuck = venue(set, strict, native, false);
             let route = dispatch(220, u64::MAX, &mut stuck);
             assert_eq!(stuck.reruns, 0);
-            assert_ne!(
-                stuck.state.take_served_boundary(),
-                Some(crate::abi::entry::ServedBoundary::Completed),
-                "set={set:?} strict={strict}: no rewind, no Completed claim"
-            );
-            assert_ne!(route, CompletionRoute::Served);
+            if set == HostCrossingSet::X86 && strict {
+                assert_eq!(stuck.refused.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    stuck.result,
+                    carrick_syscall_abi::LINUX_ENOSYS.guest_retval()
+                );
+                assert_eq!(route, CompletionRoute::WithWork);
+            } else {
+                assert_eq!(stuck.result, UNTOUCHED);
+                assert_ne!(
+                    stuck.state.take_served_boundary(),
+                    Some(crate::abi::entry::ServedBoundary::Completed),
+                    "set={set:?} strict={strict}: no rewind, no Completed claim"
+                );
+                assert_ne!(route, CompletionRoute::Served);
+            }
         }
     }
 }
