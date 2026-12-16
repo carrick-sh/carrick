@@ -7,6 +7,7 @@ use std::sync::{Arc, LazyLock, Weak};
 
 use carrick_el1_abi::{BlockedMask, LifecycleHatches, ThreadControlSlot, ThreadLifecyclePage};
 use carrick_guest_mem::HostVa;
+use carrick_hal::retained_metadata::{AbiSlabGranuleKind, AbiSlabLayoutQuery};
 use carrick_host::host_mapping::{HostMappingKind, OwnedHostMapping};
 use parking_lot::Mutex;
 
@@ -44,6 +45,24 @@ struct AbiSlab {
     mapping: OwnedHostMapping,
     offset: usize,
     occupied: Mutex<u32>,
+    /// Lock-free per-granule ABI kind tag so soft carriers resolve exact
+    /// host-shared atomic widths inside live slabs without taking `occupied`.
+    granule_kinds: [core::sync::atomic::AtomicU8; SLAB_GRANULES],
+}
+
+impl AbiSlabLayoutQuery for AbiSlab {
+    fn granule_bytes(&self) -> usize {
+        PAGE_BYTES
+    }
+
+    fn granule_kind(&self, index: usize) -> AbiSlabGranuleKind {
+        self.granule_kinds
+            .get(index)
+            .map(|slot| {
+                AbiSlabGranuleKind::from_u8(slot.load(core::sync::atomic::Ordering::Acquire))
+            })
+            .unwrap_or(AbiSlabGranuleKind::Vacant)
+    }
 }
 
 // SAFETY: the mapping address is stable for this owner's lifetime. Its bitmap
@@ -93,6 +112,7 @@ impl AbiPagePool {
             mapping,
             offset: base.next_multiple_of(PAGE_BYTES) - base,
             occupied: Mutex::new(1),
+            granule_kinds: [const { core::sync::atomic::AtomicU8::new(0) }; SLAB_GRANULES],
         });
         slabs.push(Arc::downgrade(&slab));
         (slab, 0)
@@ -124,10 +144,18 @@ struct SharedAbiPage<T: AbiPage> {
 
 /// Closed to this module's ABI-only layouts. Host objects cannot be
 /// accidentally placed inside an EL1-published granule by a generic caller.
-trait AbiPage: Send + Sync {}
-impl AbiPage for ControlPage {}
-impl AbiPage for LifecycleBacking {}
-impl AbiPage for ActivityBacking {}
+trait AbiPage: Send + Sync {
+    const KIND: AbiSlabGranuleKind;
+}
+impl AbiPage for ControlPage {
+    const KIND: AbiSlabGranuleKind = AbiSlabGranuleKind::ControlPage;
+}
+impl AbiPage for LifecycleBacking {
+    const KIND: AbiSlabGranuleKind = AbiSlabGranuleKind::LifecyclePage;
+}
+impl AbiPage for ActivityBacking {
+    const KIND: AbiSlabGranuleKind = AbiSlabGranuleKind::ActivityPage;
+}
 
 impl<T: AbiPage> SharedAbiPage<T> {
     fn new(value: T, pool: Arc<AbiPagePool>) -> Self {
@@ -140,6 +168,7 @@ impl<T: AbiPage> SharedAbiPage<T> {
         // SAFETY: one complete aligned granule lies within the mapping. This
         // owner exclusively initializes it before publishing shared references.
         unsafe { slab.base().add(index * PAGE_BYTES).cast::<T>().write(value) };
+        slab.granule_kinds[index].store(T::KIND as u8, core::sync::atomic::Ordering::Release);
         Self {
             slab,
             index,
@@ -159,6 +188,10 @@ impl<T: AbiPage> Deref for SharedAbiPage<T> {
 
 impl<T: AbiPage> Drop for SharedAbiPage<T> {
     fn drop(&mut self) {
+        self.slab.granule_kinds[self.index].store(
+            AbiSlabGranuleKind::Vacant as u8,
+            core::sync::atomic::Ordering::Release,
+        );
         // SAFETY: exclusive final ownership; drop before publishing vacancy.
         unsafe {
             self.slab
@@ -211,6 +244,9 @@ impl ThreadLedgerActivityLease {
     }
     pub const fn backing_len(&self) -> usize {
         SLAB_BYTES
+    }
+    pub fn slab_layout_query(&self) -> Arc<dyn AbiSlabLayoutQuery> {
+        Arc::clone(&self.0.slab) as Arc<dyn AbiSlabLayoutQuery>
     }
     pub fn activity_address(&self) -> HostVa {
         HostVa::new(std::ptr::from_ref(&self.0.activity).addr())
@@ -305,6 +341,10 @@ impl ThreadLifecycleLease {
 
     pub const fn backing_len(&self) -> usize {
         SLAB_BYTES
+    }
+
+    pub fn slab_layout_query(&self) -> Arc<dyn AbiSlabLayoutQuery> {
+        Arc::clone(&self.0.slab) as Arc<dyn AbiSlabLayoutQuery>
     }
 
     pub fn page_address(&self) -> HostVa {
@@ -524,6 +564,10 @@ impl ThreadControlLease {
 
     pub const fn backing_len(&self) -> usize {
         SLAB_BYTES
+    }
+
+    pub fn slab_layout_query(&self) -> Arc<dyn AbiSlabLayoutQuery> {
+        Arc::clone(&self.allocation().page.page.slab) as Arc<dyn AbiSlabLayoutQuery>
     }
 
     pub fn slot_address(&self) -> HostVa {

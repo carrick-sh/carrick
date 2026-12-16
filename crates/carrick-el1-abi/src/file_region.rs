@@ -394,3 +394,33 @@ impl<'a> FileTables<'a> {
         Some(unsafe { NonNull::new_unchecked(self.mapped.as_ptr().add(offset)) })
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for FileRegionHeader {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [live_identity],
+                    non_atomic: [guest, physical, bytes],
+                }
+            );
+        }
+    }
+
+    pub(crate) fn describe_file_region_header_host_shared<S: HostSharedAbiSink + ?Sized>(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        FileRegionHeader::describe_host_shared_abi(base_offset, sink);
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+pub(crate) use host_shared_abi_impls::describe_file_region_header_host_shared;

@@ -8414,3 +8414,62 @@ pub(crate) fn settle_all_for_test<
 #[cfg(test)]
 #[path = "root_notification_tests.rs"]
 mod notification_tests;
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for Root {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [key, locked, epoch],
+                    non_atomic: [state],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for DeferredSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [mm, start, end, sequence, epoch, admitted],
+                }
+            );
+        }
+    }
+
+    impl<Policy: ReservationPolicy, Geometry: ReservationGeometry> HostSharedAbiLayout
+        for SharedReservations<Policy, Geometry>
+    {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        layout_hash,
+                        prepared_sequence,
+                        roots,
+                        admitted,
+                        deferred,
+                        owed_return_clock,
+                        settlement_claims,
+                        allocated,
+                        free,
+                        nodes,
+                        storage,
+                    ],
+                    non_atomic: [marker],
+                }
+            );
+        }
+    }
+}

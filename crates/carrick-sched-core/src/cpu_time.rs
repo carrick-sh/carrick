@@ -390,3 +390,62 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for RecordCpuTicks {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        incarnation,
+                        user_ticks,
+                        system_ticks,
+                        last_reported_ns,
+                        active_slot
+                    ],
+                    non_atomic: [_pad],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for SlotCpuWindow {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        seq,
+                        record,
+                        mode,
+                        incarnation,
+                        since_tick,
+                        unadmitted_user_ticks,
+                        unadmitted_system_ticks,
+                    ],
+                    non_atomic: [_pad],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ZoneCpuLedger {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [counter_hz, latest_tick, records, slots],
+                }
+            );
+        }
+    }
+}

@@ -505,3 +505,54 @@ mod layout_manifest {
         field!(ExecutionMm, thread_generation, AtomicU64, 8, 8, 8);
     }
 }
+
+#[cfg(not(target_os = "none"))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for AtomicSnapshotGeneration {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for AtomicBirthSerial {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for ExecutionIdentity {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [generation, task],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ExecutionMm {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [key, thread_generation],
+                }
+            );
+        }
+    }
+}

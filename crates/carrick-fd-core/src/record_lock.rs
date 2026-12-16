@@ -1096,3 +1096,88 @@ mod tests {
         assert!(!c.lock_owner_exists(LockOwner::table(t)));
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_sched_core::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for OfdIdentityRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    device: _,
+                    inode_low: _,
+                    inode_high: _,
+                } = v;
+            };
+            describe_field_via(
+                |v: &Self| &v.device,
+                base_offset + core::mem::offset_of!(Self, device) as u64,
+                sink,
+            );
+            describe_field_via(
+                |v: &Self| &v.inode_low,
+                base_offset + core::mem::offset_of!(Self, inode_low) as u64,
+                sink,
+            );
+            describe_field_via(
+                |v: &Self| &v.inode_high,
+                base_offset + core::mem::offset_of!(Self, inode_high) as u64,
+                sink,
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for LockTableHeader {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    count: _,
+                    _reserved: _,
+                } = v;
+            };
+            describe_field_via(
+                |v: &Self| &v.count,
+                base_offset + core::mem::offset_of!(Self, count) as u64,
+                sink,
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for LockRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self {
+                    tag: _,
+                    device: _,
+                    inode: _,
+                    owner_index: _,
+                    owner_generation: _,
+                    start: _,
+                    end: _,
+                    pid: _,
+                } = v;
+            };
+            macro_rules! field {
+                ($f:ident) => {
+                    describe_field_via(
+                        |v: &Self| &v.$f,
+                        base_offset + core::mem::offset_of!(Self, $f) as u64,
+                        sink,
+                    );
+                };
+            }
+            field!(tag);
+            field!(device);
+            field!(inode);
+            field!(owner_index);
+            field!(owner_generation);
+            field!(start);
+            field!(end);
+            field!(pid);
+        }
+    }
+}

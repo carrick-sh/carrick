@@ -1970,3 +1970,34 @@ mod loom_models {
         });
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for MemberExitCustody {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(base_offset, sink, Self { atomic: [word] });
+        }
+    }
+
+    impl HostSharedAbiLayout for MemberControlAuthority {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(base_offset, sink, Self { atomic: [custody] });
+        }
+    }
+
+    impl HostSharedAbiLayout for MemberReleaseWaiter {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [data, finish],
+                }
+            );
+        }
+    }
+}

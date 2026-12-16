@@ -7063,3 +7063,42 @@ mod layout_manifest {
         field!(BackingIdentity, inventory_revision, NonZeroU64, 24, 8, 8);
     }
 }
+
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DescriptorTxnSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        carrick_guest_arch::describe_host_shared_fields!(
+            base_offset,
+            sink,
+            Self {
+                atomic: [
+                    state,
+                    mm_key,
+                    generation,
+                    root,
+                    kind,
+                    payload,
+                    backing,
+                    tables_len,
+                    tables,
+                    receipt_digest,
+                    receipt_outcome,
+                    receipt_refusal,
+                    receipt_pages,
+                    receipt_resident_va,
+                    receipt_resident_len,
+                    receipt_tables_linked,
+                    receipt_live_stores,
+                    receipt_flush,
+                    receipt_reclaimed_len,
+                    receipt_reclaimed,
+                ],
+            }
+        );
+    }
+}

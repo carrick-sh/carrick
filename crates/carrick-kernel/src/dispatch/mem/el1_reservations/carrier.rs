@@ -120,6 +120,9 @@ unsafe impl RetainedMetadataBacking for ReservationBankBacking {
     fn mapped_len(&self) -> usize {
         self.0.len()
     }
+    fn host_shared_layout(&self) -> carrick_hal::retained_metadata::RetainedMetadataLayout {
+        carrick_hal::retained_metadata::RetainedMetadataLayout::ReservationNodes
+    }
 }
 
 /// A host bank grant: one retained mapping in this carrier's aperture.

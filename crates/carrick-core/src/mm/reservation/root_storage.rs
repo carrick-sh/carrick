@@ -1363,3 +1363,22 @@ mod tests {
         });
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Storage {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        carrick_guest_arch::describe_host_shared_fields!(
+            base_offset,
+            sink,
+            Self {
+                atomic: [publishing, count],
+                non_atomic: [banks],
+            }
+        );
+    }
+}

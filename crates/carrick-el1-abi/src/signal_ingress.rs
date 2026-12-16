@@ -762,3 +762,42 @@ mod tests {
         assert_eq!(rows, (1..=TOTAL as u64).collect::<std::vec::Vec<_>>());
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for SignalIngressSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [sequence],
+                    non_atomic: [record],
+                }
+            );
+        }
+    }
+
+    impl<const N: usize> HostSharedAbiLayout for SignalIngressQueue<N> {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        head,
+                        tail,
+                        drain_generation,
+                        backpressure,
+                        next_event_generation,
+                        slots,
+                    ],
+                }
+            );
+        }
+    }
+}

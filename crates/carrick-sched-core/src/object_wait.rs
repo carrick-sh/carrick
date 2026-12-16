@@ -8085,3 +8085,51 @@ mod host_tests {
         assert_eq!(zone.record(plain).handback(), Some(Handback::Resumed));
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
+
+    impl HostSharedAbiLayout for ObjectQueue {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        lock,
+                        head,
+                        tail,
+                        generation,
+                        epoch,
+                        completion_mode,
+                        notification_waker,
+                        publishers,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ObjectRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        queue,
+                        prev,
+                        next,
+                        expired,
+                        generation,
+                        operation,
+                        operation_generation,
+                    ],
+                }
+            );
+        }
+    }
+}

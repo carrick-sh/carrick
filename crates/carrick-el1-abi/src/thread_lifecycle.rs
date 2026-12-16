@@ -4266,3 +4266,171 @@ mod affinity_seed_tests {
         assert!(slot.affinity_authority().unbind(token));
     }
 }
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+mod host_shared_abi_impls {
+    use super::*;
+    use carrick_guest_arch::describe_host_shared_fields;
+    use carrick_guest_arch::host_shared_abi::{
+        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
+    };
+
+    impl HostSharedAbiLayout for InZoneStandardPending {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for PendingSummary {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            let _exhaustive = |v: &Self| {
+                let Self(_) = v;
+            };
+            describe_field_via(|v: &Self| &v.0, base_offset, sink);
+        }
+    }
+
+    impl HostSharedAbiLayout for PoolEntry {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        state,
+                        tid,
+                        visible_tid,
+                        thread_serial,
+                        uid_credit,
+                        caller_task,
+                        caller_serial,
+                        clone_flags,
+                        clear_child_tid,
+                        blocked,
+                        birth,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ClosingVerdictRecord {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [seq, words],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for HostBornMember {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [task, birth, thread, state],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ThreadControlSlot {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        visible_tid,
+                        fault_address,
+                        fault_code,
+                        fault_signal,
+                        blocked,
+                        forwarded_saved_mask,
+                        forwarded_mask_armed,
+                        alt_seq,
+                        alt_sp,
+                        alt_size,
+                        alt_flags,
+                        robust_len,
+                        robust_head,
+                        clear_child_tid,
+                        entry,
+                        pending,
+                        zone_seq,
+                        zone_incarnation,
+                        zone_id,
+                        host_exit_requested,
+                        retired_task,
+                        retired_birth,
+                        retired_thread,
+                        birth_task,
+                        birth_serial,
+                        birth_thread,
+                        non_interrupting,
+                        native_pending,
+                        native_pending_writer,
+                        in_zone_standard_pending,
+                        affinity,
+                        affinity_host_alias,
+                        affinity_guest_alias,
+                        release_waiter,
+                        service,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ThreadLifecyclePage {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [
+                        gate,
+                        live,
+                        pending,
+                        entries,
+                        serving,
+                        root_identity,
+                        ledger_host,
+                        ledger_guest,
+                        controls,
+                        exit_wait_mm,
+                        exit_wait_address,
+                        host_born,
+                        host_birth_mutations,
+                        terminal,
+                        closing_verdict,
+                        extension_host,
+                        extension_guest,
+                        extension_segments,
+                        exit_reservation_wait_mm,
+                        exit_reservation_wait_address,
+                    ],
+                }
+            );
+        }
+    }
+
+    impl HostSharedAbiLayout for ThreadLifecycleSegment {
+        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
+            describe_host_shared_fields!(
+                base_offset,
+                sink,
+                Self {
+                    atomic: [next_host, next_guest, entries, control_addresses, controls,],
+                }
+            );
+        }
+    }
+}
