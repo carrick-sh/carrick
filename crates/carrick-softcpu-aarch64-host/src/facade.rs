@@ -4969,11 +4969,37 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// admission and editor exclusion).
     ///
     /// External crates cannot call the crate-private bare-MM helper
-    /// `try_serve_root_cow_fault` directly:
+    /// `try_serve_root_cow_fault` or root-custody writers (`register_root_mm`,
+    /// `install_root_fork_seed`, `install_root_host_backing_retainer`,
+    /// `authenticate_exec_capability`) directly:
     /// ```compile_fail,E0624
     /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
     /// fn bypass<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
     ///     let _ = vmm.try_serve_root_cow_fault(1, 0x4000, 0x10000, true);
+    /// }
+    /// ```
+    /// ```compile_fail,E0624
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn forge_root<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
+    ///     let _ = vmm.register_root_mm(todo!(), todo!());
+    /// }
+    /// ```
+    /// ```compile_fail,E0624
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn forge_seed<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
+    ///     vmm.install_root_fork_seed(todo!(), |_| (false, None));
+    /// }
+    /// ```
+    /// ```compile_fail,E0624
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn forge_retainer<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
+    ///     vmm.install_root_host_backing_retainer(todo!());
+    /// }
+    /// ```
+    /// ```compile_fail,E0624
+    /// use carrick_softcpu_aarch64_host::SoftAarch64Vmm;
+    /// fn forge_cap<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor>(vmm: &SoftAarch64Vmm<X>) {
+    ///     let _ = vmm.authenticate_exec_capability(todo!());
     /// }
     /// ```
     pub fn serve_native_root_cow_fault(

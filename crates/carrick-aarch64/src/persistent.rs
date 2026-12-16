@@ -794,6 +794,16 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
     }
 
     /// The ring-owned exec payload slice for a `ServiceOperation::Exec` ticket.
+    ///
+    /// Borrows `&self`, so the slice cannot outlive a consuming completion:
+    /// ```compile_fail,E0505
+    /// use carrick_aarch64::persistent::RetainedNativeService;
+    /// fn escape_payload(service: RetainedNativeService<(), ()>) {
+    ///     let payload = service.exec_payload();
+    ///     let _ = service.refuse();
+    ///     let _ = payload;
+    /// }
+    /// ```
     pub fn exec_payload(&self) -> Option<&[u8]> {
         matches!(
             self.request().operation,
@@ -963,7 +973,26 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
 
     /// Seal and publish one prepared native exec successor into this ticket's
     /// pinned `ExecSuccessorManifest`, invoking `on_cancel` if the ring
-    /// cancelled the request before delivery.
+    /// cancelled the request before delivery (after `on_seal` succeeded).
+    ///
+    /// Consumes `self` linearly; external code cannot publish twice:
+    /// ```compile_fail,E0382
+    /// use core::num::NonZeroU64;
+    /// use carrick_aarch64::persistent::RetainedNativeService;
+    /// use carrick_core_abi::service::{ExecAdoptionReceipt, ExecSuccessorBacking, ExecSuccessorEntry};
+    /// use carrick_el1_abi::ReservationMm;
+    /// fn publish_twice(
+    ///     service: RetainedNativeService<(), ()>,
+    ///     receipt: ExecAdoptionReceipt,
+    ///     mm: ReservationMm,
+    ///     gen: NonZeroU64,
+    ///     backing: ExecSuccessorBacking,
+    ///     entry: ExecSuccessorEntry,
+    /// ) {
+    ///     let _ = service.publish_exec_prepared(receipt, mm, gen, backing, entry, || Ok(()), || {});
+    ///     let _ = service.publish_exec_prepared(receipt, mm, gen, backing, entry, || Ok(()), || {});
+    /// }
+    /// ```
     pub fn publish_exec_prepared(
         self,
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
@@ -1169,6 +1198,15 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
     /// BEFORE invoking `serve`: a foreign capability, unparseable record, or
     /// stale/quarantined descendant is refused without invoking `serve` or
     /// mutating source custody (#4145 P0-7).
+    ///
+    /// Consumes `self` linearly; external code cannot serve the same ticket twice:
+    /// ```compile_fail,E0382
+    /// use carrick_aarch64::persistent::RetainedNativeService;
+    /// fn serve_twice(service: RetainedNativeService<(), ()>) {
+    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), |_, _, _, _| Ok((0, None)));
+    ///     let _ = service.supply_host_file_with_sources(|_| Some(()), |_| Some(()), |_, _, _, _| Ok((0, None)));
+    /// }
+    /// ```
     pub fn supply_host_file_with_sources<Cap>(
         mut self,
         resolve_capability: impl FnOnce(carrick_core_abi::service::ExecCapabilityId) -> Option<Cap>,

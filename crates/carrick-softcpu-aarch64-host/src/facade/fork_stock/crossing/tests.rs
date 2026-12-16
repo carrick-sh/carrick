@@ -2661,3 +2661,350 @@ fn soft_op5_child_retire_editor_busy_quarantines_and_defers_pool_release_until_r
     assert_eq!(inventory.retired(), vec![CHILD_MM]);
     assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 0);
 }
+
+fn run_soft_op5_post_commit_exec_predecessor_deferral_witness(trigger_refused: bool) {
+    use carrick_el1_abi::service::{
+        ExecSuccessorBacking, ExecSuccessorEntry, ExecSuccessorManifest, ServiceBirth,
+        ServiceIdentity, ServiceOrigin,
+    };
+    use carrick_el1_abi::{
+        EntryMmKey, EntryThreadGeneration, ExecPredecessorCustody, GRANT_OP_CHILD_RECLAIM,
+        GRANT_OP_CHILD_RETIRE, GRANT_OP_EXEC_ADOPT, NativeChildRetire, NativeExecAdoption,
+        ReservationMm,
+    };
+    use carrick_guest_arch::{
+        AddressContext, ContextGeneration, FrameGpa, KernelVa, MmGeneration, RootGpa, UserVa,
+    };
+    use carrick_mem::elf::SegmentPerms;
+    use carrick_mem::memory::AddressSpace;
+    use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
+    use carrick_sched_core::{RecordId, RecordRef, SlotId, ThreadIdentity};
+    use std::num::NonZeroI32;
+
+    #[derive(Debug)]
+    struct TestExecId;
+    impl carrick_hal::fork_stock::ExecutableIdentity for TestExecId {
+        fn display_path(&self) -> String {
+            "/soft-op5-exec-predecessor-witness".into()
+        }
+    }
+
+    let inventory = Arc::new(RecordingInventory::new());
+    let mut carrier = carrier_with_inventory(inventory.clone());
+    let loan = carrier.loan();
+    let completion = carrier.completion(loan);
+    assert_eq!(
+        carrier.reserve(loan, &[frame_row(FRAME)]),
+        METADATA_GRANT_SUCCESS
+    );
+    let (word, _) = carrier.cross(ForkStockSettlement::commit_reserved(loan, completion).unwrap());
+    assert_eq!(word, METADATA_GRANT_SUCCESS);
+
+    let pred_mm = CHILD_MM;
+    let pred_root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+    let pred_ttbr0 = (u64::from(loan.asid.unwrap().raw()) << 48) | pred_root.address().raw();
+    let pred_inc = completion.child.incarnation();
+
+    // Prepare a real native exec successor replacing `pred_mm` (CHILD_MM) with `succ_mm`.
+    let succ_mm = ReservationMm::new(CHILD_MM + 1).unwrap();
+    let succ_inc = NonZeroU64::new(78).unwrap();
+    let address_space = AddressSpace::from_regions(0x40_0000, Vec::new())
+        .expect("empty AddressSpace")
+        .with_region_bytes(
+            0x40_0000,
+            SegmentPerms {
+                read: true,
+                write: false,
+                execute: true,
+            },
+            false,
+            vec![0u8; 4096],
+        )
+        .expect("code page")
+        .with_linux_initial_stack(["/soft-op5-exec-predecessor-witness"], ["TEST=1"])
+        .expect("initial stack");
+    let image = super::super::SoftNativeExecImage {
+        address_space,
+        lazy_regions: Vec::new(),
+        sources: Vec::new(),
+        executable: Arc::new(TestExecId),
+    };
+    let asids = carrier.stock.asids();
+    let prepared =
+        super::super::exec_supply::prepare_soft_exec_successor(&mut carrier.stage2, &asids, image)
+            .expect("prepare soft exec successor");
+    let succ_root = prepared.root();
+    let succ_asid = prepared.prepared_asid();
+    let succ_entry = prepared.entry();
+    let succ_sp = prepared.stack_pointer();
+
+    let pred_binding = carrier.execution().binding;
+    let identity = ServiceIdentity {
+        birth: ServiceBirth {
+            origin: ServiceOrigin::Descendant,
+            process: TaskKey {
+                id: TaskId::from_registry_allocation(
+                    NonZeroI32::new(pred_binding.task.raw() as i32).unwrap(),
+                ),
+                serial: TaskSerial::from_registry_allocation(NonZeroU64::new(1).unwrap()),
+            },
+            thread: EntryThreadGeneration::from_raw(pred_binding.thread_generation.raw()),
+            record: RecordRef {
+                id: RecordId::from_raw(1).unwrap(),
+                incarnation: 1,
+            },
+            mm: completion.child,
+        },
+        execution: pred_binding.generation,
+        sequence: NonZeroU64::new(1).unwrap(),
+    };
+    let receipt = carrier
+        .stock
+        .claim_exec_preparation(identity, succ_mm, succ_inc)
+        .expect("claim exec preparation");
+    assert!(
+        carrier
+            .stock
+            .seal_exec_preparation(receipt, prepared)
+            .is_ok(),
+        "seal exec preparation"
+    );
+
+    // Publish `pred_mm` open in zone.spaces (as live EL1 does while running
+    // the execing child) and `succ_mm` closed & bindable before op 11, then
+    // switch CPU 0's installed space from PARENT_MM to `pred_mm`.
+    let pred_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(pred_mm, pred_ttbr0, pred_ttbr0)
+        .unwrap();
+    carrier.zone().spaces.open(pred_space);
+    let succ_ttbr0 = (u64::from(succ_asid.asid().raw()) << 48) | succ_root.address().raw();
+    let succ_space = carrier
+        .zone()
+        .spaces
+        .publish_closed(succ_mm.raw(), 0, 0)
+        .unwrap();
+    assert!(carrier.zone().spaces.mark_initial_bindable(succ_space));
+    let slot0 = SlotId::new(CPU as u8);
+    assert!(carrier.zone().occupancy.replace(
+        carrick_sched_core::ExecutionSlot::zone(slot0),
+        PARENT_MM,
+        pred_mm,
+    ));
+    let task = unsafe {
+        &*carrier
+            .region
+            .add(
+                carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                    + CPU as usize * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+            )
+            .cast::<carrick_el1_abi::CurrentTask>()
+    };
+    task.mm
+        .key
+        .store(pred_mm, core::sync::atomic::Ordering::Release);
+    task.publish_root_generation(ContextGeneration::new(pred_inc));
+    let adopt_va = Carrier::record_va();
+    let manifest_va = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE + 0x200;
+    let proposed = ExecSuccessorManifest::propose(identity, succ_mm, succ_inc);
+    let sealed = proposed
+        .seal(
+            identity,
+            receipt,
+            ExecSuccessorBacking {
+                root: succ_root,
+                asid: succ_asid.asid(),
+                asid_generation: NonZeroU64::new(succ_asid.generation()).unwrap(),
+            },
+            ExecSuccessorEntry {
+                entry: UserVa::new(succ_entry),
+                stack_pointer: UserVa::new(succ_sp),
+            },
+        )
+        .expect("seal exec manifest");
+    let adopt_rec = NativeExecAdoption::new(
+        receipt,
+        KernelVa::new(manifest_va),
+        ExecPredecessorCustody::Replace,
+    )
+    .expect("aligned NativeExecAdoption");
+    // SAFETY: non-overlapping aligned slots on CPU 0 stack inside mapped EL1 region.
+    unsafe {
+        carrier.at::<NativeExecAdoption>(adopt_va).write(adopt_rec);
+        carrier
+            .at::<ExecSuccessorManifest>(manifest_va)
+            .write(sealed);
+    }
+
+    let noop_wake = |_, _| None;
+    let adopt_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_EXEC_ADOPT,
+        [adopt_va, u64::from(CPU), 0, 0],
+        pred_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        adopt_reply,
+        [METADATA_GRANT_SUCCESS, 0, 0, 0],
+        "op 11 exec adopt must commit successor and adopt predecessor"
+    );
+    assert_eq!(carrier.stock.exec_predecessor_counts(), (1, 0));
+
+    // Open `succ_space` and admit notifications; for `Refused`, unpublish
+    // `pred_mm` now so op 5 hits `ExecPredecessorRelease::Refused` (missing
+    // backing) rather than `NotNow`; for `NotNow`, keep `pred_space` published.
+    carrier.zone().spaces.open(succ_space);
+    carrier
+        .zone()
+        .space_entry(NonZeroU64::new(succ_mm.raw()).unwrap())
+        .unwrap()
+        .admit_notifications(succ_inc, &carrick_sched_core::BoundedSpin(0), &|effects| {
+            let _ = effects.defer_handbacks();
+        })
+        .unwrap();
+    let pred_space = if trigger_refused {
+        carrier.zone().spaces.free(pred_space);
+        None
+    } else {
+        Some(pred_space)
+    };
+
+    // Position CPU 0 in PendingRetirement for `succ_mm`.
+    assert!(carrier.zone().occupancy.replace(
+        carrick_sched_core::ExecutionSlot::zone(slot0),
+        pred_mm,
+        succ_mm.raw(),
+    ));
+    let mut succ_binding = pred_binding;
+    succ_binding.mm = EntryMmKey::from_raw(succ_mm.raw());
+    task.mm
+        .key
+        .store(succ_mm.raw(), core::sync::atomic::Ordering::Release);
+    task.publish_root_generation(ContextGeneration::new(succ_inc));
+    carrier.zone().publish_terminal(
+        slot0,
+        ThreadIdentity {
+            tid: succ_binding.task.raw(),
+            generation: succ_binding.generation.raw(),
+            mm: succ_mm.raw(),
+            serial: succ_binding.thread_generation.raw(),
+            ..Default::default()
+        },
+    );
+    let succ_ctx = AddressContext {
+        root: succ_root,
+        mm: MmGeneration::new(NonZeroU64::new(succ_mm.raw()).unwrap()),
+        generation: ContextGeneration::new(succ_inc),
+    };
+    let retire_va = Carrier::record_va();
+    let retire_rec = NativeChildRetire::new(succ_binding, succ_ctx).unwrap();
+    // SAFETY: CPU 0 stack inside mapped EL1 region.
+    unsafe { carrier.at::<NativeChildRetire>(retire_va).write(retire_rec) };
+
+    // For `Refused`, temporarily withdraw `state.backing` so
+    // `settle_soft_exec_predecessor_locked` returns `ExecPredecessorRelease::Refused`.
+    let saved_backing = if trigger_refused {
+        carrier.stock.lock().backing.take()
+    } else {
+        None
+    };
+
+    // Step 1: drive production op 5 (`GRANT_OP_CHILD_RETIRE`).
+    let op5_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RETIRE,
+        [retire_va, u64::from(CPU), 0, 0],
+        succ_ttbr0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        op5_reply,
+        [METADATA_GRANT_SUCCESS, 0, 0, 0],
+        "op 5 must succeed after post-commit exec predecessor deferral"
+    );
+    assert!(
+        carrier.stock.lock().owner.is_quarantined(succ_mm),
+        "op 5 must quarantine succ_mm"
+    );
+    assert!(
+        inventory.retired().is_empty(),
+        "deferred predecessor must not be retired during op 5"
+    );
+    assert_eq!(
+        carrier.stock.exec_predecessor_counts(),
+        (0, 1),
+        "deferred predecessor must move from adopted to release_permitted"
+    );
+
+    // Step 2: clear deferral condition, vacate slot0, keep succ_mm published so
+    // op 10 reclaims 0 children and can only drain the deferred predecessor.
+    if let Some(backing) = saved_backing {
+        carrier.stock.lock().backing = Some(backing);
+    }
+    if let Some(space) = pred_space {
+        carrier.zone().spaces.free(space);
+    }
+    const IDLE_TTBR: u64 = 0x2d_001f_8000;
+    carrier.zone().spaces.set_idle_ttbr(IDLE_TTBR);
+    assert!(carrier.zone().occupancy.replace(
+        carrick_sched_core::ExecutionSlot::zone(slot0),
+        succ_mm.raw(),
+        0,
+    ));
+
+    // Step 3: drive production op 10 (`GRANT_OP_CHILD_RECLAIM`) under IDLE_TTBR.
+    let op10_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [succ_mm.raw(), 0, u64::from(CPU), 0],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        op10_reply,
+        [METADATA_GRANT_SUCCESS, 1, 0, 0],
+        "op 10 reclaim must drain and retire the deferred exec predecessor once"
+    );
+    assert_eq!(inventory.retired(), vec![pred_mm]);
+    assert_eq!(carrier.stock.exec_predecessor_counts(), (0, 0));
+
+    // Step 4: second op 10 releases nothing (never retired twice).
+    let op10_again = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [succ_mm.raw(), 0, u64::from(CPU), 0],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(op10_again, [METADATA_GRANT_SUCCESS, 0, 0, 0]);
+    assert_eq!(inventory.retired(), vec![pred_mm]);
+    assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 1);
+}
+
+#[test]
+fn soft_op5_child_retire_requeues_not_now_exec_predecessor_and_drains_on_reclaim() {
+    run_soft_op5_post_commit_exec_predecessor_deferral_witness(false);
+}
+
+#[test]
+fn soft_op5_child_retire_requeues_refused_exec_predecessor_and_drains_on_reclaim() {
+    run_soft_op5_post_commit_exec_predecessor_deferral_witness(true);
+}
