@@ -340,6 +340,23 @@ impl IpcRegion<'_> {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SlotCustody<A>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
+    }
+}
+
 #[cfg(all(test, feature = "loom"))]
 mod publication_tests {
     use super::*;
@@ -393,22 +410,5 @@ mod type_stability_tests {
             ),
             core::any::type_name::<AtomicU64>()
         );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
-    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SlotCustody<A>
-{
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |v: &Self| {
-            let Self(_) = v;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
 }

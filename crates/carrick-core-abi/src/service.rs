@@ -2367,6 +2367,90 @@ fn decode_failure(raw: u64) -> Option<ServiceFailureCode> {
         .and_then(ServiceFailureCode::new)
 }
 
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceNotice {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                record: _,
+                incarnation: _,
+                execution: _,
+                sequence: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.record,
+            base_offset + ::core::mem::offset_of!(Self, record) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.incarnation,
+            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.execution,
+            base_offset + ::core::mem::offset_of!(Self, execution) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.sequence,
+            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceCell {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                sequence: _,
+                words: _,
+                result: _,
+                wait_revision: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.sequence,
+            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.words,
+            base_offset + ::core::mem::offset_of!(Self, words) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.result,
+            base_offset + ::core::mem::offset_of!(Self, result) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.wait_revision,
+            base_offset + ::core::mem::offset_of!(Self, wait_revision) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod root_fork_seed_tests {
     use super::*;
@@ -3909,89 +3993,5 @@ mod tests {
         notice.record.store(published, Ordering::Release);
         assert_eq!(notice.take(), Ok(Some(first)));
         assert!(!notice.names_record(first.record.id));
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceNotice {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                record: _,
-                incarnation: _,
-                execution: _,
-                sequence: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.record,
-            base_offset + ::core::mem::offset_of!(Self, record) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.incarnation,
-            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.execution,
-            base_offset + ::core::mem::offset_of!(Self, execution) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.sequence,
-            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
-            sink,
-        );
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceCell {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                state: _,
-                sequence: _,
-                words: _,
-                result: _,
-                wait_revision: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.state,
-            base_offset + ::core::mem::offset_of!(Self, state) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.sequence,
-            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.words,
-            base_offset + ::core::mem::offset_of!(Self, words) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.result,
-            base_offset + ::core::mem::offset_of!(Self, result) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.wait_revision,
-            base_offset + ::core::mem::offset_of!(Self, wait_revision) as u64,
-            sink,
-        );
     }
 }

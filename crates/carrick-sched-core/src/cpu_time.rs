@@ -341,56 +341,6 @@ impl ZoneCpuLedger {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    extern crate std;
-    use super::*;
-    use crate::RecordId;
-    use std::boxed::Box;
-
-    fn ledger() -> Box<ZoneCpuLedger> {
-        // SAFETY: all-zero bytes are an empty ledger; every field is atomic.
-        unsafe { Box::<ZoneCpuLedger>::new_zeroed().assume_init() }
-    }
-
-    /// An initial root the scheduler never switched in has no current
-    /// record, so it re-enters the ring after a host crossing naming none.
-    /// The crossing charges nothing and keeps the root's record bound.
-    #[test]
-    fn a_host_crossing_keeps_an_unscheduled_record_bound() {
-        let ledger = ledger();
-        let slot = SlotId::from_index(0).unwrap();
-        let record = RecordRef {
-            id: RecordId::from_raw(1).unwrap(),
-            incarnation: 7,
-        };
-        ledger.reset_record(record.id, record.incarnation);
-        ledger.enter_user(slot, None, CounterTick::new(100));
-        ledger.adopt_unadmitted(slot, record);
-        ledger.enter_ring(slot, None, CounterTick::new(200));
-        ledger.cross_to_host(slot, CounterTick::new(250));
-        ledger.enter_ring(slot, None, CounterTick::new(1_000));
-        ledger.enter_user(slot, None, CounterTick::new(1_010));
-        assert_eq!(
-            ledger.sample_record(record, Some(CounterTick::new(2_010))),
-            CpuTickPair {
-                user: 1_100,
-                system: 60
-            }
-        );
-        // A departure still unbinds: the slot then charges nobody.
-        ledger.leave_slot(slot, CounterTick::new(2_010));
-        ledger.enter_user(slot, None, CounterTick::new(2_020));
-        assert_eq!(
-            ledger.sample_record(record, Some(CounterTick::new(3_020))),
-            CpuTickPair {
-                user: 1_100,
-                system: 60
-            }
-        );
-    }
-}
-
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for RecordCpuTicks {
     fn describe_host_shared_abi<
@@ -530,6 +480,56 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCpuLedger 
             |value: &Self| &value.slots,
             base_offset + ::core::mem::offset_of!(Self, slots) as u64,
             sink,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use super::*;
+    use crate::RecordId;
+    use std::boxed::Box;
+
+    fn ledger() -> Box<ZoneCpuLedger> {
+        // SAFETY: all-zero bytes are an empty ledger; every field is atomic.
+        unsafe { Box::<ZoneCpuLedger>::new_zeroed().assume_init() }
+    }
+
+    /// An initial root the scheduler never switched in has no current
+    /// record, so it re-enters the ring after a host crossing naming none.
+    /// The crossing charges nothing and keeps the root's record bound.
+    #[test]
+    fn a_host_crossing_keeps_an_unscheduled_record_bound() {
+        let ledger = ledger();
+        let slot = SlotId::from_index(0).unwrap();
+        let record = RecordRef {
+            id: RecordId::from_raw(1).unwrap(),
+            incarnation: 7,
+        };
+        ledger.reset_record(record.id, record.incarnation);
+        ledger.enter_user(slot, None, CounterTick::new(100));
+        ledger.adopt_unadmitted(slot, record);
+        ledger.enter_ring(slot, None, CounterTick::new(200));
+        ledger.cross_to_host(slot, CounterTick::new(250));
+        ledger.enter_ring(slot, None, CounterTick::new(1_000));
+        ledger.enter_user(slot, None, CounterTick::new(1_010));
+        assert_eq!(
+            ledger.sample_record(record, Some(CounterTick::new(2_010))),
+            CpuTickPair {
+                user: 1_100,
+                system: 60
+            }
+        );
+        // A departure still unbinds: the slot then charges nobody.
+        ledger.leave_slot(slot, CounterTick::new(2_010));
+        ledger.enter_user(slot, None, CounterTick::new(2_020));
+        assert_eq!(
+            ledger.sample_record(record, Some(CounterTick::new(3_020))),
+            CpuTickPair {
+                user: 1_100,
+                system: 60
+            }
         );
     }
 }

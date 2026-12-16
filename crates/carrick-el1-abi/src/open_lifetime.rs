@@ -147,6 +147,30 @@ pub fn queue_open_release(region: usize, key: OpenReferenceKey) {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for OpenReferencePending {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { ready: _, words: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ready,
+            base_offset + ::core::mem::offset_of!(Self, ready) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.words,
+            base_offset + ::core::mem::offset_of!(Self, words) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -204,29 +228,5 @@ mod tests {
         pending.clear(1);
         assert!(!pending.is_marked(1));
         assert!(pending.take().next().is_none());
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for OpenReferencePending {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self { ready: _, words: _ } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.ready,
-            base_offset + ::core::mem::offset_of!(Self, ready) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.words,
-            base_offset + ::core::mem::offset_of!(Self, words) as u64,
-            sink,
-        );
     }
 }

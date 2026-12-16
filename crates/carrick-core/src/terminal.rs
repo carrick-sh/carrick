@@ -101,6 +101,39 @@ impl TerminalMemoryWait {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ProcessExitCustody {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                begun: _,
+                external_work: _,
+                cancellation: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.begun,
+            base_offset + ::core::mem::offset_of!(Self, begun) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.external_work,
+            base_offset + ::core::mem::offset_of!(Self, external_work) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cancellation,
+            base_offset + ::core::mem::offset_of!(Self, cancellation) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod terminal_memory_wait_tests {
     use super::*;
@@ -2868,39 +2901,6 @@ mod tests {
             custody
                 .observe_members(&page, &members, &wrong_generation, &[])
                 .is_none()
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ProcessExitCustody {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                begun: _,
-                external_work: _,
-                cancellation: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.begun,
-            base_offset + ::core::mem::offset_of!(Self, begun) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.external_work,
-            base_offset + ::core::mem::offset_of!(Self, external_work) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.cancellation,
-            base_offset + ::core::mem::offset_of!(Self, cancellation) as u64,
-            sink,
         );
     }
 }

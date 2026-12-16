@@ -732,6 +732,34 @@ impl<
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Storage {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                publishing: _,
+                count: _,
+                banks: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.publishing,
+            base_offset + ::core::mem::offset_of!(Self, publishing) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.count,
+            base_offset + ::core::mem::offset_of!(Self, count) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1377,33 +1405,5 @@ mod tests {
             assert_eq!(woken_at, seen + 1, "the holder's close woke the parker");
             assert!(!timed_out, "woken by the close, not the bound");
         });
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Storage {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                publishing: _,
-                count: _,
-                banks: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.publishing,
-            base_offset + ::core::mem::offset_of!(Self, publishing) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.count,
-            base_offset + ::core::mem::offset_of!(Self, count) as u64,
-            sink,
-        );
     }
 }

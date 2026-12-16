@@ -803,6 +803,63 @@ impl PortalTransferService<'_> {
     }
 }
 
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalTransferSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                request: _,
+                completed: _,
+                errno: _,
+                phase: _,
+                permit: _,
+                copy_len: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.request,
+            base_offset + ::core::mem::offset_of!(Self, request) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.completed,
+            base_offset + ::core::mem::offset_of!(Self, completed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.errno,
+            base_offset + ::core::mem::offset_of!(Self, errno) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.phase,
+            base_offset + ::core::mem::offset_of!(Self, phase) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.permit,
+            base_offset + ::core::mem::offset_of!(Self, permit) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.copy_len,
+            base_offset + ::core::mem::offset_of!(Self, copy_len) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1016,62 +1073,5 @@ mod layout_manifest {
         field!(PortalTransferSlot, phase, AtomicU64, 160, 8, 8);
         field!(PortalTransferSlot, permit, [AtomicU64; 2], 168, 16, 8);
         field!(PortalTransferSlot, copy_len, AtomicU64, 184, 8, 8);
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalTransferSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                state: _,
-                request: _,
-                completed: _,
-                errno: _,
-                phase: _,
-                permit: _,
-                copy_len: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.state,
-            base_offset + ::core::mem::offset_of!(Self, state) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.request,
-            base_offset + ::core::mem::offset_of!(Self, request) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.completed,
-            base_offset + ::core::mem::offset_of!(Self, completed) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.errno,
-            base_offset + ::core::mem::offset_of!(Self, errno) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.phase,
-            base_offset + ::core::mem::offset_of!(Self, phase) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.permit,
-            base_offset + ::core::mem::offset_of!(Self, permit) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.copy_len,
-            base_offset + ::core::mem::offset_of!(Self, copy_len) as u64,
-            sink,
-        );
     }
 }

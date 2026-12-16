@@ -62,6 +62,10 @@ pub struct ImportedMapping {
     pub backing: Option<HostBackingIdentity>,
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+#[path = "root_host_shared_abi.rs"]
+mod host_shared_abi;
+
 /// Test-only census of how many activations of each tree walk are live at
 /// once. A walk over an explicit work stack holds one activation however
 /// deep the tree is; a recursive walk holds one per level, which is what
@@ -8414,7 +8418,3 @@ pub(crate) fn settle_all_for_test<
 #[cfg(test)]
 #[path = "root_notification_tests.rs"]
 mod notification_tests;
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-#[path = "root_host_shared_abi.rs"]
-mod host_shared_abi;

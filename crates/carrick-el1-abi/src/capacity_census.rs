@@ -668,156 +668,6 @@ impl Default for CapacityCensus {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stage_names_follow_their_ordinals() {
-        assert_eq!(NativeForkStage::NAMES.len(), NativeForkStage::COUNT);
-        assert_eq!(
-            NativeForkStage::Custody.ordinal(),
-            NativeForkStage::COUNT - 1
-        );
-        assert_eq!(
-            NativeForkStage::NAMES[NativeForkStage::Publish.ordinal()],
-            "publish"
-        );
-        assert_eq!(
-            NativeForkStage::ParentLifecycleGate {
-                observed: crate::GateState::Closed
-            }
-            .ordinal(),
-            0
-        );
-        for (index, step) in FaultSelectionStep::ALL.into_iter().enumerate() {
-            assert_eq!(step as usize, index);
-        }
-    }
-
-    #[test]
-    fn heap_miss_buckets_split_by_factors_of_four() {
-        for (size, bucket) in [
-            (1, 0),
-            (4096, 0),
-            (4097, 1),
-            (16 << 10, 1),
-            ((16 << 10) + 1, 2),
-            (64 << 10, 2),
-            (256 << 10, 3),
-            (1 << 20, 4),
-            ((1 << 20) + 1, 5),
-            (4 << 20, 5),
-            (16 << 20, 6),
-            ((16 << 20) + 1, 7),
-            (usize::MAX, 7),
-        ] {
-            assert_eq!(heap_miss_bucket(size), bucket, "{size}");
-        }
-    }
-
-    #[test]
-    fn errno_refusals_keep_a_sample_and_contention_only_counts() {
-        let census = ForkRefusalCensus::new();
-        let rendered = core::cell::Cell::new(0);
-        let render = |text: &'static str| {
-            let rendered = &rendered;
-            move |out: &mut dyn core::fmt::Write| {
-                rendered.set(rendered.get() + 1);
-                out.write_str(text).unwrap();
-            }
-        };
-        census.record(
-            NativeForkStage::Prepare,
-            ForkRefusalOutcome::NotNow,
-            render("busy"),
-        );
-        // Contention formats nothing.
-        assert_eq!(rendered.get(), 0);
-        census.record(
-            NativeForkStage::Publish,
-            ForkRefusalOutcome::NoMemory,
-            render("Publish NoMemory"),
-        );
-        assert_eq!(
-            census.count(NativeForkStage::Prepare, ForkRefusalOutcome::NotNow),
-            1
-        );
-        assert_eq!(
-            census.count(NativeForkStage::Publish, ForkRefusalOutcome::NoMemory),
-            1
-        );
-        let mut out = [0; FORK_REFUSAL_SAMPLE_BYTES];
-        assert_eq!(census.sample(0, &mut out), Some(&b"Publish NoMemory"[..]));
-        assert_eq!(census.sample(1, &mut out), None);
-        let long = |out: &mut dyn core::fmt::Write| {
-            rendered.set(rendered.get() + 1);
-            for _ in 0..30 {
-                out.write_str("0123456789").unwrap();
-            }
-        };
-        for _ in 0..FORK_REFUSAL_SAMPLES + 2 {
-            census.record(NativeForkStage::Reserve, ForkRefusalOutcome::Again, long);
-        }
-        // Only a free row is rendered: one plus the seven left.
-        assert_eq!(rendered.get(), FORK_REFUSAL_SAMPLES);
-        let text = census.sample(1, &mut out).unwrap();
-        assert_eq!(text.len(), FORK_REFUSAL_SAMPLE_BYTES);
-        assert!(text.starts_with(b"0123456789012"));
-        let copy = ForkRefusalCensus::new();
-        copy.copy_from(&census);
-        assert_eq!(
-            copy.count(NativeForkStage::Reserve, ForkRefusalOutcome::Again),
-            10
-        );
-        assert_eq!(copy.sample(0, &mut out), Some(&b"Publish NoMemory"[..]));
-    }
-
-    #[test]
-    fn final_answers_count_typed_and_untyped_alike() {
-        let census = ForkRefusalCensus::new();
-        census.record_final(ForkRefusalOutcome::NoMemory, true);
-        census.record_final(ForkRefusalOutcome::Again, false);
-        census.record_attempt(ForkRefusalOutcome::NotNow);
-        census.record_attempt(ForkRefusalOutcome::Other);
-        let load = |row: &[AtomicU64; ForkRefusalOutcome::COUNT]| {
-            row.each_ref().map(|count| count.load(Ordering::Relaxed))
-        };
-        assert_eq!(load(&census.attempts), [1, 0, 0, 1]);
-        assert_eq!(load(&census.finals), [0, 1, 1, 0]);
-        assert_eq!(load(&census.untyped), [0, 1, 0, 0]);
-        let copy = ForkRefusalCensus::new();
-        copy.copy_from(&census);
-        assert_eq!(load(&copy.attempts), [1, 0, 0, 1]);
-        assert_eq!(load(&copy.finals), [0, 1, 1, 0]);
-        assert_eq!(load(&copy.untyped), [0, 1, 0, 0]);
-    }
-
-    #[test]
-    fn the_gauge_keeps_the_least_largest_free_block_any_miss_saw() {
-        let gauge = KernelHeapGauge::new();
-        assert_eq!(gauge.least_largest_free_at_miss(), None);
-        gauge.record_miss(4 << 20, 900 << 10, 7 << 20);
-        gauge.record_miss(64, 0, 8 << 20);
-        gauge.record_miss(2 << 20, 1 << 20, 6 << 20);
-        gauge.record_exhausted(2 << 20);
-        assert_eq!(gauge.least_largest_free_at_miss(), Some(0));
-        assert_eq!(
-            gauge.last_miss_largest_free.load(Ordering::Relaxed),
-            1 << 20
-        );
-        assert_eq!(gauge.last_miss_live_bytes.load(Ordering::Relaxed), 6 << 20);
-        assert_eq!(gauge.misses[5].load(Ordering::Relaxed), 2);
-        assert_eq!(gauge.misses[0].load(Ordering::Relaxed), 1);
-        assert_eq!(gauge.exhausted[5].load(Ordering::Relaxed), 1);
-        assert_eq!(gauge.exhausted[0].load(Ordering::Relaxed), 0);
-        let copy = KernelHeapGauge::new();
-        copy.copy_from(&gauge);
-        assert_eq!(copy.last_miss_live_bytes.load(Ordering::Relaxed), 6 << 20);
-        assert_eq!(copy.exhausted[5].load(Ordering::Relaxed), 1);
-    }
-}
-
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ForkRefusalCensus {
     fn describe_host_shared_abi<
@@ -992,5 +842,155 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CapacityCensus
             base_offset + ::core::mem::offset_of!(Self, kernel_heap) as u64,
             sink,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_names_follow_their_ordinals() {
+        assert_eq!(NativeForkStage::NAMES.len(), NativeForkStage::COUNT);
+        assert_eq!(
+            NativeForkStage::Custody.ordinal(),
+            NativeForkStage::COUNT - 1
+        );
+        assert_eq!(
+            NativeForkStage::NAMES[NativeForkStage::Publish.ordinal()],
+            "publish"
+        );
+        assert_eq!(
+            NativeForkStage::ParentLifecycleGate {
+                observed: crate::GateState::Closed
+            }
+            .ordinal(),
+            0
+        );
+        for (index, step) in FaultSelectionStep::ALL.into_iter().enumerate() {
+            assert_eq!(step as usize, index);
+        }
+    }
+
+    #[test]
+    fn heap_miss_buckets_split_by_factors_of_four() {
+        for (size, bucket) in [
+            (1, 0),
+            (4096, 0),
+            (4097, 1),
+            (16 << 10, 1),
+            ((16 << 10) + 1, 2),
+            (64 << 10, 2),
+            (256 << 10, 3),
+            (1 << 20, 4),
+            ((1 << 20) + 1, 5),
+            (4 << 20, 5),
+            (16 << 20, 6),
+            ((16 << 20) + 1, 7),
+            (usize::MAX, 7),
+        ] {
+            assert_eq!(heap_miss_bucket(size), bucket, "{size}");
+        }
+    }
+
+    #[test]
+    fn errno_refusals_keep_a_sample_and_contention_only_counts() {
+        let census = ForkRefusalCensus::new();
+        let rendered = core::cell::Cell::new(0);
+        let render = |text: &'static str| {
+            let rendered = &rendered;
+            move |out: &mut dyn core::fmt::Write| {
+                rendered.set(rendered.get() + 1);
+                out.write_str(text).unwrap();
+            }
+        };
+        census.record(
+            NativeForkStage::Prepare,
+            ForkRefusalOutcome::NotNow,
+            render("busy"),
+        );
+        // Contention formats nothing.
+        assert_eq!(rendered.get(), 0);
+        census.record(
+            NativeForkStage::Publish,
+            ForkRefusalOutcome::NoMemory,
+            render("Publish NoMemory"),
+        );
+        assert_eq!(
+            census.count(NativeForkStage::Prepare, ForkRefusalOutcome::NotNow),
+            1
+        );
+        assert_eq!(
+            census.count(NativeForkStage::Publish, ForkRefusalOutcome::NoMemory),
+            1
+        );
+        let mut out = [0; FORK_REFUSAL_SAMPLE_BYTES];
+        assert_eq!(census.sample(0, &mut out), Some(&b"Publish NoMemory"[..]));
+        assert_eq!(census.sample(1, &mut out), None);
+        let long = |out: &mut dyn core::fmt::Write| {
+            rendered.set(rendered.get() + 1);
+            for _ in 0..30 {
+                out.write_str("0123456789").unwrap();
+            }
+        };
+        for _ in 0..FORK_REFUSAL_SAMPLES + 2 {
+            census.record(NativeForkStage::Reserve, ForkRefusalOutcome::Again, long);
+        }
+        // Only a free row is rendered: one plus the seven left.
+        assert_eq!(rendered.get(), FORK_REFUSAL_SAMPLES);
+        let text = census.sample(1, &mut out).unwrap();
+        assert_eq!(text.len(), FORK_REFUSAL_SAMPLE_BYTES);
+        assert!(text.starts_with(b"0123456789012"));
+        let copy = ForkRefusalCensus::new();
+        copy.copy_from(&census);
+        assert_eq!(
+            copy.count(NativeForkStage::Reserve, ForkRefusalOutcome::Again),
+            10
+        );
+        assert_eq!(copy.sample(0, &mut out), Some(&b"Publish NoMemory"[..]));
+    }
+
+    #[test]
+    fn final_answers_count_typed_and_untyped_alike() {
+        let census = ForkRefusalCensus::new();
+        census.record_final(ForkRefusalOutcome::NoMemory, true);
+        census.record_final(ForkRefusalOutcome::Again, false);
+        census.record_attempt(ForkRefusalOutcome::NotNow);
+        census.record_attempt(ForkRefusalOutcome::Other);
+        let load = |row: &[AtomicU64; ForkRefusalOutcome::COUNT]| {
+            row.each_ref().map(|count| count.load(Ordering::Relaxed))
+        };
+        assert_eq!(load(&census.attempts), [1, 0, 0, 1]);
+        assert_eq!(load(&census.finals), [0, 1, 1, 0]);
+        assert_eq!(load(&census.untyped), [0, 1, 0, 0]);
+        let copy = ForkRefusalCensus::new();
+        copy.copy_from(&census);
+        assert_eq!(load(&copy.attempts), [1, 0, 0, 1]);
+        assert_eq!(load(&copy.finals), [0, 1, 1, 0]);
+        assert_eq!(load(&copy.untyped), [0, 1, 0, 0]);
+    }
+
+    #[test]
+    fn the_gauge_keeps_the_least_largest_free_block_any_miss_saw() {
+        let gauge = KernelHeapGauge::new();
+        assert_eq!(gauge.least_largest_free_at_miss(), None);
+        gauge.record_miss(4 << 20, 900 << 10, 7 << 20);
+        gauge.record_miss(64, 0, 8 << 20);
+        gauge.record_miss(2 << 20, 1 << 20, 6 << 20);
+        gauge.record_exhausted(2 << 20);
+        assert_eq!(gauge.least_largest_free_at_miss(), Some(0));
+        assert_eq!(
+            gauge.last_miss_largest_free.load(Ordering::Relaxed),
+            1 << 20
+        );
+        assert_eq!(gauge.last_miss_live_bytes.load(Ordering::Relaxed), 6 << 20);
+        assert_eq!(gauge.misses[5].load(Ordering::Relaxed), 2);
+        assert_eq!(gauge.misses[0].load(Ordering::Relaxed), 1);
+        assert_eq!(gauge.exhausted[5].load(Ordering::Relaxed), 1);
+        assert_eq!(gauge.exhausted[0].load(Ordering::Relaxed), 0);
+        let copy = KernelHeapGauge::new();
+        copy.copy_from(&gauge);
+        assert_eq!(copy.last_miss_live_bytes.load(Ordering::Relaxed), 6 << 20);
+        assert_eq!(copy.exhausted[5].load(Ordering::Relaxed), 1);
     }
 }

@@ -354,6 +354,39 @@ pub fn switch_in_root(
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Occupancy {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                running: _,
+                occupied: _,
+                host_allocated: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.running,
+            base_offset + ::core::mem::offset_of!(Self, running) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.occupied,
+            base_offset + ::core::mem::offset_of!(Self, occupied) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_allocated,
+            base_offset + ::core::mem::offset_of!(Self, host_allocated) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 #[cfg(not(feature = "loom"))]
 mod tests {
@@ -594,38 +627,5 @@ mod tests {
         }
         assert!(entries.load(Ordering::Relaxed) > 0);
         assert_eq!(violations.load(Ordering::Relaxed), 0);
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Occupancy {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                running: _,
-                occupied: _,
-                host_allocated: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.running,
-            base_offset + ::core::mem::offset_of!(Self, running) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.occupied,
-            base_offset + ::core::mem::offset_of!(Self, occupied) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.host_allocated,
-            base_offset + ::core::mem::offset_of!(Self, host_allocated) as u64,
-            sink,
-        );
     }
 }
