@@ -647,16 +647,97 @@ fn seat_outcomes_go_to_the_seat_never_a_park() {
 }
 
 /// Shared lowering for `DispatchOutcome::MapHostAlias`: `HostAliasForward::split_outcome`
-/// and `serve_neutral` -> `SeatForward::HostAlias` preserve all 9 fields across
-/// private RW and shared RO mappings, and pass non-alias outcomes back unchanged.
+/// and `serve_neutral` -> `SeatForward::HostAlias` preserve all 9 fields
+/// (`transaction`, `va`, `ipa`, `len`, `success_retval`, `payload`, `backing`,
+/// `prot`, `prot_none`) across discriminating production outcomes:
+/// 1. private file-backed high-VA `mmap` (non-empty `payload`, RW, `prot_none == false`,
+///    owned `transaction` commits VMA),
+/// 2. shared file-backed `PROT_NONE` `mmap` (`HostAliasBacking::File` shared, `prot == 0`,
+///    `prot_none == true`, routed through `settle_dispatched -> serve_neutral -> SeatForward::HostAlias`),
+/// 3. lazy-alias `mprotect` (`success_retval == 0 != va`, `prot == PROT_READ | PROT_EXEC`,
+///    routed through `settle_dispatched -> serve_neutral -> SeatForward::HostAlias`).
+///
+/// Non-alias outcomes pass back unchanged.
 #[test]
 fn host_alias_forward_lowers_map_host_alias_through_seat_forward_and_preserves_other_outcomes() {
-    let (_kernel, context) = bootstrap(15_820);
-    let mut dispatcher = SyscallDispatcher::new();
-    let reporter = CompatReporter::default();
-    let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x1000, vec![0u8; 0x1000]);
+    use carrick_guest_mem::GuestMemory;
 
-    // 1. Private RW high-VA mmap -> HostAliasForward::split_outcome directly.
+    let mut dispatcher = SyscallDispatcher::new();
+    let context = dispatcher
+        .capture_one_task_context()
+        .expect("capture task context");
+    let reporter = CompatReporter::default();
+    let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x1000, vec![0u8; 0x2000]);
+
+    // Seed a real memfd with distinctive bytes so file-backed mmaps produce
+    // both a non-empty private payload and a shared PROT_NONE HostAliasBacking::File.
+    let name_addr = 0x1000u64;
+    memory
+        .write_bytes(name_addr, b"alias-witness\0")
+        .expect("seed memfd name");
+    let DispatchOutcome::Returned { value: memfd_raw } = dispatcher
+        .dispatch(
+            &context,
+            SyscallRequest::new(
+                carrick_abi::syscall::nr::MEMFD_CREATE.raw(),
+                carrick_kernel::compat::SyscallArgs::new([name_addr, 0, 0, 0, 0, 0]),
+            ),
+            &mut memory,
+            &reporter,
+        )
+        .expect("memfd_create dispatches")
+    else {
+        panic!("memfd_create must return an fd");
+    };
+    assert!(memfd_raw >= 0, "memfd_create failed: {memfd_raw}");
+    let memfd = memfd_raw as u64;
+
+    let marker = b"carrick-host-alias-payload-marker!\xde\xad\xbe\xef\xca\xfe\xba\xbe";
+    let write_addr = 0x1100u64;
+    memory
+        .write_bytes(write_addr, marker)
+        .expect("seed marker bytes");
+    assert_eq!(
+        dispatcher
+            .dispatch(
+                &context,
+                SyscallRequest::new(
+                    carrick_abi::syscall::nr::WRITE.raw(),
+                    carrick_kernel::compat::SyscallArgs::new([
+                        memfd,
+                        write_addr,
+                        marker.len() as u64,
+                        0,
+                        0,
+                        0,
+                    ]),
+                ),
+                &mut memory,
+                &reporter,
+            )
+            .expect("write marker to memfd"),
+        DispatchOutcome::Returned {
+            value: marker.len() as i64
+        }
+    );
+    assert_eq!(
+        dispatcher
+            .dispatch(
+                &context,
+                SyscallRequest::new(
+                    carrick_abi::syscall::nr::FTRUNCATE.raw(),
+                    carrick_kernel::compat::SyscallArgs::new([memfd, 0x8000, 0, 0, 0, 0]),
+                ),
+                &mut memory,
+                &reporter,
+            )
+            .expect("ftruncate memfd to 32 KiB"),
+        DispatchOutcome::Returned { value: 0 }
+    );
+
+    // 1. Private file-backed high-VA mmap -> HostAliasForward::split_outcome directly.
+    //    Discriminates va, ipa, len, success_retval, non-empty payload, private backing,
+    //    prot, prot_none == false, and owned transaction commit.
     let private_va: u64 = 0x0000_0100_0000_0000;
     let private_prot = carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE;
     let private_outcome = dispatcher
@@ -668,21 +749,21 @@ fn host_alias_forward_lowers_map_host_alias_through_seat_forward_and_preserves_o
                     private_va,
                     0x4000,
                     private_prot,
-                    carrick_abi::LINUX_MAP_PRIVATE
-                        | carrick_abi::LINUX_MAP_ANONYMOUS
-                        | carrick_abi::LINUX_MAP_FIXED,
-                    u64::MAX,
+                    carrick_abi::LINUX_MAP_PRIVATE | carrick_abi::LINUX_MAP_FIXED,
+                    memfd,
                     0,
                 ]),
             ),
             &mut memory,
             &reporter,
         )
-        .expect("private high-VA mmap produces MapHostAlias");
+        .expect("private file-backed high-VA mmap produces MapHostAlias");
     let expected_private_ipa = match &private_outcome {
         DispatchOutcome::MapHostAlias { ipa, .. } => *ipa,
-        other => panic!("expected MapHostAlias from private high-VA mmap, got {other:?}"),
+        other => panic!("expected MapHostAlias from private file-backed mmap, got {other:?}"),
     };
+    assert_ne!(expected_private_ipa.raw(), 0);
+    assert_ne!(expected_private_ipa.raw(), private_va);
     let HostAliasSplit::HostAlias(alias) = HostAliasForward::split_outcome(private_outcome) else {
         panic!("MapHostAlias must lower into HostAliasSplit::HostAlias");
     };
@@ -690,39 +771,87 @@ fn host_alias_forward_lowers_map_host_alias_through_seat_forward_and_preserves_o
     assert_eq!(alias.ipa, expected_private_ipa);
     assert_eq!(alias.len, 0x4000);
     assert_eq!(alias.success_retval, private_va as i64);
-    assert!(alias.payload.is_empty());
+    assert_eq!(alias.payload.len(), 0x4000);
+    assert_eq!(
+        &alias.payload[..marker.len()],
+        marker,
+        "non-empty file payload must survive HostAliasForward lowering verbatim"
+    );
+    assert!(
+        matches!(
+            alias.backing,
+            carrick_kernel::dispatch::HostAliasBacking::Anonymous {
+                sharing: carrick_kernel::dispatch::HostAliasSharing::Private
+            }
+        ),
+        "expected private anonymous backing for snapshot file mmap"
+    );
     assert!(!alias.backing.is_shared());
     assert_eq!(alias.prot, private_prot);
     assert!(!alias.prot_none);
-    drop(alias);
+    // Owned transaction must be live and commit the exact VMA into dispatcher.
+    assert_eq!(
+        alias
+            .transaction
+            .with_claim_for_test(|install| dispatcher.commit_host_alias_install(install)),
+        Some(Ok(())),
+        "owned HostAliasTransaction must claim and commit after HostAliasForward lowering"
+    );
+    assert_eq!(
+        dispatcher
+            .dispatch(
+                &context,
+                SyscallRequest::new(
+                    carrick_abi::syscall::nr::MMAP.raw(),
+                    carrick_kernel::compat::SyscallArgs::new([
+                        private_va,
+                        0x4000,
+                        carrick_abi::LINUX_PROT_READ,
+                        carrick_abi::LINUX_MAP_PRIVATE
+                            | carrick_abi::LINUX_MAP_ANONYMOUS
+                            | carrick_abi::LINUX_MAP_FIXED_NOREPLACE,
+                        u64::MAX,
+                        0,
+                    ]),
+                ),
+                &mut memory,
+                &reporter,
+            )
+            .expect("MAP_FIXED_NOREPLACE probe after commit"),
+        DispatchOutcome::Errno {
+            errno: carrick_abi::LINUX_EEXIST
+        },
+        "committed HostAliasTransaction must publish the VMA at private_va"
+    );
 
-    // 2. Shared high-VA mmap -> settle_dispatched -> serve_neutral -> SeatForward::HostAlias.
-    let shared_va: u64 = 0x0000_0100_0002_0000;
-    let shared_prot = carrick_abi::LINUX_PROT_READ;
+    // 2. Shared file-backed PROT_NONE mmap -> settle_dispatched -> serve_neutral -> SeatForward::HostAlias.
+    //    Discriminates prot_none == true, prot == 0, shared HostAliasBacking::File, and transaction commit.
     let shared_outcome = dispatcher
         .dispatch(
             &context,
             SyscallRequest::new(
                 carrick_abi::syscall::nr::MMAP.raw(),
                 carrick_kernel::compat::SyscallArgs::new([
-                    shared_va,
+                    0,
                     0x8000,
-                    shared_prot,
-                    carrick_abi::LINUX_MAP_SHARED
-                        | carrick_abi::LINUX_MAP_ANONYMOUS
-                        | carrick_abi::LINUX_MAP_FIXED,
-                    u64::MAX,
+                    carrick_abi::LinuxProtFlags::empty().bits(),
+                    carrick_abi::LINUX_MAP_SHARED,
+                    memfd,
                     0,
                 ]),
             ),
             &mut memory,
             &reporter,
         )
-        .expect("shared high-VA mmap produces MapHostAlias");
-    let expected_shared_ipa = match &shared_outcome {
-        DispatchOutcome::MapHostAlias { ipa, .. } => *ipa,
-        other => panic!("expected MapHostAlias from shared high-VA mmap, got {other:?}"),
+        .expect("shared file-backed PROT_NONE mmap produces MapHostAlias");
+    let (expected_shared_va, expected_shared_ipa) = match &shared_outcome {
+        DispatchOutcome::MapHostAlias { va, ipa, .. } => (*va, *ipa),
+        other => {
+            panic!("expected MapHostAlias from shared file-backed PROT_NONE mmap, got {other:?}")
+        }
     };
+    assert_ne!(expected_shared_va.raw(), 0);
+    assert_ne!(expected_shared_ipa.raw(), expected_shared_va.raw());
     let Ok(ForwardDecision::Seat(forward)) = settle(
         shared_outcome,
         HostContextCrossing::Owner { may_park: true },
@@ -735,17 +864,119 @@ fn host_alias_forward_lowers_map_host_alias_through_seat_forward_and_preserves_o
     let SeatForward::HostAlias(shared_alias) = forward else {
         panic!("expected SeatForward::HostAlias");
     };
-    assert_eq!(shared_alias.va.raw(), shared_va);
+    assert_eq!(shared_alias.va, expected_shared_va);
     assert_eq!(shared_alias.ipa, expected_shared_ipa);
     assert_eq!(shared_alias.len, 0x8000);
-    assert_eq!(shared_alias.success_retval, shared_va as i64);
+    assert_eq!(shared_alias.success_retval, expected_shared_va.raw() as i64);
     assert!(shared_alias.payload.is_empty());
+    assert!(
+        matches!(
+            shared_alias.backing,
+            carrick_kernel::dispatch::HostAliasBacking::File {
+                offset: 0,
+                host_prot: 0,
+                sharing: carrick_kernel::dispatch::HostAliasSharing::Shared,
+                ..
+            }
+        ),
+        "expected shared File backing with host_prot=0 for PROT_NONE shared file mmap"
+    );
     assert!(shared_alias.backing.is_shared());
-    assert_eq!(shared_alias.prot, shared_prot);
-    assert!(!shared_alias.prot_none);
-    drop(shared_alias);
+    assert_eq!(
+        shared_alias.prot,
+        carrick_abi::LinuxProtFlags::empty().bits()
+    );
+    assert!(
+        shared_alias.prot_none,
+        "PROT_NONE mapping must preserve prot_none == true through SeatForward::HostAlias"
+    );
+    assert_eq!(
+        shared_alias
+            .transaction
+            .with_claim_for_test(|install| dispatcher.commit_host_alias_install(install)),
+        Some(Ok(())),
+        "shared PROT_NONE HostAliasTransaction must claim and commit"
+    );
 
-    // 3. Non-alias outcomes are returned untouched by HostAliasForward::split_outcome.
+    // 3. Lazy-alias mprotect -> settle_dispatched -> serve_neutral -> SeatForward::HostAlias.
+    //    Discriminates success_retval == 0 != va, prot == PROT_READ | PROT_EXEC, and transaction commit.
+    let lazy_va: u64 = 0x0000_0100_0004_0000;
+    assert_eq!(
+        dispatcher
+            .dispatch(
+                &context,
+                SyscallRequest::new(
+                    carrick_abi::syscall::nr::MMAP.raw(),
+                    carrick_kernel::compat::SyscallArgs::new([
+                        lazy_va,
+                        0x4000,
+                        carrick_abi::LinuxProtFlags::empty().bits(),
+                        carrick_abi::LINUX_MAP_PRIVATE
+                            | carrick_abi::LINUX_MAP_ANONYMOUS
+                            | carrick_abi::LINUX_MAP_FIXED,
+                        u64::MAX,
+                        0,
+                    ]),
+                ),
+                &mut memory,
+                &reporter,
+            )
+            .expect("anonymous PROT_NONE high-VA mmap creates lazy alias reservation"),
+        DispatchOutcome::Returned {
+            value: lazy_va as i64
+        }
+    );
+    let mprotect_prot = carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_EXEC;
+    let mprotect_outcome = dispatcher
+        .dispatch(
+            &context,
+            SyscallRequest::new(
+                carrick_abi::syscall::nr::MPROTECT.raw(),
+                carrick_kernel::compat::SyscallArgs::new([lazy_va, 0x4000, mprotect_prot, 0, 0, 0]),
+            ),
+            &mut memory,
+            &reporter,
+        )
+        .expect("mprotect on lazy high-VA reservation produces MapHostAlias");
+    let expected_mprotect_ipa = match &mprotect_outcome {
+        DispatchOutcome::MapHostAlias { ipa, .. } => *ipa,
+        other => panic!("expected MapHostAlias from lazy-alias mprotect, got {other:?}"),
+    };
+    let Ok(ForwardDecision::Seat(mprotect_forward)) = settle(
+        mprotect_outcome,
+        HostContextCrossing::Owner { may_park: true },
+        carrick_abi::syscall::nr::MPROTECT.raw(),
+        syscall_request(),
+    ) else {
+        panic!("mprotect MapHostAlias must settle as SeatForward::HostAlias");
+    };
+    let SeatForward::HostAlias(mprotect_alias) = mprotect_forward else {
+        panic!("expected SeatForward::HostAlias for mprotect");
+    };
+    assert_eq!(mprotect_alias.va.raw(), lazy_va);
+    assert_eq!(mprotect_alias.ipa, expected_mprotect_ipa);
+    assert_eq!(mprotect_alias.len, 0x4000);
+    assert_eq!(
+        mprotect_alias.success_retval, 0,
+        "mprotect MapHostAlias must preserve success_retval == 0 (distinct from va)"
+    );
+    assert_ne!(
+        mprotect_alias.success_retval,
+        mprotect_alias.va.raw() as i64
+    );
+    assert!(mprotect_alias.payload.is_empty());
+    assert!(!mprotect_alias.backing.is_shared());
+    assert_eq!(mprotect_alias.prot, mprotect_prot);
+    assert!(!mprotect_alias.prot_none);
+    assert_eq!(
+        mprotect_alias
+            .transaction
+            .with_claim_for_test(|install| dispatcher.commit_host_alias_install(install)),
+        Some(Ok(())),
+        "mprotect HostAliasTransaction must claim and commit"
+    );
+
+    // 4. Non-alias outcomes are returned untouched by HostAliasForward::split_outcome.
     for other in [
         DispatchOutcome::Returned {
             value: -0x7fff_0000_0000_0009_i64,

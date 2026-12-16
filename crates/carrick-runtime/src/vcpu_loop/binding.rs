@@ -11995,36 +11995,36 @@ mod tests {
             helper_sig.contains("_registry: &crate::fork_quiesce::FrameRegistryGuard<'_>"),
             "apply_hvpatch_alias_frame_inventory must require a live FrameRegistryGuard reference"
         );
-        let arm = source
+        let helper = source
             .split("fn install_hvpatch_host_alias(")
             .nth(1)
             .expect("the alias-install helper exists");
-        let arm = arm
+        let helper = helper
             .split("\n    pub(super) fn complete_returned(")
             .next()
             .expect("the alias-install helper ends before complete_returned");
         assert!(
-            !arm.contains("acquire_topology_lock("),
+            !helper.contains("acquire_topology_lock("),
             "install_hvpatch_host_alias must not acquire the carrier topology lock"
         );
-        let acquire = arm
+        let acquire = helper
             .find("FrameRegistryGuard::acquire(")
-            .expect("the arm acquires the leaf FrameRegistryGuard");
+            .expect("the helper acquires the leaf FrameRegistryGuard");
         // Anchor after the backend commit is taken: the failed-install
         // rollback above it drops the lock too, and must not satisfy this.
-        let tail = arm
+        let tail = helper
             .split("engine.take_alias_inventory()")
             .nth(1)
-            .expect("the arm takes the backend alias commit");
+            .expect("the helper takes the backend alias commit");
         let publish = tail
             .find("apply_hvpatch_alias_frame_inventory(kernel_context, commit, &registry)")
-            .expect("the arm publishes the alias inventory under &registry");
+            .expect("the helper publishes the alias inventory under &registry");
         let release = tail
             .find("drop(registry);")
-            .expect("the arm releases the registry guard after the commit is taken");
-        let take_offset = arm
+            .expect("the helper releases the registry guard after the commit is taken");
+        let take_offset = helper
             .find("engine.take_alias_inventory()")
-            .expect("the arm takes the backend alias commit");
+            .expect("the helper takes the backend alias commit");
         assert!(
             acquire < take_offset + publish,
             "FrameRegistryGuard::acquire must precede alias inventory publication"
@@ -12037,24 +12037,25 @@ mod tests {
 
     /// On the guest-owned lane the backend applies the alias inventory
     /// itself, before its EL1 `MapAlias` names the applied revision, so the
-    /// install arm must accept an absent commit there — and only there — and
+    /// install helper must accept an absent commit there — and only there — and
     /// must refuse a guest-lane commit the backend left unapplied.
     #[test]
     fn alias_install_accepts_a_backend_applied_commit_only_on_the_guest_lane() {
         let source = include_str!("mod.rs");
-        let arm = source
+        let helper = source
             .split("fn install_hvpatch_host_alias(")
             .nth(1)
-            .and_then(|arm| arm.split("\n    pub(super) fn complete_returned(").next())
+            .and_then(|body| body.split("\n    pub(super) fn complete_returned(").next())
             .expect("the alias-install helper");
-        let lane = arm
-            .find("let guest_lane =")
-            .expect("the arm reads the MM's descriptor lane");
-        let install = arm
+        let normalized = helper.split_whitespace().collect::<Vec<_>>().join(" ");
+        let lane = normalized
+            .find("let guest_lane = engine.live_descriptor_owner()")
+            .expect("the helper reads the MM's descriptor lane");
+        let install = normalized
             .find(".map_host_alias(va, ipa, len, &payload, backing)")
-            .expect("the arm installs the alias");
+            .expect("the helper installs the alias");
         assert!(lane < install, "the lane is fixed before the backend runs");
-        let take = arm
+        let take = helper
             .split("match (engine.take_alias_inventory(), guest_lane)")
             .nth(1)
             .expect("commit handling is keyed by the lane");

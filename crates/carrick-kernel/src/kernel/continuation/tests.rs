@@ -10179,14 +10179,181 @@ fn fault_owner_resume_after_exec_cancels_once_without_syscall_completion() {
 
 #[test]
 fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_variants() {
+    use std::collections::BTreeSet;
+    use std::sync::mpsc;
+
+    /// Compile-time exhaustive discriminant of every [`DispatchOutcome`] variant
+    /// (17 blocking + 26 non-blocking = 43 total). Adding a new variant to
+    /// `DispatchOutcome` fails to compile in `outcome_variant` until covered here.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum DispatchOutcomeVariant {
+        // 17 blocking variants:
+        FutexWait,
+        FutexWaitv,
+        SharedFutexWait,
+        SharedFutexWaitv,
+        WaitOnSharedWord,
+        WaitOnFds,
+        BlockingWrite,
+        BlockingOpen,
+        BlockingTimerFdRead,
+        BlockingSemop,
+        BlockingMqueue,
+        BlockingFdWait,
+        BlockingRecordLock,
+        WaitOnHvpatchChild,
+        WaitOnPtraceStopSettle,
+        WaitOnSignals,
+        WaitOnSleep,
+        // 26 non-blocking variants:
+        OutputSuspended,
+        PipeReadSuspended,
+        WriteCopyInSuspended,
+        SleepCopyInSuspended,
+        IpcLockContended,
+        Returned,
+        SchedulerYield,
+        Errno,
+        OwnerCancelled,
+        OwnerMemoryWait,
+        OwnerMemorySupply,
+        OwnerPhysicalWait,
+        Exit,
+        SignalDeath,
+        Fork,
+        Execve,
+        SetMemoryModel,
+        MapHostAlias,
+        SigReturn,
+        CloneThread,
+        ThreadExit,
+        SignalThread,
+        SharedFutexWake,
+        SharedFutexRequeue,
+        ZoneFutexWait,
+        ZoneFutexWoken,
+    }
+
+    const ALL_BLOCKING_VARIANTS: [DispatchOutcomeVariant; 17] = [
+        DispatchOutcomeVariant::FutexWait,
+        DispatchOutcomeVariant::FutexWaitv,
+        DispatchOutcomeVariant::SharedFutexWait,
+        DispatchOutcomeVariant::SharedFutexWaitv,
+        DispatchOutcomeVariant::WaitOnSharedWord,
+        DispatchOutcomeVariant::WaitOnFds,
+        DispatchOutcomeVariant::BlockingWrite,
+        DispatchOutcomeVariant::BlockingOpen,
+        DispatchOutcomeVariant::BlockingTimerFdRead,
+        DispatchOutcomeVariant::BlockingSemop,
+        DispatchOutcomeVariant::BlockingMqueue,
+        DispatchOutcomeVariant::BlockingFdWait,
+        DispatchOutcomeVariant::BlockingRecordLock,
+        DispatchOutcomeVariant::WaitOnHvpatchChild,
+        DispatchOutcomeVariant::WaitOnPtraceStopSettle,
+        DispatchOutcomeVariant::WaitOnSignals,
+        DispatchOutcomeVariant::WaitOnSleep,
+    ];
+
+    const ALL_NON_BLOCKING_VARIANTS: [DispatchOutcomeVariant; 26] = [
+        DispatchOutcomeVariant::OutputSuspended,
+        DispatchOutcomeVariant::PipeReadSuspended,
+        DispatchOutcomeVariant::WriteCopyInSuspended,
+        DispatchOutcomeVariant::SleepCopyInSuspended,
+        DispatchOutcomeVariant::IpcLockContended,
+        DispatchOutcomeVariant::Returned,
+        DispatchOutcomeVariant::SchedulerYield,
+        DispatchOutcomeVariant::Errno,
+        DispatchOutcomeVariant::OwnerCancelled,
+        DispatchOutcomeVariant::OwnerMemoryWait,
+        DispatchOutcomeVariant::OwnerMemorySupply,
+        DispatchOutcomeVariant::OwnerPhysicalWait,
+        DispatchOutcomeVariant::Exit,
+        DispatchOutcomeVariant::SignalDeath,
+        DispatchOutcomeVariant::Fork,
+        DispatchOutcomeVariant::Execve,
+        DispatchOutcomeVariant::SetMemoryModel,
+        DispatchOutcomeVariant::MapHostAlias,
+        DispatchOutcomeVariant::SigReturn,
+        DispatchOutcomeVariant::CloneThread,
+        DispatchOutcomeVariant::ThreadExit,
+        DispatchOutcomeVariant::SignalThread,
+        DispatchOutcomeVariant::SharedFutexWake,
+        DispatchOutcomeVariant::SharedFutexRequeue,
+        DispatchOutcomeVariant::ZoneFutexWait,
+        DispatchOutcomeVariant::ZoneFutexWoken,
+    ];
+
+    // Exhaustive match over DispatchOutcome (no wildcard): guarantees every
+    // enum variant maps to a unique discriminant checked below.
+    fn outcome_variant(outcome: &DispatchOutcome) -> DispatchOutcomeVariant {
+        match outcome {
+            DispatchOutcome::FutexWait { .. } => DispatchOutcomeVariant::FutexWait,
+            DispatchOutcome::FutexWaitv { .. } => DispatchOutcomeVariant::FutexWaitv,
+            DispatchOutcome::SharedFutexWait { .. } => DispatchOutcomeVariant::SharedFutexWait,
+            DispatchOutcome::SharedFutexWaitv { .. } => DispatchOutcomeVariant::SharedFutexWaitv,
+            DispatchOutcome::WaitOnSharedWord { .. } => DispatchOutcomeVariant::WaitOnSharedWord,
+            DispatchOutcome::WaitOnFds { .. } => DispatchOutcomeVariant::WaitOnFds,
+            DispatchOutcome::BlockingWrite(_) => DispatchOutcomeVariant::BlockingWrite,
+            DispatchOutcome::BlockingOpen(_) => DispatchOutcomeVariant::BlockingOpen,
+            DispatchOutcome::BlockingTimerFdRead(_) => DispatchOutcomeVariant::BlockingTimerFdRead,
+            DispatchOutcome::BlockingSemop(_) => DispatchOutcomeVariant::BlockingSemop,
+            DispatchOutcome::BlockingMqueue(_) => DispatchOutcomeVariant::BlockingMqueue,
+            DispatchOutcome::BlockingFdWait { .. } => DispatchOutcomeVariant::BlockingFdWait,
+            DispatchOutcome::BlockingRecordLock(_) => DispatchOutcomeVariant::BlockingRecordLock,
+            DispatchOutcome::WaitOnHvpatchChild { .. } => {
+                DispatchOutcomeVariant::WaitOnHvpatchChild
+            }
+            DispatchOutcome::WaitOnPtraceStopSettle { .. } => {
+                DispatchOutcomeVariant::WaitOnPtraceStopSettle
+            }
+            DispatchOutcome::WaitOnSignals { .. } => DispatchOutcomeVariant::WaitOnSignals,
+            DispatchOutcome::WaitOnSleep { .. } => DispatchOutcomeVariant::WaitOnSleep,
+            DispatchOutcome::OutputSuspended(_) => DispatchOutcomeVariant::OutputSuspended,
+            DispatchOutcome::PipeReadSuspended(_) => DispatchOutcomeVariant::PipeReadSuspended,
+            DispatchOutcome::WriteCopyInSuspended(_) => {
+                DispatchOutcomeVariant::WriteCopyInSuspended
+            }
+            DispatchOutcome::SleepCopyInSuspended(_) => {
+                DispatchOutcomeVariant::SleepCopyInSuspended
+            }
+            DispatchOutcome::IpcLockContended(_) => DispatchOutcomeVariant::IpcLockContended,
+            DispatchOutcome::Returned { .. } => DispatchOutcomeVariant::Returned,
+            DispatchOutcome::SchedulerYield => DispatchOutcomeVariant::SchedulerYield,
+            DispatchOutcome::Errno { .. } => DispatchOutcomeVariant::Errno,
+            DispatchOutcome::OwnerCancelled(_) => DispatchOutcomeVariant::OwnerCancelled,
+            DispatchOutcome::OwnerMemoryWait { .. } => DispatchOutcomeVariant::OwnerMemoryWait,
+            DispatchOutcome::OwnerMemorySupply { .. } => DispatchOutcomeVariant::OwnerMemorySupply,
+            DispatchOutcome::OwnerPhysicalWait { .. } => DispatchOutcomeVariant::OwnerPhysicalWait,
+            DispatchOutcome::Exit { .. } => DispatchOutcomeVariant::Exit,
+            DispatchOutcome::SignalDeath { .. } => DispatchOutcomeVariant::SignalDeath,
+            DispatchOutcome::Fork { .. } => DispatchOutcomeVariant::Fork,
+            DispatchOutcome::Execve { .. } => DispatchOutcomeVariant::Execve,
+            DispatchOutcome::SetMemoryModel { .. } => DispatchOutcomeVariant::SetMemoryModel,
+            DispatchOutcome::MapHostAlias { .. } => DispatchOutcomeVariant::MapHostAlias,
+            DispatchOutcome::SigReturn => DispatchOutcomeVariant::SigReturn,
+            DispatchOutcome::CloneThread { .. } => DispatchOutcomeVariant::CloneThread,
+            DispatchOutcome::ThreadExit { .. } => DispatchOutcomeVariant::ThreadExit,
+            DispatchOutcome::SignalThread { .. } => DispatchOutcomeVariant::SignalThread,
+            DispatchOutcome::SharedFutexWake { .. } => DispatchOutcomeVariant::SharedFutexWake,
+            DispatchOutcome::SharedFutexRequeue { .. } => {
+                DispatchOutcomeVariant::SharedFutexRequeue
+            }
+            DispatchOutcome::ZoneFutexWait { .. } => DispatchOutcomeVariant::ZoneFutexWait,
+            DispatchOutcome::ZoneFutexWoken { .. } => DispatchOutcomeVariant::ZoneFutexWoken,
+        }
+    }
+
     let (_kernel, context) = bootstrap(15_813);
     let generation = publish(&context, 0x1813);
     let tid = ThreadId::synthetic_for_tests(15_813);
+    let mut seen_blocking = BTreeSet::new();
 
     // Every blocking DispatchOutcome family (all 16 DISPATCH_FAMILIES plus
     // WaitOnPtraceStopSettle = all 17 blocking DispatchOutcome variants).
     for family in DISPATCH_FAMILIES {
         let outcome = outcome_for(family, tid, &context);
+        let variant = outcome_variant(&outcome);
+        seen_blocking.insert(variant);
         assert!(
             is_blocking_dispatch_outcome(&outcome),
             "{family:?} must satisfy is_blocking_dispatch_outcome"
@@ -10196,6 +10363,7 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
             panic!("{family:?} must split into BlockingDispatchSplit::Blocking");
         };
         assert!(is_blocking_dispatch_outcome(blocking.as_outcome()));
+        assert_eq!(outcome_variant(blocking.as_outcome()), variant);
         let continuation =
             BlockedContinuation::from_blocking_outcome(blocking, capture(&context, generation))
                 .unwrap_or_else(|error| {
@@ -10208,18 +10376,30 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
         tracee: context.task().key(),
         precheck: crate::kernel::objects::PtraceSettlePrecheck::for_test(0),
     };
+    let ptrace_variant = outcome_variant(&ptrace_outcome);
+    assert!(seen_blocking.insert(ptrace_variant));
     assert!(is_blocking_dispatch_outcome(&ptrace_outcome));
     let BlockingDispatchSplit::Blocking(ptrace_blocking) =
         split_blocking_dispatch_outcome(ptrace_outcome)
     else {
         panic!("WaitOnPtraceStopSettle must split into BlockingDispatchSplit::Blocking");
     };
+    assert_eq!(
+        outcome_variant(ptrace_blocking.as_outcome()),
+        ptrace_variant
+    );
     let ptrace_continuation =
         BlockedContinuation::from_blocking_outcome(ptrace_blocking, capture(&context, generation))
             .expect("WaitOnPtraceStopSettle builds continuation");
     assert_eq!(
         ptrace_continuation.family(),
         ContinuationFamily::PtraceStopSettle
+    );
+
+    let expected_blocking = BTreeSet::from(ALL_BLOCKING_VARIANTS);
+    assert_eq!(
+        seen_blocking, expected_blocking,
+        "all 17 blocking DispatchOutcome variants must be witnessed"
     );
 
     #[derive(Debug)]
@@ -10237,7 +10417,7 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
     }
 
     // SAFETY: synthetic non-zero owner handle for unit testing non-blocking
-    // classification of `DispatchOutcome::OwnerMemoryWait`.
+    // classification of owner-wait and copy-in-suspended outcomes.
     let owner_handle = unsafe {
         carrick_el1_abi::El1MmHandle::from_admitted_owner(
             std::num::NonZeroU64::new(1).unwrap(),
@@ -10245,10 +10425,13 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
             std::num::NonZeroU64::new(3).unwrap(),
         )
     };
+    let owner_wait =
+        carrick_el1_abi::PortalOwnerWait::host_readiness(owner_handle, 0x8000_0000_0000_0007);
 
-    // Non-blocking DispatchOutcome variants must classify as NonBlocking,
-    // preserve full payloads through into_outcome, and be refused by
-    // BlockedContinuation::from_dispatch_outcome with NonBlockingOutcome.
+    // Every one of the 26 non-blocking DispatchOutcome variants must classify
+    // as NonBlocking, preserve full payloads through into_outcome, and be
+    // refused by BlockedContinuation::from_dispatch_outcome with
+    // NonBlockingOutcome.
     let mut non_blocking_outcomes = vec![
         DispatchOutcome::Returned {
             value: -0x7fff_0000_0000_000d_i64,
@@ -10259,10 +10442,7 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
         },
         DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
         DispatchOutcome::OwnerMemoryWait {
-            wait: carrick_el1_abi::PortalOwnerWait::host_readiness(
-                owner_handle,
-                0x8000_0000_0000_0007,
-            ),
+            wait: owner_wait,
             committed: 0x0001_0000_0000_0003,
         },
         DispatchOutcome::OwnerMemorySupply {
@@ -10345,7 +10525,13 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
         },
     ];
 
-    // Also include a real production MapHostAlias outcome from SyscallDispatcher.
+    let syscall_nr = |name: &str| {
+        carrick_abi::syscall::lookup_aarch64_by_name(name)
+            .unwrap()
+            .number
+    };
+
+    // Production MapHostAlias outcome from SyscallDispatcher.
     let mut dispatcher = SyscallDispatcher::new();
     let reporter = crate::compat::CompatReporter::default();
     let mut mem = crate::dispatch::LinearMemory::new(0x1000, vec![0u8; 0x1000]);
@@ -10354,9 +10540,7 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
         .dispatch(
             &context,
             SyscallRequest::new(
-                carrick_abi::syscall::lookup_aarch64_by_name("mmap")
-                    .unwrap()
-                    .number,
+                syscall_nr("mmap"),
                 crate::compat::SyscallArgs::new([
                     alias_va,
                     0x4000,
@@ -10378,7 +10562,278 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
     );
     non_blocking_outcomes.push(alias_outcome);
 
+    // Production OutputSuspended from fold_continuation_completion on an
+    // owner-refused interrupted-sleep remainder write.
+    let mut output_mem =
+        crate::dispatch::copyout::owner_fixture::OwnerRefusingMemory::new(0x4000, 4096, 0xa5);
+    output_mem.refuse_next();
+    let remaining = GuestOutputRange::new(
+        GuestVa::new(0x4000),
+        16,
+        context.shared().mm_id(),
+        context.shared().mm().id().raw(),
+    )
+    .expect("valid remaining output range");
+    let output_suspended = fold_continuation_completion(
+        ContinuationCompletion::InterruptedSleep {
+            remaining: Some((remaining, Duration::from_millis(750))),
+        },
+        &dispatcher,
+        &context,
+        &mut output_mem,
+        (context.shared().mm().id(), context.shared().mm().id().raw()),
+    )
+    .expect("fold interrupted sleep")
+    .expect("owner refusal produces OutputSuspended");
+    assert!(
+        matches!(output_suspended, DispatchOutcome::OutputSuspended(_)),
+        "expected OutputSuspended, got {output_suspended:?}"
+    );
+    non_blocking_outcomes.push(output_suspended);
+
+    // Production PipeReadSuspended from READV on a pipe with owner-refused
+    // write preparation.
+    let mut pipe_dispatcher = SyscallDispatcher::new();
+    let pipe_ctx = pipe_dispatcher.capture_one_task_context().unwrap();
+    let mut pipe_mem =
+        crate::dispatch::copyout::owner_fixture::OwnerRefusingMemory::new(0x1000, 0x4000, 0xa5);
+    assert_eq!(
+        pipe_dispatcher
+            .dispatch(
+                &pipe_ctx,
+                SyscallRequest::new(
+                    syscall_nr("pipe2"),
+                    crate::compat::SyscallArgs::new([0x1000, 0, 0, 0, 0, 0]),
+                ),
+                &mut pipe_mem,
+                &reporter,
+            )
+            .unwrap(),
+        DispatchOutcome::Returned { value: 0 }
+    );
+    let pipe_fds = pipe_mem.read_bytes(0x1000, 8).unwrap();
+    let pipe_reader = i32::from_ne_bytes(pipe_fds[0..4].try_into().unwrap()) as u64;
+    let pipe_writer = i32::from_ne_bytes(pipe_fds[4..8].try_into().unwrap()) as u64;
+    pipe_mem.seed(0x1100, b"hello");
+    assert_eq!(
+        pipe_dispatcher
+            .dispatch(
+                &pipe_ctx,
+                SyscallRequest::new(
+                    syscall_nr("write"),
+                    crate::compat::SyscallArgs::new([pipe_writer, 0x1100, 5, 0, 0, 0]),
+                ),
+                &mut pipe_mem,
+                &reporter,
+            )
+            .unwrap(),
+        DispatchOutcome::Returned { value: 5 }
+    );
+    let mut iov = 0x2000u64.to_ne_bytes().to_vec();
+    iov.extend_from_slice(&5u64.to_ne_bytes());
+    pipe_mem.seed(0x1200, &iov);
+    let _ = pipe_mem.refuse_after_prepares(0);
+    let pipe_read_suspended = pipe_dispatcher
+        .dispatch(
+            &pipe_ctx,
+            SyscallRequest::new(
+                syscall_nr("readv"),
+                crate::compat::SyscallArgs::new([pipe_reader, 0x1200, 1, 0, 0, 0]),
+            ),
+            &mut pipe_mem,
+            &reporter,
+        )
+        .unwrap();
+    assert!(
+        matches!(pipe_read_suspended, DispatchOutcome::PipeReadSuspended(_)),
+        "expected PipeReadSuspended, got {pipe_read_suspended:?}"
+    );
+    non_blocking_outcomes.push(pipe_read_suspended);
+
+    // Production WriteCopyInSuspended & SleepCopyInSuspended from a memory
+    // backing that suspends guest copy-in on owner contention.
+    struct SuspendingReadMemory {
+        wait: carrick_el1_abi::PortalOwnerWait,
+    }
+    impl carrick_guest_mem::GuestMemory for SuspendingReadMemory {
+        fn read_bytes_raw(
+            &self,
+            _: u64,
+            _: usize,
+        ) -> Result<Vec<u8>, carrick_guest_mem::MemoryError> {
+            Err(carrick_guest_mem::MemoryError::ReadSuspended(Box::new(
+                carrick_guest_mem::MemoryReadSuspension {
+                    wait: carrick_guest_mem::MemoryReadWait::Owner(self.wait),
+                    continuation: carrick_guest_mem::OwnedReadContinuation::new(vec![0u8; 8]),
+                },
+            )))
+        }
+        fn write_bytes_raw(
+            &mut self,
+            _: u64,
+            _: &[u8],
+        ) -> Result<(), carrick_guest_mem::MemoryError> {
+            Ok(())
+        }
+    }
+    impl carrick_guest_mem::CurrentMmMemory for SuspendingReadMemory {}
+
+    let mut suspending_mem = SuspendingReadMemory { wait: owner_wait };
+    let write_copy_in_suspended = pipe_dispatcher
+        .dispatch(
+            &pipe_ctx,
+            SyscallRequest::new(
+                syscall_nr("write"),
+                crate::compat::SyscallArgs::new([pipe_writer, 0x2000, 5, 0, 0, 0]),
+            ),
+            &mut suspending_mem,
+            &reporter,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            write_copy_in_suspended,
+            DispatchOutcome::WriteCopyInSuspended(_)
+        ),
+        "expected WriteCopyInSuspended, got {write_copy_in_suspended:?}"
+    );
+    non_blocking_outcomes.push(write_copy_in_suspended);
+
+    let sleep_copy_in_suspended = pipe_dispatcher
+        .dispatch(
+            &pipe_ctx,
+            SyscallRequest::new(
+                syscall_nr("nanosleep"),
+                crate::compat::SyscallArgs::new([0x2000, 0, 0, 0, 0, 0]),
+            ),
+            &mut suspending_mem,
+            &reporter,
+        )
+        .unwrap();
+    assert!(
+        matches!(
+            sleep_copy_in_suspended,
+            DispatchOutcome::SleepCopyInSuspended(_)
+        ),
+        "expected SleepCopyInSuspended, got {sleep_copy_in_suspended:?}"
+    );
+    non_blocking_outcomes.push(sleep_copy_in_suspended);
+
+    // Production IpcLockContended & ZoneFutexWait under a real ZoneTables.
+    // SAFETY: all-zero is the valid empty zone state; leaked for `with_test_zone`.
+    let zone: &'static carrick_el1_abi::ZoneTables =
+        carrick_test_support::ZeroedBox::leak(unsafe {
+            carrick_test_support::ZeroedBox::<carrick_el1_abi::ZoneTables>::new_zeroed()
+        });
+    let (ipc_lock_contended, zone_futex_wait) = crate::el1_zone::with_test_zone(zone, || {
+        use carrick_el1_abi::ipc::pipe::{End, WaitFor};
+        use carrick_el1_abi::ipc::{IpcBacking, object_wait_key};
+
+        let mut ipc_dispatcher = SyscallDispatcher::new();
+        let ipc_ctx = ipc_dispatcher.capture_one_task_context().unwrap();
+        let ipc_owner = ipc_ctx.kernel().ipc().unwrap();
+        let recycled = ipc_owner
+            .create_pipe(crate::dispatch::fs::DEFAULT_PIPE_CAPACITY)
+            .unwrap();
+        for end in [End::Reader, End::Writer] {
+            ipc_owner
+                .release(
+                    IpcBacking::Pipe {
+                        object: recycled,
+                        end,
+                    }
+                    .encode(),
+                )
+                .unwrap();
+        }
+        let contended = thread::scope(|scope| {
+            let (held_tx, held_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
+            scope.spawn(move || {
+                let complete = |owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                    '_,
+                    carrick_el1_abi::Aarch64ParkedContext,
+                >| {
+                    crate::el1_zone::complete_object_wake(owned.zone(), owned);
+                };
+                let guard = zone
+                    .object_wait(
+                        object_wait_key(recycled, WaitFor::Writable).unwrap(),
+                        &crate::el1_zone::HostLockWait,
+                        &complete,
+                    )
+                    .unwrap();
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+                drop(guard);
+            });
+            held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut ipc_mem = crate::dispatch::LinearMemory::new(0x4000_0000, vec![0u8; 0x1000]);
+            let outcome = ipc_dispatcher
+                .dispatch(
+                    &ipc_ctx,
+                    SyscallRequest::new(
+                        syscall_nr("pipe2"),
+                        crate::compat::SyscallArgs::new([0x4000_0100, 0, 0, 0, 0, 0]),
+                    ),
+                    &mut ipc_mem,
+                    &reporter,
+                )
+                .unwrap();
+            let _ = release_tx.send(());
+            outcome
+        });
+        assert!(
+            matches!(contended, DispatchOutcome::IpcLockContended(_)),
+            "expected IpcLockContended, got {contended:?}"
+        );
+
+        let mut futex_mem = crate::dispatch::LinearMemory::new(0x10000, vec![0u8; 0x1000]);
+        let clock = crate::kernel::container::ClockDomain::default();
+        let shared = carrick_thread::platform_futex::SharedFutexTable::new();
+        let futex_table = crate::thread::FutexTable::new();
+        let registry = crate::thread::ThreadRegistry::new(tid);
+        let zone_wait = crate::dispatch::futex::dispatch_threaded_futex(
+            &context,
+            &clock,
+            &shared,
+            SyscallRequest::new(
+                syscall_nr("futex"),
+                crate::compat::SyscallArgs::new([
+                    0x10800,
+                    carrick_abi::LINUX_FUTEX_WAIT as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                ]),
+            ),
+            &mut futex_mem,
+            &reporter,
+            &futex_table,
+            tid,
+            &registry,
+            None,
+            None,
+            crate::el1_zone::FutexQueueAuthority::of_context(&context),
+            None,
+        );
+        assert!(
+            matches!(zone_wait, DispatchOutcome::ZoneFutexWait { .. }),
+            "expected ZoneFutexWait, got {zone_wait:?}"
+        );
+        (contended, zone_wait)
+    });
+    non_blocking_outcomes.push(ipc_lock_contended);
+    non_blocking_outcomes.push(zone_futex_wait);
+
+    let mut seen_non_blocking = BTreeSet::new();
     for outcome in non_blocking_outcomes {
+        let variant = outcome_variant(&outcome);
+        assert!(
+            seen_non_blocking.insert(variant),
+            "duplicate non-blocking variant {variant:?}"
+        );
         assert!(
             !is_blocking_dispatch_outcome(&outcome),
             "{outcome:?} must not satisfy is_blocking_dispatch_outcome"
@@ -10390,8 +10845,10 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
             panic!("{expected_debug} must split into BlockingDispatchSplit::NonBlocking");
         };
         assert!(!is_blocking_dispatch_outcome(non_blocking.as_outcome()));
+        assert_eq!(outcome_variant(non_blocking.as_outcome()), variant);
         assert_eq!(format!("{:?}", non_blocking.as_outcome()), expected_debug);
         let recovered = non_blocking.into_outcome();
+        assert_eq!(outcome_variant(&recovered), variant);
         assert_eq!(format!("{recovered:?}"), expected_debug);
         assert_eq!(
             BlockedContinuation::from_dispatch_outcome(recovered, capture(&context, generation))
@@ -10399,6 +10856,21 @@ fn blocking_dispatch_split_matches_predicate_and_continuation_builder_for_all_va
             ContinuationBuildError::NonBlockingOutcome
         );
     }
+
+    let expected_non_blocking = BTreeSet::from(ALL_NON_BLOCKING_VARIANTS);
+    assert_eq!(
+        seen_non_blocking, expected_non_blocking,
+        "all 26 non-blocking DispatchOutcome variants must be witnessed"
+    );
+    assert!(
+        seen_blocking.is_disjoint(&seen_non_blocking),
+        "blocking and non-blocking variant sets must be disjoint"
+    );
+    assert_eq!(
+        seen_blocking.len() + seen_non_blocking.len(),
+        43,
+        "all 43 DispatchOutcome variants must be partitioned across blocking and non-blocking"
+    );
 }
 
 #[test]
