@@ -139,20 +139,9 @@ pub fn cross_hvc_root_exit(record_gpa: u64, cpu: u64) -> Result<(), ()> {
     }
 }
 
-/// Typed wire outcome for `GRANT_OP_CHILD_RETIRE` (`hvc #6`, op 5).
-/// Models carrier-reported editor contention (`METADATA_GRANT_ERR_BUSY`) as a
-/// distinct non-error outcome from refusal (`METADATA_GRANT_ERR_DENIED`, #4170 P0-1).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChildRetireHvcOutcome {
-    /// Carrier committed retirement (`METADATA_GRANT_SUCCESS`).
-    Served,
-    /// An active `SpaceEditor` still holds the retiring MM (`METADATA_GRANT_ERR_BUSY`).
-    EditorHeld,
-    /// Carrier refused the retirement record (`METADATA_GRANT_ERR_DENIED` or other).
-    Denied,
-}
-
-pub fn cross_hvc_child_retire(record_gpa: u64, cpu: u64) -> ChildRetireHvcOutcome {
+// `Err(())` is the carrier's single refusal; callers own its meaning.
+#[allow(clippy::result_unit_err)]
+pub fn cross_hvc_child_retire(record_gpa: u64, cpu: u64) -> Result<(), ()> {
     #[cfg(all(target_os = "none", target_arch = "aarch64"))]
     {
         let mut status: u64 = carrick_el1_abi::GRANT_OP_CHILD_RETIRE;
@@ -166,16 +155,15 @@ pub fn cross_hvc_child_retire(record_gpa: u64, cpu: u64) -> ChildRetireHvcOutcom
                 options(nostack)
             );
         }
-        match status {
-            carrick_el1_abi::METADATA_GRANT_SUCCESS => ChildRetireHvcOutcome::Served,
-            carrick_el1_abi::METADATA_GRANT_ERR_BUSY => ChildRetireHvcOutcome::EditorHeld,
-            _ => ChildRetireHvcOutcome::Denied,
+        if status != 0 {
+            return Err(());
         }
+        Ok(())
     }
     #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
     {
         let _ = (record_gpa, cpu);
-        ChildRetireHvcOutcome::Served
+        Ok(())
     }
 }
 

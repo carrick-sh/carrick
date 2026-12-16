@@ -228,38 +228,41 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
     assert_eq!(drops.load(Ordering::SeqCst), 0);
 
     let wrong = absent(mm(304)).unwrap();
-    assert_eq!(
-        stock.settle_exec_predecessor(
+    let permitted = PermittedExecPredecessor::from_receipt_for_test(receipt);
+    let (permitted, err) = stock
+        .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            permitted,
             wrong,
             |_| true,
             |physical, absence| done(physical.id == 1 && absence.mm() == loan.request.child_mm),
             &mut sink(),
-        ),
-        Err(ForkStockServiceError::StaleExecution)
-    );
+        )
+        .unwrap_err();
+    assert_eq!(err, ForkStockServiceError::StaleExecution);
     // A broken release ends the settle with its verdict, never a deferral,
     // and keeps the receipt owed: nothing of the predecessor moved.
     let broken = BrokenRelease::at("test: broken predecessor release");
-    assert_eq!(
-        stock.settle_exec_predecessor(
+    let (permitted, err) = stock
+        .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            permitted,
             absent(loan.request.child_mm).unwrap(),
             |_| panic!("a broken release clears no table"),
             |_, _| ReleaseOutcome::Broken(broken),
             &mut sink(),
-        ),
-        Err(ForkStockServiceError::BrokenRelease(broken))
-    );
+        )
+        .unwrap_err();
+    assert_eq!(err, ForkStockServiceError::BrokenRelease(broken));
     assert_eq!(drops.load(Ordering::SeqCst), 0);
     assert_eq!(stock.counters().reclaim_deferrals, 0);
     let predecessor_absent = absent(loan.request.child_mm).unwrap();
+    // Settling consumes the linear `PermittedExecPredecessor` (a second settle
+    // is rejected at compile time by the doctest on `settle_exec_predecessor`).
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            permitted,
             predecessor_absent,
             |_| true,
             |physical, absence| done(physical.id == 1 && absence.mm() == loan.request.child_mm),
@@ -267,18 +270,6 @@ fn exec_replacement_moves_child_owner_and_settles_predecessor_once() {
         )
         .unwrap();
     assert_eq!(drops.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        stock.settle_exec_predecessor(
-            &mut NoTableLedger,
-            receipt,
-            absent(loan.request.child_mm).unwrap(),
-            |_| true,
-            |_, _| done(true),
-            &mut sink(),
-        ),
-        Err(ForkStockServiceError::StaleExecution),
-        "the consuming predecessor receipt must reject duplicates"
-    );
 
     // The successor runs the incarnation its owner was admitted under.
     let successor_execution = incarnation_of(execution(43, 1, 303, 0x90_0000), 9);
@@ -318,7 +309,7 @@ fn root_exec_enters_shared_stock_and_reclaims_without_child_capacity() {
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
             absent(predecessor_mm).unwrap(),
             |_| true,
             |_, _| {
@@ -390,10 +381,10 @@ fn exec_replacement_absorbs_pending_descriptor_tables_with_peer_live() {
     assert_eq!(stock.live_children(), 2);
     let mut releases = 0;
     let mut cleared = Vec::new();
-    assert_eq!(
-        stock.settle_exec_predecessor(
+    let (permitted, err) = stock
+        .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
             absent(first.request.child_mm).unwrap(),
             |_| false,
             |_, _| {
@@ -401,13 +392,13 @@ fn exec_replacement_absorbs_pending_descriptor_tables_with_peer_live() {
                 done(true)
             },
             &mut sink(),
-        ),
-        Err(ForkStockServiceError::ExposedDirtyTable)
-    );
+        )
+        .unwrap_err();
+    assert_eq!(err, ForkStockServiceError::ExposedDirtyTable);
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            permitted,
             absent(first.request.child_mm).unwrap(),
             |pages| {
                 cleared.extend_from_slice(pages);
@@ -4128,7 +4119,7 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
             absent(predecessor_mm).unwrap(),
             |tables| {
                 cleared.borrow_mut().extend_from_slice(tables);
@@ -4173,7 +4164,7 @@ fn a_root_exec_with_built_tables_moves_into_the_stock_and_execs_again_as_a_child
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
             absent(first_mm).unwrap(),
             |tables| {
                 cleared.borrow_mut().extend_from_slice(tables);
@@ -4238,7 +4229,7 @@ fn a_built_exec_successor_commits_its_linked_tables_and_returns_the_rest() {
     stock
         .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
             absent(granted.request.child_mm).unwrap(),
             |tables| {
                 cleared.borrow_mut().extend_from_slice(tables);
@@ -5221,4 +5212,240 @@ impl ReleasesOnDrop for Option<u64> {}
 /// The custody sink of a test stock whose custody releases itself on drop.
 fn sink() -> DropReleases {
     DropReleases::new(CARRIER)
+}
+
+#[test]
+fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs() {
+    use crate::exec_owner::{ExecPreparations, ExecSettleLane, ExecSettlement};
+    use carrick_core_abi::service::{ServiceBirth, ServiceIdentity, ServiceOrigin};
+    use carrick_el1_abi::{ExecCommitEffects, NativeChildRetire};
+
+    fn check_on<T: ChildAddressTags>(
+        mut stock: ForkStock<T, ()>,
+        mut next_tag: impl FnMut(&mut ForkStock<T, ()>) -> T::Tag,
+    ) {
+        let first = loan(&mut stock, parent(), 302, 1, 1).unwrap();
+        commit(&mut stock, parent(), first, 1, 0).unwrap();
+        let second = loan(&mut stock, parent(), 303, 1, 1).unwrap();
+        commit(&mut stock, parent(), second, 1, 0).unwrap();
+        let child_a = child_of(first, 41);
+        let child_b = child_of(second, 42);
+        let succ_a_mm = mm(310);
+        let succ_b_mm = mm(311);
+        // SAFETY: test owns closed successor incarnations for this fixture.
+        let succ_a = unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, succ_a_mm, NonZeroU64::new(2).unwrap())
+        };
+        let succ_b = unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, succ_b_mm, NonZeroU64::new(3).unwrap())
+        };
+        let tag_a = next_tag(&mut stock);
+        let tag_b = next_tag(&mut stock);
+        let receipt_a = stock
+            .replace_child_for_exec_with_tag(
+                child_a,
+                succ_a,
+                page(0x90_0000),
+                tag_a,
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .map_err(|(e, _)| e)
+            .unwrap()
+            .owed_settlement()
+            .unwrap();
+        let receipt_b = stock
+            .replace_child_for_exec_with_tag(
+                child_b,
+                succ_b,
+                page(0x91_0000),
+                tag_b,
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .map_err(|(e, _)| e)
+            .unwrap()
+            .owed_settlement()
+            .unwrap();
+
+        let make_identity = |task: u64, pred_mm: ReservationMm| {
+            // SAFETY: test owns predecessor handle for ExecPreparations identity.
+            let handle =
+                unsafe { El1MmHandle::from_admitted_owner(CARRIER, pred_mm, NonZeroU64::MIN) };
+            ServiceIdentity {
+                birth: ServiceBirth {
+                    origin: ServiceOrigin::Descendant,
+                    process: carrick_sched_core::process::TaskKey {
+                        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                            core::num::NonZeroI32::new(task as i32).unwrap(),
+                        ),
+                        serial: carrick_sched_core::process::TaskSerial::from_raw_u64(task)
+                            .unwrap(),
+                    },
+                    thread: carrick_el1_abi::EntryThreadGeneration::from_raw(task),
+                    record: carrick_sched_core::RecordRef {
+                        id: carrick_sched_core::RecordId::PLACEHOLDER,
+                        incarnation: 1,
+                    },
+                    mm: handle,
+                },
+                execution: carrick_el1_abi::SnapshotGeneration::from_raw(1),
+                sequence: NonZeroU64::MIN,
+            }
+        };
+        let mut owner = ExecPreparations::<()>::default();
+        let adopt_a = owner
+            .claim(
+                make_identity(41, first.request.child_mm),
+                succ_a_mm,
+                NonZeroU64::new(2).unwrap(),
+            )
+            .unwrap()
+            .receipt();
+        owner.stage(adopt_a, ()).unwrap();
+        owner.seal(adopt_a).unwrap();
+        let _ = owner.adopt(adopt_a, first.request.child_mm).unwrap();
+
+        let adopt_b = owner
+            .claim(
+                make_identity(42, second.request.child_mm),
+                succ_b_mm,
+                NonZeroU64::new(3).unwrap(),
+            )
+            .unwrap()
+            .receipt();
+        owner.stage(adopt_b, ()).unwrap();
+        owner.seal(adopt_b).unwrap();
+        let _ = owner.adopt(adopt_b, second.request.child_mm).unwrap();
+
+        let mut custody = ExecPredecessorCustody::<T::Tag>::new();
+        custody.adopt(adopt_a, receipt_a).unwrap();
+        // Duplicate adoption receipt is refused without mutating custody.
+        let receipt_b = custody.adopt(adopt_a, receipt_b).unwrap_err();
+        assert_eq!(custody.adopted_len(), 1);
+        custody.adopt(adopt_b, receipt_b).unwrap();
+        assert_eq!(custody.adopted_len(), 2);
+
+        // A `SettledExec` carrying the same `(predecessor, successor)` pair but
+        // a DIFFERENT `ExecAdoptionReceipt` (e.g. recycled numeric MMs across
+        // generations) must be refused without mutating custody.
+        let mut stale_owner = ExecPreparations::<()>::default();
+        let _bump = stale_owner
+            .claim(
+                make_identity(99, first.request.child_mm),
+                ReservationMm::new(999).unwrap(),
+                NonZeroU64::new(9).unwrap(),
+            )
+            .unwrap();
+        let adopt_stale = stale_owner
+            .claim(
+                make_identity(41, first.request.child_mm),
+                succ_a_mm,
+                NonZeroU64::new(10).unwrap(),
+            )
+            .unwrap()
+            .receipt();
+        assert_ne!(adopt_stale, adopt_a);
+        stale_owner.stage(adopt_stale, ()).unwrap();
+        stale_owner.seal(adopt_stale).unwrap();
+        let _ = stale_owner
+            .adopt(adopt_stale, first.request.child_mm)
+            .unwrap();
+        let ExecSettlement::Child(settled_stale) = stale_owner
+            .settle(
+                first.request.child_mm,
+                succ_a_mm,
+                ExecCommitEffects::COMPLETE,
+                ExecSettleLane::RootCustody,
+            )
+            .unwrap()
+        else {
+            panic!("expected descendant settlement");
+        };
+        assert!(
+            custody.permit_release(settled_stale).is_none(),
+            "settlement with mismatched ExecAdoptionReceipt for same (pred, succ) must be refused"
+        );
+        assert_eq!(custody.adopted_len(), 2);
+
+        // Settle A in ExecPreparations -> sealed `SettledExec` permits ONLY A, once.
+        let ExecSettlement::Child(settled_a) = owner
+            .settle(
+                first.request.child_mm,
+                succ_a_mm,
+                ExecCommitEffects::COMPLETE,
+                ExecSettleLane::RootCustody,
+            )
+            .unwrap()
+        else {
+            panic!("expected descendant settlement");
+        };
+        let permitted_a = custody.permit_release(settled_a).unwrap();
+        assert_eq!(permitted_a.predecessor(), first.request.child_mm);
+        assert_eq!(permitted_a.successor(), succ_a_mm);
+        assert_eq!(custody.adopted_len(), 1);
+        assert!(
+            custody.permit_release(settled_a).is_none(),
+            "settled receipt must be spent at most once"
+        );
+        // Deferring returns via `take_permitted` and settles linearly once.
+        custody.defer_permitted(permitted_a);
+        assert_eq!(custody.release_permitted_len(), 1);
+        let mut drained = custody.take_permitted();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(custody.release_permitted_len(), 0);
+        let permitted_a = drained.pop().unwrap();
+        stock
+            .settle_exec_predecessor(
+                &mut NoTableLedger,
+                permitted_a,
+                absent(first.request.child_mm).unwrap(),
+                |_| true,
+                |_, _| done(true),
+                &mut sink(),
+            )
+            .unwrap();
+
+        // `permit_for_retiring_child` requires an authenticated retiring child
+        // matching the exact adopted successor; an unrelated child leaves B adopted.
+        let succ_a_exec = incarnation_of(execution(41, 1, succ_a_mm.raw(), 0x90_0000), 2);
+        let mut retire_a =
+            NativeChildRetire::new(succ_a_exec.binding, succ_a_exec.context).unwrap();
+        let auth_a = stock
+            .authenticate_child_retire(succ_a_exec, &mut retire_a)
+            .unwrap();
+        assert!(
+            custody.permit_for_retiring_child(&auth_a).is_none(),
+            "unrelated retiring child must not steal B's adopted predecessor"
+        );
+        assert_eq!(custody.adopted_len(), 1);
+        auth_a.defer();
+
+        let succ_b_exec = incarnation_of(execution(42, 1, succ_b_mm.raw(), 0x91_0000), 3);
+        let mut retire_b =
+            NativeChildRetire::new(succ_b_exec.binding, succ_b_exec.context).unwrap();
+        let auth_b = stock
+            .authenticate_child_retire(succ_b_exec, &mut retire_b)
+            .unwrap();
+        let permitted_b = custody.permit_for_retiring_child(&auth_b).unwrap();
+        assert_eq!(permitted_b.predecessor(), second.request.child_mm);
+        assert_eq!(permitted_b.successor(), succ_b_mm);
+        assert_eq!(custody.adopted_len(), 0);
+        auth_b.defer();
+        stock
+            .settle_exec_predecessor(
+                &mut NoTableLedger,
+                permitted_b,
+                absent(second.request.child_mm).unwrap(),
+                |_| true,
+                |_, _| done(true),
+                &mut sink(),
+            )
+            .unwrap();
+    }
+
+    check_on(stock(UntaggedRoots, 16, 4), |_| ());
+    check_on(stock(crate::asid::AsidAllocator::new(), 16, 4), |stock| {
+        stock.tags().allocate().unwrap()
+    });
 }

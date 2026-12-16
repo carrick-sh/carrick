@@ -5750,7 +5750,8 @@ mod forward_execution_tests {
             .custody
             .0
             .exec_predecessors
-            .adopt(adoption.mm.receipt(), stock_receipt);
+            .adopt(adoption.mm.receipt(), stock_receipt)
+            .expect("adopt unique predecessor receipt");
 
         let zone =
             anonymous_owner::retained_cow_zone(&fixture.custody.0.ram).expect("retained zone");
@@ -5796,7 +5797,7 @@ mod forward_execution_tests {
                 .custody
                 .0
                 .exec_predecessors
-                .permit_release(settlement.settled()),
+                .permit_release_queued(settlement.settled()),
             "the exact typed settlement grants release authority"
         );
         assert_eq!(fixture.custody.0.exec_predecessors.adopted_len(), 0);
@@ -5928,7 +5929,7 @@ mod forward_execution_tests {
         let root = ReservationMm::new(INITIAL_MM_KEY).expect("root MM");
         let child = ReservationMm::new(INITIAL_MM_KEY + 1).expect("child MM");
         let root_context = fixture.root_binding.context();
-        replace_for_exec(
+        let _ = replace_for_exec(
             &mut fixture,
             ExecPredecessorForm::Root,
             root,
@@ -6000,7 +6001,7 @@ mod forward_execution_tests {
         let child = ReservationMm::new(INITIAL_MM_KEY + 1).expect("child MM");
         let successor = ReservationMm::new(INITIAL_MM_KEY + 2).expect("successor MM");
         let root_context = fixture.root_binding.context();
-        replace_for_exec(
+        let _ = replace_for_exec(
             &mut fixture,
             ExecPredecessorForm::Root,
             root,
@@ -6069,7 +6070,8 @@ mod forward_execution_tests {
             .custody
             .0
             .exec_predecessors
-            .adopt(adoption.mm.receipt(), stock_receipt);
+            .adopt(adoption.mm.receipt(), stock_receipt)
+            .expect("adopt unique predecessor receipt");
         let carrick_hal::exec_owner::ExecSettlement::Child(settled) = owner
             .settle(
                 child,
@@ -6081,7 +6083,13 @@ mod forward_execution_tests {
         else {
             panic!("a descendant's exec settles as a child");
         };
-        assert!(fixture.custody.0.exec_predecessors.permit_release(settled));
+        assert!(
+            fixture
+                .custody
+                .0
+                .exec_predecessors
+                .permit_release_queued(settled)
+        );
         assert!(!fixture.custody.0._vm.is_quarantined());
 
         fixture.custody.0._vm.vm().fail_region_call(0);

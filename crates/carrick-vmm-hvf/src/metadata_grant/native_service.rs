@@ -607,40 +607,18 @@ impl NativeService {
             None
         };
         let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.child_root(handle.mm()) != Some(root)
-            || stock.owner.is_quarantined(handle.mm())
-        {
-            return self.refuse();
-        }
-        let publication_len = bytes
-            .as_ref()
-            .map_or(window.range.len(), |bytes| bytes.len() as u64);
-        if window.fault_page >= window.range.start() + publication_len {
-            return self.finish(None, false, true);
-        }
         // SAFETY: intake retains this authenticated request-owned reply.
         let reply_slot = unsafe { reply.as_ref() };
-        let data_len = publication_len.next_multiple_of(carrick_el1_abi::COW_GRANT_SIZE);
-        let executable = window
-            .protection
-            .permits(carrick_el1_abi::ReservationProtection::EXECUTE);
-        let inventory_perms = carrick_hal::MemPerms {
-            read: true,
-            write: window
-                .protection
-                .permits(carrick_el1_abi::ReservationProtection::WRITE),
-            exec: executable,
-        };
         let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
-        let staged = stock.owner.stage_native_backing_reply(
+        let staged = match carrick_aarch64::fork_crossing::stage_arm_child_backing_reply(
+            &mut stock.owner,
             &mut ledger,
             handle,
             root,
             reply_slot,
             window,
-            publication_len,
-            |owner, rollback| {
+            bytes.as_deref(),
+            |owner, rollback, data_len, inventory_perms, bytes| {
                 // Like the existing private-backing adapter, preserve physical COW
                 // and later executable-publication capacity. The exact MM's inventory
                 // and stage-1 publication below retain the selected access policy.
@@ -649,13 +627,13 @@ impl NativeService {
                     carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
                     data_len,
                 )?;
-                if let Some(bytes) = bytes.as_deref() {
+                if let Some(bytes) = bytes {
                     // SAFETY: retained writable allocation contains this bounded data span.
                     unsafe {
                         core::ptr::copy_nonoverlapping(bytes.as_ptr(), host, bytes.len());
                     }
                 }
-                if executable {
+                if inventory_perms.exec {
                     crate::trap::invalidate_instruction_cache(host, data_len);
                 }
                 stage_hvf_backing_extent(
@@ -670,7 +648,15 @@ impl NativeService {
                 )
             },
             |backing| backing.release_unused(),
-        )?;
+        )? {
+            carrick_aarch64::fork_crossing::ArmChildBackingStage::Refused => {
+                return self.refuse();
+            }
+            carrick_aarch64::fork_crossing::ArmChildBackingStage::Eof => {
+                return self.finish(None, false, true);
+            }
+            carrick_aarch64::fork_crossing::ArmChildBackingStage::Staged(staged) => staged,
+        };
         let Some(txn) = staged else {
             drop(stock);
             return self.refuse();
@@ -1227,64 +1213,39 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
             },
             |excluded| {
                 let pool = pool_opt.ok_or_else(|| stale())?;
+                let admission =
+                    carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| stale())?;
                 let mut stock = custody.fork_stock.lock();
-                if stock.owner.child_owner(handle.mm()) != Some(handle)
-                    || stock.owner.is_quarantined(handle.mm())
-                {
-                    return Ok(None);
-                }
-                let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
                 let inventory = stock.inventory().ok_or_else(|| stale())?;
-                settle_native_cow_grants(&custody, &mut stock, handle, root, pool, excluded)?;
-                // A first write into an armed block needs one grant carrying its split
-                // tables (#2276); a page write refills table-less grants.
-                let split_tables =
-                    native_cow_fault_split(&custody, root, window.fault_page).unwrap_or(0);
-                let refill =
-                    carrick_hal::physical_grants::NativePhysicalGrants::<
-                        crate::fork_stock::NativeFrameBacking,
-                    >::cow_refill_count(pool, handle.mm().raw(), split_tables);
-                // Row 7 decides whether this carrier issues guest COW grants at all.
-                // Admission pins HVF's stamp to `GuestGrant`, so a refill without the
-                // record's permission is a broken invariant, never a guest errno.
-                if refill > 0 {
-                    let admission =
-                        carrick_el1_abi::cow_supply_admission_host().ok_or_else(|| stale())?;
-                    let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
-                    for _ in 0..refill {
-                        stock.owner.publish_native_cow_grant(
-                            &mut ledger,
-                            handle,
-                            root,
-                            pool,
-                            admission,
-                            excluded,
-                            split_tables,
-                            |owner, rollback| {
-                                let (_, ipa, generation) = crate::trap::allocate_grant_compound(
-                                    &custody,
-                                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
-                                )?;
-                                let unpublished = stage_hvf_backing_extent(
-                                    &custody,
-                                    Arc::clone(&inventory),
-                                    rollback,
-                                    owner,
-                                    ipa,
-                                    generation,
-                                    carrick_el1_abi::COW_GRANT_SIZE,
-                                    carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
-                                )?;
-                                Ok((ipa, unpublished))
-                            },
-                            |backing| backing.release_unused(),
+                let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
+                carrick_aarch64::fork_crossing::supply_arm_child_cow_grants(
+                    &mut stock.owner,
+                    &mut ledger,
+                    custody.ledger(),
+                    handle,
+                    pool,
+                    admission,
+                    excluded,
+                    window.fault_page,
+                    |owner, rollback| {
+                        let (_, ipa, generation) = crate::trap::allocate_grant_compound(
+                            &custody,
+                            carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
                         )?;
-                    }
-                }
-                let supplied = pool
-                    .ready(window.operation.mm.raw())
-                    .any(|grant| grant.serves(split_tables));
-                Ok(Some(supplied))
+                        let unpublished = stage_hvf_backing_extent(
+                            &custody,
+                            Arc::clone(&inventory),
+                            rollback,
+                            owner,
+                            ipa,
+                            generation,
+                            carrick_el1_abi::COW_GRANT_SIZE,
+                            carrick_hal::physical_grants::COW_GRANT_PERMISSIONS,
+                        )?;
+                        Ok((ipa, unpublished))
+                    },
+                    |backing| backing.release_unused(),
+                )
             },
         )?;
         match outcome {
@@ -1670,16 +1631,6 @@ fn settle_native_cow_grants(
         pool,
         excluded,
     )
-}
-
-/// Tables the first EL1 COW write at `va` in a live child must link, through
-/// the shared ARM walker [`carrick_aarch64::fork_crossing::arm_cow_fault_split`].
-fn native_cow_fault_split(
-    custody: &crate::trap::CarrierVmCustody,
-    root: carrick_guest_arch::RootGpa,
-    va: u64,
-) -> Option<usize> {
-    carrick_aarch64::fork_crossing::arm_cow_fault_split(custody.ledger(), root, va)
 }
 
 /// Consume the exact reply-slot receipt while the native child still owns its

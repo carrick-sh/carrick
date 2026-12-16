@@ -358,12 +358,40 @@ pub enum ExecSettleLane {
     Peer,
 }
 
-/// One adopted exec the ring settled: its predecessor and successor MMs.
+/// One adopted exec the ring settled: its adoption receipt, predecessor and
+/// successor MMs. Fields are private so only [`ExecPreparations::settle`] can
+/// mint a settlement proof:
+///
+/// ```compile_fail,E0451
+/// let receipt = carrick_core_abi::service::ExecAdoptionReceipt::new(
+///     core::num::NonZeroU64::MIN,
+/// );
+/// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
+/// let _forged = carrick_hal::exec_owner::SettledExec {
+///     receipt,
+///     predecessor: mm,
+///     successor: mm,
+/// };
+/// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SettledExec {
-    pub receipt: ExecAdoptionReceipt,
-    pub predecessor: ReservationMm,
-    pub successor: ReservationMm,
+    receipt: ExecAdoptionReceipt,
+    predecessor: ReservationMm,
+    successor: ReservationMm,
+}
+
+impl SettledExec {
+    pub const fn receipt(self) -> ExecAdoptionReceipt {
+        self.receipt
+    }
+
+    pub const fn predecessor(self) -> ReservationMm {
+        self.predecessor
+    }
+
+    pub const fn successor(self) -> ReservationMm {
+        self.successor
+    }
 }
 
 /// A settled root exec. The carrier must consume it: it carries the root's

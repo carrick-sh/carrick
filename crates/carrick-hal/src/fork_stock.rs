@@ -1283,7 +1283,8 @@ impl ExecPredecessorForm {
 /// What an exec commit leaves the venue: a predecessor it must settle once
 /// no slot has it installed, or nothing to settle because a vfork loan keeps
 /// the predecessor live (the borrower execs away, or its lender does).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use = "record every exec commit in `ExecPredecessorCustody`"]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ExecCommit<T> {
     Replaced(ExecPredecessorReceipt<T>),
     Borrowed(BorrowedExecCommit<T>),
@@ -1291,7 +1292,7 @@ pub enum ExecCommit<T> {
 
 impl<T: Copy> ExecCommit<T> {
     /// The successor MM the exec committed to.
-    pub const fn successor(self) -> ReservationMm {
+    pub const fn successor(&self) -> ReservationMm {
         match self {
             Self::Replaced(receipt) => receipt.successor,
             Self::Borrowed(commit) => commit.successor,
@@ -1299,7 +1300,7 @@ impl<T: Copy> ExecCommit<T> {
     }
 
     /// The successor's address-space tag.
-    pub const fn successor_tag(self) -> T {
+    pub const fn successor_tag(&self) -> T {
         match self {
             Self::Replaced(receipt) => receipt.successor_tag,
             Self::Borrowed(commit) => commit.successor_tag,
@@ -1307,7 +1308,7 @@ impl<T: Copy> ExecCommit<T> {
     }
 
     /// The predecessor settlement this commit owes, if any.
-    pub const fn owed_settlement(self) -> Option<ExecPredecessorReceipt<T>> {
+    pub fn owed_settlement(self) -> Option<ExecPredecessorReceipt<T>> {
         match self {
             Self::Replaced(receipt) => Some(receipt),
             Self::Borrowed(_) => None,
@@ -1428,9 +1429,10 @@ impl Drop for BorrowedExecDrain {
     }
 }
 
-/// One-shot identity for settling an exec predecessor after the ring has
-/// switched translation and invalidated the old address tag. Only the issuing
-/// [`ForkStock`] can construct one:
+/// Linear one-shot identity for an adopted exec predecessor awaiting owner
+/// settlement. Neither `Copy` nor `Clone`: adopting a receipt once consumes it
+/// so it cannot be duplicated into [`ExecPredecessorCustody`] or settled twice.
+/// Only the issuing [`ForkStock`] can construct one:
 ///
 /// ```compile_fail,E0451
 /// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
@@ -1442,7 +1444,23 @@ impl Drop for BorrowedExecDrain {
 ///     successor_tag: (),
 /// };
 /// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// Duplicating a receipt across two `adopt` calls is rejected at compile time:
+///
+/// ```compile_fail,E0382
+/// use carrick_core_abi::service::ExecAdoptionReceipt;
+/// use carrick_hal::fork_stock::{ExecPredecessorCustody, ExecPredecessorReceipt};
+/// fn duplicate(
+///     q: &mut ExecPredecessorCustody<()>,
+///     a: ExecAdoptionReceipt,
+///     r: ExecPredecessorReceipt<()>,
+/// ) {
+///     let _ = q.adopt(a, r);
+///     let _ = q.adopt(a, r);
+/// }
+/// ```
+#[must_use = "adopt an exec predecessor receipt into `ExecPredecessorCustody`"]
+#[derive(Debug, Eq, PartialEq)]
 pub struct ExecPredecessorReceipt<T> {
     stock: StockId,
     sequence: NonZeroU64,
@@ -1452,28 +1470,101 @@ pub struct ExecPredecessorReceipt<T> {
 }
 
 impl<T: Copy> ExecPredecessorReceipt<T> {
-    pub const fn predecessor(self) -> ReservationMm {
+    pub const fn predecessor(&self) -> ReservationMm {
         self.predecessor
     }
 
-    pub const fn successor(self) -> ReservationMm {
+    pub const fn successor(&self) -> ReservationMm {
         self.successor
     }
 
-    pub const fn successor_tag(self) -> T {
+    pub const fn successor_tag(&self) -> T {
         self.successor_tag
     }
 }
 
-/// Carrier-owned queue separating adopted exec predecessors (awaiting op-12
-/// settlement or retiring-successor teardown) from release-permitted
-/// predecessors (exec settled; physical reclamation runs now and retries on
-/// subsequent drains if a transfer pin or occupied slot temporarily answers
-/// `NotNow`, #4170 P0-2). Mirrors x86 CPL0's `ExecPredecessorCustody`.
+/// Linear release-permitted exec predecessor proof. Neither `Copy` nor `Clone`
+/// and opaque outside `carrick_hal::fork_stock`: can ONLY be minted by
+/// [`ExecPredecessorCustody::permit_release`] (spending a [`crate::exec_owner::SettledExec`]
+/// from [`crate::exec_owner::ExecPreparations::settle`]) or
+/// [`ExecPredecessorCustody::permit_for_retiring_child`] (from an
+/// [`AuthenticatedChildRetire`]).
+///
+/// Safe external code cannot forge one:
+///
+/// ```compile_fail,E0451
+/// use carrick_hal::fork_stock::{ExecPredecessorReceipt, PermittedExecPredecessor};
+/// fn forge(receipt: ExecPredecessorReceipt<()>) -> PermittedExecPredecessor<()> {
+///     PermittedExecPredecessor { receipt }
+/// }
+/// ```
+///
+/// An unsettled [`ExecPredecessorReceipt`] cannot be parked in
+/// [`ExecPredecessorCustody::defer_permitted`] or passed to
+/// [`ForkStock::settle_exec_predecessor`]:
+///
+/// ```compile_fail,E0308
+/// use carrick_hal::fork_stock::{ExecPredecessorCustody, ExecPredecessorReceipt};
+/// fn early_defer(
+///     q: &mut ExecPredecessorCustody<()>,
+///     r: ExecPredecessorReceipt<()>,
+/// ) {
+///     q.defer_permitted(r);
+/// }
+/// ```
+#[must_use = "settle or defer a release-permitted exec predecessor"]
+#[derive(Debug, Eq, PartialEq)]
+pub struct PermittedExecPredecessor<T> {
+    receipt: ExecPredecessorReceipt<T>,
+}
+
+impl<T: Copy> PermittedExecPredecessor<T> {
+    pub const fn predecessor(&self) -> ReservationMm {
+        self.receipt.predecessor
+    }
+
+    pub const fn successor(&self) -> ReservationMm {
+        self.receipt.successor
+    }
+
+    pub const fn successor_tag(&self) -> T {
+        self.receipt.successor_tag
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_receipt_for_test(receipt: ExecPredecessorReceipt<T>) -> Self {
+        Self { receipt }
+    }
+}
+
+/// One fork-stock predecessor receipt still owned by an adopted exec.
+/// Its [`carrick_core_abi::service::ExecAdoptionReceipt`] binds physical
+/// custody to the exact exec-owner settlement that may make it
+/// release-permitted; slot absence alone cannot move it.
+#[derive(Debug)]
+struct AdoptedExecPredecessor<T> {
+    adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+    stock: ExecPredecessorReceipt<T>,
+}
+
+/// One carrier-owned exec predecessor custody state shared by ARM (HVF, soft
+/// A64) and x86 CPL0 (#4170 P0-2 / P0-3).
+///
+/// Separates three typed phases:
+/// 1. `adopted`: fork-stock predecessors bound to their exact
+///    [`carrick_core_abi::service::ExecAdoptionReceipt`] while awaiting
+///    exec-owner settlement or authenticated retiring-successor teardown.
+/// 2. `release_permitted`: opaque linear [`PermittedExecPredecessor`] tokens
+///    whose release was authorized by a sealed [`crate::exec_owner::SettledExec`]
+///    or [`AuthenticatedChildRetire`]; generic drains inspect ONLY this queue.
+/// 3. `borrowed`: borrowed vfork exec commits bound to their exact
+///    [`carrick_core_abi::service::ExecAdoptionReceipt`], which owe no
+///    predecessor release and never enter `release_permitted`.
 #[derive(Debug)]
 pub struct ExecPredecessorCustody<T> {
-    adopted: Vec<ExecPredecessorReceipt<T>>,
-    release_permitted: Vec<ExecPredecessorReceipt<T>>,
+    adopted: Vec<AdoptedExecPredecessor<T>>,
+    release_permitted: Vec<PermittedExecPredecessor<T>>,
+    borrowed: BorrowedExecSettlements<carrick_core_abi::service::ExecAdoptionReceipt, T>,
 }
 
 impl<T> Default for ExecPredecessorCustody<T> {
@@ -1487,72 +1578,153 @@ impl<T> ExecPredecessorCustody<T> {
         Self {
             adopted: Vec::new(),
             release_permitted: Vec::new(),
+            borrowed: BorrowedExecSettlements::new(),
         }
     }
 
-    /// Record one adopted exec predecessor awaiting op-12 settlement.
-    pub fn adopt(&mut self, receipt: ExecPredecessorReceipt<T>) {
-        self.adopted.push(receipt);
+    /// Record one adopted exec predecessor bound to its exact adoption receipt.
+    /// Validates before mutating: refuses a duplicate adoption receipt,
+    /// predecessor MM, or successor MM without changing custody, returning the
+    /// linear receipt back to the caller.
+    pub fn adopt(
+        &mut self,
+        adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+        stock: ExecPredecessorReceipt<T>,
+    ) -> Result<(), ExecPredecessorReceipt<T>>
+    where
+        T: Copy,
+    {
+        if self.adopted.iter().any(|owned| {
+            owned.adoption == adoption
+                || owned.stock.predecessor() == stock.predecessor()
+                || owned.stock.successor() == stock.successor()
+        }) {
+            return Err(stock);
+        }
+        self.adopted
+            .push(AdoptedExecPredecessor { adoption, stock });
+        Ok(())
     }
 
-    /// Whether an adopted receipt exists for `(predecessor, successor)` without
-    /// consuming it.
+    /// Record one adopted borrowed-vfork exec commit bound to its exact
+    /// adoption receipt.
+    pub fn adopt_borrowed(
+        &mut self,
+        adoption: carrick_core_abi::service::ExecAdoptionReceipt,
+        commit: BorrowedExecCommit<T>,
+    ) where
+        T: Copy,
+    {
+        self.borrowed.adopt(adoption, commit);
+    }
+
+    /// Spend a borrowed exec's settlement once using the sealed
+    /// [`crate::exec_owner::SettledExec`] from
+    /// [`crate::exec_owner::ExecPreparations::settle`]. Anything else leaves
+    /// every row unchanged.
+    pub fn settle_borrowed(
+        &mut self,
+        settled: crate::exec_owner::SettledExec,
+    ) -> Option<BorrowedExecCommit<T>>
+    where
+        T: Copy,
+    {
+        self.borrowed.settle(
+            &settled.receipt(),
+            settled.predecessor(),
+            settled.successor(),
+        )
+    }
+
+    /// Whether an adopted predecessor exists for `(predecessor, successor)`
+    /// without consuming it.
     pub fn has_adopted(&self, predecessor: ReservationMm, successor: ReservationMm) -> bool
     where
         T: Copy,
     {
-        self.adopted
-            .iter()
-            .any(|r| r.predecessor() == predecessor && r.successor() == successor)
+        self.adopted.iter().any(|owned| {
+            owned.stock.predecessor() == predecessor && owned.stock.successor() == successor
+        })
     }
 
-    /// Transition the exact `(predecessor, successor)` adopted receipt into
-    /// release-permitted custody (called ONLY after `NativeExecOwner::settle`
-    /// has committed the exec settlement). Returns the receipt for an immediate
-    /// release attempt; if that attempt answers `NotNow`, the caller parks it
-    /// in [`Self::defer_permitted`] for the next drain.
+    /// Whether a borrowed exec exists for `(predecessor, successor)` without
+    /// consuming it.
+    pub fn has_borrowed(&self, predecessor: ReservationMm, successor: ReservationMm) -> bool
+    where
+        T: Copy,
+    {
+        self.borrowed.has_pair(predecessor, successor)
+    }
+
+    /// Spend the exact exec-owner settlement proof once, transitioning ONLY its
+    /// matching adopted predecessor into an opaque linear
+    /// [`PermittedExecPredecessor`]. Returns `None` with custody unchanged on
+    /// any receipt, predecessor, or successor mismatch.
     pub fn permit_release(
         &mut self,
-        predecessor: ReservationMm,
-        successor: ReservationMm,
-    ) -> Option<ExecPredecessorReceipt<T>>
+        settled: crate::exec_owner::SettledExec,
+    ) -> Option<PermittedExecPredecessor<T>>
     where
         T: Copy,
     {
-        let idx = self
-            .adopted
-            .iter()
-            .position(|r| r.predecessor() == predecessor && r.successor() == successor)?;
-        Some(self.adopted.swap_remove(idx))
+        let idx = self.adopted.iter().position(|owned| {
+            owned.adoption == settled.receipt()
+                && owned.stock.predecessor() == settled.predecessor()
+                && owned.stock.successor() == settled.successor()
+        })?;
+        let owned = self.adopted.swap_remove(idx);
+        Some(PermittedExecPredecessor {
+            receipt: owned.stock,
+        })
     }
 
-    /// Transition any still-adopted predecessor for a retiring `successor`
-    /// into release-permitted custody (for op-5 child retire after an aborted
-    /// exec adoption before op 12).
-    pub fn permit_by_successor(
+    /// Spend the exact exec-owner settlement proof once and enqueue the
+    /// resulting [`PermittedExecPredecessor`] into `release_permitted` for
+    /// drain-driven release (used by x86 CPL0).
+    pub fn permit_release_queued(&mut self, settled: crate::exec_owner::SettledExec) -> bool
+    where
+        T: Copy,
+    {
+        let Some(permitted) = self.permit_release(settled) else {
+            return false;
+        };
+        self.release_permitted.push(permitted);
+        true
+    }
+
+    /// Transition any still-adopted predecessor for an authenticated retiring
+    /// successor into [`PermittedExecPredecessor`] (op-5 child retire after an
+    /// aborted exec adoption before op 12). Requires the carrier's
+    /// [`AuthenticatedChildRetire`] proof rather than a bare MM key.
+    pub fn permit_for_retiring_child(
         &mut self,
-        successor: ReservationMm,
-    ) -> Option<ExecPredecessorReceipt<T>>
+        auth: &AuthenticatedChildRetire<'_>,
+    ) -> Option<PermittedExecPredecessor<T>>
     where
         T: Copy,
     {
+        let successor = auth.owner().mm();
         let idx = self
             .adopted
             .iter()
-            .position(|r| r.successor() == successor)?;
-        Some(self.adopted.swap_remove(idx))
+            .position(|owned| owned.stock.successor() == successor)?;
+        let owned = self.adopted.swap_remove(idx);
+        Some(PermittedExecPredecessor {
+            receipt: owned.stock,
+        })
     }
 
-    /// Park a permitted receipt whose physical release temporarily answered
-    /// `NotNow` (`SpaceStillPublished`, `SlotStillOccupied`, or
-    /// `ReleaseWait::NextDrain`) so the next drain retries it.
-    pub fn defer_permitted(&mut self, receipt: ExecPredecessorReceipt<T>) {
-        self.release_permitted.push(receipt);
+    /// Park a release-permitted token whose physical release temporarily
+    /// answered `NotNow` so the next drain retries it. Only an already
+    /// permitted [`PermittedExecPredecessor`] is accepted; an unsettled
+    /// [`ExecPredecessorReceipt`] does not typecheck.
+    pub fn defer_permitted(&mut self, permitted: PermittedExecPredecessor<T>) {
+        self.release_permitted.push(permitted);
     }
 
-    /// Take all currently release-permitted receipts for a drain pass without
+    /// Take all currently release-permitted tokens for a drain pass without
     /// holding this mutex across `ForkStock` operations.
-    pub fn take_permitted(&mut self) -> Vec<ExecPredecessorReceipt<T>> {
+    pub fn take_permitted(&mut self) -> Vec<PermittedExecPredecessor<T>> {
         core::mem::take(&mut self.release_permitted)
     }
 
@@ -1562,6 +1734,13 @@ impl<T> ExecPredecessorCustody<T> {
 
     pub fn release_permitted_len(&self) -> usize {
         self.release_permitted.len()
+    }
+
+    pub fn borrowed_len(&self) -> usize
+    where
+        T: Copy,
+    {
+        self.borrowed.len()
     }
 }
 
@@ -4605,26 +4784,93 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// broken one is `BrokenRelease`, which the venue must make fatal.
     ///
     /// Once settled, the predecessor's custody goes to `sink`
-    /// ([`CustodyRetirement::ExecPredecessor`]); a refusal keeps it owed.
+    /// ([`CustodyRetirement::ExecPredecessor`]) and the linear
+    /// [`PermittedExecPredecessor`] is consumed; any refusal returns the exact
+    /// linear token back with the predecessor still owed.
+    ///
+    /// An unsettled [`ExecPredecessorReceipt`] cannot be settled directly:
+    ///
+    /// ```compile_fail,E0308
+    /// use carrick_core_abi::mm::ReleaseOutcome;
+    /// use carrick_hal::fork_stock::{
+    ///     ChildAddressTags, ExecPredecessorReceipt, ForkCustodySink, ForkStock, ForkTableLedger,
+    ///     SlotAbsence,
+    /// };
+    /// fn unsettled<T: ChildAddressTags, C, L: ForkTableLedger, S: ForkCustodySink<C>>(
+    ///     stock: &mut ForkStock<T, C>,
+    ///     ledger: &mut L,
+    ///     receipt: ExecPredecessorReceipt<T::Tag>,
+    ///     absence: SlotAbsence,
+    ///     sink: &mut S,
+    /// ) {
+    ///     let _ = stock.settle_exec_predecessor(
+    ///         ledger,
+    ///         receipt,
+    ///         absence,
+    ///         |_| true,
+    ///         |_, _| ReleaseOutcome::Done,
+    ///         sink,
+    ///     );
+    /// }
+    /// ```
+    ///
+    /// A consumed [`PermittedExecPredecessor`] cannot be settled twice:
+    ///
+    /// ```compile_fail,E0382
+    /// use carrick_core_abi::mm::ReleaseOutcome;
+    /// use carrick_hal::fork_stock::{
+    ///     ChildAddressTags, ForkCustodySink, ForkStock, ForkTableLedger, PermittedExecPredecessor,
+    ///     SlotAbsence,
+    /// };
+    /// fn settle_twice<T: ChildAddressTags, C, L: ForkTableLedger, S: ForkCustodySink<C>>(
+    ///     stock: &mut ForkStock<T, C>,
+    ///     ledger: &mut L,
+    ///     permitted: PermittedExecPredecessor<T::Tag>,
+    ///     a: SlotAbsence,
+    ///     b: SlotAbsence,
+    ///     sink: &mut S,
+    /// ) {
+    ///     let _ = stock.settle_exec_predecessor(
+    ///         ledger,
+    ///         permitted,
+    ///         a,
+    ///         |_| true,
+    ///         |_, _| ReleaseOutcome::Done,
+    ///         sink,
+    ///     );
+    ///     let _ = stock.settle_exec_predecessor(
+    ///         ledger,
+    ///         permitted,
+    ///         b,
+    ///         |_| true,
+    ///         |_, _| ReleaseOutcome::Done,
+    ///         sink,
+    ///     );
+    /// }
+    /// ```
     pub fn settle_exec_predecessor(
         &mut self,
         ledger: &mut impl ForkTableLedger,
-        receipt: ExecPredecessorReceipt<T::Tag>,
+        permitted: PermittedExecPredecessor<T::Tag>,
         absence: SlotAbsence,
         mut clear_tables: impl FnMut(&[RootGpa]) -> bool,
         mut release: impl FnMut(&C, &SlotAbsence) -> ReleaseOutcome,
         sink: &mut impl ForkCustodySink<C>,
-    ) -> Result<(), ForkStockServiceError> {
-        self.admit_sink(sink)?;
+    ) -> Result<(), (PermittedExecPredecessor<T::Tag>, ForkStockServiceError)> {
+        if let Err(error) = self.admit_sink(sink) {
+            return Err((permitted, error));
+        }
+        let receipt = &permitted.receipt;
         if !receipt.stock.matches(self.stock) {
-            return Err(ForkStockServiceError::StaleExecution);
+            return Err((permitted, ForkStockServiceError::StaleExecution));
         }
         // Decoded before the record leaves the map: a malformed receipt
         // refuses with the predecessor still owed.
-        let successor_key =
-            MmKey::of(receipt.successor).ok_or(ForkStockServiceError::InvalidRecord)?;
+        let Some(successor_key) = MmKey::of(receipt.successor) else {
+            return Err((permitted, ForkStockServiceError::InvalidRecord));
+        };
         let Some(mut pending) = self.exec_predecessors.remove(&receipt.sequence) else {
-            return Err(ForkStockServiceError::StaleExecution);
+            return Err((permitted, ForkStockServiceError::StaleExecution));
         };
         let exact = pending.predecessor == receipt.predecessor
             && pending.successor == receipt.successor
@@ -4635,7 +4881,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .is_some_and(|child| child.tag.tag() == receipt.successor_tag);
         if !exact {
             self.exec_predecessors.insert(receipt.sequence, pending);
-            return Err(ForkStockServiceError::StaleExecution);
+            return Err((permitted, ForkStockServiceError::StaleExecution));
         }
         if !pending.released {
             if let ExecPredecessorPhysical::Child(_, physical) = &pending.physical {
@@ -4650,20 +4896,20 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 };
                 if let Some(error) = stopped {
                     self.exec_predecessors.insert(receipt.sequence, pending);
-                    return Err(error);
+                    return Err((permitted, error));
                 }
             }
             pending.released = true;
         }
         if !clear_tables(&pending.tables) {
             self.exec_predecessors.insert(receipt.sequence, pending);
-            return Err(ForkStockServiceError::ExposedDirtyTable);
+            return Err((permitted, ForkStockServiceError::ExposedDirtyTable));
         }
         if let Some(tag) = pending.tag
             && let Err(error) = self.tags.retire(tag, absence)
         {
             self.exec_predecessors.insert(receipt.sequence, pending);
-            return Err(error);
+            return Err((permitted, error));
         }
         for page in &pending.tables {
             ledger.give_back(*page, pending.predecessor);

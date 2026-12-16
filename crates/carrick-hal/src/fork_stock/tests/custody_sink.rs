@@ -203,14 +203,15 @@ impl<T: ChildAddressTags> Fixture<T> {
 
     fn settle_predecessor(
         &mut self,
-        receipt: ExecPredecessorReceipt<T::Tag>,
+        permitted: PermittedExecPredecessor<T::Tag>,
         released: bool,
         sink: &mut Recorder,
-    ) -> Result<(), ForkStockServiceError> {
+    ) -> Result<(), (PermittedExecPredecessor<T::Tag>, ForkStockServiceError)> {
+        let predecessor = permitted.predecessor();
         self.stock.settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt,
-            absent(receipt.predecessor()).unwrap(),
+            permitted,
+            absent(predecessor).unwrap(),
             |_| true,
             |_, _| done(released),
             sink,
@@ -308,20 +309,23 @@ fn a_settled_exec_predecessor_hands_its_custody_to_the_sink_once_on<T: ChildAddr
         .replace_child_for_exec(child_of(granted, 43), successor, page(0x90_0000), lease)
         .unwrap();
     let mut sink = f.sink();
-    // "Not now" keeps the predecessor owed, custody and all.
+    // "Not now" keeps the predecessor owed, custody and all, returning the linear token.
+    let (permitted, err) = f
+        .settle_predecessor(
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
+            false,
+            &mut sink,
+        )
+        .unwrap_err();
     assert_eq!(
-        f.settle_predecessor(receipt, false, &mut sink),
-        Err(ForkStockServiceError::ReleaseNotNow(ReleaseWait::NextDrain))
+        err,
+        ForkStockServiceError::ReleaseNotNow(ReleaseWait::NextDrain)
     );
     assert_eq!(f.released(), []);
-    f.settle_predecessor(receipt, true, &mut sink).unwrap();
+    f.settle_predecessor(permitted, true, &mut sink).unwrap();
     assert_eq!(
         f.released(),
         [(1, completion.child, CustodyRetirement::ExecPredecessor)]
-    );
-    assert_eq!(
-        f.settle_predecessor(receipt, true, &mut sink),
-        Err(ForkStockServiceError::StaleExecution)
     );
     // The successor's custody stays with the stock until its own retirement.
     let (drained, released, leaked) = f.teardown(&mut sink);
@@ -347,7 +351,8 @@ fn teardown_drains_every_held_custody_to_the_sink_once_on<T: ChildAddressTags>(m
     f.commit(exec, exec_done);
     let successor = successor(310);
     let lease = f.lease(2);
-    f.stock
+    let _ = f
+        .stock
         .replace_child_for_exec(child_of(exec, 43), successor, page(0x90_0000), lease)
         .unwrap();
     // Child 303 exits and waits in quarantine.
@@ -462,12 +467,16 @@ fn a_foreign_carriers_sink_is_refused_before_anything_moves_on<T: ChildAddressTa
             lease,
         )
         .unwrap();
-    assert_eq!(
-        f.settle_predecessor(receipt, true, &mut foreign),
-        Err(ForkStockServiceError::ForeignCustodySink)
-    );
+    let (permitted, err) = f
+        .settle_predecessor(
+            PermittedExecPredecessor::from_receipt_for_test(receipt),
+            true,
+            &mut foreign,
+        )
+        .unwrap_err();
+    assert_eq!(err, ForkStockServiceError::ForeignCustodySink);
     assert_eq!(f.released().len(), 2);
-    f.settle_predecessor(receipt, true, &mut sink).unwrap();
+    f.settle_predecessor(permitted, true, &mut sink).unwrap();
     assert_eq!(
         f.released()[2],
         (3, completion.child, CustodyRetirement::ExecPredecessor)
@@ -941,7 +950,8 @@ fn an_exec_from_a_foreign_context_or_unissued_binding_is_refused_on<T: ChildAddr
         assert_eq!(f.stock.child_owner(mm(310)), None, "{why} admitted it");
     }
     let lease = f.lease(4);
-    f.stock
+    let _ = f
+        .stock
         .replace_child_for_exec(live, successor, page(0x90_0000), lease)
         .map_err(|(error, _)| error)
         .unwrap();
@@ -1318,7 +1328,12 @@ fn a_child_an_exec_predecessor_or_descriptor_tables_alone_refuse_a_new_carrier_o
         "an owed exec predecessor alone let the stock take a new carrier"
     );
     let mut sink = f.sink();
-    f.settle_predecessor(receipt, true, &mut sink).unwrap();
+    f.settle_predecessor(
+        PermittedExecPredecessor::from_receipt_for_test(receipt),
+        true,
+        &mut sink,
+    )
+    .unwrap();
 
     // Pending COW split tables and quarantine also coexist with a committed
     // child in production; build each through its real entry and isolate it.
@@ -2387,11 +2402,13 @@ fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predece
     let mut sink_b = b.sink();
     let mut cleared = false;
     let mut released_cb = false;
-    assert_eq!(
-        b.stock.settle_exec_predecessor(
+    let predecessor_a = receipt_a.predecessor();
+    let (returned_a, err) = b
+        .stock
+        .settle_exec_predecessor(
             &mut NoTableLedger,
-            receipt_a,
-            absent(receipt_a.predecessor()).unwrap(),
+            PermittedExecPredecessor::from_receipt_for_test(receipt_a),
+            absent(predecessor_a).unwrap(),
             |_| {
                 cleared = true;
                 true
@@ -2401,8 +2418,11 @@ fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predece
                 done(true)
             },
             &mut sink_b,
-        ),
-        Err(ForkStockServiceError::StaleExecution),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ForkStockServiceError::StaleExecution,
         "stock B settled its predecessor using stock A's receipt"
     );
     assert!(!cleared, "foreign receipt ran clear_tables");
@@ -2410,14 +2430,19 @@ fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predece
     assert_eq!(b.released(), [], "foreign receipt released to sink B");
 
     // Stock B's own receipt still settles its predecessor cleanly once.
-    b.settle_predecessor(receipt_b, true, &mut sink_b).unwrap();
+    b.settle_predecessor(
+        PermittedExecPredecessor::from_receipt_for_test(receipt_b),
+        true,
+        &mut sink_b,
+    )
+    .unwrap();
     assert_eq!(
         b.released(),
         [(2, done_b.child, CustodyRetirement::ExecPredecessor)]
     );
 
     let mut sink_a = a.sink();
-    a.settle_predecessor(receipt_a, true, &mut sink_a).unwrap();
+    a.settle_predecessor(returned_a, true, &mut sink_a).unwrap();
     let (drained_a, _, leaked_a) = a.teardown(&mut sink_a);
     assert_eq!(drained_a, 1);
     assert_eq!(leaked_a, Vec::<u8>::new());

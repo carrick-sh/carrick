@@ -469,9 +469,15 @@ pub struct BorrowedExecSettlements<K, T> {
     rows: Vec<(K, super::BorrowedExecCommit<T>)>,
 }
 
+impl<K, T> BorrowedExecSettlements<K, T> {
+    pub const fn new() -> Self {
+        Self { rows: Vec::new() }
+    }
+}
+
 impl<K, T> Default for BorrowedExecSettlements<K, T> {
     fn default() -> Self {
-        Self { rows: Vec::new() }
+        Self::new()
     }
 }
 
@@ -500,6 +506,18 @@ impl<K: PartialEq, T: Copy> BorrowedExecSettlements<K, T> {
         successor: carrick_el1_abi::ReservationMm,
     ) -> bool {
         self.position(key, lender, successor).is_some()
+    }
+
+    /// Whether any adopted borrowed exec names `(lender, successor)`. Reads
+    /// only; spending still requires the exact adoption `key` via [`Self::settle`].
+    pub fn has_pair(
+        &self,
+        lender: carrick_el1_abi::ReservationMm,
+        successor: carrick_el1_abi::ReservationMm,
+    ) -> bool {
+        self.rows
+            .iter()
+            .any(|(_, commit)| commit.lender() == lender && commit.successor() == successor)
     }
 
     /// Spend the settlement of the borrowed exec adopted under `key` from
