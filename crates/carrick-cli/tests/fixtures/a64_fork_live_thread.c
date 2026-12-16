@@ -127,41 +127,6 @@ static void write_str(const char *s, u64 len) {
     }
 }
 
-static void write_hex64(char *buf, u64 *pos, u64 value) {
-    const char hex[] = "0123456789abcdef";
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        buf[(*pos)++] = hex[(value >> shift) & 0xfUL];
-    }
-}
-
-static __attribute__((noinline)) void write_child_id_fail(
-    i64 parent_pid,
-    i64 worker_id,
-    i64 child_pid,
-    i64 child_tid,
-    i64 child_ppid
-) {
-    char buf[128];
-    u64 n = 0;
-    const char p0[] = "CHILD_IDS p=";
-    for (u64 i = 0; p0[i] != '\0'; i++) buf[n++] = p0[i];
-    write_hex64(buf, &n, (u64)parent_pid);
-    const char p1[] = " w=";
-    for (u64 i = 0; p1[i] != '\0'; i++) buf[n++] = p1[i];
-    write_hex64(buf, &n, (u64)worker_id);
-    const char p2[] = " c=";
-    for (u64 i = 0; p2[i] != '\0'; i++) buf[n++] = p2[i];
-    write_hex64(buf, &n, (u64)child_pid);
-    const char p3[] = " t=";
-    for (u64 i = 0; p3[i] != '\0'; i++) buf[n++] = p3[i];
-    write_hex64(buf, &n, (u64)child_tid);
-    const char p4[] = " pp=";
-    for (u64 i = 0; p4[i] != '\0'; i++) buf[n++] = p4[i];
-    write_hex64(buf, &n, (u64)child_ppid);
-    buf[n++] = '\n';
-    sys3(NR_WRITE, 1, (u64)buf, n);
-}
-
 static void write_status_fail(u32 status) {
     char buf[32];
     const char hex[] = "0123456789abcdef";
@@ -273,17 +238,7 @@ void _start(void) {
         if (child_pid <= 0 || child_tid != child_pid || child_pid == parent_pid
             || child_ppid != parent_pid)
         {
-            write_child_id_fail(parent_pid, tid, child_pid, child_tid, child_ppid);
-            if (child_pid <= 0) {
-                die(111);
-            }
-            if (child_tid != child_pid) {
-                die(112);
-            }
-            if (child_pid == parent_pid) {
-                die(113);
-            }
-            die(114);
+            die(101);
         }
         // 2. Verify inherited lock/futex state snapshot and private COW isolation.
         if (__atomic_load_n(&inherited_lock, __ATOMIC_ACQUIRE) != 0x5a5a1234U
