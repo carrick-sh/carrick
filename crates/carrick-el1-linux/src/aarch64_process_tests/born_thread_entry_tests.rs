@@ -172,7 +172,7 @@ fn loaded_call(
 }
 
 /// Run the production scheduler's switch-in on `fixture.slot`.
-fn switch_in(
+pub(super) fn switch_in(
     fixture: &'static Fixture,
     task: &'static CurrentTask,
     cpu: &mut crate::sched::FakeCpu,
