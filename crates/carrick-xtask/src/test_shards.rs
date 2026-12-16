@@ -171,6 +171,8 @@ fn capture_records(
         .env("CARRICK_TEST_CAPTURE", temp.path().join("commands"))
         .env("CARRICK_TEST_BATCH_RECORDS", &log)
         .env_remove("CARRICK_TEST_BATCH_UNIT")
+        .env_remove("RUST_TEST_THREADS")
+        .env_remove("RUST_MIN_STACK")
         .env("CARRICK_TEST_XTASK", snapshot_xtask(temp.path())?)
         .status()?;
     if !status.success() {
