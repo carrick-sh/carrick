@@ -376,16 +376,19 @@ impl PreemptionState {
     /// the expired slice is rejected as stale.
     pub fn refresh_fairness_slice_for_signal(&mut self, binding: &ExecutorBinding) -> bool {
         let executor = binding.executor();
+        let now = self.clock.now();
         let eligible = self.residencies.get(&executor).is_some_and(|r| {
+            let fairness_due = r.reasons.contains(PreemptionReasons::FAIRNESS)
+                || now.saturating_duration_since(r.start) >= r.budget.quantum();
             r.binding == *binding
-                && r.reasons == PreemptionReasons::FAIRNESS
+                && r.reasons.difference(PreemptionReasons::FAIRNESS).is_empty()
+                && fairness_due
                 && r.signal_slice_refreshes < MAX_SIGNAL_SLICE_REFRESHES
         });
         if !eligible {
             return false;
         }
         let next_ticket = self.next_ticket();
-        let now = self.clock.now();
         let deadline = {
             let Some(residency) = self.residencies.get_mut(&executor) else {
                 return false;

@@ -3977,11 +3977,17 @@ impl SoftA64ExitService {
         &self,
         lane: &Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
     ) -> Result<(), TrapError> {
-        let engine = lane.seat().engine()?;
-        if engine.el1_operation_suspended() {
-            return Ok(());
-        }
-        let slot = engine.mailbox_slot().unwrap_or(SOFT_A64_SEAT_SLOT);
+        let slot = if let Some(carrier) = lane.seat().carrier.as_ref() {
+            let engine = carrier
+                .engine()
+                .ok_or_else(|| TrapError::Hypervisor("the soft A64 carrier has retired".into()))?;
+            if engine.el1_operation_suspended() {
+                return Ok(());
+            }
+            engine.mailbox_slot().unwrap_or(SOFT_A64_SEAT_SLOT)
+        } else {
+            SOFT_A64_SEAT_SLOT
+        };
         let dispatcher = self
             .host
             .dispatcher
