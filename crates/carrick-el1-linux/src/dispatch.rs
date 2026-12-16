@@ -1682,54 +1682,6 @@ fn native_host_file_fault(
     }
 }
 
-#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
-const fn arm_initial_root_keeps_host_route(
-    call: carrick_personality_linux::native_host_file::HostFileCall,
-) -> bool {
-    use carrick_personality_linux::native_host_file::{HostFileCall, LINUX_AT_EMPTY_PATH};
-    if call.child_venue_only() {
-        return true;
-    }
-    let at_empty = LINUX_AT_EMPTY_PATH as u64;
-    match call {
-        // The ARM root's filesystem and host-opened descriptor table live in
-        // the host FileTable/FsView (no native child RootFs). Path calls and
-        // non-stdio descriptor calls keep their host route so one authority
-        // owns the root's fd namespace and regular/synthetic/socket files,
-        // while implicit stdio (0..=2), file mmap and readiness sets keep
-        // their staged venues.
-        HostFileCall::Openat { .. }
-        | HostFileCall::Chdir { .. }
-        | HostFileCall::Readlinkat { .. }
-        | HostFileCall::Statfs { .. }
-        | HostFileCall::Xattr { .. }
-        | HostFileCall::Fchmod { .. }
-        | HostFileCall::Fchown { .. } => true,
-        HostFileCall::Faccessat { flags, .. } => flags & at_empty == 0,
-        HostFileCall::Newfstatat { dirfd, flags, .. }
-        | HostFileCall::Statx { dirfd, flags, .. } => {
-            flags & at_empty == 0 || !matches!(dirfd, 0..=2)
-        }
-        HostFileCall::Read { fd, .. }
-        | HostFileCall::Readv { fd, .. }
-        | HostFileCall::Pread { fd, .. }
-        | HostFileCall::Write { fd, .. }
-        | HostFileCall::Writev { fd, .. }
-        | HostFileCall::Pwrite64 { fd, .. }
-        | HostFileCall::Pwritev { fd, .. }
-        | HostFileCall::Lseek { fd, .. }
-        | HostFileCall::Getdents64 { fd, .. }
-        | HostFileCall::Ioctl { fd, .. }
-        | HostFileCall::Fstat { fd, .. }
-        | HostFileCall::Fstatfs { fd, .. }
-        | HostFileCall::Fsync { fd }
-        | HostFileCall::Syncfs { fd }
-        | HostFileCall::SyncFileRange { fd, .. }
-        | HostFileCall::Fallocate { fd, .. } => !matches!(fd, 0..=2),
-        _ => false,
-    }
-}
-
 /// Route a native SVC through the host-file venue. `None` keeps the call on
 /// its existing route; the descriptor is resolved in the caller's own ring
 /// namespace by `descriptor`.
@@ -1777,10 +1729,49 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
             frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
         ],
     )?;
-    if origin == carrick_core_abi::service::ServiceOrigin::Initial
-        && arm_initial_root_keeps_host_route(call)
-    {
-        return None;
+    if origin == carrick_core_abi::service::ServiceOrigin::Initial {
+        let at_empty = carrick_personality_linux::native_host_file::LINUX_AT_EMPTY_PATH as u64;
+        // The ARM root's filesystem and host-opened descriptor table live in
+        // the host FileTable/FsView (no native child RootFs). Path calls and
+        // non-stdio descriptor calls keep their host route so one authority
+        // owns the root's fd namespace and regular/synthetic/socket files,
+        // while implicit stdio (0..=2), file mmap and readiness sets keep
+        // their staged venues.
+        let keeps_host_route = call.child_venue_only()
+            || match call {
+                HostFileCall::Openat { .. }
+                | HostFileCall::Chdir { .. }
+                | HostFileCall::Readlinkat { .. }
+                | HostFileCall::Statfs { .. }
+                | HostFileCall::Xattr { .. }
+                | HostFileCall::Fchmod { .. }
+                | HostFileCall::Fchown { .. } => true,
+                HostFileCall::Faccessat { flags, .. } => flags & at_empty == 0,
+                HostFileCall::Newfstatat { dirfd, flags, .. }
+                | HostFileCall::Statx { dirfd, flags, .. } => {
+                    flags & at_empty == 0 || !matches!(dirfd, 0..=2)
+                }
+                HostFileCall::Read { fd, .. }
+                | HostFileCall::Readv { fd, .. }
+                | HostFileCall::Pread { fd, .. }
+                | HostFileCall::Write { fd, .. }
+                | HostFileCall::Writev { fd, .. }
+                | HostFileCall::Pwrite64 { fd, .. }
+                | HostFileCall::Pwritev { fd, .. }
+                | HostFileCall::Lseek { fd, .. }
+                | HostFileCall::Getdents64 { fd, .. }
+                | HostFileCall::Ioctl { fd, .. }
+                | HostFileCall::Fstat { fd, .. }
+                | HostFileCall::Fstatfs { fd, .. }
+                | HostFileCall::Fsync { fd }
+                | HostFileCall::Syncfs { fd }
+                | HostFileCall::SyncFileRange { fd, .. }
+                | HostFileCall::Fallocate { fd, .. } => !matches!(fd, 0..=2),
+                _ => false,
+            };
+        if keeps_host_route {
+            return None;
+        }
     }
     let mut namespace = NativeNamespace {
         table,
