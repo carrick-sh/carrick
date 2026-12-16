@@ -4161,3 +4161,294 @@ fn arm_unported_io_setup_with_pending_host_work_rewinds_and_counts_enosys_once_o
     );
     assert_eq!(counters.forwarded[0].load(Ordering::Relaxed), 0);
 }
+
+/// #4118 production-entry ARM witness: caught-signal delivery and
+/// `rt_sigreturn` each copy a ~5 KiB signal frame in EL1 and must re-anchor
+/// an ongoing preemption slice at `seal_entry_exit_with`, so an EL1 signal
+/// transition slower than `PREEMPT_SLICE_NS` cannot ERET to EL0 with
+/// `CNTV_CVAL` already expired and livelock at zero EL0 instructions (the Go
+/// `SIGURG` async-preemption stall). A no-op signal checkpoint and a failing
+/// `rt_sigreturn` (`-EFAULT`) must leave an ongoing slice untouched.
+#[test]
+fn arm_signal_delivery_and_sigreturn_reanchor_preemption_slice() {
+    const RESTORED_PC: u64 = 0x1_eeb0;
+    const RESTORED_X0: u64 = 0x51a0_0001_2345_6789;
+    const HANDLER_PC: u64 = 0x70_0000;
+    const TRAMPOLINE_AFTER_SVC_PC: u64 = carrick_syscall_abi::LINUX_SIGRETURN_TRAMPOLINE_BASE + 8;
+
+    let mut env = new_live_position_fixture();
+    let slot = env.fixture.slot;
+    let zone = env.fixture.zone;
+    let sigurg = Signal::from_number(23).unwrap();
+    let stack = carrick_test_support::GuestUserBuffer::zeroed(16384);
+    let sp_top = stack.va_at(stack.len());
+
+    // Queue one peer (e.g. Go's ring-owned sysmon) on this slot so an ongoing
+    // preemption slice is active.
+    let peer = zone
+        .alloc_record(carrick_sched_core::ThreadIdentity {
+            tid: 42,
+            serial: 42_000,
+            mm: env.fixture.task.mm.key.load(Ordering::Relaxed),
+            file_table: 1,
+            generation: 1,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 0,
+            lifecycle_page: 0,
+            control_slot: 0,
+        })
+        .expect("alloc queued peer");
+    assert!(zone.mark_native_owned(peer));
+    assert!(
+        zone.requeue_preempted(slot, peer, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    assert_eq!(zone.slot(slot).queued(), 1);
+
+    {
+        let words = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, env.fixture.address);
+        with_admitted_process(
+            env.source,
+            &env.fixture.task,
+            Aarch64EntryContext::saved(&words),
+            env.ttbr0,
+            env.fixture.page,
+            env.fixture.control,
+            &mut env.service,
+            |entry| {
+                entry
+                    .rt_sigaction(
+                        sigurg,
+                        Some(Action {
+                            disposition: Disposition::Handler(HandlerAddress(HANDLER_PC)),
+                            mask: carrick_signal_core::SignalSet::EMPTY,
+                            restorer: None,
+                            ..Default::default()
+                        }),
+                    )
+                    .unwrap();
+                entry
+                    .tgkill(
+                        SignalThreadSelector::from_abi(41),
+                        SignalThreadSelector::from_abi(41),
+                        SignalRequest::from_abi(23).unwrap(),
+                        SignalInfo::Generated(None),
+                    )
+                    .unwrap();
+            },
+        )
+        .unwrap();
+    }
+
+    let task_slice = core::slice::from_ref(&env.fixture.task);
+    let mut cpu = crate::sched::FakeCpu {
+        ttbr: (env.ttbr0, env.ttbr0),
+        ..Default::default()
+    };
+    cpu.regs.sp_el0 = sp_top.raw();
+    let slice = cpu.freq / 1000 * 2;
+    let initial_since = 10_000;
+    let initial_cval = initial_since + slice;
+    zone.slot(slot).restart_slice(initial_since);
+    zone.slot(slot).set_timer_cval(initial_cval);
+    cpu.timer = Some(initial_cval);
+
+    // Step 1: caught-signal delivery finishes after `10 * slice` (simulating a
+    // slow ~20 ms EL1 frame copy-out). Sealing the return must re-anchor the
+    // slice at `cpu.now + slice` rather than returning with `initial_cval <= now`.
+    cpu.now = initial_since + slice * 10;
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0,
+        elr: RESTORED_PC,
+        slot: u64::from(slot.raw()),
+        ..Default::default()
+    };
+    frame.x[0] = RESTORED_X0;
+    assert_eq!(
+        crate::dispatch::arm_signal_user_return_with_cpu(
+            &mut frame,
+            &env.fixture.task,
+            env.fixture.page,
+            env.fixture.control,
+            zone,
+            &mut cpu,
+            env.ttbr0,
+            true,
+            &mut env.service,
+        ),
+        carrick_el1_abi::Action::Served
+    );
+    assert_eq!(frame.elr, HANDLER_PC);
+    assert_eq!(
+        crate::dispatch::seal_entry_exit_with(
+            &frame,
+            carrick_el1_abi::Action::Served,
+            zone,
+            &mut cpu,
+        ),
+        crate::sched::El1Exit::Served
+    );
+    let delivered_cval = cpu.now + slice;
+    assert_eq!(
+        cpu.timer,
+        Some(delivered_cval),
+        "caught-signal delivery must re-anchor an expired preemption slice before ERET"
+    );
+    assert_eq!(zone.slot(slot).timer_cval(), delivered_cval);
+    assert_eq!(zone.slot(slot).queued_since(), cpu.now);
+
+    // Negative control 1: a no-op signal checkpoint with no pending signal
+    // must not extend the ongoing slice.
+    let since_after_delivery = zone.slot(slot).queued_since();
+    cpu.now += slice / 4;
+    assert_eq!(
+        crate::dispatch::arm_signal_user_return_with_cpu(
+            &mut frame,
+            &env.fixture.task,
+            env.fixture.page,
+            env.fixture.control,
+            zone,
+            &mut cpu,
+            env.ttbr0,
+            true,
+            &mut env.service,
+        ),
+        carrick_el1_abi::Action::Served
+    );
+    assert_eq!(
+        crate::dispatch::seal_entry_exit_with(
+            &frame,
+            carrick_el1_abi::Action::Served,
+            zone,
+            &mut cpu,
+        ),
+        crate::sched::El1Exit::Served
+    );
+    assert_eq!(
+        cpu.timer,
+        Some(delivered_cval),
+        "no-op signal checkpoint must not extend an ongoing slice"
+    );
+    assert_eq!(zone.slot(slot).queued_since(), since_after_delivery);
+
+    // Step 2: `rt_sigreturn` finishes after `10 * slice` (simulating ~20 ms
+    // signal-frame restoration in EL1). Sealing must re-anchor the slice so
+    // EL0 executes at `RESTORED_PC` instead of taking an immediate timer IRQ.
+    let counters = carrick_el1_abi::Counters::new();
+    let cache = carrick_el1_abi::InotifyNameCache::new();
+    frame.esr = 0x5600_0000;
+    frame.elr = TRAMPOLINE_AFTER_SVC_PC;
+    frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    frame.x[8] = 139; // SYS_rt_sigreturn
+    cpu.now = delivered_cval + slice * 10;
+
+    let mut saved = Box::new(Aarch64ParkedContext::ZERO);
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let action = crate::dispatch::resolve_arm_process_route(
+        route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(action, carrick_el1_abi::Action::Served);
+    assert_eq!(frame.elr, RESTORED_PC);
+    assert_eq!(frame.x[0], RESTORED_X0);
+    assert_eq!(
+        crate::dispatch::seal_entry_exit_with(&frame, action, zone, &mut cpu),
+        crate::sched::El1Exit::Served
+    );
+    let restored_cval = cpu.now + slice;
+    assert_eq!(
+        cpu.timer,
+        Some(restored_cval),
+        "rt_sigreturn must re-anchor an expired preemption slice before ERET"
+    );
+    assert_eq!(zone.slot(slot).timer_cval(), restored_cval);
+    assert_eq!(zone.slot(slot).queued_since(), cpu.now);
+
+    // Negative control 2: a failing `rt_sigreturn` (`-EFAULT` on an invalid
+    // signal frame pointer) must not extend the ongoing slice.
+    let since_after_sigreturn = zone.slot(slot).queued_since();
+    cpu.now += slice / 4;
+    cpu.regs.sp_el0 = 0x10;
+    frame.esr = 0x5600_0000;
+    frame.elr = TRAMPOLINE_AFTER_SVC_PC;
+    frame.syscall_position = carrick_guest_arch::SavedSyscallPcWord::new(
+        carrick_sched_core::SavedSyscallPc::AfterSyscall,
+    );
+    frame.x[8] = 139;
+    crate::sched::ThreadCpu::save(&mut cpu, &frame, &mut saved);
+    let bad_route = crate::dispatch::dispatch_arm_syscall_with_native_process(
+        &mut frame,
+        &counters,
+        task_slice,
+        &[],
+        &[],
+        &[],
+        &[],
+        &cache,
+        Some(crate::dispatch::Zone {
+            tables: zone,
+            cpu: &mut cpu,
+            user: &crate::sched::HardwareUserWord,
+        }),
+        None,
+        Some(env.fixture),
+        env.fixture.page,
+        env.fixture.control,
+        Aarch64EntryContext::saved(&saved),
+        env.ttbr0,
+        &mut env.service,
+        |_| core::ptr::null_mut(),
+    )
+    .unwrap();
+    let bad_action = crate::dispatch::resolve_arm_process_route(
+        bad_route,
+        &mut frame,
+        &counters,
+        task_slice,
+        || false,
+    );
+    assert_eq!(bad_action, carrick_el1_abi::Action::Served);
+    assert_eq!(
+        frame.x[0],
+        carrick_syscall_abi::LINUX_EFAULT.guest_retval() as u64
+    );
+    assert_eq!(
+        crate::dispatch::seal_entry_exit_with(&frame, bad_action, zone, &mut cpu),
+        crate::sched::El1Exit::Served
+    );
+    assert_eq!(
+        cpu.timer,
+        Some(restored_cval),
+        "failed rt_sigreturn must not extend an ongoing slice"
+    );
+    assert_eq!(zone.slot(slot).queued_since(), since_after_sigreturn);
+}
