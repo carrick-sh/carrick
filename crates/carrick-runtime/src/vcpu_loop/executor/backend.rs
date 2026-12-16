@@ -896,14 +896,14 @@ impl std::fmt::Display for NativeMemberForwardRefusal {
     }
 }
 
-/// Classify a non-Halt, non-RootExit EL0 exit returned on an idle HVF zone
-/// slot (`Aarch64PersistentExecutor::wait_in_guest`).
+/// Classify a non-Halt, non-RootExit EL0 exit returned on an idle persistent
+/// AArch64 zone slot (`Aarch64PersistentExecutor::wait_in_guest`).
 ///
 /// When a ring-owned member is `current` on `slot`, refuse it with the typed,
 /// counted, named [`GuestIdleExit::NativeMemberForwardUnsupported`] outcome
 /// rather than misclassifying it as a hypervisor error (#4118 P0 #1). Any
 /// host-owned or unowned unexpected EL0 exit retains the hypervisor diagnostic.
-pub(crate) fn classify_hvf_idle_el0_exit(
+pub(crate) fn classify_persistent_idle_el0_exit(
     zone: &carrick_el1_abi::ZoneTables,
     slot: carrick_el1_abi::SlotId,
     other: carrick_aarch64::Aarch64Exit,
@@ -927,7 +927,7 @@ pub(crate) fn classify_hvf_idle_el0_exit(
                     slot,
                     zone.record_ref(record),
                     native,
-                    "hvf_idle",
+                    "persistent_idle",
                 ),
             ));
         }
@@ -2491,7 +2491,7 @@ impl<V: Aarch64PersistentCarrier> PersistentExecutor for HvpatchPersistentExecut
                     V::retire_idle_root_exit_vcpu_root(lifecycle, vcpu)
                 })?),
             ),
-            other => classify_hvf_idle_el0_exit(zone, slot, other),
+            other => classify_persistent_idle_el0_exit(zone, slot, other),
         }
     }
 
@@ -2803,8 +2803,8 @@ fn publish_zone_slot<V: Aarch64PersistentCarrier>(
 }
 
 #[cfg(test)]
-mod hvf_native_member_forward_tests {
-    use super::{GuestIdleExit, TrapError, classify_hvf_idle_el0_exit};
+mod persistent_native_member_forward_tests {
+    use super::{GuestIdleExit, TrapError, classify_persistent_idle_el0_exit};
 
     fn zeroed_zone() -> Box<carrick_el1_abi::ZoneTables> {
         let layout = std::alloc::Layout::new::<carrick_el1_abi::ZoneTables>();
@@ -2816,13 +2816,13 @@ mod hvf_native_member_forward_tests {
         }
     }
 
-    /// #4118 P0 #1: an idle HVF vCPU that exits EL0 on a ring-owned member's
-    /// plain syscall forward returns the typed, counted, named
-    /// `GuestIdleExit::NativeMemberForwardUnsupported` outcome rather than a
-    /// hypervisor error, while a host-owned unexpected EL0 exit keeps the
-    /// hypervisor diagnostic and does not bump the refusal counter.
+    /// #4118 P0 #1: an idle persistent AArch64 vCPU that exits EL0 on a
+    /// ring-owned member's plain syscall forward returns the typed, counted,
+    /// named `GuestIdleExit::NativeMemberForwardUnsupported` outcome rather
+    /// than a hypervisor error, while a host-owned unexpected EL0 exit keeps
+    /// the hypervisor diagnostic and does not bump the refusal counter.
     #[test]
-    fn hvf_idle_el0_syscall_from_native_member_returns_typed_counted_refusal() {
+    fn persistent_idle_el0_syscall_from_native_member_returns_typed_counted_refusal() {
         let zone = zeroed_zone();
         let slot = carrick_el1_abi::SlotId::from_index(0).unwrap();
         let member = zone
@@ -2854,12 +2854,12 @@ mod hvf_native_member_forward_tests {
             resume_pc: 0x4004,
             current_guest_sp: None,
         };
-        let outcome = classify_hvf_idle_el0_exit(&zone, slot, syscall_exit)
-            .expect("native-owned member forward on HVF idle must return typed outcome, not TrapError::Hypervisor");
+        let outcome = classify_persistent_idle_el0_exit(&zone, slot, syscall_exit)
+            .expect("native-owned member forward on persistent idle must return typed outcome, not TrapError::Hypervisor");
         let GuestIdleExit::NativeMemberForwardUnsupported(refusal) = outcome else {
             panic!("expected NativeMemberForwardUnsupported, got {outcome:?}");
         };
-        assert_eq!(refusal.lane, "hvf_idle");
+        assert_eq!(refusal.lane, "persistent_idle");
         assert_eq!(refusal.slot, slot);
         assert_eq!(refusal.record, zone.record_ref(member));
         assert_eq!(refusal.native, Some(64));
@@ -2899,7 +2899,7 @@ mod hvf_native_member_forward_tests {
                 .is_queued()
         );
         assert_eq!(host_zone.switch_in(slot, &passes), Some(host_rec));
-        let err = classify_hvf_idle_el0_exit(
+        let err = classify_persistent_idle_el0_exit(
             &host_zone,
             slot,
             carrick_aarch64::Aarch64Exit::Syscall {
