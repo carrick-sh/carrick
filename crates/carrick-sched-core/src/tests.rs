@@ -8618,3 +8618,103 @@ fn queued_on_cpu_counts_only_the_slots_bound_to_that_cpu() {
     assert_eq!(zone.queued_on_cpu(1), 1, "CPU 1's slot holds one thread");
     assert_eq!(zone.queued_on_cpu(2), 0, "no slot is bound to CPU 2");
 }
+
+/// #4141 (single slice owner): a host-loaded slot bound to the neutral
+/// scheduler (`current == None`, `installed_space != 0`, `driver != None`,
+/// `bound_cpu != None`) suppresses the ring's competing slice clock in
+/// `slice_end` and turns `WakeEffects::apply`'s `queued_own` into
+/// `mark_pending_host_work` instead of `arm_slice_timer`. Ring-loaded
+/// (`current.is_some()`), idle (`installed_space == 0`), and unbound
+/// (`bound_cpu.is_none()`) slots keep the ring's slice clock unchanged.
+#[test]
+fn host_loaded_scheduler_slot_consolidates_slice_clock_to_neutral_scheduler() {
+    struct CountingMechanics {
+        slice_armed: usize,
+        host_work: usize,
+    }
+    impl WakeMechanics for CountingMechanics {
+        fn send_resched(&mut self, _: SlotId) -> bool {
+            false
+        }
+        fn queue_tick(&self) -> u64 {
+            100
+        }
+        fn arm_slice_timer(&mut self) {
+            self.slice_armed += 1;
+        }
+        fn mark_pending_host_work(&mut self) {
+            self.host_work += 1;
+        }
+    }
+
+    let zone = zone();
+    let slot = SLOT;
+    let passes = OwedPasses::new();
+    let ident = |tid: u64, serial: u64| ThreadIdentity {
+        tid,
+        serial,
+        mm: MM,
+        ..ThreadIdentity::default()
+    };
+    let rec = zone
+        .current_or_new(slot, ident(1, 1))
+        .expect("queued record");
+    assert!(zone.requeue_preempted(slot, rec, &passes).is_queued());
+    assert_eq!(zone.slot(slot).queued(), 1);
+
+    // Unbound slot: not host-loaded on scheduler -> slice clock stays active.
+    assert!(!zone.slot_host_loaded_on_scheduler(slot));
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+
+    // Host-loaded slot bound to scheduler: current=None, installed_space!=0,
+    // driver=Some, bound_cpu=Some.
+    host_publish(&zone, slot, MM, Some(0), 0);
+    assert!(zone.slot_host_loaded_on_scheduler(slot));
+    assert_eq!(
+        zone.slice_end(slot, 100, 200),
+        None,
+        "host-loaded scheduler slot must not arm competing ring slice clock"
+    );
+    let mut effects = WakeEffects::default();
+    effects.queued_own = true;
+    let mut mech = CountingMechanics {
+        slice_armed: 0,
+        host_work: 0,
+    };
+    effects.apply(&zone, slot, WakerQueue::Unobserved, &mut mech);
+    assert_eq!(mech.slice_armed, 0, "must not arm competing slice timer");
+    assert_eq!(
+        mech.host_work, 1,
+        "must notify host boundary so neutral scheduler observes zone demand"
+    );
+
+    // Negative control 1: switched-in ring thread (`current = Some(...)`)
+    // keeps the ring's slice clock. Queue a second record, then switch in the
+    // head through the real `switch_in_full` path so `current == Some(...)`
+    // while 1 peer remains queued.
+    let rec2 = zone
+        .current_or_new(slot, ident(2, 2))
+        .expect("second queued record");
+    assert!(zone.requeue_preempted(slot, rec2, &passes).is_queued());
+    let switched = zone
+        .switch_in_full(slot, &passes)
+        .expect("switch in ring record");
+    assert_eq!(zone.slot(slot).current(), Some(switched.record()));
+    assert_eq!(zone.slot(slot).queued(), 1);
+    assert!(!zone.slot_host_loaded_on_scheduler(slot));
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+    let mut mech_ring = CountingMechanics {
+        slice_armed: 0,
+        host_work: 0,
+    };
+    effects.apply(&zone, slot, WakerQueue::Unobserved, &mut mech_ring);
+    assert_eq!(mech_ring.slice_armed, 1);
+    assert_eq!(mech_ring.host_work, 0);
+
+    // Negative control 2: unbound slot (`bound_cpu = None`) keeps ring clock.
+    let _ = switched;
+    zone.clear_current(slot);
+    zone.publish_slot(slot, MM, None, 0, &OwedPasses::new());
+    assert!(!zone.slot_host_loaded_on_scheduler(slot));
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+}
