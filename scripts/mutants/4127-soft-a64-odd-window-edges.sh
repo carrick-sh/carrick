@@ -41,9 +41,9 @@ done
 
 find_el1_elf() {
     local elf
-    elf=$(find "${CARGO_TARGET_DIR:-target}/debug/build" \
+    elf=$(find "${CARGO_TARGET_DIR:-target}/release/build" "${CARGO_TARGET_DIR:-target}/debug/build" \
         -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' \
-        -type f -print -quit 2>/dev/null || true)
+        -type f -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2- || true)
     [ -n "$elf" ] || return 1
     case $elf in /*) ;; *) elf="$repo/$elf" ;; esac
     printf '%s\n' "$elf"
@@ -58,10 +58,17 @@ if [ -z "${CARRICK_A64_ELF:-}" ]; then
 fi
 
 el1_rebuilt=0
+load_pids=()
+stop_load() {
+    [ "${#load_pids[@]}" -eq 0 ] || kill "${load_pids[@]}" 2>/dev/null || true
+    wait 2>/dev/null || true
+    load_pids=()
+}
 restore() {
+    stop_load
     git checkout -- "${mutated_files[@]}" 2>/dev/null || true
     if [ "$el1_rebuilt" -eq 1 ]; then
-        cargo build -p carrick-el1-image > "$logs/el1-restore.log" 2>&1 || true
+        cargo build --release -p carrick-el1-image > "$logs/el1-restore.log" 2>&1 || true
     fi
 }
 trap restore EXIT
@@ -103,6 +110,51 @@ for w in "$W_ASYNC" "$W_BOUNCE" "$W_FUTEX"; do
     esac
 done
 
+# 20x under-load population on W_ASYNC (paired with main's 3728 20x runs) plus
+# 5x under-load on each deterministic edge witness.
+export CARRICK_ALLOW_LOAD=1
+for _ in $(seq $(($(nproc) * 2))); do
+    (while :; do :; done) &
+    load_pids+=($!)
+done
+echo "load: ${#load_pids[@]} busy loops"
+pop_ok=0
+pop_fail=0
+for i in $(seq 1 "${RUNS:-20}"); do
+    if cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone \
+        -- --ignored --nocapture --exact "$W_ASYNC" > "$logs/load-async-$i.log" 2>&1; then
+        pop_ok=$((pop_ok + 1))
+        summary=$(grep -E 'soft odd-seqlock SIGTERM:' "$logs/load-async-$i.log" | tail -1 || true)
+        echo "load async $i: pass $summary"
+    else
+        pop_fail=$((pop_fail + 1))
+        echo "load async $i: FAIL (see $logs/load-async-$i.log)"
+        tail -20 "$logs/load-async-$i.log"
+    fi
+done
+echo "population under load ($W_ASYNC): runs=${RUNS:-20} ok=$pop_ok failed=$pop_fail"
+edge_fail=0
+for w in "$W_BOUNCE" "$W_FUTEX"; do
+    e_ok=0
+    e_fail=0
+    for i in $(seq 1 5); do
+        if cargo test --release -p carrick-softcpu-aarch64-host --test soft_zone \
+            -- --ignored --nocapture --exact "$w" > "$logs/load-$w-$i.log" 2>&1; then
+            e_ok=$((e_ok + 1))
+        else
+            e_fail=$((e_fail + 1))
+            echo "load $w $i: FAIL (see $logs/load-$w-$i.log)"
+            tail -20 "$logs/load-$w-$i.log"
+        fi
+    done
+    echo "population under load ($w): runs=5 ok=$e_ok failed=$e_fail"
+    edge_fail=$((edge_fail + e_fail))
+done
+stop_load
+if [ "$pop_fail" -ne 0 ] || [ "$edge_fail" -ne 0 ]; then
+    exit 1
+fi
+
 status=0
 expect_kill() {
     local label=$1
@@ -132,6 +184,7 @@ soft_mark_block='        if ingress.entry_action(&self.external_signals)
         }
 '
 replace "$soft_mark_block" '' "$soft_a64"
+expect_kill "M1-async" "$W_ASYNC"
 expect_kill "M1-bounce" "$W_BOUNCE"
 expect_kill "M1-futex" "$W_FUTEX"
 git checkout -- "$soft_a64"
@@ -174,7 +227,7 @@ replace \
     'Some(state) if state.has_pending_host_work() => false,' \
     "$dispatch_rs"
 el1_rebuilt=1
-if cargo build -p carrick-el1-image > "$logs/m4-el1-build.log" 2>&1; then
+if cargo build --release -p carrick-el1-image > "$logs/m4-el1-build.log" 2>&1; then
     CARRICK_A64_ELF=$(find_el1_elf)
     export CARRICK_A64_ELF
     expect_kill "M4-futex" "$W_FUTEX"
@@ -184,7 +237,7 @@ else
     status=1
 fi
 git checkout -- "$dispatch_rs"
-cargo build -p carrick-el1-image > "$logs/el1-restore.log" 2>&1
+cargo build --release -p carrick-el1-image > "$logs/el1-restore.log" 2>&1
 el1_rebuilt=0
 
 exit "$status"

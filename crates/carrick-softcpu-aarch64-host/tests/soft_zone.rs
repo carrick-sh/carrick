@@ -1658,6 +1658,62 @@ struct OddWindowRecoveryBoundary {
     post_sample: OddWindowRecoverySample,
 }
 
+fn host_process_signal_pending() -> bool {
+    carrick_signal_linux::has_process_pending()
+}
+
+fn clear_host_signal_pending() {
+    carrick_signal_linux::clear_proc_pending();
+    carrick_signal_linux::clear_thread_pending();
+}
+
+impl OddWindowRecoveryBoundary {
+    fn capture<E>(
+        publish: &mut dyn FnMut() -> Result<(), E>,
+        counters: &carrick_el1_abi::Counters,
+    ) -> (Self, Result<(), E>) {
+        let pending_before_publish = host_process_signal_pending();
+        let pending_host_work_at_boundary =
+            carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
+        let result = publish();
+        let pending_after_publish = host_process_signal_pending();
+        let post_sample = OddWindowRecoverySample::from_counters(counters);
+        (
+            Self {
+                pending_before_publish,
+                pending_after_publish,
+                pending_host_work_at_boundary,
+                post_sample,
+            },
+            result,
+        )
+    }
+}
+
+fn withhold_pending_sigterm_in_odd_window<E>(
+    ctx: &carrick_kernel::kernel::KernelContext,
+    publish: &mut dyn FnMut() -> Result<(), E>,
+    require_before: bool,
+    context: &str,
+) -> Result<(), E> {
+    let control = ctx.thread().control_slot();
+    control.with_zone_record_seqlock_odd_for_test(|| {
+        assert!(control.zone_record().is_none());
+        if require_before {
+            assert!(
+                host_process_signal_pending(),
+                "{context}: expected pending SIGTERM before odd-window publish"
+            );
+        }
+        let result = publish();
+        assert!(
+            host_process_signal_pending(),
+            "{context}: odd seqlock must withhold SIGTERM"
+        );
+        result
+    })
+}
+
 /// Send a real host `SIGTERM` through `SoftSignalGlue` and wait for the pump
 /// thread to finish its drain pass so its one-shot kick is already queued
 /// before the deterministic odd-window witnesses proceed past setup (#4127).
@@ -1883,23 +1939,14 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             if site == SoftSignalPublishSite::PreEntry
                 && awaiting_in_hook.swap(false, Ordering::AcqRel)
             {
-                let pending_before_publish = carrick_signal_linux::has_process_pending();
-                let pending_host_work_at_boundary =
-                    carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
-                let result = publish();
-                let pending_after_publish = carrick_signal_linux::has_process_pending();
-                let post_sample = retained_in_hook
+                let retained = retained_in_hook
                     .lock()
                     .unwrap()
-                    .as_ref()
-                    .map(|r| OddWindowRecoverySample::from_counters(r.el1_counters()))
+                    .clone()
                     .expect("retained EL1 metadata available at recovery boundary");
-                *recovery_boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
-                    pending_before_publish,
-                    pending_after_publish,
-                    pending_host_work_at_boundary,
-                    post_sample,
-                });
+                let (boundary, result) =
+                    OddWindowRecoveryBoundary::capture(publish, retained.el1_counters());
+                *recovery_boundary_in_hook.lock().unwrap() = Some(boundary);
                 recovered_in_hook.store(true, Ordering::Release);
                 return result;
             }
@@ -1913,7 +1960,7 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
             if !arm_in_hook.load(Ordering::Acquire) {
                 return publish();
             }
-            let pending_at_hook_entry = carrick_signal_linux::has_process_pending();
+            let pending_at_hook_entry = host_process_signal_pending();
             if !control.native_signal_owner() {
                 // Not the path under test; record it when it could carry the
                 // SIGTERM so a miss names its path instead of a bare 0.
@@ -1937,9 +1984,9 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
                     control.zone_record().is_none(),
                     "odd seqlock must hide zone_record during publish_ingress"
                 );
-                let pending_in_window = carrick_signal_linux::has_process_pending();
+                let pending_in_window = host_process_signal_pending();
                 let result = publish();
-                let pending_after_publish = carrick_signal_linux::has_process_pending();
+                let pending_after_publish = host_process_signal_pending();
                 if pending_in_window {
                     if site != SoftSignalPublishSite::SyscallCompletion {
                         let pre = retained_in_hook
@@ -1976,8 +2023,7 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
     });
     guard.handle = host_thread.lock().unwrap().take();
     drop(guard);
-    carrick_signal_linux::clear_proc_pending();
-    carrick_signal_linux::clear_thread_pending();
+    clear_host_signal_pending();
     let events = std::mem::take(&mut *odd_window_events.lock().unwrap());
     // One line per run, so a population of runs can be tallied by the site
     // that carried the SIGTERM and by whether #3704's pre-window predicate
@@ -2049,9 +2095,20 @@ fn soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root(
         run.reply_census
     );
     assert_eq!(
-        post_futex_fwd + post_irq_host_work,
-        0,
-        "pending_host_work must not fire again after odd-window recovery: boundary={boundary:?} final={final_sample:?} census={:?}",
+        post_futex_fwd, 0,
+        "no additional FUTEX_WAKE_PRIVATE forward may occur after odd-window recovery: boundary={boundary:?} final={final_sample:?} census={:?}",
+        run.reply_census
+    );
+    // When recovery exited through a forwarded FUTEX_WAKE_PRIVATE, the recovery
+    // PreEntry still has `pending_syscall_return().is_some()`, so
+    // `soft_native_signal_checkpoint` (#3368) sends exactly one `VcpuKick`
+    // (`InterruptHostWork` delta == 1) to surface at the EL0 return boundary
+    // and deliver SIGTERM. When recovery exited through `EL0_SIGNAL_HOOK` ->
+    // `InterruptHostWork`, the recovery PreEntry is already at EL0 so zero
+    // further `InterruptHostWork` bounces occur.
+    assert_eq!(
+        post_irq_host_work, recovery_futex_fwd,
+        "post-recovery InterruptHostWork must match the exact #3368 return-boundary kick (1 after futex-forward recovery, 0 after EL0 bounce recovery): pre={pre:?} boundary={boundary:?} final={final_sample:?} census={:?}",
         run.reply_census
     );
     assert_eq!(
@@ -2226,21 +2283,21 @@ fn soft_zone_host_sigterm_odd_window_on_syscall_return_recovers_via_interrupt_ho
                     }
                     send_sigterm_and_drain_pump_pass();
                     phase_in_hook.store(1, Ordering::Release);
-                    control.with_zone_record_seqlock_odd_for_test(|| {
-                        assert!(control.zone_record().is_none());
-                        let res = publish();
-                        assert!(carrick_signal_linux::has_process_pending());
-                        res
-                    })
+                    withhold_pending_sigterm_in_odd_window(
+                        ctx,
+                        publish,
+                        false,
+                        "bounce edge write(\"A\")",
+                    )
                 }
                 1 => {
                     if writes_forwarded < 2 {
-                        return control.with_zone_record_seqlock_odd_for_test(|| {
-                            assert!(control.zone_record().is_none());
-                            let res = publish();
-                            assert!(carrick_signal_linux::has_process_pending());
-                            res
-                        });
+                        return withhold_pending_sigterm_in_odd_window(
+                            ctx,
+                            publish,
+                            false,
+                            "bounce edge before write(\"R\")",
+                        );
                     }
                     // First PreEntry after write("R") completed: NativeSignalCheckpoint
                     // is armed and the one-shot pump kick is already spent.
@@ -2249,31 +2306,17 @@ fn soft_zone_host_sigterm_odd_window_on_syscall_return_recovers_via_interrupt_ho
                     let sample = OddWindowRecoverySample::from_counters(retained.el1_counters());
                     *pre_in_hook.lock().unwrap() = Some(sample);
                     phase_in_hook.store(2, Ordering::Release);
-                    control.with_zone_record_seqlock_odd_for_test(|| {
-                        assert!(control.zone_record().is_none());
-                        assert!(carrick_signal_linux::has_process_pending());
-                        let res = publish();
-                        assert!(
-                            carrick_signal_linux::has_process_pending(),
-                            "odd seqlock must withhold SIGTERM on write(\"R\") return"
-                        );
-                        res
-                    })
+                    withhold_pending_sigterm_in_odd_window(
+                        ctx,
+                        publish,
+                        true,
+                        "bounce edge write(\"R\") return",
+                    )
                 }
                 2 => {
-                    let pending_before_publish = carrick_signal_linux::has_process_pending();
-                    let pending_host_work_at_boundary =
-                        carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
-                    let res = publish();
-                    let pending_after_publish = carrick_signal_linux::has_process_pending();
-                    let post_sample =
-                        OddWindowRecoverySample::from_counters(retained.el1_counters());
-                    *boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
-                        pending_before_publish,
-                        pending_after_publish,
-                        pending_host_work_at_boundary,
-                        post_sample,
-                    });
+                    let (boundary, res) =
+                        OddWindowRecoveryBoundary::capture(publish, retained.el1_counters());
+                    *boundary_in_hook.lock().unwrap() = Some(boundary);
                     phase_in_hook.store(3, Ordering::Release);
                     res
                 }
@@ -2290,8 +2333,7 @@ fn soft_zone_host_sigterm_odd_window_on_syscall_return_recovers_via_interrupt_ho
         assert!(metrics.executor_entries > 0);
         run
     });
-    carrick_signal_linux::clear_proc_pending();
-    carrick_signal_linux::clear_thread_pending();
+    clear_host_signal_pending();
     let run = run_res.expect(
         "pure EL0 spin after write(\"R\") must recover from odd seqlock via InterruptHostWork bounce",
     );
@@ -2515,31 +2557,31 @@ fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
                     }
                     send_sigterm_and_drain_pump_pass();
                     phase_in_hook.store(1, Ordering::Release);
-                    control.with_zone_record_seqlock_odd_for_test(|| {
-                        assert!(control.zone_record().is_none());
-                        let res = publish();
-                        assert!(carrick_signal_linux::has_process_pending());
-                        res
-                    })
+                    withhold_pending_sigterm_in_odd_window(
+                        ctx,
+                        publish,
+                        false,
+                        "futex edge write(\"A\")",
+                    )
                 }
                 1 => {
                     if writes_forwarded < 2 {
-                        return control.with_zone_record_seqlock_odd_for_test(|| {
-                            assert!(control.zone_record().is_none());
-                            let res = publish();
-                            assert!(carrick_signal_linux::has_process_pending());
-                            res
-                        });
+                        return withhold_pending_sigterm_in_odd_window(
+                            ctx,
+                            publish,
+                            false,
+                            "futex edge before write(\"R\")",
+                        );
                     }
                     // First PreEntry after write("R"): let EL0_SIGNAL_HOOK bounce
                     // once so the next PreEntry resumes directly at EL0 (ret = None).
                     phase_in_hook.store(2, Ordering::Release);
-                    control.with_zone_record_seqlock_odd_for_test(|| {
-                        assert!(control.zone_record().is_none());
-                        let res = publish();
-                        assert!(carrick_signal_linux::has_process_pending());
-                        res
-                    })
+                    withhold_pending_sigterm_in_odd_window(
+                        ctx,
+                        publish,
+                        false,
+                        "futex edge write(\"R\") bounce",
+                    )
                 }
                 2 => {
                     // Direct EL0 entry right at the FUTEX_WAKE_PRIVATE loop.
@@ -2548,31 +2590,17 @@ fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
                     let sample = OddWindowRecoverySample::from_counters(retained.el1_counters());
                     *pre_in_hook.lock().unwrap() = Some(sample);
                     phase_in_hook.store(3, Ordering::Release);
-                    control.with_zone_record_seqlock_odd_for_test(|| {
-                        assert!(control.zone_record().is_none());
-                        assert!(carrick_signal_linux::has_process_pending());
-                        let res = publish();
-                        assert!(
-                            carrick_signal_linux::has_process_pending(),
-                            "odd seqlock must withhold SIGTERM on direct EL0 entry"
-                        );
-                        res
-                    })
+                    withhold_pending_sigterm_in_odd_window(
+                        ctx,
+                        publish,
+                        true,
+                        "futex edge direct EL0 entry",
+                    )
                 }
                 3 => {
-                    let pending_before_publish = carrick_signal_linux::has_process_pending();
-                    let pending_host_work_at_boundary =
-                        carrick_el1_abi::peek_pending_host_work(carrick_el1_abi::SlotId::new(0));
-                    let res = publish();
-                    let pending_after_publish = carrick_signal_linux::has_process_pending();
-                    let post_sample =
-                        OddWindowRecoverySample::from_counters(retained.el1_counters());
-                    *boundary_in_hook.lock().unwrap() = Some(OddWindowRecoveryBoundary {
-                        pending_before_publish,
-                        pending_after_publish,
-                        pending_host_work_at_boundary,
-                        post_sample,
-                    });
+                    let (boundary, res) =
+                        OddWindowRecoveryBoundary::capture(publish, retained.el1_counters());
+                    *boundary_in_hook.lock().unwrap() = Some(boundary);
                     phase_in_hook.store(4, Ordering::Release);
                     res
                 }
@@ -2589,8 +2617,7 @@ fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
         assert!(metrics.executor_entries > 0);
         run
     });
-    carrick_signal_linux::clear_proc_pending();
-    carrick_signal_linux::clear_thread_pending();
+    clear_host_signal_pending();
     let run = run_res.expect(
         "FUTEX_WAKE_PRIVATE loop after direct-EL0 odd seqlock must recover via futex forward",
     );
@@ -2633,9 +2660,18 @@ fn soft_zone_host_sigterm_odd_window_at_el0_recovers_via_futex_forward() {
         "direct-EL0 odd window must not use InterruptHostWork bounce: pre={pre:?} boundary={boundary:?}"
     );
     assert_eq!(
-        post_futex_fwd + post_irq_host_work,
-        0,
-        "pending_host_work must not fire again after futex-forward recovery: boundary={boundary:?} final={final_sample:?}"
+        post_futex_fwd, 0,
+        "no additional FUTEX_WAKE_PRIVATE forward may occur after futex-forward recovery: boundary={boundary:?} final={final_sample:?}"
+    );
+    // The recovery PreEntry returns from the forwarded FUTEX_WAKE_PRIVATE
+    // (`pending_syscall_return().is_some()`), so `soft_native_signal_checkpoint`
+    // (#3368) sends exactly one `VcpuKick` (`post_irq_host_work == 1`) to
+    // surface at EL0 once the syscall return completes and deliver SIGTERM.
+    // Any extra bounce (e.g. from leaking `pending_host_work`) pushes
+    // `post_irq_host_work >= 2`.
+    assert_eq!(
+        post_irq_host_work, 1,
+        "futex-forward recovery must take exactly the one #3368 return-boundary kick and no duplicate pending_host_work bounce: boundary={boundary:?} final={final_sample:?}"
     );
     assert_eq!(leaked_pending_work.load(Ordering::Acquire), 0);
     assert_eq!(run.stdout, b"ART");
