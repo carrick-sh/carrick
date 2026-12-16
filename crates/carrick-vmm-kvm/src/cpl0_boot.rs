@@ -1322,20 +1322,22 @@ impl Cpl0Carrier {
             .cast::<ThreadLifecyclePage>();
         // SAFETY: this stopped bootstrap owns the initialized root page.
         unsafe { &*lifecycle }.publish_thread_executors(capabilities.executors());
+        let mut custody = KvmBootstrapCustody::new(
+            vm,
+            ram,
+            initial_extent,
+            kernel_region,
+            files,
+            frame_inventory,
+            kernel_pod_storage,
+        )?;
+        custody.set_syscall_entry(carrick_guest_arch::KernelVa::new(plan.entry));
         Ok(Self {
             cpus,
             topology,
             #[cfg(feature = "test-fixtures")]
             admission_fixture: None,
-            custody: KvmBootstrapCustody::new(
-                vm,
-                ram,
-                initial_extent,
-                kernel_region,
-                files,
-                frame_inventory,
-                kernel_pod_storage,
-            )?,
+            custody,
         })
     }
 
