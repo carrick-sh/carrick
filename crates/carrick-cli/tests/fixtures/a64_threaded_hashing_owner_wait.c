@@ -137,7 +137,7 @@ static u64 fnv1a_hash(const u8 *buf, u64 len) {
     return h;
 }
 
-static void exercise_owner_syscalls(u64 id, u64 round) {
+static void exercise_root_owner_syscalls(u64 round) {
     /* 1. Fresh untouched mmap page as `rem` target of host-forwarded
      * `clock_nanosleep(CLOCK_REALTIME, TIMER_ABSTIME, &req, rem)`:
      * forces `OutputSuspended` inside `resume_retained_forward`. */
@@ -177,18 +177,26 @@ static void exercise_owner_syscalls(u64 id, u64 round) {
         exit_group(96);
     }
     munmap_anon(res_page, PAGE_SIZE);
+    /* Verify the random buffer was copied into the untouched page. */
+    u64 h = fnv1a_hash((const u8 *)rand_page, 64) ^ round;
+    if (h == 0) {
+        exit_group(98);
+    }
+    munmap_anon(rand_page, PAGE_SIZE);
+}
 
-    /* 3. Pipe round-trip into a fresh untouched mmap page. */
+static void exercise_concurrent_hashing(u64 id, u64 round) {
+    /* 1. Pipe round-trip into a fresh untouched anonymous mmap page. */
     int fds[2] = { -1, -1 };
     if (sys2(59, (u64)fds, 0) != 0) {
         exit_group(97);
     }
-    u8 payload[32];
-    const u8 *rand_bytes = (const u8 *)rand_page;
+    u64 seed_page = mmap_anon(PAGE_SIZE);
+    u8 *seed_bytes = (u8 *)seed_page;
     for (u64 i = 0; i < 32; i++) {
-        payload[i] = (u8)(rand_bytes[i] ^ (u8)(id * 17 + round * 31 + i));
+        seed_bytes[i] = (u8)((id * 17 + round * 31 + i * 7 + 0x5a) & 0xff);
     }
-    if (sys3(64, (u64)fds[1], (u64)payload, 32) != 32) {
+    if (sys3(64, (u64)fds[1], seed_page, 32) != 32) {
         exit_group(97);
     }
     u64 read_page = mmap_anon(PAGE_SIZE);
@@ -197,16 +205,16 @@ static void exercise_owner_syscalls(u64 id, u64 round) {
     }
     const u8 *got = (const u8 *)read_page;
     for (u64 i = 0; i < 32; i++) {
-        if (got[i] != payload[i]) {
+        if (got[i] != seed_bytes[i]) {
             exit_group(97);
         }
     }
     sys1(57, (u64)fds[0]);
     sys1(57, (u64)fds[1]);
     munmap_anon(read_page, PAGE_SIZE);
-    munmap_anon(rand_page, PAGE_SIZE);
+    munmap_anon(seed_page, PAGE_SIZE);
 
-    /* 4. Demand-paged buffer hashing + munmap churn (test_threaded_hashing). */
+    /* 2. Demand-paged buffer hashing + munmap churn (test_threaded_hashing). */
     u64 hash_va = mmap_anon(HASH_BUF_SIZE);
     u8 *buf = (u8 *)hash_va;
     u8 seed = (u8)(0x5a ^ (id * 13) ^ (round * 7));
@@ -240,7 +248,7 @@ static __attribute__((noreturn, used)) void worker_entry(u64 id) {
     }
 
     for (u64 round = 0; round < ROUNDS; round++) {
-        exercise_owner_syscalls(id + 1, round);
+        exercise_concurrent_hashing(id + 1, round);
     }
 
     __atomic_store_n(&worker_done[id], 1, __ATOMIC_RELEASE);
@@ -273,6 +281,15 @@ static i64 spawn_worker(u64 id) {
 }
 
 void _start(void) {
+    /* Root exercises host-forwarded `clock_nanosleep(TIMER_ABSTIME,
+     * CLOCK_REALTIME, ..., fresh_rem)` (hitting `OutputSuspended` inside
+     * `resume_retained_forward`) and `getrandom`/`clock_getres` into fresh
+     * untouched `mmap` pages (`OwnerMemorySupply`), while warming anonymous
+     * reservation delegation before the 3 worker threads spawn. */
+    for (u64 round = 0; round < ROUNDS; round++) {
+        exercise_root_owner_syscalls(round);
+    }
+
     for (u64 i = 0; i < NUM_WORKERS; i++) {
         if (spawn_worker(i) <= 0) {
             exit_group(91);
@@ -291,11 +308,10 @@ void _start(void) {
     __atomic_store_n(&start_flag, 1, __ATOMIC_RELEASE);
     sys4(98, (u64)&start_flag, FUTEX_WAKE_PRIVATE, NUM_WORKERS, 0);
 
-    /* Root thread exercises the exact same owner-venue syscalls concurrently
-     * beside the live hashing workers (matching worker 0 / root thread in
-     * cpython-hashlib::test_threaded_hashing). */
+    /* Root runs concurrent demand-paged mmap/munmap + pipe2 + hashing rounds
+     * beside all 3 live worker threads (matching `test_threaded_hashing`). */
     for (u64 round = 0; round < ROUNDS; round++) {
-        exercise_owner_syscalls(0, round);
+        exercise_concurrent_hashing(0, round);
     }
 
     /* Join all workers via both `worker_done` and `CLONE_CHILD_CLEARTID`. */

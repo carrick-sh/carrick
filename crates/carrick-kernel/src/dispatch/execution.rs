@@ -105,7 +105,8 @@ impl SyscallDispatcher {
     }
 
     /// Single-threaded dispatch by the exact-MM executor that runs the calling
-    /// task, carrying the caller's live [`ThreadExecutionLease`] so owner-venue
+    /// task, carrying the caller's live
+    /// [`crate::kernel::objects::ThreadExecutionLease`] so owner-venue
     /// syscalls (`getdents64`, `recvfrom`, `select`) can capture exact
     /// completion bindings when copyout suspends.
     pub fn dispatch_with_mm_executor_and_lease(
