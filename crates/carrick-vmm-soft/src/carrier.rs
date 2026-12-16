@@ -774,6 +774,16 @@ impl SoftCarrier {
                 }
             }
         }
+        let mut custody = BootstrapCustody::new(
+            memory,
+            ram,
+            initial_extent,
+            kernel_region,
+            files,
+            frame_inventory,
+            kernel_pod_storage,
+        )?;
+        custody.set_syscall_entry(carrick_guest_arch::KernelVa::new(plan.entry));
         Ok(Self {
             topology,
             runner: SoftRunner::with_budget(machine, max_blocks),
@@ -781,15 +791,7 @@ impl SoftCarrier {
                 .into_iter()
                 .map(|machine| SoftRunner::with_budget(machine, max_blocks))
                 .collect(),
-            custody: BootstrapCustody::new(
-                memory,
-                ram,
-                initial_extent,
-                kernel_region,
-                files,
-                frame_inventory,
-                kernel_pod_storage,
-            )?,
+            custody,
             entry: plan.entry,
         })
     }
