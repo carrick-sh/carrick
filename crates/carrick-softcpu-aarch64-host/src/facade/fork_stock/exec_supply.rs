@@ -550,7 +550,7 @@ pub(crate) fn serve_soft_native_child_exec<P: Send + 'static, R: Send + 'static>
                 return Err(TrapError::Hypervisor("soft exec staged once".into()));
             };
             stock.seal_exec_preparation(receipt, prepared).map_err(|p| {
-                p.release_in(&mut stage2.borrow_mut());
+                (*p).release_in(&mut stage2.borrow_mut());
                 TrapError::Hypervisor("soft exec owner refused seal".into())
             })
         },

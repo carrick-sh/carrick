@@ -566,8 +566,7 @@ where
     L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
 {
     use carrick_core::mm::owed_returns::{
-        ArmAnonymousDecode, OwedTerminalRefusal, RetiredTerminal, clear_retired_terminals,
-        owed_retired_terminals,
+        OwedTerminalRefusal, RetiredTerminal, clear_retired_terminals, owed_retired_terminals,
     };
     use carrick_core_abi::service::refusal::BrokenReason;
     use carrick_el1_abi::{OwedReturnRetirement, ReturnJournal, ReturnSettlementRequest};
@@ -576,6 +575,7 @@ where
         ReturnSettlementError, pause_settlement, settle_cow_then_returns,
         settle_ring_owned_returns,
     };
+    use carrick_mmu_core::owner_mmu::Aarch64Mmu;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     struct ArmRootJournal<'a> {
@@ -628,7 +628,7 @@ where
         ) -> Result<Self::Prepared, Self::Error> {
             let mut terminals = Vec::new();
             for owed in request.iter() {
-                owed_retired_terminals::<ArmAnonymousDecode>(
+                owed_retired_terminals::<Aarch64Mmu>(
                     &|pa| self.word(pa).map(|word| word.load(Ordering::Acquire)),
                     self.root,
                     owed.range.start(),
@@ -1898,7 +1898,7 @@ pub fn serve_exec_adopt<P, C, Pin>(
         carrick_el1_abi::ExecPredecessorCustody,
     ) -> Result<
         carrick_hal::fork_stock::ExecCommit<carrick_hal::asid::AsidGeneration>,
-        C,
+        Box<C>,
     >,
     record_predecessor: impl FnOnce(
         carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
@@ -2007,7 +2007,7 @@ where
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
         Err(physical) => {
-            release_refused_physical(physical, asid);
+            release_refused_physical(*physical, asid);
             request.refuse();
             Ok(refused)
         }
@@ -2018,6 +2018,43 @@ where
 /// its reservation owner and every scheduler slot published its absence.
 /// Shared between op 12 (`GRANT_OP_EXEC_SETTLE`) and op 5 teardown on both
 /// HVF and soft A64.
+///
+/// Safe code cannot call this directly because it clears quarantined table
+/// pages through `venue`'s raw host pointers:
+///
+/// ```compile_fail,E0133
+/// use carrick_aarch64::fork_crossing::settle_arm_exec_predecessor;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_core_abi::MetadataExtentResolver;
+/// use carrick_el1_abi::ZoneTables;
+/// use carrick_hal::PhysicalFrameInventory;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::fork_stock::{
+///     ChildAddressTags, ExecPredecessorReceipt, ForkCustodySink, ForkStock, ForkTableLedger,
+/// };
+/// fn call<
+///     Tag: ChildAddressTags,
+///     C,
+///     L: ForkTableLedger,
+///     V: ForkFrameVenue + ?Sized,
+///     S: ForkCustodySink<C>,
+///     R: MetadataExtentResolver,
+/// >(
+///     stock: &mut ForkStock<Tag, C>,
+///     ledger: &mut L,
+///     venue: &V,
+///     sink: &mut S,
+///     resolver: &R,
+///     inventory: &dyn PhysicalFrameInventory,
+///     region: RetainedAbiRegion<'_>,
+///     zone: &ZoneTables,
+///     receipt: ExecPredecessorReceipt<Tag::Tag>,
+/// ) {
+///     let _ = settle_arm_exec_predecessor(
+///         stock, ledger, venue, sink, resolver, inventory, region, zone, receipt,
+///     );
+/// }
+/// ```
 ///
 /// # Safety
 /// Every table page in `stock` must belong to the carrier `venue` resolves.

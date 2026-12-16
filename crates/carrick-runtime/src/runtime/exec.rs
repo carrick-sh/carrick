@@ -141,33 +141,60 @@ fn prepare_native_exec_image(
     )
 }
 
-/// Prepare one soft AArch64 native forked child's `execve` successor image.
-/// Always parses `EM_AARCH64` (even when hosted on an x86_64 test machine),
-/// attaches the AArch64 vDSO and calibrated vvar epoch, imports lazy ELF rows
-/// into `successor`'s reservation root, and retains the executable identity
-/// and lazy byte sources for the soft carrier.
-#[cfg(any(
-    feature = "carrier-pool-test-control",
+/// Map a Linux errno to the ring's `ServiceFailureCode` wire value.
+fn service_failure_from_errno(errno: LinuxErrno) -> carrick_core_abi::service::ServiceFailureCode {
+    carrick_core_abi::service::ServiceFailureCode::new(errno.get() as u32)
+        .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
+}
+
+/// Prepared successor image, lazy ELF reservation data, and retained
+/// executable identity for a native forked child's `execve`.
+pub(crate) struct PreparedNativeExec {
+    pub(crate) address_space: AddressSpace,
+    pub(crate) successor: carrick_kernel::dispatch::NativeSuccessorImage,
+    pub(crate) executable: std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>,
+}
+
+/// Import a loaded native exec image's lazy ELF rows into `successor`'s
+/// reservation root and retain its executable identity for the carrier.
+fn finish_prepared_native_exec(
+    dispatcher: &SyscallDispatcher,
+    loaded: LoadedExecImage,
+    successor: carrick_el1_abi::ReservationMm,
+) -> Result<PreparedNativeExec, carrick_core_abi::service::ServiceFailureCode> {
+    let successor = dispatcher
+        .prepare_native_successor(&loaded.image, successor)
+        .map_err(service_failure_from_errno)?;
+    let executable = dispatcher.retain_native_executable(loaded.source);
+    Ok(PreparedNativeExec {
+        address_space: loaded.image,
+        successor,
+        executable,
+    })
+}
+
+/// Prepare one native forked child's `execve` successor image for guest
+/// architecture `G`. Always parses `G::elf_machine()` (independent of the
+/// host ISA), attaches `G`'s vDSO and calibrated vvar epoch, imports lazy ELF
+/// rows into `successor`'s reservation root, and retains the executable
+/// identity and lazy byte sources for the carrier.
+#[cfg_attr(
     all(
-        feature = "platform-linux",
-        target_os = "linux",
-        target_arch = "aarch64"
+        feature = "platform-macos",
+        not(feature = "carrier-pool-test-control"),
+        not(test)
+    ),
+    expect(
+        dead_code,
+        reason = "HVF prepares native exec via NativeExecHostService::prepare; non-HVF GuestArch carriers call this helper"
     )
-))]
-pub(crate) fn prepare_soft_aarch64_native_exec(
+)]
+pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
     dispatcher: &SyscallDispatcher,
     request: carrick_core_abi::service::ServiceRequest,
     payload: &[u8],
     successor: carrick_el1_abi::ReservationMm,
-) -> Result<
-    carrick_softcpu_aarch64_host::SoftNativeExecImage,
-    carrick_core_abi::service::ServiceFailureCode,
-> {
-    use carrick_hal::GuestArch as _;
-    let fail = |errno: LinuxErrno| {
-        carrick_core_abi::service::ServiceFailureCode::new(errno.get() as u32)
-            .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
-    };
+) -> Result<PreparedNativeExec, carrick_core_abi::service::ServiceFailureCode> {
     let carrick_core_abi::service::ServiceOperation::Exec { capability, .. } = request.operation
     else {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
@@ -178,7 +205,7 @@ pub(crate) fn prepare_soft_aarch64_native_exec(
     ) {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
     }
-    let cap = capture_native_exec_capability(dispatcher).map_err(fail)?;
+    let cap = capture_native_exec_capability(dispatcher).map_err(service_failure_from_errno)?;
     if cap.id != capability {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
     }
@@ -188,61 +215,17 @@ pub(crate) fn prepare_soft_aarch64_native_exec(
         payload,
         |table, fd| dispatcher.native_descriptor_exec_source(table, fd),
         |files, target, argv, env| {
-            let ResolvedExecTarget {
-                path,
-                execfn,
-                descriptor,
-                argv,
-                source,
-                direct_aarch64: _,
-            } = resolve_exec_target(files, target, argv)?;
-            let acquire_source = |p: &str| acquire_filesystem_exec_source(files, p);
-            let raw_bytes = source.read_all().map_err(host_io_errno)?;
-            let raw = AddressSpace::load_elf_bytes_with_reader_for(
-                &raw_bytes,
-                &|interpreter| acquire_source(interpreter).ok()?.read_all().ok(),
-                carrick_hal::aarch64_arch::Aarch64GuestArch::elf_machine(),
-            )
-            .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-            .with_main_file_path(path.clone());
-            let base = carrick_kernel::vdso_policy::with_vmm_vdso_for_clock::<
-                carrick_hal::aarch64_arch::Aarch64GuestArch,
-            >(raw, &cap.loader.clock, cap.loader.requires_syscall_traps)
-            .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
-            let mut image = base
-                .with_linux_initial_stack_execfn_page_size(
-                    argv,
-                    env,
-                    if descriptor {
-                        execfn.as_bytes()
-                    } else {
-                        path.as_bytes()
-                    },
-                    cap.loader.linux_page_size,
-                )
-                .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+            let mut loaded =
+                load_guest_arch_exec_image::<G>(&cap.loader, files, target, argv, env, false)?;
             cap.loader
                 .clock
-                .publish_vvar_realtime_offset(&mut image)
+                .publish_vvar_realtime_offset(&mut loaded.image)
                 .map_err(|_| crate::linux_abi::LINUX_EIO)?;
-            Ok(LoadedExecImage {
-                image,
-                source,
-                binfmt_argv: None,
-            })
+            Ok(loaded)
         },
     )
-    .map_err(fail)?;
-    let successor_image = dispatcher
-        .prepare_native_successor(&loaded.image, successor)
-        .map_err(fail)?;
-    let executable = dispatcher.retain_native_executable(loaded.source);
-    Ok(carrick_softcpu_aarch64_host::SoftNativeExecImage {
-        address_space: loaded.image,
-        lazy_regions: successor_image.lazy_regions,
-        sources: successor_image.sources,
-        executable,
-    })
+    .map_err(service_failure_from_errno)?;
+    finish_prepared_native_exec(dispatcher, loaded, successor)
 }
 
 /// The x86 CPL0 successor of a native child's exec: the same request,
@@ -519,32 +502,25 @@ impl carrick_hal::native_exec::NativeExecHostService<carrick_vmm_hvf::trap::Gues
         >,
         carrick_core_abi::service::ServiceFailureCode,
     > {
-        let fail = |errno: LinuxErrno| {
-            carrick_core_abi::service::ServiceFailureCode::new(errno.get() as u32)
-                .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
-        };
         let run = self
             .run
             .get()
             .and_then(std::sync::Weak::upgrade)
-            .ok_or_else(|| fail(crate::linux_abi::LINUX_ENOSYS))?;
+            .ok_or_else(|| service_failure_from_errno(crate::linux_abi::LINUX_ENOSYS))?;
         let loaded = prepare_native_exec_image(self, payload, |table, fd| {
             run.dispatcher.native_descriptor_exec_source(table, fd)
         })
-        .map_err(fail)?;
+        .map_err(service_failure_from_errno)?;
         let plan = carrick_vmm_hvf::trap::GuestMappingPlan::from_address_space(&loaded.image)
-            .map_err(|_| fail(crate::linux_abi::LINUX_ENOMEM))?;
+            .map_err(|_| service_failure_from_errno(crate::linux_abi::LINUX_ENOMEM))?;
         // The successor's ELF images become its own root's lazy nodes; the
         // carrier maps only what the root records as opaque.
-        let successor = run
-            .dispatcher
-            .prepare_native_successor(&loaded.image, successor)
-            .map_err(fail)?;
+        let prepared = finish_prepared_native_exec(&run.dispatcher, loaded, successor)?;
         Ok(Box::new(NativePreparedExecImage {
-            executable: run.dispatcher.retain_native_executable(loaded.source),
+            executable: prepared.executable,
             _request: request.identity,
             plan,
-            successor,
+            successor: prepared.successor,
         }))
     }
 
@@ -712,25 +688,70 @@ fn native_guest_elf_machine() -> u16 {
     NativeGuestArch::elf_machine()
 }
 
-/// Finalize a native (non-HVF) guest's base image. The vDSO choice is the one
-/// every VMM run path makes; page tables, trampolines and the syscall mailbox
-/// belong to the engine that boots the image, so exec adds nothing else.
-#[cfg(any(
-    feature = "platform-linux",
-    feature = "platform-freebsd",
-    feature = "platform-netbsd"
-))]
-fn finalize_native_guest_exec_base(
+/// Load a non-HVF guest's exec image for guest architecture `G`: resolves the
+/// target, parses `G::elf_machine()` (and any interpreter through the same
+/// filesystem capability), attaches `G`'s vDSO, and builds the initial Linux
+/// stack. Page tables, trampolines and the syscall mailbox belong to the engine
+/// that boots the image, so exec adds nothing else.
+#[cfg_attr(
+    all(
+        feature = "platform-macos",
+        not(feature = "carrier-pool-test-control"),
+        not(test)
+    ),
+    expect(
+        dead_code,
+        reason = "HVF uses finalize_hvf_exec_base; non-HVF GuestArch carriers call this helper"
+    )
+)]
+fn load_guest_arch_exec_image<'a, G: carrick_hal::GuestArch>(
     loader: &ExecLoaderCapabilities,
-    raw: AddressSpace,
+    files: &carrick_kernel::dispatch::exec_files::ExecFiles,
+    target: impl Into<ExecTarget<'a>>,
+    argv: Vec<Vec<u8>>,
+    env: Vec<Vec<u8>>,
     requires_syscall_traps: bool,
-) -> Result<AddressSpace, LinuxErrno> {
-    carrick_kernel::vdso_policy::with_vmm_vdso_for_clock::<NativeGuestArch>(
+) -> Result<LoadedExecImage, LinuxErrno> {
+    let ResolvedExecTarget {
+        path,
+        execfn,
+        descriptor,
+        argv,
+        source,
+        direct_aarch64: _,
+    } = resolve_exec_target(files, target, argv)?;
+    let acquire_source = |path: &str| acquire_filesystem_exec_source(files, path);
+    let raw_bytes = source.read_all().map_err(host_io_errno)?;
+    let raw = AddressSpace::load_elf_bytes_with_reader_for(
+        &raw_bytes,
+        &|interpreter| acquire_source(interpreter).ok()?.read_all().ok(),
+        G::elf_machine(),
+    )
+    .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
+    .with_main_file_path(path.clone());
+    let base = carrick_kernel::vdso_policy::with_vmm_vdso_for_clock::<G>(
         raw,
         &loader.clock,
         requires_syscall_traps || loader.requires_syscall_traps,
     )
-    .map_err(|_| crate::linux_abi::LINUX_ENOENT)
+    .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+    let image = base
+        .with_linux_initial_stack_execfn_page_size(
+            argv,
+            env,
+            if descriptor {
+                execfn.as_bytes()
+            } else {
+                path.as_bytes()
+            },
+            loader.linux_page_size,
+        )
+        .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+    Ok(LoadedExecImage {
+        image,
+        source,
+        binfmt_argv: None,
+    })
 }
 
 /// What an exec runs.
@@ -958,37 +979,47 @@ pub(crate) fn load_execve_image<'a>(
     env: Vec<Vec<u8>>,
     requires_syscall_traps: bool,
 ) -> Result<LoadedExecImage, LinuxErrno> {
-    use crate::linux_abi::LINUX_ENOENT;
-    let ResolvedExecTarget {
-        path,
-        execfn,
-        descriptor,
-        argv,
-        source,
-        direct_aarch64,
-    } = resolve_exec_target(files, target, argv)?;
-    let acquire_source = |path: &str| acquire_filesystem_exec_source(files, path);
-
-    // Read the main binary AND resolve its interpreter OVERLAY-FIRST via
-    // the retained file capabilities, so execve works for guest-created/overlay binaries
-    // (downloaded/extracted ELF, /tmp/p, dpkg-unpacked binary) and needs no
-    // in-memory rootfs layer (which `--fs host` drops after seeding). The
-    // host-fs fallback (reading the literal absolute path straight off the
-    // host) is ON only for a bare RunElf boot; a container run keeps it OFF so
-    // an execve target absent from the container fs ENOENTs instead of escaping
-    // to the matching HOST binary. The filesystem capability retains that fallback policy.
-    let requires_syscall_traps = requires_syscall_traps || loader.requires_syscall_traps;
-    #[cfg_attr(
-        any(
-            feature = "platform-linux",
-            feature = "platform-freebsd",
-            feature = "platform-netbsd"
-        ),
-        allow(unused_mut)
-    )]
-    let mut binfmt_argv = None;
+    #[cfg(any(
+        feature = "platform-linux",
+        feature = "platform-freebsd",
+        feature = "platform-netbsd"
+    ))]
+    {
+        // Non-HVF guests run natively through the shared GuestArch loader: no
+        // Rosetta redirect (binfmt translation is the AArch64 host's route to
+        // x86) and no HVPatch image cache, whose key is an AArch64 HVF property.
+        load_guest_arch_exec_image::<NativeGuestArch>(
+            loader,
+            files,
+            target,
+            argv,
+            env,
+            requires_syscall_traps,
+        )
+    }
     #[cfg(feature = "platform-macos")]
-    let (base, argv) = {
+    {
+        use crate::linux_abi::LINUX_ENOENT;
+        let ResolvedExecTarget {
+            path,
+            execfn,
+            descriptor,
+            argv,
+            source,
+            direct_aarch64,
+        } = resolve_exec_target(files, target, argv)?;
+        let acquire_source = |path: &str| acquire_filesystem_exec_source(files, path);
+
+        // Read the main binary AND resolve its interpreter OVERLAY-FIRST via
+        // the retained file capabilities, so execve works for guest-created/overlay binaries
+        // (downloaded/extracted ELF, /tmp/p, dpkg-unpacked binary) and needs no
+        // in-memory rootfs layer (which `--fs host` drops after seeding). The
+        // host-fs fallback (reading the literal absolute path straight off the
+        // host) is ON only for a bare RunElf boot; a container run keeps it OFF so
+        // an execve target absent from the container fs ENOENTs instead of escaping
+        // to the matching HOST binary. The filesystem capability retains that fallback policy.
+        let requires_syscall_traps = requires_syscall_traps || loader.requires_syscall_traps;
+        let mut binfmt_argv = None;
         let vdso_enabled = vdso_enabled_for_debug();
         // The cache is deliberately limited to direct little-endian AArch64 ELFs.
         // Rosetta redirects rewrite argv and carry target-specific AT_BASE state;
@@ -1003,7 +1034,7 @@ pub(crate) fn load_execve_image<'a>(
                 )
             })
             .flatten();
-        if cache_key.is_some() {
+        let (base, argv) = if cache_key.is_some() {
             let base = files.with_cache(cache_key, || {
                 let raw_bytes = source.read_all().map_err(host_io_errno)?;
                 let raw = AddressSpace::load_elf_bytes_with_reader(&raw_bytes, &|interpreter| {
@@ -1043,50 +1074,26 @@ pub(crate) fn load_execve_image<'a>(
                 )?,
                 argv,
             )
-        }
-    };
-    // An x86_64 guest on an x86_64 host runs natively: no Rosetta redirect
-    // (binfmt translation is the AArch64 host's route to x86), the build's
-    // own ELF machine, and no HVPatch image cache, whose key is an AArch64
-    // image property.
-    #[cfg(any(
-        feature = "platform-linux",
-        feature = "platform-freebsd",
-        feature = "platform-netbsd"
-    ))]
-    let (base, argv) = {
-        let _ = direct_aarch64;
-        let raw_bytes = source.read_all().map_err(host_io_errno)?;
-        let raw = AddressSpace::load_elf_bytes_with_reader_for(
-            &raw_bytes,
-            &|interpreter| acquire_source(interpreter).ok()?.read_all().ok(),
-            native_guest_elf_machine(),
-        )
-        .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
-        .with_main_file_path(path.clone());
-        (
-            finalize_native_guest_exec_base(loader, raw, requires_syscall_traps)?,
-            argv,
-        )
-    };
-    let linux_page_size = loader.linux_page_size;
-    let image = base
-        .with_linux_initial_stack_execfn_page_size(
-            argv,
-            env,
-            if descriptor {
-                execfn.as_bytes()
-            } else {
-                path.as_bytes()
-            },
-            linux_page_size,
-        )
-        .map_err(|_| LINUX_ENOENT)?;
-    Ok(LoadedExecImage {
-        image,
-        source,
-        binfmt_argv,
-    })
+        };
+        let linux_page_size = loader.linux_page_size;
+        let image = base
+            .with_linux_initial_stack_execfn_page_size(
+                argv,
+                env,
+                if descriptor {
+                    execfn.as_bytes()
+                } else {
+                    path.as_bytes()
+                },
+                linux_page_size,
+            )
+            .map_err(|_| LINUX_ENOENT)?;
+        Ok(LoadedExecImage {
+            image,
+            source,
+            binfmt_argv,
+        })
+    }
 }
 
 /// Load the successor of an exec on the x86 CPL0 carrier: resolved like
@@ -2427,5 +2434,308 @@ mod tests {
             );
             assert_eq!(result.map(|_| ()), Err(errno), "{spelling}");
         }
+    }
+
+    #[test]
+    fn prepare_native_child_exec_loads_target_guest_arch_and_refuses_unauthenticated() {
+        use carrick_core_abi::service::{
+            ExecCall, ExecCapabilityId, ExecPayloadDescriptor, ServiceBirth, ServiceIdentity,
+            ServiceOperation, ServiceOrigin, ServiceRequest,
+        };
+        use carrick_core_abi::{EntryThreadGeneration, SnapshotGeneration};
+        use carrick_el1_abi::{El1MmHandle, ReservationMm};
+        use carrick_guest_arch::{GuestLen, GuestVa, NativeOrdinal};
+        use carrick_sched_core::RecordRef;
+        use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
+        use std::num::{NonZeroI32, NonZeroU64};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const EM_X86_64_LOCAL: u16 = 62;
+        let root_dir = tempfile::tempdir().unwrap();
+        let bin_dir = root_dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let arm_bin = bin_dir.join("arm-helper");
+        std::fs::write(
+            &arm_bin,
+            synthetic_exec(EM_AARCH64, 0xd503_201f_u32.to_le_bytes()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&arm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let x86_bin = bin_dir.join("x86-helper");
+        std::fs::write(&x86_bin, synthetic_exec(EM_X86_64_LOCAL, [0x90; 4])).unwrap();
+        std::fs::set_permissions(&x86_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let rootfs = carrick_vfs::rootfs::RootFs::from_immutable_host_dir(root_dir.path()).unwrap();
+        let dispatcher = SyscallDispatcher::with_rootfs(rootfs);
+
+        struct ExecTestRegion(carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>);
+        impl ExecTestRegion {
+            fn reservations(&self) -> &carrick_el1::memory::reservations::SharedReservations {
+                // SAFETY: aligned allocation retains the full ABI region.
+                unsafe {
+                    &*self
+                        .0
+                        .as_ptr()
+                        .add(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+                        .cast()
+                }
+            }
+            fn zone(&self) -> &carrick_el1_abi::ZoneTables {
+                // SAFETY: aligned allocation retains the full ABI region.
+                unsafe {
+                    &*self
+                        .0
+                        .as_ptr()
+                        .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                        .cast()
+                }
+            }
+        }
+        struct ExecTestView(Arc<ExecTestRegion>, [(ReservationMm, usize); 2]);
+        impl carrick_kernel::dispatch::mem::el1_reservations::PreparedHostReservations for ExecTestView {
+            fn lock(
+                &self,
+                mm: ReservationMm,
+                wait: &dyn carrick_el1::memory::reservations::RootWait,
+            ) -> Result<carrick_el1::memory::reservations::Reservations<'_>, carrick_el1_abi::Refusal>
+            {
+                let index = self
+                    .1
+                    .iter()
+                    .find_map(|&(id, idx)| (id == mm).then_some(idx))
+                    .ok_or(carrick_el1_abi::Refusal::Stale)?;
+                fn deliver(
+                    zone: &carrick_el1_abi::ZoneTables,
+                    _: carrick_sched_core::Waker,
+                    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                        '_,
+                        carrick_el1_abi::Aarch64ParkedContext,
+                    >,
+                ) {
+                    carrick_kernel::el1_zone::complete_host_object_wake(zone, effects);
+                }
+                let venue = carrick_el1::memory::reservations::RootReleaseVenue::new(
+                    self.0.reservations(),
+                    carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                        zone: self.0.zone(),
+                        waker: carrick_sched_core::Waker::Host,
+                        deliver:
+                            carrick_sched_core::spaces::notification::SpaceWakeDelivery::Function(
+                                deliver,
+                            ),
+                    },
+                )?;
+                venue.lock(index, mm, wait)
+            }
+        }
+        struct ExecTestProvider(Arc<ExecTestRegion>, [(ReservationMm, usize); 2]);
+        impl carrick_kernel::dispatch::mem::el1_reservations::HostReservationProvider for ExecTestProvider {
+            fn private_file_venue(&self) -> carrick_guest_mem::PrivateFileVenue {
+                carrick_guest_mem::PrivateFileVenue::OwnerGrant
+            }
+            fn prepare(
+                &self,
+            ) -> Result<
+                Box<dyn carrick_kernel::dispatch::mem::el1_reservations::PreparedHostReservations>,
+                carrick_el1_abi::Refusal,
+            > {
+                Ok(Box::new(ExecTestView(Arc::clone(&self.0), self.1)))
+            }
+        }
+
+        // SAFETY: `TestEl1Region` is valid zero-initialized ABI storage.
+        let region = Arc::new(ExecTestRegion(unsafe {
+            carrick_test_support::ZeroedBox::new_zeroed()
+        }));
+        let successor_arm = ReservationMm::new(7).unwrap();
+        let successor_x86 = ReservationMm::new(8).unwrap();
+        let mem_layout = carrick_kernel::memory::MemoryLayout::hvf_default();
+        let res_layout = carrick_el1::memory::reservations::Layout {
+            heap: carrick_el1_abi::ReservationRange::new(
+                mem_layout.heap_base,
+                mem_layout.heap_base + mem_layout.heap_size,
+            )
+            .unwrap(),
+            arena: carrick_el1_abi::ReservationRange::new(
+                mem_layout.mmap_base,
+                mem_layout.mmap_base + mem_layout.mmap_size,
+            )
+            .unwrap(),
+            brk: mem_layout.heap_base,
+            address_limit: u64::MAX,
+            data_limit: u64::MAX,
+            external_address_bytes: 0,
+            external_data_bytes: 0,
+        };
+        let arm_idx = region
+            .zone()
+            .spaces
+            .publish_closed(successor_arm.raw(), 0x30000, 0x30000)
+            .unwrap()
+            .index();
+        region
+            .reservations()
+            .publish(arm_idx, successor_arm, res_layout)
+            .unwrap();
+        let x86_idx = region
+            .zone()
+            .spaces
+            .publish_closed(successor_x86.raw(), 0x40000, 0x40000)
+            .unwrap()
+            .index();
+        region
+            .reservations()
+            .publish(x86_idx, successor_x86, res_layout)
+            .unwrap();
+        dispatcher
+            .install_reservation_provider(Arc::new(ExecTestProvider(
+                Arc::clone(&region),
+                [(successor_arm, arm_idx), (successor_x86, x86_idx)],
+            )))
+            .unwrap();
+
+        let cap = capture_native_exec_capability(&dispatcher).unwrap();
+        let successor = successor_arm;
+        // SAFETY: synthetic unit-test handle; never dereferenced against a live zone.
+        let child_mm = unsafe {
+            El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                ReservationMm::new(5).unwrap(),
+                NonZeroU64::new(1).unwrap(),
+            )
+        };
+        let make_request = |origin: ServiceOrigin, operation: ServiceOperation| ServiceRequest {
+            identity: ServiceIdentity {
+                birth: ServiceBirth {
+                    origin,
+                    process: TaskKey {
+                        id: TaskId::from_registry_allocation(NonZeroI32::new(2).unwrap()),
+                        serial: TaskSerial::from_registry_allocation(NonZeroU64::new(1).unwrap()),
+                    },
+                    thread: EntryThreadGeneration::from_raw(1),
+                    record: RecordRef::PLACEHOLDER,
+                    mm: child_mm,
+                },
+                execution: SnapshotGeneration::from_raw(1),
+                sequence: NonZeroU64::new(1).unwrap(),
+            },
+            operation,
+            fault_sequence: None,
+        };
+        let payload_desc = ExecPayloadDescriptor::checked(
+            GuestVa::new(0x1000),
+            GuestLen::new(64),
+            NativeOrdinal::new(221),
+        )
+        .unwrap();
+        let arm_payload = sealed(
+            native_exec_payload(ExecCall::Execve, "/bin/arm-helper"),
+            0,
+            "/",
+        );
+        let x86_payload = sealed(
+            native_exec_payload(ExecCall::Execve, "/bin/x86-helper"),
+            0,
+            "/",
+        );
+
+        // Positive: prepares target GuestArch independent of the host ISA.
+        let good_req = make_request(
+            ServiceOrigin::Descendant,
+            ServiceOperation::Exec {
+                capability: cap.id,
+                payload: payload_desc,
+            },
+        );
+        let arm_prepared =
+            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+                &dispatcher,
+                good_req,
+                &arm_payload,
+                successor,
+            )
+            .expect("prepare AArch64 child exec on any host");
+        assert_eq!(arm_prepared.address_space.entry(), 0x400000);
+        assert_eq!(arm_prepared.executable.display_path(), "/bin/arm-helper");
+        let x86_prepared = prepare_native_child_exec::<carrick_hal::x8664_arch::X8664GuestArch>(
+            &dispatcher,
+            good_req,
+            &x86_payload,
+            successor_x86,
+        )
+        .expect("prepare x86_64 child exec on any host");
+        assert_eq!(x86_prepared.address_space.entry(), 0x400000);
+        assert_eq!(x86_prepared.executable.display_path(), "/bin/x86-helper");
+
+        // Negative: wrong ELF machine for the requested GuestArch -> ENOEXEC (8).
+        let wrong_arch = prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+            &dispatcher,
+            good_req,
+            &x86_payload,
+            successor,
+        );
+        assert_eq!(
+            wrong_arch.err().map(|code| code.raw()),
+            Some(crate::linux_abi::LINUX_ENOEXEC.get() as u32),
+            "target GuestArch must refuse foreign ELF machine"
+        );
+
+        // Negative: non-Exec operation -> UNROUTED_EXEC.
+        let non_exec = make_request(
+            ServiceOrigin::Descendant,
+            ServiceOperation::Crossing {
+                ordinal: NativeOrdinal::new(221),
+            },
+        );
+        assert_eq!(
+            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+                &dispatcher,
+                non_exec,
+                &arm_payload,
+                successor,
+            )
+            .err(),
+            Some(carrick_hal::native_exec::UNROUTED_EXEC)
+        );
+
+        // Negative: Initial (non-Descendant) origin -> UNROUTED_EXEC.
+        let initial_req = make_request(
+            ServiceOrigin::Initial,
+            ServiceOperation::Exec {
+                capability: cap.id,
+                payload: payload_desc,
+            },
+        );
+        assert_eq!(
+            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+                &dispatcher,
+                initial_req,
+                &arm_payload,
+                successor,
+            )
+            .err(),
+            Some(carrick_hal::native_exec::UNROUTED_EXEC)
+        );
+
+        // Negative: mismatched capability id -> UNROUTED_EXEC.
+        let wrong_cap_raw = cap.id.raw().get().wrapping_add(1).max(1);
+        let wrong_cap = ExecCapabilityId::new(NonZeroU64::new(wrong_cap_raw).unwrap());
+        let bad_cap_req = make_request(
+            ServiceOrigin::Descendant,
+            ServiceOperation::Exec {
+                capability: wrong_cap,
+                payload: payload_desc,
+            },
+        );
+        assert_eq!(
+            prepare_native_child_exec::<carrick_hal::aarch64_arch::Aarch64GuestArch>(
+                &dispatcher,
+                bad_cap_req,
+                &arm_payload,
+                successor,
+            )
+            .err(),
+            Some(carrick_hal::native_exec::UNROUTED_EXEC)
+        );
     }
 }

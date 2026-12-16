@@ -248,7 +248,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                             physical,
                             predecessor_custody,
                         )
-                        .map_err(|(_error, physical)| physical)
+                        .map_err(|(_error, physical)| Box::new(physical))
                 },
                 |receipt| stock.record_exec_predecessor(receipt),
                 |commit| stock.record_borrowed_exec(commit),

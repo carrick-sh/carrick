@@ -655,7 +655,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
         return Ok(false);
     };
-    let Some((_, zone)) = stopped_records(region, CpuId::new(0)) else {
+    let Some((task, zone)) = stopped_records(region, CpuId::new(0)) else {
         return Ok(false);
     };
     let Some(slots_ptr) = region.record_ptr::<MmPortalSlots>(EL1_MM_PORTAL_OFFSET as usize) else {
@@ -741,16 +741,13 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     if arm_cow_fault_split(&crossing, root, fault_page) != Some(0) {
         return Ok(false);
     }
-    let incarnation = stock
-        .lock()
-        .root_cow
-        .as_ref()
-        .map_or(NonZeroU64::MIN, |grants| {
-            grants.owner().root_generation.raw()
-        });
+    let Some(incarnation) = task.root_generation().map(|generation| generation.raw()) else {
+        return Ok(false);
+    };
     // SAFETY: `slots.carrier()` matched `stock.carrier()`, `root_mm` is this
-    // stopped carrier's root MM, and `arm_cow_fault_split` verified a live
-    // COW-armed leaf in the root's stage-1 tables.
+    // stopped carrier's root MM with live `task.root_generation()`, and
+    // `arm_cow_fault_split` verified a live COW-armed leaf in the root's
+    // stage-1 tables.
     let handle = unsafe { El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
     let Some(supplied) = with_arm_mm_excluded_now(
         region,

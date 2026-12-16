@@ -281,19 +281,6 @@ fn service_terminal_operation(
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-fn resolve_custody_residency(
-    custody: &crate::trap::CarrierVmCustody,
-    region: RetainedAbiRegion<'_>,
-) -> Option<Box<carrick_el1_abi::ResolvedResidencyTable<HostMetadataExtentPin>>> {
-    let generation = custody.live_generation()?;
-    let resolver = HostMetadataExtentResolver {
-        custody,
-        generation,
-    };
-    carrick_aarch64::fork_crossing::resolve_custody_residency(region, &resolver)
-}
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn settle_native_exec_predecessor(
     custody: &crate::trap::CarrierVmCustody,
     region: RetainedAbiRegion<'_>,
@@ -2217,7 +2204,7 @@ fn service_native_exec_adopt(
                     physical,
                     predecessor_custody,
                 )
-                .map_err(|(_error, physical)| physical)
+                .map_err(|(_error, physical)| Box::new(physical))
         },
         |receipt| custody.native_exec_predecessors.lock().push(receipt),
         |commit| custody.native_borrowed_execs.lock().adopt((), commit),

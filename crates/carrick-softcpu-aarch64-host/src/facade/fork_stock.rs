@@ -221,19 +221,19 @@ impl SoftForkStock {
         &self,
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
         prepared: exec_supply::PreparedSoftExecSuccessor,
-    ) -> Result<(), exec_supply::PreparedSoftExecSuccessor> {
+    ) -> Result<(), Box<exec_supply::PreparedSoftExecSuccessor>> {
         let mut owner = self
             .exec_preparations
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         if let Err((_err, prepared)) = owner.stage(receipt, prepared) {
-            return Err(prepared);
+            return Err(Box::new(prepared));
         }
         if owner.seal(receipt).is_err() {
             if let Ok(retired) = owner.retire(receipt, ExecRetireReason::Refused)
                 && let ExecRetained::Staged(prepared) = retired.held
             {
-                return Err(prepared);
+                return Err(Box::new(prepared));
             }
             unreachable!("just-staged exec preparation must retire cleanly");
         }

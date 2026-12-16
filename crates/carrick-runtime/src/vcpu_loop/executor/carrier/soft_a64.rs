@@ -1322,12 +1322,15 @@ impl SoftA64ExitService {
                         carrick_core_abi::service::ServiceFailureCode::new(12)
                             .unwrap_or(carrick_core_abi::service::ServiceFailureCode::MINIMUM)
                     })?;
-                    crate::runtime::exec::prepare_soft_aarch64_native_exec(
-                        &dispatcher,
-                        request,
-                        payload,
-                        successor,
-                    )
+                    let prepared = crate::runtime::exec::prepare_native_child_exec::<
+                        carrick_hal::aarch64_arch::Aarch64GuestArch,
+                    >(&dispatcher, request, payload, successor)?;
+                    Ok(carrick_softcpu_aarch64_host::SoftNativeExecImage {
+                        address_space: prepared.address_space,
+                        lazy_regions: prepared.successor.lazy_regions,
+                        sources: prepared.successor.sources,
+                        executable: prepared.executable,
+                    })
                 })?;
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
