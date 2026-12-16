@@ -755,8 +755,8 @@ pub fn classify(w: u32) -> A64Class {
     if w & 0x3fa07c00 == 0x08007c00 && (w & (1 << 22) == 0 || (w >> 16) & 31 == 31) {
         return Exclusive;
     }
-    // Atomic memory operations: LDADD..LDUMIN and SWP, excluding reserved opcodes.
-    if w & 0x3f200c00 == 0x38200000 && (w >> 12) & 15 <= 8 {
+    // Atomic memory operations: LDADD..LDUMIN, SWP, and CAS/CASB/CASH, excluding reserved opcodes.
+    if (w & 0x3f200c00 == 0x38200000 && (w >> 12) & 15 <= 8) || w & 0x3fa07c00 == 0x08a07c00 {
         return LseAtomic;
     }
     if instruction::crc32(w).is_some() {
@@ -841,6 +841,10 @@ mod tests {
             (0xc8dffc00, AcquireRelease),
             (0xc85f7c00, Exclusive),
             (0xf8200020, LseAtomic),
+            (0xc8e1fc62, LseAtomic), // casal x1, x2, [x3]
+            (0x88a07c22, LseAtomic), // cas w0, w2, [x1]
+            (0x08e0fc22, LseAtomic), // casal b w0, w2, [x1]
+            (0x48e07c22, LseAtomic), // casa h w0, w2, [x1]
             (0xd5033f9f, Barrier),
             (0xd4000001, Svc),
             (0xd4000022, Hvc),
