@@ -393,8 +393,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             },
         );
         if !successor_tables.is_empty() {
-            self.committed_tables
-                .insert(successor_key, successor_tables);
+            self.committed_tables.insert(
+                successor_key,
+                super::CommittedTableEntry {
+                    owner: successor,
+                    root: successor_root,
+                    pages: successor_tables,
+                },
+            );
         }
         self.counters.lifecycle_loan_exec_commits =
             self.counters.lifecycle_loan_exec_commits.saturating_add(1);

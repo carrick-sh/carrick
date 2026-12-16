@@ -618,6 +618,7 @@ mod tests {
             linux_tid: 8,
             mm: 9,
             asid: 10,
+            root_generation: 10,
         };
         let request = carrick_hal::El1FrameGrantRequest {
             mm_key: 9,
@@ -637,6 +638,7 @@ mod tests {
             linux_tid: 8,
             mm: 9,
             asid: 10,
+            root_generation: 10,
         };
         let request = carrick_hal::El1FrameGrantRequest {
             mm_key: identity.mm,

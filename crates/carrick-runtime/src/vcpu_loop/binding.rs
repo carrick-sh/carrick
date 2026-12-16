@@ -2938,6 +2938,7 @@ where
             linux_tid: linux_tid.raw(),
             mm: mm.raw(),
             asid: mm_binding.asid.raw(),
+            root_generation: process.asid_generation(),
         };
         let cow_authority = Arc::new(KernelFrameCowAuthority {
             runtime: Arc::downgrade(&self.kernel),
@@ -7344,6 +7345,7 @@ pub(crate) fn prepare_initial_runner_handoff<E: ThreadedEngine + 'static>(
                     linux_tid: this_tid.raw(),
                     mm: mm.raw(),
                     asid: binding.asid.raw(),
+                    root_generation: asid_generation,
                 },
                 pt_quiesce: kernel.dispatcher.pt_quiesce(),
             }),
@@ -7352,6 +7354,7 @@ pub(crate) fn prepare_initial_runner_handoff<E: ThreadedEngine + 'static>(
                 linux_tid: this_tid.raw(),
                 mm: mm.raw(),
                 asid: binding.asid.raw(),
+                root_generation: asid_generation,
             },
         );
     }

@@ -339,9 +339,24 @@ impl ForkStockHostCustody {
                     .ok()
             })
             .ok_or(ForkStockServiceError::StaleExecution)?;
+        if execution.binding.mm.raw() == 0
+            || execution.context.mm.raw().get() != execution.binding.mm.raw()
+        {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
         let mm = carrick_el1_abi::ReservationMm::new(execution.binding.mm.raw())
             .ok_or(ForkStockServiceError::StaleExecution)?;
-        self.retire_root(mm);
+        // SAFETY: `execution` is an authenticated stopped execution on this
+        // carrier (`self.owner.carrier()`), with matching binding/context MM
+        // and exact `context.generation` root incarnation.
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                self.owner.carrier(),
+                mm,
+                execution.context.generation.raw(),
+            )
+        };
+        self.retire_root(owner, execution.context.root)?;
         Ok(status)
     }
 
@@ -372,11 +387,17 @@ impl ForkStockHostCustody {
         self.root_executables.take(execution);
     }
     /// Release the host-served root's seed on exit or image replacement.
-    /// The neutral stock owner still decides which physical custody retires.
-    pub(crate) fn retire_root(&mut self, mm: carrick_el1_abi::ReservationMm) {
+    /// The neutral stock owner authenticates `(owner, root)` before retiring
+    /// any custody or root executable seed.
+    pub(crate) fn retire_root(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: carrick_guest_arch::RootGpa,
+    ) -> Result<bool, ForkStockServiceError> {
+        let retired = self.owner.retire_exited_root(owner, root)?;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        self.root_executables.retire_mm(mm);
-        self.owner.retire_exited_root(mm);
+        self.root_executables.retire_owner(owner, root);
+        Ok(retired)
     }
 }
 /// Accounting venue used by every native fork-stock crossing. Its opaque
@@ -429,14 +450,112 @@ pub(crate) mod tests {
             } else {
                 // Image replacement retires the predecessor MM without a
                 // root-exit record through this same carrier entry point.
-                stock.retire_root(ReservationMm::new(retired.binding.mm.raw()).unwrap());
+                // SAFETY: fixture owns the carrier and root incarnation.
+                let retired_owner = unsafe {
+                    carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                        stock.owner.carrier(),
+                        ReservationMm::new(retired.binding.mm.raw()).unwrap(),
+                        retired.context.generation.raw(),
+                    )
+                };
+                stock
+                    .retire_root(retired_owner, retired.context.root)
+                    .unwrap();
             }
             assert_eq!(retired_live.strong_count(), 0);
             assert_eq!(other_live.strong_count(), 1);
-            stock.retire_root(ReservationMm::new(other.binding.mm.raw()).unwrap());
+            // SAFETY: fixture owns the carrier and root incarnation.
+            let other_owner = unsafe {
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    stock.owner.carrier(),
+                    ReservationMm::new(other.binding.mm.raw()).unwrap(),
+                    other.context.generation.raw(),
+                )
+            };
+            stock.retire_root(other_owner, other.context.root).unwrap();
             assert_eq!(other_live.strong_count(), 0);
             assert!(stock.root_executables.is_empty());
         }
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn retire_root_and_service_root_exit_refuse_stale_incarnation_on_recycled_mm_and_root() {
+        use std::sync::Arc;
+        #[derive(Debug)]
+        struct Executable;
+        impl carrick_hal::fork_stock::ExecutableIdentity for Executable {
+            fn display_path(&self) -> String {
+                "/root-image".into()
+            }
+        }
+        let mut stock = ForkStockHostCustody::new(NonZeroU64::MIN);
+        let carrier = stock.owner.carrier();
+        let mm = ReservationMm::new(301).unwrap();
+        let live_inc = NonZeroU64::new(2).unwrap();
+        let stale_inc = NonZeroU64::new(1).unwrap();
+        let mut live_exec = test_execution(41, 0, 301);
+        live_exec.context.generation = carrick_guest_arch::ContextGeneration::new(live_inc);
+        let mut stale_exec = live_exec;
+        stale_exec.context.generation = carrick_guest_arch::ContextGeneration::new(stale_inc);
+        let wrong_root = page(live_exec.context.root.address().raw() + 0x1000);
+        // SAFETY: fixture owns the carrier and root incarnations.
+        let (live_owner, stale_owner) = unsafe {
+            (
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, live_inc),
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, mm, stale_inc),
+            )
+        };
+        stock
+            .owner
+            .register_root(live_owner, live_exec.context.root)
+            .unwrap();
+        let seed: Arc<dyn carrick_hal::fork_stock::ExecutableIdentity> = Arc::new(Executable);
+        let live_seed = Arc::downgrade(&seed);
+        stock.seed_root_executable(live_exec, Some(seed));
+
+        assert_eq!(
+            stock.retire_root(stale_owner, live_exec.context.root),
+            Err(ForkStockServiceError::StaleExecution),
+            "retire_root must refuse stale incarnation on recycled (mm, root)"
+        );
+        assert_eq!(
+            stock.retire_root(live_owner, wrong_root),
+            Err(ForkStockServiceError::StaleExecution),
+            "retire_root must refuse mismatched root"
+        );
+        let stale_exit = carrick_core_abi::NativeRootExit::new(
+            stale_exec.binding,
+            carrick_sched_core::process::TerminationStatus::exited(0),
+        )
+        .unwrap();
+        assert_eq!(
+            stock.service_root_exit(stale_exec, &stale_exit),
+            Err(ForkStockServiceError::StaleExecution),
+            "service_root_exit must refuse stale incarnation"
+        );
+        assert!(
+            !stock.owner.is_quarantined(mm),
+            "refused retirement must leave the live root unquarantined"
+        );
+        assert_eq!(
+            live_seed.strong_count(),
+            1,
+            "refused retirement must leave the live root executable seed intact"
+        );
+
+        let live_exit = carrick_core_abi::NativeRootExit::new(
+            live_exec.binding,
+            carrick_sched_core::process::TerminationStatus::exited(0),
+        )
+        .unwrap();
+        assert_eq!(
+            stock.service_root_exit(live_exec, &live_exit),
+            Ok(carrick_sched_core::process::TerminationStatus::exited(0))
+        );
+        assert!(stock.owner.is_quarantined(mm));
+        assert_eq!(live_seed.strong_count(), 0);
+        assert!(stock.root_executables.is_empty());
     }
 
     #[test]

@@ -3037,6 +3037,8 @@ pub struct FrameCowIdentity {
     pub linux_tid: i32,
     pub mm: u64,
     pub asid: u16,
+    /// Monotonic root incarnation (`asid_generation`) of this MM on its carrier.
+    pub root_generation: u64,
 }
 
 /// Exact host-side input for preparing one unpublished EL1 frame grant. The

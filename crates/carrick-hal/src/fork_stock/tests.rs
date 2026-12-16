@@ -99,7 +99,7 @@ fn committed_child_retains_physical_custody_through_quarantine() {
     assert_eq!(live_executable.strong_count(), 1);
     assert_eq!(
         stock
-            .child_physical_mut(loan.request.child_mm, child_of(loan, 43).context.root)
+            .child_physical_mut(completion.child, child_of(loan, 43).context.root)
             .unwrap()
             .1
             .executable()
@@ -329,7 +329,10 @@ fn root_exec_enters_shared_stock_and_reclaims_without_child_capacity() {
         )
         .unwrap();
     assert_eq!(child_releases, 0, "root frames are not fork-stock custody");
-    stock.retire_exited_root(successor_mm);
+    assert_eq!(
+        stock.retire_exited_root(successor, page(0x90_0000)),
+        Ok(true)
+    );
     assert_eq!(
         stock
             .reclaim(
@@ -3113,8 +3116,13 @@ fn registered_root_draws_shared_tables_and_retires_once() {
             .unwrap();
     }
     assert_eq!(stock.table_stock().len(), before - 14);
-    stock.retire_exited_root(owner.mm());
-    stock.retire_exited_root(owner.mm());
+    assert_eq!(
+        stock.retire_exited_root(stale, root.context.root),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert!(!stock.is_quarantined(owner.mm()));
+    assert_eq!(stock.retire_exited_root(owner, root.context.root), Ok(true));
+    assert_eq!(stock.retire_exited_root(owner, root.context.root), Ok(true));
     assert!(stock.register_root(owner, root.context.root).is_err());
     assert_eq!(
         stock
@@ -3553,7 +3561,14 @@ fn second_root_reuses_carrier_fork_stock_after_first_root_exits() {
     assert!(stock.table_stock().is_empty());
 
     retire(&mut stock, child_of(granted1, 900)).unwrap();
-    stock.retire_exited_root(mm(PARENT_MM));
+    // SAFETY: fixture owns the boot root MM and its initial incarnation.
+    let parent_owner = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, mm(PARENT_MM), root1.context.generation.raw())
+    };
+    assert_eq!(
+        stock.retire_exited_root(parent_owner, root1.context.root),
+        Ok(true)
+    );
     assert!(stock.is_quarantined(mm(302)));
     assert!(stock.is_quarantined(mm(PARENT_MM)));
 
@@ -4907,13 +4922,34 @@ fn root_executable_seeds_bind_execution_and_retire_only_the_matching_mm() {
     assert_eq!(second_live.strong_count(), 0);
     assert_eq!(found(&seeds, retired), None);
     assert_eq!(other_live.strong_count(), 1);
-    // Retiring an MM releases only that MM's seeds.
+    // Retiring an owner releases only that exact (mm, incarnation, root) seed.
     seeds.seed(retired, Some(std::sync::Arc::new(SeededExecutable)));
-    seeds.retire_mm(mm(301));
+    // SAFETY: fixture owns the test carrier and root incarnations.
+    let retired_owner = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, mm(301), retired.context.generation.raw())
+    };
+    // SAFETY: distinct stale incarnation to verify exact-incarnation filtering.
+    let stale_retired =
+        unsafe { El1MmHandle::from_admitted_owner(CARRIER, mm(301), NonZeroU64::new(9).unwrap()) };
+    // SAFETY: fixture owns the test carrier and root incarnations.
+    let other_owner = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, mm(302), other.context.generation.raw())
+    };
+    seeds.retire_owner(stale_retired, retired.context.root);
+    assert!(
+        found(&seeds, retired).is_some(),
+        "stale incarnation must not retire live root seed"
+    );
+    seeds.retire_owner(retired_owner, page(0x3000));
+    assert!(
+        found(&seeds, retired).is_some(),
+        "wrong root GPA must not retire live root seed"
+    );
+    seeds.retire_owner(retired_owner, retired.context.root);
     assert_eq!(found(&seeds, retired), None);
     assert_eq!(other_live.strong_count(), 1);
     assert!(!seeds.is_empty());
-    seeds.retire_mm(mm(302));
+    seeds.retire_owner(other_owner, other.context.root);
     assert_eq!(other_live.strong_count(), 0);
     assert!(seeds.is_empty());
     // A `None` seed only clears.

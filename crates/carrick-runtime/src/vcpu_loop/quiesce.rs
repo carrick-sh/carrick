@@ -1730,6 +1730,7 @@ where
             linux_tid: child_pid,
             mm: child_mm_id.raw(),
             asid: child_binding.asid.raw(),
+            root_generation: asid_generation,
         };
         let cow_authority = Arc::new(KernelFrameCowAuthority {
             runtime: Arc::downgrade(&child_kernel),

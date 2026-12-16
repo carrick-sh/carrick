@@ -2583,7 +2583,7 @@ fn composed_native_supply_with_prepared(
         assert!(
             stock
                 .owner
-                .child_physical_mut(handle.mm(), root)
+                .child_physical_mut(handle, root)
                 .unwrap()
                 .supplied
                 .as_mut()
@@ -3801,7 +3801,7 @@ fn composed_native_supply_with_prepared(
         .lock()
         .unwrap()
         .owner
-        .child_physical_mut(handle.mm(), child_physical_root)
+        .child_physical_mut(handle, child_physical_root)
         .unwrap()
         .supplied = Some(physical_grants);
 
@@ -4002,7 +4002,7 @@ fn composed_native_supply_with_prepared(
         let mut stock = crossing.physical.as_ref().unwrap().lock().unwrap();
         let physical_grants = stock
             .owner
-            .child_physical_mut(handle.mm(), child_physical_root)
+            .child_physical_mut(handle, child_physical_root)
             .unwrap()
             .supplied
             .as_mut()
@@ -4076,7 +4076,7 @@ fn composed_native_supply_with_prepared(
                 .unwrap()
                 .lock()
                 .unwrap()
-                .settle_cow(excluded, child_physical_root);
+                .settle_cow(excluded, handle, child_physical_root);
             let SettlementOutcome::Settled(receipt) = settle_owed_returns(
                 excluded,
                 &settlement_lock.lock(excluded),
@@ -4231,7 +4231,7 @@ fn composed_native_supply_with_prepared(
         stock.track_backing_tables(handle, child_physical_root, &mut txn);
         let grants = stock
             .owner
-            .child_physical_mut(handle.mm(), child_physical_root)
+            .child_physical_mut(handle, child_physical_root)
             .unwrap()
             .supplied
             .as_mut()
@@ -4329,7 +4329,7 @@ fn composed_native_supply_with_prepared(
             stock.track_backing_tables(handle, child_physical_root, &mut competing_txn);
             let grants = stock
                 .owner
-                .child_physical_mut(handle.mm(), child_physical_root)
+                .child_physical_mut(handle, child_physical_root)
                 .unwrap()
                 .supplied
                 .as_mut()
@@ -4369,7 +4369,12 @@ fn composed_native_supply_with_prepared(
             .unwrap()
             .lock()
             .unwrap()
-            .settle_backing_reply(handle, competing_window.operation.sequence, &competing);
+            .settle_backing_reply(
+                handle,
+                child_physical_root,
+                competing_window.operation.sequence,
+                &competing,
+            );
     }
     if end == SupplyEnd::FailTables {
         // Apply through the real ring owner, then inject loss of the pending
@@ -4419,10 +4424,17 @@ fn composed_native_supply_with_prepared(
         assert!(
             stock
                 .owner
-                .child_physical_mut(handle.mm(), child_physical_root)
+                .child_physical_mut(handle, child_physical_root)
+                .is_none(),
+            "quarantined child must not grant mutable physical custody"
+        );
+        assert!(
+            stock
+                .owner
+                .committed_child_physical(handle, child_physical_root)
                 .unwrap()
                 .supplied
-                .as_mut()
+                .as_ref()
                 .unwrap()
                 .failed()
         );

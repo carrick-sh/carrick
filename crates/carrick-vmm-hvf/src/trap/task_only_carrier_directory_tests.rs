@@ -130,6 +130,7 @@ fn pending_fork_frame_publication_authenticates_and_drains_exactly_once() {
         linux_tid: 124,
         mm: 9,
         asid: 7,
+        root_generation: 9,
     });
     task.pending_fork_frame_receipts
         .push(PendingForkFrameReceipt {
@@ -221,6 +222,7 @@ fn runtime_task_receipt_copy_drains_without_discharging_mm_authority() {
         linux_tid: 224,
         mm: 19,
         asid: 17,
+        root_generation: 19,
     };
     let ledger = Arc::new(parking_lot::Mutex::new(HvpatchFrameInventory::new_default(
         &HVF_INVENTORY_SEAL,
@@ -338,6 +340,7 @@ fn bind_frame_cow_authenticates_and_drains_pending_receipts() {
         linux_tid: 324,
         mm: 29,
         asid: 27,
+        root_generation: 29,
     };
     let mut task = HvfTaskState::neutral();
     task.pending_fork_frame_receipts
@@ -3360,6 +3363,7 @@ fn committed_child_requires_fresh_exact_kernel_cow_binding() {
         linux_tid: 73,
         mm: mm.get(),
         asid: 9,
+        root_generation: mm.get(),
     };
     let token = |generation, cow_identity, authority_identity| {
         issuer.issue(

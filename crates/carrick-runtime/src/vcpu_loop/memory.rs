@@ -223,6 +223,7 @@ pub(crate) fn kernel_frame_cow_authority_for_test(
             linux_tid: tid.raw(),
             mm: mm.raw(),
             asid,
+            root_generation: mm.raw(),
         },
         pt_quiesce: Arc::new(carrick_thread::fork_quiesce::PtQuiesce::new()),
     })
@@ -1210,6 +1211,7 @@ mod tests {
             linux_tid: caller_tid.raw(),
             mm: mm.raw(),
             asid: projected.binding.asid().raw_for_probe(),
+            root_generation: mm.raw(),
         };
         let carrier = ProductionCarrierForeignCowHarness::install(
             carrier_custody,

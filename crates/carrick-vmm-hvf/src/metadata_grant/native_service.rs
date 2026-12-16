@@ -109,6 +109,10 @@ pub struct NativeService {
     ticket: ServiceTicket<ServicePin>,
     custody: Arc<crate::trap::CarrierVmCustody>,
     slot: carrick_sched_core::SlotId,
+    /// The requesting MM's live translation root captured from `zone.spaces`
+    /// at intake (`NativeService::take`), so every child custody access carries
+    /// `(handle, root)` with zero bare-MM lookup.
+    root: Option<carrick_guest_arch::RootGpa>,
     cow: Option<carrick_core_abi::service::ServiceFaultSupply>,
     reply: Option<NativeServiceReply>,
     _reply_pin: Option<HostMetadataExtentPin>,
@@ -125,16 +129,11 @@ impl core::fmt::Debug for NativeService {
 fn with_native_sources_of<R>(
     custody: &crate::trap::CarrierVmCustody,
     handle: carrick_core_abi::El1MmHandle,
+    root: carrick_guest_arch::RootGpa,
     f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
 ) -> Option<R> {
     let mut stock = custody.fork_stock.lock();
-    if stock.owner.child_owner(handle.mm()) != Some(handle)
-        || stock.owner.is_quarantined(handle.mm())
-    {
-        return None;
-    }
-    let root = stock.owner.child_root(handle.mm())?;
-    let physical = stock.owner.child_physical_mut(handle.mm(), root)?;
+    let physical = stock.owner.child_physical_mut(handle, root)?;
     Some(f(physical.sources_mut()))
 }
 
@@ -187,7 +186,8 @@ impl NativeService {
         &self,
         f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
     ) -> Option<R> {
-        with_native_sources_of(&self.custody, self.request().identity.birth.mm, f)
+        let root = self.root?;
+        with_native_sources_of(&self.custody, self.request().identity.birth.mm, root, f)
     }
 
     fn refuse_host_file(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
@@ -349,12 +349,12 @@ impl NativeService {
             drop(stock);
             return self.supply_root(window);
         }
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.is_quarantined(handle.mm())
-        {
+        let Some(root) = self.root else {
+            return self.refuse();
+        };
+        if stock.owner.child_physical_mut(handle, root).is_none() {
             return self.refuse();
         }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(stale)?;
         // SAFETY: intake retains this authenticated request-owned reply.
         let reply = unsafe { reply.as_ref() };
         let Some(txn) = stock.owner.stage_native_prepared_reply(
@@ -562,17 +562,13 @@ impl NativeService {
             drop(stock);
             return self.supply_root(window);
         }
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.is_quarantined(handle.mm())
-        {
+        let Some(root) = self.root else {
             return self.refuse();
-        }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
+        };
         let inventory = stock.inventory().ok_or_else(|| stale())?;
-        let physical = stock
-            .owner
-            .child_physical_mut(handle.mm(), root)
-            .ok_or_else(|| stale())?;
+        let Some(physical) = stock.owner.child_physical_mut(handle, root) else {
+            return self.refuse();
+        };
         let source = match window.host_backing {
             None => None,
             Some(identity) => match physical.sources().retain(identity, || None) {
@@ -611,16 +607,9 @@ impl NativeService {
             None
         };
         let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.child_root(handle.mm()) != Some(root)
-            || stock.owner.is_quarantined(handle.mm())
-        {
+        let Some(physical) = stock.owner.child_physical_mut(handle, root) else {
             return self.refuse();
-        }
-        let physical = stock
-            .owner
-            .child_physical_mut(handle.mm(), root)
-            .ok_or_else(|| stale())?;
+        };
         let publication_len = bytes
             .as_ref()
             .map_or(window.range.len(), |bytes| bytes.len() as u64);
@@ -791,7 +780,7 @@ impl NativeService {
         }
         let staged = stock
             .owner
-            .child_physical_mut(handle.mm(), root)
+            .child_physical_mut(handle, root)
             .ok_or_else(|| stale())?
             .supplied()
             .ok_or_else(|| stale())?
@@ -897,15 +886,9 @@ impl NativeService {
         .ok_or_else(stale)?;
         let key = ObjectWaitKey::native_service(request.identity.birth.record).ok_or_else(stale)?;
         let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.child_root(handle.mm()) != Some(root)
-            || stock.owner.is_quarantined(handle.mm())
-        {
-            return Err(stale());
-        }
         let grants = stock
             .owner
-            .child_physical_mut(handle.mm(), root)
+            .child_physical_mut(handle, root)
             .and_then(|physical| physical.supplied())
             .ok_or_else(stale)?;
         // Acquire the host mutex before the guest queue, never beneath it.
@@ -1163,12 +1146,13 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                 }
                 let custody = Arc::clone(&self.custody);
                 let owner = request.identity.birth.mm;
+                let root = self.root.ok_or_else(stale)?;
                 let finished =
                     self.finish_exec_ticket(|ticket| ticket.complete(true).map_err(|_| stale()));
                 if finished.is_err() {
                     // No ring owner received the reply: nothing will retire
                     // this source, so it is released here.
-                    with_native_sources_of(&custody, owner, |sources| {
+                    with_native_sources_of(&custody, owner, root, |sources| {
                         sources.release(identity.handle(), identity.generation())
                     });
                 }
@@ -1371,13 +1355,13 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
         // settlement leaves them owed.
         super::settle_native_exclusion(&custody, exclusion.proof())?;
         let pool = carrick_el1_abi::cow_grant_pool_host().ok_or_else(|| stale())?;
+        let Some(root) = self.root else {
+            return self.refuse();
+        };
         let mut stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle)
-            || stock.owner.is_quarantined(handle.mm())
-        {
+        if stock.owner.child_physical_mut(handle, root).is_none() {
             return self.refuse();
         }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
         let inventory = stock.inventory().ok_or_else(|| stale())?;
         settle_native_cow_grants(&custody, &mut stock, handle, root, pool, exclusion.proof())?;
         // A first write into an armed block needs one grant carrying its split
@@ -1442,7 +1426,7 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                 };
                 let physical = stock
                     .owner
-                    .child_physical_mut(handle.mm(), root)
+                    .child_physical_mut(handle, root)
                     .ok_or_else(|| stale())?;
                 let (grants, rollback) =
                     carrick_hal::physical_grants::NativePreparedSupplyCustody::prepared_supply(
@@ -1660,12 +1644,25 @@ pub(super) fn take(
                         carrick_el1::substrate::sched::object_wait::deliver_host_completion,
                     )?;
                 }
+                let handle = ticket.request().identity.birth.mm;
+                let root = zone
+                    .spaces
+                    .find(handle.mm().raw())
+                    .and_then(|index| zone.spaces.installed_grant(index, handle.mm().raw()))
+                    .and_then(|grant| {
+                        carrick_guest_arch::RootGpa::page_aligned(
+                            carrick_guest_arch::FrameGpa::new(
+                                grant.ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+                            ),
+                        )
+                    });
                 let exec_payload = match ticket.request().operation {
                     carrick_core_abi::service::ServiceOperation::Exec { payload, .. } => {
                         Some(retain_exec_payload(
                             custody,
                             region,
-                            ticket.request().identity.birth.mm,
+                            handle,
+                            root,
                             payload.address().raw(),
                             payload.length().raw(),
                         )?)
@@ -1674,7 +1671,8 @@ pub(super) fn take(
                         Some(retain_exec_payload(
                             custody,
                             region,
-                            ticket.request().identity.birth.mm,
+                            handle,
+                            root,
                             payload.address().raw(),
                             payload.length().raw(),
                         )?)
@@ -1683,7 +1681,8 @@ pub(super) fn take(
                         Some(retain_exec_payload(
                             custody,
                             region,
-                            ticket.request().identity.birth.mm,
+                            handle,
+                            root,
                             payload.address().raw(),
                             payload.length().raw(),
                         )?)
@@ -1703,6 +1702,7 @@ pub(super) fn take(
                     _reply_pin: reply_pin,
                     exec_payload,
                     ticket,
+                    root,
                     cow,
                     custody: Arc::clone(custody),
                     slot: carrick_sched_core::SlotId::from_index(cpu.raw() as usize)
@@ -1721,20 +1721,21 @@ fn retain_exec_payload(
     custody: &Arc<crate::trap::CarrierVmCustody>,
     region: RetainedAbiRegion<'_>,
     handle: carrick_core_abi::El1MmHandle,
+    root: Option<carrick_guest_arch::RootGpa>,
     address: u64,
     length: u64,
 ) -> Result<RetainedExecPayload, TrapError> {
     let len = usize::try_from(length).map_err(|_| stale())?;
     let end = address.checked_add(len as u64).ok_or_else(|| stale())?;
+    let root = root.ok_or_else(|| stale())?;
 
-    // Authentication is against the request's retained MM incarnation, not
-    // whichever task a host process lookup happens to find.
+    // Authentication is against the request's retained MM incarnation and root,
+    // not whichever task a host process lookup happens to find.
     {
-        let stock = custody.fork_stock.lock();
-        if stock.owner.child_owner(handle.mm()) != Some(handle) {
+        let mut stock = custody.fork_stock.lock();
+        if stock.owner.child_physical_mut(handle, root).is_none() {
             return Err(stale());
         }
-        let root = stock.owner.child_root(handle.mm()).ok_or_else(|| stale())?;
         let mut cursor = address;
         while cursor < end {
             if native_output(custody, root, cursor) != Some(cursor & !4095) {
@@ -1840,15 +1841,41 @@ pub(crate) fn settle_native_cow(
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
 ) -> Result<Option<usize>, TrapError> {
     let mm = carrick_el1_abi::ReservationMm::new(excluded.key()).ok_or_else(|| stale())?;
-    let mut stock = custody.fork_stock.lock();
-    let Some(root) = stock.owner.child_root(mm) else {
+    let Some(root) = carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+        excluded.ttbr0() & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+    )) else {
         return Ok(None);
     };
-    let owner = stock.owner.child_owner(mm).ok_or_else(|| stale())?;
-    settle_native_cow_grants(custody, &mut stock, owner, root, pool, excluded).map(Some)
+    let Some(incarnation) = excluded.incarnation() else {
+        return Ok(None);
+    };
+    // SAFETY: `excluded` proved this carrier's space entry holds `mm` at
+    // `incarnation` and `root` with its page-table editor excluded.
+    let owner = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(custody.transfer_carrier, mm, incarnation)
+    };
+    let mut stock = custody.fork_stock.lock();
+    let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+    stock.owner.settle_child_cow_with(
+        &mut ledger,
+        owner,
+        root,
+        excluded,
+        |physical| {
+            let Some(grants) = physical.supplied() else {
+                return if pool.has_completions_for(owner.mm().raw()) {
+                    Err(stale())
+                } else {
+                    Ok(Vec::new())
+                };
+            };
+            grants.settle(pool, excluded)
+        },
+        |_| stale(),
+    )
 }
 
-/// Settle one live child's USED grants under its exclusion, then the split
+/// Settle one committed child's USED grants under its exclusion, then the split
 /// tables their repoints linked (#2276): the linked prefix joins the child's
 /// table custody and the rest returns to fork stock.
 fn settle_native_cow_grants(
@@ -1859,29 +1886,27 @@ fn settle_native_cow_grants(
     pool: &carrick_el1_abi::CowGrantPool,
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
 ) -> Result<usize, TrapError> {
-    let physical = stock
+    let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+    stock
         .owner
-        .child_physical_mut(owner.mm(), root)
-        .ok_or_else(|| stale())?;
-    let Some(grants) = physical.supplied() else {
-        return if pool.has_completions_for(owner.mm().raw()) {
-            Err(stale())
-        } else {
-            Ok(0)
-        };
-    };
-    let settled = grants.settle(pool, excluded)?;
-    for completion in &settled {
-        stock
-            .owner
-            .settle_native_cow_split_tables(
-                &mut crate::fork_stock::fork_table_accounting(custody),
-                owner,
-                completion,
-            )
-            .map_err(|_| stale())?;
-    }
-    Ok(settled.len())
+        .settle_child_cow_with(
+            &mut ledger,
+            owner,
+            root,
+            excluded,
+            |physical| {
+                let Some(grants) = physical.supplied() else {
+                    return if pool.has_completions_for(owner.mm().raw()) {
+                        Err(stale())
+                    } else {
+                        Ok(Vec::new())
+                    };
+                };
+                grants.settle(pool, excluded)
+            },
+            |_| stale(),
+        )?
+        .ok_or_else(|| stale())
 }
 
 /// Tables the first EL1 COW write at `va` in a live child must link: the
@@ -1984,24 +2009,14 @@ pub(super) fn settle_native_descriptor_reply(
         }
         drop(ledger);
         let mut stock = custody.fork_stock.lock();
-        if !stock.owner.child_execution_matches(execution, owner) {
-            return Ok(false);
-        }
-        let Some(txn) = stock
-            .owner
-            .child_physical_mut(owner.mm(), execution.context.root)
-            .and_then(|physical| physical.supplied_grants())
-            .and_then(|grants| grants.pending_backing_reply(reply, generation))
-        else {
-            return Ok(false);
-        };
-        settle_backing_and_tables(
-            custody,
-            &mut stock,
+        let mut ledger = crate::fork_stock::fork_table_accounting(custody);
+        stock.owner.settle_child_descriptor_reply(
+            &mut ledger,
+            execution,
             owner,
-            execution.context.root,
+            generation,
             reply,
-            &txn,
+            |backing| backing.release_unused(),
         )
     })();
     match accepted {
@@ -2737,6 +2752,7 @@ mod intake_tests {
             ticket: declined_ticket,
             custody: Arc::clone(&custody),
             slot: carrick_sched_core::SlotId::new(0),
+            root: None,
             cow: None,
             reply: None,
             _reply_pin: None,
@@ -2785,6 +2801,7 @@ mod intake_tests {
             ticket: translation_ticket,
             custody: Arc::clone(&custody),
             slot: carrick_sched_core::SlotId::new(0),
+            root: None,
             cow: None,
             reply: None,
             _reply_pin: None,
@@ -3009,6 +3026,7 @@ mod intake_tests {
                 ticket,
                 custody: Arc::clone(&custody),
                 slot: carrick_sched_core::SlotId::new(0),
+                root: Some(child_root),
                 cow: Some(ServiceFaultSupply::Backing(window)),
                 reply: Some(NativeServiceReply::Fault(core::ptr::NonNull::from(
                     reply.as_ref(),

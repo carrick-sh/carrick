@@ -27,6 +27,12 @@ pub(in crate::cpl0_boot) struct PendingNativeHostFile {
     address: KernelVa,
     pub(in crate::cpl0_boot) record: Vec<u8>,
 }
+
+impl PendingNativeHostFile {
+    pub(in crate::cpl0_boot) fn root(&self) -> RootGpa {
+        self.execution.context.root
+    }
+}
 /// A fork child's exec request, claimed and authenticated: the carrier's
 /// loader runs on its staged payload with custody released, then
 /// [`Cpl0HostCustody::finish_native_exec`] stages and seals the successor.

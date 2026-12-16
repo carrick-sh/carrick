@@ -1064,7 +1064,27 @@ fn each_held_custody_alone_refuses_a_new_carrier_on<T: ChildAddressTags>(tags: i
     assert_eq!(rooted.stock.set_carrier(OTHER_CARRIER), Ok(()));
     assert_eq!(rooted.finish(), Vec::<u8>::new());
 
-    parent_tabled.stock.retire_exited_root(mm(PARENT_MM));
+    // SAFETY: fixture owns the boot root MM and its initial incarnation.
+    let parent_owner = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, mm(PARENT_MM), parent().context.generation.raw())
+    };
+    // SAFETY: distinct incarnation on the same boot root MM/root.
+    let stale_parent = unsafe {
+        El1MmHandle::from_admitted_owner(CARRIER, mm(PARENT_MM), NonZeroU64::new(9).unwrap())
+    };
+    assert_eq!(
+        parent_tabled
+            .stock
+            .retire_exited_root(stale_parent, parent().context.root),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert!(!parent_tabled.stock.is_quarantined(mm(PARENT_MM)));
+    assert_eq!(
+        parent_tabled
+            .stock
+            .retire_exited_root(parent_owner, parent().context.root),
+        Ok(true)
+    );
     assert_eq!(
         parent_tabled.stock.reclaim(
             &mut NoTableLedger,
@@ -2319,6 +2339,10 @@ fn foreign_stock_child_incarnation_is_refused_by_child_custody_entry_on<T: Child
         "stock B quarantined its live child using stock A's ChildIncarnation"
     );
     assert!(
+        !b.stock.quarantine_committed_child(key_a),
+        "stock B quarantined its committed child using stock A's ChildIncarnation"
+    );
+    assert!(
         b.stock.remove_live_child(key_a).is_none(),
         "stock B removed its live child using stock A's ChildIncarnation"
     );
@@ -2426,18 +2450,285 @@ fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predece
     assert_eq!(leaked_b, Vec::<u8>::new());
 }
 
-/// Red witness on origin/main for #4149:
-/// `retire_exited_root` accepts a bare MM and quarantines a live child on
-/// a recycled `(mm, root)`, letting `reclaim` release that live child's
-/// custody.
+/// #4149 acceptance witness (dual-ISA): `retire_exited_root` routes committed
+/// children through `child_custody_entry` under the stock-minted
+/// `ChildIncarnation` (and its `StockId`), refusing a stale incarnation on a
+/// recycled `(mm, root)`, a mismatched root, or a foreign carrier without
+/// mutating state or releasing live custody.
 #[test]
 fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root() {
     on_both_isas!(retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on);
 }
 
-fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on<
+fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    let mut sink = f.sink();
+    let (loan1, done1) = admit_incarnation(&mut f, 302, 1, 1);
+    let root1 = page(loan1.request.child_tables.base);
+    f.commit(loan1, done1);
+    retire(&mut f.stock, child_of(loan1, 43)).unwrap();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert_eq!(
+        f.released(),
+        [(1, done1.child, CustodyRetirement::Reclaimed)]
+    );
+
+    let (loan2, done2) = admit_incarnation(&mut f, 302, 2, 2);
+    let root2 = page(loan2.request.child_tables.base);
+    assert_eq!(root2, root1, "recycled root page");
+    f.commit(loan2, done2);
+
+    // Stage pending descriptor and COW split tables on live child 2 so we
+    // verify refused calls leave pending tables untouched and the exact
+    // owner's call absorbs and returns every page cleanly.
+    let tables_before_pending = f.stock.table_stock().len();
+    let desc_res = f
+        .stock
+        .reserve_native_descriptor_tables(&mut NoTableLedger, done2.child, root2, 1)
+        .unwrap();
+    let txn = backing_txn(done2.child, root2, 1, desc_res.descriptor_tables());
+    f.stock
+        .track_native_descriptor_tables(&mut NoTableLedger, desc_res, txn)
+        .unwrap();
+    f.stock
+        .reserve_native_cow_split_tables(&mut NoTableLedger, done2.child, root2, 0x8000_0000, 1)
+        .unwrap();
+    assert_eq!(f.stock.table_stock().len(), tables_before_pending - 2);
+
+    let wrong_root = page(root2.address().raw() + 0x1_0000);
+    // SAFETY: synthetic foreign-carrier handles matching numeric MM/incarnation.
+    let (foreign_child, foreign_absent, own_absent) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(302), done2.child.incarnation()),
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(399), NonZeroU64::MIN),
+            El1MmHandle::from_admitted_owner(CARRIER, mm(399), NonZeroU64::MIN),
+        )
+    };
+
+    for (why, named, at) in [
+        (
+            "stale incarnation on recycled MM and root",
+            done1.child,
+            root2,
+        ),
+        ("mismatched root on live child", done2.child, wrong_root),
+        ("foreign carrier on live child", foreign_child, root2),
+        ("foreign carrier on absent MM", foreign_absent, root2),
+    ] {
+        assert_eq!(
+            f.stock.retire_exited_root(named, at),
+            Err(ForkStockServiceError::StaleExecution),
+            "{why} must be refused by retire_exited_root"
+        );
+        assert!(
+            !f.stock.is_quarantined(mm(302)),
+            "{why} quarantined live child 2"
+        );
+        assert!(
+            !f.stock.is_quarantined(mm(399)),
+            "{why} quarantined absent MM"
+        );
+        assert_eq!(
+            f.reclaim(true, &mut sink),
+            Ok(0),
+            "{why} let reclaim release live child 2"
+        );
+        assert_eq!(
+            f.released(),
+            [(1, done1.child, CustodyRetirement::Reclaimed)],
+            "{why} released live child 2's custody"
+        );
+        assert!(
+            !f.stock.pending_descriptor_tables.is_empty() && !f.stock.pending_cow_tables.is_empty(),
+            "{why} mutated pending tables"
+        );
+    }
+
+    // Own carrier on an absent MM is a no-op returning Ok(false).
+    assert_eq!(f.stock.retire_exited_root(own_absent, root2), Ok(false));
+    assert!(!f.stock.is_quarantined(mm(399)));
+    assert!(!f.stock.is_quarantined(mm(302)));
+
+    // Exact live child 2 authenticates through child_custody_entry, absorbs
+    // pending tables, quarantines idempotently, and reclaims lease 2 once.
+    assert_eq!(f.stock.retire_exited_root(done2.child, root2), Ok(true));
+    assert_eq!(
+        f.stock.retire_exited_root(done2.child, root2),
+        Ok(true),
+        "retire_exited_root must be idempotent for an already quarantined child"
+    );
+    assert!(f.stock.is_quarantined(mm(302)));
+    assert!(
+        f.stock.pending_descriptor_tables.is_empty() && f.stock.pending_cow_tables.is_empty(),
+        "retire_exited_root must absorb pending tables on authenticated child"
+    );
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert_eq!(
+        f.released(),
+        [
+            (1, done1.child, CustodyRetirement::Reclaimed),
+            (2, done2.child, CustodyRetirement::Reclaimed),
+        ]
+    );
+
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// #4149 acceptance witness (dual-ISA): `retire_exited_root` also refuses a
+/// stale incarnation, mismatched root, or foreign carrier for both registered
+/// roots (`self.roots`) and unregistered boot roots holding borrowed parent
+/// tables (`self.committed_tables`).
+#[test]
+fn retire_exited_root_refuses_stale_incarnation_on_registered_and_boot_roots() {
+    on_both_isas!(retire_exited_root_refuses_stale_incarnation_on_registered_and_boot_roots_on);
+}
+
+fn retire_exited_root_refuses_stale_incarnation_on_registered_and_boot_roots_on<
     T: ChildAddressTags,
 >(
+    mut f: Fixture<T>,
+) {
+    let mut sink = f.sink();
+
+    // 1. Registered root recycled on the same (mm, root) with incarnation 1 -> 2.
+    let root_gpa = page(0x70_0000);
+    let wrong_root = page(0x71_0000);
+    // SAFETY: fixture owns carrier and issued root incarnations.
+    let (root1, root2, foreign_root2) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(CARRIER, mm(401), NonZeroU64::MIN),
+            El1MmHandle::from_admitted_owner(CARRIER, mm(401), NonZeroU64::new(2).unwrap()),
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(401), NonZeroU64::new(2).unwrap()),
+        )
+    };
+    f.stock.register_root(root1, root_gpa).unwrap();
+    assert_eq!(f.stock.retire_exited_root(root1, root_gpa), Ok(true));
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+
+    f.stock.register_root(root2, root_gpa).unwrap();
+    for (why, named, at) in [
+        ("stale registered root incarnation", root1, root_gpa),
+        ("mismatched registered root GPA", root2, wrong_root),
+        (
+            "foreign carrier on registered root",
+            foreign_root2,
+            root_gpa,
+        ),
+    ] {
+        assert_eq!(
+            f.stock.retire_exited_root(named, at),
+            Err(ForkStockServiceError::StaleExecution),
+            "{why} must be refused"
+        );
+        assert!(!f.stock.is_quarantined(mm(401)), "{why} quarantined root2");
+        assert_eq!(f.reclaim(true, &mut sink), Ok(0));
+    }
+    assert_eq!(f.stock.retire_exited_root(root2, root_gpa), Ok(true));
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+
+    // 2. Unregistered boot root holding borrowed parent tables in
+    // `committed_tables` (not in `children` or `roots`).
+    let mut boot_parent = parent();
+    boot_parent.context.generation =
+        carrick_guest_arch::ContextGeneration::new(NonZeroU64::new(2).unwrap());
+    let p_loan = loan(&mut f.stock, boot_parent, 304, 1, 1).unwrap();
+    let mut p_done = completion(p_loan);
+    p_done.parent_tables_used = 4096;
+    let mut p_reserve = reservation(p_loan, p_done);
+    let lease = f.lease(3);
+    f.stock
+        .reserve_custody(
+            boot_parent,
+            &mut p_reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(lease),
+            &mut sink,
+        )
+        .unwrap();
+    let mut p_commit = ForkStockSettlement::commit_reserved(p_loan, p_done).unwrap();
+    f.stock
+        .settle(
+            &mut NoTableLedger,
+            boot_parent,
+            &mut p_commit,
+            |_| true,
+            |_| true,
+            |_| true,
+            &mut sink,
+        )
+        .unwrap();
+    retire(&mut f.stock, child_of(p_loan, 43)).unwrap();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert!(f.stock.children.is_empty());
+    assert!(f.stock.roots.is_empty());
+    assert!(!f.stock.committed_tables.is_empty());
+
+    // SAFETY: fixture owns the boot root MM and incarnations.
+    let (stale_boot, live_boot, foreign_boot) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(CARRIER, mm(PARENT_MM), NonZeroU64::MIN),
+            El1MmHandle::from_admitted_owner(CARRIER, mm(PARENT_MM), NonZeroU64::new(2).unwrap()),
+            El1MmHandle::from_admitted_owner(
+                OTHER_CARRIER,
+                mm(PARENT_MM),
+                NonZeroU64::new(2).unwrap(),
+            ),
+        )
+    };
+    let boot_root = boot_parent.context.root;
+    let bad_boot_root = page(boot_root.address().raw() + 0x2_0000);
+    for (why, named, at) in [
+        ("stale boot-root incarnation", stale_boot, boot_root),
+        ("mismatched boot-root GPA", live_boot, bad_boot_root),
+        ("foreign carrier on boot root", foreign_boot, boot_root),
+    ] {
+        assert_eq!(
+            f.stock.retire_exited_root(named, at),
+            Err(ForkStockServiceError::StaleExecution),
+            "{why} must be refused"
+        );
+        assert!(
+            !f.stock.is_quarantined(mm(PARENT_MM)),
+            "{why} quarantined live boot root"
+        );
+        assert_eq!(f.reclaim(true, &mut sink), Ok(0));
+    }
+    assert_eq!(f.stock.retire_exited_root(live_boot, boot_root), Ok(true));
+    assert_eq!(
+        f.stock.reclaim(
+            &mut NoTableLedger,
+            mm(999),
+            absent,
+            |_| true,
+            |_| true,
+            |_| done(true),
+            &mut sink,
+        ),
+        Ok(1)
+    );
+    assert!(f.stock.committed_tables.is_empty());
+
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// #4149 acceptance witness (dual-ISA): `child_physical_mut` routes through
+/// `child_custody_entry_mut` (`Live`) with the stock-minted `ChildIncarnation`
+/// (and its `StockId`), refusing a stale incarnation on a recycled `(mm, root)`,
+/// a mismatched root, a foreign carrier, and a quarantined child; while
+/// `committed_child_physical` grants read-only committed access only to the
+/// exact owner and root.
+#[test]
+fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child() {
+    on_both_isas!(child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on);
+}
+
+fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on<T: ChildAddressTags>(
     mut f: Fixture<T>,
 ) {
     let mut sink = f.sink();
@@ -2452,39 +2743,433 @@ fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on<
     assert_eq!(root2, root1, "recycled root page");
     f.commit(loan2, done2);
 
-    // On origin/main, bare-MM retire_exited_root quarantines live child 2.
-    f.stock.retire_exited_root(done1.child.mm());
-    assert!(
-        !f.stock.is_quarantined(mm(302)),
-        "stale bare-MM retire_exited_root quarantined live child 2"
-    );
-    assert_eq!(f.reclaim(true, &mut sink), Ok(0));
+    let wrong_root = page(root2.address().raw() + 0x1_0000);
+    // SAFETY: synthetic foreign-carrier / absent handles for negative checks.
+    let (foreign_child, absent_child) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(302), done2.child.incarnation()),
+            El1MmHandle::from_admitted_owner(CARRIER, mm(399), NonZeroU64::MIN),
+        )
+    };
 
+    for (why, named, at) in [
+        (
+            "stale incarnation on recycled MM and root",
+            done1.child,
+            root2,
+        ),
+        ("mismatched root", done2.child, wrong_root),
+        ("foreign carrier", foreign_child, root2),
+        ("absent MM", absent_child, root2),
+    ] {
+        assert!(
+            f.stock.child_physical_mut(named, at).is_none(),
+            "child_physical_mut accepted {why}"
+        );
+        assert!(
+            f.stock.committed_child_physical(named, at).is_none(),
+            "committed_child_physical accepted {why}"
+        );
+    }
+
+    assert_eq!(
+        f.stock.child_physical_mut(done2.child, root2).map(|l| l.id),
+        Some(2),
+        "exact live owner and root must borrow mutable physical custody"
+    );
+    assert_eq!(
+        f.stock
+            .committed_child_physical(done2.child, root2)
+            .map(|l| l.id),
+        Some(2),
+    );
+
+    // Once quarantined, mutable physical access is refused while read-only
+    // committed inspection still authenticates only the exact owner and root.
+    let mut exec2 = child_of(loan2, 44);
+    exec2.context.generation =
+        carrick_guest_arch::ContextGeneration::new(done2.child.incarnation());
+    retire(&mut f.stock, exec2).unwrap();
+    assert!(
+        f.stock.child_physical_mut(done2.child, root2).is_none(),
+        "child_physical_mut must refuse a quarantined child"
+    );
+    assert!(
+        f.stock
+            .committed_child_physical(done1.child, root2)
+            .is_none(),
+        "committed_child_physical must still refuse a stale incarnation after quarantine"
+    );
+    assert_eq!(
+        f.stock
+            .committed_child_physical(done2.child, root2)
+            .map(|l| l.id),
+        Some(2),
+        "committed_child_physical must still authenticate the quarantined exact owner"
+    );
+
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    assert_eq!(
+        f.released(),
+        [
+            (1, done1.child, CustodyRetirement::Reclaimed),
+            (2, done2.child, CustodyRetirement::Reclaimed),
+        ]
+    );
     let (drained, _, leaked) = f.teardown(&mut sink);
-    assert_eq!(drained, 1);
+    assert_eq!(drained, 0);
     assert_eq!(leaked, Vec::<u8>::new());
 }
 
-/// Red witness on origin/main for #4149:
-/// `child_physical_mut` takes bare `(mm, root)` without owner incarnation and
-/// hands out `&mut C` even when the child is quarantined.
+/// Dual-ISA witness: `settle_child_descriptor_reply` authenticates the stopped
+/// child execution and owner through `child_custody_entry_mut` (`Committed`),
+/// refusing stale incarnations, mismatched roots, and foreign owners without
+/// touching the pending reply, while settling an exact (even quarantined)
+/// child once.
 #[test]
-fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child() {
-    on_both_isas!(child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on);
+fn settle_child_descriptor_reply_authenticates_exact_child_including_quarantined() {
+    settle_child_descriptor_reply_authenticates_exact_child_including_quarantined_on(UntaggedRoots);
+    settle_child_descriptor_reply_authenticates_exact_child_including_quarantined_on(
+        AsidAllocator::with_limit_for_tests(8),
+    );
 }
 
-fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on<T: ChildAddressTags>(
+fn settle_child_descriptor_reply_authenticates_exact_child_including_quarantined_on<
+    T: ChildAddressTags,
+>(
+    tags: T,
+) {
+    use carrick_el1_abi::{
+        PortalForkCustody, PortalGrantSlot, PortalGrantWindow, ReservationIncarnation,
+        ReservationProtection, ReservationRange,
+    };
+
+    let ledger = Rc::new(RefCell::new(Ledger::default()));
+    let mut stock: ForkStock<T, PreparedLease> = stock_of(tags, 16, 4);
+    let mut sink = PreparedRecorder {
+        carrier: CARRIER,
+        ledger: Rc::clone(&ledger),
+    };
+    let granted = loan(&mut stock, parent(), 302, 1, 1).unwrap();
+    let done_fork = completion(granted);
+    let mut reserve = reservation(granted, done_fork);
+    let prepared = PreparedLease {
+        lease: Lease {
+            id: 1,
+            ledger: Rc::clone(&ledger),
+            released: false,
+        },
+        frame: PortalForkCustody::Frame {
+            va: 0x40_0000,
+            ipa: 0x8_0000,
+            len: 4096,
+            shared: false,
+        },
+        supplied: None,
+    };
+    stock
+        .reserve_custody(
+            parent(),
+            &mut reserve,
+            |_| true,
+            |_| true,
+            |_, _, _| Ok(prepared),
+            &mut sink,
+        )
+        .unwrap();
+    let mut commit_settlement = ForkStockSettlement::commit_reserved(granted, done_fork).unwrap();
+    stock
+        .settle(
+            &mut NoTableLedger,
+            parent(),
+            &mut commit_settlement,
+            |_| true,
+            |_| true,
+            |_| true,
+            &mut sink,
+        )
+        .unwrap();
+
+    let live = child_of(granted, 43);
+    let owner = done_fork.child;
+    let root = live.context.root;
+    let seq = NonZeroU64::new(7).unwrap();
+    let reply = PortalGrantSlot::new();
+    let window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: CARRIER,
+            mm: mm(302),
+            incarnation: owner.incarnation(),
+            sequence: seq,
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(0x40_0000, 0x40_1000).unwrap(),
+        protection: ReservationProtection::READ,
+        fault_page: 0x40_0000,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    let txn = stock
+        .stage_native_prepared_reply(&mut NoTableLedger, owner, root, &reply, window)
+        .unwrap()
+        .expect("staged prepared reply");
+    assert!(
+        stock
+            .child_physical_mut(owner, root)
+            .unwrap()
+            .supplied
+            .as_mut()
+            .unwrap()
+            .offer_backing_reply(&reply, &txn)
+    );
+    // Quarantine the child via indeterminate supply (preserving its pending
+    // descriptor journal) before terminal descriptor settlement: `Live` access
+    // (`child_physical_mut`) is refused, while `Committed` access inside
+    // `settle_child_descriptor_reply` still settles the exact offered receipt
+    // and refuses stale incarnations, wrong roots, or foreign owners.
+    stock.quarantine_native_supply(owner, root).unwrap();
+    assert!(stock.is_quarantined(mm(302)));
+    assert!(stock.child_physical_mut(owner, root).is_none());
+
+    let mut stale_exec = live;
+    stale_exec.context.generation =
+        carrick_guest_arch::ContextGeneration::new(NonZeroU64::new(2).unwrap());
+    let mut wrong_root_exec = live;
+    wrong_root_exec.context.root = page(0x7f_0000);
+    // SAFETY: distinct incarnation / foreign carrier handles for negative checks.
+    let (stale_owner, foreign_owner) = unsafe {
+        (
+            El1MmHandle::from_admitted_owner(CARRIER, mm(302), NonZeroU64::new(2).unwrap()),
+            El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(302), owner.incarnation()),
+        )
+    };
+    for (why, exec, handle) in [
+        ("stale execution generation", stale_exec, owner),
+        ("mismatched execution root", wrong_root_exec, owner),
+        ("stale owner handle", live, stale_owner),
+        ("foreign carrier owner handle", live, foreign_owner),
+    ] {
+        assert!(
+            !stock
+                .settle_child_descriptor_reply(
+                    &mut NoTableLedger,
+                    exec,
+                    handle,
+                    seq,
+                    &reply,
+                    |_| Ok(crate::physical_grants::PhysicalGrantRelease::Released),
+                )
+                .unwrap(),
+            "settle_child_descriptor_reply accepted {why}"
+        );
+    }
+
+    // Exact quarantined child settles its withdrawn receipt cleanly once.
+    assert!(
+        stock
+            .settle_child_descriptor_reply(&mut NoTableLedger, live, owner, seq, &reply, |_| Ok(
+                crate::physical_grants::PhysicalGrantRelease::Released
+            ),)
+            .unwrap(),
+        "exact quarantined child must settle its pending descriptor reply"
+    );
+    let mut drain_sink = PreparedRecorder {
+        carrier: CARRIER,
+        ledger: Rc::clone(&ledger),
+    };
+    assert_eq!(stock.drain_custody(&mut drain_sink).ok(), Some(1));
+    assert_eq!(ledger.borrow().leaked, Vec::<u8>::new());
+}
+
+/// Dual-ISA witness: `settle_child_cow_with` routes physical custody through
+/// `child_custody_entry_mut` (`Committed`), refusing stale incarnations on a
+/// recycled `(mm, root)`, wrong roots, foreign carriers, and mismatched
+/// exclusion keys without invoking the callback, while settling both live and
+/// already-quarantined exact children (including their split tables).
+#[test]
+fn settle_child_cow_with_authenticates_exact_child_including_quarantined() {
+    on_both_isas!(settle_child_cow_with_authenticates_exact_child_including_quarantined_on);
+}
+
+fn settle_child_cow_with_authenticates_exact_child_including_quarantined_on<T: ChildAddressTags>(
     mut f: Fixture<T>,
 ) {
+    use carrick_el1_abi::{CowGrant, CowGrantCompletion, CowGrantPurpose};
+
     let mut sink = f.sink();
+
+    // Child 1 on MM 302 -> retire -> reclaim -> Child 2 recycles MM 302 and
+    // the exact same root GPA under a new incarnation.
     let (loan1, done1) = admit_incarnation(&mut f, 302, 1, 1);
     let root1 = page(loan1.request.child_tables.base);
     f.commit(loan1, done1);
     retire(&mut f.stock, child_of(loan1, 43)).unwrap();
-    assert!(
-        f.stock.child_physical_mut(done1.child.mm(), root1).is_none(),
-        "child_physical_mut handed out &mut C for a quarantined child"
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+
+    let (loan2, done2) = admit_incarnation(&mut f, 302, 2, 2);
+    let root2 = page(loan2.request.child_tables.base);
+    assert_eq!(root1, root2);
+    assert_ne!(done1.child.incarnation(), done2.child.incarnation());
+    f.commit(loan2, done2);
+
+    let spaces = Box::new(carrick_sched_core::AddressSpaces::new());
+    let excluded_302 = spaces.unpublished(302).unwrap();
+    let excluded_other = spaces.unpublished(999).unwrap();
+    let wrong_root = page(root2.address().raw() + 0x1_0000);
+    // SAFETY: synthetic foreign-carrier handle for negative checks.
+    let foreign_child = unsafe {
+        El1MmHandle::from_admitted_owner(OTHER_CARRIER, mm(302), done2.child.incarnation())
+    };
+
+    for (why, named, at, excluded) in [
+        (
+            "stale incarnation on recycled MM and root",
+            done1.child,
+            root2,
+            &excluded_302,
+        ),
+        ("mismatched root", done2.child, wrong_root, &excluded_302),
+        ("foreign carrier", foreign_child, root2, &excluded_302),
+        (
+            "mismatched excluded MM key",
+            done2.child,
+            root2,
+            &excluded_other,
+        ),
+    ] {
+        let mut called = false;
+        let result: Result<Option<usize>, ()> = f.stock.settle_child_cow_with(
+            &mut NoTableLedger,
+            named,
+            at,
+            excluded,
+            |_| {
+                called = true;
+                Ok(Vec::new())
+            },
+            |_| (),
+        );
+        assert_eq!(result, Ok(None), "settle_child_cow_with accepted {why}");
+        assert!(
+            !called,
+            "settle_child_cow_with must not invoke callback on {why}"
+        );
+    }
+
+    // Reserve 2 split tables for grant 0x80_0000 on live child 2, then settle
+    // with 1 linked and 1 unused returned to stock.
+    let one = NonZeroU64::MIN;
+    let split_live = f
+        .stock
+        .reserve_native_cow_split_tables(&mut NoTableLedger, done2.child, root2, 0x80_0000, 2)
+        .unwrap();
+    let capacity_after_reserve = f.stock.table_capacity();
+    let live_completion = CowGrantCompletion {
+        purpose: CowGrantPurpose::UserWrite,
+        grant: CowGrant {
+            slot: 0,
+            epoch: 8,
+            mm_key: 302,
+            physical_ipa: 0x80_0000,
+            backing: carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+                frame_id: one,
+                mapping_id: one,
+                owner_generation: one,
+                inventory_revision: one,
+            },
+            tables: split_live,
+        },
+        span_va: 0x40_0000,
+        span_len: 0x4000,
+        old_ipa: 0x1_0000,
+        new_ipa: 0x80_0000,
+        tables_linked: 1,
+    };
+    let mut seen_id = None;
+    let settled: Result<Option<usize>, ForkStockServiceError> = f.stock.settle_child_cow_with(
+        &mut NoTableLedger,
+        done2.child,
+        root2,
+        &excluded_302,
+        |lease| {
+            seen_id = Some(lease.id);
+            Ok(vec![live_completion])
+        },
+        |err| err,
     );
+    assert_eq!(settled, Ok(Some(1)));
+    assert_eq!(seen_id, Some(2));
+    assert_eq!(
+        f.stock.table_capacity(),
+        capacity_after_reserve + 1,
+        "unused split table must return to stock during settle_child_cow_with"
+    );
+
+    // Reserve another split table grant, then quarantine child 2 via
+    // indeterminate supply (mirroring a child that dies with unsettled COW
+    // completions). Live access (`child_physical_mut`) is refused, stale
+    // incarnation is still refused, and exact quarantined child 2 still
+    // settles its completion and returns unused split tables.
+    let split_q = f
+        .stock
+        .reserve_native_cow_split_tables(&mut NoTableLedger, done2.child, root2, 0x90_0000, 2)
+        .unwrap();
+    let capacity_before_q = f.stock.table_capacity();
+    f.stock
+        .quarantine_native_supply(done2.child, root2)
+        .unwrap();
+    assert!(f.stock.child_physical_mut(done2.child, root2).is_none());
+    assert_eq!(
+        f.stock.settle_child_cow_with(
+            &mut NoTableLedger,
+            done1.child,
+            root2,
+            &excluded_302,
+            |_| -> Result<Vec<CowGrantCompletion>, ()> { panic!("stale must not run") },
+            |_| (),
+        ),
+        Ok(None),
+        "stale incarnation must remain refused after quarantine"
+    );
+    let q_completion = CowGrantCompletion {
+        purpose: CowGrantPurpose::UserWrite,
+        grant: CowGrant {
+            slot: 1,
+            epoch: 9,
+            mm_key: 302,
+            physical_ipa: 0x90_0000,
+            backing: carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+                frame_id: one,
+                mapping_id: one,
+                owner_generation: one,
+                inventory_revision: one,
+            },
+            tables: split_q,
+        },
+        span_va: 0x40_1000,
+        span_len: 0x4000,
+        old_ipa: 0x2_0000,
+        new_ipa: 0x90_0000,
+        tables_linked: 0,
+    };
+    let settled_q: Result<Option<usize>, ForkStockServiceError> = f.stock.settle_child_cow_with(
+        &mut NoTableLedger,
+        done2.child,
+        root2,
+        &excluded_302,
+        |lease| {
+            assert_eq!(lease.id, 2);
+            Ok(vec![q_completion])
+        },
+        |err| err,
+    );
+    assert_eq!(settled_q, Ok(Some(1)));
+    assert_eq!(
+        f.stock.table_capacity(),
+        capacity_before_q + 2,
+        "quarantined child must still settle and return unused split tables"
+    );
+
     assert_eq!(f.reclaim(true, &mut sink), Ok(1));
     let (drained, _, leaked) = f.teardown(&mut sink);
     assert_eq!(drained, 0);

@@ -168,6 +168,15 @@ impl NotificationSource {
             incarnation: NonZeroU64::new(self.incarnation.load(Ordering::Acquire))?,
         })
     }
+    /// The admitted `(mm, incarnation)` while this source is active and
+    /// neither binding nor finishing.
+    pub(super) fn active_identity(&self) -> Option<SpaceNotificationIdentity> {
+        let state = self.state.load(Ordering::Acquire);
+        if state & ACTIVE == 0 || state & (BINDING | FINISHING) != 0 {
+            return None;
+        }
+        self.identity()
+    }
     fn release<C: Copy + Send + Sync + zerocopy::FromZeros>(
         &self,
         zone: &ZoneTables<C>,

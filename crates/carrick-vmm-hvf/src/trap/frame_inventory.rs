@@ -2161,11 +2161,36 @@ impl HvfVmState {
         if !task.persistent_vm_lifecycle {
             return Ok(None);
         }
-        if let Some(mm) = task
-            .cow_identity
-            .and_then(|identity| carrick_el1_abi::ReservationMm::new(identity.mm))
+        if let Some(identity) = task.cow_identity
+            && let Some(mm) = carrick_el1_abi::ReservationMm::new(identity.mm)
+            && let Some(incarnation) = core::num::NonZeroU64::new(identity.root_generation)
+            && let Some(root_base) = task
+                .page_tables_authority()
+                .root_base()
+                .or_else(|| task.mm_root_slot.map(|(base, _)| base))
+            && let Some(root) = carrick_guest_arch::RootGpa::page_aligned(
+                carrick_guest_arch::FrameGpa::new(root_base),
+            )
         {
-            custody.fork_stock.lock().retire_root(mm);
+            // SAFETY: `task` owns this admitted root MM on
+            // `custody.transfer_carrier` at `identity.root_generation`
+            // (`asid_generation`) and stage-1 `root`.
+            let owner = unsafe {
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    custody.transfer_carrier,
+                    mm,
+                    incarnation,
+                )
+            };
+            custody
+                .fork_stock
+                .lock()
+                .retire_root(owner, root)
+                .map_err(|_| {
+                    TrapError::Hypervisor(
+                        "HVPatch root retirement fork-stock identity mismatch".to_owned(),
+                    )
+                })?;
         }
         let authority = task.cow_authority.as_ref().cloned().ok_or_else(|| {
             TrapError::Hypervisor(

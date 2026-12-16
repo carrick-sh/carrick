@@ -1369,17 +1369,18 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 .then_some(sources)
                 .ok_or_else(|| fail("initial source incarnation changed"));
         }
-        if self.fork_stock.is_quarantined(mm)
-            || self
-                .fork_stock
-                .child_owner(mm)
-                .is_none_or(|owner| owner.incarnation() != context.generation.raw())
-        {
-            return Err(fail("private file source owner changed"));
-        }
+        // SAFETY: `self._vm.root(context.mm.raw()) == Some(context)` proved
+        // this carrier admitted `context.mm` at `context.generation`.
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                self._vm.identity().nonzero(),
+                mm,
+                context.generation.raw(),
+            )
+        };
         self.fork_stock
-            .child_physical_mut(mm, context.root)
-            .ok_or_else(|| fail("private file source root changed"))
+            .child_physical_mut(owner, context.root)
+            .ok_or_else(|| fail("private file source owner/root changed"))
     }
 
     fn read_kernel_pod_bytes(
@@ -1906,10 +1907,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
         } else {
             (|| -> Option<()> {
                 let (owner, generation, reply_address) = settlement.request()?;
-                if execution.binding.mm.raw() != owner.mm().raw()
-                    || self.fork_stock.child_owner(owner.mm()) != Some(owner)
-                    || self.fork_stock.child_root(owner.mm()) != Some(execution.context.root)
-                {
+                if !self.fork_stock.child_execution_matches(execution, owner) {
                     return None;
                 }
                 let txn = self.fork_stock.pending_native_descriptor_transaction(

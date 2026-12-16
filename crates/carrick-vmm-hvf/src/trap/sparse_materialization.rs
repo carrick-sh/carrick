@@ -1899,6 +1899,7 @@ mod arena_pin_tests {
             linux_tid: 8,
             mm: 9,
             asid: 10,
+            root_generation: 10,
         };
         assert!(PublicationContext::for_local(state.clone(), custody.clone(), identity).is_err());
         state.bind_cow_runtime(MmCowRuntimeBinding {
@@ -2025,6 +2026,7 @@ mod arena_pin_tests {
             linux_tid: 8,
             mm: 9,
             asid: 10,
+            root_generation: 10,
         };
         let root = Some((owner.physical_ipa, owner.physical_size as u64));
 

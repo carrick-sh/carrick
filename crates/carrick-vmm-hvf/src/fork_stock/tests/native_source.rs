@@ -164,7 +164,10 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
                 ttbr0: u64,
                 child_mm: u64,
                 rows: &[[u64; 4]]|
-     -> Result<(), carrick_el1_abi::ForkStockRefusal> {
+     -> Result<
+        (carrick_el1_abi::El1MmHandle, RootGpa),
+        carrick_el1_abi::ForkStockRefusal,
+    > {
         let mut request = test_request(exec, child_mm, 1, 1);
         request.operation.carrier = custody.transfer_carrier;
         unsafe {
@@ -223,11 +226,12 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
         }
         assert_eq!(cross(ttbr0), carrick_el1_abi::METADATA_GRANT_SUCCESS);
         assert_eq!(unsafe { &mut *settlement }.take(loan), Some(Ok(())));
-        Ok(())
+        let root = RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+        Ok((completion.child, root))
     };
 
     // The first native process is a committed child with no rows.
-    fork(parent, ttbr0, 302, &[]).unwrap();
+    let (child_owner, child_root) = fork(parent, ttbr0, 302, &[]).unwrap();
     // After birth it maps a byte source, recorded where exec
     // (`execve_rebuild`) and native private file mappings
     // (`with_native_sources_of`) record it.
@@ -236,18 +240,15 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
         NonZeroU64::new(1).unwrap(),
         0,
     );
-    let child_root = {
+    {
         let mut stock = custody.fork_stock.lock();
-        let mm = ReservationMm::new(302).unwrap();
-        let root = stock.owner.child_root(mm).unwrap();
         stock
             .owner
-            .child_physical_mut(mm, root)
+            .child_physical_mut(child_owner, child_root)
             .unwrap()
             .sources_mut()
             .inherit(std::sync::Arc::new(IdentitySource(source)));
-        root
-    };
+    }
     // That process forks, selecting its own source.
     let mut native = test_execution(42, 0, 302);
     native.context.root = child_root;
@@ -257,9 +258,8 @@ fn native_fork_reserve_retains_a_source_the_parent_acquired_after_birth() {
         generation: source.generation(),
     }
     .words();
-    assert_eq!(
-        fork(native, native_ttbr0, 303, &[row]),
-        Ok(()),
+    assert!(
+        fork(native, native_ttbr0, 303, &[row]).is_ok(),
         "a fork must retain a source its parent acquired after birth"
     );
     assert_eq!(custody.fork_stock.lock().owner.live_children(), 2);

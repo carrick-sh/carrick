@@ -499,23 +499,33 @@ impl PhysicalStock {
         generation: NonZeroU64,
         slot: &carrick_el1_abi::PortalGrantSlot,
     ) -> Result<(), NativeProcessError> {
-        if !self.owner.child_execution_matches(execution, owner) {
+        let settled = self
+            .owner
+            .settle_child_descriptor_reply(
+                &mut NoTableLedger,
+                execution,
+                owner,
+                generation,
+                slot,
+                SupplyBacking::release_unused,
+            )
+            .unwrap();
+        if !settled {
             return Err(NativeProcessError::Stale);
         }
-        self.settle_backing_reply(owner, generation, slot);
         Ok(())
     }
 
     pub fn settle_backing_reply(
         &mut self,
         owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
         generation: NonZeroU64,
         slot: &carrick_el1_abi::PortalGrantSlot,
     ) {
-        let root = self.owner.child_root(owner.mm()).unwrap();
         let grants = self
             .owner
-            .child_physical_mut(owner.mm(), root)
+            .child_physical_mut(owner, root)
             .unwrap()
             .supplied
             .as_mut()
@@ -534,18 +544,29 @@ impl PhysicalStock {
                 .unwrap()
         );
     }
-    pub fn settle_cow(&mut self, excluded: &carrick_sched_core::ExcludedEditor<'_>, root: RootGpa) {
+    pub fn settle_cow(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) {
         let pool = self.pool.unwrap();
-        let mm = ReservationMm::new(excluded.key()).unwrap();
-        if let Some(grants) = self
+        let settled = self
             .owner
-            .child_physical_mut(mm, root)
+            .settle_child_cow_with(
+                &mut NoTableLedger,
+                owner,
+                root,
+                excluded,
+                |physical| match physical.supplied.as_mut() {
+                    Some(grants) => grants.settle(pool, excluded),
+                    None => Ok(Vec::new()),
+                },
+                |error| carrick_hal::TrapError::Hypervisor(format!("{error:?}")),
+            )
             .unwrap()
-            .supplied
-            .as_mut()
-        {
-            self.settled += grants.settle(pool, excluded).unwrap().len();
-        }
+            .unwrap();
+        self.settled += settled;
     }
 
     pub fn retire(
@@ -560,7 +581,15 @@ impl PhysicalStock {
             let exclusion = access
                 .try_exclude_editor(access.find(mm).unwrap(), mm)
                 .unwrap();
-            self.settle_cow(exclusion.proof(), execution.context.root);
+            // SAFETY: fixture owns this carrier and exact child incarnation.
+            let owner = unsafe {
+                carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                    self.owner.carrier(),
+                    ReservationMm::new(mm).unwrap(),
+                    execution.context.generation.raw(),
+                )
+            };
+            self.settle_cow(exclusion.proof(), owner, execution.context.root);
             pool.release_mm(exclusion.proof());
         }
         self.owner.retire_child(execution, record).unwrap();
@@ -774,7 +803,7 @@ fn native_backing_release_already_retired_owner_is_clean_absence_without_quarant
         {
             let grants = stock
                 .owner
-                .child_physical_mut(child_mm, child_root)
+                .child_physical_mut(handle, child_root)
                 .unwrap()
                 .supplied
                 .get_or_insert_with(|| {

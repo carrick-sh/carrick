@@ -6004,9 +6004,14 @@ impl<V: Aarch64Vmm> ThreadedEngine for Aarch64EngineCore<V> {
                 identity.mm
             );
         }
-        // FrameCowIdentity carries the numeric hardware ASID, not the strong
-        // allocation generation. `bind_task_snapshot_identity` installed that
-        // generation immediately before this call; preserve it verbatim.
+        if self.asid_generation != identity.root_generation {
+            carrick_fatal!(
+                "aarch64::cow_identity",
+                "bound root generation mismatch against frame COW identity: expected root_generation={} vs actual root_generation={}",
+                self.asid_generation,
+                identity.root_generation
+            );
+        }
         self.vm.bind_frame_cow(authority, identity);
     }
 

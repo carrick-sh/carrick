@@ -2466,6 +2466,7 @@ where
                         linux_tid: self.state.this_tid.raw(),
                         mm: committed_mm.raw(),
                         asid: binding.asid.raw(),
+                        root_generation: process.asid_generation(),
                     },
                     pt_quiesce: kernel.dispatcher.pt_quiesce(),
                 });
@@ -2476,6 +2477,7 @@ where
                     linux_tid: self.state.this_tid.raw(),
                     mm: committed_mm.raw(),
                     asid: binding.asid.raw(),
+                    root_generation: process.asid_generation(),
                 },
             );
             if !kernel

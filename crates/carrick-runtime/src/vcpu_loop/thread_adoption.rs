@@ -579,6 +579,7 @@ where
                                 linux_tid: thread.tid.raw(),
                                 mm: mm.raw(),
                                 asid: (cpu.ttbr0 >> 48) as u16,
+                                root_generation: process.asid_generation(),
                             },
                             pt_quiesce: kernel.dispatcher.pt_quiesce(),
                         }),

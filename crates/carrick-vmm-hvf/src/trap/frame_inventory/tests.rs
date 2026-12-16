@@ -368,6 +368,7 @@ fn exec_predecessor_authority_test_fixture() -> (
         linux_tid: 73,
         mm: 200,
         asid: 8,
+        root_generation: 200,
     };
     task.cow_identity = Some(current_cow);
     let directory = std::sync::Arc::new(HvpatchCarrierTaskStateDirectory::default());

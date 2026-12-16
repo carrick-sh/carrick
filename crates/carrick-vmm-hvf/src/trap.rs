@@ -2154,6 +2154,7 @@ pub(crate) fn hvpatch_task_state_test_fixture(
             linux_tid,
             mm: mm_slot,
             asid: u16::try_from(mm_slot).unwrap(),
+            root_generation: mm_slot,
         }),
         pending_fork_frame_receipts: Vec::new(),
         pending_process_aliases: Vec::new(),

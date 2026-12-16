@@ -1164,6 +1164,8 @@ pub struct AdmittedForkCustody<C> {
     loan_id: NonZeroU64,
     child_key: MmKey,
     parent_key: MmKey,
+    parent_owner: carrick_el1_abi::El1MmHandle,
+    parent_root: RootGpa,
     child_used: usize,
     parent_used: usize,
     completion: carrick_el1_abi::PortalForkCompletion,
@@ -2232,6 +2234,17 @@ impl core::fmt::Debug for NativeForkStockResources {
     }
 }
 
+/// Committed table pages owned by one exact `(owner, root)` identity.
+/// Recording the owning handle and root alongside the pages ensures even an
+/// unregistered boot root that borrowed parent fork tables can only be
+/// quarantined by its exact carrier, MM, incarnation, and root (#4149).
+#[derive(Debug)]
+struct CommittedTableEntry {
+    owner: carrick_el1_abi::El1MmHandle,
+    root: RootGpa,
+    pages: Vec<RootGpa>,
+}
+
 /// The carrier's bounded fork stock, pending loans and child quarantine.
 #[derive(Debug)]
 pub struct ForkStock<T: ChildAddressTags, C = ()> {
@@ -2256,7 +2269,7 @@ pub struct ForkStock<T: ChildAddressTags, C = ()> {
     roots: BTreeMap<MmKey, (carrick_el1_abi::El1MmHandle, RootGpa)>,
     exec_predecessors: BTreeMap<NonZeroU64, ExecPredecessor<T::Tag, C>>,
     /// Table pages each live MM consumed, as a child or as a fork parent.
-    committed_tables: BTreeMap<MmKey, Vec<RootGpa>>,
+    committed_tables: BTreeMap<MmKey, CommittedTableEntry>,
     /// Submitted native backing transactions awaiting their exact EL1 receipt.
     /// Unused grants are not terminal child custody and return to stock here.
     pending_descriptor_tables: BTreeMap<(MmKey, u64), PendingNativeDescriptorTables>,
@@ -2439,7 +2452,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .iter()
             .filter(|(_, state)| !state.supply_indeterminate)
             .filter_map(|(key, _)| self.committed_tables.get(key))
-            .map(Vec::len)
+            .map(|entry| entry.pages.len())
             .sum();
         self.reserved_successor_tables
             .saturating_add(pending_loans)
@@ -2733,27 +2746,49 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         )
     }
 
-    fn absorb_pending_tables_into_committed(&mut self, key: MmKey) {
-        let pending_pages = self.take_pending_descriptor_tables(key);
-        if !pending_pages.is_empty() {
-            self.committed_tables
-                .entry(key)
-                .or_default()
-                .extend(pending_pages);
+    fn extend_committed_tables(
+        &mut self,
+        key: MmKey,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        pages: Vec<RootGpa>,
+    ) {
+        if pages.is_empty() {
+            return;
         }
+        match self.committed_tables.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(CommittedTableEntry { owner, root, pages });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                debug_assert_eq!(slot.get().owner, owner);
+                debug_assert_eq!(slot.get().root, root);
+                slot.get_mut().pages.extend(pages);
+            }
+        }
+    }
+
+    fn absorb_pending_tables_into_committed(
+        &mut self,
+        key: MmKey,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) {
+        let pending_pages = self.take_pending_descriptor_tables(key);
+        self.extend_committed_tables(key, owner, root, pending_pages);
     }
 
     /// Quarantine one authenticated live child (used by both `retire_child`
     /// and `settle_borrowed_exec`), absorbing pending descriptor and COW
     /// split tables into its committed table custody.
     fn quarantine_live_child(&mut self, child: ChildIncarnation) -> bool {
-        if self
+        let Some((owner, root)) = self
             .child_custody_entry(child, ChildCustodyAccess::Live)
-            .is_none()
-        {
+            .map(|row| (row.owner, row.root))
+        else {
             return false;
-        }
-        self.absorb_pending_tables_into_committed(child.key);
+        };
+        self.absorb_pending_tables_into_committed(child.key, owner, root);
         self.quarantine
             .insert(child.key, QuarantinedChild::default());
         self.counters.quarantined_children = self.counters.quarantined_children.saturating_add(1);
@@ -2761,16 +2796,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     }
 
     /// Quarantine one authenticated committed child (idempotent when already
-    /// quarantined, used by `retire_exited_execution`), absorbing pending
-    /// descriptor and COW split tables into its committed table custody.
+    /// quarantined, used by `retire_exited_execution` and `retire_exited_root`),
+    /// absorbing pending descriptor and COW split tables into its committed
+    /// table custody.
     fn quarantine_committed_child(&mut self, child: ChildIncarnation) -> bool {
-        if self
+        let Some((owner, root)) = self
             .child_custody_entry(child, ChildCustodyAccess::Committed)
-            .is_none()
-        {
+            .map(|row| (row.owner, row.root))
+        else {
             return false;
-        }
-        self.absorb_pending_tables_into_committed(child.key);
+        };
+        self.absorb_pending_tables_into_committed(child.key, owner, root);
         self.quarantine.entry(child.key).or_default();
         true
     }
@@ -2807,11 +2843,70 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .map(|row| &row.physical)
     }
 
-    /// Physical access requires the committed root; this grants no new
-    /// semantic admission. Terminal settlement may consume an existing receipt.
-    pub fn child_physical_mut(&mut self, mm: ReservationMm, root: RootGpa) -> Option<&mut C> {
-        let child = self.children.get_mut(&MmKey::of(mm)?)?;
-        (child.root == root).then_some(&mut child.physical)
+    /// Borrow mutable physical custody of the exact live child authenticated by
+    /// `(owner, root)` through [`Self::child_custody_entry_mut`] and its sealed
+    /// [`ChildIncarnation`] (and [`StockId`]). Refuses a stale owner
+    /// incarnation, foreign carrier, mismatched root, quarantined child, or
+    /// foreign stock.
+    pub fn child_physical_mut(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> Option<&mut C> {
+        let child = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Live)?;
+        self.child_custody_entry_mut(child, ChildCustodyAccess::Live)
+            .map(|row| &mut row.physical)
+    }
+
+    /// Borrow read-only physical custody of an authenticated committed child
+    /// (including one already quarantined) through [`Self::child_custody_entry`]
+    /// and its sealed [`ChildIncarnation`] (and [`StockId`]).
+    pub fn committed_child_physical(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> Option<&C> {
+        let child = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Committed)?;
+        self.child_custody_entry(child, ChildCustodyAccess::Committed)
+            .map(|row| &row.physical)
+    }
+
+    /// Settle EL1 COW completions and their split tables for one exact
+    /// committed child (live or already quarantined) under its page-table
+    /// exclusion proof (`excluded`), routing physical-custody access through
+    /// [`Self::child_custody_entry_mut`] with sealed [`ChildIncarnation`] and
+    /// [`StockId`].
+    ///
+    /// Returns `Ok(None)` when `(owner, root)` does not authenticate a
+    /// committed child on this stock or does not match `excluded.key()` (stale
+    /// incarnation, foreign carrier, mismatched root, or a root MM).
+    pub fn settle_child_cow_with<E>(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        settle: impl FnOnce(&mut C) -> Result<Vec<carrick_el1_abi::CowGrantCompletion>, E>,
+        map_split_error: impl FnOnce(ForkStockServiceError) -> E,
+    ) -> Result<Option<usize>, E> {
+        if excluded.key() != owner.mm().raw() {
+            return Ok(None);
+        }
+        let Some(child) = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Committed)
+        else {
+            return Ok(None);
+        };
+        let Some(row) = self.child_custody_entry_mut(child, ChildCustodyAccess::Committed) else {
+            return Ok(None);
+        };
+        let completions = settle(&mut row.physical)?;
+        let count = completions.len();
+        for completion in &completions {
+            if let Err(error) = self.settle_native_cow_split_tables(ledger, owner, completion) {
+                return Err(map_split_error(error));
+            }
+        }
+        Ok(Some(count))
     }
     pub fn child_owner(&self, mm: ReservationMm) -> Option<carrick_el1_abi::El1MmHandle> {
         Some(self.children.get(&MmKey::of(mm)?)?.owner)
@@ -3018,10 +3113,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .ok_or(ForkStockServiceError::InvalidRecord)?;
         let unused = pending.pages.split_off(linked);
         if !pending.pages.is_empty() {
-            self.committed_tables
-                .entry(key)
-                .or_default()
-                .extend(pending.pages);
+            self.extend_committed_tables(key, owner, root, pending.pages);
         }
         for page in &unused {
             ledger.give_back(*page, pending.mm);
@@ -3130,12 +3222,10 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             self.pending_cow_tables.insert((key, grant_ipa), pending);
             return Err(ForkStockServiceError::InvalidRecord);
         }
+        let pending_root = pending.root;
         let unused = pending.pages.split_off(linked);
         if !pending.pages.is_empty() {
-            self.committed_tables
-                .entry(key)
-                .or_default()
-                .extend(pending.pages);
+            self.extend_committed_tables(key, owner, pending_root, pending.pages);
         }
         for page in &unused {
             ledger.give_back(*page, pending.mm);
@@ -3284,6 +3374,53 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                 .map_err(|_| invalid())?;
         }
         result
+    }
+
+    /// Authenticate a stopped child execution, resolve its pending backing-reply
+    /// transaction under its sealed [`ChildIncarnation`] (including an already
+    /// quarantined child during terminal settlement), and settle both physical
+    /// backing and table custody through [`Self::settle_native_backing_reply`].
+    pub fn settle_child_descriptor_reply(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        execution: GrantExecution,
+        owner: carrick_el1_abi::El1MmHandle,
+        generation: NonZeroU64,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        release: impl FnOnce(
+            &<C as crate::physical_grants::NativeSupplyCustody>::Backing,
+        )
+            -> Result<crate::physical_grants::PhysicalGrantRelease, crate::TrapError>,
+    ) -> Result<bool, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        let Some(child) = self
+            .authenticate_child_execution(execution, ChildCustodyAccess::Committed)
+            .filter(|child| {
+                self.child_custody_entry(*child, ChildCustodyAccess::Committed)
+                    .is_some_and(|row| row.owner == owner)
+            })
+        else {
+            return Ok(false);
+        };
+        let Some(txn) = self
+            .child_custody_entry_mut(child, ChildCustodyAccess::Committed)
+            .and_then(|row| {
+                crate::physical_grants::NativeSupplyCustody::supplied(&mut row.physical)
+            })
+            .and_then(|grants| grants.pending_backing_reply(reply, generation))
+        else {
+            return Ok(false);
+        };
+        self.settle_native_backing_reply(
+            ledger,
+            owner,
+            execution.context.root,
+            reply,
+            &txn,
+            release,
+        )
     }
 
     /// Return all grants after the guest withdrew an unclaimed submission.
@@ -3649,8 +3786,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             };
             insert_vacant(&mut self.children, successor_key, successor_child);
             if !successor_tables.is_empty() {
-                self.committed_tables
-                    .insert(successor_key, successor_tables);
+                self.committed_tables.insert(
+                    successor_key,
+                    CommittedTableEntry {
+                        owner: successor,
+                        root: successor_root,
+                        pages: successor_tables,
+                    },
+                );
             }
             return Ok(ExecCommit::Borrowed(BorrowedExecCommit {
                 stock: self.stock,
@@ -3702,6 +3845,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let mut tables = self
             .committed_tables
             .remove(&predecessor_key)
+            .map(|entry| entry.pages)
             .unwrap_or_default();
         self.roots.remove(&predecessor_key);
         tables.extend(self.take_pending_descriptor_tables(predecessor_key));
@@ -3715,8 +3859,14 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         };
         insert_vacant(&mut self.children, successor_key, successor_child);
         if !successor_tables.is_empty() {
-            self.committed_tables
-                .insert(successor_key, successor_tables);
+            self.committed_tables.insert(
+                successor_key,
+                CommittedTableEntry {
+                    owner: successor,
+                    root: successor_root,
+                    pages: successor_tables,
+                },
+            );
         }
         let pending = ExecPredecessor {
             predecessor: predecessor_mm,
@@ -3902,7 +4052,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.quarantine
             .keys()
             .filter_map(|key| self.committed_tables.get(key))
-            .flatten()
+            .flat_map(|entry| entry.pages.iter())
             .copied()
             .collect()
     }
@@ -4406,7 +4556,17 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         completion: carrick_el1_abi::PortalForkCompletion,
         is_resolvable: impl Fn(&[RootGpa]) -> bool,
         is_clean: impl Fn(&[RootGpa]) -> bool,
-    ) -> Result<(MmKey, MmKey, usize, usize), ForkStockServiceError> {
+    ) -> Result<
+        (
+            MmKey,
+            MmKey,
+            carrick_el1_abi::El1MmHandle,
+            RootGpa,
+            usize,
+            usize,
+        ),
+        ForkStockServiceError,
+    > {
         let loan = self.settlement_loan(execution)?;
         let pending = self
             .pending(execution)
@@ -4437,7 +4597,46 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         {
             return Err(ForkStockServiceError::InvalidRecord);
         }
-        Ok((child_key, parent_key, child_used, parent_used))
+        let parent_id = ExecutionIdentity::of(pending.execution)
+            .filter(|id| id.key == parent_key)
+            .ok_or(ForkStockServiceError::StaleExecution)?;
+        // SAFETY: `loan` authenticated `pending.execution` on `self.carrier`
+        // with matching binding/context MM and `context.generation` root incarnation.
+        let parent_owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                self.carrier,
+                parent_id.mm,
+                parent_id.incarnation,
+            )
+        };
+        let parent_root = parent_id.root;
+        if parent_used != 0 {
+            if self.children.contains_key(&parent_key)
+                && self
+                    .authenticate_child_owner(parent_owner, parent_root, ChildCustodyAccess::Live)
+                    .is_none()
+            {
+                return Err(ForkStockServiceError::StaleExecution);
+            }
+            if self.roots.contains_key(&parent_key)
+                && !self.matches_registered_root(parent_owner, parent_root)
+            {
+                return Err(ForkStockServiceError::StaleExecution);
+            }
+            if let Some(existing) = self.committed_tables.get(&parent_key)
+                && (existing.owner != parent_owner || existing.root != parent_root)
+            {
+                return Err(ForkStockServiceError::StaleExecution);
+            }
+        }
+        Ok((
+            child_key,
+            parent_key,
+            parent_owner,
+            parent_root,
+            child_used,
+            parent_used,
+        ))
     }
 
     /// Validate a prepared child's table completion and retain its inherited
@@ -4487,7 +4686,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if settlement.is_answered() {
             return Err(self.refuse_settlement(settlement, ForkStockRefusal::Invalid));
         }
-        let (child_key, parent_key, child_used, parent_used) =
+        let (child_key, parent_key, parent_owner, parent_root, child_used, parent_used) =
             match self.validate_completion(execution, completion, is_resolvable, is_clean) {
                 Ok(validated) => validated,
                 Err(ForkStockServiceError::MemoryAccessFailed) => {
@@ -4526,6 +4725,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
                     loan_id: loan.id,
                     child_key,
                     parent_key,
+                    parent_owner,
+                    parent_root,
                     child_used,
                     parent_used,
                     completion,
@@ -4560,27 +4761,32 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .parent_tables
             .drain(admitted.parent_used..)
             .collect();
+        let child_root = pending.child_tables[0];
         insert_vacant(
             &mut self.children,
             admitted.child_key,
             CommittedChild {
                 owner: admitted.completion.child,
-                root: pending.child_tables[0],
+                root: child_root,
                 lifecycle: Some(pending.lifecycle),
                 control: Some(pending.control),
                 tag: ChildTag::bind(pending.tag, loan.request.child_mm),
                 physical: admitted.physical,
             },
         );
-        self.committed_tables
-            .entry(admitted.child_key)
-            .or_default()
-            .extend(pending.child_tables);
+        self.extend_committed_tables(
+            admitted.child_key,
+            admitted.completion.child,
+            child_root,
+            pending.child_tables,
+        );
         if !pending.parent_tables.is_empty() {
-            self.committed_tables
-                .entry(admitted.parent_key)
-                .or_default()
-                .extend(pending.parent_tables);
+            self.extend_committed_tables(
+                admitted.parent_key,
+                admitted.parent_owner,
+                admitted.parent_root,
+                pending.parent_tables,
+            );
         }
         for page in &unused_child {
             ledger.give_back(*page, loan.request.child_mm);
@@ -4614,15 +4820,23 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if count != 0 {
             return Err(ForkStockServiceError::InvalidRecord);
         }
-        let admitted_matches = self
-            .pending
-            .get(index)
-            .and_then(|pending| pending.admitted.as_ref())
-            .is_some_and(|admitted| {
-                admitted.loan_id == loan.id
-                    && admitted.completion == completion
-                    && !self.children.contains_key(&admitted.child_key)
-            });
+        let admitted_matches =
+            self.pending
+                .get(index)
+                .and_then(|pending| pending.admitted.as_ref())
+                .is_some_and(|admitted| {
+                    admitted.loan_id == loan.id
+                        && admitted.completion == completion
+                        && !self.children.contains_key(&admitted.child_key)
+                        && !self.committed_tables.contains_key(&admitted.child_key)
+                        && (admitted.parent_used == 0
+                            || self.committed_tables.get(&admitted.parent_key).is_none_or(
+                                |existing| {
+                                    existing.owner == admitted.parent_owner
+                                        && existing.root == admitted.parent_root
+                                },
+                            ))
+                });
         if !admitted_matches || !settlement.accept(loan) {
             return Err(ForkStockServiceError::InvalidRecord);
         }
@@ -4815,7 +5029,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             let pages = self
                 .committed_tables
                 .get(&key)
-                .map(Vec::as_slice)
+                .map(|entry| entry.pages.as_slice())
                 .unwrap_or(&[]);
             // Carrier per-MM state (root registry, inventory, residency) is
             // released before any of the child's stock can be reissued. Each
@@ -4861,11 +5075,11 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             }
             let child = self.children.remove(&key);
             self.roots.remove(&key);
-            if let Some(pages) = self.committed_tables.remove(&key) {
-                for page in &pages {
+            if let Some(entry) = self.committed_tables.remove(&key) {
+                for page in &entry.pages {
                     ledger.give_back(*page, mm);
                 }
-                self.tables.extend(pages);
+                self.tables.extend(entry.pages);
             }
             if let Some(child) = child {
                 if let Some(lifecycle) = child.lifecycle {
@@ -4965,24 +5179,53 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(released)
     }
 
-    /// The container root exited: retire any child entry and quarantine any
-    /// borrowed parent fork tables so the next drain clears and returns them
-    /// once the root leaves its execution slot. Its tag is owned by the host
-    /// root MM rather than the fork stock.
-    pub fn retire_exited_root(&mut self, mm: ReservationMm) {
-        if let Some(key) = MmKey::of(mm) {
-            if self.children.contains_key(&key)
-                || self.roots.contains_key(&key)
-                || self
-                    .committed_tables
-                    .get(&key)
-                    .is_some_and(|pages| !pages.is_empty())
-            {
-                self.quarantine.entry(key).or_default();
-            } else {
-                self.quarantine.remove(&key);
-            }
+    /// The container root exited: retire any matching committed child entry,
+    /// registered root, or boot-root borrowed parent tables so the next drain
+    /// clears and returns them once the root leaves its execution slot. Its
+    /// tag is owned by the host root MM rather than the fork stock.
+    ///
+    /// Child entries route through [`Self::child_custody_entry`] under a
+    /// stock-minted [`ChildIncarnation`] (and its [`StockId`]); any stale
+    /// incarnation, mismatched root, or foreign carrier is refused
+    /// (`Err(ForkStockServiceError::StaleExecution)`) without mutating state.
+    /// Returns `Ok(true)` when authenticated custody was quarantined, and
+    /// `Ok(false)` when this carrier holds no stock custody for `owner`.
+    pub fn retire_exited_root(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> Result<bool, ForkStockServiceError> {
+        if owner.carrier() != self.carrier {
+            return Err(ForkStockServiceError::StaleExecution);
         }
+        let key = MmKey::of(owner.mm()).ok_or(ForkStockServiceError::StaleExecution)?;
+        if self.children.contains_key(&key) {
+            let child = self
+                .authenticate_child_owner(owner, root, ChildCustodyAccess::Committed)
+                .ok_or(ForkStockServiceError::StaleExecution)?;
+            let quarantined = self.quarantine_committed_child(child);
+            debug_assert!(quarantined);
+            return Ok(true);
+        }
+        if self.roots.contains_key(&key) {
+            if !self.matches_registered_root(owner, root) {
+                return Err(ForkStockServiceError::StaleExecution);
+            }
+            self.absorb_pending_tables_into_committed(key, owner, root);
+            self.quarantine.entry(key).or_default();
+            return Ok(true);
+        }
+        if let Some(tables) = self.committed_tables.get(&key) {
+            if tables.owner != owner || tables.root != root {
+                return Err(ForkStockServiceError::StaleExecution);
+            }
+            if !tables.pages.is_empty() {
+                self.quarantine.entry(key).or_default();
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(false)
     }
 
     /// Retire an exact issued root or exec successor. A stale generation may
@@ -5003,7 +5246,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
         if self.matches_registered_root(owner, root) {
             let key = MmKey::of(owner.mm()).ok_or(ForkStockServiceError::StaleExecution)?;
-            self.absorb_pending_tables_into_committed(key);
+            self.absorb_pending_tables_into_committed(key, owner, root);
             self.quarantine.entry(key).or_default();
             return Ok(());
         }
@@ -5098,10 +5341,16 @@ impl RootExecutableSeeds {
         self.0.retain(|(seed, _)| seed.binding != execution.binding);
     }
 
-    /// Release every seed of a root of `mm`, on its exit or image
-    /// replacement.
-    pub fn retire_mm(&mut self, mm: carrick_el1_abi::ReservationMm) {
-        self.0.retain(|(seed, _)| seed.binding.mm.raw() != mm.raw());
+    /// Release every seed of the exact root `(owner, root)` (MM, incarnation,
+    /// and root GPA), on its exit or image replacement. A stale incarnation or
+    /// mismatched root leaves a newer root's seed intact.
+    pub fn retire_owner(&mut self, owner: carrick_el1_abi::El1MmHandle, root: RootGpa) {
+        self.0.retain(|(seed, _)| {
+            !(seed.binding.mm.raw() == owner.mm().raw()
+                && seed.context.mm.raw().get() == owner.mm().raw()
+                && seed.context.generation.raw() == owner.incarnation()
+                && seed.context.root == root)
+        });
     }
 
     /// No root holds a seed.

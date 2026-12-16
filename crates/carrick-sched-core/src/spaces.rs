@@ -771,6 +771,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ClosedChildEditor<'_, C> {
 #[derive(Debug)]
 pub struct ExcludedEditor<'a> {
     key: u64,
+    ttbr0: u64,
+    incarnation: Option<NonZeroU64>,
     _spaces: core::marker::PhantomData<&'a AddressSpaces>,
 }
 
@@ -778,6 +780,18 @@ impl ExcludedEditor<'_> {
     /// The exact address space (the host MM id) whose editor is excluded.
     pub fn key(&self) -> u64 {
         self.key
+    }
+
+    /// The raw translation-root register word (`ttbr0` / CR3) published on the
+    /// excluded space entry, or zero when unpublished.
+    pub fn ttbr0(&self) -> u64 {
+        self.ttbr0
+    }
+
+    /// The admitted owner incarnation of the excluded space entry, if
+    /// notifications were admitted for this exact key.
+    pub fn incarnation(&self) -> Option<NonZeroU64> {
+        self.incarnation
     }
 }
 
@@ -1239,8 +1253,18 @@ impl AddressSpaces {
     }
 
     fn excluded(&self, index: SpaceIndex) -> ExcludedEditor<'_> {
+        let entry = self.entry(index);
+        let key = entry.key.load(Ordering::SeqCst);
+        let ttbr0 = entry.ttbr0.load(Ordering::Acquire);
+        let incarnation = entry
+            .notifications
+            .active_identity()
+            .filter(|identity| identity.mm.get() == key)
+            .map(|identity| identity.incarnation);
         ExcludedEditor {
-            key: self.entry(index).key.load(Ordering::SeqCst),
+            key,
+            ttbr0,
+            incarnation,
             _spaces: core::marker::PhantomData,
         }
     }
@@ -1250,6 +1274,8 @@ impl AddressSpaces {
     pub fn unpublished(&self, key: u64) -> Option<ExcludedEditor<'_>> {
         (key != 0 && self.find(key).is_none()).then_some(ExcludedEditor {
             key,
+            ttbr0: 0,
+            incarnation: None,
             _spaces: core::marker::PhantomData,
         })
     }
@@ -3135,5 +3161,103 @@ mod tests {
     #[test]
     fn own_record_ordinary_probe_is_fatal() {
         run_fatal_child("own_record", "spaces::own_record_ordinary_probe");
+    }
+
+    /// Witness (#4149): `ExcludedEditor` carries the exact published `ttbr0`
+    /// and active notification `incarnation` of the excluded space (including
+    /// while `GATE_CLOSED` during retirement before notification teardown),
+    /// returns `(0, None)` on an unpublished proof, and updates across MM
+    /// retirement and reuse without retaining the retired incarnation.
+    #[test]
+    fn excluded_editor_captures_published_ttbr0_and_active_notification_incarnation() {
+        use crate::BoundedSpin;
+        fn deliver(
+            _: &crate::ZoneTables,
+            _: crate::Waker,
+            owned: crate::object_wait::OwnedObjectWakeEffects<'_>,
+        ) {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        }
+        let completion = |owned: crate::object_wait::OwnedObjectWakeEffects<'_>| {
+            let _ = owned.deliver_handbacks(&mut |_| {});
+        };
+
+        let zone = zeroed_zone();
+        let unpublished = zone.spaces.unpublished(31).unwrap();
+        assert_eq!(unpublished.key(), 31);
+        assert_eq!(unpublished.ttbr0(), 0);
+        assert_eq!(unpublished.incarnation(), None);
+
+        let ttbr1 = 0x0003_0000_0012_3000u64;
+        let index1 = zone.spaces.publish_closed(31, ttbr1, ttbr1).unwrap();
+        zone.spaces.open(index1);
+        {
+            let proof = zone
+                .spaces
+                .raise_and_wait_for_editor(index1, || unreachable!());
+            assert_eq!(proof.key(), 31);
+            assert_eq!(proof.ttbr0(), ttbr1);
+            assert_eq!(
+                proof.incarnation(),
+                None,
+                "un-admitted space must report incarnation None"
+            );
+            zone.spaces.lower(index1);
+        }
+
+        let inc1 = NonZeroU64::new(0x8000_0000_0000_0005).unwrap();
+        let id1 = notification::SpaceNotificationIdentity {
+            mm: NonZeroU64::new(31).unwrap(),
+            incarnation: inc1,
+        };
+        zone.admit_space_notifications(index1, id1, &BoundedSpin(0), &completion)
+            .unwrap();
+        let venue = SpaceReleaseVenue {
+            zone: &zone,
+            waker: crate::Waker::Host,
+            deliver: notification::SpaceWakeDelivery::Function(deliver),
+        };
+        let access = notification::SpaceAccess::notified(venue);
+        {
+            let exclusion = access.try_exclude_editor(index1, 31).unwrap();
+            let proof = exclusion.proof();
+            assert_eq!(proof.key(), 31);
+            assert_eq!(proof.ttbr0(), ttbr1);
+            assert_eq!(proof.incarnation(), Some(inc1));
+        }
+
+        // Closing the space (as `retire_mm` does before `cross_child_retire`)
+        // preserves both `ttbr0` and active `incarnation` for COW settlement.
+        zone.spaces.close(index1);
+        {
+            let exclusion = access.try_exclude_editor(index1, 31).unwrap();
+            let proof = exclusion.proof();
+            assert_eq!(proof.key(), 31);
+            assert_eq!(proof.ttbr0(), ttbr1);
+            assert_eq!(proof.incarnation(), Some(inc1));
+        }
+
+        // After closing notifications and recycling MM 31 with a new root and
+        // new incarnation, the exclusion carries only the new `(ttbr0, inc2)`.
+        zone.close_space_notifications(index1, id1, venue).unwrap();
+        zone.spaces.clear_retired_entry(index1);
+        let ttbr2 = 0x0007_0000_0024_5000u64;
+        let index2 = zone.spaces.publish_closed(31, ttbr2, ttbr2).unwrap();
+        zone.spaces.open(index2);
+        let inc2 = NonZeroU64::new(0x8000_0000_0000_0009).unwrap();
+        let id2 = notification::SpaceNotificationIdentity {
+            mm: NonZeroU64::new(31).unwrap(),
+            incarnation: inc2,
+        };
+        zone.admit_space_notifications(index2, id2, &BoundedSpin(0), &completion)
+            .unwrap();
+        {
+            let exclusion = access.try_exclude_editor(index2, 31).unwrap();
+            let proof = exclusion.proof();
+            assert_eq!(proof.key(), 31);
+            assert_eq!(proof.ttbr0(), ttbr2);
+            assert_eq!(proof.incarnation(), Some(inc2));
+            assert_ne!(proof.incarnation(), Some(inc1));
+        }
     }
 }

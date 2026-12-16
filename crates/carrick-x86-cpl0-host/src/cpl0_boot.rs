@@ -5827,6 +5827,196 @@ mod forward_execution_tests {
         );
     }
 
+    /// Production x86 caller witness (#4149): `Cpl0HostCustody::sources_mut`
+    /// and `Cpl0HostCustody::native_file_executable` authenticate the live
+    /// child through `ForkStock::child_physical_mut(owner, root)` with full
+    /// `(carrier, mm, incarnation, root)` identity, refusing stale
+    /// incarnations, mismatched roots, and quarantined children.
+    #[test]
+    fn child_sources_mut_and_native_file_executable_refuse_stale_incarnation_and_quarantined_child()
+    {
+        use carrick_core_abi::host_file::{HostFileHeader, HostFileOp, encode, record_len};
+        use carrick_core_abi::service::{ServiceBirth, ServiceOrigin};
+        use carrick_hal::fork_stock::{
+            ExecPredecessorForm, ExecutableIdentity, ForkHostBackingCustody, GrantExecution,
+        };
+        #[derive(Debug)]
+        struct ChildExe;
+        impl ExecutableIdentity for ChildExe {
+            fn display_path(&self) -> String {
+                "/bin/child-exe".into()
+            }
+        }
+
+        let child_mm_raw = INITIAL_MM_KEY + 7;
+        let child_mm = ReservationMm::new(child_mm_raw).unwrap();
+        let live_inc = NonZeroU64::new(0x8000_0000_0000_0002).unwrap();
+        let stale_inc = NonZeroU64::new(0x8000_0000_0000_0001).unwrap();
+        let child_root = RootGpa::page_aligned(FrameGpa::new(0x7000)).unwrap();
+        let wrong_root = RootGpa::page_aligned(FrameGpa::new(0x8000)).unwrap();
+        let live_context = AddressContext {
+            mm: MmGeneration::new(NonZeroU64::new(child_mm_raw).unwrap()),
+            root: child_root,
+            generation: ContextGeneration::new(live_inc),
+        };
+        let stale_context = AddressContext {
+            generation: ContextGeneration::new(stale_inc),
+            ..live_context
+        };
+        let wrong_root_context = AddressContext {
+            root: wrong_root,
+            ..live_context
+        };
+
+        let commit_child = |fx: &mut ForwardVenueFixture, vm_context: AddressContext<RootGpa>| {
+            let predecessor = ReservationMm::new(INITIAL_MM_KEY).unwrap();
+            let carrier = fx.custody.0.fork_stock.carrier();
+            let predecessor_exec = GrantExecution::new(
+                carrick_guest_arch::CpuId::new(0),
+                carrick_el1_abi::ExecutionBinding {
+                    task: carrick_el1_abi::EntryTaskKey::from_raw(41),
+                    generation: carrick_el1_abi::SnapshotGeneration::from_raw(11),
+                    mm: carrick_el1_abi::EntryMmKey::from_raw(predecessor.raw()),
+                    thread_generation: carrick_el1_abi::EntryThreadGeneration::from_raw(101),
+                },
+                fx.root_binding.context(),
+            );
+            // SAFETY: stopped fixture owns the carrier and synthetic incarnations.
+            let (live_owner, stale_owner) = unsafe {
+                (
+                    carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, child_mm, live_inc),
+                    carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, child_mm, stale_inc),
+                )
+            };
+            let mut backing = ForkHostBackingCustody::default();
+            backing.bind_executable(Arc::new(ChildExe));
+            fx.custody
+                .0
+                .fork_stock
+                .replace_for_exec_with_tables(
+                    ExecPredecessorForm::Root,
+                    predecessor_exec,
+                    live_owner,
+                    child_root,
+                    backing,
+                    Vec::new(),
+                )
+                .map_err(|(err, _)| err)
+                .expect("commit child physical custody");
+            fx.custody
+                .memory_mut()
+                .install_root(NonZeroU64::new(child_mm_raw).unwrap(), vm_context)
+                .unwrap();
+            (live_owner, stale_owner)
+        };
+
+        // Even when the VM root map carries a stale generation for `(mm, root)`,
+        // `sources_mut` routes through `ForkStock::child_physical_mut` and refuses it.
+        let mut stale_vm_fx = ForwardVenueFixture::new();
+        let _ = commit_child(&mut stale_vm_fx, stale_context);
+        assert!(
+            stale_vm_fx.custody.0.sources_mut(stale_context).is_err(),
+            "sources_mut must refuse stale incarnation even when VM root map matches stale context"
+        );
+
+        let mut fx = ForwardVenueFixture::new();
+        let (live_owner, stale_owner) = commit_child(&mut fx, live_context);
+
+        assert_eq!(
+            fx.custody
+                .0
+                .sources_mut(live_context)
+                .unwrap()
+                .executable()
+                .unwrap()
+                .display_path(),
+            "/bin/child-exe"
+        );
+        assert!(
+            fx.custody.0.sources_mut(stale_context).is_err(),
+            "sources_mut must refuse stale context generation"
+        );
+        assert!(
+            fx.custody.0.sources_mut(wrong_root_context).is_err(),
+            "sources_mut must refuse mismatched root"
+        );
+
+        let mut readlink_record = vec![0u8; record_len(0, 64).unwrap()];
+        encode(
+            &mut readlink_record,
+            HostFileHeader {
+                op: HostFileOp::Readlinkat,
+                table: [0; 3],
+                fd: -100,
+                flags: 0,
+                args: [0; 4],
+            },
+            &[],
+            64,
+        )
+        .unwrap();
+        let birth_for = |owner| ServiceBirth {
+            origin: ServiceOrigin::Descendant,
+            process: carrick_sched_core::process::TaskKey {
+                id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                    core::num::NonZeroI32::new(42).unwrap(),
+                ),
+                serial: carrick_sched_core::process::TaskSerial::from_registry_allocation(
+                    NonZeroU64::new(8).unwrap(),
+                ),
+            },
+            thread: carrick_el1_abi::EntryThreadGeneration::from_raw(102),
+            record: carrick_sched_core::RecordRef {
+                id: carrick_sched_core::RecordId::from_raw(2).unwrap(),
+                incarnation: 1,
+            },
+            mm: owner,
+        };
+
+        assert_eq!(
+            fx.custody
+                .0
+                .native_file_executable(birth_for(live_owner), child_root, &readlink_record)
+                .unwrap()
+                .display_path(),
+            "/bin/child-exe"
+        );
+        assert!(
+            fx.custody
+                .0
+                .native_file_executable(birth_for(stale_owner), child_root, &readlink_record)
+                .is_none(),
+            "native_file_executable must refuse stale incarnation on recycled (mm, root)"
+        );
+        assert!(
+            fx.custody
+                .0
+                .native_file_executable(birth_for(live_owner), wrong_root, &readlink_record)
+                .is_none(),
+            "native_file_executable must refuse mismatched root"
+        );
+
+        // Quarantining the exact child makes both callers refuse immediately.
+        assert_eq!(
+            fx.custody
+                .0
+                .fork_stock
+                .retire_exited_root(live_owner, child_root),
+            Ok(true)
+        );
+        assert!(
+            fx.custody.0.sources_mut(live_context).is_err(),
+            "sources_mut must refuse quarantined child"
+        );
+        assert!(
+            fx.custody
+                .0
+                .native_file_executable(birth_for(live_owner), child_root, &readlink_record)
+                .is_none(),
+            "native_file_executable must refuse quarantined child"
+        );
+    }
+
     /// #3132: the exec successor the stock now holds as a child, `mm` at
     /// `root`, owner generation 2.
     fn successor_context(mm: ReservationMm, root: u64) -> AddressContext<RootGpa> {
@@ -7401,7 +7591,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             }
         }
         let executable = pending_file.as_ref().and_then(|pending| {
-            custody.native_file_executable(pending.ticket.request().identity.birth, &pending.record)
+            custody.native_file_executable(
+                pending.ticket.request().identity.birth,
+                pending.root(),
+                &pending.record,
+            )
         });
         drop(custody);
         if let Some(pending) = pending_exec {
@@ -7504,6 +7698,7 @@ impl<Mem: CarrierMemoryIo> Cpl0HostCustody<Mem> {
     fn native_file_executable(
         &mut self,
         birth: carrick_core_abi::service::ServiceBirth,
+        root: RootGpa,
         record: &[u8],
     ) -> Option<Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>> {
         use carrick_core_abi::host_file::{HostFileOp, request_parts};
@@ -7513,12 +7708,9 @@ impl<Mem: CarrierMemoryIo> Cpl0HostCustody<Mem> {
         {
             return None;
         }
-        let mm = birth.mm.mm();
-        if self.fork_stock.child_owner(mm) != Some(birth.mm) || self.fork_stock.is_quarantined(mm) {
-            return None;
-        }
-        let root = self.fork_stock.child_root(mm)?;
-        self.fork_stock.child_physical_mut(mm, root)?.executable()
+        self.fork_stock
+            .child_physical_mut(birth.mm, root)?
+            .executable()
     }
 }
 
