@@ -27,11 +27,13 @@ use carrick_el1_abi::{
 use carrick_guest_arch::{FrameGpa, RootGpa};
 use carrick_guest_mem::HostVa;
 use carrick_hal::asid::{AsidAllocator, AsidGeneration};
-use carrick_hal::exec_owner::{ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason};
+use carrick_hal::exec_owner::{
+    ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason, SettledExec,
+};
 use carrick_hal::fork_stock::{
-    BorrowedExecCommit, BorrowedExecSettlements, ExecPredecessorCustody, ExecPredecessorReceipt,
+    AuthenticatedChildRetire, BorrowedExecCommit, ExecPredecessorCustody, ExecPredecessorReceipt,
     ForkStock, ForkStockServiceError, GrantExecution, NativeForkBacking, NativeForkInstallError,
-    NativeForkStockResources, NativeForkTableReservation,
+    NativeForkStockResources, NativeForkTableReservation, PermittedExecPredecessor,
 };
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
@@ -174,7 +176,6 @@ pub(crate) struct SoftForkStock {
     root_host_backing: Mutex<Option<RootHostBackingRetainer>>,
     return_settlement: carrick_hal::return_settlement::SettlementLock,
     exec_preparations: Mutex<ExecPreparations<exec_supply::PreparedSoftExecSuccessor>>,
-    borrowed_execs: Mutex<BorrowedExecSettlements<(), AsidGeneration>>,
     exec_predecessors: Mutex<ExecPredecessorCustody<AsidGeneration>>,
 }
 
@@ -196,7 +197,6 @@ impl SoftForkStock {
             root_host_backing: Mutex::new(None),
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
             exec_preparations: Mutex::new(ExecPreparations::default()),
-            borrowed_execs: Mutex::new(BorrowedExecSettlements::default()),
             exec_predecessors: Mutex::new(ExecPredecessorCustody::new()),
         }
     }
@@ -377,55 +377,84 @@ impl SoftForkStock {
             .is_some_and(|entry| entry.capability == capability)
     }
 
-    pub(super) fn adopt_exec_predecessor(&self, receipt: ExecPredecessorReceipt<AsidGeneration>) {
+    pub(super) fn adopt_exec_predecessor(
+        &self,
+        adoption: carrick_el1_abi::service::ExecAdoptionReceipt,
+        receipt: ExecPredecessorReceipt<AsidGeneration>,
+    ) -> Result<(), TrapError> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .adopt(receipt);
+            .adopt(adoption, receipt)
+            .map_err(|_| TrapError::Hypervisor("duplicate soft exec predecessor adoption".into()))
     }
 
-    pub(super) fn has_adopted_exec_predecessor(
+    pub(super) fn adopt_borrowed_exec(
+        &self,
+        adoption: carrick_el1_abi::service::ExecAdoptionReceipt,
+        commit: BorrowedExecCommit<AsidGeneration>,
+    ) {
+        self.exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .adopt_borrowed(adoption, commit);
+    }
+
+    pub(super) fn has_pending_exec(
         &self,
         predecessor: carrick_el1_abi::ReservationMm,
         successor: carrick_el1_abi::ReservationMm,
     ) -> bool {
+        let guard = self
+            .exec_predecessors
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.has_adopted(predecessor, successor) || guard.has_borrowed(predecessor, successor)
+    }
+
+    pub(super) fn settle_borrowed_exec(
+        &self,
+        settled: SettledExec,
+    ) -> Option<BorrowedExecCommit<AsidGeneration>> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .has_adopted(predecessor, successor)
+            .settle_borrowed(settled)
     }
 
     pub(super) fn permit_exec_predecessor(
         &self,
-        predecessor: carrick_el1_abi::ReservationMm,
-        successor: carrick_el1_abi::ReservationMm,
-    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        settled: SettledExec,
+    ) -> Option<PermittedExecPredecessor<AsidGeneration>> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .permit_release(predecessor, successor)
+            .permit_release(settled)
     }
 
-    pub(super) fn permit_exec_predecessor_by_successor(
+    pub(super) fn permit_exec_predecessor_for_retiring_child(
         &self,
-        successor: carrick_el1_abi::ReservationMm,
-    ) -> Option<ExecPredecessorReceipt<AsidGeneration>> {
+        auth: &AuthenticatedChildRetire<'_>,
+    ) -> Option<PermittedExecPredecessor<AsidGeneration>> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .permit_by_successor(successor)
+            .permit_for_retiring_child(auth)
     }
 
-    pub(super) fn defer_exec_predecessor(&self, receipt: ExecPredecessorReceipt<AsidGeneration>) {
+    pub(super) fn defer_exec_predecessor(
+        &self,
+        permitted: PermittedExecPredecessor<AsidGeneration>,
+    ) {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .defer_permitted(receipt);
+            .defer_permitted(permitted);
     }
 
     pub(super) fn take_permitted_exec_predecessors(
         &self,
-    ) -> Vec<ExecPredecessorReceipt<AsidGeneration>> {
+    ) -> Vec<PermittedExecPredecessor<AsidGeneration>> {
         self.exec_predecessors
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -439,21 +468,6 @@ impl SoftForkStock {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         (guard.adopted_len(), guard.release_permitted_len())
-    }
-
-    pub(super) fn record_borrowed_exec(&self, commit: BorrowedExecCommit<AsidGeneration>) {
-        self.borrowed_execs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .adopt((), commit);
-    }
-
-    pub(super) fn borrowed_execs(
-        &self,
-    ) -> MutexGuard<'_, BorrowedExecSettlements<(), AsidGeneration>> {
-        self.borrowed_execs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
     }
 
     #[cfg(test)]
@@ -612,10 +626,6 @@ impl SoftForkStock {
             .exec_predecessors
             .get_mut()
             .unwrap_or_else(|p| p.into_inner()) = ExecPredecessorCustody::new();
-        *self
-            .borrowed_execs
-            .get_mut()
-            .unwrap_or_else(|p| p.into_inner()) = BorrowedExecSettlements::default();
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
         state.root_executables = Default::default();
         if let Some(root_cow) = state.root_cow.take() {

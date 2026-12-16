@@ -49,6 +49,10 @@ struct Carrier {
 /// (one table arena and its lifecycle extent) and has no control window yet,
 /// and the parent's frame is mapped and tagged.
 fn carrier() -> Carrier {
+    carrier_with_inventory(Arc::new(UnusedInventory))
+}
+
+fn carrier_with_inventory(inventory: Arc<dyn carrick_hal::PhysicalFrameInventory>) -> Carrier {
     let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
     let aperture = SoftAperture::new().expect("allocate the aperture");
     let rw = MemPerms {
@@ -66,7 +70,6 @@ fn carrier() -> Carrier {
     // SAFETY: the zeroed EL1 region this test's stage 2 owns.
     unsafe { test_lane::stopped_lane(region, CPU, PARENT_MM, TTBR0) };
     let stock = SoftForkStock::new(stage2.core.carrier().raw());
-    let inventory: Arc<dyn carrick_hal::PhysicalFrameInventory> = Arc::new(UnusedInventory);
     let tables = SoftForkTables::first_pool_slots(1).expect("one pool slot");
     stock
         .install(&mut stage2, &aperture, resources(&tables, &inventory))
@@ -2449,18 +2452,19 @@ fn soft_return_settlement_op15_settles_owed_returns_and_releases_claim() {
 }
 
 /// #4170 P0-1: Op 5 (`GRANT_OP_CHILD_RETIRE`) on soft A64 never polls
-/// `active_editor` with `yield_now()` and never collapses `EditorBusy` into
-/// `DENIED`. While an admitted EL1 editor holds the closed space, the
-/// production `service_soft_fork_lifecycle_grant` entry answers
-/// `[METADATA_GRANT_ERR_BUSY, SpaceWaitCause::Editor, rev, 0]` immediately
-/// (returning on the same thread without hanging), keeps the wire record
-/// pending and READY COW grants intact, and succeeds on retry once the editor
-/// drops.
+/// `active_editor` with `yield_now()` and never collapses contention into
+/// `DENIED` or `fatal()`. While an admitted EL1 editor holds the closed space,
+/// the production `service_soft_fork_lifecycle_grant` entry immediately
+/// quarantines the child and answers `[METADATA_GRANT_SUCCESS, 0, 0, 0]`
+/// (returning on the same thread without hanging) while leaving READY COW
+/// grants untouched until the editor releases, the space is retired, and
+/// `GRANT_OP_CHILD_RECLAIM` releases the deferred COW pool and reclaims the
+/// child.
 #[test]
-fn soft_op5_child_retire_editor_busy_returns_busy_without_polling_then_succeeds() {
+fn soft_op5_child_retire_editor_busy_quarantines_and_defers_pool_release_until_reclaim() {
     use carrick_el1_abi::{
-        EL1_COW_GRANT_POOL_OFFSET, EntryMmKey, GRANT_OP_CHILD_RETIRE, METADATA_GRANT_ERR_BUSY,
-        NativeChildRetire, PortalWaitCause,
+        EL1_COW_GRANT_POOL_OFFSET, EntryMmKey, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
+        NativeChildRetire,
     };
     use carrick_guest_arch::{AddressContext, ContextGeneration, FrameGpa, MmGeneration, RootGpa};
     use carrick_sched_core::spaces::notification::{
@@ -2468,7 +2472,8 @@ fn soft_op5_child_retire_editor_busy_returns_busy_without_polling_then_succeeds(
     };
     use carrick_sched_core::{EditorHolder, SlotId, ThreadIdentity};
 
-    let mut carrier = carrier();
+    let inventory = Arc::new(RecordingInventory::new());
+    let mut carrier = carrier_with_inventory(inventory.clone());
     let loan = carrier.loan();
     let completion = carrier.completion(loan);
     assert_eq!(
@@ -2584,7 +2589,7 @@ fn soft_op5_child_retire_editor_busy_returns_busy_without_polling_then_succeeds(
         .expect("acquire contending EL1 editor on child space");
     carrier.zone().spaces.close(child_space);
 
-    let busy_reply = super::service_soft_fork_lifecycle_grant(
+    let reply = super::service_soft_fork_lifecycle_grant(
         &mut carrier.stage2,
         &carrier.aperture,
         &carrier.stock,
@@ -2596,54 +2601,63 @@ fn soft_op5_child_retire_editor_busy_returns_busy_without_polling_then_succeeds(
     )
     .unwrap();
     assert_eq!(
-        busy_reply[0], METADATA_GRANT_ERR_BUSY,
-        "contended op 5 must return METADATA_GRANT_ERR_BUSY immediately, never DENIED or polling"
-    );
-    assert_eq!(
-        busy_reply[1],
-        PortalWaitCause::Editor.encode(),
-        "contended op 5 must report PortalWaitCause::Editor"
+        reply,
+        [METADATA_GRANT_SUCCESS, 0, 0, 0],
+        "contended op 5 must quarantine immediately with SUCCESS (zero polling, never DENIED)"
     );
     assert_eq!(
         cow_pool.ready(CHILD_MM).count(),
         1,
-        "contended op 5 must leave READY COW grants intact"
-    );
-    assert!(
-        carrier
-            .stock
-            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine()),
-        "contended op 5 must leave child live (not quarantined)"
-    );
-
-    // Release the editor and rerun op 5 WITHOUT re-arming `NativeChildRetire`:
-    // proves the wire record stayed pending across EditorBusy.
-    drop(editor);
-    let ok_reply = super::service_soft_fork_lifecycle_grant(
-        &mut carrier.stage2,
-        &carrier.aperture,
-        &carrier.stock,
-        CpuId::new(CPU),
-        GRANT_OP_CHILD_RETIRE,
-        [retire_va, u64::from(CPU), 0, 0],
-        child_ttbr0,
-        noop_wake,
-    )
-    .unwrap();
-    assert_eq!(
-        ok_reply[0], METADATA_GRANT_SUCCESS,
-        "op 5 retry after editor release must succeed with the preserved pending record"
-    );
-    assert_eq!(
-        cow_pool.ready(CHILD_MM).count(),
-        0,
-        "successful op 5 must release CHILD_MM's READY COW grants"
+        "contended op 5 must defer COW pool release while the editor still holds CHILD_MM"
     );
     assert!(
         carrier
             .stock
             .with_owner(&carrier.aperture, |owner, _| owner.has_quarantine()),
-        "successful op 5 must quarantine CHILD_MM"
+        "contended op 5 must quarantine CHILD_MM so later reclaim releases its pool and stock"
     );
-    assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 1);
+
+    // Drop the contending editor, retire the closed child space (unpublishing
+    // CHILD_MM), switch CPU 0 to idle TTBR0, and run op 10
+    // (`GRANT_OP_CHILD_RECLAIM`) to prove reclaim releases CHILD_MM's deferred
+    // COW pool grants and reclaims the child.
+    drop(editor);
+    space_access.retire_entry(child_space).unwrap();
+    const IDLE_TTBR: u64 = 0x2d_001f_8000;
+    carrier.zone().spaces.set_idle_ttbr(IDLE_TTBR);
+    assert!(carrier.zone().occupancy.replace(
+        carrick_sched_core::ExecutionSlot::zone(slot0),
+        PARENT_MM,
+        0,
+    ));
+
+    let reclaim_reply = super::service_soft_fork_lifecycle_grant(
+        &mut carrier.stage2,
+        &carrier.aperture,
+        &carrier.stock,
+        CpuId::new(CPU),
+        GRANT_OP_CHILD_RECLAIM,
+        [CHILD_MM, 0, u64::from(CPU), 0],
+        IDLE_TTBR,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reclaim_reply[0], METADATA_GRANT_SUCCESS);
+    assert_eq!(
+        reclaim_reply[1], 1,
+        "op 10 reclaim must reclaim the quarantined child once unpublished"
+    );
+    assert_eq!(
+        cow_pool.ready(CHILD_MM).count(),
+        0,
+        "op 10 reclaim must release CHILD_MM's deferred READY COW grants"
+    );
+    assert!(
+        carrier
+            .stock
+            .with_owner(&carrier.aperture, |owner, _| !owner.has_quarantine()),
+        "op 10 reclaim must clear quarantine"
+    );
+    assert_eq!(inventory.retired(), vec![CHILD_MM]);
+    assert_eq!(carrier.stock.drain_at_teardown(&mut carrier.stage2), 0);
 }
