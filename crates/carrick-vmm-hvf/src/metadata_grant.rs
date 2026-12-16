@@ -4667,8 +4667,10 @@ mod birth_source_tests {
             "deferred predecessor token must be re-parked in ExecPredecessorCustody"
         );
 
-        // Step 2: clear the deferral condition while keeping `succ_mm` published
-        // (so op 6 reclaims 0 quarantined children and can only release `pred_mm`).
+        // Step 2: clear the deferral condition, vacate `slot` from `succ_mm`
+        // (matching real EL1 `release_space` before switching TTBR0 to `idle_ttbr`),
+        // and keep `succ_mm` published in `zone.spaces` so op 10 reclaims 0
+        // quarantined children and can only release `pred_mm`.
         if let Some(backing) = saved_backing {
             let _ = custody
                 .fork_stock
@@ -4678,10 +4680,15 @@ mod birth_source_tests {
         if let Some(space) = pred_space {
             zone.spaces.free(space);
         }
+        assert_eq!(
+            zone.release_space(slot),
+            carrick_sched_core::VacatedSpace::Open,
+            "slot must vacate `succ_mm` before entering op 10 under `idle_ttbr`"
+        );
 
-        // Step 3: drive production HVC #6 op 6 (`GRANT_OP_CHILD_RECLAIM`) from
-        // the now-`Retired` slot under `idle_ttbr`.
-        let mut op6_io = MockGrantIo {
+        // Step 3: drive production HVC #6 op 10 (`GRANT_OP_CHILD_RECLAIM`) from
+        // the now-`Retired`, vacated slot under `idle_ttbr`.
+        let mut op10_io = MockGrantIo {
             args: [
                 GRANT_OP_CHILD_RECLAIM,
                 succ_mm.raw(),
@@ -4692,11 +4699,11 @@ mod birth_source_tests {
             ttbr0: idle_ttbr,
             replies: Vec::new(),
         };
-        handle_metadata_grant_trap_with_io(&mut op6_io, cpu, &custody, Some(generation)).unwrap();
+        handle_metadata_grant_trap_with_io(&mut op10_io, cpu, &custody, Some(generation)).unwrap();
         assert_eq!(
-            op6_io.replies,
+            op10_io.replies,
             vec![[METADATA_GRANT_SUCCESS, 1, 0, 0]],
-            "op 6 reclaim must drain and release the requeued exec predecessor"
+            "op 10 reclaim must drain and release the requeued exec predecessor"
         );
         assert_eq!(
             inventory.0.lock().as_slice(),
@@ -4712,8 +4719,8 @@ mod birth_source_tests {
             "drained predecessor token must be consumed once"
         );
 
-        // Step 4: a second op 6 reclaim releases nothing (never released twice).
-        let mut op6_again = MockGrantIo {
+        // Step 4: a second op 10 reclaim releases nothing (never released twice).
+        let mut op10_again = MockGrantIo {
             args: [
                 GRANT_OP_CHILD_RECLAIM,
                 succ_mm.raw(),
@@ -4724,9 +4731,9 @@ mod birth_source_tests {
             ttbr0: idle_ttbr,
             replies: Vec::new(),
         };
-        handle_metadata_grant_trap_with_io(&mut op6_again, cpu, &custody, Some(generation))
+        handle_metadata_grant_trap_with_io(&mut op10_again, cpu, &custody, Some(generation))
             .unwrap();
-        assert_eq!(op6_again.replies, vec![[METADATA_GRANT_SUCCESS, 0, 0, 0]]);
+        assert_eq!(op10_again.replies, vec![[METADATA_GRANT_SUCCESS, 0, 0, 0]]);
         assert_eq!(inventory.0.lock().as_slice(), &[pred_mm.raw()]);
     }
 
@@ -4734,7 +4741,8 @@ mod birth_source_tests {
     /// HVC #6 op 5 (`GRANT_OP_CHILD_RETIRE`) through `handle_metadata_grant_trap_with_io`
     /// when `settle_native_exec_predecessor` returns `ExecPredecessorRelease::Refused`,
     /// verifies `[METADATA_GRANT_SUCCESS, 0, 0, 0]` and re-parked custody, then
-    /// drives op 6 (`GRANT_OP_CHILD_RECLAIM`) to prove eventual single release.
+    /// vacates `slot` and drives op 10 (`GRANT_OP_CHILD_RECLAIM`) to prove eventual
+    /// single release.
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn op5_child_retire_requeues_refused_exec_predecessor_and_drains_on_reclaim() {
@@ -4745,7 +4753,7 @@ mod birth_source_tests {
     /// HVC #6 op 5 (`GRANT_OP_CHILD_RETIRE`) through `handle_metadata_grant_trap_with_io`
     /// when `pred_mm` is still published in `zone.spaces` (`ExecPredecessorRelease::NotNow`),
     /// verifies `[METADATA_GRANT_SUCCESS, 0, 0, 0]` and re-parked custody, then
-    /// unpublishes `pred_mm` and drives op 6 (`GRANT_OP_CHILD_RECLAIM`).
+    /// unpublishes `pred_mm`, vacates `slot`, and drives op 10 (`GRANT_OP_CHILD_RECLAIM`).
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn op5_child_retire_requeues_not_now_exec_predecessor_and_drains_on_reclaim() {

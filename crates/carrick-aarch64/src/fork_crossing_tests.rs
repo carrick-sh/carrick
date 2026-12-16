@@ -3365,3 +3365,165 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
     assert_eq!(predecessors.borrow().release_permitted_len(), 0);
     assert_eq!(*inventory.0.lock().unwrap(), vec![5, 7]);
 }
+
+/// Round-5 P0-2 witness: the module-private `try_settled_arm_exclusion` over
+/// concrete `ArmExclusion` runs COW -> reclaim -> returns before exposing
+/// `SettledArmExclusion::proof`, runs zero settlement steps on `Busy`/`Stale`
+/// refusal, lowers the exclusion gate on settlement error, and keeps the gate
+/// raised until `SettledArmExclusion` drops.
+#[test]
+fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error() {
+    use carrick_sched_core::spaces::notification::{
+        ExclusionRefusal, SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+    use carrick_sched_core::{EditorHolder, SlotId, Waker};
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = storage.as_mut_ptr();
+    // SAFETY: test owns `storage` exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) =
+        crate::stopped_abi::stopped_records(region, carrick_guest_arch::CpuId::new(CPU)).unwrap();
+    let index = zone.spaces.publish_closed(42, 0x1000, 0x1000).unwrap();
+    zone.spaces.open(index);
+    let forward = |zone: &carrick_el1_abi::ZoneTables,
+                   _: Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| noop_deliver(zone, effects);
+    let access = SpaceAccess::notified(SpaceReleaseVenue {
+        zone,
+        waker: Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&forward),
+    });
+    let holder = EditorHolder::from_slot(SlotId::new(0));
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+
+    // 1. Busy refusal: active editor blocks exclusion; zero settlement steps run.
+    let editor = zone.spaces.try_begin_edit(index, 42, holder).unwrap();
+    let steps = core::cell::RefCell::new(Vec::<&'static str>::new());
+    let mut busy_venue = ArmExclusion {
+        zone_state: Some((region, zone)),
+        venue: &NoVenue,
+        lock: &lock,
+        deliver: &noop_deliver,
+        settle_cow: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
+            steps.borrow_mut().push("cow");
+            Ok(())
+        }),
+        reclaim_retired: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
+            steps.borrow_mut().push("reclaim");
+            Ok(())
+        }),
+        child_root_and_loan: Some(|_| {
+            steps.borrow_mut().push("returns");
+            None
+        }),
+    };
+    assert!(matches!(
+        try_settled_arm_exclusion(access, index, 42, &mut busy_venue),
+        Err(ArmExclusionError::Refused(ExclusionRefusal::Busy))
+    ));
+    assert!(
+        steps.borrow().is_empty(),
+        "Busy refusal must run no settlement step"
+    );
+    drop(editor);
+
+    // 2. Stale refusal: wrong key runs zero settlement steps.
+    let mut stale_venue = ArmExclusion {
+        zone_state: Some((region, zone)),
+        venue: &NoVenue,
+        lock: &lock,
+        deliver: &noop_deliver,
+        settle_cow: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
+            steps.borrow_mut().push("cow");
+            Ok(())
+        }),
+        reclaim_retired: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
+            steps.borrow_mut().push("reclaim");
+            Ok(())
+        }),
+        child_root_and_loan: Some(|_| {
+            steps.borrow_mut().push("returns");
+            None
+        }),
+    };
+    assert!(matches!(
+        try_settled_arm_exclusion(access, index, 99, &mut stale_venue),
+        Err(ArmExclusionError::Refused(ExclusionRefusal::Stale))
+    ));
+    assert!(steps.borrow().is_empty());
+
+    // 3. Settlement error lowers the exclusion gate before returning.
+    let mut failing_venue = ArmExclusion {
+        zone_state: Some((region, zone)),
+        venue: &NoVenue,
+        lock: &lock,
+        deliver: &noop_deliver,
+        settle_cow: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
+            assert_eq!(excluded.key(), 42);
+            steps.borrow_mut().push("cow");
+            Ok(())
+        }),
+        reclaim_retired: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
+            assert_eq!(excluded.key(), 42);
+            steps.borrow_mut().push("reclaim");
+            Err(carrick_hal::TrapError::Hypervisor("reclaim failed".into()))
+        }),
+        child_root_and_loan: Some(|_| {
+            steps.borrow_mut().push("returns");
+            None
+        }),
+    };
+    assert!(matches!(
+        try_settled_arm_exclusion(access, index, 42, &mut failing_venue),
+        Err(ArmExclusionError::Settlement(_))
+    ));
+    assert_eq!(*steps.borrow(), vec!["cow", "reclaim"]);
+    let editor_after_err = zone
+        .spaces
+        .try_begin_edit(index, 42, holder)
+        .expect("failed settlement must lower the exclusion gate before returning");
+    drop(editor_after_err);
+
+    // 4. Success settles COW -> reclaim -> returns BEFORE returning `SettledArmExclusion`,
+    //    holds the exclusion gate raised while live, and lowers it on drop.
+    steps.borrow_mut().clear();
+    let mut ok_venue = ArmExclusion {
+        zone_state: Some((region, zone)),
+        venue: &NoVenue,
+        lock: &lock,
+        deliver: &noop_deliver,
+        settle_cow: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
+            assert_eq!(excluded.key(), 42);
+            steps.borrow_mut().push("cow");
+            Ok(())
+        }),
+        reclaim_retired: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
+            assert_eq!(excluded.key(), 42);
+            steps.borrow_mut().push("reclaim");
+            Ok(())
+        }),
+        child_root_and_loan: Some(|mm: carrick_el1_abi::ReservationMm| {
+            assert_eq!(mm.raw(), 42);
+            steps.borrow_mut().push("returns");
+            None
+        }),
+    };
+    let (settled, _) = try_settled_arm_exclusion(access, index, 42, &mut ok_venue).unwrap();
+    assert_eq!(*steps.borrow(), vec!["cow", "reclaim", "returns"]);
+    assert_eq!(settled.proof().key(), 42);
+    assert!(
+        zone.spaces.try_begin_edit(index, 42, holder).is_none(),
+        "SettledArmExclusion must keep the editor excluded while held"
+    );
+    drop(settled);
+    let editor_after_drop = zone
+        .spaces
+        .try_begin_edit(index, 42, holder)
+        .expect("dropping SettledArmExclusion must lower the gate");
+    drop(editor_after_drop);
+}
