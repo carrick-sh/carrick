@@ -440,3 +440,1549 @@ fn publish_settled_releases_only_the_parents_pending_edit_on_a_live_source() {
         "a sibling MM's PendingEdit moved"
     );
 }
+
+struct NoVenue;
+// SAFETY: returns None for every physical/metadata address, never exposes dangling memory.
+unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for NoVenue {
+    fn frame_host(
+        &self,
+        _: carrick_guest_arch::FrameGpa,
+        _: usize,
+    ) -> Option<core::ptr::NonNull<u8>> {
+        None
+    }
+    fn retained_metadata(
+        &self,
+        _: carrick_guest_arch::KernelVa,
+        _: usize,
+    ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
+        None
+    }
+}
+
+struct MapVenue {
+    pages: Vec<(u64, Box<[u8; 4096]>)>,
+}
+impl MapVenue {
+    fn new(bases: &[u64]) -> Self {
+        Self {
+            pages: bases
+                .iter()
+                .map(|&base| (base, Box::new([0u8; 4096])))
+                .collect(),
+        }
+    }
+    fn write_u64(&mut self, gpa: u64, val: u64) {
+        let base = gpa & !4095;
+        let off = (gpa & 4095) as usize;
+        let page = self
+            .pages
+            .iter_mut()
+            .find(|(b, _)| *b == base)
+            .expect("page present");
+        page.1[off..off + 8].copy_from_slice(&val.to_le_bytes());
+    }
+    fn read_u64(&self, gpa: u64) -> u64 {
+        let base = gpa & !4095;
+        let off = (gpa & 4095) as usize;
+        let page = self
+            .pages
+            .iter()
+            .find(|(b, _)| *b == base)
+            .expect("page present");
+        u64::from_le_bytes(page.1[off..off + 8].try_into().unwrap())
+    }
+}
+// SAFETY: every returned NonNull points into a live Box<[u8; 4096]> owned by `self`
+// for `&self`'s lifetime and stays within the 4 KiB page bounds.
+unsafe impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue for MapVenue {
+    fn frame_host(
+        &self,
+        gpa: carrick_guest_arch::FrameGpa,
+        len: usize,
+    ) -> Option<core::ptr::NonNull<u8>> {
+        let base = gpa.raw() & !4095;
+        let off = (gpa.raw() & 4095) as usize;
+        let (_, page) = self.pages.iter().find(|(b, _)| *b == base)?;
+        if off.checked_add(len)? > page.len() {
+            return None;
+        }
+        core::ptr::NonNull::new(page.as_ptr().wrapping_add(off).cast_mut())
+    }
+    fn retained_metadata(
+        &self,
+        _: carrick_guest_arch::KernelVa,
+        _: usize,
+    ) -> Option<(core::ptr::NonNull<u8>, u64, usize)> {
+        None
+    }
+}
+
+struct NoopPin;
+// SAFETY: never instantiated; `NoopResolver::pin` always returns `Err(InvalidExtent)`.
+unsafe impl carrick_core_abi::PinnedMetadataExtent for NoopPin {
+    fn extent(&self) -> carrick_core_abi::MetadataExtent {
+        unreachable!()
+    }
+    fn host_base(&self) -> core::ptr::NonNull<u8> {
+        unreachable!()
+    }
+}
+
+struct NoopResolver;
+impl carrick_core_abi::MetadataExtentResolver for NoopResolver {
+    type Pin = NoopPin;
+    fn pin(
+        &self,
+        _: carrick_core_abi::MetadataExtent,
+    ) -> Result<Self::Pin, carrick_core_abi::MetadataResolutionError> {
+        Err(carrick_core_abi::MetadataResolutionError::InvalidExtent)
+    }
+}
+
+struct NoopInventory;
+impl carrick_hal::PhysicalFrameInventory for NoopInventory {
+    fn bind(
+        &self,
+        _: carrick_hal::GuestFrameOwner,
+    ) -> std::sync::Arc<dyn carrick_hal::FrameCowAuthority> {
+        unreachable!()
+    }
+    fn allocate_backing_ids(
+        &self,
+    ) -> Result<
+        (carrick_hal::FrameId, carrick_hal::MappingId),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        unreachable!()
+    }
+    fn retire_mm(
+        &self,
+        _: carrick_guest_arch::MmGeneration,
+    ) -> Result<usize, carrick_hal::MmRetireBroken> {
+        Ok(0)
+    }
+    fn frame_is_mapped(&self, _: carrick_hal::FrameId) -> bool {
+        false
+    }
+}
+
+struct TestReservationPolicy;
+impl carrick_core::mm::reservation::ReservationPolicy for TestReservationPolicy {
+    fn validates_layout(_: carrick_core_abi::Layout) -> bool {
+        true
+    }
+    fn external_anonymous_aperture(
+        _: carrick_core_abi::Layout,
+        _: carrick_core_abi::ReservationRange,
+        _: u64,
+        _: carrick_core_abi::AnonymousHintVenue,
+    ) -> bool {
+        false
+    }
+    fn active_value(_: carrick_core_abi::ReservationPolicyPayload) -> u64 {
+        0
+    }
+    fn apply_value(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64) {}
+    fn admits_charges(
+        _: carrick_core_abi::ReservationPolicyPayload,
+        _: carrick_core::mm::reservation::Charges,
+        _: carrick_core::mm::reservation::Charges,
+        _: carrick_core::mm::reservation::Charges,
+    ) -> Result<(), carrick_core::mm::reservation::Refusal> {
+        Ok(())
+    }
+    fn update_limits(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64, _: u64) {}
+    fn update_external_charges(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64, _: u64) {
+    }
+    fn authenticates_maintenance(
+        _: carrick_core_abi::Layout,
+        _: carrick_core_abi::ReservationRequest,
+        _: u64,
+    ) -> bool {
+        false
+    }
+    fn validates_attributes(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: carrick_core_abi::ReservationNodeFlags,
+    ) -> bool {
+        true
+    }
+    fn inherits(_: &carrick_core_abi::ReservationNodeData) -> bool {
+        true
+    }
+    fn place<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        placement: carrick_core::mm::reservation::Placement,
+        len: carrick_guest_arch::GuestLen,
+    ) -> Result<carrick_core_abi::ReservationRange, carrick_core::mm::reservation::Refusal> {
+        match placement {
+            carrick_core::mm::reservation::Placement::NoReplace(va)
+            | carrick_core::mm::reservation::Placement::Fixed(va) => {
+                carrick_core_abi::ReservationRange::new(va, va + len.raw())
+                    .ok_or(carrick_core::mm::reservation::Refusal::Invalid)
+            }
+            _ => Err(carrick_core::mm::reservation::Refusal::Invalid),
+        }
+    }
+    fn mmap<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core::mm::reservation::Placement,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core_abi::ReservationProtection,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mmap_private_file<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core::mm::reservation::Placement,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core_abi::ReservationProtection,
+        _: carrick_core_abi::HostBackingIdentity,
+        _: carrick_core_abi::FileMapSharing,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mremap<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core_abi::ReservationRange,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core::mm::reservation::MoveTarget,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn brk<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_guest_arch::UserVa,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn root_editable(_: &carrick_core_abi::ReservationNodeData) -> bool {
+        true
+    }
+    fn flags(_: &carrick_core_abi::ReservationNodeData) -> carrick_core_abi::ReservationNodeFlags {
+        carrick_core_abi::ReservationNodeFlags::ANONYMOUS_PRIVATE
+    }
+    fn protection(
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> carrick_core_abi::ReservationProtection {
+        carrick_core_abi::ReservationProtection::READ_WRITE
+    }
+    fn protection_ceiling(
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> carrick_core_abi::ReservationProtection {
+        carrick_core_abi::ReservationProtection::READ_WRITE
+    }
+    fn charged_data(_: &carrick_core_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charged_locked(_: &carrick_core_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charges_within(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: u64,
+        _: u64,
+    ) -> carrick_core::mm::reservation::Charges {
+        carrick_core::mm::reservation::Charges::default()
+    }
+    fn mapping(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: carrick_core_abi::ReservationGeneration,
+    ) -> Result<carrick_core::mm::reservation::Mapping, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn same_mapping(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> bool {
+        true
+    }
+    fn charges_data(
+        _: carrick_core_abi::ReservationNodeFlags,
+        _: carrick_core_abi::ReservationProtection,
+    ) -> bool {
+        false
+    }
+}
+
+type TestArmTable = carrick_core::mm::reservation::SharedReservations<
+    TestReservationPolicy,
+    ArmAbsentSourceGeometry,
+>;
+
+fn record_one_owed_return(
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    space_index: carrick_sched_core::SpaceIndex,
+    mm: carrick_el1_abi::ReservationMm,
+    va: u64,
+) {
+    use carrick_core::mm::reservation::{Decision, NoRootWait, RootReleaseVenue};
+    use carrick_core_abi::{
+        Layout, ReservationBackingReceipt, ReservationCompletion, ReservationPolicyPayload,
+        ReservationProtection, ReservationRange,
+    };
+    use carrick_sched_core::spaces::notification::{SpaceReleaseVenue, SpaceWakeDelivery};
+
+    let table_ptr = region
+        .record_ptr::<TestArmTable>(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+        .unwrap();
+    // SAFETY: `SharedReservations<TestReservationPolicy, ArmAbsentSourceGeometry>`
+    // has the exact `#[repr(C)]` layout of the region's reservation table.
+    let table = unsafe { &*table_ptr };
+    table
+        .publish(
+            space_index.index(),
+            mm,
+            Layout {
+                heap: ReservationRange::new(0x0100_0000, 0x0200_0000).unwrap(),
+                arena: ReservationRange::new(0x1000_0000, 0x2000_0000).unwrap(),
+                policy: ReservationPolicyPayload::new([0x0100_0000, u64::MAX, u64::MAX, 0, 0]),
+            },
+        )
+        .unwrap();
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let release = SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&deliver),
+    };
+    let mut model = RootReleaseVenue::new(table, release)
+        .unwrap()
+        .lock(space_index.index(), mm, &NoRootWait)
+        .unwrap();
+    let range = ReservationRange::new(va, va + 4096).unwrap();
+    model
+        .import(range, ReservationProtection::READ_WRITE, true)
+        .unwrap();
+    model.finish_import().unwrap();
+    let Decision::Work(unmap) = model.munmap(range).unwrap() else {
+        panic!("expected munmap transaction");
+    };
+    let slot = model.reserve_return(unmap.range).unwrap();
+    // SAFETY: VM-free test models the ring's completed descriptor step.
+    let completion = unsafe {
+        ReservationCompletion::after_descriptor_and_backing_commit(
+            unmap,
+            ReservationBackingReceipt {
+                receipt: unmap.sequence.raw(),
+                granted_bytes: 0,
+                returned_bytes: 0,
+            },
+        )
+    }
+    .unwrap();
+    model.complete_deferring_return(completion, slot).unwrap();
+    assert!(model.owed_return_at(va));
+}
+
+fn noop_deliver(
+    _: &carrick_el1_abi::ZoneTables,
+    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+) {
+    let _ = effects.defer_handbacks();
+}
+
+fn admit_zone_notifications(zone: &carrick_el1_abi::ZoneTables, mm: u64) {
+    zone.space_entry(core::num::NonZeroU64::new(mm).unwrap())
+        .unwrap()
+        .admit_notifications(
+            core::num::NonZeroU64::new(77).unwrap(),
+            &carrick_sched_core::BoundedSpin(0),
+            &|effects| {
+                let _ = effects.defer_handbacks();
+            },
+        )
+        .unwrap();
+}
+
+fn make_pending_retirement_lane_with_notifications(
+    storage: &mut carrick_test_support::TestEl1Region,
+    mm: u64,
+    ttbr0: u64,
+    tid: i32,
+    admit_notifications: bool,
+) -> (
+    *mut u8,
+    carrick_el1_abi::ExecutionBinding,
+    carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+) {
+    let ptr = storage.as_mut_ptr();
+    // SAFETY: aligned zeroed TestEl1Region owned by caller.
+    unsafe { crate::stopped_abi::test_lane::stopped_lane(ptr, CPU, mm, ttbr0) };
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    let slot = carrick_guest_arch::SlotId::new(CPU as u8);
+    // SAFETY: valid retained region for this setup.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (task, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    task.set(
+        carrick_el1_abi::El1TaskId::from_linux_tid(tid),
+        carrick_el1_abi::SnapshotGeneration::from_raw(11),
+        1,
+    );
+    if !admit_notifications {
+        // `finish_import` admits space notifications under the reservation
+        // table's initial root incarnation (`1`), so align `root_generation`.
+        task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+            core::num::NonZeroU64::MIN,
+        ));
+    }
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let context = carrick_guest_arch::AddressContext {
+        root: carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+            ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+        ))
+        .unwrap(),
+        mm: carrick_guest_arch::MmGeneration::new(core::num::NonZeroU64::new(mm).unwrap()),
+        generation: task.root_generation().unwrap(),
+    };
+    let identity = carrick_sched_core::ThreadIdentity {
+        tid: binding.task.raw(),
+        generation: binding.generation.raw(),
+        mm: binding.mm.raw(),
+        serial: binding.thread_generation.raw(),
+        ..Default::default()
+    };
+    zone.publish_slot(slot, mm, None, 1, &carrick_sched_core::OwedPasses::new());
+    zone.publish_terminal(slot, identity);
+    if admit_notifications {
+        admit_zone_notifications(zone, mm);
+    }
+    (ptr, binding, context)
+}
+
+fn make_pending_retirement_lane(
+    storage: &mut carrick_test_support::TestEl1Region,
+    mm: u64,
+    ttbr0: u64,
+    tid: i32,
+) -> (
+    *mut u8,
+    carrick_el1_abi::ExecutionBinding,
+    carrick_guest_arch::AddressContext<carrick_guest_arch::RootGpa>,
+) {
+    make_pending_retirement_lane_with_notifications(storage, mm, ttbr0, tid, true)
+}
+
+fn admit_live_child_in_stock_with_incarnation(
+    stock: &mut carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+    carrier: core::num::NonZeroU64,
+    root_mm: u64,
+    child_mm: u64,
+    child_root: u64,
+    incarnation: core::num::NonZeroU64,
+) -> carrick_hal::asid::AsidGeneration {
+    let asid = stock.tags().allocate().unwrap();
+    let root_exec = GrantExecution::new(
+        carrick_guest_arch::CpuId::new(CPU),
+        carrick_el1_abi::ExecutionBinding {
+            task: carrick_core_abi::EntryTaskKey::from_raw(10),
+            generation: carrick_el1_abi::SnapshotGeneration::from_raw(1),
+            mm: carrick_el1_abi::EntryMmKey::from_raw(root_mm),
+            thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(1),
+        },
+        carrick_guest_arch::AddressContext {
+            root: carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                0x4_0000,
+            ))
+            .unwrap(),
+            mm: carrick_guest_arch::MmGeneration::new(core::num::NonZeroU64::new(root_mm).unwrap()),
+            generation: carrick_guest_arch::ContextGeneration::new(core::num::NonZeroU64::MIN),
+        },
+    );
+    // SAFETY: test owns this closed child incarnation handle.
+    let child_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            carrick_el1_abi::ReservationMm::new(child_mm).unwrap(),
+            incarnation,
+        )
+    };
+    let root_gpa =
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(child_root))
+            .unwrap();
+    let _ = stock
+        .replace_execution_for_exec_with_tag(
+            root_exec,
+            child_handle,
+            root_gpa,
+            asid,
+            (),
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        )
+        .unwrap();
+    asid
+}
+
+fn admit_live_child_in_stock(
+    stock: &mut carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+    carrier: core::num::NonZeroU64,
+    root_mm: u64,
+    child_mm: u64,
+    child_root: u64,
+) -> carrick_hal::asid::AsidGeneration {
+    admit_live_child_in_stock_with_incarnation(
+        stock,
+        carrier,
+        root_mm,
+        child_mm,
+        child_root,
+        core::num::NonZeroU64::new(77).unwrap(),
+    )
+}
+
+fn publish_one_ready_grant(pool: &carrick_el1_abi::CowGrantPool, mm: u64, ipa: u64) {
+    let nz = core::num::NonZeroU64::MIN;
+    let grant = pool.publish(
+        mm,
+        ipa,
+        carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+            frame_id: nz,
+            mapping_id: nz,
+            owner_generation: nz,
+            inventory_revision: nz,
+        },
+    );
+    assert!(grant.is_some(), "publish READY grant into CowGrantPool");
+}
+
+/// HVF `guest_cow` isolation witness: `settle_arm_exclusion` MUST run
+/// `settle_cow` and `reclaim_retired` even when `zone_state` is `None` (no
+/// retained EL1 region or global `ZoneTables`).
+#[test]
+fn settle_arm_exclusion_runs_cow_and_reclaim_without_zone_state() {
+    use carrick_sched_core::spaces::notification::{
+        SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+    };
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = stopped_lane(&mut storage);
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let index = zone.spaces.find(5).unwrap();
+    let deliver = |_: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let exclusion = SpaceAccess::notified(SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&deliver),
+    })
+    .try_exclude_editor(index, 5)
+    .unwrap();
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+    let mut cow_key = None;
+    let mut reclaim_key = None;
+    let mut loan_looked_up = false;
+    let settled = settle_arm_exclusion(
+        exclusion.proof(),
+        None,
+        &NoVenue,
+        &lock,
+        &noop_deliver,
+        |excluded| {
+            cow_key = Some(excluded.key());
+            Ok(())
+        },
+        |excluded| {
+            reclaim_key = Some(excluded.key());
+            Ok(())
+        },
+        |_| {
+            loan_looked_up = true;
+            None
+        },
+    )
+    .unwrap();
+    assert!(settled.is_none());
+    assert_eq!(
+        cow_key,
+        Some(5),
+        "COW settlement must run without zone_state"
+    );
+    assert_eq!(
+        reclaim_key,
+        Some(5),
+        "quarantine reclaim must run without zone_state"
+    );
+    assert!(
+        !loan_looked_up,
+        "owed-return lookup is skipped when zone_state is None"
+    );
+}
+
+/// P0-4 runtime negative witness: passing another live child's valid pending
+/// `NativeChildRetire` record to op 5 (`serve_child_retire`) is refused with
+/// `DENIED`, leaves both children unquarantined, leaves child A's own record
+/// untouched, writes `Stale` (never `Ok`) to child B's record, and leaves
+/// child A's READY `CowGrantPool` grants intact.
+#[test]
+fn serve_child_retire_refuses_other_childs_valid_pending_record_leaving_stock_and_pool_intact() {
+    let carrier = core::num::NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let asid_a = admit_live_child_in_stock(&mut stock, carrier, 90, 5, 0x9_0000);
+    let asid_b = admit_live_child_in_stock(&mut stock, carrier, 91, 6, 0xa_0000);
+    let ttbr_a = (u64::from(asid_a.asid().raw()) << 48) | 0x9_0000;
+    let ttbr_b = (u64::from(asid_b.asid().raw()) << 48) | 0xa_0000;
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let (ptr, binding_a, context_a) = make_pending_retirement_lane(&mut storage, 5, ttbr_a, 41);
+    let binding_b = carrick_el1_abi::ExecutionBinding {
+        task: carrick_core_abi::EntryTaskKey::from_raw(42),
+        generation: carrick_el1_abi::SnapshotGeneration::from_raw(12),
+        mm: carrick_el1_abi::EntryMmKey::from_raw(6),
+        thread_generation: carrick_core_abi::EntryThreadGeneration::from_raw(102),
+    };
+    let context_b = carrick_guest_arch::AddressContext {
+        root: carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+            ttbr_b & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+        ))
+        .unwrap(),
+        mm: carrick_guest_arch::MmGeneration::new(core::num::NonZeroU64::new(6).unwrap()),
+        generation: carrick_guest_arch::ContextGeneration::new(
+            core::num::NonZeroU64::new(78).unwrap(),
+        ),
+    };
+    let mut record_a = carrick_el1_abi::NativeChildRetire::new(binding_a, context_a).unwrap();
+    let record_b = carrick_el1_abi::NativeChildRetire::new(binding_b, context_b).unwrap();
+
+    let (address, offset) = stack_record(CPU);
+    // SAFETY: CPU 3's aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .write(record_b);
+    }
+    let pool = carrick_el1_abi::CowGrantPool::new();
+    publish_one_ready_grant(&pool, 5, 0x20_0000);
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let stock = core::cell::RefCell::new(stock);
+    // SAFETY: CPU 3 is stopped at op 5 with exclusive stack access.
+    let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+    let outcome = serve_child_retire(
+        &mut crossing,
+        &NoVenue,
+        &lock,
+        [address.raw(), u64::from(CPU), 0],
+        ttbr_a,
+        &noop_deliver,
+        |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+        |mm| stock.borrow().loan_names(mm),
+        |_, _, _| Ok(()),
+        |_| Ok(()),
+        |_, _, _| ExecPredecessorRelease::Released,
+        |_, _, excluded| {
+            let _ = pool.release_mm(excluded);
+        },
+        |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+    )
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ChildRetireOutcome::Served([METADATA_GRANT_ERR_DENIED, 0, 0, 0]),
+        "mismatched child B record must be refused"
+    );
+    assert!(
+        !stock
+            .borrow()
+            .is_quarantined(carrick_el1_abi::ReservationMm::new(5).unwrap()),
+        "child A must stay live"
+    );
+    assert!(
+        !stock
+            .borrow()
+            .is_quarantined(carrick_el1_abi::ReservationMm::new(6).unwrap()),
+        "child B must stay live"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "child A's READY grants must stay intact on auth refusal"
+    );
+    // SAFETY: exclusive test access after crossing ends.
+    let mut after_b = unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .read()
+    };
+    assert_eq!(
+        after_b.take(binding_b, context_b),
+        Some(Err(carrick_el1_abi::ChildRetireRefusal::Stale)),
+        "mismatched record B must receive Stale, never Ok"
+    );
+    assert_eq!(
+        record_a.take(binding_a, context_a),
+        None,
+        "child A's own pending record stays untouched"
+    );
+}
+
+/// P0-5a + dedicated `pool.release_mm` witness: an active editor on child A
+/// makes `serve_child_retire` return `EditorBusy(wait)` (never `DENIED`) with
+/// the wire record still pending, stock live, and READY grants untouched; once
+/// the editor drops, rerunning `serve_child_retire` with the same record
+/// succeeds, releases child A's READY grants, quarantines child A, and accepts
+/// terminal state.
+#[test]
+fn serve_child_retire_busy_once_preserves_record_and_pool_then_succeeds() {
+    let carrier = core::num::NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let asid_a = admit_live_child_in_stock(&mut stock, carrier, 90, 5, 0x9_0000);
+    let ttbr_a = (u64::from(asid_a.asid().raw()) << 48) | 0x9_0000;
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let (ptr, binding_a, context_a) = make_pending_retirement_lane(&mut storage, 5, ttbr_a, 41);
+    let (address, offset) = stack_record(CPU);
+    let record_a = carrick_el1_abi::NativeChildRetire::new(binding_a, context_a).unwrap();
+    // SAFETY: aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .write(record_a);
+    }
+    let pool = carrick_el1_abi::CowGrantPool::new();
+    publish_one_ready_grant(&pool, 5, 0x20_0000);
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let space_index = zone.spaces.find(5).unwrap();
+    let editor_deliver = |_: &carrick_el1_abi::ZoneTables,
+                          _: carrick_sched_core::Waker,
+                          effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| {
+        let _ = effects.defer_handbacks();
+    };
+    let held_editor = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &editor_deliver,
+            ),
+        },
+    )
+    .try_begin_edit(
+        space_index,
+        5,
+        carrick_sched_core::EditorHolder::from_slot(carrick_guest_arch::SlotId::new(0)),
+    )
+    .expect("acquire contending editor");
+
+    let stock = core::cell::RefCell::new(stock);
+    // First attempt while editor is held -> EditorBusy, zero side effects.
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &NoVenue,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |mm| stock.borrow().loan_names(mm),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| ExecPredecessorRelease::Released,
+            |_, _, excluded| {
+                let _ = pool.release_mm(excluded);
+            },
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        match outcome {
+            ChildRetireOutcome::EditorBusy(wait) => {
+                assert_eq!(wait.cause(), carrick_el1_abi::PortalWaitCause::Editor);
+                assert_eq!(wait.handle().mm().raw(), 5);
+            }
+            other => panic!("expected EditorBusy while editor is held, got {other:?}"),
+        }
+    }
+    assert!(
+        !stock
+            .borrow()
+            .is_quarantined(carrick_el1_abi::ReservationMm::new(5).unwrap()),
+        "stock must stay live on EditorBusy"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "READY pool grants must stay intact on EditorBusy"
+    );
+    // SAFETY: exclusive test read after crossing ended.
+    let mut still_pending = unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .read()
+    };
+    assert_eq!(
+        still_pending.take(binding_a, context_a),
+        None,
+        "wire record must stay pending on EditorBusy"
+    );
+
+    // Release editor and rerun with the exact same pending wire record -> SUCCESS.
+    drop(held_editor);
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &NoVenue,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |mm| stock.borrow().loan_names(mm),
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| ExecPredecessorRelease::Released,
+            |_, _, excluded| {
+                let _ = pool.release_mm(excluded);
+            },
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0])
+        );
+    }
+    assert!(
+        stock
+            .borrow()
+            .is_quarantined(carrick_el1_abi::ReservationMm::new(5).unwrap()),
+        "child A must be quarantined after successful op 5"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        0,
+        "child A's READY pool grants must be released after successful op 5"
+    );
+    // SAFETY: exclusive test read after crossing ended.
+    let mut accepted = unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .read()
+    };
+    assert_eq!(accepted.take(binding_a, context_a), Some(Ok(())));
+}
+
+/// P0-5b + P0-5c witness: `serve_child_retire` propagates the real `loan_pending`
+/// boolean into owed-return settlement (suppressing retired-leaf clearing while
+/// a vfork loan is pending, and clearing once false), and keeps `CowGrantPool`
+/// READY grants and stock intact whenever `settle_predecessor` returns
+/// `NotNow` or `Refused`.
+#[test]
+fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_predecessor_clears() {
+    let carrier = core::num::NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let root_gpa: u64 = 0x9_0000;
+    let l1_gpa: u64 = 0x9_1000;
+    let l2_gpa: u64 = 0x9_2000;
+    let l3_gpa: u64 = 0x9_3000;
+    let asid_a = admit_live_child_in_stock_with_incarnation(
+        &mut stock,
+        carrier,
+        90,
+        5,
+        root_gpa,
+        core::num::NonZeroU64::MIN,
+    );
+    let ttbr_a = (u64::from(asid_a.asid().raw()) << 48) | root_gpa;
+
+    let mut venue = MapVenue::new(&[root_gpa, l1_gpa, l2_gpa, l3_gpa]);
+    // Wire a 4-level stage-1 tree mapping VA 0x1000_0000 to an untagged retired
+    // leaf (`SW_RETIRED` set, VALID clear, `SW_EL1_PRIVATE` clear).
+    let va: u64 = 0x1000_0000;
+    let i0 = ((va >> 39) & 511) * 8;
+    let i1 = ((va >> 30) & 511) * 8;
+    let i2 = ((va >> 21) & 511) * 8;
+    let i3 = ((va >> 12) & 511) * 8;
+    venue.write_u64(root_gpa + i0, l1_gpa | 3);
+    venue.write_u64(l1_gpa + i1, l2_gpa | 3);
+    venue.write_u64(l2_gpa + i2, l3_gpa | 3);
+    let leaf = 0x40_0000u64 | (1u64 << 56) | (1u64 << 55);
+    venue.write_u64(l3_gpa + i3, leaf);
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let (ptr, binding_a, context_a) =
+        make_pending_retirement_lane_with_notifications(&mut storage, 5, ttbr_a, 41, false);
+    let (address, offset) = stack_record(CPU);
+    let record_a = carrick_el1_abi::NativeChildRetire::new(binding_a, context_a).unwrap();
+    // SAFETY: aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .write(record_a);
+    }
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let mm5 = carrick_el1_abi::ReservationMm::new(5).unwrap();
+    let space_index = zone.spaces.find(5).unwrap();
+    record_one_owed_return(region, zone, space_index, mm5, va);
+
+    let pool = carrick_el1_abi::CowGrantPool::new();
+    publish_one_ready_grant(&pool, 5, 0x20_0000);
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+
+    let stock = core::cell::RefCell::new(stock);
+    // Case 1: loan_pending == true AND predecessor NotNow -> leaf NOT cleared,
+    // pool NOT released, record stays pending, outcome is PredecessorBusy.
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &venue,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |_| true,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| ExecPredecessorRelease::NotNow(ExecPredecessorWait::SlotStillOccupied),
+            |_, _, excluded| {
+                let _ = pool.release_mm(excluded);
+            },
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::PredecessorBusy(ExecPredecessorWait::SlotStillOccupied)
+        );
+    }
+    assert_eq!(
+        venue.read_u64(l3_gpa + i3),
+        leaf,
+        "loan_pending == true must suppress clearing the retired L3 leaf"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "NotNow predecessor must not release READY grants"
+    );
+    assert!(!stock.borrow().is_quarantined(mm5));
+
+    // Case 2: loan_pending == false AND predecessor Refused -> leaf IS cleared,
+    // pool STILL NOT released, record refused Stale, stock still live.
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &venue,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |_| false,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| ExecPredecessorRelease::Refused,
+            |_, _, excluded| {
+                let _ = pool.release_mm(excluded);
+            },
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::Served([METADATA_GRANT_ERR_DENIED, 0, 0, 0])
+        );
+    }
+    assert_eq!(
+        venue.read_u64(l3_gpa + i3),
+        0,
+        "loan_pending == false must clear the owed retired L3 leaf"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "Refused predecessor must not release READY grants"
+    );
+    assert!(!stock.borrow().is_quarantined(mm5));
+    // SAFETY: exclusive test read after crossing ended.
+    let mut refused = unsafe {
+        ptr.add(offset)
+            .cast::<carrick_el1_abi::NativeChildRetire>()
+            .read()
+    };
+    assert_eq!(
+        refused.take(binding_a, context_a),
+        Some(Err(carrick_el1_abi::ChildRetireRefusal::Stale))
+    );
+}
+
+struct StubPrepared {
+    root: carrick_guest_arch::RootGpa,
+    asid: carrick_hal::asid::AsidGeneration,
+}
+impl ArmPreparedExecSuccessor<()> for StubPrepared {
+    fn root(&self) -> carrick_guest_arch::RootGpa {
+        self.root
+    }
+    fn entry(&self) -> u64 {
+        0x40_0000
+    }
+    fn stack_pointer(&self) -> u64 {
+        0x7f_f000
+    }
+    fn consume(self) -> ((), carrick_hal::asid::AsidGeneration) {
+        ((), self.asid)
+    }
+}
+
+/// P0-6 witness:
+/// (A) A competing binder winning the SAME `(ttbr0, ttbr1)` between
+///     `validate_stock` and `try_bind_initial_root` makes `serve_exec_adopt`
+///     return `DENIED` while preserving the winner's `(ttbr0, ttbr1)`.
+/// (B) A real `ForkStock::replace_execution_for_exec_with_tag` refusal after
+///     winning `try_bind_initial_root` unbinds ONLY its own `InitialRootBinding`
+///     and leaves stock and ASID ownership intact.
+#[test]
+fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_refusal_unbinds_own_binding()
+ {
+    let carrier = core::num::NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let pred_asid = admit_live_child_in_stock(&mut stock, carrier, 90, 5, 0x9_0000);
+    let pred_ttbr = (u64::from(pred_asid.asid().raw()) << 48) | 0x9_0000;
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = storage.as_mut_ptr();
+    // SAFETY: aligned zeroed TestEl1Region owned by this test.
+    unsafe { crate::stopped_abi::test_lane::stopped_lane(ptr, CPU, 5, pred_ttbr) };
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let execution = crate::stopped_abi::stopped_execution(region, cpu, pred_ttbr).unwrap();
+    let (req_va, req_off) = stack_record(CPU);
+
+    let make_manifest = |succ_mm: u64,
+                         succ_root: u64,
+                         succ_asid: carrick_hal::asid::AsidGeneration,
+                         receipt_raw: u64| {
+        let receipt = carrick_core_abi::service::ExecAdoptionReceipt::checked(
+            core::num::NonZeroU64::new(receipt_raw).unwrap(),
+        )
+        .unwrap();
+        // SAFETY: test owns this closed MM handle.
+        let birth_mm = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                carrier,
+                carrick_el1_abi::ReservationMm::new(5).unwrap(),
+                core::num::NonZeroU64::MIN,
+            )
+        };
+        let identity = carrick_core_abi::service::ServiceIdentity {
+            birth: carrick_core_abi::service::ServiceBirth {
+                origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+                process: carrick_sched_core::process::TaskKey {
+                    id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                        core::num::NonZeroI32::new(execution.binding.task.raw() as i32).unwrap(),
+                    ),
+                    serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                        execution.binding.thread_generation.raw(),
+                    )
+                    .unwrap(),
+                },
+                thread: execution.binding.thread_generation,
+                record: carrick_sched_core::RecordRef {
+                    id: carrick_sched_core::RecordId::PLACEHOLDER,
+                    incarnation: 1,
+                },
+                mm: birth_mm,
+            },
+            execution: execution.binding.generation,
+            sequence: core::num::NonZeroU64::MIN,
+        };
+        let root_gpa =
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(succ_root))
+                .unwrap();
+        let manifest = carrick_core_abi::service::ExecSuccessorManifest::propose(
+            identity,
+            carrick_el1_abi::ReservationMm::new(succ_mm).unwrap(),
+            core::num::NonZeroU64::new(55).unwrap(),
+        )
+        .seal(
+            identity,
+            receipt,
+            carrick_core_abi::service::ExecSuccessorBacking {
+                root: root_gpa,
+                asid: succ_asid.asid(),
+                asid_generation: core::num::NonZeroU64::new(succ_asid.generation()).unwrap(),
+            },
+            carrick_core_abi::service::ExecSuccessorEntry {
+                entry: carrick_guest_arch::UserVa::new(0x40_0000),
+                stack_pointer: carrick_guest_arch::UserVa::new(0x7f_f000),
+            },
+        )
+        .unwrap();
+        let view = manifest.open(identity, receipt).unwrap();
+        (receipt, manifest, view, root_gpa)
+    };
+
+    // Part A: Competing binder wins the SAME `(expected_ttbr, expected_ttbr)`
+    // between `validate_stock` and `try_bind_initial_root`.
+    let succ_a_asid = stock.tags().allocate().unwrap();
+    let succ_a_root = 0xa_0000u64;
+    let succ_a_ttbr = (u64::from(succ_a_asid.asid().raw()) << 48) | succ_a_root;
+    let succ_a_index = zone.spaces.publish_closed(6, 0, 0).unwrap();
+    assert!(zone.spaces.mark_initial_bindable(succ_a_index));
+    let (receipt_a, manifest_a, view_a, _) = make_manifest(6, succ_a_root, succ_a_asid, 101);
+    let req_a = carrick_el1_abi::NativeExecAdoption::new(
+        receipt_a,
+        carrick_guest_arch::KernelVa::new(0xdead_0000),
+        carrick_el1_abi::ExecPredecessorCustody::Replace,
+    )
+    .unwrap();
+    // SAFETY: aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(req_off)
+            .cast::<carrick_el1_abi::NativeExecAdoption>()
+            .write(req_a);
+    }
+    let mut took_a = false;
+    let reply_a = {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        serve_exec_adopt(
+            &mut crossing,
+            req_va,
+            u64::from(CPU),
+            pred_ttbr,
+            carrier,
+            |_| {
+                // SAFETY: `manifest_a` lives across this synchronous call.
+                unsafe { RetainedRingRead::new(core::ptr::NonNull::from(&manifest_a), Some(())) }
+            },
+            |_, _, _| Some(view_a),
+            |exec, handle, custody| {
+                stock.validate_exec_replacement(exec, handle, custody)?;
+                // Racing winner binds the exact same `(succ_a_ttbr, succ_a_ttbr)` now.
+                let winner = zone
+                    .spaces
+                    .try_bind_initial_root(succ_a_index, 6, succ_a_ttbr, succ_a_ttbr)
+                    .expect("competing winner acquires bind");
+                winner.commit();
+                Ok(())
+            },
+            |_, _, _| {
+                took_a = true;
+                None::<(StubPrepared, _)>
+            },
+            |_| {},
+            |_, _, _, _, _, _| unreachable!(),
+            |_| unreachable!(),
+            |_| unreachable!(),
+            drop,
+            |_, _| unreachable!(),
+        )
+        .unwrap()
+    };
+    assert_eq!(reply_a, [METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+    assert!(!took_a, "losing bind must not take preparation");
+    let preserved = zone
+        .spaces
+        .closed_grant(succ_a_index, 6)
+        .expect("winner's same-root bind must survive loser refusal");
+    assert_eq!(
+        (preserved.ttbr0, preserved.ttbr1),
+        (succ_a_ttbr, succ_a_ttbr)
+    );
+
+    // Part B: Real `ForkStock::replace_execution_for_exec_with_tag` refusal
+    // after winning `try_bind_initial_root` unbinds our own `InitialRootBinding`.
+    let succ_b_asid = stock.tags().allocate().unwrap();
+    let succ_b_root = 0xb_0000u64;
+    let succ_b_index = zone.spaces.publish_closed(7, 0, 0).unwrap();
+    assert!(zone.spaces.mark_initial_bindable(succ_b_index));
+    let (receipt_b, manifest_b, view_b, succ_b_root_gpa) =
+        make_manifest(7, succ_b_root, succ_b_asid, 102);
+    let req_b = carrick_el1_abi::NativeExecAdoption::new(
+        receipt_b,
+        carrick_guest_arch::KernelVa::new(0xdead_0000),
+        carrick_el1_abi::ExecPredecessorCustody::Replace,
+    )
+    .unwrap();
+    // SAFETY: aligned stack slot owned by this test.
+    unsafe {
+        ptr.add(req_off)
+            .cast::<carrick_el1_abi::NativeExecAdoption>()
+            .write(req_b);
+    }
+    let mut aborted_b = false;
+    let mut released_asid_b = None;
+    let stock_cell = core::cell::RefCell::new(stock);
+    let reply_b = {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
+        serve_exec_adopt(
+            &mut crossing,
+            req_va,
+            u64::from(CPU),
+            pred_ttbr,
+            carrier,
+            |_| {
+                // SAFETY: `manifest_b` lives across this synchronous call.
+                unsafe { RetainedRingRead::new(core::ptr::NonNull::from(&manifest_b), Some(())) }
+            },
+            |_, _, _| Some(view_b),
+            |exec, handle, custody| {
+                stock_cell
+                    .borrow()
+                    .validate_exec_replacement(exec, handle, custody)
+            },
+            |_, _, _| {
+                // Quarantine predecessor right before commit so the REAL
+                // `ForkStock::replace_execution_for_exec_with_tag` refuses it.
+                let mut retire =
+                    carrick_el1_abi::NativeChildRetire::new(execution.binding, execution.context)
+                        .unwrap();
+                stock_cell
+                    .borrow_mut()
+                    .retire_child(execution, &mut retire)
+                    .unwrap();
+                Some((
+                    StubPrepared {
+                        root: succ_b_root_gpa,
+                        asid: succ_b_asid,
+                    },
+                    view_b,
+                ))
+            },
+            |_| aborted_b = true,
+            |exec, handle, root, asid, physical, custody| {
+                stock_cell
+                    .borrow_mut()
+                    .replace_execution_for_exec_with_tag(
+                        exec, handle, root, asid, physical, custody,
+                    )
+                    .map_err(|(_err, physical)| Box::new(physical))
+            },
+            |_| unreachable!(),
+            |_| unreachable!(),
+            drop,
+            |_, asid| released_asid_b = Some(asid),
+        )
+        .unwrap()
+    };
+    assert_eq!(reply_b, [METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+    assert!(aborted_b, "late stock refusal must abort adopted receipt");
+    assert_eq!(released_asid_b, Some(succ_b_asid));
+    assert!(
+        zone.spaces.closed_grant(succ_b_index, 7).is_none(),
+        "our own InitialRootBinding must be unbound on late stock refusal"
+    );
+    assert!(
+        stock_cell
+            .borrow()
+            .child_root(carrick_el1_abi::ReservationMm::new(7).unwrap())
+            .is_none(),
+        "stock must not admit refused successor"
+    );
+}
+
+/// P0-7 witness: `serve_exec_settle` + real `ExecPreparations` + real
+/// `ForkStock::settle_exec_predecessor` + real `settle_arm_exec_predecessor`
+/// preserves the settling entry, census (`settled == 0`), and predecessor
+/// receipt across `SpaceStillPublished`, `SlotStillOccupied`, and real
+/// `ReleaseNotNow(ReleaseWait::OwedReturns)`, then settles exactly once when
+/// the blocking state clears.
+#[test]
+fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
+    let carrier = core::num::NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let pred_mm = carrick_el1_abi::ReservationMm::new(5).unwrap();
+    let succ_mm = carrick_el1_abi::ReservationMm::new(6).unwrap();
+    let pred_asid = admit_live_child_in_stock(&mut stock, carrier, 90, 5, 0x9_0000);
+    let pred_ttbr = (u64::from(pred_asid.asid().raw()) << 48) | 0x9_0000;
+
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = storage.as_mut_ptr();
+    // SAFETY: aligned zeroed TestEl1Region owned by this test.
+    unsafe { crate::stopped_abi::test_lane::stopped_lane(ptr, CPU, 5, pred_ttbr) };
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let pred_exec = crate::stopped_abi::stopped_execution(region, cpu, pred_ttbr).unwrap();
+
+    // Replace predecessor 5 with successor 6 in ForkStock to get a real receipt.
+    let succ_asid = stock.tags().allocate().unwrap();
+    let succ_root_gpa = 0xa_0000u64;
+    let succ_ttbr = (u64::from(succ_asid.asid().raw()) << 48) | succ_root_gpa;
+    // SAFETY: test owns successor handle.
+    let succ_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            succ_mm,
+            core::num::NonZeroU64::new(7).unwrap(),
+        )
+    };
+    let commit = stock
+        .replace_execution_for_exec_with_tag(
+            pred_exec,
+            succ_handle,
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                succ_root_gpa,
+            ))
+            .unwrap(),
+            succ_asid,
+            (),
+            carrick_el1_abi::ExecPredecessorCustody::Replace,
+        )
+        .unwrap();
+    let mut held_receipt = match commit {
+        carrick_hal::fork_stock::ExecCommit::Replaced(receipt) => Some(receipt),
+        _ => panic!("expected Replaced exec commit"),
+    };
+
+    // Prepare real ExecPreparations in `settling` state for (5 -> 6).
+    // SAFETY: test owns predecessor handle.
+    let pred_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            pred_mm,
+            core::num::NonZeroU64::MIN,
+        )
+    };
+    let identity = carrick_core_abi::service::ServiceIdentity {
+        birth: carrick_core_abi::service::ServiceBirth {
+            origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+            process: carrick_sched_core::process::TaskKey {
+                id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                    core::num::NonZeroI32::new(pred_exec.binding.task.raw() as i32).unwrap(),
+                ),
+                serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                    pred_exec.binding.thread_generation.raw(),
+                )
+                .unwrap(),
+            },
+            thread: pred_exec.binding.thread_generation,
+            record: carrick_sched_core::RecordRef {
+                id: carrick_sched_core::RecordId::PLACEHOLDER,
+                incarnation: 1,
+            },
+            mm: pred_handle,
+        },
+        execution: pred_exec.binding.generation,
+        sequence: core::num::NonZeroU64::MIN,
+    };
+    let mut owner = carrick_hal::exec_owner::ExecPreparations::<()>::default();
+    let claim = owner
+        .claim(identity, succ_mm, core::num::NonZeroU64::new(7).unwrap())
+        .unwrap();
+    owner.stage(claim.receipt(), ()).unwrap();
+    owner.seal(claim.receipt()).unwrap();
+    let _ = owner.adopt(claim.receipt(), pred_mm).unwrap();
+    assert_eq!(owner.settling(), 1);
+    assert_eq!(owner.census().settled, 0);
+
+    // Switch CPU 3 onto successor 6 while keeping predecessor 5 published.
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let pred_space = zone.spaces.find(5).unwrap();
+    let succ_space = zone.spaces.publish_closed(6, succ_ttbr, succ_ttbr).unwrap();
+    zone.spaces.open(succ_space);
+    let slot = carrick_guest_arch::SlotId::new(CPU as u8);
+    zone.release_space(slot);
+    zone.drive(slot, 6, &carrick_sched_core::OwedPasses::new());
+    zone.publish_slot(slot, 6, Some(3), 1, &carrick_sched_core::OwedPasses::new());
+    zone.enter_guest(slot);
+    zone.install_space(slot, 6).unwrap();
+    let task_offset = carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+        + (CPU as usize) * core::mem::size_of::<carrick_el1_abi::CurrentTask>();
+    // SAFETY: slot 3 CurrentTask in test region.
+    let task = unsafe { &*ptr.add(task_offset).cast::<carrick_el1_abi::CurrentTask>() };
+    task.mm.key.store(6, core::sync::atomic::Ordering::Release);
+
+    // Also keep slot 1 occupying predecessor 5 for Step 2, and hold a REAL
+    // transfer pin in `region`'s `FrameGrantResidencyTable` on MM 5 for Step 3
+    // (`ReleaseNotNow(ReleaseWait::NextDrain)`).
+    let peer_slot = carrick_guest_arch::SlotId::new(1);
+    zone.install_space(peer_slot, 5).unwrap();
+    let residency_holder = resolve_custody_residency(region, &NoopResolver).unwrap();
+    let residency = residency_holder.view().unwrap();
+    let row = carrick_core_abi::FrameGrantResidencyIdentity {
+        mm_key: 5,
+        semantic_base: 0x1000_0000,
+        physical_ipa: 0x40_0000,
+        len: 4096,
+        mapping_id: 1,
+        frame_id: 1,
+        owner_generation: 1,
+        inventory_revision: 1,
+    };
+    assert!(residency.publish(row).is_some());
+    let page = residency.lookup(5, 0x1000_0000).unwrap();
+    let transfer_pin = residency
+        .pin_transfer(page)
+        .expect("acquire real transfer pin");
+
+    let effects = carrick_el1_abi::ExecCommitEffects::COMPLETE;
+    let run_op12 =
+        |owner: &mut carrick_hal::exec_owner::ExecPreparations<()>,
+         stock: &mut carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+         held: &mut Option<
+            carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+        >| {
+            let owner = core::cell::RefCell::new(owner);
+            let held_cell = core::cell::RefCell::new(held);
+            serve_exec_settle(
+                region,
+                cpu,
+                5,
+                6,
+                u64::from(CPU),
+                effects.bits(),
+                succ_ttbr,
+                |p, s| {
+                    held_cell
+                        .borrow()
+                        .filter(|r| r.predecessor() == p && r.successor() == s)
+                },
+                |p, s, e| arm_validate_exec_settlement(&mut owner.borrow_mut(), p, s, e),
+                |p, s, e| arm_route_exec_settlement(&mut owner.borrow_mut(), p, s, e),
+                |zone, receipt| {
+                    let mut ledger = carrick_hal::fork_stock::NoTableLedger;
+                    let mut sink = carrick_hal::fork_stock::DropReleases::new(carrier);
+                    // SAFETY: test stock holds no real table pages to clear.
+                    let res = unsafe {
+                        settle_arm_exec_predecessor(
+                            stock,
+                            &mut ledger,
+                            &NoVenue,
+                            &mut sink,
+                            &NoopResolver,
+                            &NoopInventory,
+                            region,
+                            zone,
+                            receipt,
+                        )
+                    }
+                    .unwrap();
+                    if res == ExecPredecessorRelease::Released {
+                        **held_cell.borrow_mut() = None;
+                    }
+                    res
+                },
+                |_, _, _, _, _, _| Ok(false),
+            )
+            .unwrap()
+        };
+
+    // 1. Predecessor 5 still published -> SpaceStillPublished; settling intact.
+    assert_eq!(
+        run_op12(&mut owner, &mut stock, &mut held_receipt),
+        ExecSettleOutcome::NotNow(ExecPredecessorWait::SpaceStillPublished)
+    );
+    assert_eq!(owner.settling(), 1);
+    assert_eq!(owner.census().settled, 0);
+    assert!(held_receipt.is_some());
+
+    // 2. Unpublish 5, keep peer slot 1 occupying 5 -> SlotStillOccupied.
+    zone.spaces.close(pred_space);
+    zone.spaces.free(pred_space);
+    assert_eq!(
+        run_op12(&mut owner, &mut stock, &mut held_receipt),
+        ExecSettleOutcome::NotNow(ExecPredecessorWait::SlotStillOccupied)
+    );
+    assert_eq!(owner.settling(), 1);
+    assert_eq!(owner.census().settled, 0);
+    assert!(held_receipt.is_some());
+
+    // 3. Release peer slot 1 while a REAL transfer pin blocks `release_mm_memory`
+    //    -> real `ForkStock::settle_exec_predecessor` returns `ReleaseNotNow(NextDrain)`.
+    zone.release_space(peer_slot);
+    assert_eq!(
+        run_op12(&mut owner, &mut stock, &mut held_receipt),
+        ExecSettleOutcome::NotNow(ExecPredecessorWait::Release(
+            carrick_core_abi::mm::ReleaseWait::NextDrain
+        ))
+    );
+    assert_eq!(owner.settling(), 1);
+    assert_eq!(owner.census().settled, 0);
+    assert!(held_receipt.is_some());
+
+    // 4. Release the real transfer pin, retry op 12 -> Settled exactly once!
+    drop(transfer_pin);
+    assert_eq!(
+        run_op12(&mut owner, &mut stock, &mut held_receipt),
+        ExecSettleOutcome::Settled
+    );
+    assert_eq!(owner.settling(), 0);
+    assert_eq!(owner.census().settled, 1);
+    assert!(held_receipt.is_none());
+
+    // 5. Duplicate retry is refused and census stays 1.
+    assert_eq!(
+        run_op12(&mut owner, &mut stock, &mut held_receipt),
+        ExecSettleOutcome::Denied
+    );
+    assert_eq!(owner.census().settled, 1);
+}
