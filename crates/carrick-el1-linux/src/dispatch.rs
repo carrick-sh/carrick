@@ -1732,20 +1732,32 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
     if origin == carrick_core_abi::service::ServiceOrigin::Initial {
         let at_empty = carrick_personality_linux::native_host_file::LINUX_AT_EMPTY_PATH as u64;
         // The ARM root's filesystem and host-opened descriptor table live in
-        // the host FileTable/FsView (no native child RootFs). Path calls and
-        // non-stdio descriptor calls keep their host route so one authority
-        // owns the root's fd namespace and regular/synthetic/socket files,
+        // the host FileTable/FsView (no native child RootFs). Every path/cwd
+        // operation (including symlinkat/mkdirat/unlinkat/renameat/linkat/...)
+        // and every non-stdio descriptor operation keeps its host route so one
+        // authority owns the root's fd namespace and writable host filesystem,
         // while implicit stdio (0..=2), file mmap and readiness sets keep
-        // their staged venues.
+        // their staged venues. Exhaustive match: new HostFileCall variants
+        // must be classified explicitly.
         let keeps_host_route = call.child_venue_only()
             || match call {
                 HostFileCall::Openat { .. }
+                | HostFileCall::Mkdirat { .. }
+                | HostFileCall::Unlinkat { .. }
+                | HostFileCall::Symlinkat { .. }
+                | HostFileCall::Linkat { .. }
+                | HostFileCall::Utimensat { .. }
+                | HostFileCall::Renameat { .. }
+                | HostFileCall::Truncate { .. }
+                | HostFileCall::Ftruncate { .. }
+                | HostFileCall::Fchmodat { .. }
+                | HostFileCall::Fchownat { .. }
                 | HostFileCall::Chdir { .. }
+                | HostFileCall::Fchdir { .. }
                 | HostFileCall::Readlinkat { .. }
                 | HostFileCall::Statfs { .. }
                 | HostFileCall::Xattr { .. }
-                | HostFileCall::Fchmod { .. }
-                | HostFileCall::Fchown { .. } => true,
+                | HostFileCall::Socket(_) => true,
                 HostFileCall::Faccessat { flags, .. } => flags & at_empty == 0,
                 HostFileCall::Newfstatat { dirfd, flags, .. }
                 | HostFileCall::Statx { dirfd, flags, .. } => {
@@ -1766,8 +1778,15 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
                 | HostFileCall::Fsync { fd }
                 | HostFileCall::Syncfs { fd }
                 | HostFileCall::SyncFileRange { fd, .. }
-                | HostFileCall::Fallocate { fd, .. } => !matches!(fd, 0..=2),
-                _ => false,
+                | HostFileCall::Fallocate { fd, .. }
+                | HostFileCall::Fchmod { fd, .. }
+                | HostFileCall::Fchown { fd, .. } => !matches!(fd, 0..=2),
+                HostFileCall::MapPrivate(_)
+                | HostFileCall::MapShared(_)
+                | HostFileCall::MapSharedAnonymous(_)
+                | HostFileCall::Ppoll { .. }
+                | HostFileCall::Poll { .. }
+                | HostFileCall::Select { .. } => false,
             };
         if keeps_host_route {
             return None;
