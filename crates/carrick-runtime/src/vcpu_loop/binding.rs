@@ -15724,10 +15724,18 @@ mod tests {
             End, IpcBacking, IpcError, IpcHandback, IpcMmKey, IpcOpKind, IpcOpToken, IpcOperation,
             IpcUserVa, WriteProgress,
         };
-        use carrick_el1_linux::mm_portal::test_support::{ROOT, Region, admit_notified};
+        use carrick_el1_abi::{Aarch64ParkedContext, EL1_MM_PORTAL_OFFSET, MmPortalSlots};
         use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
         use carrick_kernel::kernel::continuation::ipc as host_ipc;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct NoWait;
+
+        impl carrick_sched_core::LockWait<Aarch64ParkedContext> for NoWait {
+            fn wait(&self, _attempt: u32) -> bool {
+                false
+            }
+        }
 
         #[derive(Clone, Copy)]
         enum CancelCustodyCase {
@@ -15752,9 +15760,15 @@ mod tests {
             ),
         ] {
             let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-            let region = Box::leak(Box::new(Region::new()));
-            let zone = region.zone();
-            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+            let region = Box::leak(Box::new(carrick_test_support::TestEl1Region::zeroed()));
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            // SAFETY: `region` is a complete zeroed TestEl1Region published for this scope.
+            let slots = unsafe {
+                &*((region.as_ptr() as usize + EL1_MM_PORTAL_OFFSET as usize)
+                    as *const MmPortalSlots)
+            };
+            assert!(slots.bind_carrier(NonZeroU64::MIN));
 
             crate::host_globals_tests::with_test_zone(zone, || {
                 let dispatcher = SyscallDispatcher::new();
@@ -15763,7 +15777,17 @@ mod tests {
                 root.thread()
                     .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
                 let mm_raw = root.shared().mm().id().raw();
-                admit_notified(region, mm_raw, ROOT, 1, 0);
+                let space_index = zone
+                    .spaces
+                    .publish_closed(mm_raw, 0x8000_0000, 0x8000_0000)
+                    .unwrap();
+                zone.spaces.open(space_index);
+                let incarnation = NonZeroU64::MIN;
+                let entry = zone.space_entry(NonZeroU64::new(mm_raw).unwrap()).unwrap();
+                entry
+                    .admit_notifications(incarnation, &NoWait, &|_| {})
+                    .unwrap();
+                assert!(zone.spaces.bind_selection(mm_raw));
                 let mut native_owner = tests::native_owner_fixture(&root, zone);
                 let sibling = root
                     .kernel()
