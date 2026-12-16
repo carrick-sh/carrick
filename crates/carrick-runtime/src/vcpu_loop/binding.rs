@@ -5075,40 +5075,15 @@ where
                         engine,
                         control.execution_lease_mut().map_err(RuntimeError::Trap)?,
                     )?;
-                    if vfork_child_pid.is_some()
-                        && matches!(&resumed, Some(DispatchOutcome::Returned { .. }))
-                    {
-                        let parent_context =
-                            self.state.service_kernel_context.as_ref().ok_or_else(|| {
-                                RuntimeError::Configuration(
-                                    "vfork parent identity restore lost Kernel context".to_owned(),
-                                )
-                            })?;
-                        carrick_kernel::kernel::identity_page::stamp_identity_page(
-                            engine,
-                            &self.kernel.dispatcher,
-                            parent_context,
-                        )
-                        .map_err(|error| {
-                            RuntimeError::Trap(TrapError::Hypervisor(format!(
-                                "restore vfork parent identity page: {error}"
-                            )))
-                        })?;
-                    }
                     let outcome = match (vfork_child_pid, resumed) {
-                        (Some(child_pid), Some(DispatchOutcome::Returned { .. })) => {
-                            DispatchOutcome::Returned {
-                                value: i64::from(child_pid),
-                            }
-                        }
-                        (Some(_), Some(DispatchOutcome::ThreadExit { code })) => {
-                            DispatchOutcome::ThreadExit { code }
-                        }
-                        (Some(_), _) => {
-                            return Err(RuntimeError::Configuration(
-                                "vfork parent resumed without release completion".to_owned(),
-                            )
-                            .into());
+                        (Some(child_pid), resumed) => {
+                            executor::carrier::forward::settle_vfork_release(
+                                resumed,
+                                child_pid,
+                                &self.kernel.dispatcher,
+                                self.state.service_kernel_context.as_ref(),
+                                engine,
+                            )?
                         }
                         (None, Some(outcome)) => outcome,
                         (None, None) => self.state.redispatch_threaded_syscall(
