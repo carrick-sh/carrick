@@ -1736,6 +1736,146 @@ const SERVING_LIFECYCLE_SLOT: u32 = 32;
 /// The ring's native stock owner admitted this page's entries (#4114); the
 /// host ledger never stocks them after that.
 const SERVING_RING_STOCK: u32 = 64;
+/// The host ledger stocked at least one entry on this page; ring stock
+/// admission refuses to take ownership away from the host ledger.
+const SERVING_HOST_STOCK: u32 = 128;
+/// Ring stock admission is in flight (transient until committed or rolled back
+/// when [`RingStockClaim`] drops). Host replenishment refuses while set, and a
+/// rolled-back claim clears this bit leaving `serving` byte-identical.
+const SERVING_RING_STOCK_CLAIMING: u32 = 256;
+const SERVING_STOCK_OWNER_MASK: u32 =
+    SERVING_RING_STOCK | SERVING_HOST_STOCK | SERVING_RING_STOCK_CLAIMING;
+
+/// Non-forgeable authority proving the caller is installing the ring's
+/// exclusive native thread-stock owner for a [`ThreadLifecyclePage`] (#4114).
+///
+/// Safe external code cannot mint this token:
+/// ```compile_fail,E0133
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwnerProof;
+/// let _proof = RingStockOwnerProof::new_for_installed_owner();
+/// ```
+/// Nor can it construct the token via a struct literal:
+/// ```compile_fail,E0451
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwnerProof;
+/// let _proof = RingStockOwnerProof { _sealed: () };
+/// ```
+/// Nor can it duplicate or clone a token:
+/// ```compile_fail,E0382
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwnerProof;
+/// fn duplicate(proof: RingStockOwnerProof) {
+///     let first = proof;
+///     let second = proof;
+///     drop((first, second));
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwnerProof;
+/// fn clone_proof(proof: RingStockOwnerProof) {
+///     let _second = proof.clone();
+/// }
+/// ```
+#[derive(::core::fmt::Debug)]
+pub struct RingStockOwnerProof {
+    _sealed: (),
+}
+
+impl RingStockOwnerProof {
+    /// Mint proof that the caller is installing the ring's exclusive native
+    /// thread-stock owner (`NativeThreadStock`).
+    ///
+    /// # Safety
+    /// Only the ring's native thread-stock admission path (or a test
+    /// explicitly modelling an installed ring stock owner) may call this, and
+    /// it must call [`RingStockClaim::commit`] if and only if that owner is
+    /// installed on the page's process, dropping the claim uncommitted on
+    /// every failure path.
+    pub unsafe fn new_for_installed_owner() -> Self {
+        Self { _sealed: () }
+    }
+}
+
+/// Refusal returned by [`ThreadLifecyclePage::begin_ring_stock_admission`].
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::PartialEq,
+    ::core::cmp::Eq,
+)]
+pub enum RingStockClaimError {
+    /// Host `ThreadLedger` already owns stocking on this page.
+    HostStocked,
+    /// A ring stock owner already owns this page.
+    AlreadyRingStocked,
+    /// Another ring stock admission is currently in flight on this page.
+    Busy,
+}
+
+/// Exclusive in-flight claim for handing a [`ThreadLifecyclePage`]'s stock
+/// ownership over to the ring's native stock owner (#4114).
+///
+/// While live, `SERVING_RING_STOCK_CLAIMING` is set so host replenishment
+/// refuses to stock the page and a concurrent ring admission gets
+/// [`RingStockClaimError::Busy`], while [`ThreadLifecyclePage::ring_stocked`]
+/// remains `false`. Calling [`Self::commit`] atomically transitions
+/// `Claiming -> RingStocked` once installation is infallible; dropping an
+/// uncommitted claim atomically clears `SERVING_RING_STOCK_CLAIMING`, leaving
+/// the page byte-identical.
+///
+/// Claims are single-use and cannot be duplicated or cloned:
+/// ```compile_fail,E0382
+/// use carrick_el1_abi::thread_lifecycle::RingStockClaim;
+/// fn duplicate(claim: RingStockClaim<'_>) {
+///     let first = claim;
+///     let second = claim;
+///     drop((first, second));
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use carrick_el1_abi::thread_lifecycle::RingStockClaim;
+/// fn clone_claim(claim: RingStockClaim<'_>) {
+///     let _second = claim.clone();
+/// }
+/// ```
+#[must_use = "commit a RingStockClaim once NativeThreadStock is installed, or drop it to roll back"]
+#[derive(::core::fmt::Debug)]
+pub struct RingStockClaim<'a> {
+    page: &'a ThreadLifecyclePage,
+    committed: bool,
+}
+
+impl RingStockClaim<'_> {
+    /// Atomically publish ring-stock ownership (`Claiming -> RingStocked`)
+    /// after every fallible admission and registration step has succeeded.
+    pub fn commit(mut self) {
+        let updated = self
+            .page
+            .serving
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                ((bits & SERVING_STOCK_OWNER_MASK) == SERVING_RING_STOCK_CLAIMING)
+                    .then_some((bits & !SERVING_RING_STOCK_CLAIMING) | SERVING_RING_STOCK)
+            });
+        debug_assert!(
+            updated.is_ok(),
+            "RingStockClaim lost exclusive SERVING_RING_STOCK_CLAIMING state before commit"
+        );
+        self.committed = true;
+    }
+}
+
+impl Drop for RingStockClaim<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self
+                .page
+                .serving
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                    ((bits & SERVING_STOCK_OWNER_MASK) == SERVING_RING_STOCK_CLAIMING)
+                        .then_some(bits & !SERVING_RING_STOCK_CLAIMING)
+                });
+        }
+    }
+}
 
 /// Whether the carrier that runs a process can execute a second thread of it.
 ///
@@ -2350,16 +2490,70 @@ impl ThreadLifecyclePage {
         Some(&slot.controls)
     }
 
-    /// Record that the ring's native stock owner admitted this page's
-    /// entries (#4114). From then on the host ledger never stocks the page:
-    /// one stock owner, one growth path.
-    pub fn admit_ring_stock(&self) {
-        self.serving.fetch_or(SERVING_RING_STOCK, Ordering::AcqRel);
+    /// Begin an atomic owner handoff of this page's pool entries to the ring's
+    /// native stock owner (#4114).
+    ///
+    /// Transitions `serving`'s stock-owner bits atomically from `Unclaimed` to
+    /// `RingClaiming`. While the returned [`RingStockClaim`] is held, host
+    /// stocking refuses without mutating the page and [`Self::ring_stocked`]
+    /// stays `false`. Call [`RingStockClaim::commit`] only after every
+    /// fallible installation step has succeeded; dropping the claim rolls
+    /// `serving` back to `Unclaimed` byte-identically.
+    pub fn begin_ring_stock_admission(
+        &self,
+        _proof: RingStockOwnerProof,
+    ) -> Result<RingStockClaim<'_>, RingStockClaimError> {
+        let result = self
+            .serving
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                ((bits & SERVING_STOCK_OWNER_MASK) == 0)
+                    .then_some(bits | SERVING_RING_STOCK_CLAIMING)
+            });
+        match result {
+            Ok(_) => Ok(RingStockClaim {
+                page: self,
+                committed: false,
+            }),
+            Err(bits) => {
+                if bits & SERVING_HOST_STOCK != 0 {
+                    Err(RingStockClaimError::HostStocked)
+                } else if bits & SERVING_RING_STOCK != 0 {
+                    Err(RingStockClaimError::AlreadyRingStocked)
+                } else {
+                    Err(RingStockClaimError::Busy)
+                }
+            }
+        }
     }
 
-    /// Whether the ring's native stock owner owns this page's entries.
+    /// Whether the ring's native stock owner has committed ownership of this
+    /// page's entries.
     pub fn ring_stocked(&self) -> bool {
         self.serving.load(Ordering::Acquire) & SERVING_RING_STOCK != 0
+    }
+
+    /// Whether the host ledger has claimed stock ownership of this page.
+    pub fn host_stocked(&self) -> bool {
+        self.serving.load(Ordering::Acquire) & SERVING_HOST_STOCK != 0
+    }
+
+    /// Whether the host ledger may stock this page (neither ring-claimed nor
+    /// ring-stocked).
+    pub fn allows_host_stock(&self) -> bool {
+        self.serving.load(Ordering::Acquire) & (SERVING_RING_STOCK | SERVING_RING_STOCK_CLAIMING)
+            == 0
+    }
+
+    fn try_claim_host_stock(&self) -> Result<(), TransitionError> {
+        self.serving
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                if bits & (SERVING_RING_STOCK | SERVING_RING_STOCK_CLAIMING) != 0 {
+                    return None;
+                }
+                Some(bits | SERVING_HOST_STOCK)
+            })
+            .map(|_| ())
+            .map_err(|_| TransitionError::WrongState(EntryState::Reserved))
     }
 
     /// The executors the mapping carrier published; unknown means refusal.
@@ -2530,11 +2724,33 @@ impl ThreadLifecyclePage {
 
     /// Kernel: issue `identity` into a `Vacant`, `Reaped` or `Revoked` entry,
     /// bumping the generation. Returns the reference to the new incarnation.
+    ///
+    /// Synchronizes atomically against ring-stock admission: refuses without
+    /// mutating the page if a ring stock claim is in flight or committed, and
+    /// claims host-stock ownership (`SERVING_HOST_STOCK`) before publishing.
     pub fn stock(
         &self,
         index: usize,
         identity: EntryIdentity,
     ) -> Result<EntryRef, TransitionError> {
+        // Validate every precondition before mutating `serving` so an invalid
+        // call never stamps `SERVING_HOST_STOCK` on an unclaimed page.
+        let _ = self.entry(index)?;
+        let _ = self
+            .control_word(index)
+            .ok_or(TransitionError::NoSuchEntry)?;
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
+        }
+        let (_, state) = self.state(index).ok_or(TransitionError::NoSuchEntry)?;
+        if !matches!(
+            state,
+            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
+        ) {
+            return Err(TransitionError::WrongState(state));
+        }
+        self.try_claim_host_stock()?;
         self.stock_with_control(index, identity, None)
     }
     /// Publish identity and its retained control address as one stock entry.
@@ -4360,5 +4576,101 @@ mod affinity_seed_tests {
         assert_eq!(result.unwrap(), Err(super::AffinitySeedRefused));
         assert_eq!(slot.affinity().words(), &[3]);
         assert!(slot.affinity_authority().unbind(token));
+    }
+
+    #[test]
+    fn ring_stock_handoff_is_atomic_rolls_back_on_drop_and_excludes_host_stock() {
+        use super::{
+            EntryIdentity, EntryState, Lifecycle, LifecycleHatches, LifecycleSlot,
+            RingStockClaimError, RingStockOwnerProof,
+        };
+        let identity = |tid: u32| EntryIdentity {
+            tid,
+            visible_tid: tid,
+            thread_serial: u64::from(tid) + 100,
+            birth: carrick_core_abi::entry::BirthSerial::of_task(
+                carrick_sched_core::process::TaskSerial::from_raw_u64(1).unwrap(),
+            ),
+            uid_credit: 0,
+        };
+
+        // 1. Uncommitted claim excludes concurrent ring/host claims and rolls
+        //    back cleanly on drop, leaving `serving` and entries byte-identical.
+        let slot = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let page = slot.page();
+        assert!(!page.ring_stocked());
+        assert!(!page.host_stocked());
+        assert!(page.allows_host_stock());
+        // SAFETY: test exercises the atomic claim/rollback/commit state machine.
+        let claim = page
+            .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
+            .expect("fresh page admits ring claim");
+        assert!(
+            !page.ring_stocked(),
+            "ring_stocked must stay false until commit"
+        );
+        assert!(
+            !page.allows_host_stock(),
+            "in-flight ring claim must exclude host stocking"
+        );
+        assert_eq!(
+            page.begin_ring_stock_admission(unsafe {
+                RingStockOwnerProof::new_for_installed_owner()
+            })
+            .unwrap_err(),
+            RingStockClaimError::Busy
+        );
+        assert!(
+            page.stock(0, identity(7)).is_err(),
+            "host stock must refuse while ring claim is in flight"
+        );
+        assert_eq!(page.state(0), Some((0, EntryState::Vacant)));
+        assert!(!page.host_stocked());
+        drop(claim);
+        assert!(!page.ring_stocked());
+        assert!(!page.host_stocked());
+        assert!(page.allows_host_stock());
+
+        // 2. Host stock wins cleanly after rollback; subsequent ring claim sees
+        //    HostStocked and leaves page entries and bits untouched.
+        let stocked = page
+            .stock(0, identity(9))
+            .expect("host stock after rollback");
+        assert!(page.host_stocked());
+        assert!(!page.ring_stocked());
+        assert_eq!(
+            page.begin_ring_stock_admission(unsafe {
+                RingStockOwnerProof::new_for_installed_owner()
+            })
+            .unwrap_err(),
+            RingStockClaimError::HostStocked
+        );
+        assert!(page.host_stocked());
+        assert!(!page.ring_stocked());
+        assert_eq!(
+            page.state(stocked.index()),
+            Some((stocked.generation(), EntryState::Reserved))
+        );
+
+        // 3. Committed claim publishes ring_stocked permanently and refuses
+        //    both host stock and a second ring claim.
+        let fresh = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let fresh_page = fresh.page();
+        let claim = fresh_page
+            .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
+            .expect("fresh page admits ring claim");
+        claim.commit();
+        assert!(fresh_page.ring_stocked());
+        assert!(!fresh_page.allows_host_stock());
+        assert_eq!(
+            fresh_page
+                .begin_ring_stock_admission(unsafe {
+                    RingStockOwnerProof::new_for_installed_owner()
+                })
+                .unwrap_err(),
+            RingStockClaimError::AlreadyRingStocked
+        );
+        assert!(fresh_page.stock(0, identity(11)).is_err());
+        assert_eq!(fresh_page.state(0), Some((0, EntryState::Vacant)));
     }
 }
