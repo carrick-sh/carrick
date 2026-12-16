@@ -222,7 +222,7 @@ table:
     .quad 1, 1, 0
     .quad 7, 1, -38
     .quad 1, 3, 0
-    .quad 0, 1, -38
+    .quad 0, 1, 0
     .quad 11, 1, -38
     .quad 2, 0, -38
     .quad 0xfffffff2, 0, -38 /* process CPU clock of pid 1 */
