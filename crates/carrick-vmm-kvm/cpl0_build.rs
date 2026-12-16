@@ -152,7 +152,8 @@ pub(crate) fn nested_image_build(cargo: &std::ffi::OsStr, target_dir: &std::path
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS");
     command
 }
 

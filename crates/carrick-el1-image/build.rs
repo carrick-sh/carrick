@@ -80,14 +80,17 @@ pub(crate) fn nested_image_build(
     if allocator_test_control {
         command.args(["--features", "allocator-test-control"]);
     }
-    // The outer build's jobserver, flags and compiler wrapper are not the
-    // image's.
+    // The outer build's jobserver, flags, compiler wrapper and release
+    // debug-assertions override are not the image's (`[profile.el1-image]`
+    // inherits `release`, and enabling debug assertions bloats the EL1 image
+    // by ~95 KiB and splits its sccache key, #4173).
     command
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
-        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS");
     command
 }
 

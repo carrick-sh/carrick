@@ -83,6 +83,13 @@ case "${family}:${shard}" in
         export CARRICK_XTASK_BIN="$PWD/target/debug/carrick-xtask"
         just xtask test-batch --no-run test
         ;;
+    linux-arm64:soft)
+        # Warm the exact release+debug-assertions compilation unit that
+        # soft-aarch64-native builds on PRs (#4173).
+        CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true \
+            cargo test --locked --offline --release --no-run \
+            -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host
+        ;;
     *)
         echo "cache-warm: unknown family/shard pair '${family}:${shard}'" >&2
         exit 2

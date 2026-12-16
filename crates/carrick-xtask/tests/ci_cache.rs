@@ -1715,7 +1715,9 @@ fn cache_warm_matrix_shards_cross_sysroots_and_preserves_trust_boundary() {
     assert_eq!(actual_pairs, expected_pairs);
     let arm_soft = entries
         .iter()
-        .find(|e| e["family"].as_str() == Some("linux-arm64") && e["shard"].as_str() == Some("soft"))
+        .find(|e| {
+            e["family"].as_str() == Some("linux-arm64") && e["shard"].as_str() == Some("soft")
+        })
         .expect("cache-warm must include linux-arm64/soft shard");
     assert_eq!(arm_soft["cache-size"].as_str(), Some("512M"));
     assert_eq!(arm_soft["gha-save"].as_bool(), Some(false));
@@ -2254,9 +2256,7 @@ fn soft_aarch64_native_unifies_single_release_build_within_existing_timeout() {
 
     let unit_step = steps
         .iter()
-        .find(|s| {
-            s["name"].as_str() == Some("Soft aarch64 unit and native execution witnesses")
-        })
+        .find(|s| s["name"].as_str() == Some("Soft aarch64 unit and native execution witnesses"))
         .expect("missing unit witness step");
     assert_eq!(
         unit_step["timeout-minutes"].as_i64(),
