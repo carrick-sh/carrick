@@ -56,7 +56,7 @@ restore
 if [[ "$rc" == 0 ]]; then
     echo "mutant is_high_va: SURVIVED" >&2
     failed=1
-elif grep -q "test $LOW_ROW \.\.\. FAILED" "$logs/m_is_high_va.log"; then
+elif grep -qx "    $LOW_ROW" "$logs/m_is_high_va.log"; then
     echo "mutant is_high_va: killed ($LOW_ROW FAILED)"
 else
     echo "mutant is_high_va: $LOW_ROW did not fail" >&2
@@ -79,7 +79,7 @@ restore
 if [[ "$rc" == 0 ]]; then
     echo "mutant owner_some: SURVIVED" >&2
     failed=1
-elif grep -q "test $HIGH_ROW \.\.\. FAILED" "$logs/m_owner_some.log" && grep -q "test $LOW_ROW \.\.\. FAILED" "$logs/m_owner_some.log"; then
+elif grep -qx "    $HIGH_ROW" "$logs/m_owner_some.log" && grep -qx "    $LOW_ROW" "$logs/m_owner_some.log"; then
     echo "mutant owner_some: killed ($HIGH_ROW and $LOW_ROW FAILED)"
 else
     echo "mutant owner_some: expected rows did not fail" >&2
