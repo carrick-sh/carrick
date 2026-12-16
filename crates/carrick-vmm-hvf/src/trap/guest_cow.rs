@@ -250,9 +250,9 @@ pub(crate) fn guest_cow_fault_split(state: &MmAccessState, fault_va: u64) -> Opt
 pub(crate) enum MmAuthority {
     /// A root: its host task state.
     Root(std::sync::Arc<MmAccessState>),
-    /// A native child: its exact fork-stock owner. The native fault service
+    /// A native child: its fork-stock owner. The native fault service
     /// supplies its pages, as it serves the child's own writes.
-    NativeChild(carrick_el1_abi::El1MmHandle),
+    NativeChild,
     /// Quarantined, or a root whose state is gone.
     Refused,
 }
@@ -278,8 +278,8 @@ impl CarrierVmCustody {
             if stock.owner.is_quarantined(mm) {
                 return MmAuthority::Refused;
             }
-            if let Some(owner) = stock.owner.child_owner(mm) {
-                return MmAuthority::NativeChild(owner);
+            if stock.owner.child_owner(mm).is_some() {
+                return MmAuthority::NativeChild;
             }
         }
         match self.guest_cow_state(mm.raw()) {

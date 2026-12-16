@@ -2387,8 +2387,10 @@ fn soft_run_fork_child_writes_cow_and_parent_waits() {
         out.status
     );
     assert!(
-        stdout.contains("CHILD_COW\n") && stdout.contains("PARENT_OK\n"),
-        "expected CHILD_COW and PARENT_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+        stdout.contains("CHILD_COW\n")
+            && stdout.contains("CHILD2_OK\n")
+            && stdout.contains("PARENT_OK\n"),
+        "expected CHILD_COW, CHILD2_OK, and PARENT_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
     );
     assert!(
         executor_entries(&record) > 0,
@@ -2413,8 +2415,8 @@ fn soft_run_fork_child_execs_helper_and_parent_waits() {
         out.status
     );
     assert!(
-        stdout.contains("EXEC_HELPER\n") && stdout.contains("PARENT_EXEC_OK\n"),
-        "expected EXEC_HELPER and PARENT_EXEC_OK markers; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
+        stdout.matches("EXEC_HELPER\n").count() == 2 && stdout.contains("PARENT_EXEC_OK\n"),
+        "expected two EXEC_HELPER markers (exit-before-wait + wait-before-exit) and PARENT_EXEC_OK; stdout={stdout:?}\nstderr={stderr}\nrecord={record}"
     );
     assert!(
         executor_entries(&record) > 0,

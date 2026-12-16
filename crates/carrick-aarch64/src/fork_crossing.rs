@@ -318,15 +318,215 @@ pub unsafe fn reclaim_fork_stock<
     )
 }
 
-/// Retain one aligned ring-owned record of type `T` at kernel virtual
-/// `address`: in the retained bootstrap/heap slice of `region` (no dynamic
-/// pin needed) or in a granted dynamic metadata extent pinned via
-/// `pin_dynamic(address, size, align)`.
-pub fn retain_ring_record<T, P>(
-    region: RetainedAbiRegion<'_>,
+mod sealed_ring_record {
+    pub trait ReadSealed {}
+    pub trait WriteSealed {}
+    impl ReadSealed for carrick_el1_abi::PortalGrantSlot {}
+    impl ReadSealed for carrick_core_abi::service::ExecSuccessorManifest {}
+    impl WriteSealed for carrick_core_abi::service::RootForkSeed {}
+}
+
+/// Sealed set of atomic/immutable ring-owned wire records that may be retained
+/// read-only across a synchronous crossing.
+pub trait RingReadRecord: sealed_ring_record::ReadSealed {}
+impl RingReadRecord for carrick_el1_abi::PortalGrantSlot {}
+impl RingReadRecord for carrick_core_abi::service::ExecSuccessorManifest {}
+
+/// Sealed set of ring-owned wire records that may be retained exclusively
+/// (`&mut`) across a synchronously stopped CPU's crossing.
+pub trait RingWriteRecord: sealed_ring_record::WriteSealed {}
+impl RingWriteRecord for carrick_core_abi::service::RootForkSeed {}
+
+/// Lifetime-bound dynamic metadata extent pin proving immutable read access to
+/// `len` bytes starting at `ptr` for `'a`. Safe code cannot forge one:
+///
+/// ```compile_fail,E0133
+/// use core::ptr::NonNull;
+/// use carrick_aarch64::fork_crossing::DynamicRingRead;
+/// fn forge() -> DynamicRingRead<'static, ()> {
+///     DynamicRingRead::new(NonNull::dangling(), 64, ())
+/// }
+/// ```
+pub struct DynamicRingRead<'a, P> {
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+    pin: P,
+    _borrow: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a, P> DynamicRingRead<'a, P> {
+    /// # Safety
+    /// `ptr` must point to a pinned, readable allocation of at least `len`
+    /// initialized bytes that stays valid for the lifetime of `pin` and `'a`,
+    /// with no conflicting mutable access while this read lease lives.
+    pub unsafe fn new(ptr: core::ptr::NonNull<u8>, len: usize, pin: P) -> Self {
+        Self {
+            ptr,
+            len,
+            pin,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Lifetime-bound dynamic metadata extent pin proving exclusive read-write
+/// access to `len` bytes starting at `ptr` for `'a`. Safe code cannot forge one:
+///
+/// ```compile_fail,E0133
+/// use core::ptr::NonNull;
+/// use carrick_aarch64::fork_crossing::DynamicRingWrite;
+/// fn forge() -> DynamicRingWrite<'static, ()> {
+///     DynamicRingWrite::new(NonNull::dangling(), 64, ())
+/// }
+/// ```
+pub struct DynamicRingWrite<'a, P> {
+    ptr: core::ptr::NonNull<u8>,
+    len: usize,
+    pin: P,
+    _borrow: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a, P> DynamicRingWrite<'a, P> {
+    /// # Safety
+    /// `ptr` must point to a pinned, exclusively owned read-write allocation of
+    /// at least `len` initialized bytes that stays valid and unaliased for the
+    /// lifetime of `pin` and `'a`.
+    pub unsafe fn new(ptr: core::ptr::NonNull<u8>, len: usize, pin: P) -> Self {
+        Self {
+            ptr,
+            len,
+            pin,
+            _borrow: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Sealed, non-`Copy`, lifetime-bound read lease over one aligned ring-owned
+/// record `T`. Safe code cannot forge one from a raw pointer:
+///
+/// ```compile_fail,E0133
+/// use core::ptr::NonNull;
+/// use carrick_aarch64::fork_crossing::RetainedRingRead;
+/// use carrick_el1_abi::PortalGrantSlot;
+/// fn forge() -> Option<RetainedRingRead<'static, PortalGrantSlot, ()>> {
+///     RetainedRingRead::new(NonNull::dangling(), None)
+/// }
+/// ```
+pub struct RetainedRingRead<'a, T: RingReadRecord, P = ()> {
+    ptr: core::ptr::NonNull<T>,
+    _pin: Option<P>,
+    _borrow: core::marker::PhantomData<&'a T>,
+}
+
+impl<'a, T: RingReadRecord, P> RetainedRingRead<'a, T, P> {
+    /// # Safety
+    /// `ptr` must point to an initialized, aligned `T` valid for shared atomic
+    /// reads for `'a` and the lifetime of `pin`.
+    pub unsafe fn new(ptr: core::ptr::NonNull<T>, pin: Option<P>) -> Option<Self> {
+        if !ptr
+            .as_ptr()
+            .addr()
+            .is_multiple_of(core::mem::align_of::<T>())
+        {
+            return None;
+        }
+        Some(Self {
+            ptr,
+            _pin: pin,
+            _borrow: core::marker::PhantomData,
+        })
+    }
+}
+
+impl<T: RingReadRecord, P> AsRef<T> for RetainedRingRead<'_, T, P> {
+    fn as_ref(&self) -> &T {
+        // SAFETY: `RetainedRingRead::new` / `retain_ring_read` proved alignment,
+        // initialization, lifetime, and pin retention.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+/// Sealed, non-`Copy`, lifetime-bound exclusive lease over one aligned
+/// ring-owned record `T`. Safe code cannot forge one from a raw pointer, and
+/// cannot hold two overlapping mutable loans from it:
+///
+/// ```compile_fail,E0133
+/// use core::ptr::NonNull;
+/// use carrick_aarch64::fork_crossing::RetainedRingWrite;
+/// use carrick_core_abi::service::RootForkSeed;
+/// fn forge() -> Option<RetainedRingWrite<'static, RootForkSeed, ()>> {
+///     RetainedRingWrite::new(NonNull::dangling(), None)
+/// }
+/// ```
+///
+/// ```compile_fail,E0499
+/// use carrick_aarch64::fork_crossing::RetainedRingWrite;
+/// use carrick_core_abi::service::RootForkSeed;
+/// fn alias(record: &mut RetainedRingWrite<'_, RootForkSeed, ()>) {
+///     let a = record.as_mut();
+///     let b = record.as_mut();
+///     let _ = (a, b);
+/// }
+/// ```
+pub struct RetainedRingWrite<'a, T: RingWriteRecord, P = ()> {
+    ptr: core::ptr::NonNull<T>,
+    _pin: Option<P>,
+    _borrow: core::marker::PhantomData<&'a mut T>,
+}
+
+impl<'a, T: RingWriteRecord, P> RetainedRingWrite<'a, T, P> {
+    /// # Safety
+    /// `ptr` must point to an initialized, aligned, exclusively owned `T` valid
+    /// for mutable access for `'a` and the lifetime of `pin`, with no other
+    /// live reference aliasing it.
+    pub unsafe fn new(ptr: core::ptr::NonNull<T>, pin: Option<P>) -> Option<Self> {
+        if !ptr
+            .as_ptr()
+            .addr()
+            .is_multiple_of(core::mem::align_of::<T>())
+        {
+            return None;
+        }
+        Some(Self {
+            ptr,
+            _pin: pin,
+            _borrow: core::marker::PhantomData,
+        })
+    }
+}
+
+impl<T: RingWriteRecord, P> AsRef<T> for RetainedRingWrite<'_, T, P> {
+    fn as_ref(&self) -> &T {
+        // SAFETY: constructed exclusively for `'a` with pin retained.
+        unsafe { self.ptr.as_ref() }
+    }
+}
+
+impl<T: RingWriteRecord, P> AsMut<T> for RetainedRingWrite<'_, T, P> {
+    fn as_mut(&mut self) -> &mut T {
+        // SAFETY: exclusive `&mut self` prevents overlapping mutable loans.
+        unsafe { self.ptr.as_mut() }
+    }
+}
+
+/// Retain one aligned ring-owned record of sealed type `T` read-only at kernel
+/// virtual `address`: either in the retained bootstrap/heap slice of `region`
+/// or via an `unsafe`-constructed [`DynamicRingRead`] pin. Unsealed types
+/// cannot be retained:
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::fork_crossing::retain_ring_read;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_guest_arch::KernelVa;
+/// fn bad(region: RetainedAbiRegion<'_>) {
+///     let _ = retain_ring_read::<u64, ()>(region, KernelVa::new(0), |_, _, _| None);
+/// }
+/// ```
+pub fn retain_ring_read<'a, T: RingReadRecord, P>(
+    region: RetainedAbiRegion<'a>,
     address: carrick_guest_arch::KernelVa,
-    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
-) -> Option<(core::ptr::NonNull<T>, Option<P>)> {
+    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<DynamicRingRead<'a, P>>,
+) -> Option<RetainedRingRead<'a, T, P>> {
     let size = core::mem::size_of::<T>();
     let align = core::mem::align_of::<T>();
     if address.raw() < carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE {
@@ -336,43 +536,96 @@ pub fn retain_ring_record<T, P>(
             .and_then(|offset| usize::try_from(offset).ok())
             .filter(|offset| fork_custody_in_retained_region(*offset, size))?;
         let pointer = region.record_ptr::<T>(offset)?;
-        return Some((core::ptr::NonNull::new(pointer)?, None));
+        // SAFETY: `region` retains the initialized ABI mapping for `'a` and `T`
+        // is sealed to atomic ring-owned records safe for shared read access.
+        return unsafe { RetainedRingRead::new(core::ptr::NonNull::new(pointer)?, None) };
     }
-    let (pointer, pin) = pin_dynamic(address.raw(), size, align)?;
-    if !pointer.as_ptr().addr().is_multiple_of(align) {
+    let pinned = pin_dynamic(address.raw(), size, align)?;
+    if pinned.len < size {
         return None;
     }
-    Some((pointer.cast::<T>(), Some(pin)))
+    // SAFETY: `DynamicRingRead::new` upheld pin validity, size, and lifetime `'a`.
+    unsafe { RetainedRingRead::new(pinned.ptr.cast::<T>(), Some(pinned.pin)) }
 }
 
-/// Settle one native child's op-3 descriptor settlement record on AArch64:
-/// validates the request's MM against `execution`, retains the `PortalGrantSlot`
-/// (bootstrap or dynamic extent), authenticates the slot window's exact
-/// `(carrier, mm, incarnation, generation)`, and settles physical + table
-/// custody through [`carrick_hal::fork_stock::ForkStock::settle_child_descriptor_reply`] under the
-/// sealed `ChildIncarnation`.
+/// Retain one aligned ring-owned record of sealed type `T` for exclusive write
+/// access across a synchronously stopped CPU's crossing. Safe code cannot call
+/// this directly (preventing aliased `&mut T` loans on the same region):
+///
+/// ```compile_fail,E0133
+/// use carrick_aarch64::fork_crossing::retain_ring_write;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_core_abi::service::RootForkSeed;
+/// use carrick_guest_arch::KernelVa;
+/// fn bad(region: RetainedAbiRegion<'_>) {
+///     let _ = retain_ring_write::<RootForkSeed, ()>(region, KernelVa::new(0), |_, _, _| None);
+/// }
+/// ```
+///
+/// # Safety
+/// The caller must guarantee exclusive mutable access to the target record at
+/// `address` for `'a` (no other host or guest lane accesses it concurrently).
+pub unsafe fn retain_ring_write<'a, T: RingWriteRecord, P>(
+    region: RetainedAbiRegion<'a>,
+    address: carrick_guest_arch::KernelVa,
+    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<DynamicRingWrite<'a, P>>,
+) -> Option<RetainedRingWrite<'a, T, P>> {
+    let size = core::mem::size_of::<T>();
+    let align = core::mem::align_of::<T>();
+    if address.raw() < carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE {
+        let offset = address
+            .raw()
+            .checked_sub(carrick_el1_abi::EL1_REGION_BASE)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .filter(|offset| fork_custody_in_retained_region(*offset, size))?;
+        let pointer = region.record_ptr::<T>(offset)?;
+        // SAFETY: caller upheld exclusive access to this stopped crossing's record.
+        return unsafe { RetainedRingWrite::new(core::ptr::NonNull::new(pointer)?, None) };
+    }
+    let pinned = pin_dynamic(address.raw(), size, align)?;
+    if pinned.len < size {
+        return None;
+    }
+    // SAFETY: `DynamicRingWrite::new` and caller upheld exclusive access for `'a`.
+    unsafe { RetainedRingWrite::new(pinned.ptr.cast::<T>(), Some(pinned.pin)) }
+}
+
+/// Settle one AArch64 op-3 descriptor settlement record (shared by HVF and soft
+/// A64): validates the request's MM against `execution`, retains the
+/// `PortalGrantSlot` via a sealed [`RetainedRingRead`] lease, authenticates the
+/// slot window's exact `(carrier, mm, incarnation, generation)`, lets
+/// `try_root_reply` settle a carrier-retained root publication if present, and
+/// otherwise settles native child physical + table custody through
+/// [`carrick_hal::fork_stock::ForkStock::settle_child_descriptor_reply`] under
+/// the sealed `ChildIncarnation`.
 ///
 /// Updates `settlement` in place (`accept` on `Ok(true)`, `refuse` on
 /// `Ok(false)` or `Err`).
 #[allow(clippy::too_many_arguments)]
-pub fn serve_child_descriptor_settlement<
+pub fn serve_descriptor_settlement<
+    'a,
     T: carrick_hal::fork_stock::ChildAddressTags,
     C: carrick_hal::physical_grants::NativeSupplyCustody,
     P,
 >(
-    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
-    ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
-    region: RetainedAbiRegion<'_>,
     execution: GrantExecution,
     settlement: &mut NativeDescriptorSettlement,
-    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
-    release: impl FnOnce(
-        &C::Backing,
-    ) -> Result<
-        carrick_hal::physical_grants::PhysicalGrantRelease,
-        carrick_hal::TrapError,
-    >,
+    retain_reply: impl FnOnce(
+        carrick_guest_arch::KernelVa,
+    ) -> Option<RetainedRingRead<'a, carrick_el1_abi::PortalGrantSlot, P>>,
+    try_root_reply: impl FnOnce(
+        carrick_el1_abi::El1MmHandle,
+        carrick_guest_arch::KernelVa,
+        carrick_el1_abi::PortalGrantWindow,
+        &carrick_el1_abi::PortalGrantSlot,
+    ) -> Result<Option<bool>, carrick_hal::TrapError>,
+    settle_child: impl FnOnce(
+        carrick_el1_abi::El1MmHandle,
+        core::num::NonZeroU64,
+        &carrick_el1_abi::PortalGrantSlot,
+    ) -> Result<bool, carrick_hal::TrapError>,
 ) -> Result<bool, carrick_hal::TrapError> {
+    let _ = core::marker::PhantomData::<(T, C)>;
     let accepted = (|| -> Result<bool, carrick_hal::TrapError> {
         let Some((owner, generation, reply_address)) = settlement.request() else {
             return Ok(false);
@@ -380,16 +633,10 @@ pub fn serve_child_descriptor_settlement<
         if execution.binding.mm.raw() != owner.mm().raw() {
             return Ok(false);
         }
-        let Some((reply_ptr, _pin)) = retain_ring_record::<carrick_el1_abi::PortalGrantSlot, P>(
-            region,
-            reply_address,
-            pin_dynamic,
-        ) else {
+        let Some(reply_lease) = retain_reply(reply_address) else {
             return Ok(false);
         };
-        // SAFETY: `retain_ring_record` retains the complete aligned atomic
-        // `PortalGrantSlot` for the duration of this synchronous crossing.
-        let reply = unsafe { reply_ptr.as_ref() };
+        let reply = reply_lease.as_ref();
         let Some(window) = reply.window() else {
             return Ok(false);
         };
@@ -400,7 +647,10 @@ pub fn serve_child_descriptor_settlement<
         {
             return Ok(false);
         }
-        stock.settle_child_descriptor_reply(ledger, execution, owner, generation, reply, release)
+        if let Some(root_result) = try_root_reply(owner, reply_address, window, reply)? {
+            return Ok(root_result);
+        }
+        settle_child(owner, generation, reply)
     })();
     match accepted {
         Ok(true) => Ok(settlement.accept()),
@@ -415,18 +665,58 @@ pub fn serve_child_descriptor_settlement<
     }
 }
 
-/// Serve op 14 (`GRANT_OP_ROOT_FORK_SEED`) on AArch64: authenticates `cpu`
-/// and `ttbr0`, retains the `RootForkSeed` record (bootstrap or dynamic
-/// extent), invokes `serve(capability, record)`, re-authenticates the stopped
-/// execution, and hands the returned root executable seed to `bind_executable`.
+/// Convenience wrapper over [`serve_descriptor_settlement`] for carriers that
+/// hold a direct `&mut ForkStock` and have no separate root reply ledger.
 #[allow(clippy::too_many_arguments)]
-pub fn serve_root_fork_seed<P>(
-    region: RetainedAbiRegion<'_>,
+pub fn serve_child_descriptor_settlement<
+    'a,
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C: carrick_hal::physical_grants::NativeSupplyCustody,
+    P,
+>(
+    stock: &mut carrick_hal::fork_stock::ForkStock<T, C>,
+    ledger: &mut impl carrick_hal::fork_stock::ForkTableLedger,
+    execution: GrantExecution,
+    settlement: &mut NativeDescriptorSettlement,
+    retain_reply: impl FnOnce(
+        carrick_guest_arch::KernelVa,
+    ) -> Option<RetainedRingRead<'a, carrick_el1_abi::PortalGrantSlot, P>>,
+    release: impl FnOnce(
+        &C::Backing,
+    ) -> Result<
+        carrick_hal::physical_grants::PhysicalGrantRelease,
+        carrick_hal::TrapError,
+    >,
+) -> Result<bool, carrick_hal::TrapError> {
+    serve_descriptor_settlement::<T, C, P>(
+        execution,
+        settlement,
+        retain_reply,
+        |_, _, _, _| Ok(None),
+        |owner, generation, reply| {
+            stock
+                .settle_child_descriptor_reply(ledger, execution, owner, generation, reply, release)
+        },
+    )
+}
+
+/// Serve op 14 (`GRANT_OP_ROOT_FORK_SEED`) on AArch64: authenticates `cpu`
+/// and `ttbr0`, retains the `RootForkSeed` record through a sealed
+/// [`RetainedRingWrite`] lease (safe code cannot supply an unverified pointer),
+/// invokes `serve(capability, record)`, re-authenticates the stopped execution,
+/// and hands the returned root executable seed to `bind_executable`.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_root_fork_seed<'a, P>(
+    region: RetainedAbiRegion<'a>,
     cpu: carrick_guest_arch::CpuId,
     address: carrick_guest_arch::KernelVa,
     claimed_cpu: u64,
     ttbr0: u64,
-    pin_dynamic: impl FnOnce(u64, usize, usize) -> Option<(core::ptr::NonNull<u8>, P)>,
+    retain_record: impl FnOnce(
+        carrick_guest_arch::KernelVa,
+    ) -> Option<
+        RetainedRingWrite<'a, carrick_core_abi::service::RootForkSeed, P>,
+    >,
     serve: impl FnOnce(
         carrick_core_abi::service::ExecCapabilityId,
         &mut carrick_core_abi::service::RootForkSeed,
@@ -442,16 +732,10 @@ pub fn serve_root_fork_seed<P>(
     if claimed_cpu != u64::from(cpu.raw()) || stopped_execution(region, cpu, ttbr0).is_none() {
         return refused;
     }
-    let Some((record_ptr, _pin)) = retain_ring_record::<carrick_core_abi::service::RootForkSeed, P>(
-        region,
-        address,
-        pin_dynamic,
-    ) else {
+    let Some(mut record_lease) = retain_record(address) else {
         return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
     };
-    // SAFETY: `retain_ring_record` retains the complete aligned ring-owned
-    // `RootForkSeed` exclusively owned by this synchronously stopped CPU.
-    let record = unsafe { &mut *record_ptr.as_ptr() };
+    let record = record_lease.as_mut();
     let Some(capability) = record.requested() else {
         return [METADATA_GRANT_ERR_INVALID, 0, 0, 0];
     };
@@ -465,34 +749,94 @@ pub fn serve_root_fork_seed<P>(
     [METADATA_GRANT_SUCCESS, 0, 0, 0]
 }
 
+/// Positively authenticated root COW supply request minted ONLY by
+/// [`classify_native_cow_supply`] after verifying carrier, MM, live
+/// `execution.context.generation` == `window.operation.incarnation`, non-child
+/// / non-quarantine status in `ForkStock`, and carrier-positive root ownership.
+///
+/// Safe code cannot forge one without passing through classification:
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::fork_crossing::AuthenticatedRootCow;
+/// fn forge() -> AuthenticatedRootCow<()> {
+///     AuthenticatedRootCow {
+///         execution: todo!(),
+///         handle: todo!(),
+///         window: todo!(),
+///         auth: (),
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct AuthenticatedRootCow<R = ()> {
+    execution: GrantExecution,
+    handle: carrick_el1_abi::El1MmHandle,
+    window: carrick_el1_abi::PortalGrantWindow,
+    auth: R,
+}
+
+impl<R> AuthenticatedRootCow<R> {
+    pub const fn execution(&self) -> GrantExecution {
+        self.execution
+    }
+    pub const fn handle(&self) -> carrick_el1_abi::El1MmHandle {
+        self.handle
+    }
+    pub const fn root(&self) -> carrick_guest_arch::RootGpa {
+        self.execution.context.root
+    }
+    pub const fn window(&self) -> carrick_el1_abi::PortalGrantWindow {
+        self.window
+    }
+    pub fn auth(&self) -> &R {
+        &self.auth
+    }
+    pub fn into_parts(
+        self,
+    ) -> (
+        GrantExecution,
+        carrick_el1_abi::El1MmHandle,
+        carrick_el1_abi::PortalGrantWindow,
+        R,
+    ) {
+        (self.execution, self.handle, self.window, self.auth)
+    }
+}
+
 /// Classification of an op-6 (`GRANT_OP_COW_SUPPLY`) crossing on AArch64.
 #[derive(Debug)]
-pub enum CowSupplyDecision {
+pub enum CowSupplyDecision<R = ()> {
     /// Authenticated live native child: caller answers
     /// `METADATA_GRANT_ERR_NATIVE_SERVICE` so EL1 routes the fault to native
     /// service.
     NativeChild,
-    /// Authenticated non-child (root) selection on this carrier.
-    Root {
-        execution: GrantExecution,
-        window: carrick_el1_abi::PortalGrantWindow,
-    },
-    /// Unauthenticated, mismatched, or missing COW selection.
+    /// Positively authenticated root selection on this carrier.
+    Root(AuthenticatedRootCow<R>),
+    /// Unauthenticated, stale, quarantined, mismatched, or missing COW selection.
     Denied,
 }
 
 /// Authenticate and classify one op-6 (`GRANT_OP_COW_SUPPLY`) crossing on
-/// AArch64 using `stock.is_live_child_operation` (sealed `ChildIncarnation`,
-/// zero bare `child_owner` lookup).
+/// AArch64 (shared by HVF and soft A64).
+///
+/// Enforces:
+/// 1. Exact carrier, CPU, stopped execution, fault page, MM, and
+///    `window.operation.incarnation == execution.context.generation.raw()`.
+/// 2. Live child requests route to [`CowSupplyDecision::NativeChild`].
+/// 3. Stale child incarnations, mismatched child roots, or quarantined children
+///    (`stock.has_child_or_quarantine`) are strictly [`CowSupplyDecision::Denied`]
+///    and never fall through to root authority (#4145 P0-2).
+/// 4. Root requests require positive authentication from `authenticate_root`.
 #[allow(clippy::too_many_arguments)]
-pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, C, R>(
     stock: &carrick_hal::fork_stock::ForkStock<T, C>,
     region: RetainedAbiRegion<'_>,
     cpu: carrick_guest_arch::CpuId,
     ttbr0: u64,
     address: u64,
     claimed_cpu: u64,
-) -> CowSupplyDecision {
+    authenticate_root: impl FnOnce(GrantExecution, carrick_el1_abi::El1MmHandle) -> Option<R>,
+) -> CowSupplyDecision<R> {
     if claimed_cpu != u64::from(cpu.raw()) {
         return CowSupplyDecision::Denied;
     }
@@ -517,13 +861,53 @@ pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, 
     if slots.carrier() != Some(window.operation.carrier)
         || window.operation.carrier != stock.carrier()
         || window.fault_page != address & !4095
+        || window.operation.mm.raw() != mm
     {
         return CowSupplyDecision::Denied;
     }
-    if stock.is_live_child_operation(execution, window.operation) {
+    if window.operation.incarnation == execution.context.generation.raw()
+        && stock.is_live_child_operation(execution, window.operation)
+    {
         return CowSupplyDecision::NativeChild;
     }
-    CowSupplyDecision::Root { execution, window }
+    if stock.has_child_or_quarantine(window.operation.mm) {
+        return CowSupplyDecision::Denied;
+    }
+    // Root MMs carry their live `ReservationRoot` (`epoch + 1`) incarnation in
+    // `window.operation.incarnation` (distinct from `asid_generation` after
+    // root exec or across runs). Authenticate it positively against the live
+    // zone space notification source BEFORE calling `authenticate_root`.
+    let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return CowSupplyDecision::Denied;
+    };
+    let Some(mm_nz) = core::num::NonZeroU64::new(window.operation.mm.raw()) else {
+        return CowSupplyDecision::Denied;
+    };
+    let Some(entry) = zone.space_entry(mm_nz) else {
+        return CowSupplyDecision::Denied;
+    };
+    if entry.notifications(window.operation.incarnation).is_err() {
+        return CowSupplyDecision::Denied;
+    }
+    // SAFETY: `window.operation` matched `slots.carrier()`, `stock.carrier()`,
+    // `execution.binding.mm`, and the live admitted `SpaceEntry` notification
+    // incarnation on this stopped carrier lane.
+    let handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            window.operation.carrier,
+            window.operation.mm,
+            window.operation.incarnation,
+        )
+    };
+    match authenticate_root(execution, handle) {
+        Some(auth) => CowSupplyDecision::Root(AuthenticatedRootCow {
+            execution,
+            handle,
+            window,
+            auth,
+        }),
+        None => CowSupplyDecision::Denied,
+    }
 }
 
 pub use carrick_sched_core::{AARCH64_ROOT_ADDRESS_MASK, ExcludedEditor, WakeEffects};
@@ -792,9 +1176,11 @@ where
 
 /// Contend for exclusive editor access on `handle`'s MM space in `zone` using
 /// the shared `ContentionSource` ("not now" returns `ArmExcludedOutcome::Wait`,
-/// never an errno or fatal), settle COW completions and owed returns through
-/// [`settle_arm_exclusion`], run `f` under `&ExcludedEditor`, and release the
-/// exclusion (delivering any woken space waiters). Shared by HVF and soft A64.
+/// never an errno or fatal), settle COW completions, retired holders, and owed
+/// returns through [`settle_arm_exclusion`], run `f` under `&ExcludedEditor`,
+/// and release the exclusion (delivering any woken space waiters).
+///
+/// The single ARM editor-exclusion owner shared by HVF and soft A64 (#4145 P0-3, P0-8).
 #[allow(clippy::too_many_arguments)]
 pub fn with_arm_mm_excluded_contending<R>(
     region: RetainedAbiRegion<'_>,
@@ -810,6 +1196,9 @@ pub fn with_arm_mm_excluded_contending<R>(
         >,
     ),
     settle_cow: impl FnOnce(
+        &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>,
+    reclaim_retired: impl FnOnce(
         &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError>,
     child_root_and_loan: impl FnOnce(
@@ -876,7 +1265,7 @@ pub fn with_arm_mm_excluded_contending<R>(
         exclusion.proof(),
         deliver,
         settle_cow,
-        |_| Ok(()),
+        reclaim_retired,
         child_root_and_loan,
     )?;
     let result = f(exclusion.proof())?;
@@ -884,17 +1273,13 @@ pub fn with_arm_mm_excluded_contending<R>(
     Ok(ArmExcludedOutcome::Served(result))
 }
 
-/// Non-blocking single-attempt editor exclusion on `mm_raw` in `zone` (for
-/// synchronous stopped-CPU crossings such as op 6 and root EL0 COW faults).
-/// Settles COW completions and owed returns through [`settle_arm_exclusion`].
-/// Returns `Ok(None)` if `mm_raw` is absent or currently busy.
-#[allow(clippy::too_many_arguments)]
-pub fn with_arm_mm_excluded_now<R>(
-    region: RetainedAbiRegion<'_>,
+/// Publish one release cause on `mm`'s live notification source in `zone`. An
+/// MM with no live notification source has no waiter to wake. Shared by HVF
+/// and soft A64.
+pub fn publish_arm_space_release(
     zone: &carrick_el1_abi::ZoneTables,
-    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
-    lock: &carrick_hal::return_settlement::SettlementLock,
-    mm_raw: u64,
+    mm: carrick_el1_abi::ReservationMm,
+    cause: carrick_sched_core::spaces::notification::SpaceWaitCause,
     deliver: &dyn for<'a> Fn(
         &'a carrick_el1_abi::ZoneTables,
         carrick_sched_core::object_wait::OwnedObjectWakeEffects<
@@ -902,16 +1287,12 @@ pub fn with_arm_mm_excluded_now<R>(
             carrick_el1_abi::Aarch64ParkedContext,
         >,
     ),
-    settle_cow: impl FnOnce(
-        &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), carrick_hal::TrapError>,
-    child_root_and_loan: impl FnOnce(
-        carrick_el1_abi::ReservationMm,
-    ) -> Option<(carrick_guest_arch::RootGpa, bool)>,
-    f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
-) -> Result<Option<R>, carrick_hal::TrapError> {
-    let Some(index) = zone.spaces.find(mm_raw) else {
-        return Ok(None);
+) -> bool {
+    let Some(source) = core::num::NonZeroU64::new(mm.raw())
+        .and_then(|mm| zone.space_entry(mm))
+        .and_then(|entry| entry.live_notifications().ok())
+    else {
+        return true;
     };
     let forward = |zone: &carrick_el1_abi::ZoneTables,
                    _: carrick_sched_core::Waker,
@@ -919,32 +1300,258 @@ pub fn with_arm_mm_excluded_now<R>(
         '_,
         carrick_el1_abi::Aarch64ParkedContext,
     >| deliver(zone, effects);
-    let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
-        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+    let release = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(&forward),
+    };
+    release.publish(source.reserve(cause));
+    true
+}
+
+/// Serve op 15 (`GRANT_OP_RETURN_SETTLE`) on AArch64 (shared by HVF and soft
+/// A64, #4145 P0-5 / P0-8): authenticates the stopped child MM and root, runs
+/// bounded-pause exclusion settlement (`settle_arm_exclusion`), drains the
+/// shared owed-return table if full, and ALWAYS runs the exit epilogue
+/// (`release_return_settlement` + `SpaceWaitCause::Reservations` release).
+#[allow(clippy::too_many_arguments)]
+pub fn serve_return_settlement<V, C, R, L>(
+    region: RetainedAbiRegion<'_>,
+    venue: &V,
+    lock: &carrick_hal::return_settlement::SettlementLock,
+    cpu: carrick_guest_arch::CpuId,
+    args: [u64; 3],
+    ttbr0: u64,
+    deliver: &dyn for<'a> Fn(
+        &'a carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'a,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    is_own_child: impl FnOnce(
+        carrick_el1_abi::ExecutionBinding,
+        carrick_el1_abi::ReservationMm,
+        carrick_guest_arch::RootGpa,
+    ) -> bool,
+    settle_cow: C,
+    reclaim_retired: R,
+    child_root_and_loan: L,
+) -> Result<[u64; 4], carrick_hal::TrapError>
+where
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+    C: Fn(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    R: Fn(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    L: Fn(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+{
+    use carrick_el1_abi::{
+        METADATA_GRANT_ERR_DENIED, METADATA_GRANT_SUCCESS, SettlementClaim,
+        SettlementDoorbellAnswer, SettlementDoorbellReply,
+    };
+    use carrick_hal::return_settlement::{
+        DrainOutcome, HolderRevisions, OwedReturnDrain, OwnSettled, PauseSettlement,
+        SettlementDoorbellService, drain_owed_return_table, service_settlement_doorbell,
+        settle_in_bounded_pauses,
+    };
+    use carrick_sched_core::spaces::notification::{
+        ExclusionRefusal, SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+    };
+
+    let Some((task, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+    };
+    let binding = carrick_core::entry::binding(&task.execution, &task.mm);
+    let (Some(mm), Some(claim)) = (
+        carrick_el1_abi::ReservationMm::new(args[0]),
+        u32::try_from(args[2])
+            .ok()
+            .and_then(|slot| SettlementClaim::from_wire(slot, args[1])),
+    ) else {
+        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+    };
+    let live_root = carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+        ttbr0 & carrick_sched_core::AARCH64_ROOT_ADDRESS_MASK,
+    ));
+    let own = binding.mm.raw() == mm.raw()
+        && live_root.is_some_and(|root| is_own_child(binding, mm, root));
+
+    let settle_mm = |target: carrick_el1_abi::ReservationMm| -> Result<SettlementDoorbellReply, carrick_hal::TrapError> {
+        let Some(index) = zone.spaces.find(target.raw()) else {
+            return Ok(SettlementDoorbellReply::Stale);
+        };
+        let forward = |zone: &carrick_el1_abi::ZoneTables,
+                       _: carrick_sched_core::Waker,
+                       effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| deliver(zone, effects);
+        let access = SpaceAccess::notified(SpaceReleaseVenue {
             zone,
             waker: carrick_sched_core::Waker::Host,
-            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
-                &forward,
-            ),
-        },
-    );
-    let Ok(exclusion) = access.try_exclude_editor(index, mm_raw) else {
-        return Ok(None);
+            deliver: SpaceWakeDelivery::Captured(&forward),
+        });
+        settle_in_bounded_pauses::<carrick_hal::TrapError>(|| {
+            match access.try_exclude_editor(index, target.raw()) {
+                Ok(exclusion) => {
+                    let settled = settle_arm_exclusion(
+                        region,
+                        zone,
+                        venue,
+                        lock,
+                        exclusion.proof(),
+                        deliver,
+                        &settle_cow,
+                        &reclaim_retired,
+                        &child_root_and_loan,
+                    )?;
+                    drop(exclusion);
+                    Ok(settled.unwrap_or(PauseSettlement::answer(
+                        SettlementDoorbellReply::Reservations,
+                    )))
+                }
+                Err(ExclusionRefusal::Busy) => {
+                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Editor))
+                }
+                Err(ExclusionRefusal::Stale) => {
+                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Stale))
+                }
+            }
+        })
     };
-    let _ = settle_arm_exclusion(
-        region,
-        zone,
-        venue,
-        lock,
-        exclusion.proof(),
-        deliver,
-        settle_cow,
-        |_| Ok(()),
-        child_root_and_loan,
+
+    struct ArmDrain<'a, S> {
+        table: &'a ArmAbsentSourceTable,
+        zone: &'a carrick_el1_abi::ZoneTables,
+        settle_mm: &'a S,
+    }
+    impl<S> OwedReturnDrain for ArmDrain<'_, S>
+    where
+        S: Fn(
+            carrick_el1_abi::ReservationMm,
+        ) -> Result<SettlementDoorbellReply, carrick_hal::TrapError>,
+    {
+        type Error = carrick_hal::TrapError;
+        fn table_full(&self) -> bool {
+            self.table.owed_return_table_full()
+        }
+        fn observe(&mut self, holder: carrick_el1_abi::ReservationMm) -> Option<HolderRevisions> {
+            let source = self
+                .zone
+                .space_entry(core::num::NonZeroU64::new(holder.raw())?)?
+                .live_notifications()
+                .ok()?;
+            Some(HolderRevisions {
+                editor: source.observe(SpaceWaitCause::Editor).revision(),
+                reservations: source.observe(SpaceWaitCause::Reservations).revision(),
+                pending_edit: source.observe(SpaceWaitCause::PendingEdit).revision(),
+            })
+        }
+        fn settle(
+            &mut self,
+            holder: carrick_el1_abi::ReservationMm,
+        ) -> Result<SettlementDoorbellReply, carrick_hal::TrapError> {
+            (self.settle_mm)(holder)
+        }
+    }
+
+    struct ArmDoorbell<'a, S> {
+        region: RetainedAbiRegion<'a>,
+        zone: &'a carrick_el1_abi::ZoneTables,
+        deliver: &'a dyn for<'z> Fn(
+            &'z carrick_el1_abi::ZoneTables,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+        settle_mm: &'a S,
+    }
+    impl<S> SettlementDoorbellService for ArmDoorbell<'_, S>
+    where
+        S: Fn(
+            carrick_el1_abi::ReservationMm,
+        ) -> Result<SettlementDoorbellReply, carrick_hal::TrapError>,
+    {
+        type Error = carrick_hal::TrapError;
+        fn settle_own(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Result<SettlementDoorbellReply, carrick_hal::TrapError> {
+            (self.settle_mm)(mm)
+        }
+        fn drain_table(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+            _: OwnSettled,
+        ) -> Result<SettlementDoorbellAnswer, carrick_hal::TrapError> {
+            let Some(table_ptr) = self.region.record_ptr::<ArmAbsentSourceTable>(
+                carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+            ) else {
+                return Ok(SettlementDoorbellReply::Settled.into());
+            };
+            // SAFETY: `region` retains the carrier's reservation table for the crossing.
+            let table = unsafe { &*table_ptr };
+            if !table.owed_return_table_full() {
+                return Ok(SettlementDoorbellReply::Settled.into());
+            }
+            let mut holders = Vec::new();
+            table.owed_return_holders(mm, &mut |holder| holders.push(holder));
+            let outcome = drain_owed_return_table(
+                &mut ArmDrain {
+                    table,
+                    zone: self.zone,
+                    settle_mm: self.settle_mm,
+                },
+                &holders,
+            )?;
+            Ok(match outcome {
+                DrainOutcome::Wait(wait) => SettlementDoorbellAnswer::Holder(wait),
+                DrainOutcome::Room | DrainOutcome::Retiring => {
+                    SettlementDoorbellReply::Settled.into()
+                }
+            })
+        }
+        fn release(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+            claim: SettlementClaim,
+        ) -> Result<(), carrick_hal::TrapError> {
+            let Some(table_ptr) = self.region.record_ptr::<ArmAbsentSourceTable>(
+                carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+            ) else {
+                return Err(carrick_hal::TrapError::Hypervisor(
+                    "settlement claim release failed: reservation table absent".into(),
+                ));
+            };
+            // SAFETY: `region` retains the carrier's atomic reservation table.
+            let table = unsafe { &*table_ptr };
+            if !table.release_return_settlement(claim) {
+                return Ok(());
+            }
+            if publish_arm_space_release(self.zone, mm, SpaceWaitCause::Reservations, self.deliver)
+            {
+                Ok(())
+            } else {
+                Err(carrick_hal::TrapError::Hypervisor(
+                    "settlement claim release failed".into(),
+                ))
+            }
+        }
+    }
+
+    let answer = service_settlement_doorbell(
+        &mut ArmDoorbell {
+            region,
+            zone,
+            deliver,
+            settle_mm: &settle_mm,
+        },
+        mm,
+        claim,
+        own,
     )?;
-    let result = f(exclusion.proof())?;
-    drop(exclusion);
-    Ok(Some(result))
+    let [word, holder, revision] = answer.to_words();
+    Ok([METADATA_GRANT_SUCCESS, word, holder, revision])
 }
 
 /// Number of split page tables the first EL1 COW write at `va` under `root`
@@ -1338,12 +1945,19 @@ pub fn serve_wait_channel_wake(
     }
 }
 
-/// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on AArch64: authenticates the
-/// `PendingRetirement` terminal binding and live `ttbr0` root directly
-/// (never via a bare `child_root` side lookup), excludes the MM's editor,
-/// runs carrier hooks (`on_excluded`, `before_retire`), quarantines the child
-/// via [`carrick_hal::fork_stock::ForkStock::retire_child`] (full `ChildIncarnation` authentication),
-/// and accepts terminal state in `zone`.
+/// Serve op 5 (`GRANT_OP_CHILD_RETIRE`) on AArch64 (shared by HVF and soft
+/// A64, #4145 P0-4 / P0-8):
+///
+/// 1. Authenticates the `PendingRetirement` terminal binding, live `ttbr0` root,
+///    and `NativeChildRetire` wire record FIRST via `authenticate_retire`
+///    (minting [`carrick_hal::fork_stock::AuthenticatedChildRetire`]). Any
+///    wrong TTBR, stale execution, quarantined child, or mismatched wire record
+///    returns `DENIED` with zero destructive side effects (no COW grant release,
+///    no predecessor settlement/abandonment, no quarantine).
+/// 2. Only with `&AuthenticatedChildRetire` in hand, excludes the MM's editor,
+///    settles COW completions + owed returns + releases COW pool grants, runs
+///    predecessor cleanup (`before_retire`), consumes `AuthenticatedChildRetire`
+///    linearly in `commit_retire`, and accepts terminal state in `zone`.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child_retire(
     region: RetainedAbiRegion<'_>,
@@ -1359,18 +1973,28 @@ pub fn serve_child_retire(
             carrick_el1_abi::Aarch64ParkedContext,
         >,
     ),
+    authenticate_retire: impl FnOnce(
+        GrantExecution,
+        &mut carrick_el1_abi::NativeChildRetire,
+    ) -> Result<
+        carrick_hal::fork_stock::AuthenticatedChildRetire,
+        carrick_hal::fork_stock::ForkStockServiceError,
+    >,
     on_excluded: impl FnOnce(
         RetainedAbiRegion<'_>,
-        GrantExecution,
+        &carrick_hal::fork_stock::AuthenticatedChildRetire,
+        &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>,
+    reclaim_retired: impl FnOnce(
         &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError>,
     before_retire: impl FnOnce(
         RetainedAbiRegion<'_>,
         &carrick_el1_abi::ZoneTables,
-        GrantExecution,
+        &carrick_hal::fork_stock::AuthenticatedChildRetire,
     ) -> bool,
-    retire_in_stock: impl FnOnce(
-        GrantExecution,
+    commit_retire: impl FnOnce(
+        carrick_hal::fork_stock::AuthenticatedChildRetire,
         &mut carrick_el1_abi::NativeChildRetire,
     ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError>,
 ) -> Result<[u64; 4], carrick_hal::TrapError> {
@@ -1414,6 +2038,18 @@ pub fn serve_child_retire(
     let Some(index) = zone.spaces.find(binding.mm.raw()) else {
         return Ok(denied);
     };
+    // Authenticate the live child execution and wire record BEFORE taking any
+    // destructive action (COW grant release, predecessor settlement/abandon,
+    // or quarantine).
+    let auth = {
+        // SAFETY: the synchronous crossing retains the stopped CPU's aligned
+        // `NativeChildRetire` wire record exclusively.
+        let retire = unsafe { &mut *pointer };
+        match authenticate_retire(execution, retire) {
+            Ok(auth) => auth,
+            Err(_) => return Ok(denied),
+        }
+    };
     let forward = |zone: &carrick_el1_abi::ZoneTables,
                    _: carrick_sched_core::Waker,
                    effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
@@ -1439,18 +2075,17 @@ pub fn serve_child_retire(
         lock,
         exclusion.proof(),
         deliver,
-        |excluded| on_excluded(region, execution, excluded),
-        |_| Ok(()),
-        |_| Some((execution.context.root, false)),
+        |excluded| on_excluded(region, &auth, excluded),
+        reclaim_retired,
+        |_| Some((auth.execution().context.root, false)),
     )?;
     drop(exclusion);
-    if !before_retire(region, zone, execution) {
+    if !before_retire(region, zone, &auth) {
         return Ok(denied);
     }
-    // SAFETY: the synchronous crossing retains the stopped CPU's aligned
-    // `NativeChildRetire` wire record exclusively.
+    // SAFETY: exclusive reborrow after exclusion and predecessor cleanup.
     let retire = unsafe { &mut *pointer };
-    if retire_in_stock(execution, retire).is_err() {
+    if commit_retire(auth, retire).is_err() {
         return Ok(denied);
     }
     let Some(slot) = carrick_guest_arch::SlotId::from_index(cpu.raw() as usize) else {
@@ -1858,14 +2493,17 @@ pub fn serve_exec_cancel<P>(
 /// Serve op 11 (`GRANT_OP_EXEC_ADOPT`) on any AArch64 carrier (HVF, soft).
 ///
 /// Validates the stopped execution, retains the ring's
-/// [`carrick_core_abi::service::ExecSuccessorManifest`], binds the successor's
-/// initial root in `zone.spaces`, consumes the sealed preparation, and commits
-/// the ownership transfer through the carrier's fork stock. Every refusal path
-/// after consumption releases the taken preparation or physical custody
-/// linearly so nothing leaks on failure.
+/// [`carrick_core_abi::service::ExecSuccessorManifest`] via a sealed
+/// [`RetainedRingRead`] lease, validates the sealed preparation, the closed
+/// successor space (`can_bind_initial_root`), and stock preconditions
+/// (`validate_stock`) BEFORE mutating `zone.spaces` or consuming the
+/// preparation. Any late refusal after binding or taking unwinds both
+/// (`unbind_initial_root`, `abort_adopted`, and linear physical/ASID release)
+/// so no refused adoption leaves a bound root or dangling settling entry
+/// (#4145 P0-1, P0-6).
 #[allow(clippy::too_many_arguments)]
-pub fn serve_exec_adopt<P, C, Pin>(
-    region: RetainedAbiRegion<'_>,
+pub fn serve_exec_adopt<'a, P, C, Pin>(
+    region: RetainedAbiRegion<'a>,
     cpu: carrick_guest_arch::CpuId,
     address: carrick_guest_arch::KernelVa,
     claimed_cpu: u64,
@@ -1873,22 +2511,27 @@ pub fn serve_exec_adopt<P, C, Pin>(
     carrier: core::num::NonZeroU64,
     retain_manifest: impl FnOnce(
         carrick_guest_arch::KernelVa,
-    ) -> Option<(
-        core::ptr::NonNull<carrick_core_abi::service::ExecSuccessorManifest>,
-        Pin,
-    )>,
+    ) -> Option<
+        RetainedRingRead<'a, carrick_core_abi::service::ExecSuccessorManifest, Pin>,
+    >,
     validate_preparation: impl FnOnce(
         carrick_core_abi::service::ExecAdoptionReceipt,
         &carrick_core_abi::service::ExecSuccessorManifest,
         GrantExecution,
     )
         -> Option<carrick_core_abi::service::ExecSuccessorManifestView>,
+    validate_stock: impl FnOnce(
+        GrantExecution,
+        carrick_el1_abi::El1MmHandle,
+        carrick_el1_abi::ExecPredecessorCustody,
+    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError>,
     take_preparation: impl FnOnce(
         carrick_core_abi::service::ExecAdoptionReceipt,
         &carrick_core_abi::service::ExecSuccessorManifest,
         GrantExecution,
     )
         -> Option<(P, carrick_core_abi::service::ExecSuccessorManifestView)>,
+    abort_adopted: impl FnOnce(carrick_core_abi::service::ExecAdoptionReceipt),
     commit_stock: impl FnOnce(
         GrantExecution,
         carrick_el1_abi::El1MmHandle,
@@ -1932,13 +2575,11 @@ where
         request.refuse();
         return Ok(refused);
     };
-    let Some((manifest_ptr, _manifest_pin)) = retain_manifest(manifest_address) else {
+    let Some(manifest_lease) = retain_manifest(manifest_address) else {
         request.refuse();
         return Ok(refused);
     };
-    // SAFETY: `retain_manifest` pins the complete aligned ring-owned record
-    // through this synchronous crossing.
-    let manifest = unsafe { manifest_ptr.as_ref() };
+    let manifest = manifest_lease.as_ref();
     let Some(successor) = validate_preparation(receipt, manifest, execution) else {
         request.refuse();
         return Ok(refused);
@@ -1952,30 +2593,15 @@ where
         return Ok(refused);
     };
     let expected_ttbr = (u64::from(successor.asid.raw()) << 48) | successor.root.address().raw();
-    if !zone.spaces.bind_initial_root(
+    if !zone.spaces.can_bind_initial_root(
         index,
         successor.successor_mm.raw(),
         expected_ttbr,
         expected_ttbr,
-    ) || zone
-        .spaces
-        .closed_grant(index, successor.successor_mm.raw())
-        .is_none_or(|grant| grant.ttbr0 != expected_ttbr || grant.ttbr1 != expected_ttbr)
-    {
+    ) {
         request.refuse();
         return Ok(refused);
     }
-    let Some((prepared, consumed_successor)) = take_preparation(receipt, manifest, execution)
-    else {
-        request.refuse();
-        return Ok(refused);
-    };
-    if consumed_successor != successor {
-        release_unadopted(prepared);
-        request.refuse();
-        return Ok(refused);
-    }
-    let (physical, asid) = prepared.consume();
     // SAFETY: the ring's reservation/retirement owner chose and published this
     // exact closed successor incarnation before crossing. The sealed manifest
     // binds the chosen incarnation to both this receipt and the stopped
@@ -1988,6 +2614,55 @@ where
             successor.root_generation,
         )
     };
+    // Validate stock replacement preconditions BEFORE binding the initial root
+    // or consuming the sealed preparation (#4145 P0-6).
+    if validate_stock(execution, successor_handle, predecessor_custody).is_err() {
+        request.refuse();
+        return Ok(refused);
+    }
+    if !zone.spaces.bind_initial_root(
+        index,
+        successor.successor_mm.raw(),
+        expected_ttbr,
+        expected_ttbr,
+    ) || zone
+        .spaces
+        .closed_grant(index, successor.successor_mm.raw())
+        .is_none_or(|grant| grant.ttbr0 != expected_ttbr || grant.ttbr1 != expected_ttbr)
+    {
+        let _ = zone.spaces.unbind_initial_root(
+            index,
+            successor.successor_mm.raw(),
+            expected_ttbr,
+            expected_ttbr,
+        );
+        request.refuse();
+        return Ok(refused);
+    }
+    let Some((prepared, consumed_successor)) = take_preparation(receipt, manifest, execution)
+    else {
+        let _ = zone.spaces.unbind_initial_root(
+            index,
+            successor.successor_mm.raw(),
+            expected_ttbr,
+            expected_ttbr,
+        );
+        request.refuse();
+        return Ok(refused);
+    };
+    if consumed_successor != successor {
+        let _ = zone.spaces.unbind_initial_root(
+            index,
+            successor.successor_mm.raw(),
+            expected_ttbr,
+            expected_ttbr,
+        );
+        abort_adopted(receipt);
+        release_unadopted(prepared);
+        request.refuse();
+        return Ok(refused);
+    }
+    let (physical, asid) = prepared.consume();
     match commit_stock(
         execution,
         successor_handle,
@@ -2007,6 +2682,13 @@ where
             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
         }
         Err(physical) => {
+            let _ = zone.spaces.unbind_initial_root(
+                index,
+                successor.successor_mm.raw(),
+                expected_ttbr,
+                expected_ttbr,
+            );
+            abort_adopted(receipt);
             release_refused_physical(*physical, asid);
             request.refuse();
             Ok(refused)

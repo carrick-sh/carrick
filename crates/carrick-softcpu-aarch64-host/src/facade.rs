@@ -708,7 +708,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-pub use fork_stock::SoftNativeExecImage;
+pub use fork_stock::{SoftNativeExecImage, SoftRootCowOutcome};
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -3207,6 +3207,7 @@ where
                                             | carrick_el1_abi::GRANT_OP_EXEC_ADOPT
                                             | carrick_el1_abi::GRANT_OP_EXEC_SETTLE
                                             | carrick_el1_abi::GRANT_OP_EXEC_CANCEL
+                                            | carrick_el1_abi::GRANT_OP_RETURN_SETTLE
                                     ) =>
                                 {
                                     return InlineSessionStep::Done(
@@ -4890,13 +4891,16 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// Inspect a forwarded root `TrapError::EL0Fault` and refill `CowGrantPool`
     /// when EL1 either published a pending COW fault selection on slot 0 or
     /// forwarded a host-owned write permission fault on a COW-armed leaf.
+    /// Contention on the MM editor returns [`fork_stock::SoftRootCowOutcome::Contended`]
+    /// with the release ticket so the caller waits and reruns instead of
+    /// falling through to a guest fault (#4145 P0-3).
     pub fn try_serve_root_cow_fault(
         &self,
         root_mm: u64,
         far: u64,
         ttbr0: u64,
         is_write_permission: bool,
-    ) -> Result<bool, TrapError> {
+    ) -> Result<fork_stock::SoftRootCowOutcome, TrapError> {
         let mut stage2 = self.stage2.arbiter.borrow_when_released();
         fork_stock::try_serve_soft_root_el0_cow_fault(
             &mut stage2,
@@ -4906,6 +4910,36 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
             ttbr0,
             is_write_permission,
         )
+    }
+
+    /// Register the carrier's initial root MM `(mm, incarnation, root)` in
+    /// `ForkStock` for positive root COW authentication (#4145 P0-2).
+    pub(crate) fn register_root_mm(
+        &self,
+        mm: carrick_el1_abi::ReservationMm,
+        incarnation: core::num::NonZeroU64,
+        root: carrick_guest_arch::RootGpa,
+    ) -> Result<(), carrick_hal::fork_stock::ForkStockServiceError> {
+        // SAFETY: carrier owns this initial root MM incarnation at boot.
+        let owner = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                self.stage2.fork_stock.carrier(),
+                mm,
+                incarnation,
+            )
+        };
+        self.stage2.fork_stock.register_root(owner, root)
+    }
+
+    /// Authenticate `capability` against the carrier's registered run
+    /// `ExecCapabilityId` (#4145 P0-7).
+    pub fn authenticate_exec_capability(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+    ) -> bool {
+        self.stage2
+            .fork_stock
+            .authenticate_exec_capability(capability)
     }
 
     /// Access an authenticated live native child's retained byte sources and

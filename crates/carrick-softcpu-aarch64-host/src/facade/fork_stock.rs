@@ -29,9 +29,9 @@ use carrick_guest_mem::HostVa;
 use carrick_hal::asid::{AsidAllocator, AsidGeneration};
 use carrick_hal::exec_owner::{ExecOwnerError, ExecPreparations, ExecRetained, ExecRetireReason};
 use carrick_hal::fork_stock::{
-    BorrowedExecCommit, BorrowedExecSettlements, ExecPredecessorReceipt, ForkStock, GrantExecution,
-    NativeForkBacking, NativeForkInstallError, NativeForkStockResources,
-    NativeForkTableReservation,
+    BorrowedExecCommit, BorrowedExecSettlements, ExecPredecessorReceipt, ForkStock,
+    ForkStockServiceError, GrantExecution, NativeForkBacking, NativeForkInstallError,
+    NativeForkStockResources, NativeForkTableReservation,
 };
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
@@ -341,6 +341,39 @@ impl SoftForkStock {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .abandon_settling(successor);
+    }
+
+    pub(super) fn abort_exec_adopted_refusal(
+        &self,
+        receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
+    ) {
+        self.exec_preparations
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .abort_adopted_refusal(receipt);
+    }
+
+    /// Register the carrier's initial root `(owner, root)` in `ForkStock` for
+    /// positive root authentication (op-6 and forwarded EL0 COW, #4145 P0-2).
+    pub(crate) fn register_root(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> Result<(), ForkStockServiceError> {
+        self.lock().owner.register_root(owner, root)
+    }
+
+    /// Authenticate `capability` against the carrier's registered run
+    /// `ExecCapabilityId` (installed by `install_root_fork_seed`, #4145 P0-7).
+    pub(crate) fn authenticate_exec_capability(
+        &self,
+        capability: carrick_el1_abi::service::ExecCapabilityId,
+    ) -> bool {
+        self.root_fork_seed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|entry| entry.capability == capability)
     }
 
     pub(super) fn record_exec_predecessor(&self, receipt: ExecPredecessorReceipt<AsidGeneration>) {
@@ -689,6 +722,7 @@ mod fault_supply;
 pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
 pub use exec_supply::SoftNativeExecImage;
 pub(crate) use exec_supply::serve_soft_native_child_exec;
+pub use fault_supply::SoftRootCowOutcome;
 pub(crate) use fault_supply::{
     serve_soft_native_child_fault, serve_soft_native_root_cow_fault,
     try_serve_soft_root_el0_cow_fault,

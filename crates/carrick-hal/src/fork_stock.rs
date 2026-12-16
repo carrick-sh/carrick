@@ -2232,6 +2232,41 @@ impl core::fmt::Debug for NativeForkStockResources {
     }
 }
 
+/// Proof token minted ONLY by [`ForkStock::authenticate_child_retire`] after
+/// authenticating both the stopped live child execution (carrier, MM, root,
+/// incarnation, unquarantined) and its [`NativeChildRetire`] wire record.
+///
+/// Consumed linearly by [`ForkStock::commit_authenticated_child_retire`].
+/// Requiring this token before op-5 COW settlement, pool grant release, and
+/// predecessor cleanup makes destructive retirement actions on an
+/// unauthenticated or wrong-TTBR execution unrepresentable (#4145 P0-4).
+///
+/// ```compile_fail,E0451
+/// use carrick_hal::fork_stock::AuthenticatedChildRetire;
+/// fn forge() -> AuthenticatedChildRetire {
+///     AuthenticatedChildRetire { child: todo!(), owner: todo!(), execution: todo!() }
+/// }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct AuthenticatedChildRetire {
+    child: ChildIncarnation,
+    owner: carrick_el1_abi::El1MmHandle,
+    execution: GrantExecution,
+}
+
+impl AuthenticatedChildRetire {
+    /// The authenticated stopped execution that owns this retirement.
+    pub const fn execution(&self) -> GrantExecution {
+        self.execution
+    }
+
+    /// The authenticated live child owner handle.
+    pub const fn owner(&self) -> carrick_el1_abi::El1MmHandle {
+        self.owner
+    }
+}
+
 /// The carrier's bounded fork stock, pending loans and child quarantine.
 #[derive(Debug)]
 pub struct ForkStock<T: ChildAddressTags, C = ()> {
@@ -2835,6 +2870,19 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             && MmKey::of(owner.mm()).and_then(|key| self.roots.get(&key)) == Some(&(owner, root))
     }
 
+    /// Positive root authentication: `true` iff `(owner, root)` matches a
+    /// live registered root on this carrier (not quarantined, not a child).
+    pub fn is_live_registered_root(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+    ) -> bool {
+        self.matches_registered_root(owner, root)
+            && MmKey::of(owner.mm()).is_some_and(|key| {
+                !self.quarantine.contains_key(&key) && !self.children.contains_key(&key)
+            })
+    }
+
     /// Borrow inherited custody only for the exact committed owner and root.
     /// Retired children retain pins for reclamation, but cannot admit births.
     pub fn child_custody(
@@ -2845,6 +2893,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         let child = self.authenticate_child_operation(operation, root, ChildCustodyAccess::Live)?;
         self.child_custody_entry(child, ChildCustodyAccess::Live)
             .map(|row| &row.physical)
+    }
+
+    /// Whether `mm` is currently tracked as a committed child or quarantined
+    /// entry in this stock. Used by COW supply classification so a stale or
+    /// quarantined child can never fall through to root authority (#4145 P0-2).
+    pub fn has_child_or_quarantine(&self, mm: ReservationMm) -> bool {
+        MmKey::of(mm).is_some_and(|key| {
+            self.children.contains_key(&key) || self.quarantine.contains_key(&key)
+        })
     }
 
     /// Borrow custody of the live child authenticated by a stopped
@@ -3271,6 +3328,28 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             .authenticate_child_owner(owner, root, ChildCustodyAccess::Live)
             .ok_or_else(stale)?;
         self.settle_native_cow_grants_authenticated(ledger, child, owner, pool, excluded)
+    }
+
+    /// Settle completed guest COW grants for the live child proven by
+    /// [`AuthenticatedChildRetire`] under its page-table exclusion proof.
+    /// Verifies `excluded.key() == auth.owner().mm().raw()` and routes
+    /// through the sealed `ChildIncarnation` + `StockId`.
+    pub fn settle_authenticated_child_cow(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        auth: &AuthenticatedChildRetire,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<usize, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        if excluded.key() != auth.owner.mm().raw() {
+            return Err(crate::TrapError::Hypervisor(
+                "authenticated child COW exclusion key mismatch".into(),
+            ));
+        }
+        self.settle_native_cow_grants_authenticated(ledger, auth.child, auth.owner, pool, excluded)
     }
 
     /// Settle completed guest COW grants for the live child authenticated by
@@ -3865,6 +3944,74 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             carrick_el1_abi::ExecPredecessorCustody::Replace,
         )
         .map(Self::replaced)
+    }
+
+    /// Pure read-only validation of every precondition checked by
+    /// [`Self::replace_execution_for_exec_with_tag`] without mutating stock,
+    /// tags, or loans. Callers run this before binding the successor root or
+    /// adopting the sealed exec preparation so deterministic rejections leave
+    /// all state byte-identical (#4145 P0-6).
+    pub fn validate_exec_replacement(
+        &self,
+        execution: GrantExecution,
+        successor: carrick_el1_abi::El1MmHandle,
+        predecessor_custody: carrick_el1_abi::ExecPredecessorCustody,
+    ) -> Result<(), ForkStockServiceError> {
+        let predecessor_mm = ReservationMm::new(execution.binding.mm.raw())
+            .ok_or(ForkStockServiceError::StaleExecution)?;
+        let predecessor_key =
+            MmKey::of(predecessor_mm).ok_or(ForkStockServiceError::StaleExecution)?;
+        let successor_mm = successor.mm();
+        let successor_key = MmKey::of(successor_mm).ok_or(ForkStockServiceError::InvalidRecord)?;
+
+        if let Some((id, borrower)) = self.lifecycle_loan_of(execution) {
+            return self.validate_borrowed_exec(id, borrower, execution, predecessor_mm, successor);
+        }
+
+        let is_live_child = self
+            .authenticate_child_execution(execution, ChildCustodyAccess::Live)
+            .filter(|child| child.key == predecessor_key)
+            .is_some();
+        let retain = matches!(
+            predecessor_custody,
+            carrick_el1_abi::ExecPredecessorCustody::Retain
+        );
+        let exact_predecessor = if is_live_child {
+            true
+        } else {
+            !self.children.contains_key(&predecessor_key)
+                && ExecutionIdentity::of(execution).is_some_and(|id| {
+                    id.key == predecessor_key && self.matches_root_or_unregistered_execution(id)
+                })
+        };
+        if !exact_predecessor
+            || successor.carrier() != self.carrier
+            || successor_mm == predecessor_mm
+            || self.children.contains_key(&successor_key)
+            || self.committed_tables.contains_key(&successor_key)
+            || self.quarantine.contains_key(&predecessor_key)
+            || self.quarantine.contains_key(&successor_key)
+            || self
+                .exec_predecessors
+                .values()
+                .any(|pending| pending.predecessor == predecessor_mm)
+        {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
+        if !retain && self.lends(predecessor_key) {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
+        if !retain
+            && self
+                .next_exec_predecessor
+                .get()
+                .checked_add(1)
+                .and_then(NonZeroU64::new)
+                .is_none()
+        {
+            return Err(ForkStockServiceError::InvalidRecord);
+        }
+        Ok(())
     }
 
     /// Replace the stopped predecessor (`execution`) with a prepared exec
@@ -5247,6 +5394,62 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         }
     }
 
+    /// Authenticate a stopped live child execution and its [`NativeChildRetire`]
+    /// wire record BEFORE performing any destructive retirement step (COW grant
+    /// release, exec-predecessor cleanup, or quarantine). On mismatch, writes
+    /// [`ChildRetireRefusal::Stale`] to `retire` and leaves all custody
+    /// untouched (#4145 P0-4).
+    pub fn authenticate_child_retire(
+        &mut self,
+        execution: GrantExecution,
+        retire: &mut NativeChildRetire,
+    ) -> Result<AuthenticatedChildRetire, ForkStockServiceError> {
+        let admitted = self
+            .authenticate_child_execution(execution, ChildCustodyAccess::Live)
+            .filter(|_| retire.request_matches(execution.binding, execution.context))
+            .and_then(|child| {
+                let owner = self
+                    .child_custody_entry(child, ChildCustodyAccess::Live)?
+                    .owner;
+                Some((child, owner))
+            });
+        let Some((child, owner)) = admitted else {
+            retire.refuse(ChildRetireRefusal::Stale);
+            self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
+            return Err(ForkStockServiceError::StaleExecution);
+        };
+        Ok(AuthenticatedChildRetire {
+            child,
+            owner,
+            execution,
+        })
+    }
+
+    /// Consume an [`AuthenticatedChildRetire`] proof token linearly to accept
+    /// `retire` and quarantine the authenticated live child, absorbing pending
+    /// descriptor and COW split tables into committed custody.
+    pub fn commit_authenticated_child_retire(
+        &mut self,
+        auth: AuthenticatedChildRetire,
+        retire: &mut NativeChildRetire,
+    ) -> Result<(), ForkStockServiceError> {
+        if self
+            .child_custody_entry(auth.child, ChildCustodyAccess::Live)
+            .is_none()
+        {
+            retire.refuse(ChildRetireRefusal::Stale);
+            self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
+            return Err(ForkStockServiceError::StaleExecution);
+        }
+        if !retire.accept() {
+            return Err(ForkStockServiceError::InvalidRecord);
+        }
+        if !self.quarantine_live_child(auth.child) {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
+        Ok(())
+    }
+
     /// The executing child has left the shared owner graph: quarantine its
     /// stock. The record must name the executing binding and its exact root.
     /// Submitted descriptor grants without a final receipt may already be
@@ -5258,21 +5461,8 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         execution: GrantExecution,
         retire: &mut NativeChildRetire,
     ) -> Result<(), ForkStockServiceError> {
-        let admitted = self
-            .authenticate_child_execution(execution, ChildCustodyAccess::Live)
-            .filter(|_| retire.request_matches(execution.binding, execution.context));
-        let Some(child) = admitted else {
-            retire.refuse(ChildRetireRefusal::Stale);
-            self.counters.retire_refusals = self.counters.retire_refusals.saturating_add(1);
-            return Err(ForkStockServiceError::StaleExecution);
-        };
-        if !retire.accept() {
-            return Err(ForkStockServiceError::InvalidRecord);
-        }
-        if !self.quarantine_live_child(child) {
-            return Err(ForkStockServiceError::StaleExecution);
-        }
-        Ok(())
+        let auth = self.authenticate_child_retire(execution, retire)?;
+        self.commit_authenticated_child_retire(auth, retire)
     }
 
     /// Drain quarantine. A child MM is reclaimed only when it is not

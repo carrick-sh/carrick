@@ -1,19 +1,29 @@
 /*
- * Two-live-process + live sibling thread soft AArch64 witness (#4102 L6a-2 PR 3).
+ * Two-live-process + live sibling thread soft AArch64 witness (#4102, #4145 P0-9).
  *
  * Protocol (100% deterministic via pipes + futex, zero sleeps):
  *   1. Root creates pipe_ready and pipe_go, spawns a live CLONE_THREAD sibling
- *      worker with CLONE_CHILD_CLEARTID.
- *   2. Worker signals readiness by writing 'W' to pipe_ready[1], then blocks
- *      in read(pipe_go[0], &ch, 1).
- *   3. Root reads 'W' from pipe_ready[0] (guaranteeing sibling worker is live),
- *      then forks a child process via clone(SIGCHLD, 0, 0, 0, 0).
- *   4. Forked child closes its inherited pipe fds, prints "FORK_CHILD\n", and
- *      exits 37 via exit_group(37) (must NOT disturb the parent's sibling!).
- *   5. Parent reaps child via wait4(pid, &status, 0, 0), verifies exit 37,
- *      writes 'G' to pipe_go[1] to wake sibling worker, joins worker via
- *      FUTEX_WAIT on worker_tid == 0, verifies worker_ok == 1, prints
- *      "FORK_THREAD_OK\n", and exits 0.
+ *      worker with CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID.
+ *   2. Worker initializes inherited_lock = 0x5a5a1234U, signals readiness by
+ *      writing 'W' to pipe_ready[1], then blocks in read(pipe_go[0], &ch, 1).
+ *   3. Root reads 'W' from pipe_ready[0] (guaranteeing sibling worker is live
+ *      and inherited_lock is stamped), records parent_pid/parent_tid, then
+ *      forks a child process via clone(SIGCHLD, 0, 0, 0, 0).
+ *   4. Forked child verifies:
+ *      - Single-thread child identity: gettid() == getpid(), child_pid != parent_pid,
+ *        and getppid() == parent_pid (only the calling thread exists in child).
+ *      - Inherited futex/lock state: inherited_lock == 0x5a5a1234U, worker_tid != 0,
+ *        FUTEX_WAIT(&inherited_lock, wrong_val) returns -EAGAIN, COW-mutating
+ *        inherited_lock and calling FUTEX_WAKE wakes 0 waiters, and sibling
+ *        worker never runs in child.
+ *      - Closes inherited pipes, prints "FORK_CHILD\n", exits 37.
+ *   5. Parent reaps child via wait4(pid, &status, 0, 0), verifies exit 37 and
+ *      that parent's inherited_lock is untouched (0x5a5a1234U).
+ *   6. Parent writes 'G' to pipe_go[1] and IMMEDIATELY calls blocking
+ *      FUTEX_WAIT(&worker_tid, tid, NULL) (worker yields before exit(0)),
+ *      proving FUTEX_WAIT genuinely parks and returns 0 on clear_child_tid
+ *      wake (futex_woken == 1), worker_tid == 0, and worker_ok == 1.
+ *   7. Prints "FORK_THREAD_OK\n" and exits 0.
  */
 
 typedef unsigned long u64;
@@ -27,6 +37,10 @@ typedef unsigned int u32;
 #define NR_EXIT 93
 #define NR_EXIT_GROUP 94
 #define NR_FUTEX 98
+#define NR_SCHED_YIELD 124
+#define NR_GETPID 172
+#define NR_GETPPID 173
+#define NR_GETTID 178
 #define NR_CLONE 220
 #define NR_WAIT4 260
 
@@ -38,10 +52,19 @@ typedef unsigned int u32;
 #define CLONE_THREAD 0x00010000UL
 #define CLONE_SYSVSEM 0x00040000UL
 #define CLONE_CHILD_CLEARTID 0x00200000UL
+#define CLONE_CHILD_SETTID 0x01000000UL
 
 #define FUTEX_WAIT 0UL
+#define FUTEX_WAKE 1UL
 #define EINTR 4
 #define EAGAIN 11
+
+static inline i64 sys0(u64 nr) {
+    register u64 x8 __asm__("x8") = nr;
+    register i64 x0 __asm__("x0");
+    __asm__ volatile("svc #0" : "=r"(x0) : "r"(x8) : "memory");
+    return x0;
+}
 
 static inline i64 sys1(u64 nr, u64 a0) {
     register u64 x8 __asm__("x8") = nr;
@@ -106,11 +129,13 @@ static void write_str(const char *s, u64 len) {
 
 static int pipe_ready[2];
 static int pipe_go[2];
-static volatile u32 worker_tid = 1;
+static volatile u32 worker_tid = 0;
 static volatile u32 worker_ok = 0;
+static volatile u32 inherited_lock = 0;
 __attribute__((aligned(16))) static unsigned char worker_stack[32768];
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
+    __atomic_store_n(&inherited_lock, 0x5a5a1234U, __ATOMIC_RELEASE);
     char ready = 'W';
     if (sys3(NR_WRITE, (u64)pipe_ready[1], (u64)&ready, 1) != 1) {
         sys1(NR_EXIT, 1);
@@ -121,6 +146,10 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
         got = sys3(NR_READ, (u64)pipe_go[0], (u64)&go, 1);
     } while (got == -EINTR);
     if (got == 1 && go == 'G') {
+        // Yield so parent is parked in FUTEX_WAIT(&worker_tid, tid) before clear_child_tid fires.
+        for (int i = 0; i < 8; i++) {
+            sys0(NR_SCHED_YIELD);
+        }
         __atomic_store_n(&worker_ok, 1U, __ATOMIC_RELEASE);
         write_str("WORKER_DONE\n", 12);
     }
@@ -132,7 +161,7 @@ static __attribute__((noreturn, used)) void worker_entry(void) {
 
 static i64 spawn_worker(void) {
     u64 flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD
-                | CLONE_SYSVSEM | CLONE_CHILD_CLEARTID;
+                | CLONE_SYSVSEM | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
     u64 stack_top = (u64)(worker_stack + sizeof(worker_stack));
     register u64 x0 __asm__("x0") = flags;
     register u64 x1 __asm__("x1") = stack_top;
@@ -157,8 +186,13 @@ void _start(void) {
     if (sys2(NR_PIPE2, (u64)pipe_ready, 0) != 0 || sys2(NR_PIPE2, (u64)pipe_go, 0) != 0) {
         die(91);
     }
+    i64 parent_pid = sys0(NR_GETPID);
+    i64 parent_tid = sys0(NR_GETTID);
+    if (parent_pid <= 0 || parent_tid != parent_pid) {
+        die(88);
+    }
     i64 tid = spawn_worker();
-    if (tid <= 0) {
+    if (tid <= 0 || tid == parent_tid) {
         die(92);
     }
     char ready = 0;
@@ -169,6 +203,11 @@ void _start(void) {
     if (got != 1 || ready != 'W') {
         die(93);
     }
+    if (__atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE) != (u32)tid
+        || __atomic_load_n(&inherited_lock, __ATOMIC_ACQUIRE) != 0x5a5a1234U)
+    {
+        die(89);
+    }
 
     // Sibling thread is now live and blocked in pipe_go[0]; fork a child process.
     i64 pid = sys5(NR_CLONE, SIGCHLD, 0, 0, 0, 0);
@@ -176,6 +215,29 @@ void _start(void) {
         die(94);
     }
     if (pid == 0) {
+        // 1. Verify child contains only the calling thread (thread-group leader).
+        i64 child_pid = sys0(NR_GETPID);
+        i64 child_tid = sys0(NR_GETTID);
+        i64 child_ppid = sys0(NR_GETPPID);
+        if (child_pid <= 0 || child_tid != child_pid || child_pid == parent_pid
+            || child_ppid != parent_pid)
+        {
+            die(101);
+        }
+        // 2. Verify inherited lock/futex state snapshot and private COW isolation.
+        if (__atomic_load_n(&inherited_lock, __ATOMIC_ACQUIRE) != 0x5a5a1234U
+            || __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE) != (u32)tid
+            || __atomic_load_n(&worker_ok, __ATOMIC_ACQUIRE) != 0U)
+        {
+            die(102);
+        }
+        if (sys4(NR_FUTEX, (u64)&inherited_lock, FUTEX_WAIT, 0x99999999UL, 0) != -EAGAIN) {
+            die(103);
+        }
+        __atomic_store_n(&inherited_lock, 0xdead0001U, __ATOMIC_RELEASE);
+        if (sys4(NR_FUTEX, (u64)&inherited_lock, FUTEX_WAKE, 1, 0) != 0) {
+            die(104);
+        }
         sys1(NR_CLOSE, (u64)pipe_ready[0]);
         sys1(NR_CLOSE, (u64)pipe_ready[1]);
         sys1(NR_CLOSE, (u64)pipe_go[0]);
@@ -195,23 +257,30 @@ void _start(void) {
     if ((status & 0x7fU) != 0 || ((status >> 8) & 0xffU) != 37U) {
         die(96);
     }
+    // Verify child's COW mutation of inherited_lock did not leak to parent.
+    if (__atomic_load_n(&inherited_lock, __ATOMIC_ACQUIRE) != 0x5a5a1234U) {
+        die(105);
+    }
 
-    // Wake live sibling worker and join it via FUTEX_WAIT on clear_child_tid.
+    // Wake live sibling worker and genuinely park in FUTEX_WAIT on clear_child_tid.
     char go = 'G';
     if (sys3(NR_WRITE, (u64)pipe_go[1], (u64)&go, 1) != 1) {
         die(97);
     }
+    u32 futex_woken = 0;
     for (;;) {
         u32 cur = __atomic_load_n(&worker_tid, __ATOMIC_ACQUIRE);
         if (cur == 0) {
             break;
         }
         i64 r = sys4(NR_FUTEX, (u64)&worker_tid, FUTEX_WAIT, cur, 0);
-        if (r < 0 && r != -EAGAIN && r != -EINTR) {
+        if (r == 0) {
+            futex_woken = 1;
+        } else if (r != -EAGAIN && r != -EINTR) {
             die(98);
         }
     }
-    if (__atomic_load_n(&worker_ok, __ATOMIC_ACQUIRE) != 1U) {
+    if (futex_woken != 1U || __atomic_load_n(&worker_ok, __ATOMIC_ACQUIRE) != 1U) {
         die(99);
     }
     write_str("FORK_THREAD_OK\n", 15);

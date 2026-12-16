@@ -754,6 +754,24 @@ impl<D, P, A> ExecPreparations<D, P, A> {
         })
     }
 
+    /// Undo an [`Self::adopt`] whose subsequent stock commitment refused:
+    /// removes the unsettled `SettlingExec` entry for `receipt` and moves the
+    /// census count from `adopted` to `refused` so no dangling settling row or
+    /// inflated adopted count remains (#4145 P0-6).
+    pub fn abort_adopted_refusal(&mut self, receipt: ExecAdoptionReceipt) -> bool {
+        let Some(index) = self
+            .settling
+            .iter()
+            .position(|entry| entry.receipt == receipt)
+        else {
+            return false;
+        };
+        self.settling.remove(index);
+        self.census.adopted = self.census.adopted.saturating_sub(1);
+        self.census.refused += 1;
+        true
+    }
+
     /// The ring cancelled the sealed row `receipt` before adopting it.
     pub fn cancel(
         &mut self,

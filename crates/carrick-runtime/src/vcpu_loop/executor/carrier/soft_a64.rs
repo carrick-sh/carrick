@@ -1349,20 +1349,34 @@ impl SoftA64ExitService {
     ) -> Result<(), TrapError> {
         use carrick_aarch64::persistent::Aarch64NativeService as _;
         let request = service.request();
-        let resources = {
+        let (resources, expected_capability) = {
             let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
                 TrapError::Hypervisor(
                     "soft A64 native host-file service has no root context".into(),
                 )
             })?;
-            carrick_kernel::dispatch::resources::HostRootResources::capture(context)
+            (
+                carrick_kernel::dispatch::resources::HostRootResources::capture(context),
+                carrick_kernel::dispatch::exec_files::native_exec_capability(context),
+            )
         };
         let is_descendant = matches!(
             request.identity.birth.origin,
             carrick_core_abi::service::ServiceOrigin::Descendant
         );
         let owner = request.identity.birth.mm;
+        let carrier_admitted_cap = {
+            let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+            match request.operation {
+                carrick_core_abi::service::ServiceOperation::HostFile { capability, .. } => {
+                    capability == expected_capability
+                        && engine.vm().authenticate_exec_capability(capability)
+                }
+                _ => false,
+            }
+        };
         let effects = service.supply_host_file_with_sources(
+            |capability| (capability == expected_capability && carrier_admitted_cap).then_some(()),
             |edit| {
                 if !is_descendant {
                     return None;
@@ -1372,7 +1386,7 @@ impl SoftA64ExitService {
                     edit(sources);
                 })
             },
-            |request, record, executable| {
+            |(), request, record, executable| {
                 let dispatcher = self
                     .host
                     .dispatcher

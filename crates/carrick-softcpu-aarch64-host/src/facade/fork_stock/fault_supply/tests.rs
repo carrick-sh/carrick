@@ -8,6 +8,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use super::SoftRootCowOutcome;
 use carrick_aarch64::persistent::RetainedNativeService;
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_execution, test_lane};
 use carrick_el1_abi::service::{
@@ -122,6 +123,30 @@ impl FaultCarrier {
         stock
             .install(&mut stage2, &aperture, resources(&tables, &inventory))
             .expect("install fork stock");
+        // SAFETY: test carrier registers its initial root MM with the exact stopped-lane generation.
+        let root_owner = unsafe {
+            El1MmHandle::from_admitted_owner(
+                stage2.core.carrier().raw(),
+                ReservationMm::new(PARENT_MM).unwrap(),
+                NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+            )
+        };
+        let root_gpa =
+            RootGpa::page_aligned(FrameGpa::new(TTBR0 & super::AARCH64_ROOT_ADDRESS_MASK))
+                .expect("aligned root GPA");
+        stock
+            .register_root(root_owner, root_gpa)
+            .expect("register root MM for positive COW authentication");
+        // Admit space notifications for the root MM with the exact live root
+        // generation (matching ReservationRoot::admit_notifications at boot).
+        let init_zone = unsafe { &*region.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>() };
+        init_zone
+            .space_entry(NonZeroU64::new(PARENT_MM).unwrap())
+            .expect("root space published by stopped_lane")
+            .admit_notifications(root_owner.incarnation(), &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .expect("admit root space notifications");
         stage2
             .map_owned_anonymous(FRAME, GUEST_PAGE_BYTES, rw, false)
             .expect("map parent frame");
@@ -817,8 +842,8 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
         )
         .unwrap();
         assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
-        assert!(
-            !try_serve_soft_root_el0_cow_fault(
+        assert_eq!(
+            try_serve_soft_root_el0_cow_fault(
                 &mut c.stage2,
                 &c.stock,
                 PARENT_MM,
@@ -826,7 +851,8 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
                 TTBR0,
                 true,
             )
-            .unwrap()
+            .unwrap(),
+            SoftRootCowOutcome::NotCow,
         );
         assert!(slot.take_cow_fault_selection(root_window));
         assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
@@ -891,7 +917,7 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
         ..root_window
     };
     assert!(slot.publish_cow_fault_selection(42, el0_window));
-    assert!(
+    assert_eq!(
         try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
             &c.stock,
@@ -900,7 +926,8 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
             TTBR0,
             true,
         )
-        .unwrap()
+        .unwrap(),
+        SoftRootCowOutcome::Supplied,
     );
     assert!(
         slot.pending_cow_fault_selection(PARENT_MM, fault_va)
@@ -960,9 +987,9 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     write_desc(&mut c.stage2, l3, cow_va, 12, cow_leaf);
     write_desc(&mut c.stage2, l3, ro_va, 12, ro_leaf);
 
-    // Negative 1: non-write-permission fault on a COW-armed leaf returns Ok(false).
-    assert!(
-        !try_serve_soft_root_el0_cow_fault(
+    // Negative 1: non-write-permission fault on a COW-armed leaf returns NotCow.
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
             &c.stock,
             PARENT_MM,
@@ -970,13 +997,14 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             TTBR0,
             false
         )
-        .unwrap()
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
-    // Negative 2: write-permission fault on a plain RO leaf returns Ok(false).
-    assert!(
-        !try_serve_soft_root_el0_cow_fault(
+    // Negative 2: write-permission fault on a plain RO leaf returns NotCow.
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
             &c.stock,
             PARENT_MM,
@@ -984,7 +1012,8 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             TTBR0,
             true
         )
-        .unwrap()
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
@@ -999,24 +1028,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
         .expect("stopped lane publishes root_generation");
     assert_eq!(saved_root_gen.raw().get(), test_lane::ROOT_GENERATION);
     cpu0_task.clear();
-    assert!(
-        !try_serve_soft_root_el0_cow_fault(
-            &mut c.stage2,
-            &c.stock,
-            PARENT_MM,
-            cow_va + 0x88,
-            TTBR0,
-            true
-        )
-        .unwrap()
-    );
-    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
-    // Restore stopped lane state with the authenticated non-MIN root generation.
-    unsafe { test_lane::stopped_lane(c.region, CPU, PARENT_MM, TTBR0) };
-
-    // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool
-    // and binds root_cow ownership to CPU 0's live root_generation (never NonZeroU64::MIN).
-    assert!(
+    assert_eq!(
         try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
             &c.stock,
@@ -1025,7 +1037,26 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             TTBR0,
             true
         )
-        .unwrap()
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    // Restore stopped lane state with the authenticated non-MIN root generation.
+    unsafe { test_lane::stopped_lane(c.region, CPU, PARENT_MM, TTBR0) };
+
+    // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool
+    // and binds root_cow ownership to CPU 0's live root_generation (never NonZeroU64::MIN).
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap(),
+        SoftRootCowOutcome::Supplied,
     );
     assert_eq!(
         c.stock
@@ -1045,9 +1076,9 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
         .collect();
     assert_eq!(ready.len(), NativePhysicalGrants::<()>::REFILL_GRANTS);
 
-    // Negative 3: when pool already holds a ready grant, unselected retry returns Ok(false) (no loop).
-    assert!(
-        !try_serve_soft_root_el0_cow_fault(
+    // Negative 3: when pool already holds a ready grant, unselected retry returns NotCow (no loop).
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
             &c.stock,
             PARENT_MM,
@@ -1055,7 +1086,8 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             TTBR0,
             true
         )
-        .unwrap()
+        .unwrap(),
+        SoftRootCowOutcome::NotCow,
     );
 
     assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);

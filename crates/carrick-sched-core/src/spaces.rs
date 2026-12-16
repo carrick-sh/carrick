@@ -1367,21 +1367,34 @@ impl AddressSpaces {
         (ttbr0 != 0 && entry.key.load(Ordering::SeqCst) == key).then_some(ttbr0)
     }
 
-    /// Host: bind the physical root to one exact never-opened publication.
-    /// The ring owns publication and the host may only fill the initially-zero
-    /// roots once while the initial-bind gate is still held.
-    pub fn bind_initial_root(&self, index: SpaceIndex, key: u64, ttbr0: u64, ttbr1: u64) -> bool {
+    /// Host: pure read-only check that [`Self::bind_initial_root`] can bind
+    /// `(ttbr0, ttbr1)` to this never-opened `GATE_CLOSED | GATE_INITIAL_BIND`
+    /// publication, without mutating the entry.
+    pub fn can_bind_initial_root(
+        &self,
+        index: SpaceIndex,
+        key: u64,
+        ttbr0: u64,
+        ttbr1: u64,
+    ) -> bool {
         if ttbr0 == 0 || ttbr1 == 0 {
             return false;
         }
         let entry = self.entry(index);
-        if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
-            || entry.key.load(Ordering::SeqCst) != key
-            || entry.ttbr0.load(Ordering::Acquire) != 0
-            || entry.ttbr1.load(Ordering::Acquire) != 0
-        {
+        entry.gate.load(Ordering::SeqCst) == (GATE_CLOSED | GATE_INITIAL_BIND)
+            && entry.key.load(Ordering::SeqCst) == key
+            && entry.ttbr0.load(Ordering::Acquire) == 0
+            && entry.ttbr1.load(Ordering::Acquire) == 0
+    }
+
+    /// Host: bind the physical root to one exact never-opened publication.
+    /// The ring owns publication and the host may only fill the initially-zero
+    /// roots once while the initial-bind gate is still held.
+    pub fn bind_initial_root(&self, index: SpaceIndex, key: u64, ttbr0: u64, ttbr1: u64) -> bool {
+        if !self.can_bind_initial_root(index, key, ttbr0, ttbr1) {
             return false;
         }
+        let entry = self.entry(index);
         entry.ttbr1.store(ttbr1, Ordering::Release);
         match entry
             .ttbr0
@@ -1392,6 +1405,32 @@ impl AddressSpaces {
                 entry.ttbr1.store(0, Ordering::Release);
                 false
             }
+        }
+    }
+
+    /// Host: undo a [`Self::bind_initial_root`] on a still-closed
+    /// `GATE_CLOSED | GATE_INITIAL_BIND` publication whose exec adoption was
+    /// refused before opening, restoring both roots to zero atomically.
+    pub fn unbind_initial_root(&self, index: SpaceIndex, key: u64, ttbr0: u64, ttbr1: u64) -> bool {
+        if ttbr0 == 0 || ttbr1 == 0 {
+            return false;
+        }
+        let entry = self.entry(index);
+        if entry.gate.load(Ordering::SeqCst) != (GATE_CLOSED | GATE_INITIAL_BIND)
+            || entry.key.load(Ordering::SeqCst) != key
+            || entry.ttbr1.load(Ordering::Acquire) != ttbr1
+        {
+            return false;
+        }
+        match entry
+            .ttbr0
+            .compare_exchange(ttbr0, 0, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                entry.ttbr1.store(0, Ordering::Release);
+                true
+            }
+            Err(_) => false,
         }
     }
 

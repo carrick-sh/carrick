@@ -26,20 +26,22 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{
-    CowSupplyDecision, ForkStockReply, StoppedForkCrossing, classify_native_cow_supply,
-    reclaim_fork_stock, retain_custody_rows, serve_child_descriptor_settlement,
-    serve_child_reclaim, serve_child_retire, serve_exec_adopt, serve_exec_cancel,
-    serve_exec_settle, serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
+    CowSupplyDecision, DynamicRingRead, DynamicRingWrite, ForkStockReply, RetainedRingRead,
+    RetainedRingWrite, RingReadRecord, RingWriteRecord, StoppedForkCrossing,
+    classify_native_cow_supply, reclaim_fork_stock, retain_custody_rows, retain_ring_read,
+    retain_ring_write, serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire,
+    serve_exec_adopt, serve_exec_cancel, serve_exec_settle, serve_return_settlement,
+    serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
 use carrick_el1_abi::{
-    AARCH64_KERNEL_CONTROL_SIZE, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE,
-    EL1_DYNAMIC_METADATA_BASE, EL1_REGION_BASE, EL1_REGION_SIZE, EntryMmKey, ForkCapacityResource,
-    ForkStockRefusal, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE, GRANT_OP_COW_SUPPLY,
-    GRANT_OP_EXEC_ADOPT, GRANT_OP_EXEC_CANCEL, GRANT_OP_EXEC_SETTLE, GRANT_OP_ROOT_FORK_SEED,
-    GRANT_OP_WAIT_CHANNEL_WAKE, METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID,
-    METADATA_GRANT_ERR_NATIVE_SERVICE, ReservationMm, VforkBorrower, VforkLifecycleKind,
+    AARCH64_KERNEL_CONTROL_SIZE, EL1_REGION_BASE, EL1_REGION_SIZE, EntryMmKey,
+    ForkCapacityResource, ForkStockRefusal, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
+    GRANT_OP_COW_SUPPLY, GRANT_OP_EXEC_ADOPT, GRANT_OP_EXEC_CANCEL, GRANT_OP_EXEC_SETTLE,
+    GRANT_OP_RETURN_SETTLE, GRANT_OP_ROOT_FORK_SEED, GRANT_OP_WAIT_CHANNEL_WAKE,
+    METADATA_GRANT_ERR_DENIED, METADATA_GRANT_ERR_INVALID, METADATA_GRANT_ERR_NATIVE_SERVICE,
+    ReservationMm, VforkBorrower, VforkLifecycleKind,
 };
 use carrick_guest_arch::{CpuId, KernelVa};
 use carrick_hal::fork_stock::crossing::{
@@ -96,31 +98,39 @@ pub(crate) fn service_soft_fork_stock(
     serve_fork_stock_crossing(&mut crossing).map(ForkStockReply::word)
 }
 
-/// Resolve and retain an aligned ring-owned `T` at `address`, whether it lives
-/// in the fixed EL1 bootstrap metadata region or a dynamically granted extent
-/// in `aperture`.
-fn retain_soft_ring_record<T>(
-    region: RetainedAbiRegion<'_>,
-    aperture: &SoftAperture,
+/// Retain a sealed read-only ring record `T` at `address`, whether it lives in
+/// the fixed EL1 bootstrap metadata region or a dynamically granted extent in
+/// `aperture`.
+fn retain_soft_ring_read<'a, T: RingReadRecord>(
+    region: RetainedAbiRegion<'a>,
+    aperture: &'a SoftAperture,
     address: KernelVa,
-) -> Option<(
-    core::ptr::NonNull<T>,
-    Option<crate::facade::SoftMetadataPin>,
-)> {
-    let size = core::mem::size_of::<T>();
-    let align = core::mem::align_of::<T>();
-    if address.raw() >= EL1_DYNAMIC_METADATA_BASE {
-        let (ptr, pin) = aperture.pin_range(address.raw(), size, align).ok()?;
-        return Some((ptr.cast::<T>(), Some(pin)));
+) -> Option<RetainedRingRead<'a, T, crate::facade::SoftMetadataPin>> {
+    retain_ring_read::<T, _>(region, address, |addr, size, align| {
+        let (ptr, pin) = aperture.pin_range(addr, size, align).ok()?;
+        // SAFETY: `aperture.pin_range` verified bounds, alignment, and pins the
+        // soft metadata extent for the lifetime of `pin`.
+        Some(unsafe { DynamicRingRead::new(ptr, size, pin) })
+    })
+}
+
+/// Retain a sealed exclusively-writable ring record `T` at `address` for this
+/// synchronously stopped CPU crossing.
+///
+/// # Safety
+/// Caller guarantees exclusive mutable access to the target record for `'a`.
+unsafe fn retain_soft_ring_write<'a, T: RingWriteRecord>(
+    region: RetainedAbiRegion<'a>,
+    aperture: &'a SoftAperture,
+    address: KernelVa,
+) -> Option<RetainedRingWrite<'a, T, crate::facade::SoftMetadataPin>> {
+    // SAFETY: caller guarantees exclusive access across this stopped crossing.
+    unsafe {
+        retain_ring_write::<T, _>(region, address, |addr, size, align| {
+            let (ptr, pin) = aperture.pin_range(addr, size, align).ok()?;
+            Some(DynamicRingWrite::new(ptr, size, pin))
+        })
     }
-    let boot_end = EL1_BOOTSTRAP_METADATA_BASE.checked_add(EL1_BOOTSTRAP_METADATA_SIZE)?;
-    let end = address.raw().checked_add(u64::try_from(size).ok()?)?;
-    if address.raw() < EL1_BOOTSTRAP_METADATA_BASE || end > boot_end {
-        return None;
-    }
-    let offset = usize::try_from(address.raw().checked_sub(EL1_REGION_BASE)?).ok()?;
-    let ptr = region.record_ptr::<T>(offset)?;
-    Some((core::ptr::NonNull::new(ptr)?, None))
 }
 
 /// Settle one retained native-exec predecessor MM on soft A64 after its
@@ -199,7 +209,15 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
             KernelVa::new(args[0]),
             args[1],
             ttbr0,
-            |address, size, align| aperture.pin_range(address, size, align).ok(),
+            |address| {
+                // SAFETY: `cpu` is synchronously stopped at its op-14 crossing
+                // and exclusively owns its `RootForkSeed` wire record.
+                unsafe {
+                    retain_soft_ring_write::<carrick_el1_abi::service::RootForkSeed>(
+                        region, aperture, address,
+                    )
+                }
+            },
             |capability, record| stock.serve_root_fork_seed(capability, record),
             |execution, executable| {
                 let mut state = stock.lock();
@@ -224,7 +242,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 ttbr0,
                 carrier,
                 |manifest_address| {
-                    retain_soft_ring_record::<carrick_el1_abi::service::ExecSuccessorManifest>(
+                    retain_soft_ring_read::<carrick_el1_abi::service::ExecSuccessorManifest>(
                         region,
                         aperture,
                         manifest_address,
@@ -233,9 +251,17 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 |receipt, manifest, execution| {
                     stock.validate_exec_preparation(receipt, manifest, execution)
                 },
+                |execution, successor_handle, predecessor_custody| {
+                    stock.lock().owner.validate_exec_replacement(
+                        execution,
+                        successor_handle,
+                        predecessor_custody,
+                    )
+                },
                 |receipt, manifest, execution| {
                     stock.take_exec_preparation(receipt, manifest, execution)
                 },
+                |receipt| stock.abort_exec_adopted_refusal(receipt),
                 |execution, successor_handle, root, asid, physical, predecessor_custody| {
                     let mut state = stock.lock();
                     state
@@ -347,22 +373,40 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
         GRANT_OP_COW_SUPPLY => {
             let decision = {
                 let state = stock.lock();
-                classify_native_cow_supply(&state.owner, region, cpu, ttbr0, args[0], args[1])
+                classify_native_cow_supply(
+                    &state.owner,
+                    region,
+                    cpu,
+                    ttbr0,
+                    args[0],
+                    args[1],
+                    |execution, handle| {
+                        state
+                            .owner
+                            .is_live_registered_root(handle, execution.context.root)
+                            .then_some(())
+                    },
+                )
             };
             match decision {
                 CowSupplyDecision::NativeChild => Ok([METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]),
-                CowSupplyDecision::Root { execution, window } => {
-                    if super::fault_supply::serve_soft_root_cow_op6(
+                CowSupplyDecision::Root(authenticated) => {
+                    match super::fault_supply::serve_soft_root_cow_op6(
                         stage2,
                         stock,
                         region,
                         cpu,
-                        execution.context.root,
-                        window,
+                        authenticated,
                     )? {
-                        Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
-                    } else {
-                        Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0])
+                        super::fault_supply::SoftOp6CowOutcome::Supplied => {
+                            Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
+                        }
+                        super::fault_supply::SoftOp6CowOutcome::Contended => {
+                            Ok([METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0])
+                        }
+                        super::fault_supply::SoftOp6CowOutcome::Denied => {
+                            Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0])
+                        }
                     }
                 }
                 CowSupplyDecision::Denied => Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]),
@@ -378,11 +422,17 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 args3,
                 ttbr0,
                 &carrick_kernel::el1_zone::complete_host_object_wake,
-                |region, execution, excluded| {
+                |execution, retire| {
+                    stock
+                        .lock()
+                        .owner
+                        .authenticate_child_retire(execution, retire)
+                },
+                |region, auth, excluded| {
                     if let Some(pool) = region.cow_grant_pool() {
-                        stock.lock().owner.settle_native_cow_grants_for_execution(
+                        stock.lock().owner.settle_authenticated_child_cow(
                             &mut NoTableLedger,
-                            execution,
+                            auth,
                             pool,
                             excluded,
                         )?;
@@ -390,8 +440,9 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     }
                     Ok(())
                 },
-                |region, zone, execution| {
-                    let successor_mm = ReservationMm::new(execution.binding.mm.raw());
+                |_| Ok(()),
+                |region, zone, auth| {
+                    let successor_mm = ReservationMm::new(auth.execution().binding.mm.raw());
                     if let Some(receipt) =
                         successor_mm.and_then(|s| stock.find_exec_predecessor_by_successor(s))
                         && !settle_soft_exec_predecessor(
@@ -410,7 +461,87 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     }
                     true
                 },
-                |execution, retire| stock.lock().owner.retire_child(execution, retire),
+                |auth, retire| {
+                    stock
+                        .lock()
+                        .owner
+                        .commit_authenticated_child_retire(auth, retire)
+                },
+            )
+        }
+        GRANT_OP_RETURN_SETTLE => {
+            let crossing_stage2 = SoftCrossingStage2::new(stage2);
+            let Some((_, zone)) = stopped_records(region, cpu) else {
+                return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
+            };
+            serve_return_settlement(
+                region,
+                &crossing_stage2,
+                stock.return_settlement(),
+                cpu,
+                args3,
+                ttbr0,
+                &carrick_kernel::el1_zone::complete_host_object_wake,
+                |_binding, mm, root| {
+                    let state = stock.lock();
+                    state.owner.child_root(mm) == Some(root) && !state.owner.is_quarantined(mm)
+                },
+                |excluded| {
+                    let Some(pool) = region.cow_grant_pool() else {
+                        return Ok(());
+                    };
+                    let Some(mm) = ReservationMm::new(excluded.key()) else {
+                        return Ok(());
+                    };
+                    let mut state = stock.lock();
+                    if let Some(owner) = state.owner.child_owner(mm)
+                        && let Some(root) = state.owner.live_child_root(owner)
+                    {
+                        state.owner.settle_native_cow_grants(
+                            &mut NoTableLedger,
+                            owner,
+                            root,
+                            pool,
+                            excluded,
+                        )?;
+                    }
+                    Ok(())
+                },
+                |excluded| {
+                    let Some(active) = ReservationMm::new(excluded.key()) else {
+                        return Ok(());
+                    };
+                    let mut state = stock.lock();
+                    let inventory = state.inventory();
+                    // SAFETY: `crossing_stage2` retains the stock's arenas RW.
+                    unsafe {
+                        reclaim_fork_stock(
+                            &mut state.owner,
+                            &mut NoTableLedger,
+                            &crossing_stage2,
+                            aperture,
+                            inventory.as_deref(),
+                            region,
+                            zone,
+                            active.into(),
+                            &mut &crossing_stage2,
+                        )
+                    }
+                    .map(|_| ())
+                    .map_err(|error| {
+                        TrapError::Hypervisor(format!(
+                            "soft settlement quarantine reclaim: {error:?}"
+                        ))
+                    })
+                },
+                |mm| {
+                    let state = stock.lock();
+                    let root = state
+                        .owner
+                        .child_root(mm)
+                        .filter(|_| !state.owner.is_quarantined(mm))?;
+                    Some((root, state.owner.loan_names(mm)))
+                },
             )
         }
         GRANT_OP_CHILD_RECLAIM => {
@@ -613,10 +744,15 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
         let accepted = serve_child_descriptor_settlement(
             &mut state.owner,
             &mut NoTableLedger,
-            region,
             execution,
             settlement,
-            |address, len, align| aperture.pin_range(address, len, align).ok(),
+            |reply_address| {
+                retain_soft_ring_read::<carrick_el1_abi::PortalGrantSlot>(
+                    region,
+                    aperture,
+                    reply_address,
+                )
+            },
             |backing| backing.release_unused_in(&mut stage2.stage2()),
         )?;
         Ok(ForkStockReply::answered(accepted))

@@ -2089,6 +2089,26 @@ where
     // MM's, as on HVF without a process context.
     let root_mm = root_ctx.shared().mm().id().raw();
     engine.bind_task_snapshot_identity(root_mm, root_mm);
+    {
+        let root_ttbr0 = engine
+            .vcpu()
+            .get_sys_reg(carrick_hal::SysReg::Ttbr0)
+            .map_err(|e| carrier_failed(format!("read soft initial root TTBR0: {e}")))?;
+        let root_gpa =
+            carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                root_ttbr0 & carrick_aarch64::fork_crossing::AARCH64_ROOT_ADDRESS_MASK,
+            ))
+            .ok_or_else(|| carrier_failed("soft initial root TTBR0 unaligned".into()))?;
+        let mm = carrick_el1_abi::ReservationMm::new(root_mm)
+            .ok_or_else(|| carrier_failed("soft initial root MM invalid".into()))?;
+        // A fresh zeroed EL1 region's initial `SharedReservations::publish`
+        // stamps `epoch + 1 == 1` (`NonZeroU64::MIN`) on both the root's
+        // `ReservationRoot` and its admitted `SpaceEntry` notifications.
+        engine
+            .vm()
+            .register_root_mm(mm, NonZeroU64::MIN, root_gpa)
+            .map_err(|e| carrier_failed(format!("register soft root MM in fork stock: {e:?}")))?;
+    }
     let visible_pid = carrick_kernel::namespace::pid::ns_visible_task_pid(root_ctx.task())
         .ok_or_else(|| carrier_failed("soft root task has no namespace identity".to_owned()))?;
     let visible_tid = carrick_kernel::namespace::pid::ns_visible_thread_tid(root_ctx.thread())
@@ -2512,11 +2532,23 @@ where
         .vcpu()
         .get_sys_reg(carrick_hal::SysReg::Ttbr0)
         .map_err(|e| format!("read soft root TTBR0 for COW check: {e}"))?;
-    if engine
-        .vm()
-        .try_serve_root_cow_fault(root_mm, far, ttbr0, is_write_permission)
-        .map_err(|e| format!("serve soft root COW fault: {e}"))?
-    {
+    let cow_supplied = loop {
+        match engine
+            .vm()
+            .try_serve_root_cow_fault(root_mm, far, ttbr0, is_write_permission)
+            .map_err(|e| format!("serve soft root COW fault: {e}"))?
+        {
+            crate::facade::SoftRootCowOutcome::Supplied => break true,
+            crate::facade::SoftRootCowOutcome::NotCow => break false,
+            crate::facade::SoftRootCowOutcome::Contended(wait) => {
+                let venue = carrick_kernel::dispatch::carrier_loop::OwnerWaitVenue::published()?;
+                carrick_kernel::dispatch::carrier_loop::wait_for_owner_memory_release(
+                    venue, pre_ctx, wait, wake_slot,
+                )?;
+            }
+        }
+    };
+    if cow_supplied {
         return Ok(SoftEl0FaultVerdict::Resumed);
     }
     let (resolved, _owner_waits) = resolve_host_first_touch_with_owner_wait(

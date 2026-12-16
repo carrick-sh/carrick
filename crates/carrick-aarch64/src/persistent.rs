@@ -1080,9 +1080,11 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
     /// `HostReadyWait` reply completes as an owner-wait so the member parks on
     /// its own host-readiness queue; a refusal or unsupported source reply
     /// records a carrier refusal count and completes as `Refused`.
-    pub fn supply_host_file(
+    pub fn supply_host_file<Cap>(
         self,
+        resolve_capability: impl FnOnce(carrick_core_abi::service::ExecCapabilityId) -> Option<Cap>,
         serve: impl FnOnce(
+            Cap,
             carrick_core_abi::service::ServiceRequest,
             &mut [u8],
         ) -> Result<
@@ -1090,19 +1092,32 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
             carrick_hal::fork_stock::NativeHostFileRefused,
         >,
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
-        self.supply_host_file_with_sources(|_| None, |request, record, _| serve(request, record))
+        self.supply_host_file_with_sources(
+            resolve_capability,
+            |_| None,
+            |cap, request, record, _| serve(cap, request, record),
+        )
     }
 
-    /// Serve a `ServiceOperation::HostFile` ticket with optional native child
-    /// `ForkHostBackingCustody` access (handling `Readlinkat` `/proc/self/exe`
-    /// and `MapPrivate` private-file source retention + failure rollback,
-    /// matching HVF's `NativeService::serve_host_file`).
-    pub fn supply_host_file_with_sources(
+    /// Serve a `ServiceOperation::HostFile` ticket with typed capability
+    /// authentication and live descendant `ForkHostBackingCustody` admission
+    /// (handling `Readlinkat` `/proc/self/exe` and `MapPrivate` private-file
+    /// source retention + failure rollback, matching HVF's
+    /// `NativeService::serve_host_file`).
+    ///
+    /// Authenticates `capability` via `resolve_capability` and (for
+    /// `ServiceOrigin::Descendant`) live child custody + `prepare_private_mapping`
+    /// BEFORE invoking `serve`: a foreign capability, unparseable record, or
+    /// stale/quarantined descendant is refused without invoking `serve` or
+    /// mutating source custody (#4145 P0-7).
+    pub fn supply_host_file_with_sources<Cap>(
         mut self,
+        resolve_capability: impl FnOnce(carrick_core_abi::service::ExecCapabilityId) -> Option<Cap>,
         mut with_sources: impl FnMut(
             &mut dyn FnMut(&mut carrick_hal::fork_stock::ForkHostBackingCustody),
         ) -> Option<()>,
         serve: impl FnOnce(
+            Cap,
             carrick_core_abi::service::ServiceRequest,
             &mut [u8],
             Option<std::sync::Arc<dyn carrick_hal::fork_stock::ExecutableIdentity>>,
@@ -1112,45 +1127,74 @@ impl<P: Send + 'static, R: Send + 'static> RetainedNativeService<P, R> {
         >,
     ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
         let request = self.request();
-        if !matches!(
-            request.operation,
-            carrick_core_abi::service::ServiceOperation::HostFile { .. }
-        ) {
+        let carrick_core_abi::service::ServiceOperation::HostFile { capability, .. } =
+            request.operation
+        else {
             return Err(TrapError::Hypervisor(
                 "retained native service rejected supply_host_file on non-HostFile".into(),
             ));
-        }
+        };
+        let Some(capability_authority) = resolve_capability(capability) else {
+            return self.refuse();
+        };
         let payload = self.payload.as_mut().ok_or_else(|| {
             TrapError::Hypervisor("retained native service missing host-file payload".into())
         })?;
-        let operation =
+        let Ok(operation) =
             carrick_core_abi::host_file::HostFileRequestView::parse(payload.bytes_mut())
-                .ok()
-                .map(|view| view.header().op);
-        let executable = if operation == Some(carrick_core_abi::host_file::HostFileOp::Readlinkat) {
-            let mut found = None;
-            with_sources(&mut |sources| {
-                found = sources.executable();
-            });
-            found
+                .map(|view| view.header().op)
+        else {
+            return self.refuse();
+        };
+        let is_descendant = matches!(
+            request.identity.birth.origin,
+            carrick_core_abi::service::ServiceOrigin::Descendant
+        );
+        let executable = if is_descendant {
+            match operation {
+                carrick_core_abi::host_file::HostFileOp::Readlinkat => {
+                    let mut found = None;
+                    if with_sources(&mut |sources| {
+                        found = sources.executable();
+                    })
+                    .is_none()
+                    {
+                        return self.refuse();
+                    }
+                    found
+                }
+                carrick_core_abi::host_file::HostFileOp::MapPrivate => {
+                    let mut admitted = None;
+                    let bytes = payload.bytes_mut();
+                    if with_sources(&mut |sources| {
+                        admitted = Some(sources.prepare_private_mapping(bytes));
+                    })
+                    .is_none()
+                    {
+                        return self.refuse();
+                    }
+                    match admitted {
+                        Some(Err(_)) | None => return self.refuse(),
+                        Some(Ok(false)) => return self.finish(true),
+                        Some(Ok(true)) => None,
+                    }
+                }
+                _ => {
+                    if with_sources(&mut |_| ()).is_none() {
+                        return self.refuse();
+                    }
+                    None
+                }
+            }
         } else {
             None
         };
-        if operation == Some(carrick_core_abi::host_file::HostFileOp::MapPrivate) {
-            let mut admitted = None;
-            let bytes = payload.bytes_mut();
-            let ran = with_sources(&mut |sources| {
-                admitted = Some(sources.prepare_private_mapping(bytes));
-            });
-            if ran.is_some() {
-                match admitted {
-                    Some(Err(_)) | None => return self.refuse(),
-                    Some(Ok(false)) => return self.finish(true),
-                    Some(Ok(true)) => {}
-                }
-            }
-        }
-        match serve(request, payload.bytes_mut(), executable) {
+        match serve(
+            capability_authority,
+            request,
+            payload.bytes_mut(),
+            executable,
+        ) {
             Ok(carrick_hal::fork_stock::NativeHostFileReply::Replied(None)) => self.finish(true),
             Ok(reply @ carrick_hal::fork_stock::NativeHostFileReply::HostReadyWait { .. }) => {
                 let wait = reply.owner_wait(request.identity.birth.mm).ok_or_else(|| {
@@ -1363,6 +1407,17 @@ mod retained_native_service_tests {
         carrick_core_abi::service::ServiceRequest,
         NonNull<ThreadControlSlot>,
     ) {
+        setup_service_fixture_with_origin(operation, ServiceOrigin::Initial)
+    }
+
+    fn setup_service_fixture_with_origin(
+        operation: ServiceOperation,
+        origin: ServiceOrigin,
+    ) -> (
+        carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
+        carrick_core_abi::service::ServiceRequest,
+        NonNull<ThreadControlSlot>,
+    ) {
         let mut region = carrick_test_support::TestEl1Region::zeroed();
         let base = region.as_mut_ptr();
         let control_offset = (EL1_BOOTSTRAP_METADATA_BASE - EL1_REGION_BASE) as usize;
@@ -1411,7 +1466,7 @@ mod retained_native_service_tests {
         control.bind_zone_record(record);
 
         let birth = ServiceBirth {
-            origin: ServiceOrigin::Initial,
+            origin,
             process: TaskKey {
                 id: TaskId::from_registry_allocation(NonZeroI32::new(101).unwrap()),
                 serial: TaskSerial::from_registry_allocation(generation),
@@ -1894,11 +1949,35 @@ mod retained_native_service_tests {
             .unwrap(),
         };
 
+        let expected_cap = ExecCapabilityId::new(NonZeroU64::MIN);
+        let encode_record =
+            |region: &mut carrick_test_support::TestEl1Region,
+             op: carrick_core_abi::host_file::HostFileOp| {
+                // SAFETY: payload sits inside the exclusively owned bootstrap region.
+                let slice = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        region.as_mut_ptr().add(payload_offset),
+                        payload_len,
+                    )
+                };
+                carrick_core_abi::host_file::encode(
+                    slice,
+                    carrick_core_abi::host_file::HostFileHeader {
+                        op,
+                        table: [0; 3],
+                        fd: 1,
+                        flags: 0,
+                        args: [0; 4],
+                    },
+                    &[],
+                    0,
+                )
+                .unwrap();
+            };
+
         // 1. Replied(None): edits pinned payload in place and completes Supplied.
         let (mut region, request, control_ptr) = setup_service_fixture(make_op(64));
-        unsafe {
-            *region.as_mut_ptr().add(payload_offset) = 0xA5;
-        }
+        encode_record(&mut region, carrick_core_abi::host_file::HostFileOp::Read);
         let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
         let service = unsafe {
             RetainedNativeService::<(), ()>::take(
@@ -1913,15 +1992,28 @@ mod retained_native_service_tests {
         .unwrap()
         .expect("pending HostFile notice");
         service
-            .supply_host_file(|req, bytes| {
-                assert_eq!(req.identity, request.identity);
-                assert_eq!(bytes[0], 0xA5);
-                bytes[1] = 0x5A;
-                Ok(NativeHostFileReply::Replied(None))
-            })
+            .supply_host_file(
+                |cap| (cap == expected_cap).then_some(()),
+                |(), req, bytes| {
+                    assert_eq!(req.identity, request.identity);
+                    let view =
+                        carrick_core_abi::host_file::HostFileRequestView::parse(bytes).unwrap();
+                    assert_eq!(
+                        view.header().op,
+                        carrick_core_abi::host_file::HostFileOp::Read
+                    );
+                    view.reply(0, &[]).unwrap();
+                    Ok(NativeHostFileReply::Replied(None))
+                },
+            )
             .expect("host-file supply must succeed");
-        let reply_byte = unsafe { *region.as_ptr().add(payload_offset + 1) };
-        assert_eq!(reply_byte, 0x5A);
+        let reply = unsafe {
+            carrick_core_abi::host_file::reply(core::slice::from_raw_parts(
+                region.as_ptr().add(payload_offset),
+                payload_len,
+            ))
+        };
+        assert_eq!(reply.map(|r| r.result), Some(0));
         let control = unsafe { control_ptr.as_ref() };
         assert_eq!(
             control.service.consume(request.identity),
@@ -1930,6 +2022,7 @@ mod retained_native_service_tests {
 
         // 2. HostReadyWait: completes as ServiceResult::Wait on the requester's MM.
         let (mut region, request, control_ptr) = setup_service_fixture(make_op(63));
+        encode_record(&mut region, carrick_core_abi::host_file::HostFileOp::Read);
         let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
         let service = unsafe {
             RetainedNativeService::<(), ()>::take(
@@ -1946,7 +2039,10 @@ mod retained_native_service_tests {
         let expected_wait =
             carrick_core_abi::PortalOwnerWait::host_readiness(request.identity.birth.mm, 7);
         service
-            .supply_host_file(|_, _| Ok(NativeHostFileReply::HostReadyWait { revision: 7 }))
+            .supply_host_file(
+                |cap| (cap == expected_cap).then_some(()),
+                |(), _, _| Ok(NativeHostFileReply::HostReadyWait { revision: 7 }),
+            )
             .expect("host-file wait must complete cleanly");
         let control = unsafe { control_ptr.as_ref() };
         assert_eq!(
@@ -1957,6 +2053,7 @@ mod retained_native_service_tests {
         // 3. NativeHostFileRefused: records RefusalVenue::Carrier on ordinal 64
         //    and completes as ServiceResult::Refused.
         let (mut region, request, control_ptr) = setup_service_fixture(make_op(64));
+        encode_record(&mut region, carrick_core_abi::host_file::HostFileOp::Read);
         let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
         let service = unsafe {
             RetainedNativeService::<(), ()>::take(
@@ -1971,7 +2068,10 @@ mod retained_native_service_tests {
         .unwrap()
         .expect("pending refused HostFile notice");
         service
-            .supply_host_file(|_, _| Err(NativeHostFileRefused))
+            .supply_host_file(
+                |cap| (cap == expected_cap).then_some(()),
+                |(), _, _| Err(NativeHostFileRefused),
+            )
             .expect("refused host-file must complete cleanly");
         let counters = unsafe {
             &*(region
@@ -2009,11 +2109,119 @@ mod retained_native_service_tests {
         .unwrap()
         .expect("pending Crossing notice");
         let err = service
-            .supply_host_file(|_, _| panic!("non-HostFile must not invoke host-file server"))
+            .supply_host_file(
+                |_| Some(()),
+                |(), _, _| panic!("non-HostFile must not invoke host-file server"),
+            )
             .expect_err("supply_host_file must reject non-HostFile ticket");
         assert!(
             err.to_string().contains("non-HostFile"),
             "unexpected error: {err}"
         );
+
+        // 5. P0-7 negative witness: foreign ExecCapabilityId refuses without
+        //    invoking the file service or touching child source custody.
+        let foreign_cap = ExecCapabilityId::new(NonZeroU64::new(0xdead_beef).unwrap());
+        let (mut region, request, control_ptr) =
+            setup_service_fixture(ServiceOperation::HostFile {
+                capability: foreign_cap,
+                payload: HostFilePayloadDescriptor::checked(
+                    GuestVa::new(payload_va),
+                    GuestLen::new(payload_len as u64),
+                    NativeOrdinal::new(64),
+                )
+                .unwrap(),
+            });
+        encode_record(
+            &mut region,
+            carrick_core_abi::host_file::HostFileOp::MapPrivate,
+        );
+        let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                region_ptr,
+                (),
+                NonZeroU64::MIN,
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap host-file payload must not invoke dynamic pin_range"),
+            )
+        }
+        .unwrap()
+        .expect("pending foreign-cap HostFile notice");
+        let mut source_calls = 0usize;
+        let mut serve_calls = 0usize;
+        service
+            .supply_host_file_with_sources(
+                |cap| (cap == expected_cap).then_some(()),
+                |_| {
+                    source_calls += 1;
+                    Some(())
+                },
+                |(), _, _, _| {
+                    serve_calls += 1;
+                    Ok(NativeHostFileReply::Replied(None))
+                },
+            )
+            .expect("foreign capability must complete Refused");
+        assert_eq!(source_calls, 0, "foreign capability must not touch sources");
+        assert_eq!(
+            serve_calls, 0,
+            "foreign capability must not invoke file service"
+        );
+        let control = unsafe { control_ptr.as_ref() };
+        assert_eq!(
+            control.service.consume(request.identity),
+            Ok(ServiceResult::Refused)
+        );
+
+        // 6. P0-7 negative witness: descendant MapPrivate / Readlinkat / Read
+        //    with stale/absent child source custody (`with_sources` -> None)
+        //    refuses BEFORE invoking the file service (never skips
+        //    `prepare_private_mapping`).
+        for op in [
+            carrick_core_abi::host_file::HostFileOp::MapPrivate,
+            carrick_core_abi::host_file::HostFileOp::Readlinkat,
+            carrick_core_abi::host_file::HostFileOp::Read,
+        ] {
+            let (mut region, request, control_ptr) = setup_service_fixture_with_origin(
+                make_op(64),
+                carrick_core_abi::service::ServiceOrigin::Descendant,
+            );
+            encode_record(&mut region, op);
+            let region_ptr = NonNull::new(region.as_mut_ptr()).unwrap();
+            let service = unsafe {
+                RetainedNativeService::<(), ()>::take(
+                    region_ptr,
+                    (),
+                    NonZeroU64::MIN,
+                    SlotId::new(0),
+                    noop_deliver,
+                    |_, _, _| panic!("bootstrap payload must not pin dynamic"),
+                )
+            }
+            .unwrap()
+            .expect("pending descendant HostFile notice");
+            let mut serve_calls = 0usize;
+            service
+                .supply_host_file_with_sources(
+                    |cap| (cap == expected_cap).then_some(()),
+                    |_| None,
+                    |(), _, _, _| {
+                        serve_calls += 1;
+                        Ok(NativeHostFileReply::Replied(None))
+                    },
+                )
+                .expect("stale descendant must complete Refused");
+            assert_eq!(
+                serve_calls, 0,
+                "stale descendant {op:?} must never invoke file service"
+            );
+            let control = unsafe { control_ptr.as_ref() };
+            assert_eq!(
+                control.service.consume(request.identity),
+                Ok(ServiceResult::Refused)
+            );
+        }
     }
 }
