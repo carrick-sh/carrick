@@ -387,10 +387,9 @@ impl PreemptionState {
         let next_ticket = self.next_ticket();
         let now = self.clock.now();
         let deadline = {
-            let residency = self
-                .residencies
-                .get_mut(&executor)
-                .expect("eligibility checked residency presence");
+            let Some(residency) = self.residencies.get_mut(&executor) else {
+                return false;
+            };
             residency.signal_slice_refreshes = residency.signal_slice_refreshes.saturating_add(1);
             residency.ticket = next_ticket;
             residency.start = now;
