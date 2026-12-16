@@ -204,6 +204,33 @@ where
     Ok(resolution)
 }
 
+/// Resume a suspended owner-venue output completion (`RetainedOutputCompletion`)
+/// after authenticating `lease` against `context`. Shared by HVF
+/// (`vcpu_loop/mod.rs`) and Soft A64 (`SoftA64ExitService`).
+pub(super) fn resume_retained_output<M: carrick_guest_mem::CurrentMmMemory>(
+    context: &carrick_kernel::kernel::KernelContext,
+    lease: &carrick_kernel::kernel::objects::ThreadExecutionLease,
+    memory: &mut M,
+    pending: Box<carrick_kernel::kernel::continuation::output::RetainedOutputCompletion>,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+) -> Result<carrick_kernel::dispatch::DispatchOutcome, carrick_kernel::run_result::RuntimeError> {
+    use carrick_kernel::dispatch::DispatchError;
+    use carrick_kernel::kernel::continuation::CompletionFoldError;
+    let resume = || -> Result<carrick_kernel::dispatch::DispatchOutcome, DispatchError> {
+        context
+            .thread()
+            .validate_running_execution_lease(lease)
+            .map_err(|_| {
+                DispatchError::CompletionInvariant(CompletionFoldError::ExecutionAuthority)
+            })?;
+        let identity = lease.task_state_authority().map_err(|_| {
+            DispatchError::CompletionInvariant(CompletionFoldError::ExecutionAuthority)
+        })?;
+        pending.resume(context, memory, identity, &dispatcher.fs_view())
+    };
+    resume().map_err(carrick_kernel::run_result::RuntimeError::Dispatch)
+}
+
 /// Transfer a proven `NativeFatal` owner-wait obligation to native signal
 /// custody, the one shared step every carrier takes (#3918): publish the
 /// loaded task's host-signal ingress first, so native ingress owns the kill,
