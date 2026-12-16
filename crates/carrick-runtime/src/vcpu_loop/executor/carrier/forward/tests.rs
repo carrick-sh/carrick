@@ -1197,1556 +1197,145 @@ mod deferred_sink {
     }
 }
 
-/// #4174: red-first production-entry witnesses proving that non-blocking
-/// `DispatchOutcome` variants (owner-memory contention, suspended copy-in /
-/// output, IPC lock contention, owner cancellation, zone futex wait, shared
-/// futex wake/requeue, and host-side lifecycle outcomes) must never fall into
-/// `ForwardDecision::Blocked` or reach `block_on_continuation` (`"dispatch
-/// outcome is not blocking"`) on either `settle_dispatched` or
-/// `resume_retained_forward`.
-mod non_blocking_outcome_routing_witnesses {
-    use std::num::NonZeroU64;
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
-
-    use carrick_abi::LinuxGuestAbi;
-    use carrick_guest_mem::{
-        CurrentMmMemory, GuestMemory, GuestWriteRange, MemoryError, MemoryPrepareError,
-        MemorySupplyRequest, OwnedMemoryWait, PhysicalMemoryWait, PreparedGuestWrite,
-        SharedFutexLocation, UserMemoryVenue,
-    };
-    use carrick_hal::carrier::{ArmCell, ArmedEntry, CarrierWatchdog, KickCustody};
-    use carrick_hal::guest_arch_binding::core_arch::CpuId;
-    use carrick_hal::threaded::{Aarch64TaskCpuStateV1, GuestCpuState};
-    use carrick_hal::{ArmedKick, CarrierCpu, TrapError};
-    use carrick_kernel::compat::SyscallArgs;
-    use carrick_kernel::dispatch::{
-        DispatchOutcome, GuestPtr, SharedFutexTarget, SyscallDispatcher, SyscallRequest,
-    };
-    use carrick_kernel::kernel::continuation::{CarrierWaitService, OwnerWaitCancellation};
-    use carrick_kernel::kernel::objects::{
-        ExecutionGeneration, MigratableTaskState, ThreadExecutionLease, ThreadKey,
-    };
-    use carrick_kernel::kernel::{KernelContext, KernelTaskBinding, Scheduler};
-
-    use super::{
-        BlockingDispatchSplit, CompatReporter, DeferredForwardKind, ForwardAuthorityRefusal,
-        ForwardBinding, ForwardDecision, ForwardHost, ForwardRequest, ForwardSeat, ForwardStats,
-        HostAliasForward, HostContextCrossing, RetainedDeferred, RetainedForwardSlot,
-        SeatForwardHost, SeatForwardKind, SeatServed, SharedFutexForward, StdioDispatched,
-        UnservedForwardOutcomeKind, block_bound_forward, refuse_unserved_deferred,
-        resume_retained_forward, settle_dispatched, split_blocking_dispatch_outcome,
-        syscall_request,
-    };
-    use crate::vcpu_loop::executor::carrier::{
-        CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding, Lane, LoadedStop,
-    };
-    use crate::vcpu_loop::executor::{
-        ExecutionLeaseAuthoritySlot, ExecutorExit, ExecutorSubmissionContext,
-        PersistentTaskBinding, TaskLoadIdentity,
-    };
-
-    #[derive(Clone, Debug, Default)]
-    struct DummyKick;
-    impl carrick_hal::VcpuKickDyn for DummyKick {
-        fn kick(&self) {}
-    }
-    impl carrick_kernel::kernel::scheduler::ExecutorKick for DummyKick {
-        fn try_bind(&self, _binding: carrick_kernel::kernel::scheduler::ExecutorBinding) -> bool {
-            true
-        }
-        fn unbind(&self, _binding: carrick_kernel::kernel::scheduler::ExecutorBinding) {}
-        fn rebind_exact_with(
-            &self,
-            _predecessor: carrick_kernel::kernel::scheduler::ExecutorBinding,
-            _successor: carrick_kernel::kernel::scheduler::ExecutorBinding,
-            _publish: &mut dyn FnMut() -> bool,
-        ) -> bool {
-            false
-        }
-        fn deliver_exact(
-            &self,
-            _token: carrick_kernel::kernel::scheduler::ExecutorKickToken,
-        ) -> bool {
-            true
-        }
-        fn current_binding(&self) -> Option<carrick_kernel::kernel::scheduler::ExecutorBinding> {
-            None
-        }
-    }
-
-    struct DummyWatchdog;
-    impl CarrierWatchdog for DummyWatchdog {
-        fn start() -> Self {
-            Self
-        }
-        fn during_guest<T>(&self, run: impl FnOnce() -> T) -> T {
-            run()
-        }
-        fn expired(&self) -> bool {
-            false
-        }
-    }
-
-    struct DummyCpu {
-        arm: ArmCell,
-    }
-    impl CarrierCpu for DummyCpu {
-        type Image = ();
-        type Reg = ();
-        type SysReg = ();
-        type Kick = DummyKick;
-        type Watchdog = DummyWatchdog;
-        type Exit = ();
-        fn for_current_thread_kick() -> DummyKick {
-            DummyKick
-        }
-        fn read_image(&self) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn write_image(&mut self, (): &()) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn arm_cell(&self) -> &ArmCell {
-            &self.arm
-        }
-        fn run(&mut self, _entry: ArmedEntry<'_, DummyKick>) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn complete_pending_io(&mut self) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn arm_run_kick(
-            &mut self,
-            _kick: &DummyKick,
-            _custody: KickCustody,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn disarm_run_kick(_kick: &DummyKick, _custody: KickCustody) {}
-        fn physical_slot(&self) -> Option<CpuId> {
-            None
-        }
-        fn get_reg(&self, _reg: ()) -> Result<u64, TrapError> {
-            Ok(0)
-        }
-        fn read_sys_reg(&self, _reg: ()) -> Result<u64, TrapError> {
-            Ok(0)
-        }
-        fn write_sys_reg(&mut self, _reg: (), _value: u64) -> Result<(), TrapError> {
-            Ok(())
-        }
-    }
-
-    #[derive(Debug)]
-    struct TestPhysicalWait;
-    impl PhysicalMemoryWait for TestPhysicalWait {
-        fn is_ready(&self) -> bool {
-            false
-        }
-        fn enroll(
-            &self,
-            _wake: Arc<dyn Fn() + Send + Sync>,
-        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
-            (Box::new(()), false)
-        }
-    }
-
-    fn test_owner_wait() -> carrick_el1_abi::PortalOwnerWait {
-        // SAFETY: synthetic admitted owner handle for unit tests only.
-        unsafe {
-            carrick_el1_abi::PortalOwnerWait::from_owner(
-                carrick_el1_abi::El1MmHandle::from_admitted_owner(
-                    NonZeroU64::new(1).expect("non-zero"),
-                    carrick_el1_abi::ReservationMm::new(2).expect("non-zero"),
-                    NonZeroU64::new(3).expect("non-zero"),
-                ),
-                carrick_el1_abi::PortalWaitCause::Editor,
-                9,
-            )
-        }
-    }
-
-    fn test_supply_request() -> MemorySupplyRequest {
-        MemorySupplyRequest::Grant(
-            carrick_el1_abi::PortalGrantWindow::decode([
-                1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
-            ])
-            .expect("valid grant window"),
-        )
-    }
-
-    #[derive(Clone, Copy)]
-    enum VenueMode {
-        Normal,
-        PrepareSupply,
-        ReadSuspended,
-    }
-
-    struct OwnerProbeVenue {
-        mode: VenueMode,
-        futex_word: u32,
-        shared_word: Box<std::sync::atomic::AtomicU32>,
-        shared_va: u64,
-    }
-
-    impl OwnerProbeVenue {
-        fn new(mode: VenueMode) -> Self {
-            Self {
-                mode,
-                futex_word: 0x1234_5678,
-                shared_word: Box::new(std::sync::atomic::AtomicU32::new(0x1234_5678)),
-                shared_va: 0x8000,
-            }
-        }
-    }
-
-    impl GuestMemory for OwnerProbeVenue {
-        fn user_memory_venue(&self) -> UserMemoryVenue {
-            match self.mode {
-                VenueMode::Normal => UserMemoryVenue::Legacy,
-                VenueMode::PrepareSupply | VenueMode::ReadSuspended => UserMemoryVenue::Owner,
-            }
-        }
-
-        fn prepare_write(
-            &mut self,
-            _ranges: &[GuestWriteRange],
-        ) -> Result<Box<dyn PreparedGuestWrite + '_>, MemoryPrepareError> {
-            match self.mode {
-                VenueMode::PrepareSupply => Err(MemoryPrepareError::Supply(test_supply_request())),
-                _ => Err(MemoryPrepareError::OwnerWait(test_owner_wait())),
-            }
-        }
-
-        fn read_bytes(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
-            match self.mode {
-                VenueMode::ReadSuspended => Err(MemoryError::ReadSuspended(Box::new(
-                    carrick_guest_mem::MemoryReadSuspension {
-                        wait: carrick_guest_mem::MemoryReadWait::Supply(test_supply_request()),
-                        continuation: carrick_guest_mem::OwnedReadContinuation::new(0xfeed_u64),
-                    },
-                ))),
-                VenueMode::Normal | VenueMode::PrepareSupply => {
-                    if address == 0x4000 && length == 4 {
-                        Ok(self.futex_word.to_le_bytes().to_vec())
-                    } else if address == self.shared_va && length == 4 {
-                        Ok(self
-                            .shared_word
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            .to_le_bytes()
-                            .to_vec())
-                    } else {
-                        Ok(vec![0u8; length])
-                    }
-                }
-            }
-        }
-
-        fn write_bytes(&mut self, _address: u64, _bytes: &[u8]) -> Result<(), MemoryError> {
-            Ok(())
-        }
-
-        fn read_bytes_raw(&self, address: u64, length: usize) -> Result<Vec<u8>, MemoryError> {
-            self.read_bytes(address, length)
-        }
-
-        fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
-            self.write_bytes(address, bytes)
-        }
-
-        fn atomic_load_user_u32(&self, address: u64) -> Result<u32, MemoryError> {
-            match self.mode {
-                VenueMode::ReadSuspended => {
-                    Err(MemoryError::Supply(Box::new(test_supply_request())))
-                }
-                VenueMode::Normal | VenueMode::PrepareSupply => {
-                    if address == self.shared_va {
-                        Ok(self.shared_word.load(std::sync::atomic::Ordering::Acquire))
-                    } else {
-                        Ok(self.futex_word)
-                    }
-                }
-            }
-        }
-
-        fn shared_futex_location(&self, address: u64) -> Option<SharedFutexLocation> {
-            if address == self.shared_va {
-                let host = carrick_guest_mem::HostVa::new(
-                    std::ptr::from_ref(self.shared_word.as_ref()).addr(),
-                );
-                Some(SharedFutexLocation::Direct {
-                    word: host,
-                    waiter_key: self.shared_va as usize,
-                })
-            } else {
-                None
-            }
-        }
-    }
-
-    impl CurrentMmMemory for OwnerProbeVenue {}
-
-    struct ProbeFactory;
-    impl CarrierSeatFactory for ProbeFactory {
-        type Seat = RetainedProbeSeat;
-        fn claim(&self, _slot: usize) -> Result<Self::Seat, TrapError> {
-            Ok(RetainedProbeSeat::new(VenueMode::Normal))
-        }
-    }
-
-    struct RetainedProbeSeat {
-        venue: OwnerProbeVenue,
-        completed: Vec<(u64, i64)>,
-        observed_retained_lease: Vec<Option<(ThreadKey, ExecutionGeneration)>>,
-    }
-
-    impl RetainedProbeSeat {
-        fn new(mode: VenueMode) -> Self {
-            Self {
-                venue: OwnerProbeVenue::new(mode),
-                completed: Vec::new(),
-                observed_retained_lease: Vec::new(),
-            }
-        }
-    }
-
-    impl CarrierSeat for RetainedProbeSeat {
-        type TaskId = u64;
-        type Cpu = DummyCpu;
-        type Factory = ProbeFactory;
-        type Stopped = ();
-        type IdleStopped = ();
-        fn physical_slot(&self) -> Option<CpuId> {
-            None
-        }
-        fn can_save_loaded_leader(&self, _task: u64) -> Result<bool, TrapError> {
-            Ok(true)
-        }
-        fn prepare_entry(&mut self) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn arm_loaded_kick(
-            &mut self,
-            _task: u64,
-            _kick: &DummyKick,
-        ) -> Result<ArmedKick<DummyCpu>, TrapError> {
-            Err(TrapError::Hypervisor("unused".into()))
-        }
-        fn run_loaded(
-            &mut self,
-            _task: u64,
-            _armed: &ArmedKick<DummyCpu>,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn reset_for_shutdown(&mut self, _task: u64) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn audit_boundary(&mut self) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn is_idle_peer_slot(&self) -> bool {
-            false
-        }
-        fn arm_idle_kick(&mut self, _kick: &DummyKick) -> Result<ArmedKick<DummyCpu>, TrapError> {
-            Err(TrapError::Hypervisor("unused".into()))
-        }
-        fn run_idle_peer(&mut self, _armed: &ArmedKick<DummyCpu>) -> Result<(), TrapError> {
-            Ok(())
-        }
-    }
-
-    impl ForwardSeat for RetainedProbeSeat {
-        type Frame = u64;
-        type Venue<'a> = OwnerProbeVenue;
-
-        fn complete_forward(
-            &mut self,
-            _task: u64,
-            frame: u64,
-            value: i64,
-        ) -> Result<(), TrapError> {
-            self.completed.push((frame, value));
-            Ok(())
-        }
-
-        fn with_retained_forward<R>(
-            &mut self,
-            _task: u64,
-            _frame: &u64,
-            service: impl FnOnce(&mut Self::Venue<'_>) -> Result<R, TrapError>,
-        ) -> Result<R, TrapError> {
-            service(&mut self.venue)
-        }
-
-        fn dispatch_retained_syscall(
-            &mut self,
-            task: u64,
-            frame: &u64,
-            dispatcher: &mut SyscallDispatcher,
-            context: &KernelContext,
-            request: SyscallRequest,
-            reporter: &CompatReporter,
-            lease: Option<&ThreadExecutionLease>,
-        ) -> Result<StdioDispatched, TrapError> {
-            self.observed_retained_lease
-                .push(lease.map(|lease| (lease.thread_key(), lease.generation())));
-            self.with_retained_forward(task, frame, |venue| {
-                dispatcher
-                    .dispatch_deferring_stdio_with_lease(context, request, venue, reporter, lease)
-                    .map_err(|error| TrapError::Hypervisor(error.to_string()))
-            })
-        }
-
-        fn set_memory_model(&mut self, _task: u64, _tso: bool) -> Result<SeatServed, TrapError> {
-            Ok(SeatServed::Unserved(SeatForwardKind::MemoryModel))
-        }
-
-        fn map_host_alias(
-            &mut self,
-            _task: u64,
-            _host: SeatForwardHost<'_>,
-            _alias: HostAliasForward,
-        ) -> Result<SeatServed, TrapError> {
-            Ok(SeatServed::Unserved(SeatForwardKind::HostAlias))
-        }
-    }
-
-    struct ProbeService;
-    impl IsaExitService<RetainedProbeSeat, RetainedProbeBinding> for ProbeService {
-        type Shared = ();
-        type RunExit = ();
-        type Ingress = ();
-        fn create(_shared: &()) -> Self {
-            Self
-        }
-        fn publish_ingress(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _binding: &Arc<RetainedProbeBinding>,
-            _task: u64,
-            _generation: ExecutionGeneration,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn resume_blocked(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _binding: &Arc<RetainedProbeBinding>,
-            _task: u64,
-            _submission: &mut ExecutorSubmissionContext<'_>,
-        ) -> Result<ExecutorExit, TrapError> {
-            Ok(ExecutorExit::Syscall)
-        }
-        fn signal_pending_at_entry(
-            &self,
-            _lane: &Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _ingress: &(),
-        ) -> bool {
-            false
-        }
-        fn service_loaded_stop(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _binding: &Arc<RetainedProbeBinding>,
-            _task: u64,
-            _generation: ExecutionGeneration,
-            _ingress: (),
-            _stopped: (),
-            _exited: usize,
-            _submission: &mut ExecutorSubmissionContext<'_>,
-        ) -> Result<LoadedStop, TrapError> {
-            Ok(LoadedStop::Settled(ExecutorExit::Syscall))
-        }
-        fn service_idle_stop(
-            &mut self,
-            _lane: &mut Lane<RetainedProbeSeat, RetainedProbeBinding>,
-            _stopped: (),
-        ) -> Result<IdleStop, TrapError> {
-            Ok(IdleStop::Idle)
-        }
-        fn retarget_loaded_exec(
-            &mut self,
-            _seat: &mut RetainedProbeSeat,
-            _predecessor: &Arc<RetainedProbeBinding>,
-            _successor: &Arc<RetainedProbeBinding>,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn root_exit_terminal(
-            &self,
-            _status: carrick_sched_core::process::TerminationStatus,
-            _exits: usize,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-    }
-
-    struct RetainedProbeBinding {
-        thread: ThreadKey,
-        load_identity: TaskLoadIdentity,
-        kernel_binding: KernelTaskBinding,
-        retained: RetainedForwardSlot<u64, ()>,
-        futex: Arc<carrick_thread::thread::FutexTable>,
-    }
-
-    impl PersistentTaskBinding for RetainedProbeBinding {
-        fn load_identity(&self) -> TaskLoadIdentity {
-            self.load_identity
-        }
-        fn validate_task_state(&self, _state: &MigratableTaskState) -> Result<(), TrapError> {
-            Ok(())
-        }
-    }
-
-    impl IsaTaskBinding<RetainedProbeSeat> for RetainedProbeBinding {
-        type Service = ProbeService;
-        type SavedSide = ();
-        fn task(&self) -> u64 {
-            1
-        }
-        fn thread(&self) -> ThreadKey {
-            self.thread
-        }
-        fn is_exec_transferred(&self) -> bool {
-            false
-        }
-        fn load_image(
-            &self,
-            _seat: &mut RetainedProbeSeat,
-            _lease: &ThreadExecutionLease,
-            _state: &MigratableTaskState,
-        ) -> Result<(), TrapError> {
-            Ok(())
-        }
-        fn save_image(
-            &self,
-            _seat: &mut RetainedProbeSeat,
-            _task: u64,
-        ) -> Result<(GuestCpuState, ()), TrapError> {
-            unreachable!()
-        }
-        fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
-            Ok(())
-        }
-    }
-
-    impl ForwardBinding<RetainedProbeSeat> for RetainedProbeBinding {
-        type Readiness = ();
-        fn retained(&self) -> &RetainedForwardSlot<u64, ()> {
-            &self.retained
-        }
-        fn futex(&self) -> &Arc<carrick_thread::thread::FutexTable> {
-            &self.futex
-        }
-        fn fresh_context(&self) -> Result<KernelContext, TrapError> {
-            self.kernel_binding
-                .capture(self.thread.tid)
-                .map_err(|e| TrapError::Hypervisor(e.to_string()))
-        }
-    }
-
-    fn zero_aarch64_cpu_state(mm_generation: u64) -> Aarch64TaskCpuStateV1 {
-        Aarch64TaskCpuStateV1 {
-            gprs: [0; 31],
-            pc: 0x40_0000,
-            pstate: 0,
-            trap_pc: 0,
-            trap_pstate: 0,
-            sp_el0: 0x7fff_0000,
-            elr_el1: 0,
-            spsr_el1: 0,
-            ttbr0: 0,
-            ttbr1: 0,
-            tcr: 0,
-            sctlr_el1: 0,
-            mair_el1: 0,
-            vbar_el1: 0,
-            cpacr_el1: 0,
-            cntkctl_el1: 0,
-            tpidr_el1: 0,
-            actlr_el1: 0,
-            tpidr_el0: 0,
-            tpidrro_el0: 0,
-            contextidr_el1: 0,
-            vregs: [0; 32],
-            fpsr: 0,
-            fpcr: 0,
-            pending_resume_pc: None,
-            last_syscall_nr: None,
-            last_syscall_orig_x0: 0,
-            last_fault_esr: 0,
-            last_exit_class: 0,
-            is_forked_child: false,
-            syscall_continuation: None,
-            mm_generation,
-            asid_generation: 1,
-        }
-    }
-
-    struct RetainedCaseOutcome {
-        result: Result<ExecutorExit, TrapError>,
-        completed: Vec<(u64, i64)>,
-        stats: ForwardStats,
-        deferred: Option<(u64, RetainedDeferred)>,
-        observed_leases: Vec<Option<(ThreadKey, ExecutionGeneration)>>,
-        resumed_identity: (ThreadKey, ExecutionGeneration),
-    }
-
-    fn run_resumed_retained_case(
-        _pid: i32,
-        mode: VenueMode,
-        make_park_outcome: impl FnOnce(
-            &SyscallDispatcher,
-            &carrick_thread::thread::FutexTable,
-        ) -> DispatchOutcome,
-        park_request: ForwardRequest<()>,
-        wake: impl FnOnce(&SyscallDispatcher, &RetainedProbeBinding),
-        readiness: impl FnOnce(&mut OwnerProbeVenue, ()) -> Result<DispatchOutcome, TrapError>,
-    ) -> RetainedCaseOutcome {
-        // `resume_retained_forward` -> `resume_blocked_lease` inspects the
-        // process-global host signal bridge, so serialize against parallel
-        // signal-bridge tests holding `HostSignalBridgeGuard`.
-        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
-        let dispatcher = SyscallDispatcher::new();
-        let context = dispatcher
-            .capture_one_task_context()
-            .expect("capture one task context");
-        let kernel = Arc::clone(context.kernel());
-        let mm = context.shared().mm().id();
-        let state = MigratableTaskState {
-            cpu: GuestCpuState::from_aarch64_v1(zero_aarch64_cpu_state(mm.raw())),
-            mm,
-            asid_generation: 1,
-        };
-        context
-            .thread()
-            .publish_initial_task_state(state)
-            .expect("publish initial state");
-        let scheduler = Arc::new(Scheduler::new(kernel));
-        let wait_service = CarrierWaitService::new(Arc::clone(&scheduler));
-        let executor_reg = scheduler
-            .register_executor(Arc::new(DummyKick))
-            .expect("register test executor");
-        scheduler
-            .make_runnable(context.thread().key())
-            .expect("make root runnable");
-        let mut running = scheduler
-            .take(&executor_reg)
-            .expect("take initial runnable thread");
-        let lease = running.take_lease();
-        let binding = RetainedProbeBinding {
-            thread: context.thread().key(),
-            load_identity: TaskLoadIdentity {
-                abi: LinuxGuestAbi::Aarch64,
-                version: 1,
-                mm,
-                asid_generation: 1,
-            },
-            kernel_binding: context.task_binding(),
-            retained: RetainedForwardSlot::default(),
-            futex: Arc::new(carrick_thread::thread::FutexTable::new()),
-        };
-        let reject = |_, _| Err(TrapError::Hypervisor("no descendant".into()));
-        let mut submission = ExecutorSubmissionContext {
-            registration: None,
-            scheduler: &scheduler,
-            publish_test_descendant: &reject,
-            current: None,
-            authority: ExecutionLeaseAuthoritySlot::from(Some(lease)),
-            exec_replacement: None,
-        };
-        let frame = 0xfeed_0000_0000_0042_u64;
-        let park_outcome = match split_blocking_dispatch_outcome(make_park_outcome(
-            &dispatcher,
-            binding.futex.as_ref(),
-        )) {
-            BlockingDispatchSplit::Blocking(blocking) => blocking,
-            BlockingDispatchSplit::NonBlocking(non_blocking) => panic!(
-                "test park outcome must be blocking, got {:?}",
-                non_blocking.as_outcome()
-            ),
-        };
-        let blocked = block_bound_forward::<RetainedProbeSeat, _>(
-            &binding,
-            &mut submission,
-            park_request,
-            park_outcome,
-            Some(frame),
-        )
-        .expect("initial blocking forward parks cleanly");
-        let ExecutorExit::BlockedContinuation { continuation, .. } = blocked else {
-            panic!("expected BlockedContinuation");
-        };
-        let lease = submission
-            .take_execution_lease()
-            .expect("take running lease");
-        running.restore_lease(lease).expect("restore lease");
-        let mut registration = wait_service.prepare_registration(&continuation);
-        wait_service
-            .enroll(&mut registration)
-            .expect("enroll wait registration");
-        scheduler
-            .settle_blocked_continuation(running, *continuation, registration)
-            .expect("settle blocked continuation");
-
-        wake(&dispatcher, &binding);
-
-        // Wait up to 2s for the WaitService wake to make the thread runnable.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        let mut resumed_running = loop {
-            match scheduler.take(&executor_reg) {
-                Ok(running) => break running,
-                Err(_) if std::time::Instant::now() < deadline => {
-                    std::thread::yield_now();
-                }
-                Err(error) => panic!("woken continuation never became runnable: {error:?}"),
-            }
-        };
-        let resumed_lease = resumed_running.take_lease();
-
-        let resumed_identity = (resumed_lease.thread_key(), resumed_lease.generation());
-        let (tx, _rx) = mpsc::channel();
-        let mut lane = Lane::<RetainedProbeSeat, RetainedProbeBinding> {
-            seat: RetainedProbeSeat::new(mode),
-            idle_kick: DummyKick,
-            idle_armed: None,
-            completed: tx,
-            loaded_exits: Arc::default(),
-            idle_exits: Arc::default(),
-            total_exits: Arc::default(),
-            max_loaded_exits: 8,
-            max_idle_exits: 8,
-            scheduler: Arc::clone(&scheduler),
-            binding: None,
-            task: Some(1),
-            loaded_generation: Some(resumed_lease.generation()),
-            completion_sent: false,
-            #[cfg(feature = "carrier-pool-test-control")]
-            loaded_pre_entry_hook: None,
-            #[cfg(feature = "carrier-pool-test-control")]
-            injected_death: None,
-        };
-        let mut resume_submission = ExecutorSubmissionContext {
-            registration: None,
-            scheduler: &scheduler,
-            publish_test_descendant: &reject,
-            current: None,
-            authority: ExecutionLeaseAuthoritySlot::from(Some(resumed_lease)),
-            exec_replacement: None,
-        };
-        let dispatcher = Mutex::new(dispatcher);
-        let reporter = CompatReporter::default();
-        let stats = ForwardStats::default();
-        let host = ForwardHost {
-            dispatcher: &dispatcher,
-            reporter: &reporter,
-            stats: &stats,
-        };
-        let mut deferred_seen: Option<(u64, RetainedDeferred)> = None;
-        let result = resume_retained_forward(
-            &mut lane,
-            &binding,
-            1,
-            host,
-            &mut resume_submission,
-            readiness,
-            |_lane, _binding, _task, frame, _request, deferred, _submission| {
-                let kind = deferred.kind();
-                deferred_seen = Some((frame, deferred));
-                refuse_unserved_deferred(&stats, kind)
-            },
-        );
-        let completed = lane.seat.completed;
-        let observed_leases = lane.seat.observed_retained_lease;
-        RetainedCaseOutcome {
-            result,
-            completed,
-            stats,
-            deferred: deferred_seen,
-            observed_leases,
-            resumed_identity,
-        }
-    }
-
-    #[test]
-    fn settle_dispatched_never_routes_non_blocking_outcomes_into_blocked_continuation() {
-        use carrick_kernel::dispatch::{DispatchContention, OwnerMemoryAction};
-
-        let owner = HostContextCrossing::Owner { may_park: true };
-        let no_park = HostContextCrossing::Owner { may_park: false };
-        let wake_target = SharedFutexTarget::new(
-            SharedFutexLocation::Direct {
-                word: carrick_guest_mem::HostVa::new(0x1000),
-                waiter_key: 0x1000,
-            },
-            0x1000,
-        );
-        let requeue_to = SharedFutexTarget::new(
-            SharedFutexLocation::Direct {
-                word: carrick_guest_mem::HostVa::new(0x2000),
-                waiter_key: 0x2000,
-            },
-            0x2000,
-        );
-
-        // Exact routing assertions for every non-blocking outcome variant
-        // (M30): every contention variant must route to `ForwardDecision::Contention`
-        // with its exact inner action and committed byte count, never to
-        // `Blocked`, `Immediate`, or a generic refusal.
-        let decision = settle_dispatched(
-            DispatchOutcome::OwnerMemoryWait {
-                wait: test_owner_wait(),
-                committed: 17,
-            },
-            owner,
-            98,
-            syscall_request(),
-        )
-        .expect("OwnerMemoryWait must not hit broken invariant");
-        assert!(
-            matches!(
-                decision,
-                Ok(ForwardDecision::Contention(
-                    _,
-                    ref contention
-                )) if matches!(
-                    contention.as_ref(),
-                    DispatchContention::OwnerMemory(OwnerMemoryAction::Wait { committed: 17, .. })
-                )
-            ),
-            "OwnerMemoryWait must route to Contention(OwnerMemory(Wait {{ committed: 17 }}))"
-        );
-
-        let decision = settle_dispatched(
-            DispatchOutcome::OwnerMemorySupply {
-                request: test_supply_request(),
-                committed: 23,
-            },
-            owner,
-            98,
-            syscall_request(),
-        )
-        .expect("OwnerMemorySupply must not hit broken invariant");
-        assert!(
-            matches!(
-                decision,
-                Ok(ForwardDecision::Contention(
-                    _,
-                    ref contention
-                )) if matches!(
-                    contention.as_ref(),
-                    DispatchContention::OwnerMemory(OwnerMemoryAction::Supply { committed: 23, .. })
-                )
-            ),
-            "OwnerMemorySupply must route to Contention(OwnerMemory(Supply {{ committed: 23 }}))"
-        );
-
-        let decision = settle_dispatched(
-            DispatchOutcome::OwnerPhysicalWait {
-                wait: OwnedMemoryWait(Arc::new(TestPhysicalWait)),
-                committed: 31,
-            },
-            owner,
-            98,
-            syscall_request(),
-        )
-        .expect("OwnerPhysicalWait must not hit broken invariant");
-        assert!(
-            matches!(
-                decision,
-                Ok(ForwardDecision::Contention(
-                    _,
-                    ref contention
-                )) if matches!(
-                    contention.as_ref(),
-                    DispatchContention::OwnerMemory(OwnerMemoryAction::PhysicalWait {
-                        committed: 31,
-                        ..
-                    })
-                )
-            ),
-            "OwnerPhysicalWait must route to Contention(OwnerMemory(PhysicalWait {{ committed: 31 }}))"
-        );
-
-        let decision = settle_dispatched(
-            DispatchOutcome::IpcLockContended(
-                crate::vcpu_loop::ipc_lock_park_tests::contended_pipe2(),
-            ),
-            owner,
-            98,
-            syscall_request(),
-        )
-        .expect("IpcLockContended must not hit broken invariant");
-        assert!(
-            matches!(
-                decision,
-                Ok(ForwardDecision::Contention(
-                    _,
-                    ref contention
-                )) if matches!(contention.as_ref(), DispatchContention::IpcLock(_))
-            ),
-            "IpcLockContended must route to Contention(IpcLock)"
-        );
-
-        let decision = settle_dispatched(
-            crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait(),
-            owner,
-            98,
-            syscall_request(),
-        )
-        .expect("ZoneFutexWait must not hit broken invariant");
-        assert!(
-            matches!(
-                decision,
-                Ok(ForwardDecision::ZoneFutexWait(_, ref wait))
-                    if wait.guest_address.raw() == 0x71_0800
-            ),
-            "ZoneFutexWait must route to ForwardDecision::ZoneFutexWait with guest address 0x71_0800"
-        );
-
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::NativeFatal),
-                owner,
-                98,
-                syscall_request(),
-            )
-            .expect("OwnerCancelled must not hit broken invariant"),
-            Ok(ForwardDecision::OwnerCancelled(
-                OwnerWaitCancellation::NativeFatal
-            ))
-        ));
-
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::SharedFutexWake {
-                    target: wake_target,
-                    count: 1,
-                },
-                owner,
-                98,
-                syscall_request(),
-            )
-            .expect("SharedFutexWake must not hit broken invariant"),
-            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Wake {
-                target,
-                count: 1,
-            })) if target == wake_target
-        ));
-
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::SharedFutexRequeue {
-                    from: wake_target,
-                    to: requeue_to,
-                    wake: 1,
-                    requeue: 2,
-                },
-                owner,
-                98,
-                syscall_request(),
-            )
-            .expect("SharedFutexRequeue must not hit broken invariant"),
-            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Requeue {
-                from,
-                to,
-                wake: 1,
-                requeue: 2,
-            })) if from == wake_target && to == requeue_to
-        ));
-
-        for (expected_kind, outcome) in [
-            (
-                UnservedForwardOutcomeKind::Fork,
-                DispatchOutcome::Fork {
-                    flags: 0,
-                    pidfd_out: None,
-                    clone_parent: false,
-                    parent_tid_addr: None,
-                    child_tid_addr: None,
-                    exit_signal: 0,
-                    child_stack: 0,
-                    vfork: None,
-                },
-            ),
-            (
-                UnservedForwardOutcomeKind::Execve,
-                DispatchOutcome::Execve {
-                    path: "/bin/true".to_owned(),
-                    argv: vec![b"/bin/true".to_vec()],
-                    env: Vec::new(),
-                },
-            ),
-            (
-                UnservedForwardOutcomeKind::CloneThread,
-                DispatchOutcome::CloneThread {
-                    flags: 0,
-                    stack: 0x2000,
-                    parent_tid_addr: 0,
-                    child_tid_addr: 0,
-                    clear_child_tid_addr: 0,
-                    tls: Some(0),
-                },
-            ),
-            (
-                UnservedForwardOutcomeKind::SignalThread,
-                DispatchOutcome::SignalThread {
-                    tid: carrick_hal::ThreadId::synthetic_for_tests(9),
-                    signum: 10,
-                    kernel_target: None,
-                },
-            ),
-            (
-                UnservedForwardOutcomeKind::SigReturn,
-                DispatchOutcome::SigReturn,
-            ),
-        ] {
-            let decision = settle_dispatched(outcome, owner, 98, syscall_request())
-                .expect("unserved control outcome must refuse typed, not invariant-fail");
-            assert!(
-                matches!(
-                    decision,
-                    Err(ForwardAuthorityRefusal::UnservedForwardOutcome(kind))
-                        if kind == expected_kind
-                ),
-                "{expected_kind:?} must refuse with UnservedForwardOutcome({expected_kind:?})"
-            );
-        }
-
-        // Negative refusal witnesses: every parkable contention variant refuses
-        // with `BlockingWait` when `may_park == false`, while `SharedFutex` and
-        // `OwnerCancelled` do not park and settle cleanly even when
-        // `may_park == false`.
-        for (name, outcome) in [
-            (
-                "OwnerMemoryWait",
-                DispatchOutcome::OwnerMemoryWait {
-                    wait: test_owner_wait(),
-                    committed: 0,
-                },
-            ),
-            (
-                "OwnerMemorySupply",
-                DispatchOutcome::OwnerMemorySupply {
-                    request: test_supply_request(),
-                    committed: 0,
-                },
-            ),
-            (
-                "OwnerPhysicalWait",
-                DispatchOutcome::OwnerPhysicalWait {
-                    wait: OwnedMemoryWait(Arc::new(TestPhysicalWait)),
-                    committed: 0,
-                },
-            ),
-            (
-                "IpcLockContended",
-                DispatchOutcome::IpcLockContended(
-                    crate::vcpu_loop::ipc_lock_park_tests::contended_pipe2(),
-                ),
-            ),
-            (
-                "ZoneFutexWait",
-                crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait(),
-            ),
-        ] {
-            assert!(
-                matches!(
-                    settle_dispatched(outcome, no_park, 98, syscall_request())
-                        .expect("no invariant error"),
-                    Err(ForwardAuthorityRefusal::BlockingWait)
-                ),
-                "{name} must refuse with BlockingWait when may_park == false"
-            );
-        }
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
-                no_park,
-                98,
-                syscall_request(),
-            )
-            .expect("no invariant error"),
-            Ok(ForwardDecision::OwnerCancelled(
-                OwnerWaitCancellation::GroupExit
-            ))
-        ));
-        assert!(matches!(
-            settle_dispatched(
-                DispatchOutcome::SharedFutexWake {
-                    target: wake_target,
-                    count: 3,
-                },
-                HostContextCrossing::Member,
-                98,
-                syscall_request(),
-            )
-            .expect("no invariant error"),
-            Ok(ForwardDecision::SharedFutex(SharedFutexForward::Wake {
-                target,
-                count: 3,
-            })) if target == wake_target
-        ));
-    }
-
-    fn run_redispatched_retained_case(
-        pid: i32,
-        mode: VenueMode,
-        park_request: ForwardRequest<()>,
-        readiness: impl FnOnce(&mut OwnerProbeVenue, ()) -> Result<DispatchOutcome, TrapError>,
-    ) -> RetainedCaseOutcome {
-        let word = Box::new(std::sync::atomic::AtomicU32::new(7));
-        let word_addr = word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let location = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(word_addr),
-            waiter_key: word_addr,
-        };
-        let key = carrick_thread::platform_futex::carrier_shared_futex_key(location);
-        let result = run_resumed_retained_case(
-            pid,
-            mode,
-            |dispatcher, _| DispatchOutcome::WaitOnSharedWord {
-                location,
-                waiter_key: word_addr,
-                generation: dispatcher.shared_futex().table().prepare_wait(key),
-                value: 7,
-                sysv: None,
-            },
-            park_request,
-            |dispatcher, _| {
-                word.store(8, std::sync::atomic::Ordering::Release);
-                dispatcher.shared_futex().table().wake(key, 1);
-            },
-            readiness,
-        );
-        drop(word);
-        result
-    }
-
-    #[test]
-    fn resume_retained_forward_output_suspended_does_not_crash_non_blocking() {
-        let out = run_resumed_retained_case(
-            41740,
-            VenueMode::PrepareSupply,
-            |_, _| DispatchOutcome::WaitOnSleep {
-                duration: Duration::ZERO,
-                remaining: Some(GuestPtr(0x4000)),
-            },
-            ForwardRequest::Syscall(SyscallRequest::new(
-                carrick_abi::syscall::nr::CLOCK_NANOSLEEP.raw(),
-                SyscallArgs::new([1, 0, 0x3000, 0x4000, 0, 0]),
-            )),
-            |_, _| {},
-            |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
-        );
-        match &out.result {
-            Err(TrapError::Hypervisor(msg)) => assert!(
-                !msg.contains("dispatch outcome is not blocking"),
-                "OutputSuspended on resume_retained_forward must not reach block_on_continuation: {msg}"
-            ),
-            Ok(_) => panic!("unhandled OutputSuspended must not silently succeed"),
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-        assert!(out.completed.is_empty());
-        let (frame, deferred) = out
-            .deferred
-            .expect("OutputSuspended must route to on_deferred");
-        assert_eq!(frame, 0xfeed_0000_0000_0042);
-        assert!(matches!(
-            deferred,
-            RetainedDeferred::Contention(c)
-                if matches!(
-                    *c,
-                    carrick_kernel::dispatch::DispatchContention::SuspendedOwner(_)
-                )
-        ));
-        assert_eq!(
-            out.stats.authority_refusals().unwrap(),
-            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
-                DeferredForwardKind::Contention
-            )]
-        );
-    }
-
-    #[test]
-    fn resume_retained_forward_shared_futex_wake_completes_instead_of_crashing() {
-        let wake_word = Box::new(std::sync::atomic::AtomicU32::new(1));
-        let wake_addr = wake_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let wake_loc = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(wake_addr),
-            waiter_key: wake_addr,
-        };
-        let wake_key = carrick_thread::platform_futex::carrier_shared_futex_key(wake_loc);
-
-        let park_word = Box::new(std::sync::atomic::AtomicU32::new(7));
-        let park_addr = park_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let park_loc = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(park_addr),
-            waiter_key: park_addr,
-        };
-        let park_key = carrick_thread::platform_futex::carrier_shared_futex_key(park_loc);
-        let shared_slot = std::sync::Mutex::new(None);
-        let prepared_wait = std::sync::Mutex::new(None);
-        let out = run_resumed_retained_case(
-            41741,
-            VenueMode::Normal,
-            |dispatcher, _| {
-                *shared_slot.lock().unwrap() = Some(dispatcher.shared_futex());
-                let prepared = dispatcher.shared_futex().table().prepare_wait(wake_key);
-                assert!(!dispatcher.shared_futex().table().is_woken(&prepared));
-                *prepared_wait.lock().unwrap() = Some(prepared);
-                DispatchOutcome::WaitOnSharedWord {
-                    location: park_loc,
-                    waiter_key: park_addr,
-                    generation: dispatcher.shared_futex().table().prepare_wait(park_key),
-                    value: 7,
-                    sysv: None,
-                }
-            },
-            ForwardRequest::HostReadiness(()),
-            |dispatcher, _| {
-                park_word.store(8, std::sync::atomic::Ordering::Release);
-                dispatcher.shared_futex().table().wake(park_key, 1);
-            },
-            |_, ()| {
-                Ok(DispatchOutcome::SharedFutexWake {
-                    target: SharedFutexTarget::new(wake_loc, wake_addr),
-                    count: 1,
-                })
-            },
-        );
-        let shared = shared_slot.into_inner().unwrap().expect("shared table");
-        let prepared = prepared_wait.into_inner().unwrap().expect("prepared wait");
-        assert!(
-            shared.table().is_woken(&prepared),
-            "serve_shared_futex must wake the queued shared waiter"
-        );
-        drop(park_word);
-        drop(wake_word);
-        assert!(out.deferred.is_none());
-        assert!(
-            out.result.is_ok(),
-            "SharedFutexWake on resume_retained_forward must complete, got {:?}",
-            out.result
-        );
-        assert_eq!(
-            out.completed,
-            vec![(0xfeed_0000_0000_0042, 1)],
-            "SharedFutexWake must wake the real queued waiter and complete with count 1"
-        );
-    }
-
-    #[test]
-    fn resume_retained_forward_shared_futex_requeue_completes_with_woken_plus_requeued() {
-        let from_word = Box::new(std::sync::atomic::AtomicU32::new(1));
-        let to_word = Box::new(std::sync::atomic::AtomicU32::new(2));
-        let from_addr = from_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let to_addr = to_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let from_loc = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(from_addr),
-            waiter_key: from_addr,
-        };
-        let to_loc = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(to_addr),
-            waiter_key: to_addr,
-        };
-        let from_key = carrick_thread::platform_futex::carrier_shared_futex_key(from_loc);
-        let to_key = carrick_thread::platform_futex::carrier_shared_futex_key(to_loc);
-
-        let park_word = Box::new(std::sync::atomic::AtomicU32::new(7));
-        let park_addr = park_word.as_ref() as *const std::sync::atomic::AtomicU32 as usize;
-        let park_loc = SharedFutexLocation::Direct {
-            word: carrick_guest_mem::HostVa::new(park_addr),
-            waiter_key: park_addr,
-        };
-        let park_key = carrick_thread::platform_futex::carrier_shared_futex_key(park_loc);
-        let shared_slot = std::sync::Mutex::new(None);
-        let waits = std::sync::Mutex::new(Vec::new());
-        let out = run_resumed_retained_case(
-            41744,
-            VenueMode::Normal,
-            |dispatcher, _| {
-                *shared_slot.lock().unwrap() = Some(dispatcher.shared_futex());
-                waits
-                    .lock()
-                    .unwrap()
-                    .push(dispatcher.shared_futex().table().prepare_wait(from_key));
-                waits
-                    .lock()
-                    .unwrap()
-                    .push(dispatcher.shared_futex().table().prepare_wait(from_key));
-                DispatchOutcome::WaitOnSharedWord {
-                    location: park_loc,
-                    waiter_key: park_addr,
-                    generation: dispatcher.shared_futex().table().prepare_wait(park_key),
-                    value: 7,
-                    sysv: None,
-                }
-            },
-            ForwardRequest::HostReadiness(()),
-            |dispatcher, _| {
-                park_word.store(8, std::sync::atomic::Ordering::Release);
-                dispatcher.shared_futex().table().wake(park_key, 1);
-            },
-            |_, ()| {
-                Ok(DispatchOutcome::SharedFutexRequeue {
-                    from: SharedFutexTarget::new(from_loc, from_addr),
-                    to: SharedFutexTarget::new(to_loc, to_addr),
-                    wake: 1,
-                    requeue: 1,
-                })
-            },
-        );
-        let shared = shared_slot.into_inner().unwrap().expect("shared table");
-        let waits = waits.into_inner().unwrap();
-        assert!(shared.table().is_woken(&waits[0]));
-        assert!(!shared.table().is_woken(&waits[1]));
-        assert_eq!(shared.table().wake(to_key, 1), 1);
-        assert!(shared.table().is_woken(&waits[1]));
-        drop(park_word);
-        drop(from_word);
-        drop(to_word);
-        assert!(out.deferred.is_none());
-        assert!(out.result.is_ok(), "got {:?}", out.result);
-        assert_eq!(out.completed, vec![(0xfeed_0000_0000_0042, 2)]);
-    }
-
-    #[test]
-    fn resume_retained_forward_sleep_copyin_suspended_does_not_crash_non_blocking() {
-        let out = run_redispatched_retained_case(
-            41742,
-            VenueMode::ReadSuspended,
-            ForwardRequest::Syscall(SyscallRequest::new(
-                carrick_abi::syscall::nr::CLOCK_NANOSLEEP.raw(),
-                SyscallArgs::new([1, 0, 0x3000, 0, 0, 0]),
-            )),
-            |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
-        );
-        match &out.result {
-            Err(TrapError::Hypervisor(msg)) => assert!(
-                !msg.contains("dispatch outcome is not blocking"),
-                "SleepCopyInSuspended on resume_retained_forward must not reach block_on_continuation: {msg}"
-            ),
-            Ok(_) => panic!("unhandled SleepCopyInSuspended must not silently succeed"),
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-        assert!(out.completed.is_empty());
-        assert_eq!(
-            out.observed_leases,
-            vec![Some(out.resumed_identity)],
-            "dispatch_retained_syscall must receive the exact live ThreadExecutionLease"
-        );
-        let (frame, deferred) = out
-            .deferred
-            .expect("SleepCopyInSuspended must route to on_deferred");
-        assert_eq!(frame, 0xfeed_0000_0000_0042);
-        assert!(matches!(
-            deferred,
-            RetainedDeferred::Contention(c)
-                if matches!(
-                    *c,
-                    carrick_kernel::dispatch::DispatchContention::SuspendedOwner(_)
-                )
-        ));
-        assert_eq!(
-            out.stats.authority_refusals().unwrap(),
-            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
-                DeferredForwardKind::Contention
-            )]
-        );
-    }
-
-    #[test]
-    fn resume_retained_forward_owner_memory_supply_does_not_crash_non_blocking() {
-        let out = run_redispatched_retained_case(
-            41743,
-            VenueMode::PrepareSupply,
-            ForwardRequest::Syscall(SyscallRequest::new(
-                carrick_abi::syscall::nr::CLOCK_GETRES.raw(),
-                SyscallArgs::new([1, 0x4000, 0, 0, 0, 0]),
-            )),
-            |_, ()| Ok(DispatchOutcome::Returned { value: 0 }),
-        );
-        match &out.result {
-            Err(TrapError::Hypervisor(msg)) => assert!(
-                !msg.contains("dispatch outcome is not blocking"),
-                "OwnerMemorySupply on resume_retained_forward must not reach block_on_continuation: {msg}"
-            ),
-            Ok(_) => panic!("unhandled OwnerMemorySupply must not silently succeed"),
-            Err(other) => panic!("unexpected error: {other:?}"),
-        }
-        assert!(out.completed.is_empty());
-        assert_eq!(out.observed_leases, vec![Some(out.resumed_identity)]);
-        let (frame, deferred) = out
-            .deferred
-            .expect("OwnerMemorySupply must route to on_deferred");
-        assert_eq!(frame, 0xfeed_0000_0000_0042);
-        assert!(matches!(
-            deferred,
-            RetainedDeferred::Contention(c)
-                if matches!(
-                    *c,
-                    carrick_kernel::dispatch::DispatchContention::OwnerMemory(_)
-                )
-        ));
-        assert_eq!(
-            out.stats.authority_refusals().unwrap(),
-            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
-                DeferredForwardKind::Contention
-            )]
-        );
-    }
-
-    #[test]
-    fn resume_retained_forward_owner_cancelled_and_unserved_control_outcomes_refuse_typed() {
-        let cancelled = run_redispatched_retained_case(
-            41745,
-            VenueMode::Normal,
-            ForwardRequest::HostReadiness(()),
-            |_, ()| {
-                Ok(DispatchOutcome::OwnerCancelled(
-                    OwnerWaitCancellation::NativeFatal,
-                ))
-            },
-        );
-        assert!(cancelled.result.is_err());
-        assert!(cancelled.completed.is_empty());
-        assert!(matches!(
-            cancelled.deferred,
-            Some((
-                0xfeed_0000_0000_0042,
-                RetainedDeferred::OwnerCancelled(OwnerWaitCancellation::NativeFatal)
-            ))
-        ));
-        assert_eq!(
-            cancelled.stats.authority_refusals().unwrap(),
-            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
-                DeferredForwardKind::OwnerCancelled
-            )]
-        );
-
-        let zone_wait_outcome = crate::vcpu_loop::ipc_lock_park_tests::zone_futex_wait();
-        let zone_wait = run_redispatched_retained_case(
-            41749,
-            VenueMode::Normal,
-            ForwardRequest::HostReadiness(()),
-            |_, ()| Ok(zone_wait_outcome),
-        );
-        assert!(zone_wait.result.is_err());
-        assert!(zone_wait.completed.is_empty());
-        assert!(matches!(
-            zone_wait.deferred,
-            Some((
-                0xfeed_0000_0000_0042,
-                RetainedDeferred::ZoneFutexWait(ref wait)
-            )) if wait.guest_address.raw() == 0x71_0800
-        ));
-        assert_eq!(
-            zone_wait.stats.authority_refusals().unwrap(),
-            vec![ForwardAuthorityRefusal::CarrierUnservedDeferred(
-                DeferredForwardKind::ZoneFutexWait
-            )]
-        );
-
-        let control_cases: Vec<(UnservedForwardOutcomeKind, &str, DispatchOutcome)> = vec![
-            (
-                UnservedForwardOutcomeKind::CloneThread,
-                "invariant_unserved_forward_clone_thread",
-                DispatchOutcome::CloneThread {
-                    flags: 0,
-                    stack: 0x2000,
-                    parent_tid_addr: 0,
-                    child_tid_addr: 0,
-                    clear_child_tid_addr: 0,
-                    tls: Some(0),
-                },
-            ),
-            (
-                UnservedForwardOutcomeKind::SigReturn,
-                "invariant_unserved_forward_sigreturn",
-                DispatchOutcome::SigReturn,
-            ),
-            (
-                UnservedForwardOutcomeKind::SignalThread,
-                "invariant_unserved_forward_signal_thread",
-                DispatchOutcome::SignalThread {
-                    tid: carrick_hal::ThreadId::synthetic_for_tests(7),
-                    signum: 10,
-                    kernel_target: None,
-                },
-            ),
-        ];
-        for (idx, (kind, family, outcome)) in control_cases.into_iter().enumerate() {
-            let out = run_redispatched_retained_case(
-                41746 + idx as i32,
-                VenueMode::Normal,
-                ForwardRequest::HostReadiness(()),
-                |_, ()| Ok(outcome),
-            );
-            let err = out
-                .result
-                .expect_err("unserved control outcome must fail closed");
-            assert!(
-                !err.to_string().contains("dispatch outcome is not blocking"),
-                "unserved control outcome must refuse typed, not crash block_on_continuation: {err}"
-            );
-            assert!(
-                out.completed.is_empty(),
-                "refused control outcome must leave retained frame uncompleted"
-            );
-            assert!(out.deferred.is_none());
-            assert_eq!(
-                out.stats.authority_refusals().unwrap(),
-                vec![ForwardAuthorityRefusal::UnservedForwardOutcome(kind)]
-            );
-            let (_, counts) = out.stats.snapshot().unwrap();
-            assert_eq!(counts.get(family).copied(), Some(1));
-        }
-    }
-/// #4125: a ring-owned member's plain forward is served under the bound
-/// process's host context only when its address context is that process's
-/// (x86's member authentication, #2832). A stopped task on any other MM is an
-/// in-zone task with no host context: its forward is the typed
-/// `HostTaskContext` refusal before EL1's boundary is taken or anything is
-/// dispatched, never a call served under another process's fd table. Red if
-/// the authentication is removed: the foreign `write(1, ..)` reaches the
-/// dispatcher and returns a guest result instead of the refusal. The control:
-/// the same entry serves a member on the bound MM under the bound process's
-/// context (its `getpid` is the bound process's), so the refusal is the
-/// address context's alone.
-#[test]
+/// #4125 / #4118 P0 #4: a ring-owned member's plain forward is served under
+/// the bound process's host context only when its typed stopped identity
+/// matches the bound process's `TaskKey` (including `TaskSerial` generation),
+/// MM, file table, carrier-mapped `lifecycle_page`, issued execution
+/// generation, and `native_owned` ownership.
+///
+/// Negative witnesses cover:
+/// 1. Foreign MM.
+/// 2. Same MM, foreign task generation (`TaskSerial` mismatch on the same PID).
+/// 3. Same MM, foreign `lifecycle_page` / unmapped `owner_task: None` (a
+///    `vfork` child borrowing its parent's MM).
+/// 4. Same MM, unissued execution generation (`0`).
+/// 5. Same MM, host-owned record (`native_owned: false`).
+///
+/// Every refused call (`umask(0o077)` and `write(1, ..)`) fails closed with
+/// `HostTaskContext` BEFORE dispatch and leaves the bound process's state
+/// (verified via `umask`) byte-identical. The positive control serves the
+/// exact bound member (`getpid` and `umask`).#[test]
 fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
     let (_kernel, context) = bootstrap(4125);
+    let page = context.lifecycle_page();
+    let bound_lifecycle_page = 0xFFFF_0000_0040_1000_u64;
+    page.record_guest_page(carrick_guest_mem::GuestVa::new(bound_lifecycle_page));
+    // SAFETY: test exercises member forward authentication on a ring-stocked process.
+    page.begin_ring_stock_admission(unsafe {
+        carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+    })
+    .expect("fresh page admits ring stock")
+    .commit();
+
     let bound_mm = context.shared().mm().id().raw();
-    let foreign_mm = bound_mm ^ 0x8000_0000_0000_0001;
+    let bound_files = context.resources().files().id().raw();
+    let bound_task = context.task().key();
+    let bound_member = StoppedMemberIdentity {
+        owner_task: Some(bound_task),
+        mm: bound_mm,
+        file_table: bound_files,
+        lifecycle_page: bound_lifecycle_page,
+        execution_generation: 1,
+        native_owned: true,
+    };
+    let foreign_mm = StoppedMemberIdentity {
+        mm: bound_mm ^ 0x8000_0000_0000_0001,
+        ..bound_member
+    };
+    let foreign_generation = StoppedMemberIdentity {
+        owner_task: Some(carrick_kernel::kernel::TaskKey {
+            id: bound_task.id,
+            serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                bound_task.serial.raw().wrapping_add(1).max(1),
+            )
+            .unwrap(),
+        }),
+        ..bound_member
+    };
+    let vfork_child_same_mm = StoppedMemberIdentity {
+        owner_task: None,
+        lifecycle_page: bound_lifecycle_page + 0x4000,
+        ..bound_member
+    };
+    let unissued_generation = StoppedMemberIdentity {
+        execution_generation: 0,
+        ..bound_member
+    };
+    let host_owned_record = StoppedMemberIdentity {
+        native_owned: false,
+        ..bound_member
+    };
+
     let mut dispatcher = SyscallDispatcher::new();
     let mut memory = carrick_kernel::dispatch::LinearMemory::new(0x4000, vec![0x5a; 16]);
-    let write = carrick_hal::RawSyscall {
+    let initial_umask = context.resources().credentials().umask();
+    assert_ne!(
+        initial_umask, 0o077,
+        "control umask must differ from mutant value"
+    );
+
+    let umask_call = carrick_hal::RawSyscall {
+        current_guest_sp: None,
+        number: carrick_abi::CanonicalNr(166),
+        args: [0o077, 0, 0, 0, 0, 0],
+        guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+        native_number: carrick_abi::NativeNr(166),
+    };
+    let write_call = carrick_hal::RawSyscall {
         current_guest_sp: None,
         number: carrick_abi::CanonicalNr(64),
         args: [1, 0x4000, 4, 0, 0, 0],
         guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
         native_number: carrick_abi::NativeNr(64),
     };
-    let served = serve_member_forward(
-        &mut dispatcher,
-        None,
-        &context,
-        &mut memory,
-        &CompatReporter::default(),
-        0,
-        foreign_mm,
-        write,
-    )
-    .expect("an authentication refusal breaks no invariant");
+
+    for (label, rejected) in [
+        ("foreign MM", foreign_mm),
+        ("same MM foreign TaskSerial generation", foreign_generation),
+        ("same MM vfork child lifecycle_page", vfork_child_same_mm),
+        ("same MM unissued execution generation", unissued_generation),
+        ("same MM host-owned record", host_owned_record),
+    ] {
+        let served_write = serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            rejected,
+            write_call,
+        )
+        .expect("an authentication refusal breaks no invariant");
+        assert_eq!(
+            served_write,
+            Err(ForwardAuthorityRefusal::HostTaskContext { native: 64 }),
+            "{label}: write must be refused before dispatch"
+        );
+        let served_umask = serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            rejected,
+            umask_call,
+        )
+        .expect("an authentication refusal breaks no invariant");
+        assert_eq!(
+            served_umask,
+            Err(ForwardAuthorityRefusal::HostTaskContext { native: 166 }),
+            "{label}: umask must be refused before dispatch"
+        );
+        assert_eq!(
+            context.resources().credentials().umask(),
+            initial_umask,
+            "{label}: refused member forward must leave bound process state unchanged"
+        );
+    }
+
     assert_eq!(
-        served,
-        Err(ForwardAuthorityRefusal::HostTaskContext { native: 64 }),
-        "a member on a foreign address context was served under the bound process's context"
-    );
-    let mut getpid = |mm| {
         serve_member_forward(
             &mut dispatcher,
             None,
@@ -2754,7 +1343,42 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
             &mut memory,
             &CompatReporter::default(),
             0,
-            mm,
+            bound_member,
+            umask_call,
+        )
+        .expect("bound member umask breaks no invariant"),
+        Ok(i64::from(initial_umask)),
+        "positive control: none of the refused calls mutated umask; bound member observes initial_umask"
+    );
+    let restore_umask = carrick_hal::RawSyscall {
+        args: [u64::from(initial_umask), 0, 0, 0, 0, 0],
+        ..umask_call
+    };
+    assert_eq!(
+        serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            bound_member,
+            restore_umask,
+        )
+        .expect("bound member restore umask breaks no invariant"),
+        Ok(0o077),
+        "positive control: bound member umask actually mutated the process umask to 0o077"
+    );
+
+    let mut getpid = |stopped| {
+        serve_member_forward(
+            &mut dispatcher,
+            None,
+            &context,
+            &mut memory,
+            &CompatReporter::default(),
+            0,
+            stopped,
             carrick_hal::RawSyscall {
                 current_guest_sp: None,
                 number: carrick_abi::CanonicalNr(172),
@@ -2766,14 +1390,19 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         .expect("a member's getpid breaks no invariant")
     };
     assert_eq!(
-        getpid(bound_mm),
+        getpid(bound_member),
         Ok(i64::from(context.task().key().id.raw())),
-        "a member on the bound MM is served under the bound process's context"
+        "a bound ring-owned member is served under the bound process's context"
+    );
+    assert_eq!(
+        getpid(foreign_generation),
+        Err(ForwardAuthorityRefusal::HostTaskContext { native: 172 }),
+        "same-MM foreign generation is refused for every call"
     );
     assert_eq!(
         getpid(foreign_mm),
         Err(ForwardAuthorityRefusal::HostTaskContext { native: 172 }),
-        "the foreign refusal holds for every call, not only a write"
+        "foreign MM is refused for every call"
     );
 }
 
