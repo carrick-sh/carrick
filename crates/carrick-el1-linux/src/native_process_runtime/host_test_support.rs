@@ -3003,6 +3003,313 @@ fn native_clock_sample_retains_reply_across_copyout_busy() {
     assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
 }
 
+/// #4164: `begin_clock_sample` (shared across both ISAs, here driven on x86
+/// `ParkedContextWords`) must drain `copyout_ready` when the carrier completes
+/// `ServiceOperation::Clock` inline before park; without `drain_copyout`,
+/// `begin_clock_sample` returned `Ok(NativeResume::NoPending)` and silently
+/// dropped the 16-byte timespec output.
+#[test]
+fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
+    use carrick_core_abi::clock::{CLOCK_RECORD_BYTES, ClockCapabilityId};
+    use carrick_core_abi::service::{ServiceCell, ServiceOperation};
+    use carrick_kernel::clock_service::ClockResourceService;
+    use carrick_kernel::kernel::container::ClockDomain;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let fixture = native_exec_fixture();
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let mut service = fixture.service();
+    let secs = 0x1234_5678u64;
+    let nanos = 987_654_321u32;
+    let clock = Arc::new(ClockDomain::deterministic(
+        UNIX_EPOCH + Duration::new(secs, nanos),
+    ));
+    let resource = ClockResourceService::new(clock);
+    take_signal_copies();
+
+    let runtime_id = Arc::as_ptr(&fixture.runtime) as usize;
+    let task = fixture.task;
+    let control = fixture.control;
+    let identity = fixture.zone.record(fixture.record.id).identity();
+    set_service_published_hook(
+        runtime_id,
+        Box::new(move || {
+            let notice = task.service_notice.take().unwrap().unwrap();
+            // SAFETY: fixture retains this exact live member and control slot.
+            let ticket = unsafe {
+                ServiceCell::claim_notice(&control.service, notice, NonZeroU64::MIN, identity)
+            }
+            .unwrap();
+            let ServiceOperation::Clock { payload, .. } = ticket.request().operation else {
+                panic!("expected Clock service request");
+            };
+            // SAFETY: pending service owns this record buffer until ACK.
+            let record =
+                unsafe { &mut *(payload.address().raw() as *mut [u8; CLOCK_RECORD_BYTES]) };
+            resource.serve_record(record).unwrap();
+            assert!(ticket.complete(true).is_ok());
+        }),
+    );
+
+    let out_va = UserVa::new(0x1_0000);
+    let resumed = {
+        let mut entry = fixture
+            .runtime
+            .enter_registered(
+                fixture.registry,
+                source,
+                fixture.task,
+                fixture.address,
+                &words(fixture.address),
+                &mut service,
+            )
+            .unwrap();
+        entry
+            .begin_clock_sample(
+                ClockCapabilityId::new(NonZeroU64::MIN),
+                carrick_abi::LINUX_CLOCK_REALTIME,
+                out_va,
+                carrick_guest_arch::NativeOrdinal::new(228),
+            )
+            .unwrap()
+    };
+    match resumed {
+        NativeResume::Returned(r) if r.raw() == 0 => {}
+        NativeResume::NoPending => panic!(
+            "inline-completed begin_clock_sample must drain copyout and return 0, got NoPending (copyout_ready dropped!)"
+        ),
+        NativeResume::Returned(r) => panic!(
+            "inline-completed begin_clock_sample must return 0, got Returned({})",
+            r.raw()
+        ),
+        NativeResume::RetrySyscall => {
+            panic!("inline-completed begin_clock_sample must return 0, got RetrySyscall")
+        }
+        NativeResume::Left(_) => {
+            panic!("inline-completed begin_clock_sample must return 0, got Left")
+        }
+        NativeResume::RetrySavedSyscall => {
+            panic!("inline-completed begin_clock_sample must return 0, got RetrySavedSyscall")
+        }
+        NativeResume::Invalid => {
+            panic!("inline-completed begin_clock_sample must return 0, got Invalid")
+        }
+    }
+    let mut expected = secs.to_le_bytes().to_vec();
+    expected.extend_from_slice(&u64::from(nanos).to_le_bytes());
+    assert_eq!(take_signal_copies(), [(out_va, expected)]);
+    assert!(
+        !fixture
+            .runtime
+            .graph
+            .lock()
+            .has_member_wait(&fixture.record)
+    );
+    assert_eq!(carrick_el1_abi::Lifecycle::claimed_count(fixture.page), 0);
+}
+
+/// #4164: x86 `begin_entropy_call` and `begin_host_file_call` drive the shared
+/// drained settlement funnel on x86 `ParkedContextWords` when the carrier
+/// supplies inline before park.
+#[test]
+fn x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout() {
+    use carrick_core_abi::service::{ServiceCell, ServiceOperation, entropy};
+
+    // 1. Inline-completed getrandom via `begin_entropy_call`.
+    {
+        let fixture = native_exec_fixture();
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let mut service = fixture.service();
+        let mut expected_bytes = [0u8; 256];
+        for (i, byte) in expected_bytes.iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(29).wrapping_add(0xa5);
+        }
+        take_signal_copies();
+        let runtime_id = Arc::as_ptr(&fixture.runtime) as usize;
+        let task = fixture.task;
+        let control = fixture.control;
+        let identity = fixture.zone.record(fixture.record.id).identity();
+        let expected_copy = expected_bytes;
+        set_service_published_hook(
+            runtime_id,
+            Box::new(move || {
+                let notice = task.service_notice.take().unwrap().unwrap();
+                let ticket = unsafe {
+                    ServiceCell::claim_notice(&control.service, notice, NonZeroU64::MIN, identity)
+                }
+                .unwrap();
+                let ServiceOperation::Entropy { payload } = ticket.request().operation else {
+                    panic!("expected Entropy service request");
+                };
+                let record = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        payload.address().raw() as *mut u8,
+                        payload.length().raw() as usize,
+                    )
+                };
+                record[entropy::ENTROPY_HEADER_BYTES..entropy::ENTROPY_HEADER_BYTES + 256]
+                    .copy_from_slice(&expected_copy);
+                entropy::publish_reply(record, 256).unwrap();
+                assert!(ticket.complete(true).is_ok());
+            }),
+        );
+        let out_va = UserVa::new(0x0000_0140_0000_c600);
+        let resumed = {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            entry
+                .begin_entropy_call(NativeEntropyArgs {
+                    address: out_va,
+                    length: carrick_guest_arch::GuestLen::new(256),
+                    flags: NativeEntropyFlags::from_bits_retain(0),
+                })
+                .unwrap()
+        };
+        match resumed {
+            NativeResume::Returned(r) if r.raw() == 256 => {}
+            NativeResume::NoPending => {
+                panic!("x86 begin_entropy_call inline completion must return 256, got NoPending")
+            }
+            NativeResume::Returned(r) => panic!(
+                "x86 begin_entropy_call inline completion must return 256, got Returned({})",
+                r.raw()
+            ),
+            NativeResume::RetrySyscall => {
+                panic!("x86 begin_entropy_call inline completion must return 256, got RetrySyscall")
+            }
+            NativeResume::Left(_) => {
+                panic!("x86 begin_entropy_call inline completion must return 256, got Left")
+            }
+            NativeResume::RetrySavedSyscall => panic!(
+                "x86 begin_entropy_call inline completion must return 256, got RetrySavedSyscall"
+            ),
+            NativeResume::Invalid => {
+                panic!("x86 begin_entropy_call inline completion must return 256, got Invalid")
+            }
+        }
+        assert_eq!(take_signal_copies(), [(out_va, expected_bytes.to_vec())]);
+    }
+
+    // 2. Inline-completed HostFile read via `begin_host_file_call`.
+    {
+        use carrick_core_abi::host_file::{HostFileHeader, HostFileOp};
+        use carrick_personality_linux::native_host_file::HostFileOutput;
+
+        let fixture = native_exec_fixture();
+        let source = BornInZoneSource {
+            zone: fixture.zone,
+            slot: fixture.slot,
+        };
+        let mut service = fixture.service();
+        let out_va = UserVa::new(0x0000_0020_0000_4000);
+        const PAYLOAD: &[u8; 16] = b"x86-host-4164-ok";
+        let mut req = vec![0u8; carrick_core_abi::host_file::record_len(0, PAYLOAD.len()).unwrap()];
+        carrick_core_abi::host_file::encode(
+            &mut req,
+            HostFileHeader {
+                op: HostFileOp::Read,
+                table: [5, 1, 0],
+                fd: 7,
+                flags: 0,
+                args: [PAYLOAD.len() as u64, 0, 0, 0],
+            },
+            &[],
+            PAYLOAD.len(),
+        )
+        .unwrap();
+        take_signal_copies();
+        let runtime_id = Arc::as_ptr(&fixture.runtime) as usize;
+        let task = fixture.task;
+        let control = fixture.control;
+        let identity = fixture.zone.record(fixture.record.id).identity();
+        set_service_published_hook(
+            runtime_id,
+            Box::new(move || {
+                let notice = task.service_notice.take().unwrap().unwrap();
+                let ticket = unsafe {
+                    ServiceCell::claim_notice(&control.service, notice, NonZeroU64::MIN, identity)
+                }
+                .unwrap();
+                let ServiceOperation::HostFile { payload, .. } = ticket.request().operation else {
+                    panic!("expected HostFile service request");
+                };
+                let record = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        payload.address().raw() as *mut u8,
+                        payload.length().raw() as usize,
+                    )
+                };
+                let view = carrick_core_abi::host_file::HostFileRequestView::parse(record).unwrap();
+                view.reply(PAYLOAD.len() as i64, PAYLOAD).unwrap();
+                assert!(ticket.complete(true).is_ok());
+            }),
+        );
+        let counters: &'static carrick_el1_abi::Counters =
+            Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+        let resumed = {
+            let mut entry = fixture
+                .runtime
+                .enter_registered(
+                    fixture.registry,
+                    source,
+                    fixture.task,
+                    fixture.address,
+                    &words(fixture.address),
+                    &mut service,
+                )
+                .unwrap();
+            entry
+                .begin_host_file_call(
+                    req.into_boxed_slice(),
+                    Some(HostFileOutput::bytes(out_va.raw(), PAYLOAD.len())),
+                    false,
+                    None,
+                    false,
+                    NativeServiceCall::new(carrick_guest_arch::NativeOrdinal::new(0), counters),
+                )
+                .unwrap()
+        };
+        match resumed {
+            NativeResume::Returned(r) if r.raw() == 16 => {}
+            NativeResume::NoPending => {
+                panic!("x86 begin_host_file_call inline completion must return 16, got NoPending")
+            }
+            NativeResume::Returned(r) => panic!(
+                "x86 begin_host_file_call inline completion must return 16, got Returned({})",
+                r.raw()
+            ),
+            NativeResume::RetrySyscall => panic!(
+                "x86 begin_host_file_call inline completion must return 16, got RetrySyscall"
+            ),
+            NativeResume::Left(_) => {
+                panic!("x86 begin_host_file_call inline completion must return 16, got Left")
+            }
+            NativeResume::RetrySavedSyscall => panic!(
+                "x86 begin_host_file_call inline completion must return 16, got RetrySavedSyscall"
+            ),
+            NativeResume::Invalid => {
+                panic!("x86 begin_host_file_call inline completion must return 16, got Invalid")
+            }
+        }
+        assert_eq!(take_signal_copies(), [(out_va, PAYLOAD.to_vec())]);
+    }
+}
+
 #[cfg(test)]
 fn arm_words(address: AddressContext<RootGpa>) -> carrick_el1_abi::Aarch64ParkedContext {
     let mut native = carrick_el1_abi::ThreadCtx::ZERO;
