@@ -985,3 +985,93 @@ fn soft_high_va_go_arena_map_fixed_stays_lazy_and_reclaims_aliases() {
         "Go sysMapOS MAP_FIXED must stay lazy per-page root backing (not an eager 4 MiB MapHostAlias)"
     );
 }
+
+/// #4118 P0 #4 / #3294 witness: an outside-layout anonymous reservation BELOW
+/// `LINUX_HIGH_VA_THRESHOLD` (`0x70_0000_0000`, outside the default 32 GiB
+/// mmap arena and heap) committed with `MAP_FIXED` RW, first-touched by a real
+/// guest store, discarded with `MADV_DONTNEED`, and re-read as fresh zero must
+/// exercise the same structural `first_touch_external_va` engine path as high
+/// VAs and reclaim all soft stage-2 alias windows cleanly.
+#[test]
+fn soft_low_outside_va_map_fixed_stays_lazy_and_reclaims_aliases() {
+    let _guard = lock_soft_carrier_test();
+    const LOW_ARENA_BASE: u64 = 0x70_0000_0000;
+    const ARENA_LEN: u64 = 64 * 1024 * 1024;
+    const CHUNK_LEN: u64 = 4 * 1024 * 1024;
+    const TOUCH_PAGE: u64 = LOW_ARENA_BASE + 0xf6_000;
+    const SENTINEL: u64 = 0x9988_7766_5544_3322;
+    assert!(
+        !carrick_mem::memory::is_high_va(LOW_ARENA_BASE),
+        "LOW_ARENA_BASE must sit below LINUX_HIGH_VA_THRESHOLD"
+    );
+
+    let ops = vec![
+        // 1. 64 MiB PROT_NONE outside-layout reservation below 1 TiB.
+        syscall(
+            NR_MMAP,
+            [
+                LOW_ARENA_BASE,
+                ARENA_LEN,
+                PROT_NONE,
+                MAP_PRIVATE | MAP_ANONYMOUS,
+                !0,
+                0,
+            ],
+            Some(LOW_ARENA_BASE),
+        ),
+        // 2. 4 MiB MAP_FIXED RW inside the low outside-layout reservation.
+        syscall(
+            NR_MMAP,
+            [
+                LOW_ARENA_BASE,
+                CHUNK_LEN,
+                PROT_RW,
+                MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                !0,
+                0,
+            ],
+            Some(LOW_ARENA_BASE),
+        ),
+        // 3. First-touch store via real EL0 `str`, read back via `ldr`, then
+        //    discard with `MADV_DONTNEED`.
+        GuestOp::Store {
+            va: TOUCH_PAGE,
+            val: SENTINEL,
+        },
+        GuestOp::Load {
+            va: TOUCH_PAGE,
+            expect: SENTINEL,
+        },
+        syscall(
+            NR_MADVISE,
+            [TOUCH_PAGE, 0x1000, MADV_DONTNEED, 0, 0, 0],
+            Some(0),
+        ),
+        // 4. Re-read sees zero (fresh backing), then discard again so zero
+        //    aliases remain live at exit.
+        GuestOp::Load {
+            va: TOUCH_PAGE,
+            expect: 0,
+        },
+        syscall(
+            NR_MADVISE,
+            [TOUCH_PAGE, 0x1000, MADV_DONTNEED, 0, 0, 0],
+            Some(0),
+        ),
+        syscall(NR_EXIT_GROUP, [0; 6], None),
+    ];
+
+    let run = run_ops("/soft-low-outside-va-arena", ops)
+        .unwrap_or_else(|e| panic!("soft low outside-layout VA witness failed: {e}"));
+    assert_eq!(
+        run.exit_code, 0,
+        "guest exit code (fault={:?})",
+        run.terminating_fault
+    );
+    assert!(run.terminating_fault.is_none());
+    assert_eq!(
+        run.engine.backend().live_host_alias_count(),
+        0,
+        "low outside-layout MAP_FIXED must stay lazy per-page backing and reclaim aliases"
+    );
+}
