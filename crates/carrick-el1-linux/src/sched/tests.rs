@@ -1938,15 +1938,58 @@ fn a_park_before_a_host_runnable_thread_leaves_for_the_host() {
 }
 
 /// The slice of a running thread ends with a host-runnable thread queued:
-/// the running thread goes to the tail with its registers (as preempted)
-/// and the vCPU leaves through the idle exit.
+/// on a host-loaded slot bound to the neutral scheduler (`#4141`), EL1 does
+/// not arm a competing slice clock; on a switched-in ring thread running on
+/// that same bound slot, the slice ends, the running thread goes to the tail
+/// with its registers (as preempted), and the vCPU leaves through the idle exit.
 #[test]
 fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
-    let zone = zone();
     let task = task_for(101);
     let counters = counters();
+
+    // Part 1: a host-loaded slot bound to the neutral scheduler (`bound_cpu =
+    // Some(0)`, `current = None`) delegates fairness preemption to the neutral
+    // scheduler (#4141) and does not arm a competing EL1 slice timer.
+    {
+        let zone = zone();
+        host_publish(&zone, SLOT, MM, Some(0), 0);
+        zone.enter_guest(SLOT);
+        let _service = host_runnable(&zone, SLOT, 303);
+        let (mut frame, mut cpu) = live(0xA, 0x1000, FUTEX_WAKE_PRIVATE, 1);
+        cpu.pending.push_back(GIC_RESCHED_INTID);
+        let action = Sched {
+            handoff: None,
+            zone: &zone,
+            slot: SLOT,
+            task: &task,
+            cpu: &mut cpu,
+            user: &HardwareUserWord,
+            counters,
+        }
+        .serve_irq(&mut frame);
+        assert_eq!(action, carrick_el1_abi::Action::Served);
+        assert_eq!(
+            cpu.timer, None,
+            "host-loaded scheduler slot must not arm a competing EL1 slice timer"
+        );
+    }
+
+    // Part 2: a switched-in ring thread (`current = Some(own)`) on the same
+    // bound scheduler slot keeps EL1's slice clock: when its slice ends before
+    // a host-runnable thread, EL1 parks it with its registers and leaves Idle.
+    let zone = zone();
     host_publish(&zone, SLOT, MM, Some(0), 0);
     zone.enter_guest(SLOT);
+    let own = zone.alloc_record(identity(101)).unwrap();
+    assert!(zone.mark_native_owned(own));
+    assert!(
+        zone.requeue_preempted(SLOT, own, &carrick_sched_core::OwedPasses::new())
+            .is_queued()
+    );
+    let _switched = zone
+        .switch_in_full(SLOT, &carrick_sched_core::OwedPasses::new())
+        .expect("switch in ring thread");
+    assert_eq!(zone.slot(SLOT).current(), Some(own));
     let service = host_runnable(&zone, SLOT, 303);
     let (mut frame, mut cpu) = live(0xA, 0x1000, FUTEX_WAKE_PRIVATE, 1);
     frame.x[5] = 0x5555;
@@ -1970,7 +2013,6 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
     assert_eq!(cpu.timer, Some(cpu.now + slice), "the slice timer is armed");
     cpu.now += slice;
     assert_eq!(irq(&mut frame, &mut cpu), carrick_el1_abi::Action::Idle);
-    let own = zone.slot(SLOT).host_record().unwrap();
     assert_eq!(zone.runnable_head(SLOT), Some(service));
     assert!(matches!(zone.record(own).claim(), Claim::Queued { .. }));
     assert_eq!(zone.record(own).handback(), Some(Handback::Resumed));
