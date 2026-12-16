@@ -788,7 +788,11 @@ impl Aarch64Vcpu for HvfAarch64Vcpu {
 
     fn publish_owed_kick(&mut self) -> Result<(), TrapError> {
         let slot = self.live()?.mailbox.slot().raw() as usize;
-        carrick_el1_abi::mark_pending_host_work(slot);
+        if self.owes_el0_kicks_to_guest_scheduler() {
+            carrick_el1_abi::mark_pending_host_kick(slot);
+        } else {
+            carrick_el1_abi::mark_pending_host_work(slot);
+        }
         Ok(())
     }
 

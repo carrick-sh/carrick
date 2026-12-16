@@ -5009,6 +5009,21 @@ pub fn mark_pending_host_work(slot: usize) {
         .fetch_add(1, Ordering::Relaxed);
 }
 
+/// Mark an asynchronous host boundary kick pending for the vCPU at `slot`.
+/// Keeps `has_pending_host_work()` true so EL1 bounces to the host before EL0
+/// runs, without claiming unsettled EL1 return work (`has_owed_return_work()`).
+pub fn mark_pending_host_kick(slot: usize) {
+    let ptr = get_el1_region_host_ptr();
+    if ptr == 0 || slot >= EL1_STACK_SLOTS as usize {
+        return;
+    }
+    let offset = EL1_CURRENT_TASKS_OFFSET as usize + slot * core::mem::size_of::<CurrentTask>();
+    let current_task = unsafe { &*((ptr + offset) as *const CurrentTask) };
+    current_task.linux.mark_pending_host_kick();
+    HOST_WORK_PUBLICATIONS[HostWorkPublishReason::DirectSlot as usize]
+        .fetch_add(1, Ordering::Relaxed);
+}
+
 /// Whether host work is published to the vCPU at `slot`, without consuming
 /// the doorbell.
 pub fn peek_pending_host_work(slot: SlotId) -> bool {
@@ -5047,6 +5062,21 @@ pub fn mark_pending_host_work_all() {
         let offset = EL1_CURRENT_TASKS_OFFSET as usize + slot * core::mem::size_of::<CurrentTask>();
         let current_task = unsafe { &*((ptr + offset) as *const CurrentTask) };
         current_task.linux.mark_pending_host_work();
+    }
+}
+
+/// Mark an asynchronous host boundary kick pending for all vCPU slots.
+pub fn mark_pending_host_kick_all() {
+    let ptr = get_el1_region_host_ptr();
+    if ptr == 0 {
+        return;
+    }
+    HOST_WORK_PUBLICATIONS[HostWorkPublishReason::AllSlots as usize]
+        .fetch_add(1, Ordering::Relaxed);
+    for slot in 0..EL1_STACK_SLOTS as usize {
+        let offset = EL1_CURRENT_TASKS_OFFSET as usize + slot * core::mem::size_of::<CurrentTask>();
+        let current_task = unsafe { &*((ptr + offset) as *const CurrentTask) };
+        current_task.linux.mark_pending_host_kick();
     }
 }
 
@@ -6631,6 +6661,14 @@ mod tests {
         };
         assert!(task_5.linux.has_pending_host_work());
 
+        if let Some(doorbell) = take_host_work_doorbell(5) {
+            doorbell.settled();
+        }
+        assert!(!task_5.linux.has_pending_host_work());
+
+        mark_pending_host_kick(5);
+        assert!(task_5.linux.has_pending_host_work());
+        assert!(!task_5.linux.has_owed_return_work());
         if let Some(doorbell) = take_host_work_doorbell(5) {
             doorbell.settled();
         }

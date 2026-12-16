@@ -9,6 +9,16 @@ pub const SERVED_FORWARD_WORK: u32 = 3;
 /// One LinuxTaskState belongs to one slot, so concurrent publications OR the
 /// same source, while ordinary work preserves it. No per-task ABI field moves.
 pub const HOST_WORK_PROTOCOL: u64 = 2;
+const PENDING_HOST_WORK_BIT: u32 = 1;
+const PENDING_NATIVE_SIGNAL_WORK_BIT: u32 = 2;
+/// Asynchronous host boundary kick (preemption slice, control poke, or owed EL1
+/// kick via `OwedKick::absorb`). Leaves the doorbell word nonzero so the EL1
+/// vector return check (`ldar`/`cbz`) and `dispatch_irq` still bounce to the
+/// host before EL0 runs (`has_pending_host_work() == true`), without claiming
+/// unsettled EL1 return work (`has_owed_return_work() == false`), so a short
+/// preemption slice cannot defer `signal_delivery_before_work` into a livelock
+/// (#4142).
+const PENDING_HOST_KICK_BIT: u32 = 4;
 const TERMINAL_WORK_SLOT_SHIFT: u32 = 8;
 const TERMINAL_WORK_SLOT_MASK: u32 = 0x1ff << TERMINAL_WORK_SLOT_SHIFT;
 
@@ -45,7 +55,7 @@ impl HostWorkDoorbell {
             .and_then(|slot| carrick_sched_core::SlotId::from_index(slot as usize))
     }
     pub fn native_signal_wake(&self) -> bool {
-        self.0 & 2 != 0
+        self.0 & PENDING_NATIVE_SIGNAL_WORK_BIT != 0
     }
     /// The settling boundary has delivered the owed work.
     pub fn settled(self) {}
@@ -101,13 +111,27 @@ impl LinuxTaskState {
     pub fn has_pending_host_work(&self) -> bool {
         self.pending_host_work.load(Ordering::Acquire) != 0
     }
+    /// Whether unsettled EL1/host return work (completion wakes, native signal
+    /// wake, or native terminal slot) is owed, distinct from an asynchronous
+    /// host boundary kick (`PENDING_HOST_KICK_BIT`).
+    pub fn has_owed_return_work(&self) -> bool {
+        (self.pending_host_work.load(Ordering::Acquire) & !PENDING_HOST_KICK_BIT) != 0
+    }
     pub fn mark_pending_host_work(&self) {
-        self.pending_host_work.fetch_or(1, Ordering::Release);
+        self.pending_host_work
+            .fetch_or(PENDING_HOST_WORK_BIT, Ordering::Release);
+    }
+    /// Mark an asynchronous host boundary kick without claiming unsettled
+    /// return work. Preserves any real work bits set concurrently.
+    pub fn mark_pending_host_kick(&self) {
+        self.pending_host_work
+            .fetch_or(PENDING_HOST_KICK_BIT, Ordering::Release);
     }
     /// Native SIGKILL publication owes a wake to host owner continuations.
     /// Preserve this cause when ordinary host work is published concurrently.
     pub fn mark_native_signal_work(&self) {
-        self.pending_host_work.fetch_or(2, Ordering::Release);
+        self.pending_host_work
+            .fetch_or(PENDING_NATIVE_SIGNAL_WORK_BIT, Ordering::Release);
     }
     /// A native terminal release owes the enrolled host record owner a recheck.
     /// Its stopped slot retains the exact terminal identity through Free;
@@ -274,6 +298,24 @@ mod host_work_tests {
         assert_eq!(state.take_served_boundary(), None);
         doorbell.settled();
         assert!(!state.has_pending_host_work());
+    }
+
+    #[test]
+    fn host_kick_bounces_boundary_without_claiming_owed_return_work() {
+        let state = LinuxTaskState::new();
+        state.mark_pending_host_kick();
+        assert!(state.has_pending_host_work());
+        assert!(!state.has_owed_return_work());
+        // Concurrent real return work is preserved and immediately flips
+        // `has_owed_return_work()`.
+        state.mark_native_signal_work();
+        assert!(state.has_owed_return_work());
+        let doorbell = state.take_host_work_doorbell().unwrap();
+        assert!(doorbell.native_signal_wake());
+        assert_eq!(doorbell.native_terminal_slot(), None);
+        doorbell.settled();
+        assert!(!state.has_pending_host_work());
+        assert!(!state.has_owed_return_work());
     }
 }
 

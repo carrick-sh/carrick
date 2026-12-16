@@ -2535,7 +2535,9 @@ where
     // that work settles, the exact member's pending projection still owes
     // the checkpoint, even if EL0 never issues another syscall (#4061).
     let ingress = carrick_el1_abi::signal_ingress_host().is_some_and(|queue| !queue.is_empty());
-    let pending = carrick_abi::SigSet::from_raw(control.pending().load().0);
+    let pending = carrick_abi::SigSet::from_raw(
+        control.pending().load().0 | pre_ctx.lifecycle_page().pending().load().0,
+    );
     if ingress || !pending.difference(thread.blocked_mask()).is_empty() {
         let returning = engine
             .vcpu()
