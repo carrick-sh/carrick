@@ -171,6 +171,13 @@ mod slice_start {
     }
 }
 
+/// Owe a slice-timer refresh at [`El1Exit::seal`] for `slot` when an EL1
+/// signal-frame transition (caught-signal delivery or `rt_sigreturn`) spent
+/// time in EL1 and is about to resume EL0 on a handler or restored PC.
+pub fn owe_slice_refresh(slot: SlotId) {
+    slice_start::owe(slot);
+}
+
 fn ns_to_ticks(ns: u64, freq: u64) -> u64 {
     (u128::from(ns) * u128::from(freq) / 1_000_000_000) as u64
 }
