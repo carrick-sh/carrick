@@ -2762,3 +2762,485 @@ fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() 
         );
     }
 }
+
+/// #4118 Bug (b) (portable x86+arm64 production-pool witness):
+/// A host-blocked thread carrying a non-zone `BlockedContinuation::FutexWait`
+/// (whose wait-service registration is `Enrolled`, not `Ready`) may be woken
+/// via `Scheduler::wake_control`:
+/// 1. Under `Closing` (`terminal_requested == true`, as `exit_group` from a
+///    ring sibling does via `wake_native_terminal_members`): the lane MUST
+///    retire through `retire_terminal_blocked` / `cancel_terminal_blocked_lease`
+///    without calling `resume_blocked_lease` (`ready_event()`), never failing
+///    with `MissingContinuation`.
+/// 2. While `Open` (`terminal_requested == false`, non-terminal control wake):
+///    the lane MUST finish the control quantum via
+///    `finish_unready_blocked_control_quantum`, preserve the `Enrolled`
+///    continuation in `Blocked(HostWait)`, and resume cleanly once the real
+///    `futex.wake(...)` producer publishes `Ready`.
+#[test]
+fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use carrick_kernel::compat::SyscallArgs;
+    use carrick_kernel::dispatch::{DispatchOutcome, SyscallRequest};
+    use carrick_kernel::kernel::objects::ThreadExecutionState;
+    use carrick_thread::thread::FutexTable;
+
+    use super::super::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, TaskActivationProof,
+    };
+    use super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum ControlMode {
+        ClosingHostFutex,
+        OpenControlThenRealWake,
+    }
+
+    for mode in [
+        ControlMode::ClosingHostFutex,
+        ControlMode::OpenControlThenRealWake,
+    ] {
+        struct BlockedSeat {
+            cpu: ProbeCpu,
+            entries: Arc<AtomicUsize>,
+        }
+        struct BlockedSeats {
+            entries: Arc<AtomicUsize>,
+        }
+        impl CarrierSeatFactory for BlockedSeats {
+            type Seat = BlockedSeat;
+            fn claim(&self, _: usize) -> Result<BlockedSeat, TrapError> {
+                Ok(BlockedSeat {
+                    cpu: ProbeCpu::new(),
+                    entries: Arc::clone(&self.entries),
+                })
+            }
+        }
+        impl CarrierSeat for BlockedSeat {
+            type TaskId = ProbeTask;
+            type Cpu = ProbeCpu;
+            type Factory = BlockedSeats;
+            type Stopped = ();
+            type IdleStopped = ();
+            fn physical_slot(&self) -> Option<CpuId> {
+                Some(CpuId::new(0))
+            }
+            fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
+                Ok(true)
+            }
+            fn prepare_entry(&mut self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn arm_loaded_kick(
+                &mut self,
+                _: ProbeTask,
+                kick: &ProbeKick,
+            ) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+                ArmedKick::arm(&mut self.cpu, kick)
+            }
+            fn run_loaded(
+                &mut self,
+                _: ProbeTask,
+                _: &ArmedKick<ProbeCpu>,
+            ) -> Result<(), TrapError> {
+                self.entries.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn reset_for_shutdown(&mut self, _: ProbeTask) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn audit_boundary(&mut self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn is_idle_peer_slot(&self) -> bool {
+                false
+            }
+            fn arm_idle_kick(
+                &mut self,
+                kick: &ProbeKick,
+            ) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+                ArmedKick::arm(&mut self.cpu, kick)
+            }
+            fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
+                no_guest()
+            }
+            fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+                None
+            }
+        }
+
+        struct BlockedBinding {
+            identity: TaskLoadIdentity,
+            thread: ThreadKey,
+            kernel_binding: carrick_kernel::kernel::KernelTaskBinding,
+            loaded: Mutex<Option<GuestCpuState>>,
+        }
+        impl PersistentTaskBinding for BlockedBinding {
+            fn load_identity(&self) -> TaskLoadIdentity {
+                self.identity
+            }
+            fn validate_task_state(&self, _: &MigratableTaskState) -> Result<(), TrapError> {
+                Ok(())
+            }
+        }
+        impl super::super::binding::TaskBindingResolver<BlockedBinding>
+            for super::super::binding::TaskBindingDirectory<BlockedBinding>
+        {
+            fn install_scheduler(
+                self: &Arc<Self>,
+                scheduler: &Arc<Scheduler>,
+            ) -> Result<(), TrapError> {
+                super::super::binding::TaskBindingDirectory::install_scheduler(self, scheduler)
+            }
+            fn resolve(
+                &self,
+                thread: ThreadKey,
+                generation: ExecutionGeneration,
+            ) -> Result<Arc<BlockedBinding>, TrapError> {
+                self.resolve_active(thread, generation)
+            }
+        }
+        impl IsaTaskBinding<BlockedSeat> for BlockedBinding {
+            type Service = BlockedService;
+            type SavedSide = ();
+            fn task(&self) -> ProbeTask {
+                TASK
+            }
+            fn thread(&self) -> ThreadKey {
+                self.thread
+            }
+            fn is_exec_transferred(&self) -> bool {
+                false
+            }
+            fn load_image(
+                &self,
+                _: &mut BlockedSeat,
+                _: &ThreadExecutionLease,
+                state: &MigratableTaskState,
+            ) -> Result<(), TrapError> {
+                *self.loaded.lock().unwrap() = Some(state.cpu.clone());
+                Ok(())
+            }
+            fn save_image(
+                &self,
+                _: &mut BlockedSeat,
+                _: ProbeTask,
+            ) -> Result<(GuestCpuState, ()), TrapError> {
+                Ok((self.loaded.lock().unwrap().clone().unwrap(), ()))
+            }
+            fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
+                Ok(())
+            }
+        }
+
+        struct BlockedService {
+            futex: Arc<FutexTable>,
+            parked: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            resumed_futex: Arc<AtomicUsize>,
+        }
+        impl IsaExitService<BlockedSeat, BlockedBinding> for BlockedService {
+            type Shared = (
+                Arc<FutexTable>,
+                Arc<Mutex<Option<mpsc::Sender<()>>>>,
+                Arc<AtomicUsize>,
+            );
+            type RunExit = ();
+            type Ingress = KernelContext;
+            fn create(shared: &Self::Shared) -> Self {
+                Self {
+                    futex: Arc::clone(&shared.0),
+                    parked: Arc::clone(&shared.1),
+                    resumed_futex: Arc::clone(&shared.2),
+                }
+            }
+            fn publish_ingress(
+                &mut self,
+                _: &mut Lane<BlockedSeat, BlockedBinding>,
+                binding: &Arc<BlockedBinding>,
+                _: ProbeTask,
+                _: ExecutionGeneration,
+            ) -> Result<KernelContext, TrapError> {
+                binding
+                    .kernel_binding
+                    .capture(binding.thread.tid)
+                    .map_err(|e| TrapError::Hypervisor(e.to_string()))
+            }
+            fn resume_blocked(
+                &mut self,
+                lane: &mut Lane<BlockedSeat, BlockedBinding>,
+                binding: &Arc<BlockedBinding>,
+                _: ProbeTask,
+                submission: &mut ExecutorSubmissionContext<'_>,
+            ) -> Result<ExecutorExit, TrapError> {
+                let context = binding
+                    .kernel_binding
+                    .capture(binding.thread.tid)
+                    .map_err(|e| TrapError::Hypervisor(e.to_string()))?;
+                // Pre-fix SoftA64ExitService::resume_blocked called
+                // `resume_blocked_lease` unconditionally even under
+                // `terminal_requested` or an unready control quantum.
+                let _ = super::resume_blocked_lease(submission, &context)?;
+                self.resumed_futex.fetch_add(1, Ordering::AcqRel);
+                context
+                    .kernel()
+                    .exit_thread(&context, None)
+                    .map_err(|e| TrapError::Hypervisor(format!("{e:?}")))?;
+                lane.publish_exit(())?;
+                Ok(ExecutorExit::Exited)
+            }
+            fn signal_pending_at_entry(
+                &self,
+                _: &Lane<BlockedSeat, BlockedBinding>,
+                _: &KernelContext,
+            ) -> bool {
+                false
+            }
+            fn service_loaded_stop(
+                &mut self,
+                _: &mut Lane<BlockedSeat, BlockedBinding>,
+                _: &Arc<BlockedBinding>,
+                _: ProbeTask,
+                _: ExecutionGeneration,
+                ingress: KernelContext,
+                (): (),
+                _: usize,
+                submission: &mut ExecutorSubmissionContext<'_>,
+            ) -> Result<LoadedStop, TrapError> {
+                let wait = self.futex.prepare_wait(0x7000_1000);
+                let exit = super::block_on_continuation(
+                    &ingress,
+                    submission,
+                    SyscallRequest::new(98, SyscallArgs::new([0x7000_1000, 0, 0, 0, 0, 0])),
+                    DispatchOutcome::FutexWait {
+                        wait,
+                        timeout: None,
+                    },
+                    &self.futex,
+                )?;
+                if let Some(tx) = self.parked.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                Ok(LoadedStop::Settled(exit))
+            }
+            fn service_idle_stop(
+                &mut self,
+                _: &mut Lane<BlockedSeat, BlockedBinding>,
+                (): (),
+            ) -> Result<IdleStop, TrapError> {
+                Ok(IdleStop::Unsupported)
+            }
+            fn retarget_loaded_exec(
+                &mut self,
+                _: &mut BlockedSeat,
+                _: &Arc<BlockedBinding>,
+                _: &Arc<BlockedBinding>,
+            ) -> Result<(), TrapError> {
+                no_guest()
+            }
+            fn root_exit_terminal(
+                &self,
+                _: carrick_sched_core::process::TerminationStatus,
+                _: usize,
+            ) -> Result<(), TrapError> {
+                no_guest()
+            }
+        }
+
+        let seed = match mode {
+            ControlMode::ClosingHostFutex => 41183,
+            ControlMode::OpenControlThenRealWake => 41184,
+        };
+        let (kernel, root) = bootstrap(seed);
+        let _sibling = sibling(&kernel, &root, seed + 1);
+        let mm = root.shared().mm().id();
+        let GuestCpuState::Aarch64V1(cpu) =
+            crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x4000)
+        else {
+            unreachable!("the test image is AArch64");
+        };
+        let mut cpu = (*cpu).clone();
+        cpu.mm_generation = mm.raw();
+        cpu.asid_generation = mm.raw();
+        let state = MigratableTaskState {
+            cpu: GuestCpuState::from_aarch64_v1(cpu),
+            mm,
+            asid_generation: mm.raw(),
+        };
+        let futex = Arc::new(FutexTable::new());
+        let entries = Arc::new(AtomicUsize::new(0));
+        let resumed_futex = Arc::new(AtomicUsize::new(0));
+        let (parked_tx, parked_rx) = mpsc::channel();
+        let pool = assemble_carrier_root_pool::<BlockedSeat, BlockedBinding>(
+            &root,
+            CarrierRootPoolConfig {
+                seats: Arc::new(BlockedSeats {
+                    entries: Arc::clone(&entries),
+                }),
+                cpu_count: 1,
+                state: state.clone(),
+                max_loaded_exits: 16,
+                max_idle_exits: 16,
+                #[cfg(feature = "carrier-pool-test-control")]
+                loaded_pre_entry_hook: None,
+                #[cfg(feature = "carrier-pool-test-control")]
+                injected_death: None,
+            },
+            {
+                let root_key = root.thread().key();
+                let kernel_binding = root.task_binding();
+                move |state, _| {
+                    Ok(BlockedBinding {
+                        identity: TaskLoadIdentity {
+                            abi: LinuxGuestAbi::Aarch64,
+                            version: 1,
+                            mm: state.mm,
+                            asid_generation: state.asid_generation,
+                        },
+                        thread: root_key,
+                        kernel_binding,
+                        loaded: Mutex::new(None),
+                    })
+                }
+            },
+            {
+                let futex = Arc::clone(&futex);
+                let resumed_futex = Arc::clone(&resumed_futex);
+                move |_| {
+                    Ok((
+                        Arc::clone(&futex),
+                        Arc::new(Mutex::new(Some(parked_tx))),
+                        Arc::clone(&resumed_futex),
+                    ))
+                }
+            },
+        )
+        .expect("assemble pool");
+
+        let executors = ExecutorPool::start(
+            ExecutorPoolConfig {
+                bound_workers: 1,
+                spare_executors: 0,
+                vcpu_ceiling: 1,
+                reserve: 0,
+            },
+            Arc::clone(&pool.scheduler),
+            Arc::clone(&pool.factory),
+            Arc::clone(&pool.directory),
+            ExecutorBoundaryAudit,
+        )
+        .expect("start pool");
+
+        let start_gate = root
+            .thread()
+            .take_opened_start_gate(pool.generation)
+            .expect("start gate");
+        let proof = TaskActivationProof::validate(
+            &root,
+            &state,
+            pool.generation,
+            pool.binding.load_identity(),
+            start_gate,
+        )
+        .expect("activation proof");
+        pool.dormant
+            .activate(&pool.scheduler, Arc::clone(root.thread()), proof)
+            .expect("activate host leader");
+
+        parked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("root thread must enter and prepare FutexWait continuation");
+
+        // Wait until the executor settles the thread into `Blocked`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !matches!(
+            root.thread().execution_state(),
+            ThreadExecutionState::Blocked {
+                continuation: Some(_),
+                ..
+            }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "root thread did not settle into Blocked(FutexWait): {:?}",
+                root.thread().execution_state()
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(entries.load(Ordering::Acquire), 1);
+
+        match mode {
+            ControlMode::ClosingHostFutex => {
+                root.thread().control_slot().request_host_exit();
+                root.lifecycle_page()
+                    .publish_exit_wait(carrick_core_abi::EntryMmKey::from_raw(mm.raw()), 0x9000);
+                let woken =
+                    crate::vcpu_loop::threads::wake_native_terminal_members(&root, &pool.scheduler)
+                        .expect("wake closing host-blocked leader");
+                assert_eq!(woken, 1);
+                let completion = pool
+                    .completed
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("Closing host-blocked leader completion");
+                assert_eq!(
+                    completion,
+                    Ok(()),
+                    "Closing wake_control on host-blocked FutexWait must retire cleanly without MissingContinuation"
+                );
+                assert_eq!(resumed_futex.load(Ordering::Acquire), 0);
+                assert!(
+                    root.task_binding()
+                        .capture(root.thread().key().tid)
+                        .is_err(),
+                    "Closing host-blocked leader must retire from kernel graph"
+                );
+            }
+            ControlMode::OpenControlThenRealWake => {
+                let blocked_gen = root.thread().execution_state().generation().unwrap();
+                pool.scheduler
+                    .wake_control(root.thread().key())
+                    .expect("non-terminal wake_control");
+                // The control quantum must return the thread to Blocked with a
+                // new generation and its Enrolled FutexWait continuation intact.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while !matches!(
+                    root.thread().execution_state(),
+                    ThreadExecutionState::Blocked {
+                        generation,
+                        continuation: Some(_),
+                        ..
+                    } if generation > blocked_gen
+                ) {
+                    if let Ok(done) = pool.completed.try_recv() {
+                        panic!(
+                            "Open wake_control on host-blocked FutexWait must re-park cleanly, not terminate: {done:?}"
+                        );
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Open wake_control did not re-park root thread cleanly: {:?}",
+                        root.thread().execution_state()
+                    );
+                    std::thread::yield_now();
+                }
+                assert_eq!(resumed_futex.load(Ordering::Acquire), 0);
+                // Now fire the real futex wake: the preserved continuation must
+                // resume cleanly and complete the run.
+                let woken = futex.wake(0x7000_1000, 1);
+                assert_eq!(
+                    woken, 1,
+                    "preserved FutexWait waiter must be woken by futex.wake"
+                );
+                let completion = pool
+                    .completed
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("post-futex-wake completion");
+                assert_eq!(completion, Ok(()));
+                assert_eq!(resumed_futex.load(Ordering::Acquire), 1);
+            }
+        }
+        assert_eq!(entries.load(Ordering::Acquire), 1);
+        executors.shutdown().expect("shutdown pool");
+    }
+}
