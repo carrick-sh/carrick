@@ -2878,9 +2878,11 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     }
 
     /// Structural outside-layout first-touch predicate: any page-aligned
-    /// canonical 48-bit user range outside the pre-backed mmap arena and heap
-    /// on an owner-admitted `external_first_touch_capable()` backend (no
-    /// `is_high_va` address carve-out).
+    /// canonical 48-bit user range outside the NULL guard, EL1 kernel region,
+    /// pre-backed mmap arena, and heap on an `external_first_touch_capable()`
+    /// backend (no `is_high_va` address carve-out and no requirement for an
+    /// attached `protections.owner()`, so single-process soft runs also back
+    /// outside-layout reservations on first touch).
     fn first_touch_external_va(&self, address: u64, len: usize) -> bool {
         let Some(end) = address.checked_add(len as u64) else {
             return false;
@@ -2889,16 +2891,20 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
         let mmap_end = mmap_start.saturating_add(carrick_mem::memory::mmap_arena_size());
         let heap_start = carrick_mem::memory::LINUX_HEAP_BASE;
         let heap_end = heap_start.saturating_add(carrick_mem::memory::LINUX_HEAP_SIZE);
+        let kernel_start = carrick_mem::memory::LINUX_KERNEL_REGION_BASE;
+        let kernel_end = kernel_start.saturating_add(carrick_mem::memory::LINUX_KERNEL_REGION_SIZE);
         let overlaps_arena = address < mmap_end && end > mmap_start;
         let overlaps_heap = address < heap_end && end > heap_start;
+        let overlaps_kernel = address < kernel_end && end > kernel_start;
         len > 0
             && self.external_first_touch_capable()
-            && self.protections.owner().is_some()
+            && address >= carrick_mem::memory::LINUX_NULL_GUARD_END
             && address.is_multiple_of(4096)
             && len.is_multiple_of(4096)
             && end <= (1u64 << 48)
             && !overlaps_arena
             && !overlaps_heap
+            && !overlaps_kernel
     }
 
     /// Materialize private zeroed alias backing for every unbacked gap inside
@@ -9872,6 +9878,10 @@ mod transfer_service_tests {
         /// `CORE_BACKING_BYTE`.
         translated_reads: std::sync::Mutex<Vec<(u64, u64)>>,
         fork_settled: Arc<std::sync::Mutex<Vec<bool>>>,
+        external_first_touch: bool,
+        next_alias_gpa: u64,
+        added_aliases: std::sync::Mutex<Vec<(u64, u64)>>,
+        unmapped_aliases: std::sync::Mutex<Vec<(u64, usize)>>,
     }
     const CORE_BACKING_BYTE: u8 = 0x5a;
 
@@ -9953,6 +9963,9 @@ mod transfer_service_tests {
             output: u64,
             len: u64,
         ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+            if self.external_first_touch {
+                return Ok(());
+            }
             panic!("unused backend method")
         }
         fn map_stage2(
@@ -9978,10 +9991,23 @@ mod transfer_service_tests {
             panic!("unused backend method")
         }
         fn set_no_access(&mut self, address: u64, len: usize, no_access: bool) {
+            if self.external_first_touch {
+                return;
+            }
             panic!("unused backend method")
         }
         fn zero_backing(&mut self, address: u64, len: usize) -> Result<(), MemoryError> {
             panic!("unused backend method")
+        }
+        fn backs_external_first_touch(&self) -> bool {
+            self.external_first_touch
+        }
+        fn on_unmap(&mut self, va: u64, len: usize) -> Result<(), TrapError> {
+            if self.external_first_touch {
+                self.unmapped_aliases.lock().unwrap().push((va, len));
+                return Ok(());
+            }
+            Ok(())
         }
         fn add_alias(
             &mut self,
@@ -9991,6 +10017,16 @@ mod transfer_service_tests {
             payload: &[u8],
             backing: HostAliasBacking,
         ) -> Result<(u64, bool), TrapError> {
+            if self.external_first_touch {
+                let gpa = if self.next_alias_gpa == 0 {
+                    0x2000_0000
+                } else {
+                    self.next_alias_gpa
+                };
+                self.next_alias_gpa = gpa + len.next_multiple_of(4096);
+                self.added_aliases.lock().unwrap().push((va, len));
+                return Ok((gpa, true));
+            }
             panic!("unused backend method")
         }
         fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
@@ -11147,6 +11183,121 @@ mod transfer_service_tests {
             default_engine.syscall_buffer_ipa(GuestVa::new(va), 64),
             Some(Gpa::new(va)),
             "non-GuestGrant carrier must preserve identity syscall_buffer_ipa"
+        );
+    }
+
+    /// #4118 P0 #4: `Aarch64EngineCore::protect_range` and
+    /// `discard_private_anonymous` materialize and retire first-touch alias
+    /// backing for BOTH low outside-layout VAs (`0x70_0000_0000`, below
+    /// `LINUX_HIGH_VA_THRESHOLD`) and high VAs (`0x140_0000_0000`), even when
+    /// `protections.owner()` is `None` (single-process soft carrier), while
+    /// refusing NULL-guard, kernel-region, heap, and mmap-arena ranges.
+    #[test]
+    fn external_first_touch_backs_and_discards_both_low_and_high_outside_layout_vas() {
+        const LOW_OUTSIDE_VA: u64 = 0x70_0000_0000;
+        const HIGH_OUTSIDE_VA: u64 = 0x140_0000_0000;
+        assert!(!carrick_mem::memory::is_high_va(LOW_OUTSIDE_VA));
+        assert!(carrick_mem::memory::is_high_va(HIGH_OUTSIDE_VA));
+
+        let mut engine = engine_fixture();
+        engine.vm.external_first_touch = true;
+        engine.vm.bootstrap = Some(carrick_mem::memory::stage1_identity_page_tables());
+        engine.vcpu.borrow_mut().ttbr0 = carrick_mem::memory::LINUX_PAGE_TABLES_BASE;
+        assert!(
+            engine.protections.owner().is_none(),
+            "single-process soft runs have no attached protection owner"
+        );
+        assert!(engine.supports_lazy_external_anonymous_mmap());
+
+        // Start with both VAs unmapped in stage-1 so first-touch must allocate an alias.
+        engine
+            .pt_edit_and_flush(|mgr| mgr.unmap_aliased(LOW_OUTSIDE_VA, 0x1000))
+            .expect("clear identity leaf for low outside VA");
+
+        // 1. Low outside-layout VA (< LINUX_HIGH_VA_THRESHOLD): protect_range
+        //    allocates a private alias and installs stage-1; discard retires both.
+        engine
+            .protect_range(
+                LOW_OUTSIDE_VA,
+                0x1000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+            )
+            .expect("low outside-layout VA first-touch must succeed");
+        assert_eq!(
+            engine.vm.added_aliases.lock().unwrap().as_slice(),
+            &[(LOW_OUTSIDE_VA, 0x1000)],
+            "low outside-layout VA must allocate first-touch alias backing"
+        );
+        let low_ipa = engine
+            .page_tables
+            .with_manager(|mgr| mgr.translate(LOW_OUTSIDE_VA))
+            .flatten()
+            .expect("low outside-layout VA must translate after first touch");
+        assert_eq!(low_ipa, 0x2000_0000);
+        assert!(
+            engine
+                .discard_private_anonymous(LOW_OUTSIDE_VA, 0x1000)
+                .expect("discard low outside-layout VA"),
+            "discard_private_anonymous must take the external first-touch path at low VA"
+        );
+        assert_eq!(
+            engine.vm.unmapped_aliases.lock().unwrap().as_slice(),
+            &[(LOW_OUTSIDE_VA, 0x1000)]
+        );
+        assert_eq!(
+            engine
+                .page_tables
+                .with_manager(|mgr| mgr.translate(LOW_OUTSIDE_VA))
+                .flatten(),
+            None,
+            "stage-1 leaf must be retired after discard"
+        );
+
+        // 2. High VA (>= LINUX_HIGH_VA_THRESHOLD): same path works identically.
+        engine
+            .protect_range(
+                HIGH_OUTSIDE_VA,
+                0x1000,
+                carrick_abi::LINUX_PROT_READ | carrick_abi::LINUX_PROT_WRITE,
+            )
+            .expect("high VA first-touch must succeed");
+        assert_eq!(
+            engine.vm.added_aliases.lock().unwrap().as_slice(),
+            &[(LOW_OUTSIDE_VA, 0x1000), (HIGH_OUTSIDE_VA, 0x1000)]
+        );
+        assert!(
+            engine
+                .discard_private_anonymous(HIGH_OUTSIDE_VA, 0x1000)
+                .expect("discard high VA")
+        );
+        assert_eq!(
+            engine.vm.unmapped_aliases.lock().unwrap().as_slice(),
+            &[(LOW_OUTSIDE_VA, 0x1000), (HIGH_OUTSIDE_VA, 0x1000)]
+        );
+
+        // 3. Negative controls: NULL guard, EL1 kernel region, heap, and mmap
+        //    arena must NOT be treated as external first-touch space.
+        for excluded in [
+            0x0,
+            carrick_mem::memory::LINUX_KERNEL_REGION_BASE,
+            carrick_mem::memory::LINUX_HEAP_BASE,
+            carrick_mem::memory::LINUX_MMAP_BASE,
+        ] {
+            assert!(
+                !engine.first_touch_external_va(excluded, 0x1000),
+                "excluded range {excluded:#x} must not match first_touch_external_va"
+            );
+            assert!(
+                !engine
+                    .discard_private_anonymous(excluded, 0x1000)
+                    .expect("excluded discard must cleanly return Ok(false)"),
+                "excluded range {excluded:#x} must not enter external discard"
+            );
+        }
+        assert_eq!(
+            engine.vm.unmapped_aliases.lock().unwrap().len(),
+            2,
+            "negative controls must never call on_unmap"
         );
     }
 }

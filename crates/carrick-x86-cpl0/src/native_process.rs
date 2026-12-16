@@ -348,10 +348,11 @@ pub(super) fn admit_root(
             carrick_el1_abi::THREAD_POOL_ENTRIES + 1,
         )
     };
+    let owner = Arc::new(owner);
     let stock_claim =
         owner.admit_thread_stock_claim(NativeLifecycleResources { page, controls })?;
-    REGISTRY.register_root(Arc::new(owner), source, task, address)?;
-    stock_claim.commit();
+    REGISTRY.register_root(Arc::clone(&owner), source, task, address)?;
+    owner.commit_thread_stock(stock_claim)?;
     Ok(())
 }
 

@@ -2927,4 +2927,836 @@ mod persistent_native_member_forward_tests {
             "host-owned idle EL0 exit must not increment native-member refusal counter"
         );
     }
+
+    /// #4118 round-2 P0 #3: production-entry witness driving
+    /// `HvpatchPersistentExecutor::wait_in_guest` directly (not only the
+    /// helper `classify_persistent_idle_el0_exit`), proving that deleting the
+    /// `classify_persistent_idle_el0_exit` call in `wait_in_guest` breaks the
+    /// native-owned member forward refusal while host-owned unexpected EL0
+    /// exits still return `TrapError::Hypervisor`.
+    #[test]
+    fn serial_host_wait_in_guest_classifies_native_member_syscall_and_preserves_host_error() {
+        use super::{
+            ExecutorCpuReceipt, HvpatchPersistentExecutor, PersistentExecutor, ResidencyGeneration,
+        };
+        use crate::vcpu_loop::executor::ExecutorId;
+        use carrick_aarch64::persistent::{
+            Aarch64CarrierMetadata, Aarch64ExecutorFactory, Aarch64NativeService,
+            Aarch64PersistentCarrier,
+        };
+        use carrick_aarch64::stage1_authority::Stage1Authority;
+        use carrick_aarch64::task_only::{
+            Aarch64TaskOnlyCarrier, Aarch64TaskOnlyEngineState, CarrierTaskIdentity,
+            ExecutorAllocationCounts, TaskOnlySeal,
+        };
+        use carrick_aarch64::vmm::{Aarch64Exit, Aarch64Vcpu, Aarch64VcpuSnapshot, Aarch64Vmm};
+        use carrick_aarch64::{Aarch64EngineCore, Aarch64TaskEngineState};
+        use carrick_guest_mem::{Gpa, LegacyProtectionRead, MemoryError, UserMemoryAuthority};
+        use carrick_hal::retained_metadata::{
+            RetainedMetadataBacking, RetainedMetadataExtent, RetainedMetadataMapper,
+        };
+        use carrick_hal::{
+            ForkRamStrategy, GuestEntryRegs, GuestVmBackend, HostAliasBacking, MemPerms, Reg,
+            SysReg, VcpuKick, VcpuRegistry,
+        };
+        use carrick_mem::memory::AddressSpace;
+        use std::sync::Arc;
+
+        #[derive(Clone)]
+        struct TestKick;
+        impl VcpuKick for TestKick {
+            fn kick(&self) {}
+        }
+
+        struct TestVcpu {
+            slot: usize,
+        }
+        impl Aarch64Vcpu for TestVcpu {
+            fn get_reg(&self, _: Reg) -> Result<u64, TrapError> {
+                unreachable!("wait_in_guest does not read GPRs")
+            }
+            fn set_reg(&mut self, _: Reg, _: u64) -> Result<(), TrapError> {
+                unreachable!("wait_in_guest does not write GPRs")
+            }
+            fn get_sys_reg(&self, _: SysReg) -> Result<u64, TrapError> {
+                unreachable!("wait_in_guest does not read sysregs")
+            }
+            fn set_sys_reg(&mut self, _: SysReg, _: u64) -> Result<(), TrapError> {
+                unreachable!("wait_in_guest does not write sysregs")
+            }
+            fn get_vreg(&self, _: u32) -> Result<u128, TrapError> {
+                unreachable!()
+            }
+            fn set_vreg(&mut self, _: u32, _: u128) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn get_fpcr(&self) -> Result<u64, TrapError> {
+                unreachable!()
+            }
+            fn set_fpcr(&mut self, _: u64) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn get_fpsr(&self) -> Result<u64, TrapError> {
+                unreachable!()
+            }
+            fn set_fpsr(&mut self, _: u64) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn get_esr_el1(&self) -> Result<u64, TrapError> {
+                unreachable!()
+            }
+            fn get_far_el1(&self) -> Result<u64, TrapError> {
+                unreachable!()
+            }
+            fn snapshot(&self) -> Result<Aarch64VcpuSnapshot, TrapError> {
+                unreachable!()
+            }
+            fn restore(&mut self, _: &Aarch64VcpuSnapshot) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn run(&mut self) -> Result<Aarch64Exit, TrapError> {
+                unreachable!()
+            }
+            fn kick(&self) -> Result<(), TrapError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct TestService;
+        impl Aarch64NativeService for TestService {
+            fn request(&self) -> carrick_core_abi::service::ServiceRequest {
+                unreachable!()
+            }
+            fn slot(&self) -> carrick_sched_core::SlotId {
+                unreachable!()
+            }
+            fn acknowledge_work(
+                self,
+                _: carrick_core_abi::service::CarrierWorkReply,
+            ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+                unreachable!()
+            }
+            fn prepare_exec(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+                unreachable!()
+            }
+            fn serve_host_file(self) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+                unreachable!()
+            }
+            fn serve_entropy(
+                self,
+                _: impl FnOnce(&mut [u8]) -> bool,
+            ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+                unreachable!()
+            }
+            fn supply(
+                self,
+                _: for<'z> fn(
+                    &'z carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+                    carrick_sched_core::Waker,
+                    carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                        'z,
+                        carrick_el1_abi::Aarch64ParkedContext,
+                    >,
+                ),
+            ) -> Result<carrick_sched_core::WakeEffects, TrapError> {
+                unreachable!()
+            }
+        }
+
+        struct TestRootProof;
+        // SAFETY: never constructed in this witness.
+        unsafe impl carrick_core::mm::retirement::TerminalRootProof for TestRootProof {
+            fn base(&self) -> u64 {
+                0
+            }
+            fn size(&self) -> u64 {
+                0
+            }
+        }
+
+        struct TestPin;
+        // SAFETY: never constructed in this witness.
+        unsafe impl carrick_el1_abi::PinnedMetadataExtent for TestPin {
+            fn extent(&self) -> carrick_el1_abi::MetadataExtent {
+                unreachable!()
+            }
+            fn host_base(&self) -> core::ptr::NonNull<u8> {
+                unreachable!()
+            }
+        }
+        struct TestExtent;
+        impl RetainedMetadataExtent for TestExtent {
+            type Pin = TestPin;
+            fn pin(&self) -> Result<TestPin, carrick_el1_abi::MetadataResolutionError> {
+                unreachable!()
+            }
+            fn try_retire(self) -> Result<(), Self> {
+                Ok(())
+            }
+        }
+        struct TestMetadata;
+        impl RetainedMetadataMapper for TestMetadata {
+            type Extent = TestExtent;
+            fn region(
+                &self,
+            ) -> Result<core::ptr::NonNull<u8>, carrick_el1_abi::MetadataResolutionError>
+            {
+                Err(carrick_el1_abi::MetadataResolutionError::StaleOwner)
+            }
+            fn map_retained(
+                &self,
+                _: Arc<dyn RetainedMetadataBacking>,
+            ) -> Result<TestExtent, carrick_el1_abi::MetadataResolutionError> {
+                Err(carrick_el1_abi::MetadataResolutionError::StaleOwner)
+            }
+        }
+        impl carrick_el1_abi::MetadataExtentResolver for TestMetadata {
+            type Pin = TestPin;
+            fn pin(
+                &self,
+                _: carrick_el1_abi::MetadataExtent,
+            ) -> Result<TestPin, carrick_el1_abi::MetadataResolutionError> {
+                Err(carrick_el1_abi::MetadataResolutionError::StaleOwner)
+            }
+        }
+        impl Aarch64CarrierMetadata for TestMetadata {
+            fn carrier_identity(&self) -> core::num::NonZeroU64 {
+                core::num::NonZeroU64::MIN
+            }
+            fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
+                None
+            }
+        }
+
+        #[derive(Clone)]
+        struct TestFactory;
+        impl Aarch64ExecutorFactory<TestIdleCarrier> for TestFactory {
+            type MetadataAccess = TestMetadata;
+            fn create_executor_parts(&self) -> Result<(TestIdleCarrier, TestVcpu), TrapError> {
+                unreachable!()
+            }
+            fn reservation_metadata_access(&self) -> Option<TestMetadata> {
+                None
+            }
+        }
+
+        struct TestIdleCarrier {
+            slot: carrick_el1_abi::SlotId,
+            native_nr: u64,
+            switch_record: Option<carrick_el1_abi::RecordId>,
+        }
+        impl GuestVmBackend for TestIdleCarrier {
+            fn host_ptr(&self, _: u64, _: usize) -> Option<*mut u8> {
+                None
+            }
+            fn write_gpa(&self, _: u64, _: &[u8]) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn fork_ram_strategy(&self) -> ForkRamStrategy {
+                unreachable!()
+            }
+        }
+        impl Aarch64Vmm for TestIdleCarrier {
+            type Vcpu = TestVcpu;
+            type AnonymousDiscard = ();
+            type KickHandle = TestKick;
+            type SiblingBuilder = ();
+            type ProcessBuilder = ();
+            fn carrier_maintenance_root(
+                &self,
+            ) -> Result<carrick_mem::memory::CarrierMaintenanceRoot, TrapError> {
+                Ok(carrick_mem::memory::CarrierMaintenanceRoot::new(Gpa::new(
+                    carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE,
+                )))
+            }
+            fn publish_user_executable(
+                &self,
+                _: u64,
+                _: u64,
+            ) -> Result<(), carrick_mmu_core::aarch64::PageTableError> {
+                unreachable!()
+            }
+            fn map_stage2(
+                &mut self,
+                _: u64,
+                _: *mut u8,
+                _: u64,
+                _: MemPerms,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn read_gpa(&self, _: u64, _: usize) -> Result<Vec<u8>, TrapError> {
+                unreachable!()
+            }
+            fn protections(&self) -> Option<LegacyProtectionRead<'_>> {
+                None
+            }
+            fn translated_read(&self, _: u64, _: u64, _: usize) -> Result<Vec<u8>, MemoryError> {
+                unreachable!()
+            }
+            fn translated_write(&mut self, _: u64, _: u64, _: &[u8]) -> Result<(), MemoryError> {
+                unreachable!()
+            }
+            fn set_no_access(&mut self, _: u64, _: usize, _: bool) {
+                unreachable!()
+            }
+            fn zero_backing(&mut self, _: u64, _: usize) -> Result<(), MemoryError> {
+                unreachable!()
+            }
+            fn add_alias(
+                &mut self,
+                _: u64,
+                _: u64,
+                _: u64,
+                _: &[u8],
+                _: HostAliasBacking,
+            ) -> Result<(u64, bool), TrapError> {
+                unreachable!()
+            }
+            fn add_vcpu(&mut self) -> Result<Self::Vcpu, TrapError> {
+                unreachable!()
+            }
+            fn execve_rebuild(
+                &mut self,
+                _: &mut Self::Vcpu,
+                _: &AddressSpace,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn kick_handle(&self) -> Self::KickHandle {
+                TestKick
+            }
+            fn build_sibling_builder(
+                &self,
+                _: &Self::Vcpu,
+                _: GuestEntryRegs,
+            ) -> Result<Self::SiblingBuilder, TrapError> {
+                unreachable!()
+            }
+            fn materialize_sibling(
+                _: Self::SiblingBuilder,
+            ) -> Result<(Self, Self::Vcpu), TrapError> {
+                unreachable!()
+            }
+            fn set_guest_sp(&self, _: &Self::Vcpu, _: u64) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn fresh_fork_kicker(&self) -> Arc<dyn VcpuRegistry> {
+                unreachable!()
+            }
+            fn prepare_owner_frame_grant(
+                &self,
+                _: carrick_aarch64::user_transfer::TransferTarget,
+                _: carrick_el1_abi::PortalGrantWindow,
+            ) -> Result<carrick_aarch64::user_transfer::TransferPreparation, TrapError>
+            {
+                Ok(carrick_aarch64::user_transfer::TransferPreparation::Declined)
+            }
+        }
+        // SAFETY: unit-test carrier holds only plain copyable data and never
+        // crosses threads or owns any vCPU/raw pointer.
+        unsafe impl Aarch64TaskOnlyCarrier for TestIdleCarrier {
+            type CarrierTaskStateDirectory = ();
+            type ChildKernelBinding = ();
+            type ThreadServices = ();
+            type PreparedCarrierTask = ();
+            type TaskOnlyBackend = ();
+            type ParkedTask = ();
+            type TaskRegistration = ();
+            type MmAccessAuthority = ();
+            type CarrierCustody = ();
+            type ParkedAccessKey = ();
+            fn sibling_builder_services(_: TaskOnlySeal<Self>, _: &()) {}
+            fn process_builder_services(_: TaskOnlySeal<Self>, _: &()) {}
+            fn stage_process_builder_with_reservation(
+                _: TaskOnlySeal<Self>,
+                _: &mut (),
+                _: impl FnMut(
+                    usize,
+                    usize,
+                    carrick_hal::FrameEventCapacity,
+                )
+                    -> Result<carrick_hal::FrameInventoryReservation, TrapError>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn loaded_sibling_builder(&self, _: TaskOnlySeal<Self>) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn parked_sibling_builder(_: TaskOnlySeal<Self>, _: &(), _: &()) {}
+            fn clear_sibling_builder_cow(_: TaskOnlySeal<Self>, _: &mut ()) {}
+            fn prepare_sibling_task(
+                _: TaskOnlySeal<Self>,
+                _: CarrierTaskIdentity,
+                _: (),
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn prepare_shared_process_task(
+                _: TaskOnlySeal<Self>,
+                _: CarrierTaskIdentity,
+                _: u64,
+                _: (),
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn prepare_process_task(
+                _: TaskOnlySeal<Self>,
+                _: CarrierTaskIdentity,
+                _: (),
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn commit_task(_: TaskOnlySeal<Self>, _: (), _: Arc<()>) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn abort_task(_: TaskOnlySeal<Self>, _: ()) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_custody(_: TaskOnlySeal<Self>, _: &()) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn custody_frame_cow_owner_inventory(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+            ) -> Arc<dyn carrick_hal::FrameCowOwnerInventory> {
+                unreachable!()
+            }
+            fn backend_runtime_task(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: Stage1Authority,
+                _: UserMemoryAuthority,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_register_foreign_mm(
+                _: TaskOnlySeal<Self>,
+                _: &mut (),
+                _: &(),
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_unregister_foreign_mm(_: TaskOnlySeal<Self>, _: &mut ()) {}
+            fn backend_activate(_: TaskOnlySeal<Self>, _: &()) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_take_registration(_: TaskOnlySeal<Self>, _: &mut ()) -> Option<()> {
+                None
+            }
+            fn backend_bind_child_kernel(
+                _: TaskOnlySeal<Self>,
+                _: &mut (),
+                _: (),
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_apply_inventory(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: impl FnOnce(
+                    carrick_hal::FrameInventoryCommit<()>,
+                )
+                    -> Result<carrick_hal::FrameInventoryApplyReceipt, TrapError>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_shares_another_process_inventory(_: TaskOnlySeal<Self>, _: &()) -> bool {
+                false
+            }
+            fn backend_prepare_inventory_retirement(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn backend_apply_inventory_retirement(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: impl FnOnce(
+                    carrick_hal::FrameInventoryCommit<()>,
+                )
+                    -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn parked_mm_access(_: TaskOnlySeal<Self>, _: &()) {}
+            fn parked_authorities_match(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: &(),
+                _: &Stage1Authority,
+                _: &UserMemoryAuthority,
+            ) -> bool {
+                false
+            }
+            fn parked_publish_pending_fork_frame_receipts(_: TaskOnlySeal<Self>, _: &mut ()) {}
+            fn parked_registration(_: TaskOnlySeal<Self>, _: &()) -> Option<&()> {
+                None
+            }
+            fn parked_registration_mut(_: TaskOnlySeal<Self>, _: &mut ()) -> &mut Option<()> {
+                unreachable!()
+            }
+            fn registration_shares_another_process_inventory(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+            ) -> bool {
+                false
+            }
+            fn registration_prepare_inventory_retirement(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: carrick_hal::FrameInventoryCommit<()>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn registration_apply_inventory_retirement(
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: impl FnOnce(
+                    carrick_hal::FrameInventoryCommit<()>,
+                )
+                    -> Result<carrick_hal::FrameInventoryRetirementReceipt, TrapError>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn registration_cleanup(_: TaskOnlySeal<Self>, _: ()) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn swap_live_task(&mut self, _: TaskOnlySeal<Self>, _: &mut ()) {}
+            fn publish_task_live_vcpu(&self, _: TaskOnlySeal<Self>) {}
+            fn clear_task_live_vcpu(&self, _: TaskOnlySeal<Self>) {}
+            fn live_task_mm_access(&self, _: TaskOnlySeal<Self>) {}
+            fn live_task_authorities_match(
+                &self,
+                _: TaskOnlySeal<Self>,
+                _: &(),
+                _: &Stage1Authority,
+                _: &UserMemoryAuthority,
+            ) -> bool {
+                false
+            }
+            fn current_thread_executor_allocations(
+                _: TaskOnlySeal<Self>,
+            ) -> ExecutorAllocationCounts {
+                ExecutorAllocationCounts {
+                    vcpu_creates: 0,
+                    mailbox_claims: 0,
+                }
+            }
+        }
+
+        impl Aarch64PersistentCarrier for TestIdleCarrier {
+            type ExecutorFactoryAuthority = TestFactory;
+            type NativeService = TestService;
+            type MmRootRetirementProof = TestRootProof;
+            type OwnerToken = u32;
+            type VcpuIdentity = u64;
+            const THREAD_EXECUTORS: carrick_el1_abi::ThreadExecutors =
+                carrick_el1_abi::ThreadExecutors::RingScheduled;
+            fn persistent_executor_factory_authority(
+                _: &mut Aarch64EngineCore<Self>,
+            ) -> Result<TestFactory, TrapError> {
+                unreachable!()
+            }
+            fn persistent_vcpu_identity(_: &TestVcpu) -> u64 {
+                1
+            }
+            fn current_owner_token() -> u32 {
+                1
+            }
+            fn hardware_kick_vcpu_id(vcpu: u64) -> u64 {
+                vcpu
+            }
+            fn hardware_kick_owner_id(owner: u32) -> u32 {
+                owner
+            }
+            fn persistent_hardware_kick(_: &Aarch64EngineCore<Self>) -> (TestKick, u64, u32) {
+                (TestKick, 1, 1)
+            }
+            fn persistent_vcpu_hardware_kick(_: &TestVcpu) -> (TestKick, u64, u32) {
+                (TestKick, 1, 1)
+            }
+            fn leased_mailbox_slot(_: &Aarch64EngineCore<Self>) -> Option<usize> {
+                None
+            }
+            fn worker_mailbox_slot(vcpu: &TestVcpu) -> Option<usize> {
+                Some(vcpu.slot)
+            }
+            fn bind_zone_slot_vcpu(&self, _: usize, _: u64) {}
+            fn reschedule_target(&self, _: u64) -> Result<u64, TrapError> {
+                Ok(0)
+            }
+            fn carrier_maintenance_ttbr(&self) -> Result<u64, TrapError> {
+                Ok(carrick_el1_abi::EL1_CARRIER_MAINT_ROOT_BASE)
+            }
+            fn audit_persistent_executor_idle(&self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn destroy_worker_vcpu(&mut self, _: &mut TestVcpu) {}
+            fn invalidate_worker_asid(
+                &mut self,
+                _: &mut TestVcpu,
+                _: u16,
+            ) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn invalidate_loaded_asid(
+                _: &mut Aarch64EngineCore<Self>,
+                _: u16,
+            ) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn run_worker_idle_entry(
+                &mut self,
+                _: &mut TestVcpu,
+                _frame_va: u64,
+            ) -> Result<Aarch64Exit, TrapError> {
+                // Model a runnable record arriving while the idle vCPU is in
+                // the guest, EL1 switching it in onto this slot, and EL0
+                // exiting on `svc #0`.
+                let zone = carrick_el1_abi::zone_tables().expect("published zone");
+                let passes = carrick_sched_core::OwedPasses::new();
+                if let Some(record) = self.switch_record {
+                    assert!(
+                        zone.requeue_preempted(self.slot, record, &passes)
+                            .is_queued()
+                    );
+                    let switched = zone.switch_in(self.slot, &passes);
+                    assert_eq!(switched, Some(record));
+                }
+                Ok(Aarch64Exit::Syscall {
+                    frame: carrick_guest_mem::Aarch64SyscallFrame {
+                        x0: 1,
+                        x1: 0x4000,
+                        x2: 2,
+                        x3: 0,
+                        x4: 0,
+                        x5: 0,
+                        x8: self.native_nr,
+                    },
+                    resume_pc: 0x4004,
+                    current_guest_sp: None,
+                })
+            }
+            fn take_worker_native_service(
+                &self,
+                _: carrick_guest_arch::SlotId,
+            ) -> Result<Option<TestService>, TrapError> {
+                Ok(None)
+            }
+            fn retire_terminal_resident_vcpu_root(
+                &self,
+                _: &mut TestVcpu,
+            ) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn retire_idle_root_exit_vcpu_root(
+                &mut self,
+                _: &mut TestVcpu,
+            ) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn split_initial_task_engine(
+                _: Aarch64EngineCore<Self>,
+            ) -> (Aarch64TaskEngineState<Self>, TestVcpu) {
+                unreachable!()
+            }
+            fn attach_task_engine(
+                _: Aarch64TaskEngineState<Self>,
+                _: &mut Self,
+                _: TestVcpu,
+            ) -> Aarch64EngineCore<Self> {
+                unreachable!()
+            }
+            fn detach_task_engine(
+                _: Aarch64EngineCore<Self>,
+                _: &mut Self,
+            ) -> (Aarch64TaskEngineState<Self>, TestVcpu) {
+                unreachable!()
+            }
+            fn retire_detached_task_engine(
+                _: &mut Aarch64TaskEngineState<Self>,
+            ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_engine_with_root_proof(
+                _: &mut Aarch64TaskEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<(carrick_hal::FrameInventoryCommit<()>, TestRootProof), TrapError>
+            {
+                unreachable!()
+            }
+            fn retire_detached_task_shared_root_with_proof(
+                _: &mut Aarch64TaskEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<TestRootProof, TrapError> {
+                unreachable!()
+            }
+            fn settle_detached_task_engine_declined_remainders(
+                _: &mut Aarch64TaskEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_exec_predecessor(
+                _: &mut Aarch64TaskEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_exec_predecessor_with_root_proof(
+                _: &mut Aarch64TaskEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<TestRootProof, TrapError> {
+                unreachable!()
+            }
+            fn cancel_dormant_task_engine(
+                _: &mut Aarch64TaskEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_only_engine(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+            ) -> Result<carrick_hal::FrameInventoryCommit<()>, TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_only_engine_with_root_proof(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<(carrick_hal::FrameInventoryCommit<()>, TestRootProof), TrapError>
+            {
+                unreachable!()
+            }
+            fn retire_detached_task_only_shared_root_with_proof(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<TestRootProof, TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_only_shared_rootless_capacity(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn settle_detached_task_only_engine_declined_remainders(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_only_exec_predecessor(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+            fn retire_detached_task_only_exec_predecessor_with_root_proof(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+                _: u64,
+                _: u64,
+            ) -> Result<TestRootProof, TrapError> {
+                unreachable!()
+            }
+            fn cancel_dormant_task_only_engine(
+                _: &Aarch64TaskOnlyEngineState<Self>,
+            ) -> Result<(), TrapError> {
+                unreachable!()
+            }
+        }
+
+        let slot = carrick_el1_abi::SlotId::from_index(0).unwrap();
+        let make_executor = |switch_record: Option<carrick_el1_abi::RecordId>, native_nr| {
+            HvpatchPersistentExecutor {
+                executor_id: ExecutorId::for_transitional_thread(
+                    carrick_hal::ThreadId::synthetic_for_tests(1),
+                )
+                .unwrap(),
+                lifecycle: Some(TestIdleCarrier {
+                    slot,
+                    native_nr,
+                    switch_record,
+                }),
+                vcpu: Some(TestVcpu { slot: 0 }),
+                current: None,
+                binding: None,
+                cow_invalidation_observer: None,
+                loaded_task_only: None,
+                receipt: ExecutorCpuReceipt::default(),
+                vcpu_identity: 1,
+                owner_token: 1,
+                residency_generation: ResidencyGeneration::INITIAL,
+                resident_task: None,
+                bound_cpu: Some(0),
+                lifecycle_mappings: None,
+            }
+        };
+
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+
+        // 1. Native-owned member syscall through production `wait_in_guest`.
+        {
+            let region = carrick_test_support::TestEl1Region::zeroed();
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+            let space = zone.spaces.publish_closed(4, 0x10000, 0x10000).unwrap();
+            zone.spaces.open(space);
+            let member = zone
+                .alloc_record(carrick_sched_core::ThreadIdentity {
+                    tid: 4118,
+                    serial: 4118,
+                    mm: 4,
+                    file_table: 3,
+                    generation: 1,
+                    affinity: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+
+            let mut executor = make_executor(Some(member), 64);
+            let outcome = executor
+                .wait_in_guest()
+                .expect("wait_in_guest must classify native-owned EL0 forward as typed outcome");
+            let GuestIdleExit::NativeMemberForwardUnsupported(refusal) = outcome else {
+                panic!("expected NativeMemberForwardUnsupported, got {outcome:?}");
+            };
+            assert_eq!(refusal.lane, "persistent_idle");
+            assert_eq!(refusal.slot, slot);
+            assert_eq!(refusal.record, zone.record_ref(member));
+            assert_eq!(refusal.native, Some(64));
+            assert_eq!(
+                zone.counters
+                    .native_member_forward_refusals
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "production wait_in_guest must increment per-zone refusal counter once"
+            );
+        }
+
+        // 2. Host-owned / non-native unexpected EL0 exit through production
+        //    `wait_in_guest` must still return TrapError::Hypervisor without
+        //    bumping the native-member refusal counter.
+        {
+            let region = carrick_test_support::TestEl1Region::zeroed();
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+
+            let mut executor = make_executor(None, 64);
+            let err = executor
+                .wait_in_guest()
+                .expect_err("non-native unexpected idle EL0 exit must stay TrapError::Hypervisor");
+            assert!(matches!(err, TrapError::Hypervisor(_)));
+            assert_eq!(
+                zone.counters
+                    .native_member_forward_refusals
+                    .load(std::sync::atomic::Ordering::Acquire),
+                0
+            );
+        }
+    }
 }

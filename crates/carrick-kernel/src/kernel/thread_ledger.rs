@@ -1556,6 +1556,7 @@ mod tests {
     /// thread stock without touching the host `thread_pool`.
     fn record_ring_abi_birth(
         page: &carrick_el1_abi::ThreadLifecyclePage,
+        owner: &carrick_el1_abi::RingStockOwner<'_>,
         caller: &KernelContext,
         tid: u32,
     ) -> LinuxTid {
@@ -1563,7 +1564,8 @@ mod tests {
             .slot_controls()
             .expect("host page is laid in a LifecycleSlot");
         let entry = page
-            .stock_with_control(
+            .stock_ring_entry(
+                owner,
                 0,
                 carrick_el1_abi::EntryIdentity {
                     tid,
@@ -1572,9 +1574,7 @@ mod tests {
                     birth: carrick_el1_abi::BirthSerial::of_task(caller.task().key().serial),
                     uid_credit: 0,
                 },
-                Some(carrick_guest_arch::KernelVa::new(
-                    std::ptr::from_ref(&controls[1]) as u64,
-                )),
+                carrick_guest_arch::KernelVa::new(std::ptr::from_ref(&controls[1]) as u64),
             )
             .expect("ring stock publishes entry");
         let claim = page.claim_any().expect("claim ring-stocked entry");
@@ -1622,13 +1622,14 @@ mod tests {
         // and stocks its own entry: from here its births never announce to the
         // host ledger.
         // SAFETY: test exercises the ring-stocked branch of leader exit.
-        page.begin_ring_stock_admission(unsafe {
-            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
-        })
-        .expect("fresh root page has no committed owner")
-        .expect("fresh root page admits ring stock")
-        .commit();
-        let tid = record_ring_abi_birth(&page, &root, 9_872);
+        let owner = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .expect("fresh root page has no committed owner")
+            .expect("fresh root page admits ring stock")
+            .commit();
+        let tid = record_ring_abi_birth(&page, &owner, &root, 9_872);
         assert_eq!(page.live(), 2, "the ring birth is a live member");
         kernel.settle_thread_ledger();
         assert!(
@@ -1666,13 +1667,14 @@ mod tests {
         let (kernel, root) = bootstrap(9_880);
         let page = root.thread().control_lease().lifecycle();
         // SAFETY: test exercises the ring-stocked branch of leader exit.
-        page.begin_ring_stock_admission(unsafe {
-            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
-        })
-        .expect("fresh root page has no committed owner")
-        .expect("fresh root page admits ring stock")
-        .commit();
-        let _tid = record_ring_abi_birth(&page, &root, 9_882);
+        let owner = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .expect("fresh root page has no committed owner")
+            .expect("fresh root page admits ring stock")
+            .commit();
+        let _tid = record_ring_abi_birth(&page, &owner, &root, 9_882);
         assert_eq!(page.live(), 2, "the leader and its ring birth are live");
         let files = root.thread().resources().files();
         assert!(files.acquire_functional_lease().is_some());
@@ -2590,12 +2592,13 @@ mod tests {
             "every host page is laid in the slot shape the ring admits"
         );
         // SAFETY: test exercises the ring-stocked exclusion on ThreadLedger::replenish.
-        page.begin_ring_stock_admission(unsafe {
-            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
-        })
-        .expect("fresh root page has no committed owner")
-        .expect("fresh root page admits ring stock")
-        .commit();
+        let _owner = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .expect("fresh root page has no committed owner")
+            .expect("fresh root page admits ring stock")
+            .commit();
         let member = carrick_sched_core::ThreadIdentity {
             tid: carrick_el1_abi::El1TaskId::from_linux_tid(root.thread().key().tid.raw()).raw(),
             serial: root.thread().key().serial.raw(),

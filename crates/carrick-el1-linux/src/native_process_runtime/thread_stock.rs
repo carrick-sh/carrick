@@ -26,6 +26,7 @@ impl PoolControls<ThreadControlSlot> for PoolSlots<'_> {
 
 pub(super) struct NativeThreadStock<'a, C: ProcessContext> {
     controls: PoolSlots<'a>,
+    owner: Option<carrick_el1_abi::RingStockOwner<'a>>,
     identities: StockEntries<StockIdentity<'a>>,
     waiters: Vec<carrick_el1_abi::RecordRef>,
     release: Arc<ControlRelease<'a, C>>,
@@ -233,22 +234,37 @@ impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
             .ok_or(RootStockAdmissionError::Error(NativeProcessError::Busy))?;
         let identities =
             StockEntries::for_fresh_root(page).map_err(|_| RootStockAdmissionError::HostStocked)?;
-        let stock = Self::new_with_wait(page, controls, zone, record, identities, wait)
+        let stock = Self::new_with_wait(page, controls, zone, record, identities, None, wait)
             .map_err(RootStockAdmissionError::Error)?;
         Ok((stock, claim))
     }
-    pub(super) fn new(
+    pub(super) fn commit_claim(
+        &mut self,
+        claim: carrick_el1_abi::RingStockClaim<'a>,
+    ) -> Result<(), NativeProcessError> {
+        if !claim.is_for(self.controls.page) || self.owner.is_some() {
+            return Err(NativeProcessError::Invalid);
+        }
+        self.owner = Some(claim.commit());
+        Ok(())
+    }
+    pub(super) fn new_owned(
         page: &'a ThreadLifecyclePage,
         controls: &'a [ThreadControlSlot],
         zone: &'a ZoneTables<C>,
         record: carrick_el1_abi::RecordRef,
+        owner: carrick_el1_abi::RingStockOwner<'a>,
     ) -> Result<Self, NativeProcessError> {
+        if !owner.is_for(page) {
+            return Err(NativeProcessError::Invalid);
+        }
         Self::new_with_wait(
             page,
             controls,
             zone,
             record,
             StockEntries::default(),
+            Some(owner),
             &carrick_sched_core::ShortLockSpin,
         )
     }
@@ -258,6 +274,7 @@ impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
         zone: &'a ZoneTables<C>,
         record: carrick_el1_abi::RecordRef,
         mut identities: StockEntries<StockIdentity<'a>>,
+        owner: Option<carrick_el1_abi::RingStockOwner<'a>>,
         wait: &impl carrick_sched_core::LockWait<C>,
     ) -> Result<Self, NativeProcessError> {
         use carrick_sched_core::object_wait::{
@@ -296,6 +313,7 @@ impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
                             page,
                             head: controls,
                         },
+                        owner,
                         identities,
                         namespace_exhausted: false,
                         segment_missed: false,
@@ -589,7 +607,11 @@ fn refill<'a, M: Clone, C: ProcessContext>(
                 namespace: self.namespace,
                 number,
             };
-            let Ok(entry) = self.page.stock_with_control(
+            let Some(owner) = self.stock.owner.as_ref() else {
+                return false;
+            };
+            let Ok(entry) = self.page.stock_ring_entry(
+                owner,
                 index,
                 EntryIdentity {
                     tid: number.get() as u32,
@@ -598,9 +620,7 @@ fn refill<'a, M: Clone, C: ProcessContext>(
                     birth: carrick_core_abi::entry::BirthSerial::of_task(self.key.serial),
                     uid_credit: u64::from(self.uid.raw()),
                 },
-                Some(carrick_guest_arch::KernelVa::new(
-                    core::ptr::from_ref(control) as u64,
-                )),
+                carrick_guest_arch::KernelVa::new(core::ptr::from_ref(control) as u64),
             ) else {
                 return false;
             };
@@ -1076,7 +1096,16 @@ mod tests {
         let page = Box::new(ThreadLifecyclePage::new());
         let id = zone.alloc_record(ThreadIdentity::default()).unwrap();
         let record = zone.record_ref(id);
-        let first = NativeThreadStock::new(&page, &controls, &zone, record).unwrap();
+        let first = NativeThreadStock::new_with_wait(
+            &page,
+            &controls,
+            &zone,
+            record,
+            StockEntries::default(),
+            None,
+            &carrick_sched_core::ShortLockSpin,
+        )
+        .unwrap();
         let key = first.release.source.key();
         let completion: &dyn Fn(
             carrick_sched_core::object_wait::OwnedObjectWakeEffects<
@@ -1094,13 +1123,25 @@ mod tests {
                 &zone,
                 record,
                 StockEntries::default(),
+                None,
                 &carrick_sched_core::BoundedSpin(0)
             ),
             Err(NativeProcessError::Busy)
         ));
         drop(held);
         drop(first);
-        assert!(NativeThreadStock::new(&page, &controls, &zone, record).is_ok());
+        assert!(
+            NativeThreadStock::new_with_wait(
+                &page,
+                &controls,
+                &zone,
+                record,
+                StockEntries::default(),
+                None,
+                &carrick_sched_core::ShortLockSpin,
+            )
+            .is_ok()
+        );
     }
 
     /// #4118 P0 #2: failed root stock admission (`Busy`, `Invalid`, or already
@@ -1120,7 +1161,16 @@ mod tests {
 
         // 1. Busy during `bind_object_notification_source`: must roll back claim.
         let busy_page = Box::new(ThreadLifecyclePage::new());
-        let holder = NativeThreadStock::new(&busy_page, &controls, &zone, record).unwrap();
+        let holder = NativeThreadStock::new_with_wait(
+            &busy_page,
+            &controls,
+            &zone,
+            record,
+            StockEntries::default(),
+            None,
+            &carrick_sched_core::ShortLockSpin,
+        )
+        .unwrap();
         let key = holder.release.source.key();
         let completion: &dyn Fn(
             carrick_sched_core::object_wait::OwnedObjectWakeEffects<
@@ -1190,14 +1240,17 @@ mod tests {
         );
 
         // 4. Positive control: succeeding on a fresh page leaves ring_stocked
-        //    false until commit, then true after commit.
+        //    false until commit, then true after commit, and yields the exact
+        //    linear RingStockOwner for `ok_page`.
         let ok_page = Box::new(ThreadLifecyclePage::new());
-        let (_stock, claim) = NativeThreadStock::new_root(&ok_page, &controls, &zone, record)
+        let (mut stock, claim) = NativeThreadStock::new_root(&ok_page, &controls, &zone, record)
             .ok()
             .expect("fresh root page admits stock");
         assert!(!ok_page.ring_stocked());
         assert!(!ok_page.allows_host_stock());
-        claim.commit();
+        stock
+            .commit_claim(claim)
+            .expect("matching claim commits and installs owner");
         assert!(ok_page.ring_stocked());
         assert!(!ok_page.allows_host_stock());
     }
