@@ -2418,12 +2418,9 @@ mod tests",
             let word = unsafe { &*(host_shared_addr as *const AtomicU64) };
             let mut adds = 0u64;
             while !done_host.load(Ordering::Acquire) {
-                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
-                for _ in 0..4096 {
-                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
-                        break;
-                    }
+                for _ in 0..512 {
                     core::hint::spin_loop();
                 }
             }
@@ -2490,12 +2487,9 @@ mod tests",
             let word = unsafe { &*(peer_u32_addr as *const AtomicU32) };
             let mut adds = 0u32;
             while !done_host.load(Ordering::Acquire) {
-                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
-                for _ in 0..4096 {
-                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
-                        break;
-                    }
+                for _ in 0..512 {
                     core::hint::spin_loop();
                 }
             }
@@ -2557,14 +2551,8 @@ mod tests",
             let word = unsafe { &*(peer_addr as *const AtomicU64) };
             let mut adds = 0u64;
             while !done_host.load(Ordering::Acquire) {
-                let after = word.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+                let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
-                for _ in 0..4096 {
-                    if word.load(Ordering::Relaxed) != after || done_host.load(Ordering::Acquire) {
-                        break;
-                    }
-                    core::hint::spin_loop();
-                }
             }
             adds
         });
