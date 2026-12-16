@@ -651,7 +651,10 @@ pub mod archive;
 pub mod carrier_lifecycle;
 pub mod carrier_loop;
 pub(crate) mod copyout;
-pub use copyout::OwnerMemoryAction;
+pub use copyout::{
+    DispatchContention, OwnerMemoryAction, OwnerReadProgress, OwnerReadProgressError,
+    SuspendedOwnerOperation, SuspendedOwnerRoute,
+};
 #[cfg(test)]
 mod copyout_contention_tests;
 #[cfg(test)]
