@@ -455,6 +455,53 @@ unsafe impl<P: Send> Send for RetainedServiceReply<P> {}
 /// [`Self::supply_fault`], [`Self::publish_fault_reply`],
 /// [`Self::supply_host_file_with_sources`], and [`Self::publish_exec_prepared`]
 /// serve `Fault`, `HostFile`, and `Exec` tickets through shared carrier handlers.
+///
+/// Linear and unforgeable from safe external code:
+/// - [`Self::take`] is `unsafe` (`E0133`) and fields are private;
+/// - not `Copy` or `Clone`, so every completion consumes `self` once (`E0382`);
+/// - [`Self::region`] and [`Self::fault_reply_slot`] borrow `&self`, preventing
+///   access across a consuming completion (`E0505`).
+///
+/// ```compile_fail,E0133
+/// use core::num::NonZeroU64;
+/// use core::ptr::NonNull;
+/// use carrick_aarch64::persistent::RetainedNativeService;
+/// use carrick_sched_core::SlotId;
+/// fn forge(base: NonNull<u8>) {
+///     let _ = RetainedNativeService::<(), ()>::take(
+///         base,
+///         (),
+///         NonZeroU64::MIN,
+///         SlotId::new(0),
+///         |_, _| {},
+///         |_, _, _| Err(carrick_hal::TrapError::Hypervisor(String::new())),
+///     );
+/// }
+/// ```
+/// ```compile_fail,E0382
+/// use carrick_aarch64::persistent::RetainedNativeService;
+/// fn complete_twice(service: RetainedNativeService<(), ()>) {
+///     let _ = service.complete_supplied(true);
+///     let _ = service.complete_supplied(false);
+/// }
+/// ```
+/// ```compile_fail,E0505
+/// use carrick_aarch64::persistent::RetainedNativeService;
+/// fn escape_region(service: RetainedNativeService<(), ()>) {
+///     let region = service.region();
+///     let _ = service.complete_supplied(true);
+///     let _ = region;
+/// }
+/// ```
+/// ```compile_fail,E0505
+/// use carrick_aarch64::persistent::RetainedNativeService;
+/// fn escape_reply_slot(service: RetainedNativeService<(), ()>) {
+///     let slot = service.fault_reply_slot();
+///     let _ = service.publish_fault_reply(|| Ok(()), |_, _| Ok(true), |_, _| Ok(()));
+///     let _ = slot;
+/// }
+/// ```
+#[must_use = "a native service ticket must be completed or refused"]
 pub struct RetainedNativeService<P: Send + 'static, R: Send + 'static> {
     region: core::ptr::NonNull<u8>,
     slot: carrick_sched_core::SlotId,

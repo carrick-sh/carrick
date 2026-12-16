@@ -3333,7 +3333,9 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
 
     /// Return the live registered root `(owner, root)` for `mm` when `mm` is
     /// registered as a root on this carrier (not quarantined, not a child).
-    pub fn registered_root_owner(
+    /// Private to `ForkStock` so external callers can never mint an
+    /// [`carrick_el1_abi::El1MmHandle`] from a bare numeric `ReservationMm`.
+    fn registered_root_owner(
         &self,
         mm: ReservationMm,
     ) -> Option<(carrick_el1_abi::El1MmHandle, RootGpa)> {
@@ -4174,6 +4176,29 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// registered root MM under its active `ExcludedEditor`. Shares the exact
     /// split-table reserve/publish/cancel transaction with
     /// [`Self::publish_native_cow_grant`].
+    ///
+    /// Safe external code cannot forge an `El1MmHandle` or `CowSupplyAdmission`
+    /// to call this method, nor extract an `El1MmHandle` from a bare MM number:
+    /// ```compile_fail,E0624
+    /// use carrick_el1_abi::ReservationMm;
+    /// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock};
+    /// fn forge_root_handle<T: ChildAddressTags, C>(stock: &ForkStock<T, C>, mm: ReservationMm) {
+    ///     let _ = stock.registered_root_owner(mm);
+    /// }
+    /// ```
+    /// ```compile_fail,E0133
+    /// use core::num::NonZeroU64;
+    /// use carrick_el1_abi::{El1MmHandle, ReservationMm};
+    /// fn forge_mm_handle(mm: ReservationMm) -> El1MmHandle {
+    ///     El1MmHandle::from_admitted_owner(NonZeroU64::MIN, mm, NonZeroU64::MIN)
+    /// }
+    /// ```
+    /// ```compile_fail,E0451
+    /// use carrick_el1_abi::CowSupplyAdmission;
+    /// fn forge_admission() -> CowSupplyAdmission {
+    ///     CowSupplyAdmission { _row: () }
+    /// }
+    /// ```
     #[allow(clippy::too_many_arguments)]
     pub fn publish_registered_root_cow_grant<R: Send + 'static>(
         &mut self,
@@ -4238,7 +4263,32 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
     /// Settle one live registered root MM's completed guest COW grants under
     /// its active `ExcludedEditor`, committing the linked split-table prefix
     /// and returning any unused split tables to the shared fork stock once
-    /// (#4145 P0-3).
+    /// (#4145 P0-3). Refuses any `grants` whose `(native_mm, root_generation)`
+    /// does not match `owner`'s exact live incarnation.
+    ///
+    /// Requires a live `&ExcludedEditor<'_>` proof rather than a raw MM number:
+    /// ```compile_fail,E0308
+    /// use carrick_el1_abi::{CowGrantPool, El1MmHandle};
+    /// use carrick_guest_arch::RootGpa;
+    /// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock, NoTableLedger};
+    /// use carrick_hal::physical_grants::NativePhysicalGrants;
+    /// fn forge_exclusion<T: ChildAddressTags, C>(
+    ///     stock: &mut ForkStock<T, C>,
+    ///     owner: El1MmHandle,
+    ///     root: RootGpa,
+    ///     grants: &mut NativePhysicalGrants<()>,
+    ///     pool: &CowGrantPool,
+    /// ) {
+    ///     let _ = stock.settle_registered_root_cow_grants(
+    ///         &mut NoTableLedger,
+    ///         owner,
+    ///         root,
+    ///         grants,
+    ///         pool,
+    ///         &1u64,
+    ///     );
+    /// }
+    /// ```
     pub fn settle_registered_root_cow_grants<R: Send + 'static>(
         &mut self,
         ledger: &mut impl ForkTableLedger,
@@ -4252,6 +4302,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         if excluded.key() != owner.mm().raw() || !self.is_live_registered_root(owner, root) {
             return Err(stale());
         }
+        let frame_owner = crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+        };
+        if grants.owner() != frame_owner || grants.failed() {
+            return Err(stale());
+        }
         let settled = grants.settle(pool, excluded)?;
         for completion in &settled {
             self.settle_native_cow_split_tables(ledger, owner, completion)
@@ -4260,9 +4319,60 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(settled.len())
     }
 
+    /// Settle completed guest COW grants for an excluded MM when that MM is
+    /// registered as a live root in this stock, authenticating `grants.owner()`
+    /// against both the root MM and its exact live incarnation without exposing
+    /// [`carrick_el1_abi::El1MmHandle`].
+    ///
+    /// Returns `Ok(None)` when `excluded.key()` is not a live registered root
+    /// in this stock; returns `Err` when the root is registered but `grants`
+    /// belongs to a mismatched MM or stale incarnation.
+    ///
+    /// Requires `&ExcludedEditor<'_>`, never a bare MM number:
+    /// ```compile_fail,E0308
+    /// use carrick_el1_abi::CowGrantPool;
+    /// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock, NoTableLedger};
+    /// use carrick_hal::physical_grants::NativePhysicalGrants;
+    /// fn raw_mm_rejected<T: ChildAddressTags, C>(
+    ///     stock: &mut ForkStock<T, C>,
+    ///     grants: &mut NativePhysicalGrants<()>,
+    ///     pool: &CowGrantPool,
+    /// ) {
+    ///     let _ = stock.settle_excluded_root_cow_grants(&mut NoTableLedger, grants, pool, &1u64);
+    /// }
+    /// ```
+    pub fn settle_excluded_root_cow_grants<R: Send + 'static>(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        grants: &mut crate::physical_grants::NativePhysicalGrants<R>,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<Option<usize>, crate::TrapError> {
+        let Some(mm) = ReservationMm::new(excluded.key()) else {
+            return Ok(None);
+        };
+        let Some((owner, root)) = self.registered_root_owner(mm) else {
+            return Ok(None);
+        };
+        self.settle_registered_root_cow_grants(ledger, owner, root, grants, pool, excluded)
+            .map(Some)
+    }
+
     /// Release all unused READY COW pool grants for the excluded MM; if that
     /// MM is a live registered root, also return any split tables carried by
     /// those unused grants to the shared fork stock before releasing the MM.
+    ///
+    /// Requires `&ExcludedEditor<'_>`, never a bare MM number:
+    /// ```compile_fail,E0308
+    /// use carrick_el1_abi::CowGrantPool;
+    /// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock, NoTableLedger};
+    /// fn raw_mm_rejected<T: ChildAddressTags, C>(
+    ///     stock: &mut ForkStock<T, C>,
+    ///     pool: &CowGrantPool,
+    /// ) {
+    ///     let _ = stock.release_excluded_cow_pool(&mut NoTableLedger, pool, &1u64);
+    /// }
+    /// ```
     pub fn release_excluded_cow_pool(
         &mut self,
         ledger: &mut impl ForkTableLedger,

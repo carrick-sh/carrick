@@ -488,6 +488,20 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
 
     /// Custody for a prepared native exec successor whose stage-2 windows
     /// (`owned_backings`) are linearly released on retirement/cancellation.
+    ///
+    /// Requires the owning carrier's exact seal:
+    /// ```compile_fail,E0308
+    /// use carrick_aarch64::owner_fork::{NativeChildPhysical, OwnerForkBrand};
+    /// enum Carrier {}
+    /// pub struct CarrierSeal(());
+    /// struct ForeignSeal;
+    /// unsafe impl OwnerForkBrand for Carrier {
+    ///     type Seal = CarrierSeal;
+    /// }
+    /// fn forge(seal: &ForeignSeal) -> NativeChildPhysical<Carrier, (), (), ()> {
+    ///     NativeChildPhysical::with_owned_backings(seal, Vec::new())
+    /// }
+    /// ```
     pub fn with_owned_backings(_seal: &B::Seal, owned_backings: Vec<N>) -> Self {
         Self {
             inherited: Vec::new(),
@@ -563,6 +577,52 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     /// inherited pin to `venue` and then every supplied backing owner `N` to
     /// `release_backing` (for carriers whose supplied backing owners retire
     /// under a stage-2 borrow rather than a `Drop` impl).
+    ///
+    /// Consumes `self` linearly under `&B::Seal`; a foreign seal (`E0308`) or
+    /// second release (`E0382`) is refused at compile time:
+    /// ```compile_fail,E0308
+    /// use carrick_aarch64::owner_fork::{
+    ///     NativeChildPhysical, OwnerForkBrand, OwnerForkPinRelease,
+    /// };
+    /// enum Carrier {}
+    /// pub struct CarrierSeal(());
+    /// struct ForeignSeal;
+    /// unsafe impl OwnerForkBrand for Carrier {
+    ///     type Seal = CarrierSeal;
+    /// }
+    /// struct Venue;
+    /// impl OwnerForkPinRelease<()> for Venue {
+    ///     fn release_pin(&mut self, _: ()) {}
+    /// }
+    /// fn wrong_seal(
+    ///     custody: NativeChildPhysical<Carrier, (), (), ()>,
+    ///     seal: &ForeignSeal,
+    ///     venue: &mut Venue,
+    /// ) {
+    ///     custody.release_with_backings(seal, venue, |_, _| {});
+    /// }
+    /// ```
+    /// ```compile_fail,E0382
+    /// use carrick_aarch64::owner_fork::{
+    ///     NativeChildPhysical, OwnerForkBrand, OwnerForkPinRelease,
+    /// };
+    /// enum Carrier {}
+    /// struct Seal;
+    /// unsafe impl OwnerForkBrand for Carrier {
+    ///     type Seal = Seal;
+    /// }
+    /// struct Venue;
+    /// impl OwnerForkPinRelease<()> for Venue {
+    ///     fn release_pin(&mut self, _: ()) {}
+    /// }
+    /// fn double_release(
+    ///     custody: NativeChildPhysical<Carrier, (), (), ()>,
+    ///     venue: &mut Venue,
+    /// ) {
+    ///     custody.release_with_backings(&Seal, venue, |_, _| {});
+    ///     custody.release_with_backings(&Seal, venue, |_, _| {});
+    /// }
+    /// ```
     pub fn release_with_backings<V: OwnerForkPinRelease<P>>(
         self,
         seal: &B::Seal,
