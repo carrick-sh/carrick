@@ -107,6 +107,44 @@ impl NativeExecCapability {
     }
 }
 
+/// Parse a sealed native exec request, run `load_image`, and publish the run's
+/// calibrated vvar realtime epoch into the loaded image before the carrier maps it.
+fn load_sealed_native_exec_image(
+    capability: &NativeExecCapability,
+    payload: &[u8],
+    descriptor_source: impl Fn(
+        [u64; 3],
+        i32,
+    ) -> Result<
+        carrick_kernel::dispatch::executable_authority::ExecSource,
+        LinuxErrno,
+    >,
+    load_image: impl FnOnce(
+        &carrick_kernel::dispatch::exec_files::ExecFiles,
+        ExecTarget<'_>,
+        Vec<Vec<u8>>,
+        Vec<Vec<u8>>,
+    ) -> Result<LoadedExecImage, LinuxErrno>,
+) -> Result<LoadedExecImage, LinuxErrno> {
+    prepare_native_exec(
+        capability,
+        NativeExecAuthority::Sealed,
+        payload,
+        descriptor_source,
+        |files, target, argv, env| {
+            let mut loaded = load_image(files, target, argv, env)?;
+            // Native adoption maps this image directly. Publish the run's
+            // calibrated epoch into its private vvar before the carrier maps it.
+            capability
+                .loader
+                .clock
+                .publish_vvar_realtime_offset(&mut loaded.image)
+                .map_err(|_| crate::linux_abi::LINUX_EIO)?;
+            Ok(loaded)
+        },
+    )
+}
+
 /// `descriptor_source` selects the object behind a descriptor in the
 /// caller's ring table (the table its ring owner sealed into the request):
 /// `SyscallDispatcher::native_descriptor_exec_source` (#1530).
@@ -121,22 +159,12 @@ fn prepare_native_exec_image(
         LinuxErrno,
     >,
 ) -> Result<LoadedExecImage, LinuxErrno> {
-    prepare_native_exec(
+    load_sealed_native_exec_image(
         capability,
-        NativeExecAuthority::Sealed,
         payload,
         descriptor_source,
         |files, target, argv, env| {
-            let mut loaded =
-                load_execve_image(&capability.loader, files, target, argv, env, false)?;
-            // Native adoption maps this image directly. Publish the run's
-            // calibrated epoch into its private vvar before the carrier maps it.
-            capability
-                .loader
-                .clock
-                .publish_vvar_realtime_offset(&mut loaded.image)
-                .map_err(|_| crate::linux_abi::LINUX_EIO)?;
-            Ok(loaded)
+            load_execve_image(&capability.loader, files, target, argv, env, false)
         },
     )
 }
@@ -178,17 +206,7 @@ fn finish_prepared_native_exec(
 /// host ISA), attaches `G`'s vDSO and calibrated vvar epoch, imports lazy ELF
 /// rows into `successor`'s reservation root, and retains the executable
 /// identity and lazy byte sources for the carrier.
-#[cfg_attr(
-    all(
-        feature = "platform-macos",
-        not(feature = "carrier-pool-test-control"),
-        not(test)
-    ),
-    expect(
-        dead_code,
-        reason = "HVF prepares native exec via NativeExecHostService::prepare; non-HVF GuestArch carriers call this helper"
-    )
-)]
+#[allow(dead_code)] // HVF prepares native exec via NativeExecHostService::prepare; non-HVF GuestArch carriers call this helper
 pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
     dispatcher: &SyscallDispatcher,
     request: carrick_core_abi::service::ServiceRequest,
@@ -209,19 +227,12 @@ pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
     if cap.id != capability {
         return Err(carrick_hal::native_exec::UNROUTED_EXEC);
     }
-    let loaded = prepare_native_exec(
+    let loaded = load_sealed_native_exec_image(
         &cap,
-        NativeExecAuthority::Sealed,
         payload,
         |table, fd| dispatcher.native_descriptor_exec_source(table, fd),
         |files, target, argv, env| {
-            let mut loaded =
-                load_guest_arch_exec_image::<G>(&cap.loader, files, target, argv, env, false)?;
-            cap.loader
-                .clock
-                .publish_vvar_realtime_offset(&mut loaded.image)
-                .map_err(|_| crate::linux_abi::LINUX_EIO)?;
-            Ok(loaded)
+            load_guest_arch_exec_image::<G>(&cap.loader, files, target, argv, env, false)
         },
     )
     .map_err(service_failure_from_errno)?;
@@ -693,17 +704,7 @@ fn native_guest_elf_machine() -> u16 {
 /// filesystem capability), attaches `G`'s vDSO, and builds the initial Linux
 /// stack. Page tables, trampolines and the syscall mailbox belong to the engine
 /// that boots the image, so exec adds nothing else.
-#[cfg_attr(
-    all(
-        feature = "platform-macos",
-        not(feature = "carrier-pool-test-control"),
-        not(test)
-    ),
-    expect(
-        dead_code,
-        reason = "HVF uses finalize_hvf_exec_base; non-HVF GuestArch carriers call this helper"
-    )
-)]
+#[allow(dead_code)] // HVF uses finalize_hvf_exec_base; non-HVF GuestArch carriers call this helper
 fn load_guest_arch_exec_image<'a, G: carrick_hal::GuestArch>(
     loader: &ExecLoaderCapabilities,
     files: &carrick_kernel::dispatch::exec_files::ExecFiles,
@@ -729,12 +730,13 @@ fn load_guest_arch_exec_image<'a, G: carrick_hal::GuestArch>(
     )
     .map_err(carrick_kernel::exec_helpers::exec_image_errno)?
     .with_main_file_path(path.clone());
+    let enoent = crate::linux_abi::LINUX_ENOENT;
     let base = carrick_kernel::vdso_policy::with_vmm_vdso_for_clock::<G>(
         raw,
         &loader.clock,
         requires_syscall_traps || loader.requires_syscall_traps,
     )
-    .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+    .map_err(|_| enoent)?;
     let image = base
         .with_linux_initial_stack_execfn_page_size(
             argv,
@@ -746,7 +748,7 @@ fn load_guest_arch_exec_image<'a, G: carrick_hal::GuestArch>(
             },
             loader.linux_page_size,
         )
-        .map_err(|_| crate::linux_abi::LINUX_ENOENT)?;
+        .map_err(|_| enoent)?;
     Ok(LoadedExecImage {
         image,
         source,

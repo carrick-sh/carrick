@@ -988,7 +988,34 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
-    // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool.
+    // Negative 2b: cleared root_generation on CPU 0's CurrentTask refuses unselected refill.
+    let cpu0_task = unsafe {
+        &*c.region
+            .add(EL1_CURRENT_TASKS_OFFSET as usize)
+            .cast::<CurrentTask>()
+    };
+    let saved_root_gen = cpu0_task
+        .root_generation()
+        .expect("stopped lane publishes root_generation");
+    assert_eq!(saved_root_gen.raw().get(), test_lane::ROOT_GENERATION);
+    cpu0_task.clear();
+    assert!(
+        !try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap()
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    // Restore stopped lane state with the authenticated non-MIN root generation.
+    unsafe { test_lane::stopped_lane(c.region, CPU, PARENT_MM, TTBR0) };
+
+    // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool
+    // and binds root_cow ownership to CPU 0's live root_generation (never NonZeroU64::MIN).
     assert!(
         try_serve_soft_root_el0_cow_fault(
             &mut c.stage2,
@@ -999,6 +1026,17 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             true
         )
         .unwrap()
+    );
+    assert_eq!(
+        c.stock
+            .lock()
+            .root_cow
+            .as_ref()
+            .expect("root_cow initialized")
+            .owner()
+            .root_generation
+            .raw(),
+        saved_root_gen.raw(),
     );
     let ready: Vec<u64> = c
         .cow_pool()

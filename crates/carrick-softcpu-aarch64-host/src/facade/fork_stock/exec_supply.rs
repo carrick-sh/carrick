@@ -172,9 +172,23 @@ fn patch_soft_exec_auxv(image: &mut AddressSpace) -> Result<(), TrapError> {
             .checked_add(8)
             .ok_or_else(|| TrapError::Hypervisor("soft exec auxv value offset overflow".into()))?;
         if tag == LINUX_AT_HWCAP {
-            bytes[val_off..val_off + 8].copy_from_slice(&hwcap.to_le_bytes());
+            let slot = bytes
+                .get_mut(val_off..val_off.saturating_add(8))
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(format!(
+                        "soft exec auxv AT_HWCAP truncated at {val_off:#x}"
+                    ))
+                })?;
+            slot.copy_from_slice(&hwcap.to_le_bytes());
         } else if tag == LINUX_AT_HWCAP2 {
-            bytes[val_off..val_off + 8].copy_from_slice(&hwcap2.to_le_bytes());
+            let slot = bytes
+                .get_mut(val_off..val_off.saturating_add(8))
+                .ok_or_else(|| {
+                    TrapError::Hypervisor(format!(
+                        "soft exec auxv AT_HWCAP2 truncated at {val_off:#x}"
+                    ))
+                })?;
+            slot.copy_from_slice(&hwcap2.to_le_bytes());
         }
         cursor = cursor
             .checked_add(16)
