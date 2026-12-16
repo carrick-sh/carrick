@@ -212,25 +212,15 @@ pub(crate) fn materialize_zone_at(
     // SAFETY: the host owns the record (checked above); its context is
     // frozen until the loader frees it.
     let parked = unsafe { *rec.ctx_mut() };
-    // How the call it parked in ended, decided once from the record (#4099):
-    // every ARM carrier that loads a zone-parked task resumes it with that
-    // ending in `x0`.
-    let ending = crate::vcpu_loop::executor::carrier::aarch64::SyscallEnding::of_parked(
+    // Resolve the EL0 registers through the one shared ARM host-resume rule
+    // (#4099/#4157): validate saved_syscall_pc, lower ResumeDisposition via
+    // host_resume, and apply SyscallEnding to x0.
+    let ctx = crate::vcpu_loop::executor::carrier::aarch64::materialize_parked_host_ctx(
         rec, &parked, record,
     )
     .map_err(TrapError::Hypervisor)?;
-    let disposition = rec.resume_disposition();
-    let ctx = parked.host_resume(disposition).ok_or_else(|| {
-        TrapError::Hypervisor(format!(
-            "owned zone continuation cannot resume on host: \
-             record={record:?} disposition={disposition:?} \
-             pc={:#x} pstate={:#x}",
-            parked.native.pc, parked.native.pstate,
-        ))
-    })?;
     let mut state = (**base).clone();
     state.gprs = ctx.x;
-    ending.apply(&mut state.gprs[0]);
     // Zone settlement retained this job's translation state through its
     // stage-1 lease, even if EL1 switched to another task or the idle root.
     // The record owns the EL0 registers, not a hardware TTBR: scheduler-only
