@@ -2988,3 +2988,380 @@ fn stage_arm_child_backing_reply_stages_eof_and_refuses_stale_handle() {
         ArmChildBackingStage::Refused
     ));
 }
+
+/// Round-4 P0-3 shared witness: after `serve_child_retire` commits retirement
+/// and promotes an adopted exec predecessor via `permit_for_retiring_child`,
+/// `settle_or_defer_arm_exec_predecessor` MUST re-park the linear token on
+/// BOTH `ExecPredecessorRelease::Refused` AND `ExecPredecessorRelease::NotNow`
+/// so op 5 returns `METADATA_GRANT_SUCCESS` and a later drain releases the
+/// predecessor exactly once.
+#[test]
+fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors_for_later_drain() {
+    use core::num::NonZeroU64;
+
+    struct RecordingInventory(std::sync::Mutex<Vec<u64>>);
+    impl carrick_hal::PhysicalFrameInventory for RecordingInventory {
+        fn bind(
+            &self,
+            _: carrick_hal::GuestFrameOwner,
+        ) -> std::sync::Arc<dyn carrick_hal::FrameCowAuthority> {
+            unreachable!()
+        }
+        fn allocate_backing_ids(
+            &self,
+        ) -> Result<
+            (carrick_hal::FrameId, carrick_hal::MappingId),
+            Box<dyn std::error::Error + Send + Sync>,
+        > {
+            unreachable!()
+        }
+        fn retire_mm(
+            &self,
+            mm: carrick_guest_arch::MmGeneration,
+        ) -> Result<usize, carrick_hal::MmRetireBroken> {
+            self.0.lock().unwrap().push(mm.raw().get());
+            Ok(0)
+        }
+        fn frame_is_mapped(&self, _: carrick_hal::FrameId) -> bool {
+            false
+        }
+    }
+
+    let carrier = NonZeroU64::new(1).unwrap();
+    let mut stock = carrick_hal::fork_stock::ForkStock::new(
+        carrier,
+        None,
+        carrick_hal::asid::AsidAllocator::new(),
+    );
+    let mut owner = carrick_hal::exec_owner::ExecPreparations::<()>::default();
+    let predecessors = core::cell::RefCell::new(carrick_hal::fork_stock::ExecPredecessorCustody::<
+        carrick_hal::asid::AsidGeneration,
+    >::new(owner.owner_id(), stock.stock_id()));
+    let inventory = RecordingInventory(std::sync::Mutex::new(Vec::new()));
+    let lock = carrick_hal::return_settlement::SettlementLock::new();
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    let (address, offset) = stack_record(CPU);
+
+    // Helper: admit predecessor child, replace with exec successor, adopt
+    // predecessor custody, and prepare a pending-retirement lane for the successor.
+    let setup_case = |stock: &mut carrick_hal::fork_stock::ForkStock<
+        carrick_hal::asid::AsidAllocator,
+        (),
+    >,
+                      owner: &mut carrick_hal::exec_owner::ExecPreparations<()>,
+                      predecessors: &mut carrick_hal::fork_stock::ExecPredecessorCustody<
+        carrick_hal::asid::AsidGeneration,
+    >,
+                      storage: &mut carrick_test_support::TestEl1Region,
+                      root_mm_raw: u64,
+                      pred_mm_raw: u64,
+                      succ_mm_raw: u64,
+                      pred_root: u64,
+                      succ_root: u64,
+                      tid: i32| {
+        let pred_mm = carrick_el1_abi::ReservationMm::new(pred_mm_raw).unwrap();
+        let succ_mm = carrick_el1_abi::ReservationMm::new(succ_mm_raw).unwrap();
+        let succ_inc = NonZeroU64::new(77).unwrap();
+        let pred_asid = admit_live_child_in_stock_with_incarnation(
+            stock,
+            carrier,
+            root_mm_raw,
+            pred_mm_raw,
+            pred_root,
+            NonZeroU64::MIN,
+        );
+        let pred_ttbr = (u64::from(pred_asid.asid().raw()) << 48) | pred_root;
+        let pred_exec = carrick_hal::fork_stock::GrantExecution::new(
+            cpu,
+            carrick_el1_abi::ExecutionBinding {
+                task: carrick_el1_abi::EntryTaskKey::from_raw(tid as u64),
+                generation: carrick_el1_abi::SnapshotGeneration::from_raw(11),
+                mm: carrick_el1_abi::EntryMmKey::from_raw(pred_mm_raw),
+                thread_generation: carrick_el1_abi::EntryThreadGeneration::from_raw(101),
+            },
+            carrick_guest_arch::AddressContext {
+                root: carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                    pred_root,
+                ))
+                .unwrap(),
+                mm: carrick_guest_arch::MmGeneration::new(NonZeroU64::new(pred_mm_raw).unwrap()),
+                generation: carrick_guest_arch::ContextGeneration::new(NonZeroU64::MIN),
+            },
+        );
+        let succ_asid = stock.tags().allocate().unwrap();
+        let succ_ttbr = (u64::from(succ_asid.asid().raw()) << 48) | succ_root;
+        // SAFETY: fixture owns the successor MM handle.
+        let succ_handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, succ_mm, succ_inc)
+        };
+        let commit = stock
+            .replace_execution_for_exec_with_tag(
+                pred_exec,
+                succ_handle,
+                carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+                    succ_root,
+                ))
+                .unwrap(),
+                succ_asid,
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .unwrap();
+        // SAFETY: fixture owns the predecessor MM handle.
+        let pred_handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, pred_mm, NonZeroU64::MIN)
+        };
+        let identity = carrick_core_abi::service::ServiceIdentity {
+            birth: carrick_core_abi::service::ServiceBirth {
+                origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+                process: carrick_sched_core::process::TaskKey {
+                    id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                        core::num::NonZeroI32::new(tid).unwrap(),
+                    ),
+                    serial: carrick_sched_core::process::TaskSerial::from_raw_u64(101).unwrap(),
+                },
+                thread: carrick_el1_abi::EntryThreadGeneration::from_raw(101),
+                record: carrick_sched_core::RecordRef {
+                    id: carrick_sched_core::RecordId::PLACEHOLDER,
+                    incarnation: 1,
+                },
+                mm: pred_handle,
+            },
+            execution: carrick_el1_abi::SnapshotGeneration::from_raw(11),
+            sequence: NonZeroU64::MIN,
+        };
+        let claim_receipt = owner.claim(identity, succ_mm, succ_inc).unwrap().receipt();
+        owner.stage(claim_receipt, ()).unwrap();
+        owner.seal(claim_receipt).unwrap();
+        let adopted = owner.adopt(claim_receipt, pred_mm).unwrap().custody;
+        match commit {
+            carrick_hal::fork_stock::ExecCommit::Replaced(receipt) => {
+                predecessors.adopt(adopted, receipt).unwrap();
+            }
+            _ => panic!("expected Replaced exec commit"),
+        }
+        let (ptr, binding, context) = make_pending_retirement_lane_with_notifications(
+            storage,
+            succ_mm_raw,
+            succ_ttbr,
+            tid,
+            true,
+        );
+        let record = carrick_el1_abi::NativeChildRetire::new(binding, context).unwrap();
+        // SAFETY: aligned stack slot owned by this test.
+        unsafe {
+            ptr.add(offset)
+                .cast::<carrick_el1_abi::NativeChildRetire>()
+                .write(record);
+        }
+        (ptr, pred_ttbr, succ_ttbr)
+    };
+
+    // Case 1: post-commit `ExecPredecessorRelease::Refused` requeues the token;
+    // op 5 still returns SUCCESS and a later drain releases predecessor MM 5 once.
+    let mut storage_a = carrick_test_support::TestEl1Region::zeroed();
+    let (ptr_a, _, succ_ttbr_a) = setup_case(
+        &mut stock,
+        &mut owner,
+        &mut predecessors.borrow_mut(),
+        &mut storage_a,
+        90,
+        5,
+        6,
+        0x9_0000,
+        0xa_0000,
+        41,
+    );
+    let venue_a = MapVenue::new(&[0x9_0000, 0xa_0000]);
+    let stock = core::cell::RefCell::new(stock);
+    // SAFETY: test owns `storage_a` exclusively.
+    let region_a = unsafe {
+        RetainedAbiRegion::new(ptr_a, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap()
+    };
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region_a, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &venue_a,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            succ_ttbr_a,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |_| false,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| {},
+            |_region, _zone, committed| {
+                let adopted = predecessors
+                    .borrow_mut()
+                    .permit_for_retiring_child(committed);
+                let permitted = adopted.expect("committed child must permit its exec predecessor");
+                let released = settle_or_defer_arm_exec_predecessor(
+                    permitted,
+                    ExecPredecessorRelease::Refused,
+                    |permitted| predecessors.borrow_mut().defer_permitted(permitted),
+                );
+                assert!(!released, "Refused must not report immediate release");
+            },
+            |_| {},
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0]),
+            "post-commit Refused predecessor release must not fail op 5"
+        );
+    }
+    assert!(
+        stock
+            .borrow()
+            .is_quarantined(carrick_el1_abi::ReservationMm::new(6).unwrap())
+    );
+    assert_eq!(predecessors.borrow().adopted_len(), 0);
+    assert_eq!(
+        predecessors.borrow().release_permitted_len(),
+        1,
+        "Refused predecessor must be re-parked in ExecPredecessorCustody"
+    );
+    let (_, zone_a) = crate::stopped_abi::stopped_records(region_a, cpu).unwrap();
+    let mut ledger = carrick_hal::fork_stock::NoTableLedger;
+    let mut sink = carrick_hal::fork_stock::DropReleases::new(carrier);
+    let taken = predecessors.borrow_mut().take_permitted();
+    assert_eq!(taken.len(), 1);
+    let (released, deferred) = drain_arm_exec_predecessors(
+        taken,
+        |permitted| {
+            // SAFETY: fixture venue retains `0x9_0000`.
+            unsafe {
+                settle_arm_exec_predecessor(
+                    &mut stock.borrow_mut(),
+                    &mut ledger,
+                    &venue_a,
+                    &mut sink,
+                    &NoopResolver,
+                    &inventory,
+                    region_a,
+                    zone_a,
+                    permitted,
+                )
+            }
+            .unwrap()
+        },
+        |permitted| predecessors.borrow_mut().defer_permitted(permitted),
+    );
+    assert_eq!((released, deferred), (1, 0));
+    assert_eq!(predecessors.borrow().release_permitted_len(), 0);
+    assert_eq!(*inventory.0.lock().unwrap(), vec![5]);
+
+    // Case 2: post-commit `ExecPredecessorRelease::NotNow` (predecessor space still
+    // published) requeues the token; unpublishing and draining releases MM 7 once.
+    let mut storage_b = carrick_test_support::TestEl1Region::zeroed();
+    let (ptr_b, pred_ttbr_b, succ_ttbr_b) = setup_case(
+        &mut stock.borrow_mut(),
+        &mut owner,
+        &mut predecessors.borrow_mut(),
+        &mut storage_b,
+        91,
+        7,
+        8,
+        0xb_0000,
+        0xc_0000,
+        42,
+    );
+    let venue_b = MapVenue::new(&[0xb_0000, 0xc_0000]);
+    // SAFETY: test owns `storage_b` exclusively.
+    let region_b = unsafe {
+        RetainedAbiRegion::new(ptr_b, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap()
+    };
+    let (_, zone_b) = crate::stopped_abi::stopped_records(region_b, cpu).unwrap();
+    let pred_space_b = zone_b
+        .spaces
+        .publish_closed(7, pred_ttbr_b, pred_ttbr_b)
+        .unwrap();
+    zone_b.spaces.open(pred_space_b);
+    {
+        // SAFETY: stopped crossing on CPU 3.
+        let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region_b, cpu) };
+        let outcome = serve_child_retire(
+            &mut crossing,
+            &venue_b,
+            &lock,
+            [address.raw(), u64::from(CPU), 0],
+            succ_ttbr_b,
+            &noop_deliver,
+            |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
+            |_| false,
+            |_, _, _| Ok(()),
+            |_| Ok(()),
+            |_, _, _| {},
+            |region, zone, committed| {
+                let adopted = predecessors
+                    .borrow_mut()
+                    .permit_for_retiring_child(committed);
+                let permitted = adopted.expect("committed child must permit its exec predecessor");
+                let released = settle_or_defer_arm_exec_predecessor(
+                    permitted,
+                    |permitted| {
+                        // SAFETY: fixture venue retains `0xb_0000`.
+                        unsafe {
+                            settle_arm_exec_predecessor(
+                                &mut stock.borrow_mut(),
+                                &mut ledger,
+                                &venue_b,
+                                &mut sink,
+                                &NoopResolver,
+                                &inventory,
+                                region,
+                                zone,
+                                permitted,
+                            )
+                        }
+                        .unwrap()
+                    },
+                    |permitted| predecessors.borrow_mut().defer_permitted(permitted),
+                );
+                assert!(!released, "NotNow must not report immediate release");
+            },
+            |_| {},
+            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0]),
+            "post-commit NotNow predecessor release must not fail op 5"
+        );
+    }
+    assert_eq!(predecessors.borrow().release_permitted_len(), 1);
+    assert_eq!(*inventory.0.lock().unwrap(), vec![5]);
+    zone_b.spaces.free(pred_space_b);
+    let taken = predecessors.borrow_mut().take_permitted();
+    assert_eq!(taken.len(), 1);
+    let (released, deferred) = drain_arm_exec_predecessors(
+        taken,
+        |permitted| {
+            // SAFETY: fixture venue retains `0xb_0000`.
+            unsafe {
+                settle_arm_exec_predecessor(
+                    &mut stock.borrow_mut(),
+                    &mut ledger,
+                    &venue_b,
+                    &mut sink,
+                    &NoopResolver,
+                    &inventory,
+                    region_b,
+                    zone_b,
+                    permitted,
+                )
+            }
+            .unwrap()
+        },
+        |permitted| predecessors.borrow_mut().defer_permitted(permitted),
+    );
+    assert_eq!((released, deferred), (1, 0));
+    assert_eq!(predecessors.borrow().release_permitted_len(), 0);
+    assert_eq!(*inventory.0.lock().unwrap(), vec![5, 7]);
+}

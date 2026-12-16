@@ -252,6 +252,22 @@ impl ForkStockHostCustody {
         ))
     }
 
+    #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn replace_backing_for_test(
+        &mut self,
+        backing: Option<
+            carrick_hal::fork_stock::NativeForkBacking<
+                std::sync::Arc<crate::trap::StructuralBackingOwner>,
+            >,
+        >,
+    ) -> Option<
+        carrick_hal::fork_stock::NativeForkBacking<
+            std::sync::Arc<crate::trap::StructuralBackingOwner>,
+        >,
+    > {
+        core::mem::replace(&mut self.backing, backing)
+    }
+
     pub fn asids(&self) -> &AsidAllocator {
         self.owner.tags()
     }

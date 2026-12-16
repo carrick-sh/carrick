@@ -991,14 +991,218 @@ pub enum ArmExcludedOutcome<R> {
     Wait(carrick_core_abi::PortalOwnerWait),
 }
 
+struct ArmRootJournal<'a> {
+    table: &'a ArmAbsentSourceTable,
+    release: carrick_sched_core::spaces::notification::SpaceReleaseVenue<
+        'a,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >,
+    index: usize,
+    mm: carrick_el1_abi::ReservationMm,
+}
+impl carrick_hal::return_settlement::ReturnJournalAccess for ArmRootJournal<'_> {
+    type Error = carrick_core::mm::reservation::Refusal;
+    fn with_journal<Out>(
+        &self,
+        step: impl FnOnce(&mut dyn carrick_el1_abi::ReturnJournal) -> Result<Out, Self::Error>,
+    ) -> Result<Out, Self::Error> {
+        let mut journal =
+            carrick_core::mm::reservation::RootReleaseVenue::new(self.table, self.release)?
+                .lock_returns(self.index, self.mm)?;
+        step(&mut journal)
+    }
+}
+
+struct ArmOwedReturns<'a, V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> {
+    venue: &'a V,
+    root: u64,
+    failed: bool,
+}
+impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> ArmOwedReturns<'_, V> {
+    fn word(&self, pa: u64) -> Option<&core::sync::atomic::AtomicU64> {
+        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<
+            core::sync::atomic::AtomicU64,
+        >(self.venue, carrick_guest_arch::FrameGpa::new(pa))
+        .ok()?;
+        // SAFETY: physical custody resolved an aligned word of a retained
+        // table page; descriptor words are accessed atomically.
+        Some(unsafe { &*pointer })
+    }
+}
+impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized>
+    carrick_el1_abi::OwedReturnRetirement for ArmOwedReturns<'_, V>
+{
+    type Prepared = Vec<carrick_core::mm::owed_returns::RetiredTerminal>;
+    type Error = carrick_core::mm::owed_returns::OwedTerminalRefusal;
+    fn prepare(
+        &mut self,
+        request: &carrick_el1_abi::ReturnSettlementRequest,
+    ) -> Result<Self::Prepared, Self::Error> {
+        use carrick_core::mm::owed_returns::owed_retired_terminals;
+        use carrick_mmu_core::owner_mmu::Aarch64Mmu;
+        use core::sync::atomic::Ordering;
+        let mut terminals = Vec::new();
+        for owed in request.iter() {
+            owed_retired_terminals::<Aarch64Mmu>(
+                &|pa| self.word(pa).map(|word| word.load(Ordering::Acquire)),
+                self.root,
+                owed.range.start(),
+                owed.range.len(),
+                &mut |terminal| terminals.push(terminal),
+            )?;
+        }
+        Ok(terminals)
+    }
+    fn apply(&mut self, terminals: Self::Prepared) {
+        use carrick_core::mm::owed_returns::clear_retired_terminals;
+        use core::sync::atomic::Ordering;
+        self.failed = !clear_retired_terminals(
+            &|pa, current, new| {
+                self.word(pa).map(|word| {
+                    word.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                })
+            },
+            &terminals,
+        );
+    }
+}
+
+struct ArmExclusion<'a, V: ?Sized, C, R, L> {
+    zone_state: Option<(RetainedAbiRegion<'a>, &'a carrick_el1_abi::ZoneTables)>,
+    venue: &'a V,
+    lock: &'a carrick_hal::return_settlement::SettlementLock,
+    deliver: &'a dyn for<'z> Fn(
+        &'z carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    settle_cow: Option<C>,
+    reclaim_retired: Option<R>,
+    child_root_and_loan: Option<L>,
+}
+impl<V, C, R, L> carrick_hal::return_settlement::ExclusionSettlement
+    for ArmExclusion<'_, V, C, R, L>
+where
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+{
+    type Error = carrick_hal::TrapError;
+    type Returns = Option<carrick_hal::return_settlement::PauseSettlement>;
+
+    fn settle_cow_completions(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError> {
+        if let Some(settle_cow) = self.settle_cow.take() {
+            settle_cow(excluded)?;
+        }
+        Ok(())
+    }
+
+    fn reclaim_retired_holders(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError> {
+        if let Some(reclaim_retired) = self.reclaim_retired.take() {
+            reclaim_retired(excluded)?;
+        }
+        Ok(())
+    }
+
+    fn settle_owed_returns(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        cow: &carrick_hal::return_settlement::CowSettled<'_>,
+    ) -> Result<Option<carrick_hal::return_settlement::PauseSettlement>, carrick_hal::TrapError>
+    {
+        use carrick_core_abi::service::refusal::BrokenReason;
+        use carrick_hal::return_settlement::{
+            ReturnSettlementError, pause_settlement, settle_ring_owned_returns,
+        };
+        let Some((region, zone)) = self.zone_state else {
+            return Ok(None);
+        };
+        let Some(mm) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
+            return Ok(None);
+        };
+        let Some(table_ptr) = region
+            .record_ptr::<ArmAbsentSourceTable>(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+        else {
+            return Ok(None);
+        };
+        let Some(index) = zone.spaces.find(mm.raw()) else {
+            return Ok(None);
+        };
+        let Some((root, loan_pending)) = self
+            .child_root_and_loan
+            .take()
+            .and_then(|lookup| lookup(mm))
+        else {
+            return Ok(None);
+        };
+        let guard = self.lock.lock(excluded);
+        let deliver = self.deliver;
+        let forward = |zone: &carrick_el1_abi::ZoneTables,
+                       _: carrick_sched_core::Waker,
+                       effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| deliver(zone, effects);
+        let release = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &forward,
+            ),
+        };
+        // SAFETY: `table_ptr` belongs to `region` and matches
+        // `RetiredReservationTable` layout (asserted at compile time).
+        let journal = ArmRootJournal {
+            table: unsafe { &*table_ptr },
+            release,
+            index: index.index(),
+            mm,
+        };
+        let mut backend = ArmOwedReturns {
+            venue: self.venue,
+            root: root.address().raw(),
+            failed: false,
+        };
+        let outcome =
+            settle_ring_owned_returns(excluded, cow, &guard, loan_pending, &journal, &mut backend);
+        if backend.failed {
+            return Err(carrick_hal::TrapError::ServiceBroken {
+                reason: BrokenReason::OwedReturnChangedUnderExclusion,
+                detail: format!("ARM native owed return of MM {}", mm.raw()),
+            });
+        }
+        pause_settlement(&outcome).map(Some).ok_or_else(|| {
+            let reason = match &outcome {
+                Err(ReturnSettlementError::Backend(refusal)) => refusal.broken(),
+                _ => BrokenReason::OwedReturnLiveTerminal,
+            };
+            carrick_hal::TrapError::ServiceBroken {
+                reason,
+                detail: format!("ARM native owed return of MM {}: {outcome:?}", mm.raw()),
+            }
+        })
+    }
+}
+
 /// Settle one excluded AArch64 MM's COW completions (`settle_cow`), retired
 /// holders (`reclaim_retired`), and — when `zone_state` provides a live
 /// retained ABI region + zone and `child_root_and_loan` identifies a live
 /// native child — its ring-owned owed returns through
 /// [`carrick_hal::return_settlement::settle_cow_then_returns`] (#1482 P0-3).
-/// Every editor exclusion in this module calls this with `exclusion.proof()`
-/// before proceeding; passing `zone_state = None` still settles COW
-/// completions and retired holders (for VM-free root settlement).
+/// Every editor exclusion in this module routes through
+/// [`carrick_hal::return_settlement::try_settled_exclusion`]; passing
+/// `zone_state = None` still settles COW completions and retired holders (for
+/// VM-free root settlement).
 #[allow(clippy::too_many_arguments)]
 pub fn settle_arm_exclusion<V, C, R, L>(
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
@@ -1022,219 +1226,7 @@ where
     R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
     L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
 {
-    use carrick_core::mm::owed_returns::{
-        OwedTerminalRefusal, RetiredTerminal, clear_retired_terminals, owed_retired_terminals,
-    };
-    use carrick_core_abi::service::refusal::BrokenReason;
-    use carrick_el1_abi::{OwedReturnRetirement, ReturnJournal, ReturnSettlementRequest};
-    use carrick_hal::return_settlement::{
-        CowSettled, ExclusionSettlement, PauseSettlement, ReturnJournalAccess,
-        ReturnSettlementError, pause_settlement, settle_cow_then_returns,
-        settle_ring_owned_returns,
-    };
-    use carrick_mmu_core::owner_mmu::Aarch64Mmu;
-    use core::sync::atomic::{AtomicU64, Ordering};
-
-    struct ArmRootJournal<'a> {
-        table: &'a ArmAbsentSourceTable,
-        release: carrick_sched_core::spaces::notification::SpaceReleaseVenue<
-            'a,
-            carrick_el1_abi::Aarch64ParkedContext,
-        >,
-        index: usize,
-        mm: carrick_el1_abi::ReservationMm,
-    }
-    impl ReturnJournalAccess for ArmRootJournal<'_> {
-        type Error = carrick_core::mm::reservation::Refusal;
-        fn with_journal<Out>(
-            &self,
-            step: impl FnOnce(&mut dyn ReturnJournal) -> Result<Out, Self::Error>,
-        ) -> Result<Out, Self::Error> {
-            let mut journal =
-                carrick_core::mm::reservation::RootReleaseVenue::new(self.table, self.release)?
-                    .lock_returns(self.index, self.mm)?;
-            step(&mut journal)
-        }
-    }
-
-    struct ArmOwedReturns<'a, V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> {
-        venue: &'a V,
-        root: u64,
-        failed: bool,
-    }
-    impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> ArmOwedReturns<'_, V> {
-        fn word(&self, pa: u64) -> Option<&AtomicU64> {
-            let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
-                self.venue,
-                carrick_guest_arch::FrameGpa::new(pa),
-            )
-            .ok()?;
-            // SAFETY: physical custody resolved an aligned word of a retained
-            // table page; descriptor words are accessed atomically.
-            Some(unsafe { &*pointer })
-        }
-    }
-    impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> OwedReturnRetirement
-        for ArmOwedReturns<'_, V>
-    {
-        type Prepared = Vec<RetiredTerminal>;
-        type Error = OwedTerminalRefusal;
-        fn prepare(
-            &mut self,
-            request: &ReturnSettlementRequest,
-        ) -> Result<Self::Prepared, Self::Error> {
-            let mut terminals = Vec::new();
-            for owed in request.iter() {
-                owed_retired_terminals::<Aarch64Mmu>(
-                    &|pa| self.word(pa).map(|word| word.load(Ordering::Acquire)),
-                    self.root,
-                    owed.range.start(),
-                    owed.range.len(),
-                    &mut |terminal| terminals.push(terminal),
-                )?;
-            }
-            Ok(terminals)
-        }
-        fn apply(&mut self, terminals: Self::Prepared) {
-            self.failed = !clear_retired_terminals(
-                &|pa, current, new| {
-                    self.word(pa).map(|word| {
-                        word.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                    })
-                },
-                &terminals,
-            );
-        }
-    }
-
-    struct ArmExclusion<'a, V: ?Sized, C, R, L> {
-        zone_state: Option<(RetainedAbiRegion<'a>, &'a carrick_el1_abi::ZoneTables)>,
-        venue: &'a V,
-        lock: &'a carrick_hal::return_settlement::SettlementLock,
-        deliver: &'a dyn for<'z> Fn(
-            &'z carrick_el1_abi::ZoneTables,
-            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-                'z,
-                carrick_el1_abi::Aarch64ParkedContext,
-            >,
-        ),
-        settle_cow: Option<C>,
-        reclaim_retired: Option<R>,
-        child_root_and_loan: Option<L>,
-    }
-    impl<V, C, R, L> ExclusionSettlement for ArmExclusion<'_, V, C, R, L>
-    where
-        V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
-        C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-        R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-        L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
-    {
-        type Error = carrick_hal::TrapError;
-        type Returns = Option<PauseSettlement>;
-
-        fn settle_cow_completions(
-            &mut self,
-            excluded: &carrick_sched_core::ExcludedEditor<'_>,
-        ) -> Result<(), carrick_hal::TrapError> {
-            if let Some(settle_cow) = self.settle_cow.take() {
-                settle_cow(excluded)?;
-            }
-            Ok(())
-        }
-
-        fn reclaim_retired_holders(
-            &mut self,
-            excluded: &carrick_sched_core::ExcludedEditor<'_>,
-        ) -> Result<(), carrick_hal::TrapError> {
-            if let Some(reclaim_retired) = self.reclaim_retired.take() {
-                reclaim_retired(excluded)?;
-            }
-            Ok(())
-        }
-
-        fn settle_owed_returns(
-            &mut self,
-            excluded: &carrick_sched_core::ExcludedEditor<'_>,
-            cow: &CowSettled<'_>,
-        ) -> Result<Option<PauseSettlement>, carrick_hal::TrapError> {
-            let Some((region, zone)) = self.zone_state else {
-                return Ok(None);
-            };
-            let Some(mm) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
-                return Ok(None);
-            };
-            let Some(table_ptr) = region.record_ptr::<ArmAbsentSourceTable>(
-                carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
-            ) else {
-                return Ok(None);
-            };
-            let Some(index) = zone.spaces.find(mm.raw()) else {
-                return Ok(None);
-            };
-            let Some((root, loan_pending)) = self
-                .child_root_and_loan
-                .take()
-                .and_then(|lookup| lookup(mm))
-            else {
-                return Ok(None);
-            };
-            let guard = self.lock.lock(excluded);
-            let deliver = self.deliver;
-            let forward = |zone: &carrick_el1_abi::ZoneTables,
-                           _: carrick_sched_core::Waker,
-                           effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
-                '_,
-                carrick_el1_abi::Aarch64ParkedContext,
-            >| deliver(zone, effects);
-            let release = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
-                zone,
-                waker: carrick_sched_core::Waker::Host,
-                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
-                    &forward,
-                ),
-            };
-            // SAFETY: `table_ptr` belongs to `region` and matches
-            // `RetiredReservationTable` layout (asserted at compile time).
-            let journal = ArmRootJournal {
-                table: unsafe { &*table_ptr },
-                release,
-                index: index.index(),
-                mm,
-            };
-            let mut backend = ArmOwedReturns {
-                venue: self.venue,
-                root: root.address().raw(),
-                failed: false,
-            };
-            let outcome = settle_ring_owned_returns(
-                excluded,
-                cow,
-                &guard,
-                loan_pending,
-                &journal,
-                &mut backend,
-            );
-            if backend.failed {
-                return Err(carrick_hal::TrapError::ServiceBroken {
-                    reason: BrokenReason::OwedReturnChangedUnderExclusion,
-                    detail: format!("ARM native owed return of MM {}", mm.raw()),
-                });
-            }
-            pause_settlement(&outcome).map(Some).ok_or_else(|| {
-                let reason = match &outcome {
-                    Err(ReturnSettlementError::Backend(refusal)) => refusal.broken(),
-                    _ => BrokenReason::OwedReturnLiveTerminal,
-                };
-                carrick_hal::TrapError::ServiceBroken {
-                    reason,
-                    detail: format!("ARM native owed return of MM {}: {outcome:?}", mm.raw()),
-                }
-            })
-        }
-    }
-
-    settle_cow_then_returns(
+    carrick_hal::return_settlement::settle_cow_then_returns(
         &mut ArmExclusion {
             zone_state,
             venue,
@@ -1251,8 +1243,9 @@ where
 /// Contend for exclusive editor access on `handle`'s MM space in `zone` using
 /// the shared `ContentionSource` ("not now" returns `ArmExcludedOutcome::Wait`,
 /// never an errno or fatal), settle COW completions, retired holders, and owed
-/// returns through [`settle_arm_exclusion`], run `f` under `&ExcludedEditor`,
-/// and release the exclusion (delivering any woken space waiters).
+/// returns atomically via [`carrick_hal::return_settlement::try_settled_exclusion`],
+/// run `f` under `&ExcludedEditor`, and release the exclusion (delivering any
+/// woken space waiters).
 ///
 /// The single ARM editor-exclusion owner shared by HVF and soft A64 (#4145 P0-3, P0-8).
 #[allow(clippy::too_many_arguments)]
@@ -1281,6 +1274,7 @@ pub fn with_arm_mm_excluded_contending<R>(
     f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
 ) -> Result<ArmExcludedOutcome<R>, carrick_hal::TrapError> {
     use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
+    use carrick_hal::return_settlement::{SettledExclusionError, try_settled_exclusion};
     use carrick_sched_core::refusal::{
         Attempt, ContentionSource, InvariantKind, Refusal, ReleaseCause, Settled,
     };
@@ -1306,41 +1300,43 @@ pub fn with_arm_mm_excluded_contending<R>(
         waker: carrick_sched_core::Waker::Host,
         deliver: SpaceWakeDelivery::Captured(&forward),
     });
-    let exclusion =
-        match source.contend(
-            || match access.try_exclude_editor(index, handle.mm().raw()) {
-                Ok(exclusion) => Ok(exclusion),
-                Err(ExclusionRefusal::Busy) => Err(Attempt::Contended(ReleaseCause::Space(
-                    SpaceWaitCause::Editor,
-                ))),
-                Err(ExclusionRefusal::Stale) => {
-                    Err(Attempt::<()>::Settled(Settled::Invariant(InvariantKind {
-                        domain: "arm_native_service_exclusion",
-                        code: 1,
-                    })))
-                }
-            },
-        ) {
-            Ok(exclusion) => exclusion,
-            Err(Refusal::Contended(ticket)) => {
-                // SAFETY: `zone` belongs to the retained carrier region that
-                // authenticated `handle`.
-                let authority = unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
-                let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
-                return Ok(ArmExcludedOutcome::Wait(wait));
-            }
-            Err(Refusal::Invariant(_)) | Err(Refusal::Guest(())) => return Err(stale()),
-        };
-    let _ = settle_arm_exclusion(
-        exclusion.proof(),
-        Some((region, zone)),
+    let mut settlement = ArmExclusion {
+        zone_state: Some((region, zone)),
         venue,
         lock,
         deliver,
-        settle_cow,
-        reclaim_retired,
-        child_root_and_loan,
-    )?;
+        settle_cow: Some(settle_cow),
+        reclaim_retired: Some(reclaim_retired),
+        child_root_and_loan: Some(child_root_and_loan),
+    };
+    let exclusion = match source.contend(|| {
+        match try_settled_exclusion(access, index, handle.mm().raw(), &mut settlement) {
+            Ok((exclusion, _)) => Ok(exclusion),
+            Err(SettledExclusionError::Refused(ExclusionRefusal::Busy)) => Err(Attempt::Contended(
+                ReleaseCause::Space(SpaceWaitCause::Editor),
+            )),
+            Err(SettledExclusionError::Refused(ExclusionRefusal::Stale)) => {
+                Err(Attempt::Settled(Settled::Invariant(InvariantKind {
+                    domain: "arm_native_service_exclusion",
+                    code: 1,
+                })))
+            }
+            Err(SettledExclusionError::Settlement(error)) => {
+                Err(Attempt::Settled(Settled::Guest(error)))
+            }
+        }
+    }) {
+        Ok(exclusion) => exclusion,
+        Err(Refusal::Contended(ticket)) => {
+            // SAFETY: `zone` belongs to the retained carrier region that
+            // authenticated `handle`.
+            let authority = unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
+            let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
+            return Ok(ArmExcludedOutcome::Wait(wait));
+        }
+        Err(Refusal::Guest(error)) => return Err(error),
+        Err(Refusal::Invariant(_)) => return Err(stale()),
+    };
     let result = f(exclusion.proof())?;
     drop(exclusion);
     Ok(ArmExcludedOutcome::Served(result))
@@ -1464,28 +1460,35 @@ where
             deliver: SpaceWakeDelivery::Captured(&forward),
         });
         settle_in_bounded_pauses::<carrick_hal::TrapError>(|| {
-            match access.try_exclude_editor(index, target.raw()) {
-                Ok(exclusion) => {
-                    let settled = settle_arm_exclusion(
-                        exclusion.proof(),
-                        Some((region, zone)),
-                        venue,
-                        lock,
-                        deliver,
-                        &settle_cow,
-                        &reclaim_retired,
-                        &child_root_and_loan,
-                    )?;
+            let mut settlement = ArmExclusion {
+                zone_state: Some((region, zone)),
+                venue,
+                lock,
+                deliver,
+                settle_cow: Some(&settle_cow),
+                reclaim_retired: Some(&reclaim_retired),
+                child_root_and_loan: Some(&child_root_and_loan),
+            };
+            match carrick_hal::return_settlement::try_settled_exclusion(
+                access,
+                index,
+                target.raw(),
+                &mut settlement,
+            ) {
+                Ok((exclusion, settled)) => {
                     drop(exclusion);
                     Ok(settled.unwrap_or(PauseSettlement::answer(
                         SettlementDoorbellReply::Reservations,
                     )))
                 }
-                Err(ExclusionRefusal::Busy) => {
-                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Editor))
-                }
-                Err(ExclusionRefusal::Stale) => {
-                    Ok(PauseSettlement::answer(SettlementDoorbellReply::Stale))
+                Err(carrick_hal::return_settlement::SettledExclusionError::Refused(
+                    ExclusionRefusal::Busy,
+                )) => Ok(PauseSettlement::answer(SettlementDoorbellReply::Editor)),
+                Err(carrick_hal::return_settlement::SettledExclusionError::Refused(
+                    ExclusionRefusal::Stale,
+                )) => Ok(PauseSettlement::answer(SettlementDoorbellReply::Stale)),
+                Err(carrick_hal::return_settlement::SettledExclusionError::Settlement(error)) => {
+                    Err(error)
                 }
             }
         })
@@ -3141,10 +3144,34 @@ pub fn serve_exec_settle(
     }
 }
 
+/// Attempt physical release of one release-permitted exec predecessor,
+/// re-parking the linear token through `defer` on either `NotNow` or `Refused`
+/// so subsequent drains retry until released once (#4170 Round-4 P0-3).
+/// Returns `true` if released, `false` if deferred.
+pub fn settle_or_defer_arm_exec_predecessor<T>(
+    permitted: carrick_hal::fork_stock::PermittedExecPredecessor<T>,
+    attempt: impl FnOnce(
+        carrick_hal::fork_stock::PermittedExecPredecessor<T>,
+    ) -> ExecPredecessorRelease<T>,
+    defer: impl FnOnce(carrick_hal::fork_stock::PermittedExecPredecessor<T>),
+) -> bool {
+    match attempt(permitted) {
+        ExecPredecessorRelease::Released => true,
+        ExecPredecessorRelease::NotNow(token, _) => {
+            defer(token);
+            false
+        }
+        ExecPredecessorRelease::Refused(token) => {
+            defer(token);
+            false
+        }
+    }
+}
+
 /// Drain every release-permitted exec predecessor token from `permitted`,
-/// re-parking any token whose physical release still answers `NotNow` through
-/// `defer` so subsequent drains retry until released once (#4170 P0-2 / P0-3).
-/// Returns `(released, deferred)`.
+/// re-parking any token whose physical release still answers `NotNow` or
+/// `Refused` through `defer` so subsequent drains retry until released once
+/// (#4170 P0-2 / P0-3). Returns `(released, deferred)`.
 pub fn drain_arm_exec_predecessors<T>(
     permitted: Vec<carrick_hal::fork_stock::PermittedExecPredecessor<T>>,
     mut attempt: impl FnMut(
@@ -3155,12 +3182,10 @@ pub fn drain_arm_exec_predecessors<T>(
     let mut released = 0usize;
     let mut deferred = 0usize;
     for token in permitted {
-        match attempt(token) {
-            ExecPredecessorRelease::Released => released += 1,
-            ExecPredecessorRelease::NotNow(token, _) | ExecPredecessorRelease::Refused(token) => {
-                defer(token);
-                deferred += 1;
-            }
+        if settle_or_defer_arm_exec_predecessor(token, &mut attempt, &mut defer) {
+            released += 1;
+        } else {
+            deferred += 1;
         }
     }
     (released, deferred)

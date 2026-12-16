@@ -219,22 +219,21 @@ fn service_terminal_operation(
             }
         },
         |region, zone, committed| {
-            use carrick_aarch64::fork_crossing::ExecPredecessorRelease;
             let adopted = custody
                 .native_exec_predecessors
                 .lock()
                 .permit_for_retiring_child(committed);
             if let Some(permitted) = adopted {
-                match settle_native_exec_predecessor(custody, region, zone, permitted) {
-                    ExecPredecessorRelease::Released => {}
-                    ExecPredecessorRelease::NotNow(permitted, _)
-                    | ExecPredecessorRelease::Refused(permitted) => {
+                carrick_aarch64::fork_crossing::settle_or_defer_arm_exec_predecessor(
+                    permitted,
+                    |permitted| settle_native_exec_predecessor(custody, region, zone, permitted),
+                    |permitted| {
                         custody
                             .native_exec_predecessors
                             .lock()
                             .defer_permitted(permitted);
-                    }
-                }
+                    },
+                );
             }
         },
         |committed| {
@@ -4208,5 +4207,548 @@ mod birth_source_tests {
             !returns.release_return_settlement(claim),
             "fatal service error must release the owed-return claim"
         );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn run_op5_post_commit_exec_predecessor_deferral_witness(trigger_refused: bool) {
+        use carrick_core_abi::service::{ServiceBirth, ServiceIdentity, ServiceOrigin};
+        use carrick_el1_abi::{
+            AARCH64_STAGE1_TABLE_POOL_BASE, EntryMmKey, EntryThreadGeneration, ForkLifecycleLoan,
+            ForkStockExchange, ForkStockSettlement, GRANT_OP_CHILD_RECLAIM, GRANT_OP_CHILD_RETIRE,
+            METADATA_GRANT_SUCCESS, NativeChildRetire, PortalForkCompletion, ReservationGeneration,
+            ReservationMm, SnapshotGeneration,
+        };
+        use carrick_guest_arch::{
+            ContextGeneration, CpuId, FrameGpa, KernelVa, MmGeneration, RootGpa, SlotId,
+        };
+        use carrick_hal::fork_stock::{
+            ExecCommit, GrantExecution, NativeForkBacking, NativeForkStockResources,
+            NativeForkTableReservation,
+        };
+        use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
+        use carrick_sched_core::{RecordId, RecordRef};
+        use core::num::{NonZeroI32, NonZeroU64};
+
+        struct RestoreRegion(usize);
+        impl Drop for RestoreRegion {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        struct MockGrantIo {
+            args: [u64; 5],
+            ttbr0: u64,
+            replies: Vec<[u64; 4]>,
+        }
+        impl MetadataGrantVcpuIo for MockGrantIo {
+            fn read_arg(&mut self, index: u8, _: &str) -> Result<u64, TrapError> {
+                Ok(self.args[usize::from(index)])
+            }
+            fn read_ttbr0(&mut self, _: &str) -> Result<u64, TrapError> {
+                Ok(self.ttbr0)
+            }
+            fn write_reply(&mut self, result: [u64; 4]) -> Result<(), TrapError> {
+                self.replies.push(result);
+                Ok(())
+            }
+        }
+        #[derive(Debug)]
+        struct NoopNativeWaitWake;
+        impl NativeWaitChannelWake for NoopNativeWaitWake {
+            fn complete_mm_wake(
+                &self,
+                _: &carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>,
+                effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                    '_,
+                    carrick_el1_abi::Aarch64ParkedContext,
+                >,
+            ) {
+                let _ = effects.defer_handbacks();
+            }
+            fn complete_physical_release(&self, _: carrick_el1_abi::El1MmHandle) -> bool {
+                true
+            }
+            fn wake(
+                &self,
+                _: carrick_el1_abi::EntryMmKey,
+                _: core::num::NonZeroU64,
+            ) -> Option<u32> {
+                None
+            }
+        }
+        #[derive(Debug)]
+        struct Tables;
+        impl NativeForkTableReservation for Tables {
+            fn arenas(&self) -> &[RootGpa] {
+                &[]
+            }
+        }
+        struct RecordingInventory(parking_lot::Mutex<Vec<u64>>);
+        impl carrick_hal::PhysicalFrameInventory for RecordingInventory {
+            fn bind(
+                &self,
+                _: carrick_hal::GuestFrameOwner,
+            ) -> Arc<dyn carrick_hal::FrameCowAuthority> {
+                unreachable!()
+            }
+            fn allocate_backing_ids(
+                &self,
+            ) -> Result<
+                (carrick_hal::FrameId, carrick_hal::MappingId),
+                Box<dyn std::error::Error + Send + Sync>,
+            > {
+                unreachable!()
+            }
+            fn retire_mm(&self, mm: MmGeneration) -> Result<usize, carrick_hal::MmRetireBroken> {
+                self.0.lock().push(mm.raw().get());
+                Ok(0)
+            }
+            fn frame_is_mapped(&self, _: carrick_hal::FrameId) -> bool {
+                false
+            }
+        }
+        #[derive(Debug)]
+        struct Executable;
+        impl carrick_hal::fork_stock::ExecutableIdentity for Executable {
+            fn display_path(&self) -> String {
+                "/op5-exec-predecessor-witness".into()
+            }
+        }
+
+        let _serialize = crate::trap::foreign_mm_tests::global_state_test_lock();
+        let previous_region = carrick_el1_abi::get_el1_region_host_ptr();
+        // Declare backing storage before `custody` so `custody` drops first.
+        let mut physical = carrick_test_support::TestEl1Region::zeroed();
+        let mut region = carrick_test_support::TestEl1Region::zeroed();
+        let ptr = region.as_mut_ptr();
+        carrick_el1_abi::record_el1_region_host_ptr(ptr as usize);
+        let _restore = RestoreRegion(previous_region);
+
+        let custody = Arc::new(crate::trap::CarrierVmCustody::new());
+        *custody.native_wait_channel_wake.lock() = Some(Arc::new(NoopNativeWaitWake));
+        let generation = custody.begin_create().unwrap();
+        custody.commit_create(generation).unwrap();
+
+        let stock_base = AARCH64_STAGE1_TABLE_POOL_BASE;
+        custody
+            .publish_stage2_record_using(
+                crate::trap::CarrierStage2RecordSpec {
+                    vm_generation: generation,
+                    ipa: stock_base,
+                    len: 0x10000,
+                    host_addr: physical.as_mut_ptr() as usize,
+                    mapped: true,
+                    backend_map_installed: true,
+                    release_ipa: false,
+                    perms: 3,
+                    logical_owner: Some(crate::trap::CarrierLogicalOwner {
+                        id: 1,
+                        generation: 1,
+                    }),
+                },
+                |_| carrick_aarch64::stage2::Stage2Status::SUCCESS,
+            )
+            .unwrap();
+
+        let cpu = CpuId::new(3);
+        let slot = SlotId::new(3);
+        let pred_mm = ReservationMm::new(5).unwrap();
+        let succ_mm = ReservationMm::new(6).unwrap();
+        let succ_inc = NonZeroU64::new(78).unwrap();
+        let succ_root = RootGpa::page_aligned(FrameGpa::new(0x90000)).unwrap();
+        let idle_ttbr = 0x80000u64;
+
+        let inventory = Arc::new(RecordingInventory(parking_lot::Mutex::new(Vec::new())));
+        let (pred_root, succ_asid) = {
+            let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
+            let mut stock = custody.fork_stock.lock();
+            let _ = stock.replace_backing_for_test(Some(NativeForkBacking::new(
+                NativeForkStockResources {
+                    tables: Arc::new(Tables),
+                    inventory: Arc::clone(&inventory)
+                        as Arc<dyn carrick_hal::PhysicalFrameInventory>,
+                },
+                Vec::new(),
+            )));
+            stock
+                .owner
+                .set_carrier(custody.transfer_carrier)
+                .expect("carrier matches");
+            stock
+                .owner
+                .install(
+                    (0..4)
+                        .map(|i| {
+                            RootGpa::page_aligned(FrameGpa::new(stock_base + i * 4096)).unwrap()
+                        })
+                        .collect(),
+                    carrick_hal::fork_stock::TableReserve::EMPTY,
+                    vec![ForkLifecycleLoan::ARM_DEFAULT],
+                )
+                .unwrap();
+            stock
+                .owner
+                .provide_arm_control_capacity(0x5000_0000)
+                .unwrap();
+            let parent = crate::fork_stock::tests::test_execution(40, cpu.raw(), 4);
+            let mut req = crate::fork_stock::tests::test_request(parent, pred_mm.raw(), 1, 1);
+            req.operation.carrier = custody.transfer_carrier;
+            let mut exchange = ForkStockExchange::new(req).unwrap();
+            let loan = stock
+                .owner
+                .loan(&mut ledger, parent, &mut exchange, |_| true)
+                .unwrap();
+            let done = PortalForkCompletion {
+                request: loan.request,
+                // SAFETY: exact admitted predecessor child identity in this fixture.
+                child: unsafe {
+                    carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                        custody.transfer_carrier,
+                        loan.request.child_mm,
+                        NonZeroU64::MIN,
+                    )
+                },
+                parent_generation: ReservationGeneration::INITIAL,
+                child_tables_used: 4096,
+                parent_tables_used: 0,
+            };
+            let mut reserve =
+                ForkStockSettlement::reserve(loan, done, KernelVa::new(0x1000), 0).unwrap();
+            let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
+            stock
+                .owner
+                .reserve_custody(
+                    parent,
+                    &mut reserve,
+                    |_| true,
+                    |_| true,
+                    |_, _, _| Ok(crate::trap::empty_native_child_physical()),
+                    &mut sink,
+                )
+                .unwrap();
+            let mut commit = ForkStockSettlement::commit_reserved(loan, done).unwrap();
+            let mut sink = carrick_hal::fork_stock::DropReleases::new(stock.owner.carrier());
+            stock
+                .owner
+                .settle(
+                    &mut ledger,
+                    parent,
+                    &mut commit,
+                    |_| true,
+                    |_| true,
+                    |_| true,
+                    &mut sink,
+                )
+                .unwrap();
+            let pred_root = stock.owner.child_root(pred_mm).unwrap();
+            let succ_asid = stock.owner.tags().allocate().unwrap();
+            (pred_root, succ_asid)
+        };
+
+        // Adopt a real native exec replacing `pred_mm` (5) with `succ_mm` (6).
+        let executable: Arc<dyn carrick_hal::fork_stock::ExecutableIdentity> = Arc::new(Executable);
+        let prepared = crate::trap::PreparedNativeExecSuccessor::installed_cancel_fixture(
+            &custody, executable,
+        )
+        .unwrap();
+        let identity = ServiceIdentity {
+            birth: ServiceBirth {
+                origin: ServiceOrigin::Descendant,
+                process: TaskKey {
+                    id: TaskId::from_registry_allocation(NonZeroI32::new(41).unwrap()),
+                    serial: TaskSerial::from_registry_allocation(NonZeroU64::MIN),
+                },
+                thread: EntryThreadGeneration::from_raw(101),
+                record: RecordRef {
+                    id: RecordId::from_raw(1).unwrap(),
+                    incarnation: 1,
+                },
+                // SAFETY: predecessor handle matches the admitted fork child above.
+                mm: unsafe {
+                    carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                        custody.transfer_carrier,
+                        pred_mm,
+                        NonZeroU64::MIN,
+                    )
+                },
+            },
+            execution: SnapshotGeneration::from_raw(11),
+            sequence: NonZeroU64::MIN,
+        };
+        let receipt = custody
+            .claim_native_exec(identity, succ_mm, succ_inc)
+            .unwrap();
+        custody
+            .seal_native_exec_preparation(receipt, prepared)
+            .unwrap();
+        let adopted_exec = custody
+            .native_exec_preparations
+            .lock()
+            .adopt(receipt, pred_mm)
+            .unwrap();
+        drop(adopted_exec.data);
+        let pred_exec = GrantExecution::new(
+            cpu,
+            carrick_el1_abi::ExecutionBinding {
+                task: carrick_el1_abi::EntryTaskKey::from_raw(41),
+                generation: SnapshotGeneration::from_raw(11),
+                mm: EntryMmKey::from_raw(pred_mm.raw()),
+                thread_generation: EntryThreadGeneration::from_raw(101),
+            },
+            carrick_guest_arch::AddressContext {
+                root: pred_root,
+                mm: MmGeneration::new(NonZeroU64::new(pred_mm.raw()).unwrap()),
+                generation: ContextGeneration::new(NonZeroU64::MIN),
+            },
+        );
+        // SAFETY: successor handle matches the claimed exec incarnation above.
+        let succ_handle = unsafe {
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                custody.transfer_carrier,
+                succ_mm,
+                succ_inc,
+            )
+        };
+        let pred_receipt = match custody
+            .fork_stock
+            .lock()
+            .owner
+            .replace_execution_for_exec_with_tag(
+                pred_exec,
+                succ_handle,
+                succ_root,
+                succ_asid,
+                crate::trap::empty_native_child_physical(),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .unwrap()
+        {
+            ExecCommit::Replaced(receipt) => Some(receipt),
+            ExecCommit::Borrowed(_) => None,
+        }
+        .expect("expected Replaced exec commit");
+        custody
+            .native_exec_predecessors
+            .lock()
+            .adopt(adopted_exec.custody, pred_receipt)
+            .unwrap();
+
+        // Prepare zone + CPU 3 in `PendingRetirement` for `succ_mm` (6).
+        // SAFETY: aligned zero-valid ZoneTables in owned TestEl1Region storage.
+        let zone = unsafe {
+            &*ptr
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        zone.spaces.set_idle_ttbr(idle_ttbr);
+        let succ_ttbr = (u64::from(succ_asid.asid().raw()) << 48) | succ_root.address().raw();
+        let succ_space = zone
+            .spaces
+            .publish_closed(succ_mm.raw(), succ_ttbr, succ_ttbr)
+            .unwrap();
+        zone.spaces.open(succ_space);
+        zone.space_entry(NonZeroU64::new(succ_mm.raw()).unwrap())
+            .unwrap()
+            .admit_notifications(succ_inc, &carrick_sched_core::BoundedSpin(0), &|effects| {
+                let _ = effects.defer_handbacks();
+            })
+            .unwrap();
+        let pred_space = if trigger_refused {
+            None
+        } else {
+            // Keep `pred_mm` published so `settle_arm_exec_predecessor` answers `NotNow`.
+            let space = zone
+                .spaces
+                .publish_closed(
+                    pred_mm.raw(),
+                    pred_root.address().raw(),
+                    pred_root.address().raw(),
+                )
+                .unwrap();
+            zone.spaces.open(space);
+            Some(space)
+        };
+        zone.drive(slot, succ_mm.raw(), &carrick_sched_core::OwedPasses::new());
+        zone.publish_slot(
+            slot,
+            succ_mm.raw(),
+            Some(3),
+            1,
+            &carrick_sched_core::OwedPasses::new(),
+        );
+        zone.enter_guest(slot);
+        zone.install_space(slot, succ_mm.raw()).unwrap();
+        // SAFETY: fixed initialized CurrentTask belongs to the fixture.
+        let task = unsafe {
+            &*ptr
+                .add(
+                    carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                        + 3 * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+                )
+                .cast::<carrick_el1_abi::CurrentTask>()
+        };
+        task.set(
+            carrick_el1_abi::El1TaskId::from_linux_tid(41),
+            SnapshotGeneration::from_raw(11),
+            1,
+        );
+        task.mm.key.store(succ_mm.raw(), Ordering::Release);
+        task.mm.thread_generation.store(101, Ordering::Release);
+        task.publish_root_generation(ContextGeneration::new(succ_inc));
+        let succ_binding = carrick_core::entry::binding(&task.execution, &task.mm);
+        let succ_context = carrick_guest_arch::AddressContext {
+            root: succ_root,
+            mm: MmGeneration::new(NonZeroU64::new(succ_mm.raw()).unwrap()),
+            generation: ContextGeneration::new(succ_inc),
+        };
+        let succ_identity = carrick_sched_core::ThreadIdentity {
+            tid: succ_binding.task.raw(),
+            generation: succ_binding.generation.raw(),
+            mm: succ_binding.mm.raw(),
+            serial: succ_binding.thread_generation.raw(),
+            ..Default::default()
+        };
+        zone.publish_terminal(slot, succ_identity);
+        let retire_va = KernelVa::new(carrick_el1_abi::stack_slot_usable_base(3));
+        let retire_offset = (retire_va.raw() - carrick_el1_abi::EL1_REGION_BASE) as usize;
+        // SAFETY: aligned complete stack record on stopped CPU 3.
+        unsafe {
+            ptr.add(retire_offset)
+                .cast::<NativeChildRetire>()
+                .write(NativeChildRetire::new(succ_binding, succ_context).unwrap());
+        }
+
+        // For the `Refused` case, withdraw `stock.backing` so
+        // `settle_native_exec_predecessor_locked` returns `ExecPredecessorRelease::Refused`
+        // while `pred_mm` is already unpublished and absent from all slots.
+        let saved_backing = if trigger_refused {
+            custody.fork_stock.lock().replace_backing_for_test(None)
+        } else {
+            None
+        };
+
+        // Step 1: drive production HVC #6 op 5 (`GRANT_OP_CHILD_RETIRE`).
+        let mut op5_io = MockGrantIo {
+            args: [
+                GRANT_OP_CHILD_RETIRE,
+                retire_va.raw(),
+                u64::from(cpu.raw()),
+                0,
+                0,
+            ],
+            ttbr0: succ_ttbr,
+            replies: Vec::new(),
+        };
+        handle_metadata_grant_trap_with_io(&mut op5_io, cpu, &custody, Some(generation)).unwrap();
+        assert_eq!(
+            op5_io.replies,
+            vec![[METADATA_GRANT_SUCCESS, 0, 0, 0]],
+            "op 5 must succeed after post-commit predecessor deferral"
+        );
+        assert!(
+            custody.fork_stock.lock().owner.is_quarantined(succ_mm),
+            "op 5 must have committed child retirement"
+        );
+        assert!(
+            inventory.0.lock().is_empty(),
+            "deferred predecessor must not have been physically retired yet"
+        );
+        assert_eq!(
+            custody.native_exec_predecessors.lock().adopted_len(),
+            0,
+            "committed retirement must promote the adopted predecessor"
+        );
+        assert_eq!(
+            custody
+                .native_exec_predecessors
+                .lock()
+                .release_permitted_len(),
+            1,
+            "deferred predecessor token must be re-parked in ExecPredecessorCustody"
+        );
+
+        // Step 2: clear the deferral condition while keeping `succ_mm` published
+        // (so op 6 reclaims 0 quarantined children and can only release `pred_mm`).
+        if let Some(backing) = saved_backing {
+            let _ = custody
+                .fork_stock
+                .lock()
+                .replace_backing_for_test(Some(backing));
+        }
+        if let Some(space) = pred_space {
+            zone.spaces.free(space);
+        }
+
+        // Step 3: drive production HVC #6 op 6 (`GRANT_OP_CHILD_RECLAIM`) from
+        // the now-`Retired` slot under `idle_ttbr`.
+        let mut op6_io = MockGrantIo {
+            args: [
+                GRANT_OP_CHILD_RECLAIM,
+                succ_mm.raw(),
+                0,
+                u64::from(cpu.raw()),
+                0,
+            ],
+            ttbr0: idle_ttbr,
+            replies: Vec::new(),
+        };
+        handle_metadata_grant_trap_with_io(&mut op6_io, cpu, &custody, Some(generation)).unwrap();
+        assert_eq!(
+            op6_io.replies,
+            vec![[METADATA_GRANT_SUCCESS, 1, 0, 0]],
+            "op 6 reclaim must drain and release the requeued exec predecessor"
+        );
+        assert_eq!(
+            inventory.0.lock().as_slice(),
+            &[pred_mm.raw()],
+            "requeued predecessor MM must be retired through PhysicalFrameInventory"
+        );
+        assert_eq!(
+            custody
+                .native_exec_predecessors
+                .lock()
+                .release_permitted_len(),
+            0,
+            "drained predecessor token must be consumed once"
+        );
+
+        // Step 4: a second op 6 reclaim releases nothing (never released twice).
+        let mut op6_again = MockGrantIo {
+            args: [
+                GRANT_OP_CHILD_RECLAIM,
+                succ_mm.raw(),
+                0,
+                u64::from(cpu.raw()),
+                0,
+            ],
+            ttbr0: idle_ttbr,
+            replies: Vec::new(),
+        };
+        handle_metadata_grant_trap_with_io(&mut op6_again, cpu, &custody, Some(generation))
+            .unwrap();
+        assert_eq!(op6_again.replies, vec![[METADATA_GRANT_SUCCESS, 0, 0, 0]]);
+        assert_eq!(inventory.0.lock().as_slice(), &[pred_mm.raw()]);
+    }
+
+    /// Round-4 P0-3 HVF production-entry witness (`Refused` arm): drives real
+    /// HVC #6 op 5 (`GRANT_OP_CHILD_RETIRE`) through `handle_metadata_grant_trap_with_io`
+    /// when `settle_native_exec_predecessor` returns `ExecPredecessorRelease::Refused`,
+    /// verifies `[METADATA_GRANT_SUCCESS, 0, 0, 0]` and re-parked custody, then
+    /// drives op 6 (`GRANT_OP_CHILD_RECLAIM`) to prove eventual single release.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn op5_child_retire_requeues_refused_exec_predecessor_and_drains_on_reclaim() {
+        run_op5_post_commit_exec_predecessor_deferral_witness(true);
+    }
+
+    /// Round-4 P0-3 HVF production-entry witness (`NotNow` arm): drives real
+    /// HVC #6 op 5 (`GRANT_OP_CHILD_RETIRE`) through `handle_metadata_grant_trap_with_io`
+    /// when `pred_mm` is still published in `zone.spaces` (`ExecPredecessorRelease::NotNow`),
+    /// verifies `[METADATA_GRANT_SUCCESS, 0, 0, 0]` and re-parked custody, then
+    /// unpublishes `pred_mm` and drives op 6 (`GRANT_OP_CHILD_RECLAIM`).
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn op5_child_retire_requeues_not_now_exec_predecessor_and_drains_on_reclaim() {
+        run_op5_post_commit_exec_predecessor_deferral_witness(false);
     }
 }
