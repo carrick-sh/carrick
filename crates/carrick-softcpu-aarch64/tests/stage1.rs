@@ -1034,3 +1034,43 @@ fn el0_unaligned_vector_scalar_and_pair_on_normal_ram() {
     assert_eq!(r.memory.get(pa + 104), 0);
     assert_eq!(r.cpu.pc, ProgramCounter(CODE + 24));
 }
+
+#[test]
+fn store_exclusive_fails_when_stage1_remaps_va_to_different_pa() {
+    // Negative witness (#4164): ExclusiveMonitor must tag the reservation with
+    // physical address `pa`, not guest VA alone. When stage-1 remaps `KDATA`
+    // from `KDATA_PA` (under `ROOT_A`) to `KDATA_PA + 0x10_0000` (under
+    // `ROOT_B`) holding the *identical* 64-bit value, `STLXR` must still fail
+    // (status = 1) and leave both physical pages untouched.
+    let mut r = Rig::el1();
+    let sentinel = 0x8000_cafe_1234_5678u64;
+    let pa_a = KDATA_PA;
+    let pa_b = KDATA_PA + 0x10_0000;
+    r.memory.put(pa_a, sentinel);
+    r.memory.put(pa_b, sentinel);
+    r.set(0, KDATA);
+    assert_eq!(r.run(0xc85f_fc01), Outcome::Continue); // ldaxr x1, [x0]
+    assert_eq!(r.get(1), sentinel);
+    assert!(r.monitor.is_open());
+
+    // Switch stage-1 translation root so `KDATA` now maps to `pa_b` (same value!).
+    r.cpu.named.ttbr0 = SystemValue(ROOT_B);
+    r.set(1, 0x9000_dead_beef_9999);
+    assert_eq!(r.run(0xc802_fc01), Outcome::Continue); // stlxr w2, x1, [x0]
+    assert_eq!(
+        r.get(2),
+        1,
+        "stlxr must fail when stage-1 VA remaps to a different PA"
+    );
+    assert!(!r.monitor.is_open());
+    assert_eq!(
+        r.memory.get(pa_a),
+        sentinel,
+        "original PA must stay untouched"
+    );
+    assert_eq!(
+        r.memory.get(pa_b),
+        sentinel,
+        "remapped PA must stay untouched"
+    );
+}
