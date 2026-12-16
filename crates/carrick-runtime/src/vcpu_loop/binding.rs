@@ -3435,7 +3435,6 @@ where
         use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
         // An immediate effect-admission refusal has not moved this operation
         // into OwnedSyscallResume yet. Release its IPC pin before native exit.
-        drop(self.state.pending_ipc_owner.take());
         match cancellation {
             OwnerWaitCancellation::GroupExit => self.drive_thread_exit(engine, control, 0),
             OwnerWaitCancellation::NativeFatal => self.cancel_native_owner_wait(engine, origin),
