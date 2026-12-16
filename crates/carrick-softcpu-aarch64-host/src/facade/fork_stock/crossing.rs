@@ -29,10 +29,10 @@ use carrick_aarch64::fork_crossing::{
     ChildRetireOutcome, CowSupplyDecision, DynamicRingRead, DynamicRingWrite,
     ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply, RetainedRingRead, RetainedRingWrite,
     RingReadRecord, RingWriteRecord, StoppedForkCrossing, classify_native_cow_supply,
-    reclaim_fork_stock, retain_custody_rows, retain_ring_read, retain_ring_write,
-    serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire, serve_exec_adopt,
-    serve_exec_cancel, serve_exec_settle, serve_return_settlement, serve_root_fork_seed,
-    serve_wait_channel_wake, settle_arm_exec_predecessor,
+    drain_arm_exec_predecessors, reclaim_fork_stock, retain_custody_rows, retain_ring_read,
+    retain_ring_write, serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire,
+    serve_exec_adopt, serve_exec_cancel, serve_exec_settle, serve_return_settlement,
+    serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, StoppedAbiCrossing, stopped_records};
@@ -134,6 +134,43 @@ unsafe fn retain_soft_ring_write<'a, T: RingWriteRecord>(
     }
 }
 
+/// Settle one retained native-exec predecessor MM on soft A64 while holding
+/// `SoftForkStockState`'s lock.
+fn settle_soft_exec_predecessor_locked(
+    stage2: &SoftCrossingStage2<'_>,
+    aperture: &SoftAperture,
+    state: &mut SoftForkStockState,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
+) -> ExecPredecessorRelease {
+    let Some(inventory) = state.inventory() else {
+        return ExecPredecessorRelease::Refused;
+    };
+    // SAFETY: all stock table arenas belong to `stage2`'s carrier.
+    let settled = unsafe {
+        settle_arm_exec_predecessor(
+            &mut state.owner,
+            &mut NoTableLedger,
+            stage2,
+            &mut &*stage2,
+            aperture,
+            &*inventory,
+            region,
+            zone,
+            receipt,
+        )
+    };
+    match settled {
+        Ok(outcome) => outcome,
+        Err(ForkStockServiceError::BrokenRelease(broken)) => soft_carrier_broken(format_args!(
+            "soft exec predecessor settlement found a broken invariant at {}",
+            broken.site()
+        )),
+        Err(_) => ExecPredecessorRelease::Refused,
+    }
+}
+
 /// Settle one retained native-exec predecessor MM on soft A64 after its
 /// address space was unpublished and absent from every scheduler slot.
 fn settle_soft_exec_predecessor(
@@ -144,47 +181,97 @@ fn settle_soft_exec_predecessor(
     zone: &carrick_el1_abi::ZoneTables,
     receipt: carrick_hal::fork_stock::ExecPredecessorReceipt<carrick_hal::asid::AsidGeneration>,
 ) -> ExecPredecessorRelease {
-    let settled = {
-        let mut state = stock.lock();
-        let Some(inventory) = state.inventory() else {
-            return ExecPredecessorRelease::Refused;
-        };
-        // SAFETY: all stock table arenas belong to `stage2`'s carrier.
-        unsafe {
-            settle_arm_exec_predecessor(
-                &mut state.owner,
-                &mut NoTableLedger,
-                stage2,
-                &mut &*stage2,
-                aperture,
-                &*inventory,
-                region,
-                zone,
-                receipt,
-            )
-        }
-    };
-    match settled {
-        Ok(ExecPredecessorRelease::Released) => {
-            if stock.remove_exec_predecessor(receipt) {
-                ExecPredecessorRelease::Released
-            } else {
-                ExecPredecessorRelease::Refused
-            }
-        }
-        Ok(other @ (ExecPredecessorRelease::NotNow(_) | ExecPredecessorRelease::Refused)) => other,
-        Err(ForkStockServiceError::BrokenRelease(broken)) => soft_carrier_broken(format_args!(
-            "soft exec predecessor settlement found a broken invariant at {}",
-            broken.site()
-        )),
-        Err(_) => ExecPredecessorRelease::Refused,
+    let mut state = stock.lock();
+    settle_soft_exec_predecessor_locked(stage2, aperture, &mut state, region, zone, receipt)
+}
+
+/// Drain every release-permitted exec predecessor on soft A64 while holding
+/// `SoftForkStockState`'s lock (`state -> exec_predecessors` leaf lock order).
+fn drain_soft_exec_predecessors_locked(
+    stage2: &SoftCrossingStage2<'_>,
+    aperture: &SoftAperture,
+    stock: &SoftForkStock,
+    state: &mut SoftForkStockState,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+) -> (usize, usize) {
+    let permitted = stock.take_permitted_exec_predecessors();
+    if permitted.is_empty() {
+        return (0, 0);
     }
+    drain_arm_exec_predecessors(
+        permitted,
+        |receipt| {
+            settle_soft_exec_predecessor_locked(stage2, aperture, state, region, zone, receipt)
+        },
+        |receipt| stock.defer_exec_predecessor(receipt),
+    )
+}
+
+/// Drain every release-permitted exec predecessor on soft A64.
+fn drain_soft_exec_predecessors(
+    stage2: &SoftCrossingStage2<'_>,
+    aperture: &SoftAperture,
+    stock: &SoftForkStock,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+) -> (usize, usize) {
+    let permitted = stock.take_permitted_exec_predecessors();
+    if permitted.is_empty() {
+        return (0, 0);
+    }
+    drain_arm_exec_predecessors(
+        permitted,
+        |receipt| settle_soft_exec_predecessor(stage2, aperture, stock, region, zone, receipt),
+        |receipt| stock.defer_exec_predecessor(receipt),
+    )
+}
+
+/// Drain permitted exec predecessors and reclaim quarantined children on soft
+/// A64 under an already-held `SoftForkStockState` lock (mirroring HVF's
+/// `reclaim_fork_stock`, #4170 P0-2).
+///
+/// # Safety
+/// `stage2` must retain the stock's lifecycle extent and table arenas RW.
+unsafe fn reclaim_soft_fork_stock_locked(
+    stage2: &SoftCrossingStage2<'_>,
+    aperture: &SoftAperture,
+    stock: &SoftForkStock,
+    state: &mut SoftForkStockState,
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    active: carrick_hal::fork_stock::ReclaimExecution,
+) -> Result<usize, ForkStockServiceError> {
+    let (predecessors_released, _) =
+        drain_soft_exec_predecessors_locked(stage2, aperture, stock, state, region, zone);
+    if !state.owner.has_quarantine() {
+        return Ok(predecessors_released);
+    }
+    let inventory = state.inventory();
+    // SAFETY: caller upholds `stage2` arena retention under `state`'s lock.
+    let reclaimed = unsafe {
+        reclaim_fork_stock(
+            &mut state.owner,
+            &mut NoTableLedger,
+            stage2,
+            aperture,
+            inventory.as_deref(),
+            region,
+            zone,
+            active,
+            &mut &*stage2,
+        )
+    };
+    let (more_predecessors, _) =
+        drain_soft_exec_predecessors_locked(stage2, aperture, stock, state, region, zone);
+    reclaimed.map(|count| count + predecessors_released + more_predecessors)
 }
 
 /// Serve one op-5 (`GRANT_OP_CHILD_RETIRE`) attempt on soft A64 through the
 /// shared [`serve_child_retire`] state machine, preserving contention as
-/// [`ChildRetireOutcome::EditorBusy`] / [`ChildRetireOutcome::PredecessorBusy`]
-/// with wire record and COW pool intact (#4145 P0-4 & P0-5).
+/// [`ChildRetireOutcome::EditorBusy`] (`METADATA_GRANT_ERR_BUSY`, zero
+/// host-side polling) and deferring `NotNow` exec predecessors in
+/// `ExecPredecessorCustody` (#4145 P0-4/P0-5, #4170 P0-1/P0-2).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn service_soft_child_retire(
     stage2: &mut SoftStage2,
@@ -232,19 +319,16 @@ pub(crate) fn service_soft_child_retire(
                 return Ok(());
             };
             let mut state = stock.lock();
-            let inventory = state.inventory();
             // SAFETY: `crossing_stage2` retains the stock's arenas RW.
             unsafe {
-                reclaim_fork_stock(
-                    &mut state.owner,
-                    &mut NoTableLedger,
+                reclaim_soft_fork_stock_locked(
                     &crossing_stage2,
                     aperture,
-                    inventory.as_deref(),
+                    stock,
+                    &mut state,
                     region,
                     zone,
                     active.into(),
-                    &mut &crossing_stage2,
                 )
             }
             .map(|_| ())
@@ -254,12 +338,26 @@ pub(crate) fn service_soft_child_retire(
         },
         |region, zone, auth| {
             let successor_mm = ReservationMm::new(auth.execution().binding.mm.raw());
-            let Some(receipt) =
-                successor_mm.and_then(|s| stock.find_exec_predecessor_by_successor(s))
-            else {
-                return ExecPredecessorRelease::Released;
-            };
-            settle_soft_exec_predecessor(&crossing_stage2, aperture, stock, region, zone, receipt)
+            let adopted = successor_mm.and_then(|s| stock.permit_exec_predecessor_by_successor(s));
+            if let Some(receipt) = adopted {
+                let outcome = settle_soft_exec_predecessor(
+                    &crossing_stage2,
+                    aperture,
+                    stock,
+                    region,
+                    zone,
+                    receipt,
+                );
+                if matches!(
+                    outcome,
+                    ExecPredecessorRelease::NotNow(_) | ExecPredecessorRelease::Refused
+                ) {
+                    stock.defer_exec_predecessor(receipt);
+                }
+                outcome
+            } else {
+                ExecPredecessorRelease::Released
+            }
         },
         |region, auth, excluded| {
             if let Some(pool) = region.cow_grant_pool() {
@@ -274,8 +372,10 @@ pub(crate) fn service_soft_child_retire(
 }
 
 /// Serve one op-12 (`GRANT_OP_EXEC_SETTLE`) attempt on soft A64 through the
-/// shared [`serve_exec_settle`] state machine, preserving settling authority
-/// and census on [`ExecSettleOutcome::NotNow`] (#4145 P0-7).
+/// shared [`serve_exec_settle`] state machine and `ExecPredecessorCustody`,
+/// committing `NativeExecOwner::settle` once and parking `NotNow` predecessors
+/// in `release_permitted` (`ExecSettleOutcome::Deferred`, `[SUCCESS, 1, 0, 0]`,
+/// never `DENIED`, #4170 P0-2).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn service_soft_exec_settle(
     stage2: &mut SoftStage2,
@@ -295,16 +395,24 @@ pub(crate) fn service_soft_exec_settle(
         args[2],
         args[3],
         ttbr0,
-        |predecessor, successor| stock.find_exec_predecessor(predecessor, successor),
-        |predecessor, successor, effects| {
-            stock.validate_exec_settlement(predecessor, successor, effects)
-        },
+        |predecessor, successor| stock.has_adopted_exec_predecessor(predecessor, successor),
         |predecessor, successor, effects| {
             stock.route_exec_settlement(predecessor, successor, effects)
         },
+        |predecessor, successor| stock.permit_exec_predecessor(predecessor, successor),
         |zone, receipt| {
-            settle_soft_exec_predecessor(&crossing_stage2, aperture, stock, region, zone, receipt)
+            let outcome = settle_soft_exec_predecessor(
+                &crossing_stage2,
+                aperture,
+                stock,
+                region,
+                zone,
+                receipt,
+            );
+            drain_soft_exec_predecessors(&crossing_stage2, aperture, stock, region, zone);
+            outcome
         },
+        |receipt| stock.defer_exec_predecessor(receipt),
         |zone, execution, predecessor, successor, effects, route| {
             let mut borrowed = stock.borrowed_execs();
             if !borrowed.owes(&(), predecessor, successor) {
@@ -320,7 +428,6 @@ pub(crate) fn service_soft_exec_settle(
                 let Ok(settlement) = state.owner.settle_borrowed_exec(commit, effects) else {
                     return Ok(false);
                 };
-                let inventory = state.inventory();
                 settlement.finish_drain(|| {
                     let active =
                         ReservationMm::new(execution.binding.mm.raw()).ok_or_else(|| {
@@ -330,16 +437,14 @@ pub(crate) fn service_soft_exec_settle(
                         })?;
                     // SAFETY: `crossing_stage2` retains the stock's arenas RW.
                     unsafe {
-                        reclaim_fork_stock(
-                            &mut state.owner,
-                            &mut NoTableLedger,
+                        reclaim_soft_fork_stock_locked(
                             &crossing_stage2,
                             aperture,
-                            inventory.as_deref(),
+                            stock,
+                            &mut state,
                             region,
                             zone,
                             active.into(),
-                            &mut &crossing_stage2,
                         )
                     }
                     .map(|_| ())
@@ -459,7 +564,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                         )
                         .map_err(|(_error, physical)| Box::new(physical))
                 },
-                |receipt| stock.record_exec_predecessor(receipt),
+                |receipt| stock.adopt_exec_predecessor(receipt),
                 |commit| stock.record_borrowed_exec(commit),
                 |unadopted| unadopted.release_in(&mut stage2.borrow_mut()),
                 |physical, _asid| {
@@ -533,24 +638,11 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                 CowSupplyDecision::Denied => Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]),
             }
         }
-        GRANT_OP_CHILD_RETIRE => loop {
-            match service_soft_child_retire(stage2, aperture, stock, region, cpu, args3, ttbr0)? {
-                ChildRetireOutcome::Served(reply) => return Ok(reply),
-                ChildRetireOutcome::EditorBusy(wait) => {
-                    if !carrick_aarch64::fork_crossing::wait_for_closed_retire_editor(
-                        region,
-                        cpu,
-                        &wait,
-                        || true,
-                    ) {
-                        return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-                    }
-                }
-                ChildRetireOutcome::PredecessorBusy(_) => {
-                    return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
-                }
-            }
-        },
+        GRANT_OP_CHILD_RETIRE => {
+            let outcome =
+                service_soft_child_retire(stage2, aperture, stock, region, cpu, args3, ttbr0)?;
+            Ok(outcome.wire_reply())
+        }
         GRANT_OP_RETURN_SETTLE => {
             let crossing_stage2 = SoftCrossingStage2::new(stage2);
             let Some((_, zone)) = stopped_records(region, cpu) else {
@@ -579,19 +671,16 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                         return Ok(());
                     };
                     let mut state = stock.lock();
-                    let inventory = state.inventory();
                     // SAFETY: `crossing_stage2` retains the stock's arenas RW.
                     unsafe {
-                        reclaim_fork_stock(
-                            &mut state.owner,
-                            &mut NoTableLedger,
+                        reclaim_soft_fork_stock_locked(
                             &crossing_stage2,
                             aperture,
-                            inventory.as_deref(),
+                            stock,
+                            &mut state,
                             region,
                             zone,
                             active.into(),
-                            &mut &crossing_stage2,
                         )
                     }
                     .map(|_| ())
@@ -632,7 +721,22 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     &mut &crossing_stage2,
                 )
             } {
-                Ok(reply) => Ok(reply),
+                Ok(mut reply) => {
+                    if reply[0] == carrick_el1_abi::METADATA_GRANT_SUCCESS
+                        && let Some((_, zone)) = stopped_records(region, cpu)
+                    {
+                        let (predecessors_released, _) = drain_soft_exec_predecessors_locked(
+                            &crossing_stage2,
+                            aperture,
+                            stock,
+                            &mut state,
+                            region,
+                            zone,
+                        );
+                        reply[1] = reply[1].saturating_add(predecessors_released as u64);
+                    }
+                    Ok(reply)
+                }
                 Err(ForkStockServiceError::BrokenRelease(broken)) => {
                     soft_carrier_broken(format_args!(
                         "soft child reclaim found a broken invariant at {}",
@@ -747,22 +851,19 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
             return Ok(ForkStockReply::DENIED);
         };
         let mut state = self.stock.lock();
-        let inventory = state.inventory();
         // SAFETY: the crossing's stage 2 retains the stock's lifecycle extent
         // and table arenas read-write until the carrier drops (the boot
         // install), and this crossing holds the stock's lock.
         let stage2 = &self.stage2;
         let reclaimed = unsafe {
-            reclaim_fork_stock(
-                &mut state.owner,
-                &mut NoTableLedger,
+            reclaim_soft_fork_stock_locked(
                 stage2,
                 self.aperture,
-                inventory.as_deref(),
+                self.stock,
+                &mut state,
                 region,
                 zone,
                 active.into(),
-                &mut &*stage2,
             )
         };
         match reclaimed {
