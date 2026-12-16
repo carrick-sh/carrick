@@ -40,6 +40,13 @@ pub(super) struct NativeThreadStock<'a, C: ProcessContext> {
 }
 
 #[cfg(test)]
+impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
+    pub(super) fn ring_stock_owner(&self) -> Option<&carrick_el1_abi::RingStockOwner<'a>> {
+        self.owner.as_ref()
+    }
+}
+
+#[cfg(test)]
 std::thread_local! {
     /// Segment allocations to refuse, as a metadata capacity miss does.
     pub(crate) static INJECT_SEGMENT_MISSES: core::cell::Cell<u32> =

@@ -22288,26 +22288,41 @@ mod tests {
             entry.read_robust_list(987, &mut |_, _| None),
             Err(carrick_personality_linux::identity::ESRCH)
         );
-        let peer_entry = child_page
-            .stock(
-                carrick_el1_abi::THREAD_POOL_ENTRIES - 1,
-                carrick_el1_abi::EntryIdentity {
-                    tid: 987,
-                    visible_tid: 987,
-                    thread_serial: 987,
-                    birth: carrick_core_abi::entry::BirthSerial::of_task(
-                        carrick_sched_core::process::TaskSerial::from_raw_u64(12).unwrap(),
+        let peer_entry = {
+            let graph = runtime.graph.lock();
+            let peer = graph
+                .owner
+                .namespace_key(graph.root_key, child_pid)
+                .ok()
+                .flatten()
+                .and_then(|key| graph.owner.task(key).ok())
+                .unwrap();
+            let owner = peer
+                .native()
+                .resources()
+                .thread_stock
+                .as_ref()
+                .and_then(|stock| stock.ring_stock_owner())
+                .expect("forked native child holds committed ring-stock owner");
+            child_page
+                .stock_ring_entry(
+                    owner,
+                    carrick_el1_abi::THREAD_POOL_ENTRIES - 1,
+                    carrick_el1_abi::EntryIdentity {
+                        tid: 987,
+                        visible_tid: 987,
+                        thread_serial: 987,
+                        birth: carrick_core_abi::entry::BirthSerial::of_task(
+                            carrick_sched_core::process::TaskSerial::from_raw_u64(12).unwrap(),
+                        ),
+                        uid_credit: 1,
+                    },
+                    carrick_guest_arch::KernelVa::new(
+                        &child_controls[carrick_el1_abi::THREAD_POOL_ENTRIES] as *const _ as u64,
                     ),
-                    uid_credit: 1,
-                },
-            )
-            .unwrap();
-        child_page
-            .bind_control_address(
-                peer_entry,
-                &child_controls[carrick_el1_abi::THREAD_POOL_ENTRIES] as *const _ as u64,
-            )
-            .unwrap();
+                )
+                .unwrap()
+        };
         child_controls[carrick_el1_abi::THREAD_POOL_ENTRIES]
             .reset_for_birth(carrick_el1_abi::BlockedMask(0), 0, peer_entry)
             .unwrap();
