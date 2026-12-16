@@ -201,6 +201,12 @@ jobs:
             cache-size: 512M
             gha-save: true
             save-registry: false
+          - family: linux-arm64
+            shard: soft
+            runner: ubuntu-24.04-arm
+            cache-size: 512M
+            gha-save: false
+            save-registry: false
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     # The R2 writer token is an environment secret, readable only by jobs
@@ -2997,6 +3003,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     env:
+      # Keep debug assertions alongside release's overflow-checks and DWARF so
+      # one unified release build covers both unit and ignored probe passes
+      # inside the existing 20-minute budget (#4173). Nested EL1/CPL0 ring image
+      # builds scrub this variable to preserve production image bytes.
+      CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
       # R2 reader for the compiler cache (#858).
       AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
@@ -3031,12 +3042,39 @@ jobs:
       - name: Start this job's local compiler cache server
         if: steps.compiler-cache.outputs.backend == 'local'
         run: scripts/ci/compiler-cache-start-local.sh
+      - name: Build soft aarch64 test binaries and production EL1 image
+        run: |
+          set -euo pipefail
+          mkdir -p soft-aarch64-logs
+          status=0
+          cargo test --locked --offline --release --no-run \
+            -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host \
+            --message-format=json-render-diagnostics \
+            > soft-aarch64-logs/build.jsonl 2> soft-aarch64-logs/build.log || status=$?
+          cat soft-aarch64-logs/build.log
+          [ "$status" -eq 0 ] || exit "$status"
+          elf=$(python3 -c '
+          import json, os, sys
+          out_dirs = []
+          for line in open(sys.argv[1]):
+              if not line.startswith("{"):
+                  continue
+              msg = json.loads(line)
+              if msg.get("reason") == "build-script-executed" and "carrick-el1-image#" in msg.get("package_id", ""):
+                  out_dirs.append(msg["out_dir"])
+          assert len(out_dirs) == 1, f"expected 1 carrick-el1-image build-script-executed, got {out_dirs!r}"
+          elf = os.path.join(out_dirs[0], "el1-target", "aarch64-unknown-none-softfloat", "el1-image", "carrick-el1")
+          assert os.path.isfile(elf), f"production EL1 ELF missing at {elf}"
+          print(elf)
+          ' soft-aarch64-logs/build.jsonl)
+          printf 'CARRICK_A64_ELF=%s\n' "$elf" >> "$GITHUB_ENV"
       - name: Soft aarch64 unit and native execution witnesses
+        timeout-minutes: 5
         run: |
           set -u
           mkdir -p soft-aarch64-logs
           status=0
-          cargo test -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host \
+          cargo test --locked --offline --release -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host \
             > soft-aarch64-logs/unit.log 2>&1 || status=$?
           cat soft-aarch64-logs/unit.log
           exit "$status"
@@ -3054,14 +3092,11 @@ jobs:
           printf 'CARRICK_A64_PYTHON_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
       - name: Production EL1 image boot probe
         if: ${{ !cancelled() }}
+        timeout-minutes: 5
         run: |
           set -u
           status=0
-          cargo build -p carrick-el1-image > soft-aarch64-logs/el1-build.log 2>&1 || status=$?
-          cat soft-aarch64-logs/el1-build.log
-          [ "$status" -eq 0 ] || exit "$status"
-          elf=$(find target/debug/build -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
-          [ -n "$elf" ] || { echo "production EL1 ELF not found" >&2; exit 1; }
+          [ -n "${CARRICK_A64_ELF:-}" ] && [ -f "$CARRICK_A64_ELF" ] || { echo "production EL1 ELF not exported by build step" >&2; exit 1; }
           # The ignored witnesses include the LLVM differentials, which need
           # the toolchain's llvm-objdump (as `just a64-census-gate` sets it).
           sysroot=$(rustc --print sysroot)
@@ -3069,7 +3104,7 @@ jobs:
           export CARRICK_LLVM_OBJDUMP="$sysroot/lib/rustlib/$host/bin/llvm-objdump"
           # The loader-span census witness needs the span file that only
           # `just a64-census-gate` exports; the A64 census gate job runs it.
-          CARRICK_A64_ELF="$PWD/$elf" cargo test --release -p carrick-softcpu-aarch64 -p carrick-softcpu-aarch64-host --tests \
+          cargo test --locked --offline --release -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host --tests \
             -- --ignored --nocapture \
             --skip generated_loader_vector_spans_are_typed \
             --skip production_loader_vector_spans_split_and_translate_with_no_undefined_word \
