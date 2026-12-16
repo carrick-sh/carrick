@@ -347,20 +347,20 @@ pub(crate) fn service_soft_child_retire(
         |region, zone, committed| {
             let adopted = stock.permit_exec_predecessor_for_retiring_child(committed);
             if let Some(permitted) = adopted {
-                match settle_soft_exec_predecessor(
-                    &crossing_stage2,
-                    aperture,
-                    stock,
-                    region,
-                    zone,
+                carrick_aarch64::fork_crossing::settle_or_defer_arm_exec_predecessor(
                     permitted,
-                ) {
-                    ExecPredecessorRelease::Released => {}
-                    ExecPredecessorRelease::NotNow(permitted, _)
-                    | ExecPredecessorRelease::Refused(permitted) => {
-                        stock.defer_exec_predecessor(permitted);
-                    }
-                }
+                    |permitted| {
+                        settle_soft_exec_predecessor(
+                            &crossing_stage2,
+                            aperture,
+                            stock,
+                            region,
+                            zone,
+                            permitted,
+                        )
+                    },
+                    |permitted| stock.defer_exec_predecessor(permitted),
+                );
             }
         },
         |committed| {
