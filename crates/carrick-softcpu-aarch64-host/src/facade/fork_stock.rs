@@ -34,7 +34,7 @@ use carrick_hal::fork_stock::{
 use carrick_hal::retained_metadata::RetainedMetadataBacking;
 use carrick_hal::{MemPerms, TrapError};
 
-use super::owner_fork::{SoftChildPhysical, SoftCrossingStage2};
+use super::owner_fork::{SoftChildPhysical, SoftCrossingStage2, SoftNativeOwner};
 use super::{OwnedMmapAlloc, SoftAperture, SoftStage2, anonymous_host_mmap, soft_carrier_broken};
 
 /// Table arenas a soft carrier stocks for native forks: the bound HVF uses.
@@ -129,7 +129,17 @@ struct SoftForkStockState {
     /// Root executable seeds supplied by op 14 (`GRANT_OP_ROOT_FORK_SEED`)
     /// awaiting the subsequent op-3 `Reserve` or `Settle`.
     root_executables: carrick_hal::fork_stock::RootExecutableSeeds,
+    /// Guest COW grant custody for the carrier's root MM (when `CowSupply::GuestGrant`
+    /// is stamped on the zone), linearly drained in [`SoftForkStock::drain_at_teardown`].
+    root_cow: Option<carrick_hal::physical_grants::NativePhysicalGrants<SoftNativeOwner>>,
+    root_cow_rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
 }
+
+pub(crate) type RootHostBackingRetainer = Arc<
+    dyn Fn(NonZeroU64, NonZeroU64) -> Option<Arc<dyn carrick_hal::fork_stock::HostBackingRetention>>
+        + Send
+        + Sync,
+>;
 
 type RootForkSeedCallback = dyn Fn(
         &mut carrick_el1_abi::service::RootForkSeed,
@@ -154,24 +164,68 @@ impl SoftForkStockState {
 
 /// One soft carrier's native fork stock and its ASID allocator.
 pub(crate) struct SoftForkStock {
+    carrier: NonZeroU64,
     state: Mutex<SoftForkStockState>,
     asids: AsidAllocator,
     root_fork_seed: Mutex<Option<SoftRootForkSeed>>,
+    root_host_backing: Mutex<Option<RootHostBackingRetainer>>,
+    return_settlement: carrick_hal::return_settlement::SettlementLock,
 }
 
 impl SoftForkStock {
     pub(crate) fn new(carrier: NonZeroU64) -> Self {
         let asids = AsidAllocator::new();
         Self {
+            carrier,
             state: Mutex::new(SoftForkStockState {
                 owner: ForkStock::new(carrier, None, asids.clone()),
                 backing: None,
                 lifecycle: None,
                 root_executables: Default::default(),
+                root_cow: None,
+                root_cow_rollback: Arc::default(),
             }),
             asids,
             root_fork_seed: Mutex::new(None),
+            root_host_backing: Mutex::new(None),
+            return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
         }
+    }
+
+    pub(crate) fn carrier(&self) -> NonZeroU64 {
+        self.carrier
+    }
+
+    pub(super) fn return_settlement(&self) -> &carrick_hal::return_settlement::SettlementLock {
+        &self.return_settlement
+    }
+
+    /// Register the root MM's host byte-source retainer so op-3 `Reserve` can
+    /// inherit lazy ELF and private file-mmap sources when the root forks.
+    pub(crate) fn install_root_host_backing_retainer(&self, retainer: RootHostBackingRetainer) {
+        *self
+            .root_host_backing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(retainer);
+    }
+
+    pub(super) fn root_host_backing_retainer(&self) -> Option<RootHostBackingRetainer> {
+        self.root_host_backing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Access the authenticated live child's retained byte sources and
+    /// executable identity under its sealed `ChildIncarnation`.
+    pub(crate) fn with_live_child_sources<R>(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
+    ) -> Option<R> {
+        let mut state = self.lock();
+        let root = state.owner.live_child_root(owner)?;
+        state.owner.with_live_child_sources(owner, root, f)
     }
 
     /// Register the root process's fork-seed handler for op 14
@@ -269,8 +323,21 @@ impl SoftForkStock {
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
             .take();
+        self.root_host_backing
+            .get_mut()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
         let state = self.state.get_mut().unwrap_or_else(|p| p.into_inner());
         state.root_executables = Default::default();
+        if let Some(root_cow) = state.root_cow.take() {
+            root_cow.release_backings(|backing| {
+                if let Err(error) = backing.release_unused_in(stage2) {
+                    soft_carrier_broken(format_args!(
+                        "soft root COW teardown failed to release window: {error:?}"
+                    ));
+                }
+            });
+        }
         let carrier = state.owner.carrier();
         let stock = core::mem::replace(
             &mut state.owner,
@@ -379,7 +446,12 @@ impl SoftForkStock {
 }
 
 mod crossing;
+mod fault_supply;
 pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
+pub(crate) use fault_supply::{
+    serve_soft_native_child_fault, serve_soft_native_root_cow_fault,
+    try_serve_soft_root_el0_cow_fault,
+};
 
 #[cfg(test)]
 impl<X: carrick_softcpu_aarch64::dispatch::SpawnExecutor> super::SoftAarch64Vmm<X> {

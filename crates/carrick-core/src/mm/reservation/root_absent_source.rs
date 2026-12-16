@@ -100,7 +100,7 @@ where
         match RootReleaseVenue::new(table, release)
             .and_then(|venue| venue.lock_resolved(index, mm, &nodes, &NoRootWait))
         {
-            Ok(mut root) => break root.node(window.fault_page),
+            Ok(mut root) => break root.node_incarnation(window.fault_page),
             // The table grew a bank after this view resolved: refresh, lock again.
             Err(Refusal::MetadataRequired) if table.storage_generation() > resolved => {}
             Err(Refusal::Busy) => {
@@ -111,7 +111,7 @@ where
             Err(_) => return Err(invariant(ABSENT_SOURCE_ROOT)),
         }
     };
-    if live.is_some_and(|(_, incarnation)| incarnation == window.mapping_incarnation) {
+    if live == Some(window.mapping_incarnation) {
         return Err(invariant(ABSENT_SOURCE_LIVE_MAPPING));
     }
     Ok(AbsentFileSourceRaced(()))

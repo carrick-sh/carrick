@@ -441,6 +441,10 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 #[must_use = "a child custody ends only through its sealed release"]
 pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
     inherited: Vec<ForkPhysicalRetention<B, P, M, N>>,
+    /// Backing windows owned directly by this MM from birth (for example a
+    /// prepared native exec successor's root table slot and opaque stack/vDSO
+    /// regions), linearly released through [`Self::release_with_backings`].
+    owned_backings: Vec<N>,
     sources: carrick_hal::fork_stock::ForkHostBackingCustody,
     supplied: Option<carrick_hal::physical_grants::NativePhysicalGrants<N>>,
     rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
@@ -475,7 +479,20 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
         }
         Self {
             inherited,
+            owned_backings: Vec::new(),
             sources,
+            supplied: None,
+            rollback: Arc::default(),
+        }
+    }
+
+    /// Custody for a prepared native exec successor whose stage-2 windows
+    /// (`owned_backings`) are linearly released on retirement/cancellation.
+    pub fn with_owned_backings(_seal: &B::Seal, owned_backings: Vec<N>) -> Self {
+        Self {
+            inherited: Vec::new(),
+            owned_backings,
+            sources: carrick_hal::fork_stock::ForkHostBackingCustody::default(),
             supplied: None,
             rollback: Arc::default(),
         }
@@ -559,6 +576,9 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
         }
         if let Some(supplied) = self.supplied {
             supplied.release_backings(|backing| release_backing(venue, backing));
+        }
+        for backing in self.owned_backings {
+            release_backing(venue, backing);
         }
     }
 
@@ -661,6 +681,11 @@ impl<B: OwnerForkBrand, P, M, N: Send + 'static>
             .supplied
             .get_or_insert_with(|| carrick_hal::physical_grants::NativePhysicalGrants::new(owner));
         (grants, rollback)
+    }
+    fn host_backing_sources(
+        &mut self,
+    ) -> Option<&mut carrick_hal::fork_stock::ForkHostBackingCustody> {
+        Some(&mut self.sources)
     }
 }
 

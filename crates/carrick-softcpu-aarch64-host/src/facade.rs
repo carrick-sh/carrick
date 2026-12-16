@@ -1300,22 +1300,69 @@ impl SoftStage2 {
             }
             cursor = found.next_multiple_of(arena);
         };
+        let root =
+            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)).ok_or_else(|| {
+                TrapError::Hypervisor("soft stage-1 table pool slot unaligned".into())
+            })?;
         let rw = MemPerms {
             read: true,
             write: true,
             exec: false,
         };
         let host = self.map_owned_anonymous(base, arena, rw, true)?;
-        let live = self.core.live_extent_at(base).ok_or_else(|| {
-            TrapError::Hypervisor("soft stage-1 table pool slot missing live extent".into())
-        })?;
-        let root =
-            carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(base)).ok_or_else(|| {
-                TrapError::Hypervisor("soft stage-1 table pool slot unaligned".into())
-            })?;
+        let Some(live) = self.core.live_extent_at(base) else {
+            let _ = self.unmap_stage2(base, arena);
+            return Err(TrapError::Hypervisor(
+                "soft stage-1 table pool slot missing live extent".into(),
+            ));
+        };
         Ok((
             root,
             host,
+            owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
+        ))
+    }
+
+    /// Allocate and map one owned backing window of `len` bytes aligned to
+    /// `align` inside the soft alias arena below the stage-1 table pool,
+    /// returning its host pointer, GPA, and linear [`owner_fork::SoftNativeOwner`] token.
+    pub(crate) fn allocate_owned_backing_aligned(
+        &mut self,
+        len: u64,
+        align: u64,
+        perms: MemPerms,
+    ) -> Result<(NonNull<u8>, u64, owner_fork::SoftNativeOwner), TrapError> {
+        let align = align.max(GUEST_PAGE_BYTES);
+        let guest_len = self
+            .geometry
+            .align_up_guest(len)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                TrapError::Hypervisor(format!("invalid soft backing length {len:#x}"))
+            })?;
+        let limit = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE.min(SOFT_ALIAS_GPA_LIMIT);
+        let mut cursor = SOFT_ALIAS_GPA_BASE.next_multiple_of(align);
+        let base = loop {
+            let found = self
+                .allocate_free_gpa(cursor, limit, guest_len)
+                .ok_or_else(|| {
+                    TrapError::Hypervisor("soft native backing arena exhausted".into())
+                })?;
+            if found.is_multiple_of(align) {
+                break found;
+            }
+            cursor = found.next_multiple_of(align);
+        };
+        let host = self.map_owned_anonymous(base, guest_len, perms, true)?;
+        let Some(live) = self.core.live_extent_at(base) else {
+            let _ = self.unmap_stage2(base, guest_len);
+            return Err(TrapError::Hypervisor(
+                "soft native backing missing live extent".into(),
+            ));
+        };
+        Ok((
+            host,
+            base,
             owner_fork::SoftNativeOwner::new(live.extent, live.id.token()),
         ))
     }
@@ -1383,12 +1430,33 @@ impl SoftStage2 {
     }
 
     /// Unmap one installed mapping with nothing carved inside, and hand its
-    /// host backing back.
+    /// host backing back. Also reclaims any remaining code-generation extent
+    /// record and per-page permission overrides for `extent` so deferred or
+    /// owner-backing retirements never leave a stale `ExtentRecord` blocking
+    /// GPA reuse.
     fn unmap_mapping(
         &mut self,
         mapping: carrick_core::mm::own::MappingId,
         extent: GpaExtent,
     ) -> Result<WindowHost, TrapError> {
+        let gpa = extent.ipa();
+        let end = gpa.saturating_add(extent.len().get());
+        if let Some(retirement) = self
+            .extents
+            .remove(FrameGpa::new(gpa), None)
+            .map_err(|e| TrapError::Hypervisor(format!("extent remove {gpa:#x}: {e:?}")))?
+        {
+            let completion = retirement
+                .pending
+                .try_complete()
+                .map_err(|e| TrapError::Hypervisor(format!("extent complete {gpa:#x}: {e:?}")))?;
+            self.extents.reclaim(&completion);
+        }
+        let stale_keys: Vec<u64> = self.page_perms.range(gpa..end).map(|(k, _)| *k).collect();
+        for key in stale_keys {
+            self.page_perms.remove(&key);
+        }
+        self.bump_tlb_generation();
         let (ticket, _unmap) = self.core.begin_unmap(mapping).map_err(|reason| {
             TrapError::Hypervisor(format!("soft window unmap refused: {reason:?}"))
         })?;
@@ -4684,6 +4752,81 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
         self.stage2
             .fork_stock
             .install_root_fork_seed(capability, seed);
+    }
+
+    /// Register the root process's host byte-source retainer for op-3 `Reserve`.
+    pub(crate) fn install_root_host_backing_retainer(
+        &self,
+        retainer: fork_stock::RootHostBackingRetainer,
+    ) {
+        self.stage2
+            .fork_stock
+            .install_root_host_backing_retainer(retainer);
+    }
+
+    /// Serve a native forked child's `ServiceOperation::Fault` (`Backing`,
+    /// `Prepared`, `Cow`, or unselected) under this carrier's stage-2 borrow.
+    pub fn serve_native_child_fault(
+        &self,
+        service: crate::runner::SoftNativeService,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_child_fault(
+            &mut stage2,
+            &self.stage2.aperture,
+            &self.stage2.fork_stock,
+            service,
+        )
+    }
+
+    /// Serve the carrier root MM's `ServiceOperation::Fault` with
+    /// `ServiceFaultSupply::Cow` (refilling `CowGrantPool` under row-7
+    /// admission and editor exclusion).
+    pub fn serve_native_root_cow_fault(
+        &self,
+        service: crate::runner::SoftNativeService,
+        root_ttbr0: u64,
+    ) -> Result<carrick_aarch64::fork_crossing::WakeEffects, TrapError> {
+        let root = carrick_guest_arch::RootGpa::page_aligned(FrameGpa::new(
+            root_ttbr0 & carrick_aarch64::fork_crossing::AARCH64_ROOT_ADDRESS_MASK,
+        ))
+        .ok_or_else(|| TrapError::Hypervisor("soft root COW fault root unaligned".into()))?;
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::serve_soft_native_root_cow_fault(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            service,
+            root,
+        )
+    }
+
+    /// If EL1 published a pending COW fault selection on slot 0 for the root
+    /// MM's forwarded EL0 fault at `far`, refill `CowGrantPool`, consume the
+    /// selection, release `bound_selections`, and return `Ok(true)`.
+    pub fn try_serve_root_cow_fault(
+        &self,
+        root_mm: u64,
+        far: u64,
+        ttbr0: u64,
+    ) -> Result<bool, TrapError> {
+        let mut stage2 = self.stage2.arbiter.borrow_when_released();
+        fork_stock::try_serve_soft_root_el0_cow_fault(
+            &mut stage2,
+            &self.stage2.fork_stock,
+            root_mm,
+            far,
+            ttbr0,
+        )
+    }
+
+    /// Access an authenticated live native child's retained byte sources and
+    /// executable identity under its sealed `ChildIncarnation`.
+    pub fn with_live_child_sources<R>(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        f: impl FnOnce(&mut carrick_hal::fork_stock::ForkHostBackingCustody) -> R,
+    ) -> Option<R> {
+        self.stage2.fork_stock.with_live_child_sources(owner, f)
     }
 
     /// Number of live stage-2 host alias windows currently registered.

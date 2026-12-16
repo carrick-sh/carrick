@@ -1,0 +1,921 @@
+//! Witnesses for soft A64 native child fault supply (`Prepared`, `Backing`,
+//! `Cow`) and root guest COW grant refill (`op 6` and forwarded EL0 faults).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::num::{NonZeroI32, NonZeroU64};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use carrick_aarch64::persistent::RetainedNativeService;
+use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_execution, test_lane};
+use carrick_el1_abi::service::{
+    ServiceBirth, ServiceFaultSupply, ServiceOperation, ServiceOrigin, ServiceResult,
+};
+use carrick_el1_abi::{
+    BlockedMask, COW_GRANT_SIZE, CowSupplyAdmission, CurrentTask, EL1_BOOTSTRAP_METADATA_BASE,
+    EL1_BOOTSTRAP_METADATA_OFFSET, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, EL1_REGION_BASE,
+    EL1_ZONE_OFFSET, El1MmHandle, EntryThreadGeneration, ForkStockExchange, ForkStockRequest,
+    ForkStockSettlement, GRANT_OP_COW_SUPPLY, HostBackingIdentity, METADATA_GRANT_ERR_DENIED,
+    METADATA_GRANT_SUCCESS, MmPortalSlots, PortalForkCompletion, PortalForkCustody,
+    PortalGrantSlot, PortalGrantWindow, PortalOperation, PortalWaitCause, ReservationGeneration,
+    ReservationIncarnation, ReservationMm, ReservationProtection, ReservationRange,
+    SnapshotGeneration, ThreadControlSlot, ZoneTables,
+};
+use carrick_guest_arch::carrier_capabilities::{
+    CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+    PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+};
+use carrick_guest_arch::{
+    Access, CounterFrequency, CpuId, FaultCause, FaultInfo, FrameGpa, KernelVa, RootGpa, SlotId,
+    UserVa,
+};
+use carrick_hal::MemPerms;
+use carrick_hal::fork_stock::{HostBackingRead, HostBackingReadError, HostBackingRetention};
+use carrick_hal::physical_grants::NativePhysicalGrants;
+use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOp;
+use carrick_sched_core::object_wait::{ObjectWaitKey, OwnedObjectWakeEffects, OwnerEntry};
+use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
+use carrick_sched_core::{EditorHolder, ShortLockSpin, ThreadIdentity};
+
+use super::super::crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
+use super::super::tests::resources;
+use super::super::{SoftForkStock, SoftForkTables};
+use super::{serve_soft_native_child_fault, try_serve_soft_root_el0_cow_fault};
+use crate::facade::{GUEST_PAGE_BYTES, SoftAperture, SoftStage2};
+
+const CPU: u32 = 0;
+const PARENT_MM: u64 = 5;
+const CHILD_MM: u64 = 6;
+const TTBR0: u64 = (4 << 48) | 0x9_0000;
+const FRAME: u64 = 0x4_8000_5000;
+const FRAME_BYTES: [u8; 8] = 0xc3a5_9e37_0f1e_2d4b_u64.to_le_bytes();
+
+fn noop_deliver(
+    _: &ZoneTables,
+    _: OwnedObjectWakeEffects<'_, carrick_el1_abi::Aarch64ParkedContext>,
+) {
+}
+
+struct TestFileSource {
+    id: HostBackingIdentity,
+    bytes: Vec<u8>,
+}
+
+impl HostBackingRetention for TestFileSource {
+    fn identity(&self) -> HostBackingIdentity {
+        self.id
+    }
+
+    fn read(&self, read: HostBackingRead) -> Result<Vec<u8>, HostBackingReadError> {
+        let offset =
+            usize::try_from(read.identity().offset()).map_err(|_| HostBackingReadError::Stale)?;
+        if offset >= self.bytes.len() {
+            return Err(HostBackingReadError::Inaccessible);
+        }
+        let end = offset.saturating_add(read.length()).min(self.bytes.len());
+        Ok(self.bytes[offset..end].to_vec())
+    }
+}
+
+struct FaultCarrier {
+    stage2: SoftStage2,
+    aperture: SoftAperture,
+    stock: SoftForkStock,
+    region: *mut u8,
+    child_owner: El1MmHandle,
+    next_seq: u64,
+}
+
+impl Drop for FaultCarrier {
+    fn drop(&mut self) {
+        let _ = self.stock.drain_at_teardown(&mut self.stage2);
+    }
+}
+
+impl FaultCarrier {
+    fn new(stamp_cow_grant: bool) -> Self {
+        let mut stage2 = SoftStage2::new().expect("allocate SoftStage2");
+        let aperture = SoftAperture::new().expect("allocate aperture");
+        let rw = MemPerms {
+            read: true,
+            write: true,
+            exec: false,
+        };
+        let len = carrick_el1_abi::EL1_REGION_SIZE;
+        stage2
+            .map_owned_anonymous(EL1_REGION_BASE, len, rw, false)
+            .expect("map EL1 region");
+        let region = stage2
+            .host_ptr(EL1_REGION_BASE, len as usize)
+            .expect("EL1 host bytes");
+        // SAFETY: zeroed EL1 region owned by this test's stage 2.
+        unsafe { test_lane::stopped_lane(region, CPU, PARENT_MM, TTBR0) };
+        let stock = SoftForkStock::new(stage2.core.carrier().raw());
+        let inventory = carrick_kernel::kernel::KernelBuilder::new()
+            .build()
+            .expect("build kernel")
+            .0
+            .physical_frame_inventory();
+        let tables = SoftForkTables::first_pool_slots(1).expect("one pool slot");
+        stock
+            .install(&mut stage2, &aperture, resources(&tables, &inventory))
+            .expect("install fork stock");
+        stage2
+            .map_owned_anonymous(FRAME, GUEST_PAGE_BYTES, rw, false)
+            .expect("map parent frame");
+        stage2
+            .write_gpa_bytes(FRAME, &FRAME_BYTES)
+            .expect("tag parent frame");
+
+        // Fork and commit one child carrying `FRAME`.
+        let abi_region = unsafe { RetainedAbiRegion::new(region, len as usize) }.unwrap();
+        let exec = stopped_execution(abi_region, CpuId::new(CPU), TTBR0).unwrap();
+        let request = ForkStockRequest {
+            binding: exec.binding,
+            context: exec.context,
+            operation: PortalOperation {
+                carrier: stage2.core.carrier().raw(),
+                mm: ReservationMm::new(PARENT_MM).unwrap(),
+                incarnation: NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+                sequence: NonZeroU64::new(2).unwrap(),
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_mm: ReservationMm::new(CHILD_MM).unwrap(),
+            child_bytes: 4096,
+            parent_bytes: 4096,
+        };
+        let record_va = carrick_el1_abi::stack_slot_usable_base(CPU as usize);
+        let cross = |stage2: &mut SoftStage2, record: &[u8]| {
+            // SAFETY: CPU 0's stack inside mapped EL1 region.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    record.as_ptr(),
+                    region.add((record_va - EL1_REGION_BASE) as usize),
+                    record.len(),
+                );
+            }
+            service_soft_fork_stock(
+                stage2,
+                &aperture,
+                &stock,
+                CpuId::new(CPU),
+                KernelVa::new(record_va),
+                u64::from(CPU),
+                TTBR0,
+            )
+            .unwrap()
+        };
+        let exchange = ForkStockExchange::new(request).unwrap();
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                (&exchange as *const ForkStockExchange).cast::<u8>(),
+                core::mem::size_of::<ForkStockExchange>(),
+            )
+        };
+        assert_eq!(cross(&mut stage2, bytes), METADATA_GRANT_SUCCESS);
+        let mut answered: ForkStockExchange = unsafe {
+            region
+                .add((record_va - EL1_REGION_BASE) as usize)
+                .cast::<ForkStockExchange>()
+                .read()
+        };
+        let loan = answered.take(request).unwrap().unwrap();
+        let row = PortalForkCustody::Frame {
+            va: 0x7f00_0000_0000 + (FRAME & 0xffff_f000),
+            ipa: FRAME,
+            len: GUEST_PAGE_BYTES,
+            shared: false,
+        };
+        let rows_va = EL1_REGION_BASE + EL1_BOOTSTRAP_METADATA_OFFSET + 0x1000;
+        unsafe {
+            region
+                .add((rows_va - EL1_REGION_BASE) as usize)
+                .cast::<[u64; 4]>()
+                .write(row.words());
+        }
+        let completion = PortalForkCompletion {
+            request: loan.request,
+            // SAFETY: ring-admitted test child handle on this carrier.
+            child: unsafe {
+                El1MmHandle::from_admitted_owner(
+                    stage2.core.carrier().raw(),
+                    ReservationMm::new(CHILD_MM).unwrap(),
+                    NonZeroU64::new(17).unwrap(),
+                )
+            },
+            parent_generation: ReservationGeneration::INITIAL,
+            child_tables_used: GUEST_PAGE_BYTES,
+            parent_tables_used: 0,
+        };
+        let reserve =
+            ForkStockSettlement::reserve(loan, completion, KernelVa::new(rows_va), 1).unwrap();
+        let rbytes = unsafe {
+            core::slice::from_raw_parts(
+                (&reserve as *const ForkStockSettlement).cast::<u8>(),
+                core::mem::size_of::<ForkStockSettlement>(),
+            )
+        };
+        assert_eq!(cross(&mut stage2, rbytes), METADATA_GRANT_SUCCESS);
+        let commit = ForkStockSettlement::commit_reserved(loan, completion).unwrap();
+        let cbytes = unsafe {
+            core::slice::from_raw_parts(
+                (&commit as *const ForkStockSettlement).cast::<u8>(),
+                core::mem::size_of::<ForkStockSettlement>(),
+            )
+        };
+        assert_eq!(cross(&mut stage2, cbytes), METADATA_GRANT_SUCCESS);
+
+        let child_root =
+            RootGpa::page_aligned(FrameGpa::new(loan.request.child_tables.base)).unwrap();
+        let child_ttbr0 = (u64::from(loan.asid.unwrap().raw()) << 48) | child_root.address().raw();
+        let zone = unsafe { &*region.add(EL1_ZONE_OFFSET as usize).cast::<ZoneTables>() };
+        let child_space = zone
+            .spaces
+            .publish_closed(CHILD_MM, child_ttbr0, child_ttbr0)
+            .unwrap();
+        zone.spaces.open(child_space);
+        zone.space_entry(NonZeroU64::new(CHILD_MM).unwrap())
+            .unwrap()
+            .admit_notifications(completion.child.incarnation(), &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        // Bind MmPortalSlots carrier identity.
+        let slots = unsafe {
+            &*region
+                .add(EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<MmPortalSlots>()
+        };
+        slots.bind_carrier(stage2.core.carrier().raw());
+        if stamp_cow_grant {
+            // SAFETY: test carrier capabilities stamp on a fresh ZoneTables.
+            let caps = unsafe {
+                CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                    executors: ThreadExecutors::Siblings,
+                    cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                    vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                    counter_frequency: CounterFrequency::new(NonZeroU64::MIN),
+                    process_fork: ProcessFork::Native,
+                    exec_venue: ExecVenue::Refused,
+                    signal_delivery: SignalDelivery::Full,
+                    timer_delivery: TimerDelivery::Full,
+                    job_control: JobControl::Served,
+                    cow_supply: CowSupply::GuestGrant,
+                    private_file_venue: PrivateFileVenue::OwnerGrant,
+                })
+            };
+            assert!(unsafe {
+                zone.carrier_capabilities_slot()
+                    .publish_carrier_capabilities_unchecked(caps)
+            });
+            assert!(CowSupplyAdmission::of_zone(zone).is_some());
+        }
+        Self {
+            stage2,
+            aperture,
+            stock,
+            region,
+            child_owner: completion.child,
+            next_seq: 10,
+        }
+    }
+
+    fn zone(&self) -> &ZoneTables {
+        // SAFETY: fixed atomic ZoneTables in mapped EL1 region.
+        unsafe {
+            &*self
+                .region
+                .add(EL1_ZONE_OFFSET as usize)
+                .cast::<ZoneTables>()
+        }
+    }
+
+    fn cow_pool(&self) -> &carrick_el1_abi::CowGrantPool {
+        // SAFETY: fixed atomic CowGrantPool in mapped EL1 region.
+        unsafe {
+            &*self
+                .region
+                .add(carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET as usize)
+                .cast::<carrick_el1_abi::CowGrantPool>()
+        }
+    }
+
+    /// Stage one `ServiceOperation::Fault` ticket in the EL1 region for `owner`,
+    /// returning the taken `RetainedNativeService`, the request identity, and
+    /// pointers to the `ThreadControlSlot` and `PortalGrantSlot` reply.
+    fn take_fault_service(
+        &mut self,
+        owner: El1MmHandle,
+        selection: ServiceFaultSupply,
+        reply_offset: u64,
+        control_offset: u64,
+    ) -> (
+        RetainedNativeService<(), ()>,
+        carrick_el1_abi::service::ServiceIdentity,
+        *const ThreadControlSlot,
+        *const PortalGrantSlot,
+    ) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let control_va = EL1_BOOTSTRAP_METADATA_BASE + control_offset;
+        let reply_va = EL1_BOOTSTRAP_METADATA_BASE + reply_offset;
+        // SAFETY: disjoint aligned bootstrap metadata offsets inside mapped EL1 region.
+        let control_ptr = unsafe {
+            self.region
+                .add((control_va - EL1_REGION_BASE) as usize)
+                .cast::<ThreadControlSlot>()
+        };
+        let reply_ptr = unsafe {
+            self.region
+                .add((reply_va - EL1_REGION_BASE) as usize)
+                .cast::<PortalGrantSlot>()
+        };
+        unsafe {
+            core::ptr::write_bytes(control_ptr, 0, 1);
+            core::ptr::write_bytes(reply_ptr, 0, 1);
+        }
+        let control = unsafe { &*control_ptr };
+        let reply = unsafe { &*reply_ptr };
+
+        let identity = ThreadIdentity {
+            tid: 100 + seq,
+            generation: SnapshotGeneration::INITIAL.raw(),
+            mm: owner.mm().raw(),
+            serial: seq,
+            control_slot: control_va,
+            ..Default::default()
+        };
+        let record_id = self.zone().alloc_record(identity).unwrap();
+        let record_ref = self.zone().record_ref(record_id);
+        assert!(self.zone().mark_native_owned(record_id));
+        let key = ObjectWaitKey::native_service(record_ref).unwrap();
+        self.zone()
+            .bind_object_wait(key, &ShortLockSpin, &|owned| {
+                let _ = owned.into_parts();
+            })
+            .unwrap();
+        // SAFETY: freshly allocated test record owned by this fixture.
+        unsafe {
+            self.zone()
+                .record(record_id)
+                .publish_owner_continuation(OwnerEntry::Syscall);
+        }
+
+        control.reset_for_host_birth(BlockedMask(0)).unwrap();
+        let custody = carrick_core::lifecycle::MemberControlCustody::retain(control).unwrap();
+        custody.commit_registration();
+        custody.commit_native_signal_owner();
+        core::mem::forget(custody);
+        control.bind_zone_record(record_ref);
+
+        let (window, fault_addr, access) = match selection {
+            ServiceFaultSupply::Prepared(w) => {
+                assert!(reply.publish_prepared_fault_selection(w.operation.sequence.get(), w));
+                (w, w.fault_page, Access::Read)
+            }
+            ServiceFaultSupply::Backing(w) => {
+                assert!(reply.publish_fault_selection(w.operation.sequence.get(), w));
+                (w, w.fault_page, Access::Read)
+            }
+            ServiceFaultSupply::Cow(w) => {
+                assert!(reply.publish_cow_fault_selection(w.operation.sequence.get(), w));
+                (w, w.fault_page, Access::Write)
+            }
+        };
+        assert!(self.zone().spaces.bind_selection(owner.mm().raw()));
+
+        let birth = ServiceBirth {
+            origin: ServiceOrigin::Descendant,
+            process: TaskKey {
+                id: TaskId::from_registry_allocation(NonZeroI32::new(2).unwrap()),
+                serial: TaskSerial::from_registry_allocation(NonZeroU64::new(seq).unwrap()),
+            },
+            thread: EntryThreadGeneration::from_raw(seq),
+            record: record_ref,
+            mm: owner,
+        };
+        control.service.bind(birth).unwrap();
+        let op = ServiceOperation::Fault(FaultInfo {
+            address: UserVa::new(fault_addr),
+            access,
+            cause: match selection {
+                ServiceFaultSupply::Cow(_) => FaultCause::Permission,
+                _ => FaultCause::Translation,
+            },
+        });
+        let request = control
+            .service
+            .publish_with_reply(
+                birth,
+                SnapshotGeneration::INITIAL,
+                op,
+                Some(window.operation.sequence),
+                Some(KernelVa::new(reply_va)),
+            )
+            .unwrap();
+        let task = unsafe {
+            &*self
+                .region
+                .add(EL1_CURRENT_TASKS_OFFSET as usize)
+                .cast::<CurrentTask>()
+        };
+        task.service_notice
+            .publish(request.identity.into())
+            .unwrap();
+
+        let service = unsafe {
+            RetainedNativeService::<(), ()>::take(
+                NonNull::new(self.region).unwrap(),
+                (),
+                self.stage2.core.carrier().raw(),
+                SlotId::new(0),
+                noop_deliver,
+                |_, _, _| panic!("bootstrap reply/control must not pin dynamic metadata"),
+            )
+        }
+        .unwrap()
+        .expect("fault service taken");
+        (service, request.identity, control_ptr, reply_ptr)
+    }
+}
+
+#[test]
+fn soft_child_prepared_fault_publishes_inherited_frame_and_refuses_stale_incarnation() {
+    let mut c = FaultCarrier::new(true);
+    let fault_va = 0x7f00_0000_0000 + (FRAME & 0xffff_f000);
+    let window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.child_owner.carrier(),
+            mm: c.child_owner.mm(),
+            incarnation: c.child_owner.incarnation(),
+            sequence: NonZeroU64::new(10).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+
+    // Negative: stale child incarnation is refused without offering a descriptor.
+    let stale_owner = unsafe {
+        El1MmHandle::from_admitted_owner(
+            c.child_owner.carrier(),
+            c.child_owner.mm(),
+            NonZeroU64::new(c.child_owner.incarnation().get() + 1).unwrap(),
+        )
+    };
+    let stale_window = PortalGrantWindow {
+        operation: PortalOperation {
+            incarnation: stale_owner.incarnation(),
+            ..window.operation
+        },
+        ..window
+    };
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        stale_owner,
+        ServiceFaultSupply::Prepared(stale_window),
+        0x4000,
+        0x3000,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Refused)
+    );
+    assert!(unsafe { &*reply }.window().is_none());
+
+    // Positive: live child prepared fault offers Publish targeting inherited FRAME.
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Prepared(window),
+        0x4200,
+        0x3200,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+    let claim = unsafe { &*reply }
+        .descriptor()
+        .claim_for_mm(CHILD_MM)
+        .unwrap();
+    assert!(
+        matches!(
+            claim.txn().unwrap().op,
+            DescriptorOp::Publish { expected_ipa, .. } if expected_ipa.raw() == FRAME
+        ),
+        "prepared fault must publish inherited FRAME IPA"
+    );
+    drop(claim);
+
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+}
+
+#[test]
+fn soft_child_backing_fault_supplies_anon_and_file_handles_eof_and_rolls_back_cancel() {
+    let mut c = FaultCarrier::new(true);
+    let anon_va = 0x7f00_1000_0000;
+    let anon_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.child_owner.carrier(),
+            mm: c.child_owner.mm(),
+            incarnation: c.child_owner.incarnation(),
+            sequence: NonZeroU64::new(20).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(2).unwrap(),
+        range: ReservationRange::new(anon_va, anon_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: anon_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+
+    // 1. Anonymous backing supply allocates a fresh stage-2 window and offers Prepare.
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Backing(anon_window),
+        0x4400,
+        0x3400,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+    let claim = unsafe { &*reply }
+        .descriptor()
+        .claim_for_mm(CHILD_MM)
+        .unwrap();
+    let supplied_ipa = match claim.txn().unwrap().op {
+        DescriptorOp::Prepare { publication, .. } => publication.ipa,
+        other => panic!("expected Prepare op, got {other:?}"),
+    };
+    assert!(c.stage2.core.live_extent_at(supplied_ipa).is_some());
+    drop(claim);
+
+    // 2. Cancellation before delivery rolls back and unmaps the allocated window (no leak).
+    let cancel_va = 0x7f00_1000_2000;
+    let cancel_window = PortalGrantWindow {
+        operation: PortalOperation {
+            sequence: NonZeroU64::new(21).unwrap(),
+            ..anon_window.operation
+        },
+        range: ReservationRange::new(cancel_va, cancel_va + GUEST_PAGE_BYTES).unwrap(),
+        fault_page: cancel_va,
+        ..anon_window
+    };
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Backing(cancel_window),
+        0x4600,
+        0x3600,
+    );
+    let extents_before = c.stage2.core.reserved_extents().count();
+    assert_eq!(unsafe { &*ctrl }.service.cancel(id), Ok(false));
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Cancelled)
+    );
+    assert!(unsafe { &*reply }.window().is_none());
+    assert_eq!(
+        c.stage2.core.reserved_extents().count(),
+        extents_before,
+        "cancelled backing supply must unmap its freshly allocated stage-2 window"
+    );
+
+    // 3. File-backed fault copies asymmetric source bytes; EOF yields BackingFault (SIGBUS).
+    let file_id =
+        HostBackingIdentity::new(NonZeroU64::new(7).unwrap(), NonZeroU64::new(11).unwrap(), 0);
+    let payload = [0xdeu8, 0xad, 0xbe, 0xef, 0xca, 0xfe, 0xba, 0xbe];
+    let source: Arc<dyn HostBackingRetention> = Arc::new(TestFileSource {
+        id: file_id,
+        bytes: payload.to_vec(),
+    });
+    c.stock
+        .with_live_child_sources(c.child_owner, |sources| sources.inherit(source))
+        .expect("child sources");
+    let file_va = 0x7f00_2000_0000;
+    let file_window = PortalGrantWindow {
+        operation: PortalOperation {
+            sequence: NonZeroU64::new(22).unwrap(),
+            ..anon_window.operation
+        },
+        range: ReservationRange::new(file_va, file_va + GUEST_PAGE_BYTES).unwrap(),
+        fault_page: file_va,
+        host_backing: Some(file_id),
+        ..anon_window
+    };
+    let (svc, id, ctrl, reply) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Backing(file_window),
+        0x4800,
+        0x3800,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+    let claim = unsafe { &*reply }
+        .descriptor()
+        .claim_for_mm(CHILD_MM)
+        .unwrap();
+    let file_ipa = match claim.txn().unwrap().op {
+        DescriptorOp::Prepare { publication, .. } => publication.ipa,
+        other => panic!("expected Prepare op for file backing, got {other:?}"),
+    };
+    let mut got = [0u8; 8];
+    c.stage2.read_gpa_bytes(file_ipa, &mut got).unwrap();
+    assert_eq!(got, payload, "file backing must copy exact source bytes");
+    drop(claim);
+
+    // Past-EOF read -> BackingFault (SIGBUS).
+    let eof_window = PortalGrantWindow {
+        operation: PortalOperation {
+            sequence: NonZeroU64::new(23).unwrap(),
+            ..anon_window.operation
+        },
+        range: ReservationRange::new(file_va + 4096, file_va + 8192).unwrap(),
+        fault_page: file_va + 4096,
+        host_backing: Some(file_id.advance(4096).unwrap()),
+        ..anon_window
+    };
+    let (svc, id, ctrl, _) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Backing(eof_window),
+        0x4a00,
+        0x3a00,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::BackingFault)
+    );
+
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+    assert!(
+        c.stage2.core.live_extent_at(supplied_ipa).is_none(),
+        "teardown must release supplied anonymous backing window"
+    );
+    assert!(
+        c.stage2.core.live_extent_at(file_ipa).is_none(),
+        "teardown must release supplied file backing window"
+    );
+}
+
+#[test]
+fn soft_child_cow_fault_contends_on_busy_editor_then_refills_and_drains_cleanly() {
+    let mut c = FaultCarrier::new(true);
+    let fault_va = 0x7f00_3000_0000;
+    let cow_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.child_owner.carrier(),
+            mm: c.child_owner.mm(),
+            incarnation: c.child_owner.incarnation(),
+            sequence: NonZeroU64::new(30).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(3).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+
+    // 1. Contention ("not now"): held editor completes as OwnerWait(Editor), zero grants issued.
+    let space_idx = c.zone().spaces.find(CHILD_MM).unwrap();
+    let holder = EditorHolder::from_slot(SlotId::new(1));
+    assert!(
+        c.zone()
+            .spaces
+            .fixture_claim_editor(space_idx, CHILD_MM, holder)
+    );
+    let (svc, id, ctrl, _) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Cow(cow_window),
+        0x4c00,
+        0x3c00,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    match unsafe { &*ctrl }.service.consume(id) {
+        Ok(ServiceResult::Wait(wait)) => {
+            assert_eq!(wait.cause(), PortalWaitCause::Editor);
+        }
+        other => panic!("held editor must answer Wait(Editor), got {other:?}"),
+    }
+    assert_eq!(c.cow_pool().ready(CHILD_MM).count(), 0);
+    assert!(c.zone().spaces.fixture_release_editor(space_idx, holder));
+
+    // 2. Retry after editor release refills REFILL_GRANTS COW grants.
+    let (svc, id, ctrl, _) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Cow(cow_window),
+        0x4e00,
+        0x3e00,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+    let ready: Vec<u64> = c
+        .cow_pool()
+        .ready(CHILD_MM)
+        .map(|grant| grant.physical_ipa)
+        .collect();
+    assert_eq!(
+        ready.len(),
+        NativePhysicalGrants::<()>::REFILL_GRANTS,
+        "child COW supply must refill REFILL_GRANTS grants"
+    );
+    for &ipa in &ready {
+        assert!(c.stage2.core.live_extent_at(ipa).is_some());
+    }
+
+    // 3. Stale child incarnation is refused without mutating pool.
+    let stale_owner = unsafe {
+        El1MmHandle::from_admitted_owner(
+            c.child_owner.carrier(),
+            c.child_owner.mm(),
+            NonZeroU64::new(c.child_owner.incarnation().get() + 7).unwrap(),
+        )
+    };
+    let stale_window = PortalGrantWindow {
+        operation: PortalOperation {
+            incarnation: stale_owner.incarnation(),
+            sequence: NonZeroU64::new(31).unwrap(),
+            ..cow_window.operation
+        },
+        ..cow_window
+    };
+    let (svc, id, ctrl, _) = c.take_fault_service(
+        stale_owner,
+        ServiceFaultSupply::Cow(stale_window),
+        0x5000,
+        0x4000,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Refused)
+    );
+
+    // 4. Teardown drains every supplied COW grant window linearly.
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+    for ipa in ready {
+        assert!(
+            c.stage2.core.live_extent_at(ipa).is_none(),
+            "teardown must release supplied COW grant window at {ipa:#x}"
+        );
+    }
+}
+
+#[test]
+fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_selections() {
+    let fault_va = 0x7f00_4000_0000;
+    let noop_wake = |_, _| None;
+
+    // 1. Unadmitted (no CowSupply::GuestGrant stamp): op 6 and EL0 COW both refuse.
+    {
+        let mut c = FaultCarrier::new(false);
+        let root_window = PortalGrantWindow {
+            operation: PortalOperation {
+                carrier: c.stage2.core.carrier().raw(),
+                mm: ReservationMm::new(PARENT_MM).unwrap(),
+                incarnation: NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+                sequence: NonZeroU64::new(40).unwrap(),
+            },
+            mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+            range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+            protection: ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let slots = unsafe {
+            &*c.region
+                .add(EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<MmPortalSlots>()
+        };
+        let slot = slots.grant(CPU as usize).unwrap();
+        assert!(slot.publish_cow_fault_selection(40, root_window));
+        let reply = service_soft_fork_lifecycle_grant(
+            &mut c.stage2,
+            &c.aperture,
+            &c.stock,
+            CpuId::new(CPU),
+            GRANT_OP_COW_SUPPLY,
+            [fault_va, u64::from(CPU), 0],
+            TTBR0,
+            noop_wake,
+        )
+        .unwrap();
+        assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
+        assert!(
+            !try_serve_soft_root_el0_cow_fault(
+                &mut c.stage2,
+                &c.stock,
+                PARENT_MM,
+                fault_va,
+                TTBR0,
+            )
+            .unwrap()
+        );
+        assert!(slot.take_cow_fault_selection(root_window));
+        assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+    }
+
+    // 2. Admitted (CowSupply::GuestGrant): op 6 and EL0 COW both refill and consume selection;
+    //    EL0 COW also releases bound_selections (1 -> 0); teardown frees every window.
+    let mut c = FaultCarrier::new(true);
+    let root_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.stage2.core.carrier().raw(),
+            mm: ReservationMm::new(PARENT_MM).unwrap(),
+            incarnation: NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+            sequence: NonZeroU64::new(41).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(1).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    let slots = unsafe {
+        &*c.region
+            .add(EL1_MM_PORTAL_OFFSET as usize)
+            .cast::<MmPortalSlots>()
+    };
+    let slot = slots.grant(CPU as usize).unwrap();
+    assert!(slot.publish_cow_fault_selection(41, root_window));
+    let reply = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
+    let ready: Vec<u64> = c
+        .cow_pool()
+        .ready(PARENT_MM)
+        .map(|g| g.physical_ipa)
+        .collect();
+    assert_eq!(ready.len(), NativePhysicalGrants::<()>::REFILL_GRANTS);
+
+    // EL0 forwarded root COW fault consumes selection AND decrements bound_selections (1 -> 0).
+    let space_idx = c.zone().spaces.find(PARENT_MM).unwrap();
+    assert!(c.zone().spaces.bind_selection(PARENT_MM));
+    assert_eq!(c.zone().spaces.bound_selections(space_idx), 1);
+    let el0_window = PortalGrantWindow {
+        operation: PortalOperation {
+            sequence: NonZeroU64::new(42).unwrap(),
+            ..root_window.operation
+        },
+        ..root_window
+    };
+    assert!(slot.publish_cow_fault_selection(42, el0_window));
+    assert!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va + 0x18,
+            TTBR0,
+        )
+        .unwrap()
+    );
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
+    assert_eq!(
+        c.zone().spaces.bound_selections(space_idx),
+        0,
+        "root EL0 COW supply must release bound_selections"
+    );
+
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
+    for ipa in ready {
+        assert!(
+            c.stage2.core.live_extent_at(ipa).is_none(),
+            "teardown must release root COW backing window at {ipa:#x}"
+        );
+    }
+    let _ = (COW_GRANT_SIZE, Ordering::Acquire);
+}

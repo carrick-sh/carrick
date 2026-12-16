@@ -60,6 +60,16 @@ impl<'a> RetainedAbiRegion<'a> {
         // whole-MM settlement touches only retired MMs' deferred-return slots.
         Some(unsafe { &*pointer })
     }
+
+    /// The guest's shared COW grant pool in the retained carrier region.
+    pub fn cow_grant_pool(self) -> Option<&'a carrick_el1_abi::CowGrantPool> {
+        let pointer = self.record_ptr::<carrick_el1_abi::CowGrantPool>(
+            carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET as usize,
+        )?;
+        // SAFETY: zero-valid atomic `CowGrantPool` at its fixed ABI offset in
+        // the retained EL1 region for `'a`.
+        Some(unsafe { &*pointer })
+    }
 }
 
 /// Read only a complete aligned terminal record on the stopped CPU's ABI stack.

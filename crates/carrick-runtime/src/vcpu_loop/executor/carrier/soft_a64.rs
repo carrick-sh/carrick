@@ -1167,10 +1167,10 @@ impl SoftA64ExitService {
         Ok(())
     }
 
-    /// Serve a native-owned thread's `ServiceOperation::Fault` ticket on the
-    /// soft carrier's root MM through the shared `RetainedNativeService::supply_fault`
-    /// and `resolve_host_first_touch_with_owner_wait` path. Works both from a
-    /// loaded stop (`finish_service`) and from the idle peer (`service_idle_stop`).
+    /// Serve a native-owned thread's `ServiceOperation::Fault` ticket on soft
+    /// A64: native forked children (`request_mm != root_mm`) and root COW
+    /// refills route through `SoftAarch64Vmm`'s fork-stock supply; root
+    /// `Backing`/`Prepared` faults use `resolve_host_first_touch_with_owner_wait`.
     fn finish_fault_service<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1178,92 +1178,122 @@ impl SoftA64ExitService {
     ) -> Result<(), TrapError> {
         use carrick_aarch64::persistent::Aarch64NativeService as _;
         let request_mm = service.request().identity.birth.mm.mm().raw();
-        let effects = service.supply_fault(|fault, selection| {
-            if !matches!(
-                selection,
-                carrick_core_abi::service::ServiceFaultSupply::Backing(_)
-                    | carrick_core_abi::service::ServiceFaultSupply::Prepared(_)
-            ) {
-                return Err(TrapError::Hypervisor(format!(
-                    "soft A64 native fault service does not serve {selection:?}"
-                )));
-            }
-            let access = match fault.access {
-                carrick_guest_arch::Access::Read => carrick_mmu_core::aarch64::LeafAccess::Read,
-                carrick_guest_arch::Access::Write => carrick_mmu_core::aarch64::LeafAccess::Write,
-                carrick_guest_arch::Access::Execute => {
-                    carrick_mmu_core::aarch64::LeafAccess::Execute
-                }
-            };
-            let kind = match fault.cause {
-                carrick_guest_arch::FaultCause::Translation => {
-                    carrick_mmu_core::aarch64::Stage1FaultKind::Translation
-                }
-                carrick_guest_arch::FaultCause::Permission => {
-                    carrick_mmu_core::aarch64::Stage1FaultKind::Permission
-                }
-                carrick_guest_arch::FaultCause::Declined(_) => return Ok(false),
-            };
-            let mut dispatcher = self
-                .host
-                .dispatcher
-                .lock()
-                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-            let seat = lane.seat_mut();
-            let wake_slot = Arc::clone(&seat.wake_slot);
+        let (root_mm, root_ttbr0) = {
             let SoftSeatView {
                 engine,
                 zone,
                 context,
                 ..
-            } = seat.view()?;
+            } = lane.seat_mut().view()?;
             let context = context.ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 native fault service has no root context".into())
             })?;
             let root_mm = context.shared().mm().id().raw();
-            if request_mm != root_mm {
-                return Err(TrapError::Hypervisor(format!(
-                    "soft A64 native fault MM {request_mm} does not match root MM {root_mm}"
-                )));
-            }
-            // When EL1 parked the faulting native-owned thread and returned via
-            // the idle loop, `TTBR0_EL1` holds the maintenance root rather than
-            // the root process's stage-1 tables. Temporarily install the root's
-            // `TTBR0_EL1` (base + process ASID) so `protect_range` and its TLBI
-            // maintenance target the root MM, then restore `TTBR0_EL1`.
-            let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
-                Some(target) => {
-                    let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
-                    if current != target {
-                        engine
-                            .vcpu_mut()
-                            .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
-                        Some(current)
-                    } else {
-                        None
-                    }
-                }
-                None => None,
+            let root_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
+                Some(ttbr0) => ttbr0,
+                None => engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?,
             };
-            let resolve_result =
-                carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
+            (root_mm, root_ttbr0)
+        };
+        let effects = if request_mm != root_mm {
+            let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+            engine.vm().serve_native_child_fault(service)?
+        } else if matches!(
+            service.fault_selection(),
+            Some(carrick_core_abi::service::ServiceFaultSupply::Cow(_))
+        ) {
+            let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
+            engine
+                .vm()
+                .serve_native_root_cow_fault(service, root_ttbr0)?
+        } else {
+            service.supply_fault(|fault, selection| {
+                if !matches!(
+                    selection,
+                    carrick_core_abi::service::ServiceFaultSupply::Backing(_)
+                        | carrick_core_abi::service::ServiceFaultSupply::Prepared(_)
+                ) {
+                    return Err(TrapError::Hypervisor(format!(
+                        "soft A64 native fault service does not serve {selection:?}"
+                    )));
+                }
+                let access = match fault.access {
+                    carrick_guest_arch::Access::Read => {
+                        carrick_mmu_core::aarch64::LeafAccess::Read
+                    }
+                    carrick_guest_arch::Access::Write => {
+                        carrick_mmu_core::aarch64::LeafAccess::Write
+                    }
+                    carrick_guest_arch::Access::Execute => {
+                        carrick_mmu_core::aarch64::LeafAccess::Execute
+                    }
+                };
+                let kind = match fault.cause {
+                    carrick_guest_arch::FaultCause::Translation => {
+                        carrick_mmu_core::aarch64::Stage1FaultKind::Translation
+                    }
+                    carrick_guest_arch::FaultCause::Permission => {
+                        carrick_mmu_core::aarch64::Stage1FaultKind::Permission
+                    }
+                    carrick_guest_arch::FaultCause::Declined(_) => return Ok(false),
+                };
+                let mut dispatcher = self
+                    .host
+                    .dispatcher
+                    .lock()
+                    .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+                let seat = lane.seat_mut();
+                let wake_slot = Arc::clone(&seat.wake_slot);
+                let SoftSeatView {
                     engine,
-                    &mut dispatcher,
-                    zone.and_then(SoftZone::participation_mut),
+                    zone,
                     context,
-                    &wake_slot,
-                    fault.address.raw(),
-                    Some(access),
-                    Some(kind),
-                );
-            if let Some(saved) = saved_ttbr0 {
-                engine
-                    .vcpu_mut()
-                    .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
-            }
-            let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
-            Ok(resolved)
-        })?;
+                    ..
+                } = seat.view()?;
+                let context = context.ok_or_else(|| {
+                    TrapError::Hypervisor(
+                        "soft A64 native fault service has no root context".into(),
+                    )
+                })?;
+                // When EL1 parked the faulting native-owned thread and returned via
+                // the idle loop, `TTBR0_EL1` holds the maintenance root rather than
+                // the root process's stage-1 tables. Temporarily install the root's
+                // `TTBR0_EL1` (base + process ASID) so `protect_range` and its TLBI
+                // maintenance target the root MM, then restore `TTBR0_EL1`.
+                let saved_ttbr0 = match zone.as_deref().map(SoftZone::root_ttbr0) {
+                    Some(target) => {
+                        let current = engine.vcpu().get_sys_reg(carrick_hal::SysReg::Ttbr0)?;
+                        if current != target {
+                            engine
+                                .vcpu_mut()
+                                .set_sys_reg(carrick_hal::SysReg::Ttbr0, target)?;
+                            Some(current)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                };
+                let resolve_result =
+                    carrick_kernel::dispatch::carrier_loop::resolve_host_first_touch_with_owner_wait(
+                        engine,
+                        &mut dispatcher,
+                        zone.and_then(SoftZone::participation_mut),
+                        context,
+                        &wake_slot,
+                        fault.address.raw(),
+                        Some(access),
+                        Some(kind),
+                    );
+                if let Some(saved) = saved_ttbr0 {
+                    engine
+                        .vcpu_mut()
+                        .set_sys_reg(carrick_hal::SysReg::Ttbr0, saved)?;
+                }
+                let (resolved, _owner_waits) = resolve_result.map_err(TrapError::Hypervisor)?;
+                Ok(resolved)
+            })?
+        };
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
         }
@@ -1272,12 +1302,15 @@ impl SoftA64ExitService {
 
     /// Serve a native-owned thread's `ServiceOperation::HostFile` ticket
     /// through the shared `serve_host_root_file` / `serve_native_host_file_for`
-    /// dispatcher path used by x86 CPL0 (`cpl0.rs:native_host_file_server`).
+    /// dispatcher path, wiring native child byte sources and `/proc/self/exe`
+    /// identity through `SoftAarch64Vmm::with_live_child_sources`.
     fn finish_host_file_service<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
         service: SoftNativeService,
     ) -> Result<(), TrapError> {
+        use carrick_aarch64::persistent::Aarch64NativeService as _;
+        let request = service.request();
         let resources = {
             let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
                 TrapError::Hypervisor(
@@ -1286,22 +1319,46 @@ impl SoftA64ExitService {
             })?;
             carrick_kernel::dispatch::resources::HostRootResources::capture(context)
         };
-        let effects = service.supply_host_file(|request, record| {
-            let dispatcher = self
-                .host
-                .dispatcher
-                .lock()
-                .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
-            let served = match request.identity.birth.origin {
-                carrick_core_abi::service::ServiceOrigin::Initial => dispatcher
-                    .serve_host_root_file(&resources, record, Some(request.identity.birth.record)),
-                carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
-                    .serve_native_host_file_for(record, None, request.identity.birth.record),
-            };
-            served
-                .map(carrick_kernel::dispatch::native_files::NativeHostFileServed::into_reply)
-                .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)
-        })?;
+        let is_descendant = matches!(
+            request.identity.birth.origin,
+            carrick_core_abi::service::ServiceOrigin::Descendant
+        );
+        let owner = request.identity.birth.mm;
+        let effects = service.supply_host_file_with_sources(
+            |edit| {
+                if !is_descendant {
+                    return None;
+                }
+                let SoftSeatView { engine, .. } = lane.seat_mut().view().ok()?;
+                engine.vm().with_live_child_sources(owner, |sources| {
+                    edit(sources);
+                })
+            },
+            |request, record, executable| {
+                let dispatcher = self
+                    .host
+                    .dispatcher
+                    .lock()
+                    .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)?;
+                let served = match request.identity.birth.origin {
+                    carrick_core_abi::service::ServiceOrigin::Initial => dispatcher
+                        .serve_host_root_file(
+                            &resources,
+                            record,
+                            Some(request.identity.birth.record),
+                        ),
+                    carrick_core_abi::service::ServiceOrigin::Descendant => dispatcher
+                        .serve_native_host_file_for(
+                            record,
+                            executable,
+                            request.identity.birth.record,
+                        ),
+                };
+                served
+                    .map(carrick_kernel::dispatch::native_files::NativeHostFileServed::into_reply)
+                    .map_err(|_| carrick_hal::fork_stock::NativeHostFileRefused)
+            },
+        )?;
         for target in effects.sgi_slots() {
             carrick_kernel::el1_zone::resched_slot(target);
         }

@@ -549,6 +549,10 @@ fn every_native_exclusion_site_settles_owed_returns() {
             None,
         ),
         (
+            "carrick-aarch64/src/fork_crossing.rs",
+            Some("settle_arm_exclusion("),
+        ),
+        (
             "carrick-x86-cpl0-host/src/cpl0_return_settlement.rs",
             Some("self.settle_excluded("),
         ),

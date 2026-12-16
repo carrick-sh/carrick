@@ -349,7 +349,7 @@ pub fn retain_ring_record<T, P>(
 /// validates the request's MM against `execution`, retains the `PortalGrantSlot`
 /// (bootstrap or dynamic extent), authenticates the slot window's exact
 /// `(carrier, mm, incarnation, generation)`, and settles physical + table
-/// custody through [`ForkStock::settle_child_descriptor_reply`] under the
+/// custody through [`carrick_hal::fork_stock::ForkStock::settle_child_descriptor_reply`] under the
 /// sealed `ChildIncarnation`.
 ///
 /// Updates `settlement` in place (`accept` on `Ok(true)`, `refuse` on
@@ -526,6 +526,689 @@ pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, 
     CowSupplyDecision::Root { execution, window }
 }
 
+pub use carrick_sched_core::{AARCH64_ROOT_ADDRESS_MASK, ExcludedEditor, WakeEffects};
+
+/// Result of running a step under exclusive editor access on an AArch64 MM.
+pub enum ArmExcludedOutcome<R> {
+    /// Editor exclusion was acquired, `f` ran, and the exclusion was released.
+    Served(R),
+    /// Another holder held the editor across the observed revision ("not now").
+    Wait(carrick_core_abi::PortalOwnerWait),
+}
+
+/// Settle one excluded AArch64 MM's COW completions (`settle_cow`) and, when
+/// `child_root_and_loan` identifies a live native child, its ring-owned owed
+/// returns through [`carrick_hal::return_settlement::settle_cow_then_returns`]
+/// (#1482 P0-3). Every editor exclusion in this module calls this before
+/// proceeding.
+#[allow(clippy::too_many_arguments)]
+pub fn settle_arm_exclusion<V, C, R, L>(
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    venue: &V,
+    lock: &carrick_hal::return_settlement::SettlementLock,
+    excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    deliver: &dyn for<'a> Fn(
+        &'a carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'a,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    settle_cow: C,
+    reclaim_retired: R,
+    child_root_and_loan: L,
+) -> Result<Option<carrick_hal::return_settlement::PauseSettlement>, carrick_hal::TrapError>
+where
+    V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+{
+    use carrick_core::mm::owed_returns::{
+        ArmAnonymousDecode, OwedTerminalRefusal, RetiredTerminal, clear_retired_terminals,
+        owed_retired_terminals,
+    };
+    use carrick_core_abi::service::refusal::BrokenReason;
+    use carrick_el1_abi::{OwedReturnRetirement, ReturnJournal, ReturnSettlementRequest};
+    use carrick_hal::return_settlement::{
+        CowSettled, ExclusionSettlement, PauseSettlement, ReturnJournalAccess,
+        ReturnSettlementError, pause_settlement, settle_cow_then_returns,
+        settle_ring_owned_returns,
+    };
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    struct ArmRootJournal<'a> {
+        table: &'a ArmAbsentSourceTable,
+        release: carrick_sched_core::spaces::notification::SpaceReleaseVenue<
+            'a,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+        index: usize,
+        mm: carrick_el1_abi::ReservationMm,
+    }
+    impl ReturnJournalAccess for ArmRootJournal<'_> {
+        type Error = carrick_core::mm::reservation::Refusal;
+        fn with_journal<Out>(
+            &self,
+            step: impl FnOnce(&mut dyn ReturnJournal) -> Result<Out, Self::Error>,
+        ) -> Result<Out, Self::Error> {
+            let mut journal =
+                carrick_core::mm::reservation::RootReleaseVenue::new(self.table, self.release)?
+                    .lock_returns(self.index, self.mm)?;
+            step(&mut journal)
+        }
+    }
+
+    struct ArmOwedReturns<'a, V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> {
+        venue: &'a V,
+        root: u64,
+        failed: bool,
+    }
+    impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> ArmOwedReturns<'_, V> {
+        fn word(&self, pa: u64) -> Option<&AtomicU64> {
+            let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
+                self.venue,
+                carrick_guest_arch::FrameGpa::new(pa),
+            )
+            .ok()?;
+            // SAFETY: physical custody resolved an aligned word of a retained
+            // table page; descriptor words are accessed atomically.
+            Some(unsafe { &*pointer })
+        }
+    }
+    impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized> OwedReturnRetirement
+        for ArmOwedReturns<'_, V>
+    {
+        type Prepared = Vec<RetiredTerminal>;
+        type Error = OwedTerminalRefusal;
+        fn prepare(
+            &mut self,
+            request: &ReturnSettlementRequest,
+        ) -> Result<Self::Prepared, Self::Error> {
+            let mut terminals = Vec::new();
+            for owed in request.iter() {
+                owed_retired_terminals::<ArmAnonymousDecode>(
+                    &|pa| self.word(pa).map(|word| word.load(Ordering::Acquire)),
+                    self.root,
+                    owed.range.start(),
+                    owed.range.len(),
+                    &mut |terminal| terminals.push(terminal),
+                )?;
+            }
+            Ok(terminals)
+        }
+        fn apply(&mut self, terminals: Self::Prepared) {
+            self.failed = !clear_retired_terminals(
+                &|pa, current, new| {
+                    self.word(pa).map(|word| {
+                        word.compare_exchange(current, new, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                    })
+                },
+                &terminals,
+            );
+        }
+    }
+
+    struct ArmExclusion<'a, V: ?Sized, C, R, L> {
+        region: RetainedAbiRegion<'a>,
+        zone: &'a carrick_el1_abi::ZoneTables,
+        venue: &'a V,
+        lock: &'a carrick_hal::return_settlement::SettlementLock,
+        deliver: &'a dyn for<'z> Fn(
+            &'z carrick_el1_abi::ZoneTables,
+            carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                'z,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >,
+        ),
+        settle_cow: Option<C>,
+        reclaim_retired: Option<R>,
+        child_root_and_loan: Option<L>,
+    }
+    impl<V, C, R, L> ExclusionSettlement for ArmExclusion<'_, V, C, R, L>
+    where
+        V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
+        C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+        R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
+        L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    {
+        type Error = carrick_hal::TrapError;
+        type Returns = Option<PauseSettlement>;
+
+        fn settle_cow_completions(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            if let Some(settle_cow) = self.settle_cow.take() {
+                settle_cow(excluded)?;
+            }
+            Ok(())
+        }
+
+        fn reclaim_retired_holders(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            if let Some(reclaim_retired) = self.reclaim_retired.take() {
+                reclaim_retired(excluded)?;
+            }
+            Ok(())
+        }
+
+        fn settle_owed_returns(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+            cow: &CowSettled<'_>,
+        ) -> Result<Option<PauseSettlement>, carrick_hal::TrapError> {
+            let Some(mm) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
+                return Ok(None);
+            };
+            let Some(table_ptr) = self.region.record_ptr::<ArmAbsentSourceTable>(
+                carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize,
+            ) else {
+                return Ok(None);
+            };
+            let Some(index) = self.zone.spaces.find(mm.raw()) else {
+                return Ok(None);
+            };
+            let Some((root, loan_pending)) = self
+                .child_root_and_loan
+                .take()
+                .and_then(|lookup| lookup(mm))
+            else {
+                return Ok(None);
+            };
+            let guard = self.lock.lock(excluded);
+            let deliver = self.deliver;
+            let forward = |zone: &carrick_el1_abi::ZoneTables,
+                           _: carrick_sched_core::Waker,
+                           effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+                '_,
+                carrick_el1_abi::Aarch64ParkedContext,
+            >| deliver(zone, effects);
+            let release = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+                zone: self.zone,
+                waker: carrick_sched_core::Waker::Host,
+                deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                    &forward,
+                ),
+            };
+            // SAFETY: `table_ptr` belongs to `self.region` and matches
+            // `RetiredReservationTable` layout (asserted at compile time).
+            let journal = ArmRootJournal {
+                table: unsafe { &*table_ptr },
+                release,
+                index: index.index(),
+                mm,
+            };
+            let mut backend = ArmOwedReturns {
+                venue: self.venue,
+                root: root.address().raw(),
+                failed: false,
+            };
+            let outcome = settle_ring_owned_returns(
+                excluded,
+                cow,
+                &guard,
+                loan_pending,
+                &journal,
+                &mut backend,
+            );
+            if backend.failed {
+                return Err(carrick_hal::TrapError::ServiceBroken {
+                    reason: BrokenReason::OwedReturnChangedUnderExclusion,
+                    detail: format!("ARM native owed return of MM {}", mm.raw()),
+                });
+            }
+            pause_settlement(&outcome).map(Some).ok_or_else(|| {
+                let reason = match &outcome {
+                    Err(ReturnSettlementError::Backend(refusal)) => refusal.broken(),
+                    _ => BrokenReason::OwedReturnLiveTerminal,
+                };
+                carrick_hal::TrapError::ServiceBroken {
+                    reason,
+                    detail: format!("ARM native owed return of MM {}: {outcome:?}", mm.raw()),
+                }
+            })
+        }
+    }
+
+    settle_cow_then_returns(
+        &mut ArmExclusion {
+            region,
+            zone,
+            venue,
+            lock,
+            deliver,
+            settle_cow: Some(settle_cow),
+            reclaim_retired: Some(reclaim_retired),
+            child_root_and_loan: Some(child_root_and_loan),
+        },
+        excluded,
+    )
+}
+
+/// Contend for exclusive editor access on `handle`'s MM space in `zone` using
+/// the shared `ContentionSource` ("not now" returns `ArmExcludedOutcome::Wait`,
+/// never an errno or fatal), settle COW completions and owed returns through
+/// [`settle_arm_exclusion`], run `f` under `&ExcludedEditor`, and release the
+/// exclusion (delivering any woken space waiters). Shared by HVF and soft A64.
+#[allow(clippy::too_many_arguments)]
+pub fn with_arm_mm_excluded_contending<R>(
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    lock: &carrick_hal::return_settlement::SettlementLock,
+    handle: carrick_el1_abi::El1MmHandle,
+    deliver: &dyn for<'a> Fn(
+        &'a carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'a,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    settle_cow: impl FnOnce(
+        &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>,
+    child_root_and_loan: impl FnOnce(
+        carrick_el1_abi::ReservationMm,
+    ) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
+) -> Result<ArmExcludedOutcome<R>, carrick_hal::TrapError> {
+    use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
+    use carrick_sched_core::refusal::{
+        Attempt, ContentionSource, InvariantKind, Refusal, ReleaseCause, Settled,
+    };
+    use carrick_sched_core::spaces::notification::{
+        ExclusionRefusal, SpaceAccess, SpaceReleaseVenue, SpaceWaitCause, SpaceWakeDelivery,
+    };
+
+    let stale = || carrick_hal::TrapError::Hypervisor("ARM MM editor exclusion mismatch".into());
+    let mm = core::num::NonZeroU64::new(handle.mm().raw()).ok_or_else(stale)?;
+    let entry = zone.space_entry(mm).ok_or_else(stale)?;
+    let source = entry
+        .notifications(handle.incarnation())
+        .map_err(|_| stale())?;
+    let index = zone.spaces.find(handle.mm().raw()).ok_or_else(stale)?;
+    let forward = |zone: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| deliver(zone, effects);
+    let access = SpaceAccess::notified(SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: SpaceWakeDelivery::Captured(&forward),
+    });
+    let exclusion =
+        match source.contend(
+            || match access.try_exclude_editor(index, handle.mm().raw()) {
+                Ok(exclusion) => Ok(exclusion),
+                Err(ExclusionRefusal::Busy) => Err(Attempt::Contended(ReleaseCause::Space(
+                    SpaceWaitCause::Editor,
+                ))),
+                Err(ExclusionRefusal::Stale) => {
+                    Err(Attempt::<()>::Settled(Settled::Invariant(InvariantKind {
+                        domain: "arm_native_service_exclusion",
+                        code: 1,
+                    })))
+                }
+            },
+        ) {
+            Ok(exclusion) => exclusion,
+            Err(Refusal::Contended(ticket)) => {
+                // SAFETY: `zone` belongs to the retained carrier region that
+                // authenticated `handle`.
+                let authority = unsafe { PortalWaitAuthority::from_retained_zone(zone, handle) };
+                let wait = ticket.into_portal_wait(&authority).map_err(|_| stale())?;
+                return Ok(ArmExcludedOutcome::Wait(wait));
+            }
+            Err(Refusal::Invariant(_)) | Err(Refusal::Guest(())) => return Err(stale()),
+        };
+    let _ = settle_arm_exclusion(
+        region,
+        zone,
+        venue,
+        lock,
+        exclusion.proof(),
+        deliver,
+        settle_cow,
+        |_| Ok(()),
+        child_root_and_loan,
+    )?;
+    let result = f(exclusion.proof())?;
+    drop(exclusion);
+    Ok(ArmExcludedOutcome::Served(result))
+}
+
+/// Non-blocking single-attempt editor exclusion on `mm_raw` in `zone` (for
+/// synchronous stopped-CPU crossings such as op 6 and root EL0 COW faults).
+/// Settles COW completions and owed returns through [`settle_arm_exclusion`].
+/// Returns `Ok(None)` if `mm_raw` is absent or currently busy.
+#[allow(clippy::too_many_arguments)]
+pub fn with_arm_mm_excluded_now<R>(
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    lock: &carrick_hal::return_settlement::SettlementLock,
+    mm_raw: u64,
+    deliver: &dyn for<'a> Fn(
+        &'a carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'a,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    settle_cow: impl FnOnce(
+        &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>,
+    child_root_and_loan: impl FnOnce(
+        carrick_el1_abi::ReservationMm,
+    ) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
+) -> Result<Option<R>, carrick_hal::TrapError> {
+    let Some(index) = zone.spaces.find(mm_raw) else {
+        return Ok(None);
+    };
+    let forward = |zone: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| deliver(zone, effects);
+    let access = carrick_sched_core::spaces::notification::SpaceAccess::notified(
+        carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(
+                &forward,
+            ),
+        },
+    );
+    let Ok(exclusion) = access.try_exclude_editor(index, mm_raw) else {
+        return Ok(None);
+    };
+    let _ = settle_arm_exclusion(
+        region,
+        zone,
+        venue,
+        lock,
+        exclusion.proof(),
+        deliver,
+        settle_cow,
+        |_| Ok(()),
+        child_root_and_loan,
+    )?;
+    let result = f(exclusion.proof())?;
+    drop(exclusion);
+    Ok(Some(result))
+}
+
+/// Number of split page tables the first EL1 COW write at `va` under `root`
+/// must link: walks the live stage-1 tree through `venue` and returns `Some`
+/// only when the terminal is an EL1-private, COW-armed, Linux-writable page or
+/// block. Shared by HVF and soft A64.
+pub fn arm_cow_fault_split(
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    root: carrick_guest_arch::RootGpa,
+    va: u64,
+) -> Option<usize> {
+    use carrick_mmu_core::aarch64::descriptor_txn::guest_cow::{
+        is_guest_cow_write_leaf, split_tables_for_level,
+    };
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    let mut table = root.address().raw();
+    for (level, shift) in [39u64, 30, 21, 12].into_iter().enumerate() {
+        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
+            venue,
+            carrick_guest_arch::FrameGpa::new(table + ((va >> shift) & 511) * 8),
+        )
+        .ok()?;
+        // SAFETY: retained stock/root tables under active MM editor exclusion;
+        // every descriptor word is read atomically.
+        let descriptor = unsafe { &*pointer }.load(Ordering::Acquire);
+        if level == 3 || descriptor & 3 != 3 {
+            return is_guest_cow_write_leaf(level, descriptor)
+                .then(|| split_tables_for_level(level));
+        }
+        table = descriptor & 0x0000_ffff_ffff_f000;
+    }
+    None
+}
+
+struct ArmAbsentSourceGeometry;
+impl carrick_core::mm::reservation::ReservationGeometry for ArmAbsentSourceGeometry {
+    const RESERVATIONS_OFFSET: usize = carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize;
+    const ZONE_OFFSET: usize = carrick_el1_abi::EL1_ZONE_OFFSET as usize;
+    const BOOTSTRAP_BASE: u64 = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_BASE;
+    const BOOTSTRAP_SIZE: u64 = carrick_el1_abi::EL1_BOOTSTRAP_METADATA_SIZE;
+    const USER_VA_END: u64 = carrick_guest_arch::AARCH64_USER_VA_END;
+    const ROOT_HINT_VENUE: carrick_core_abi::AnonymousHintVenue =
+        carrick_core_abi::AnonymousHintVenue::Host;
+    fn authorizes_identity_write(address: u64, len: u64) -> bool {
+        carrick_el1_abi::CarrickIdentityWriteRange::authorizes(address, len)
+    }
+    fn authorizes_internal_read(address: u64, len: u64) -> bool {
+        carrick_el1_abi::CarrickInternalReadRange::authorizes(address, len)
+    }
+}
+
+struct ArmAbsentSourcePolicy;
+impl carrick_core::mm::reservation::ReservationPolicy for ArmAbsentSourcePolicy {
+    fn validates_layout(_: carrick_core_abi::Layout) -> bool {
+        false
+    }
+    fn external_anonymous_aperture(
+        _: carrick_core_abi::Layout,
+        _: carrick_core_abi::ReservationRange,
+        _: u64,
+        _: carrick_core_abi::AnonymousHintVenue,
+    ) -> bool {
+        false
+    }
+    fn active_value(_: carrick_core_abi::ReservationPolicyPayload) -> u64 {
+        0
+    }
+    fn apply_value(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64) {}
+    fn admits_charges(
+        _: carrick_core_abi::ReservationPolicyPayload,
+        _: carrick_core::mm::reservation::Charges,
+        _: carrick_core::mm::reservation::Charges,
+        _: carrick_core::mm::reservation::Charges,
+    ) -> Result<(), carrick_core::mm::reservation::Refusal> {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn update_limits(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64, _: u64) {}
+    fn update_external_charges(_: &mut carrick_core_abi::ReservationPolicyPayload, _: u64, _: u64) {
+    }
+    fn authenticates_maintenance(
+        _: carrick_core_abi::Layout,
+        _: carrick_core_abi::ReservationRequest,
+        _: u64,
+    ) -> bool {
+        false
+    }
+    fn validates_attributes(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: carrick_core_abi::ReservationNodeFlags,
+    ) -> bool {
+        false
+    }
+    fn inherits(_: &carrick_core_abi::ReservationNodeData) -> bool {
+        false
+    }
+    fn place<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core::mm::reservation::Placement,
+        _: carrick_guest_arch::GuestLen,
+    ) -> Result<carrick_core_abi::ReservationRange, carrick_core::mm::reservation::Refusal> {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mmap<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core::mm::reservation::Placement,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core_abi::ReservationProtection,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mmap_private_file<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core::mm::reservation::Placement,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core_abi::ReservationProtection,
+        _: carrick_core_abi::HostBackingIdentity,
+        _: carrick_core_abi::FileMapSharing,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn mremap<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_core_abi::ReservationRange,
+        _: carrick_guest_arch::GuestLen,
+        _: carrick_core::mm::reservation::MoveTarget,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn brk<M: carrick_core_abi::ReservationPolicyAccess>(
+        _: &mut M,
+        _: carrick_guest_arch::UserVa,
+    ) -> Result<carrick_core::mm::reservation::Decision, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn root_editable(_: &carrick_core_abi::ReservationNodeData) -> bool {
+        false
+    }
+    fn flags(_: &carrick_core_abi::ReservationNodeData) -> carrick_core_abi::ReservationNodeFlags {
+        const EMPTY: carrick_core_abi::ReservationNodeFlags =
+            match carrick_core_abi::ReservationNodeFlags::from_bits(0) {
+                Some(flags) => flags,
+                None => unreachable!(),
+            };
+        EMPTY
+    }
+    fn protection(
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> carrick_core_abi::ReservationProtection {
+        carrick_core_abi::ReservationProtection::NONE
+    }
+    fn protection_ceiling(
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> carrick_core_abi::ReservationProtection {
+        carrick_core_abi::ReservationProtection::NONE
+    }
+    fn charged_data(_: &carrick_core_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charged_locked(_: &carrick_core_abi::ReservationNodeData) -> u64 {
+        0
+    }
+    fn charges_within(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: u64,
+        _: u64,
+    ) -> carrick_core::mm::reservation::Charges {
+        carrick_core::mm::reservation::Charges::default()
+    }
+    fn mapping(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: carrick_core_abi::ReservationGeneration,
+    ) -> Result<carrick_core::mm::reservation::Mapping, carrick_core::mm::reservation::Refusal>
+    {
+        Err(carrick_core::mm::reservation::Refusal::Invalid)
+    }
+    fn same_mapping(
+        _: &carrick_core_abi::ReservationNodeData,
+        _: &carrick_core_abi::ReservationNodeData,
+    ) -> bool {
+        false
+    }
+    fn charges_data(
+        _: carrick_core_abi::ReservationNodeFlags,
+        _: carrick_core_abi::ReservationProtection,
+    ) -> bool {
+        false
+    }
+}
+
+type ArmAbsentSourceTable = carrick_core::mm::reservation::SharedReservations<
+    ArmAbsentSourcePolicy,
+    ArmAbsentSourceGeometry,
+>;
+const _: () = assert!(
+    core::mem::size_of::<ArmAbsentSourceTable>()
+        == core::mem::size_of::<carrick_core::mm::reservation::RetiredReservationTable>()
+);
+const _: () = assert!(
+    core::mem::align_of::<ArmAbsentSourceTable>()
+        == core::mem::align_of::<carrick_core::mm::reservation::RetiredReservationTable>()
+);
+const _: () = assert!(
+    ArmAbsentSourceTable::LAYOUT_HASH
+        == carrick_core::mm::reservation::RetiredReservationTable::LAYOUT_HASH
+);
+
+/// Classify a native child file-fault whose host byte source is no longer
+/// retained by the carrier (`Rerun` on sibling unmap race, `Wait` on held
+/// reservation root, or `Err` on broken invariant if the mapping incarnation is
+/// still live). Personality-neutral and shared by every AArch64 carrier.
+pub fn answer_arm_absent_file_source<R: carrick_core_abi::MetadataExtentResolver>(
+    region: RetainedAbiRegion<'_>,
+    zone: &carrick_el1_abi::ZoneTables,
+    owner: carrick_el1_abi::El1MmHandle,
+    resolver: &R,
+    deliver: &dyn for<'z> Fn(
+        &'z carrick_el1_abi::ZoneTables,
+        carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            'z,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >,
+    ),
+    window: carrick_el1_abi::PortalGrantWindow,
+) -> Result<carrick_core::mm::reservation::AbsentFileSourceAnswer, carrick_hal::TrapError> {
+    let stale = || carrick_hal::TrapError::Hypervisor("absent file source root mismatch".into());
+    let table_ptr = region
+        .record_ptr::<ArmAbsentSourceTable>(carrick_el1_abi::EL1_RESERVATIONS_OFFSET as usize)
+        .ok_or_else(stale)?;
+    let bootstrap = region
+        .record_ptr::<u8>(carrick_el1_abi::EL1_BOOTSTRAP_METADATA_OFFSET as usize)
+        .and_then(core::ptr::NonNull::new)
+        .ok_or_else(stale)?;
+    let forward = |zone: &carrick_el1_abi::ZoneTables,
+                   _: carrick_sched_core::Waker,
+                   effects: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+        '_,
+        carrick_el1_abi::Aarch64ParkedContext,
+    >| deliver(zone, effects);
+    let release = carrick_sched_core::spaces::notification::SpaceReleaseVenue {
+        zone,
+        waker: carrick_sched_core::Waker::Host,
+        deliver: carrick_sched_core::spaces::notification::SpaceWakeDelivery::Captured(&forward),
+    };
+    // SAFETY: `table_ptr` and `bootstrap` belong to `region`, which shares the
+    // exact layout of `RetiredReservationTable` (asserted at compile time),
+    // and `zone` is the retained carrier region's authenticated zone table.
+    unsafe {
+        carrick_core::mm::reservation::answer_absent_file_source(
+            &*table_ptr,
+            release,
+            owner,
+            resolver,
+            bootstrap,
+            window,
+        )
+    }
+    .map_err(|kind| carrick_hal::TrapError::Hypervisor(format!("{} ({})", kind.domain, kind.code)))
+}
+
 /// Serve op 10 (`GRANT_OP_CHILD_RECLAIM`) on AArch64: authenticates the
 /// retired terminal binding and maintenance (`idle_ttbr`) root, then drives
 /// [`reclaim_fork_stock`].
@@ -659,11 +1342,13 @@ pub fn serve_wait_channel_wake(
 /// `PendingRetirement` terminal binding and live `ttbr0` root directly
 /// (never via a bare `child_root` side lookup), excludes the MM's editor,
 /// runs carrier hooks (`on_excluded`, `before_retire`), quarantines the child
-/// via [`ForkStock::retire_child`] (full `ChildIncarnation` authentication),
+/// via [`carrick_hal::fork_stock::ForkStock::retire_child`] (full `ChildIncarnation` authentication),
 /// and accepts terminal state in `zone`.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_child_retire(
     region: RetainedAbiRegion<'_>,
+    venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
+    lock: &carrick_hal::return_settlement::SettlementLock,
     cpu: carrick_guest_arch::CpuId,
     args: [u64; 3],
     ttbr0: u64,
@@ -675,6 +1360,8 @@ pub fn serve_child_retire(
         >,
     ),
     on_excluded: impl FnOnce(
+        RetainedAbiRegion<'_>,
+        GrantExecution,
         &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError>,
     before_retire: impl FnOnce(
@@ -745,7 +1432,17 @@ pub fn serve_child_retire(
     let Ok(exclusion) = access.try_exclude_editor(index, binding.mm.raw()) else {
         return Ok(denied);
     };
-    on_excluded(exclusion.proof())?;
+    let _ = settle_arm_exclusion(
+        region,
+        zone,
+        venue,
+        lock,
+        exclusion.proof(),
+        deliver,
+        |excluded| on_excluded(region, execution, excluded),
+        |_| Ok(()),
+        |_| Some((execution.context.root, false)),
+    )?;
     drop(exclusion);
     if !before_retire(region, zone, execution) {
         return Ok(denied);

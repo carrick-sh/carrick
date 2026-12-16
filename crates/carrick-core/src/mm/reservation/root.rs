@@ -1808,6 +1808,12 @@ impl<
             ReservationIncarnation::new(n.incarnation)?,
         ))
     }
+    /// The committed incarnation of the node covering `address`, independent of
+    /// personality policy decoding. Used by neutral absent-source checks.
+    pub fn node_incarnation(&mut self, address: u64) -> Option<ReservationIncarnation> {
+        let n = self.node_at(address)?;
+        ReservationIncarnation::new(n.incarnation)
+    }
     /// Observe one committed generation in address order, one node read per
     /// node, adjacent nodes of one Linux mapping merged into one visit. The
     /// root guard excludes publication for the whole walk; a pending proposal

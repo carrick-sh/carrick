@@ -142,27 +142,55 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
             },
         )),
         GRANT_OP_COW_SUPPLY => {
-            let state = stock.lock();
-            Ok(
-                match classify_native_cow_supply(&state.owner, region, cpu, ttbr0, args[0], args[1])
-                {
-                    CowSupplyDecision::NativeChild => [METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0],
-                    CowSupplyDecision::Root { .. } | CowSupplyDecision::Denied => {
-                        [METADATA_GRANT_ERR_DENIED, 0, 0, 0]
+            let decision = {
+                let state = stock.lock();
+                classify_native_cow_supply(&state.owner, region, cpu, ttbr0, args[0], args[1])
+            };
+            match decision {
+                CowSupplyDecision::NativeChild => Ok([METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0]),
+                CowSupplyDecision::Root { execution, window } => {
+                    if super::fault_supply::serve_soft_root_cow_op6(
+                        stage2,
+                        stock,
+                        region,
+                        cpu,
+                        execution.context.root,
+                        window,
+                    )? {
+                        Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
+                    } else {
+                        Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0])
                     }
+                }
+                CowSupplyDecision::Denied => Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]),
+            }
+        }
+        GRANT_OP_CHILD_RETIRE => {
+            let crossing_stage2 = SoftCrossingStage2::new(stage2);
+            serve_child_retire(
+                region,
+                &crossing_stage2,
+                stock.return_settlement(),
+                cpu,
+                args,
+                ttbr0,
+                &carrick_kernel::el1_zone::complete_host_object_wake,
+                |region, execution, excluded| {
+                    if let Some(pool) = region.cow_grant_pool() {
+                        stock.lock().owner.settle_native_cow_grants_for_execution(
+                            &mut NoTableLedger,
+                            execution,
+                            pool,
+                            excluded,
+                        )?;
+                        pool.release_mm(excluded);
+                    }
+                    Ok(())
                 },
+                |_, _, _| true,
+                |execution, retire| stock.lock().owner.retire_child(execution, retire),
             )
         }
-        GRANT_OP_CHILD_RETIRE => serve_child_retire(
-            region,
-            cpu,
-            args,
-            ttbr0,
-            &carrick_kernel::el1_zone::complete_host_object_wake,
-            |_| Ok(()),
-            |_, _, _| true,
-            |execution, retire| stock.lock().owner.retire_child(execution, retire),
-        ),
         GRANT_OP_CHILD_RECLAIM => {
             let crossing_stage2 = SoftCrossingStage2::new(stage2);
             let mut state = stock.lock();
@@ -378,8 +406,16 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
             return Ok(ForkStockReply::INVALID);
         };
         let stage2 = &self.stage2;
+        let root_host_backing = self.stock.root_host_backing_retainer();
         let mut state = self.stock.lock();
-        let seeded_executable = state.root_executables.of(execution).cloned();
+        let parent_child_sources = state
+            .owner
+            .live_execution_custody(execution)
+            .map(NativeChildPhysical::fork_sources);
+        let parent_executable = parent_child_sources
+            .as_ref()
+            .and_then(|sources| sources.executable())
+            .or_else(|| state.root_executables.of(execution).cloned());
         // SAFETY: as in `loan`.
         let accepted = unsafe {
             serve_reserve(
@@ -388,11 +424,24 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
                 execution,
                 settlement,
                 |request, address, count| {
+                    let parent_sources: super::RootHostBackingRetainer = if let Some(inherited) =
+                        parent_child_sources.clone()
+                    {
+                        Arc::new(move |handle, generation| {
+                            inherited.retain(
+                                carrick_el1_abi::HostBackingIdentity::new(handle, generation, 0),
+                                || None,
+                            )
+                        })
+                    } else if let Some(root_retainer) = root_host_backing.clone() {
+                        root_retainer
+                    } else {
+                        Arc::new(|_, _| None)
+                    };
                     let custody = ForkPhysicalCustody::<SoftOwnerForkBrand, _>::new(
                         &SOFT_OWNER_FORK_SEAL,
                         SoftOwnerForkBackend::new(stage2),
-                        // Soft maps no host byte source a child must retain.
-                        Arc::new(|_, _| None),
+                        parent_sources,
                     );
                     let backend = custody.backend(&SOFT_OWNER_FORK_SEAL);
                     let rows = retain_custody_rows(
@@ -405,7 +454,7 @@ impl ForkStockCrossing for SoftForkStockCrossing<'_, '_> {
                         |row| row.release(&SOFT_OWNER_FORK_SEAL, &mut &*backend),
                     )?;
                     let mut physical = NativeChildPhysical::new(&SOFT_OWNER_FORK_SEAL, rows);
-                    if let Some(executable) = seeded_executable.clone() {
+                    if let Some(executable) = parent_executable.clone() {
                         physical.sources_mut().bind_executable(executable);
                     }
                     Ok(physical)

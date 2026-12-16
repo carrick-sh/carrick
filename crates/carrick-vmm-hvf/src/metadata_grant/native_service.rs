@@ -1849,8 +1849,8 @@ pub(crate) fn settle_native_cow(
 }
 
 /// Settle one live child's USED grants under its exclusion, then the split
-/// tables their repoints linked (#2276): the linked prefix joins the child's
-/// table custody and the rest returns to fork stock.
+/// tables their repoints linked (#2276), through the shared neutral
+/// [`carrick_hal::fork_stock::ForkStock::settle_native_cow_grants`].
 fn settle_native_cow_grants(
     custody: &crate::trap::CarrierVmCustody,
     stock: &mut crate::fork_stock::ForkStockHostCustody,
@@ -1859,57 +1859,23 @@ fn settle_native_cow_grants(
     pool: &carrick_el1_abi::CowGrantPool,
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
 ) -> Result<usize, TrapError> {
-    let physical = stock
-        .owner
-        .child_physical_mut(owner.mm(), root)
-        .ok_or_else(|| stale())?;
-    let Some(grants) = physical.supplied() else {
-        return if pool.has_completions_for(owner.mm().raw()) {
-            Err(stale())
-        } else {
-            Ok(0)
-        };
-    };
-    let settled = grants.settle(pool, excluded)?;
-    for completion in &settled {
-        stock
-            .owner
-            .settle_native_cow_split_tables(
-                &mut crate::fork_stock::fork_table_accounting(custody),
-                owner,
-                completion,
-            )
-            .map_err(|_| stale())?;
-    }
-    Ok(settled.len())
+    stock.owner.settle_native_cow_grants(
+        &mut crate::fork_stock::fork_table_accounting(custody),
+        owner,
+        root,
+        pool,
+        excluded,
+    )
 }
 
-/// Tables the first EL1 COW write at `va` in a live child must link: the
-/// live terminal is an EL1-private, COW-armed, Linux-writable page or block.
+/// Tables the first EL1 COW write at `va` in a live child must link, through
+/// the shared ARM walker [`carrick_aarch64::fork_crossing::arm_cow_fault_split`].
 fn native_cow_fault_split(
     custody: &crate::trap::CarrierVmCustody,
     root: carrick_guest_arch::RootGpa,
     va: u64,
 ) -> Option<usize> {
-    use carrick_mmu_core::aarch64::descriptor_txn::guest_cow::{
-        is_guest_cow_write_leaf, split_tables_for_level,
-    };
-    let mut table = root.address().raw();
-    for (level, shift) in [39u64, 30, 21, 12].into_iter().enumerate() {
-        let pointer = carrick_hal::fork_stock::frame_venue::physical_ptr::<AtomicU64>(
-            custody.ledger(),
-            carrick_guest_arch::FrameGpa::new(table + ((va >> shift) & 511) * 8),
-        )
-        .ok()?;
-        // SAFETY: retained stock tables and exact owner exclusion, atomic word.
-        let descriptor = unsafe { &*pointer }.load(Ordering::Acquire);
-        if level == 3 || descriptor & 3 != 3 {
-            return is_guest_cow_write_leaf(level, descriptor)
-                .then(|| split_tables_for_level(level));
-        }
-        table = descriptor & 0x0000_ffff_ffff_f000;
-    }
-    None
+    carrick_aarch64::fork_crossing::arm_cow_fault_split(custody.ledger(), root, va)
 }
 
 /// Consume the exact reply-slot receipt while the native child still owns its

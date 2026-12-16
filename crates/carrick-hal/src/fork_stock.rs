@@ -2629,6 +2629,46 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Some(self.children.get(&MmKey::of(mm)?)?.root)
     }
 
+    /// Physical root of the live (non-quarantined) child authenticated by
+    /// `owner`'s full `(carrier, mm, incarnation)` identity. Refuses foreign
+    /// carriers, stale incarnations, and quarantined children.
+    pub fn live_child_root(&self, owner: carrick_el1_abi::El1MmHandle) -> Option<RootGpa> {
+        if owner.carrier() != self.carrier {
+            return None;
+        }
+        let key = MmKey::of(owner.mm())?;
+        if self.quarantine.contains_key(&key) {
+            return None;
+        }
+        let row = self.children.get(&key)?;
+        (row.owner == owner).then_some(row.root)
+    }
+
+    /// Whether `mm` names any committed or quarantined child in this stock
+    /// (as opposed to the carrier's root MM).
+    pub fn is_live_or_quarantined_child(&self, mm: ReservationMm) -> bool {
+        MmKey::of(mm).is_some_and(|key| {
+            self.children.contains_key(&key) || self.quarantine.contains_key(&key)
+        })
+    }
+
+    /// Access the live child's retained host byte sources under its sealed
+    /// `ChildIncarnation` (zero bare `child_physical_mut` lookup).
+    pub fn with_live_child_sources<R>(
+        &mut self,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        f: impl FnOnce(&mut ForkHostBackingCustody) -> R,
+    ) -> Option<R>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
+        let child = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Live)?;
+        let row = self.child_custody_entry_mut(child, ChildCustodyAccess::Live)?;
+        let sources = row.physical.host_backing_sources()?;
+        Some(f(sources))
+    }
+
     /// The one entry point to read a committed child's custody row from a
     /// stock-minted [`ChildIncarnation`]. Every custody action on a child
     /// (retire, exec, borrowed-exec settlement, vfork lending, inherited
@@ -2803,6 +2843,15 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         root: RootGpa,
     ) -> Option<&C> {
         let child = self.authenticate_child_operation(operation, root, ChildCustodyAccess::Live)?;
+        self.child_custody_entry(child, ChildCustodyAccess::Live)
+            .map(|row| &row.physical)
+    }
+
+    /// Borrow custody of the live child authenticated by a stopped
+    /// [`GrantExecution`] (used by op-3 `Reserve` to inherit a child parent's
+    /// byte sources and executable identity into a grandchild).
+    pub fn live_execution_custody(&self, execution: GrantExecution) -> Option<&C> {
+        let child = self.authenticate_child_execution(execution, ChildCustodyAccess::Live)?;
         self.child_custody_entry(child, ChildCustodyAccess::Live)
             .map(|row| &row.physical)
     }
@@ -3203,6 +3252,340 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         Ok(Some(txn))
     }
 
+    /// Settle one live child's completed guest COW grants under its exclusion
+    /// and sealed `ChildIncarnation`, then settle any split tables their
+    /// repoints linked (#2276). Shared by HVF and soft A64.
+    pub fn settle_native_cow_grants(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<usize, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        let stale = || crate::TrapError::Hypervisor("native COW grant settlement mismatch".into());
+        let child = self
+            .authenticate_child_owner(owner, root, ChildCustodyAccess::Live)
+            .ok_or_else(stale)?;
+        self.settle_native_cow_grants_authenticated(ledger, child, owner, pool, excluded)
+    }
+
+    /// Settle completed guest COW grants for the live child authenticated by
+    /// `execution` (used by op 5 `GRANT_OP_CHILD_RETIRE` on `on_excluded`).
+    /// Returns `Ok(None)` when `execution` does not name a live child in this
+    /// stock.
+    pub fn settle_native_cow_grants_for_execution(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        execution: GrantExecution,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<Option<usize>, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        let Some(child) = self.authenticate_child_execution(execution, ChildCustodyAccess::Live)
+        else {
+            return Ok(None);
+        };
+        let Some(owner) = self
+            .child_custody_entry(child, ChildCustodyAccess::Live)
+            .map(|row| row.owner)
+        else {
+            return Ok(None);
+        };
+        self.settle_native_cow_grants_authenticated(ledger, child, owner, pool, excluded)
+            .map(Some)
+    }
+
+    fn settle_native_cow_grants_authenticated(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        child: ChildIncarnation,
+        owner: carrick_el1_abi::El1MmHandle,
+        pool: &carrick_el1_abi::CowGrantPool,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<usize, crate::TrapError>
+    where
+        C: crate::physical_grants::NativeSupplyCustody,
+    {
+        let stale = || crate::TrapError::Hypervisor("native COW grant settlement mismatch".into());
+        let settled = {
+            let row = self
+                .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+                .ok_or_else(stale)?;
+            let Some(grants) =
+                crate::physical_grants::NativeSupplyCustody::supplied(&mut row.physical)
+            else {
+                return if pool.has_completions_for(owner.mm().raw()) {
+                    Err(stale())
+                } else {
+                    Ok(0)
+                };
+            };
+            grants.settle(pool, excluded)?
+        };
+        for completion in &settled {
+            self.settle_native_cow_split_tables(ledger, owner, completion)
+                .map_err(|_| stale())?;
+        }
+        Ok(settled.len())
+    }
+
+    /// Stage one freshly allocated backing-reply transaction for a live child
+    /// under its sealed `ChildIncarnation`. Checks availability before invoking
+    /// `allocate`; on table-reservation or staging failure, aborts the
+    /// unpublished backing through `release_unused` and quarantines the child
+    /// on uncertain release.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_native_backing_reply(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        reply: &carrick_el1_abi::PortalGrantSlot,
+        window: carrick_el1_abi::PortalGrantWindow,
+        publication_len: u64,
+        allocate: impl FnOnce(
+            crate::GuestFrameOwner,
+            std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        ) -> Result<
+            crate::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+            crate::TrapError,
+        >,
+        release_unused: impl FnOnce(
+            &C::Backing,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<Option<carrick_mmu_core::aarch64::descriptor_txn::DescriptorTxn>, crate::TrapError>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
+        use carrick_mmu_core::aarch64::descriptor_txn::{
+            DescriptorOp, DescriptorTxn, DescriptorTxnId, MAX_TABLE_GRANTS, PageSpan,
+        };
+        use carrick_mmu_core::aarch64::{GuestLeafPublication, SubstrateGpa};
+
+        let stale =
+            || crate::TrapError::Hypervisor("native backing supply custody mismatch".into());
+        let Some(child) = self.authenticate_child_owner(owner, root, ChildCustodyAccess::Live)
+        else {
+            return Ok(None);
+        };
+        if self.authenticate_child_operation(window.operation, root, ChildCustodyAccess::Live)
+            != Some(child)
+        {
+            return Ok(None);
+        }
+        let frame_owner = crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+        };
+        let rollback = {
+            let row = self
+                .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+                .ok_or_else(stale)?;
+            let (grants, rollback) = row.physical.prepared_supply(frame_owner);
+            if grants.owner() != frame_owner || grants.failed() || rollback.failed() {
+                return Err(stale());
+            }
+            if !grants.backing_reply_available(reply, window) {
+                return Ok(None);
+            }
+            rollback
+        };
+        let unpublished = match allocate(frame_owner, std::sync::Arc::clone(&rollback)) {
+            Ok(unpublished) => unpublished,
+            Err(error) => {
+                if rollback.failed() {
+                    self.quarantine_native_supply(owner, root)
+                        .map_err(|_| stale())?;
+                }
+                return Err(error);
+            }
+        };
+        let data = *unpublished.grants().first().ok_or_else(stale)?;
+        let table_reservation =
+            match self.reserve_native_descriptor_tables(ledger, owner, root, MAX_TABLE_GRANTS) {
+                Ok(reservation) => reservation,
+                Err(_) => {
+                    if let Err(error) = unpublished.abort_with_release(release_unused) {
+                        self.quarantine_native_supply(owner, root)
+                            .map_err(|_| stale())?;
+                        return Err(error);
+                    }
+                    return Ok(None);
+                }
+            };
+        let executable = window
+            .protection
+            .permits(carrick_el1_abi::ReservationProtection::EXECUTE);
+        let txn = DescriptorTxn {
+            id: DescriptorTxnId {
+                mm_key: NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
+                generation: window.operation.sequence,
+            },
+            root: SubstrateGpa(root.address().raw()),
+            op: DescriptorOp::Prepare {
+                publication: GuestLeafPublication {
+                    va: window.range.start(),
+                    ipa: data.gpa.raw(),
+                    len: publication_len,
+                    writable: window
+                        .protection
+                        .permits(carrick_el1_abi::ReservationProtection::WRITE),
+                    executable,
+                },
+                resident: PageSpan::new(window.fault_page, 4096),
+                backing: data.identity,
+            },
+            tables: table_reservation.descriptor_tables(),
+        };
+        if self
+            .track_native_descriptor_tables(ledger, table_reservation, txn)
+            .is_err()
+        {
+            if let Err(error) = unpublished.abort_with_release(release_unused) {
+                self.quarantine_native_supply(owner, root)
+                    .map_err(|_| stale())?;
+                return Err(error);
+            }
+            return Ok(None);
+        }
+        let staged = self
+            .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+            .and_then(|row| {
+                crate::physical_grants::NativeSupplyCustody::supplied(&mut row.physical)
+            })
+            .ok_or_else(stale)?
+            .stage_backing_reply(reply, window, txn, unpublished, release_unused);
+        if let Err(error) = staged {
+            let _ = self.cancel_submitted_native_descriptor_tables(
+                ledger,
+                owner,
+                root,
+                txn.id.generation,
+            );
+            self.quarantine_native_supply(owner, root)
+                .map_err(|_| stale())?;
+            return Err(error);
+        }
+        Ok(Some(txn))
+    }
+
+    /// Publish one guest COW grant (and any block-split tables) for a live
+    /// child under its sealed `ChildIncarnation` and active `ExcludedEditor`.
+    /// On failure, cancels any reserved split tables and releases the unused
+    /// backing through `release_unused`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_native_cow_grant(
+        &mut self,
+        ledger: &mut impl ForkTableLedger,
+        owner: carrick_el1_abi::El1MmHandle,
+        root: RootGpa,
+        pool: &carrick_el1_abi::CowGrantPool,
+        admission: carrick_el1_abi::CowSupplyAdmission,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        split_tables: usize,
+        allocate: impl FnOnce(
+            crate::GuestFrameOwner,
+            std::sync::Arc<crate::physical_grants::PhysicalGrantRollback>,
+        ) -> Result<
+            (
+                u64,
+                crate::physical_grants::UnpublishedPhysicalGrant<C::Backing>,
+            ),
+            crate::TrapError,
+        >,
+        mut release_unused: impl FnMut(
+            &C::Backing,
+        ) -> Result<
+            crate::physical_grants::PhysicalGrantRelease,
+            crate::TrapError,
+        >,
+    ) -> Result<(), crate::TrapError>
+    where
+        C: crate::physical_grants::NativePreparedSupplyCustody,
+    {
+        let stale = || crate::TrapError::Hypervisor("native COW supply custody mismatch".into());
+        let child = self
+            .authenticate_child_owner(owner, root, ChildCustodyAccess::Live)
+            .ok_or_else(stale)?;
+        let frame_owner = crate::GuestFrameOwner {
+            native_mm: carrick_guest_arch::MmGeneration::new(
+                NonZeroU64::new(owner.mm().raw()).ok_or_else(stale)?,
+            ),
+            root_generation: carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+        };
+        let rollback = {
+            let row = self
+                .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+                .ok_or_else(stale)?;
+            let (grants, rollback) = row.physical.prepared_supply(frame_owner);
+            if grants.owner() != frame_owner || grants.failed() || rollback.failed() {
+                return Err(stale());
+            }
+            rollback
+        };
+        let (ipa, unpublished) = match allocate(frame_owner, std::sync::Arc::clone(&rollback)) {
+            Ok(allocated) => allocated,
+            Err(error) => {
+                if rollback.failed() {
+                    self.quarantine_native_supply(owner, root)
+                        .map_err(|_| stale())?;
+                }
+                return Err(error);
+            }
+        };
+        let tables = if split_tables == 0 {
+            carrick_el1_abi::CowSplitTables::NONE
+        } else {
+            match self.reserve_native_cow_split_tables(ledger, owner, root, ipa, split_tables) {
+                Ok(tables) => tables,
+                Err(_) => {
+                    if let Err(error) = unpublished.abort_with_release(&mut release_unused) {
+                        self.quarantine_native_supply(owner, root)
+                            .map_err(|_| stale())?;
+                        return Err(error);
+                    }
+                    return Err(stale());
+                }
+            }
+        };
+        let published = {
+            let row = self
+                .child_custody_entry_mut(child, ChildCustodyAccess::Live)
+                .ok_or_else(stale)?;
+            let (grants, _) = row.physical.prepared_supply(frame_owner);
+            grants.publish_cow_with_release(
+                unpublished,
+                pool,
+                admission,
+                excluded,
+                tables,
+                &mut release_unused,
+            )
+        };
+        if let Err(error) = published {
+            if !tables.is_empty() {
+                let _ = self.cancel_native_cow_split_tables(ledger, owner, ipa);
+            }
+            if rollback.failed() {
+                self.quarantine_native_supply(owner, root)
+                    .map_err(|_| stale())?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Whether `operation` names the live committed child running under
     /// `execution`, authenticated through the sealed `ChildIncarnation`
     /// (`authenticate_child_operation` + `child_custody_entry` +
@@ -3482,6 +3865,56 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
             carrick_el1_abi::ExecPredecessorCustody::Replace,
         )
         .map(Self::replaced)
+    }
+
+    /// Replace the stopped predecessor (`execution`) with a prepared exec
+    /// successor under its already-authenticated address-space tag: handles
+    /// borrowing vfork children, committed native children, and the carrier
+    /// root through one authenticated entry (zero bare `child_owner` lookup).
+    pub fn replace_execution_for_exec_with_tag(
+        &mut self,
+        execution: GrantExecution,
+        successor: carrick_el1_abi::El1MmHandle,
+        successor_root: RootGpa,
+        successor_tag: T::Tag,
+        successor_physical: C,
+        predecessor_custody: carrick_el1_abi::ExecPredecessorCustody,
+    ) -> Result<ExecCommit<T::Tag>, (ForkStockServiceError, C)> {
+        if let Some((id, borrower)) = self.lifecycle_loan_of(execution) {
+            return self
+                .replace_borrowed_for_exec_with_tag(
+                    id,
+                    borrower,
+                    execution,
+                    successor,
+                    successor_root,
+                    successor_tag,
+                    successor_physical,
+                )
+                .map(ExecCommit::Borrowed);
+        }
+        if self
+            .authenticate_child_execution(execution, ChildCustodyAccess::Live)
+            .is_some()
+        {
+            self.replace_child_for_exec_with_tag(
+                execution,
+                successor,
+                successor_root,
+                successor_tag,
+                successor_physical,
+                predecessor_custody,
+            )
+        } else {
+            self.replace_root_for_exec_with_tag(
+                execution,
+                successor,
+                successor_root,
+                successor_tag,
+                successor_physical,
+                predecessor_custody,
+            )
+        }
     }
 
     /// Move one exact live fork child to a prepared exec successor using the

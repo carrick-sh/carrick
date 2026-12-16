@@ -2061,6 +2061,9 @@ where
                 let served = root_seed.seed_fork(record);
                 (served, served.then(|| root_executable.clone()).flatten())
             });
+        engine
+            .vm()
+            .install_root_host_backing_retainer(dispatcher.root_host_backing_retainer());
     }
     // Relocate the root's bootstrap stage-1 page tables into the stage-1 table
     // pool (after the fork-stock arenas) and map `AARCH64_STAGE1_TABLES_ALIAS_BASE`
@@ -2499,6 +2502,18 @@ where
             elr,
             syndrome,
         }));
+    }
+    let root_mm = pre_ctx.shared().mm().id().raw();
+    let ttbr0 = engine
+        .vcpu()
+        .get_sys_reg(carrick_hal::SysReg::Ttbr0)
+        .map_err(|e| format!("read soft root TTBR0 for COW check: {e}"))?;
+    if engine
+        .vm()
+        .try_serve_root_cow_fault(root_mm, far, ttbr0)
+        .map_err(|e| format!("serve soft root COW fault: {e}"))?
+    {
+        return Ok(SoftEl0FaultVerdict::Resumed);
     }
     let access = carrick_aarch64::esr::el0_fault_access(syndrome);
     let fault_kind = carrick_aarch64::esr::el0_fault_kind(syndrome);
