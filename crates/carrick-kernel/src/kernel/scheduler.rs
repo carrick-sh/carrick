@@ -11647,14 +11647,12 @@ mod tests {
             scheduler.close();
         }
 
-        /// #4142 review P0-5: the shared handback publisher keeps each
-        /// carrier's native-deadline edge. HVF's driver
+        /// #4142: the shared handback publisher keeps each carrier's
+        /// native-deadline edge without poking executor control. HVF's driver
         /// (`CarrierDeadlineNotice::WhileSchedulerLive`) is notified only
-        /// while its scheduler is live and never pokes executor control; the
-        /// soft A64 seat's driver (`AndPokeExecutors`) is notified even with
-        /// no live scheduler, and a live scheduler's executor control is
-        /// poked so the seat's executor applies the moved deadline. Every
-        /// other event leaves both untouched.
+        /// while its scheduler is live; the soft A64 seat's driver
+        /// (`Unconditional`) is notified even with no live scheduler. Neither
+        /// pokes executor control, and every other event leaves both untouched.
         #[test]
         fn handback_publisher_keeps_each_carriers_native_deadline_edge() {
             use crate::el1_zone::{
@@ -11704,11 +11702,11 @@ mod tests {
                 "only a moved deadline notifies"
             );
 
-            // Soft A64: notified and poked while live.
+            // Soft A64: notified unconditionally, never pokes executor control.
             let (soft, notify) = counter();
             let publisher = carrier_handback_publisher(
                 Arc::downgrade(&scheduler),
-                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                Some(CarrierDeadlineNotice::Unconditional(notify)),
                 None,
             );
             let before = epoch(&scheduler);
@@ -11720,15 +11718,15 @@ mod tests {
             );
             assert_eq!(
                 epoch(&scheduler),
-                before + 1,
-                "the soft seat's executor control is poked once"
+                before,
+                "the soft seat never pokes executor control on NativeDeadlineChanged"
             );
 
             // Soft A64 with no scheduler registered: still notified.
             let (unbound, notify) = counter();
             let publisher = carrier_handback_publisher(
                 std::sync::Weak::new(),
-                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                Some(CarrierDeadlineNotice::Unconditional(notify)),
                 None,
             );
             publisher(HandbackEvent::NativeDeadlineChanged);
@@ -11791,7 +11789,7 @@ mod tests {
             };
             let publisher = carrier_handback_publisher(
                 Arc::downgrade(&scheduler),
-                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                Some(CarrierDeadlineNotice::Unconditional(notify)),
                 None,
             );
             let before = scheduler.scheduler_summary().control_epoch;

@@ -235,6 +235,45 @@ fn signal_delivery_waits_for_the_owned_completion_ledger() {
         CompletionRoute::Forward,
         &state
     ));
+
+    // #4142: an asynchronous host boundary kick keeps `has_pending_host_work()`
+    // true for the EL1/CPL0 return bounce without blocking `Served` signal
+    // delivery, while `WithWork` and concurrent real work still defer delivery.
+    state.mark_pending_host_kick();
+    assert!(state.has_pending_host_work());
+    assert!(!state.has_owed_return_work());
+    assert!(signal_delivery_before_work(CompletionRoute::Served, &state));
+    assert!(!signal_delivery_before_work(
+        CompletionRoute::WithWork,
+        &state
+    ));
+    state.mark_native_signal_work();
+    assert!(state.has_owed_return_work());
+    assert!(!signal_delivery_before_work(
+        CompletionRoute::Served,
+        &state
+    ));
+    if let Some(doorbell) = state.take_host_work_doorbell() {
+        assert!(doorbell.native_signal_wake());
+        doorbell.settled();
+    }
+    assert!(!state.has_pending_host_work());
+
+    state.mark_pending_host_kick();
+    state.mark_native_terminal_work(carrick_sched_core::SlotId::new(0));
+    assert!(state.has_owed_return_work());
+    assert!(!signal_delivery_before_work(
+        CompletionRoute::Served,
+        &state
+    ));
+    if let Some(doorbell) = state.take_host_work_doorbell() {
+        assert_eq!(
+            doorbell.native_terminal_slot(),
+            Some(carrick_sched_core::SlotId::new(0))
+        );
+        doorbell.settled();
+    }
+    assert!(!state.has_pending_host_work());
 }
 
 #[test]

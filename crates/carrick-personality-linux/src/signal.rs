@@ -256,11 +256,18 @@ pub enum SignalOutcome {
 
 /// Whether the completed entry may consume pending delivery before its
 /// executor completes the return work ledger.
+///
+/// An asynchronous host boundary kick (`PENDING_HOST_KICK_BIT`) still makes
+/// `has_pending_host_work()` true so the return vector bounces to the host
+/// before EL0 runs, but owes no unsettled syscall completion or wake ledger:
+/// checking `has_owed_return_work()` lets signal delivery rewrite the user
+/// frame before that bounce instead of deferring forever under short
+/// preemption slices (#4142).
 pub fn signal_delivery_before_work(
     route: crate::dispatch::CompletionRoute,
     task: &crate::abi::entry::LinuxTaskState,
 ) -> bool {
-    route == crate::dispatch::CompletionRoute::Served && !task.has_pending_host_work()
+    route == crate::dispatch::CompletionRoute::Served && !task.has_owed_return_work()
 }
 
 pub fn signal_effect(outcome: &SignalOutcome) -> crate::dispatch::FamilyCompletion {

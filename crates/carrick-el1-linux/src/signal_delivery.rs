@@ -785,4 +785,112 @@ mod altstack_tests {
         assert_eq!(saved_sp, 0x40_0000);
         assert_eq!(saved_pstate, 0x6000_0000);
     }
+
+    /// #4142: the shared `deliver_signal_on_syscall_return` path (used by both
+    /// ARM EL1 and x86 CPL0) must deliver a pending handler signal when only
+    /// `PENDING_HOST_KICK_BIT` is raised (so a preemption kick mid-checkpoint
+    /// rewrites the user frame before bouncing to the host, preventing
+    /// livelock), while still deferring delivery when real EL1 return work
+    /// (`mark_pending_host_work`) is owed.
+    #[test]
+    fn production_deliver_signal_on_syscall_return_delivers_under_host_kick_and_defers_under_return_work()
+     {
+        use crate::native_process_runtime::host_test_support::{
+            NativeSignalFixture, take_signal_copies,
+        };
+        use carrick_core_abi::{
+            EntryMmKey, EntryTaskKey, EntryThreadGeneration, ExecutionBinding, SnapshotGeneration,
+        };
+
+        let make_fixture = |tid: u64, serial: u64| {
+            let binding = ExecutionBinding {
+                task: EntryTaskKey::from_raw(tid),
+                generation: SnapshotGeneration::from_raw(1),
+                mm: EntryMmKey::from_raw(1),
+                thread_generation: EntryThreadGeneration::from_raw(1),
+            };
+            let fixture = NativeSignalFixture::new(
+                binding,
+                EntryTaskKey::from_raw(tid),
+                carrick_core_abi::BirthSerial::of_task(
+                    carrick_sched_core::process::TaskSerial::from_raw_u64(serial).unwrap(),
+                ),
+            );
+            fixture.install_sigint_handler(false);
+            let queue = carrick_el1_abi::SharedSignalIngressQueue::new();
+            queue
+                .admit(carrick_el1_abi::ExternalSignalRecord::new(
+                    carrick_core_abi::EntryEventIdentity::from_binding(binding),
+                    binding,
+                    fixture.record(),
+                    carrick_el1_abi::SignalEventGeneration::new(core::num::NonZeroU64::MIN),
+                    carrick_signal_core::policy::Signal::from_number(2).unwrap(),
+                    carrick_el1_abi::ExternalSignalSource::Terminal,
+                ))
+                .unwrap();
+            (fixture, queue)
+        };
+
+        // Positive case: asynchronous host boundary kick alone lets delivery
+        // finish while keeping `has_pending_host_work()` true for the return
+        // vector's host bounce.
+        let (kick_fixture, kick_queue) = make_fixture(778, 6);
+        kick_fixture.task().linux.mark_pending_host_kick();
+        assert!(kick_fixture.task().linux.has_pending_host_work());
+        assert!(!kick_fixture.task().linux.has_owed_return_work());
+        let _ = take_signal_copies();
+        let mut kick_frame = carrick_el1_abi::TrapFrame {
+            elr: 0x40_1000,
+            spsr: 0x6000_03c0,
+            ..Default::default()
+        };
+        let (drained, route) =
+            kick_fixture.drain_and_deliver_with_doorbell(&kick_queue, &mut kick_frame);
+        assert_eq!(drained, 1);
+        assert_eq!(route, None);
+        assert_eq!(
+            take_signal_copies().len(),
+            1,
+            "deliver_signal_on_syscall_return must write the signal frame under an owed host kick"
+        );
+        assert_ne!(
+            kick_frame.elr, 0x40_1000,
+            "handler PC must replace the interrupted PC before the kick boundary exits"
+        );
+        assert!(
+            kick_fixture.task().linux.has_pending_host_work(),
+            "host kick doorbell must remain set so EL1 still bounces to the host before EL0 runs"
+        );
+        if let Some(doorbell) = kick_fixture.task().linux.take_host_work_doorbell() {
+            doorbell.settled();
+        }
+
+        // Negative case: real EL1 return work (`mark_pending_host_work`) still
+        // defers signal delivery so unsettled completion work is never bypassed.
+        let (work_fixture, work_queue) = make_fixture(779, 7);
+        work_fixture.task().linux.mark_pending_host_kick();
+        work_fixture.task().linux.mark_pending_host_work();
+        assert!(work_fixture.task().linux.has_owed_return_work());
+        let _ = take_signal_copies();
+        let mut work_frame = carrick_el1_abi::TrapFrame {
+            elr: 0x40_2000,
+            spsr: 0x6000_03c0,
+            ..Default::default()
+        };
+        let (drained, route) =
+            work_fixture.drain_and_deliver_with_doorbell(&work_queue, &mut work_frame);
+        assert_eq!(drained, 1);
+        assert_eq!(route, None);
+        assert!(
+            take_signal_copies().is_empty(),
+            "real owed return work must still defer signal delivery"
+        );
+        assert_eq!(
+            work_frame.elr, 0x40_2000,
+            "deferred delivery must leave the interrupted PC untouched"
+        );
+        if let Some(doorbell) = work_fixture.task().linux.take_host_work_doorbell() {
+            doorbell.settled();
+        }
+    }
 }
