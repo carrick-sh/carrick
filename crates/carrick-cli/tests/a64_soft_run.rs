@@ -2440,9 +2440,10 @@ fn soft_run_clock_nanosleep_wakes_with_every_other_thread_parked() {
     println!("clock_nanosleep_parked summary: {record}");
     let forwarded_clock_nanosleep = forwarded_syscall_count(&record, 115);
     assert_eq!(
-        forwarded_clock_nanosleep, 1,
-        "only TIMER_ABSTIME CLOCK_REALTIME (#1981) may forward clock_nanosleep(115); \
-         relative MONOTONIC/REALTIME and both TIMER_ABSTIME CLOCK_MONOTONIC cases must be served in ring: {record}"
+        forwarded_clock_nanosleep, 0,
+        "all five clock_nanosleep(115) cases (relative and TIMER_ABSTIME \
+         MONOTONIC/REALTIME) must be served in ring now that calibrated \
+         CLOCK_REALTIME TIMER_ABSTIME is in ring (#4118): {record}"
     );
     let forwarded_clock_gettime = forwarded_syscall_count(&record, 113);
     assert!(

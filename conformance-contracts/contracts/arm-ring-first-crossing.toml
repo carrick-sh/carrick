@@ -1,3 +1,13 @@
+# #4118 (ARM root ring-sibling fd ownership and host-file routing): ARM root
+# ring-born siblings (is_root_process() && is_native_owned()) share the root's
+# host FileTable/FsView. native_descriptor_namespace and EPOLL_CTL now use
+# owns_ring_descriptor_namespace() (X86 || !is_root_process()), so host-backed
+# fds forward close/dup/epoll_ctl to the host FileTable (eliminating -EBUSY on
+# slot reuse) while ring objects stay in ring and forked native children retain
+# ring ownership. native_host_file_stage keeps HostRoute for ServiceOrigin::Initial
+# path calls and non-stdio file ops (eliminating counted ENOSYS on openat/read/
+# fstat/etc.) while preserving staged stdio read(0)/write(1..=2), mmap, poll/
+# select and ServiceOrigin::Descendant staging. Witnesses bound in vm_free below.
 # #4125 (P3 of #4114): a ring-owned member of the ARM root (its process holds
 # a host task context: owner Root or Unowned) leaves an allowlisted crossing
 # no ring stage served as the plain forward, the exit x86 CPL0's Forward arm
@@ -93,6 +103,8 @@ vm_free = [
   "carrick-kernel::dispatch::copyout_tests::sleep_remainder_declarations_match_captured_dispatch_and_completion",
   "carrick-kernel::dispatch::copyout_tests::arm_host_gettimeofday_copyout_matches_both_declared_records",
   "carrick-el1-abi::{entry_state::layout_manifest,thread_lifecycle::layout_manifest} + carrick-conformance-contract::personality_boundary::tests::order6_lifecycle_has_one_shared_owner (Cut C1 #3737 personality-split move only: entry/thread protocol records moved to carrick-el1-abi with literal layout pins on AArch64 EL1 and x86 CPL0, Linux mm layout constants moved to carrick-abi::mm, and SyscallFrame moved to carrick-personality-api; existing semantic and work bindings above remain required, no broader or signed acceptance claim)",
+  "carrick-el1-linux::aarch64_process_tests::root_thread_stock_tests::arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner",
+  "carrick-el1-linux::aarch64_process_tests::root_thread_stock_tests::arm_root_initial_host_file_stage_keeps_host_route_for_paths_and_non_stdio_files",
 ]
 embed = [
   "carrick-embed::arm_ring_first_strict_glibc_loader_witness",

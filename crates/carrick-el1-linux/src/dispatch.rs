@@ -1682,6 +1682,54 @@ fn native_host_file_fault(
     }
 }
 
+#[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
+const fn arm_initial_root_keeps_host_route(
+    call: carrick_personality_linux::native_host_file::HostFileCall,
+) -> bool {
+    use carrick_personality_linux::native_host_file::{HostFileCall, LINUX_AT_EMPTY_PATH};
+    if call.child_venue_only() {
+        return true;
+    }
+    let at_empty = LINUX_AT_EMPTY_PATH as u64;
+    match call {
+        // The ARM root's filesystem and host-opened descriptor table live in
+        // the host FileTable/FsView (no native child RootFs). Path calls and
+        // non-stdio descriptor calls keep their host route so one authority
+        // owns the root's fd namespace and regular/synthetic/socket files,
+        // while implicit stdio (0..=2), file mmap and readiness sets keep
+        // their staged venues.
+        HostFileCall::Openat { .. }
+        | HostFileCall::Chdir { .. }
+        | HostFileCall::Readlinkat { .. }
+        | HostFileCall::Statfs { .. }
+        | HostFileCall::Xattr { .. }
+        | HostFileCall::Fchmod { .. }
+        | HostFileCall::Fchown { .. } => true,
+        HostFileCall::Faccessat { flags, .. } => flags & at_empty == 0,
+        HostFileCall::Newfstatat { dirfd, flags, .. }
+        | HostFileCall::Statx { dirfd, flags, .. } => {
+            flags & at_empty == 0 || !matches!(dirfd, 0..=2)
+        }
+        HostFileCall::Read { fd, .. }
+        | HostFileCall::Readv { fd, .. }
+        | HostFileCall::Pread { fd, .. }
+        | HostFileCall::Write { fd, .. }
+        | HostFileCall::Writev { fd, .. }
+        | HostFileCall::Pwrite64 { fd, .. }
+        | HostFileCall::Pwritev { fd, .. }
+        | HostFileCall::Lseek { fd, .. }
+        | HostFileCall::Getdents64 { fd, .. }
+        | HostFileCall::Ioctl { fd, .. }
+        | HostFileCall::Fstat { fd, .. }
+        | HostFileCall::Fstatfs { fd, .. }
+        | HostFileCall::Fsync { fd }
+        | HostFileCall::Syncfs { fd }
+        | HostFileCall::SyncFileRange { fd, .. }
+        | HostFileCall::Fallocate { fd, .. } => !matches!(fd, 0..=2),
+        _ => false,
+    }
+}
+
 /// Route a native SVC through the host-file venue. `None` keeps the call on
 /// its existing route; the descriptor is resolved in the caller's own ring
 /// namespace by `descriptor`.
@@ -1729,7 +1777,9 @@ pub(super) fn native_host_file_stage<V: file::MemoryValidator>(
             frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5],
         ],
     )?;
-    if origin == carrick_core_abi::service::ServiceOrigin::Initial && call.child_venue_only() {
+    if origin == carrick_core_abi::service::ServiceOrigin::Initial
+        && arm_initial_root_keeps_host_route(call)
+    {
         return None;
     }
     let mut namespace = NativeNamespace {
@@ -6151,11 +6201,22 @@ impl<
         }
     }
 
+    /// Whether the ring table is the sole owner of this caller's descriptor
+    /// namespace (x86 CPL0 root and every forked native child). The ARM root
+    /// process shares its host `FileTable` across both the host leader and
+    /// ring-born siblings (`is_root_process() == true`), so host-backed
+    /// descriptors stay owned by the host table while ring-created objects
+    /// (pipes, eventfds, epolls, streams) remain in ring.
+    fn owns_ring_descriptor_namespace(&self) -> bool {
+        self.process.as_deref().is_some_and(|process| {
+            (self.frame.crossing_set() == carrick_personality_linux::crossing::HostCrossingSet::X86
+                || !process.is_root_process())
+                && process.owns_descriptor_namespace()
+        })
+    }
+
     fn native_descriptor_namespace(&self) -> NativeDescriptorNamespace {
-        let native = self
-            .process
-            .as_deref()
-            .is_some_and(|process| process.owns_descriptor_namespace());
+        let native = self.owns_ring_descriptor_namespace();
         let Some((venue, task)) = self.ipc.zip(self.task()) else {
             return if native {
                 NativeDescriptorNamespace::Native(None)
@@ -6958,10 +7019,7 @@ impl<
             nr if nr == carrick_personality_linux::crossing::nr::EPOLL_CTL.raw() => {
                 // A root that owns its descriptor namespace holds its host
                 // sockets in this table as its children do (#1906).
-                let native_service = self
-                    .process
-                    .as_deref()
-                    .is_some_and(|process| process.owns_descriptor_namespace());
+                let native_service = self.owns_ring_descriptor_namespace();
                 serve_ring_epoll_ctl(
                     &venue.region,
                     task,
