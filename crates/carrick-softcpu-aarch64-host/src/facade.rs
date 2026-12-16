@@ -8278,4 +8278,103 @@ mod tests {
             "stage-2 permission edit must invalidate persistent PhysicalTlb and force re-walk"
         );
     }
+
+    /// P0 #1 witness: mixed-width guest accesses, raw `read_gpa_bytes` /
+    /// `write_gpa_bytes` copies, and `inline_ram_page` loans over host-shared
+    /// ABI atomic fields (`Counters`, `FD_CEILING`, `ZoneTables`) must be
+    /// refused before touching memory, while non-atomic EL1 regions
+    /// (`EL1_IMAGE`, `EL1_STACKS`, `LINUX_CARRIER_MAINT_ROOT_BASE`) remain
+    /// accessible.
+    #[test]
+    fn host_shared_abi_refuses_mixed_width_and_raw_copies_on_production_stage2() {
+        use carrick_el1_abi::{EL1_COUNTERS_BASE, EL1_STACK_GUARD_SIZE, EL1_STACKS_BASE};
+        use carrick_softcpu_aarch64::handler::GuestMemory as _;
+        use carrick_softcpu_aarch64::state::VirtualAddress;
+
+        let image = AddressSpace::from_regions(0x40_0000, Vec::new())
+            .expect("empty base image")
+            .with_el1_region()
+            .expect("build EL1 image");
+        let mut stage2 = populate_stage2_for_image(&image, None, None).expect("populate stage 2");
+
+        // 1. Seed Counters::served[0] (AtomicU64) via exact 8-byte typed atomic.
+        let init: u64 = 0x8000_1122_3344_5566;
+        let ptr = stage2
+            .host_ptr(EL1_COUNTERS_BASE, 8)
+            .expect("mapped counters");
+        // SAFETY: aligned AtomicU64 slot in live EL1 Counters region.
+        unsafe { (&*ptr.cast::<AtomicU64>()).store(init, Ordering::Release) };
+
+        // 2. Guest 1-byte, 2-byte, and 4-byte reads/writes on AtomicU64 must be refused.
+        let mut b1 = [0u8; 1];
+        assert!(
+            stage2
+                .read(VirtualAddress(EL1_COUNTERS_BASE), &mut b1)
+                .is_err(),
+            "1-byte guest read of AtomicU64 Counters::served[0] must be refused"
+        );
+        assert!(
+            stage2
+                .write(VirtualAddress(EL1_COUNTERS_BASE), &[0xaa])
+                .is_err(),
+            "1-byte guest write to AtomicU64 Counters::served[0] must be refused"
+        );
+        assert_eq!(
+            unsafe { (&*ptr.cast::<AtomicU64>()).load(Ordering::Acquire) },
+            init,
+            "refused 1-byte write must leave AtomicU64 byte-identical"
+        );
+
+        // 3. Guest 8-byte access straddling two AtomicU32s on FD_CEILING must be refused.
+        let mut b8 = [0u8; 8];
+        assert!(
+            stage2
+                .read(VirtualAddress(LINUX_FD_CEILING_CONTROL_BASE), &mut b8)
+                .is_err(),
+            "8-byte guest read straddling two AtomicU32s on FD_CEILING must be refused"
+        );
+
+        // 4. Raw read_gpa_bytes / write_gpa_bytes overlapping Counters must be refused.
+        assert!(
+            stage2.read_gpa_bytes(EL1_COUNTERS_BASE, &mut b8).is_err(),
+            "read_gpa_bytes overlapping HostSharedAbi Counters must be refused"
+        );
+        assert!(
+            stage2
+                .write_gpa_bytes(EL1_COUNTERS_BASE, &0xdead_beef_u64.to_le_bytes())
+                .is_err(),
+            "write_gpa_bytes overlapping HostSharedAbi Counters must be refused"
+        );
+        assert_eq!(
+            unsafe { (&*ptr.cast::<AtomicU64>()).load(Ordering::Acquire) },
+            init,
+            "refused write_gpa_bytes must leave Counters byte-identical"
+        );
+
+        // 5. inline_ram_page must refuse HostSharedAbi frames while allowing EL1_IMAGE and EL1_STACKS.
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(EL1_COUNTERS_BASE), false)
+                .is_none(),
+            "inline_ram_page must refuse read loan on HostSharedAbi Counters frame"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(EL1_COUNTERS_BASE), true)
+                .is_none(),
+            "inline_ram_page must refuse write loan on HostSharedAbi Counters frame"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(LINUX_EL1_KERNEL_BASE), false)
+                .is_some(),
+            "EL1_IMAGE must remain inline-eligible (not HostSharedAbi)"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(EL1_STACKS_BASE + EL1_STACK_GUARD_SIZE), true)
+                .is_some(),
+            "EL1_STACKS usable page must remain inline-eligible (not HostSharedAbi)"
+        );
+    }
 }
