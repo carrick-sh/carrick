@@ -236,9 +236,12 @@ for mutant in "$@"; do
             expect_red "$mutant" residency-rewind \
                 "owner continuation after SVC must rewind to SVC and keep original x0" \
                 a_materialized_owner_continuation_keeps_its_x0
+            expect_red "$mutant" residency-soft-entry \
+                "Soft A64 materialize_zone_guest_record must rewind pc to SVC" \
+                a_materialized_owner_continuation_at_syscall_keeps_pc_and_refuses_invalid_resume
             expect_red "$mutant" residency-refusals \
                 "exception owner: materialize_zone_in must refuse" \
-                a_materialized_owner_continuation_at_syscall_keeps_pc_and_refuses_invalid_resume
+                a_materialized_owner_continuation_refuses_invalid_disposition_pc_pstate_and_position
             ;;
         M5-omit-host-resume-in-shared-helper)
             expect_red "$mutant" shared-first-entry \
@@ -247,6 +250,9 @@ for mutant in "$@"; do
             expect_red "$mutant" shared-residency \
                 "owner continuation after SVC must rewind to SVC and keep original x0" \
                 a_materialized_owner_continuation_keeps_its_x0
+            expect_red "$mutant" shared-residency-refusals \
+                "exception owner: materialize_zone_in must refuse" \
+                a_materialized_owner_continuation_refuses_invalid_disposition_pc_pstate_and_position
             ;;
     esac
 done

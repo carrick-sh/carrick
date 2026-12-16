@@ -719,17 +719,87 @@ mod tests {
         );
     }
 
+    /// Helper for #4157 residency witnesses: allocate and host-claim a record
+    /// carrying `OwnerContinuation(entry)` with exact `(pc, pstate, word)`.
+    fn setup_owner_continuation_record(
+        entry: carrick_sched_core::object_wait::OwnerEntry,
+        pc: u64,
+        pstate: u64,
+        word: carrick_guest_arch::SavedSyscallPcWord,
+    ) -> (Box<ZoneTables>, RecordRef) {
+        use carrick_kernel::el1_zone::HostLockWait;
+        let zone = zone();
+        let mm = 1;
+        let id = zone
+            .alloc_record(ThreadIdentity {
+                tid: 109,
+                serial: 109,
+                mm,
+                file_table: 1,
+                generation: 1,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 0,
+                lifecycle_page: 0,
+                control_slot: 0,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let complete = |owned: OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| {
+            carrick_sched_core::LockWait::complete_object_wake(&HostLockWait, owned.zone(), owned)
+        };
+        // SAFETY: the record is unpublished; this test owns it.
+        unsafe {
+            let rec = zone.record(id);
+            rec.publish_owner_continuation(entry);
+            let ctx = rec.ctx_mut();
+            ctx.native.pstate = pstate;
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = PLAIN_WAIT_GATE;
+            ctx.replace_saved_pc_word(pc, word);
+        }
+        let seq = {
+            let guard = zone.futex_bucket(mm, PLAIN_WAIT_GATE);
+            let seq = zone.next_seq(id);
+            zone.enqueue(
+                &guard,
+                id,
+                seq,
+                mm,
+                PLAIN_WAIT_GATE,
+                u32::MAX,
+                PLAIN_WAIT_INDEX,
+            )
+            .unwrap();
+            zone.publish_park(id, seq);
+            seq
+        };
+        assert_eq!(
+            zone.claim_for_host(
+                record,
+                Some(seq),
+                carrick_el1_abi::Handback::Control,
+                &HostLockWait,
+                &complete,
+                &passes,
+            ),
+            carrick_el1_abi::HostClaim::Claimed
+        );
+        (zone, record)
+    }
+
     /// #4157: steady-state zone materialization (`materialize_zone_at`, and
     /// Soft A64's exact entry `materialize_zone_guest_record`) shares the same
     /// `host_resume` lowering as first-entry adoption: `AtSyscall` is never
-    /// double-rewound, EL0 flags survive, and `OwnerEntry::Exception`,
-    /// zero/underflowing PC, misaligned PC, non-EL0 `pstate`, and corrupt
-    /// `saved_syscall_pc` are refused.
+    /// double-rewound and high-bit `AfterSyscall` PCs rewind cleanly while
+    /// preserving EL0 NZCV flags.
     #[test]
     fn a_materialized_owner_continuation_at_syscall_keeps_pc_and_refuses_invalid_resume() {
-        use carrick_kernel::el1_zone::HostLockWait;
         use carrick_sched_core::SavedSyscallPc::{AfterSyscall, AtSyscall};
-        use carrick_sched_core::object_wait::{OwnedObjectWakeEffects, OwnerEntry};
+        use carrick_sched_core::object_wait::OwnerEntry;
 
         // `AtSyscall` stays at its SVC (no double rewind) and keeps original x0.
         assert_eq!(
@@ -738,81 +808,11 @@ mod tests {
             "owner continuation already at SVC must not double-rewind"
         );
 
-        let setup_owner_record = |entry: OwnerEntry,
-                                  pc: u64,
-                                  pstate: u64,
-                                  word: carrick_guest_arch::SavedSyscallPcWord|
-         -> (Box<ZoneTables>, RecordRef) {
-            let zone = zone();
-            let mm = 1;
-            let id = zone
-                .alloc_record(ThreadIdentity {
-                    tid: 109,
-                    serial: 109,
-                    mm,
-                    file_table: 1,
-                    generation: 1,
-                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
-                    affinity: 0,
-                    lifecycle_page: 0,
-                    control_slot: 0,
-                })
-                .unwrap();
-            let record = zone.record_ref(id);
-            let passes = carrick_sched_core::OwedPasses::new();
-            let complete =
-                |owned: OwnedObjectWakeEffects<'_, carrick_el1_abi::Aarch64ParkedContext>| {
-                    carrick_sched_core::LockWait::complete_object_wake(
-                        &HostLockWait,
-                        owned.zone(),
-                        owned,
-                    )
-                };
-            // SAFETY: the record is unpublished; this test owns it.
-            unsafe {
-                let rec = zone.record(id);
-                rec.publish_owner_continuation(entry);
-                let ctx = rec.ctx_mut();
-                ctx.native.pstate = pstate;
-                ctx.native.x[8] = 98;
-                ctx.native.x[0] = PLAIN_WAIT_GATE;
-                ctx.replace_saved_pc_word(pc, word);
-            }
-            let seq = {
-                let guard = zone.futex_bucket(mm, PLAIN_WAIT_GATE);
-                let seq = zone.next_seq(id);
-                zone.enqueue(
-                    &guard,
-                    id,
-                    seq,
-                    mm,
-                    PLAIN_WAIT_GATE,
-                    u32::MAX,
-                    PLAIN_WAIT_INDEX,
-                )
-                .unwrap();
-                zone.publish_park(id, seq);
-                seq
-            };
-            assert_eq!(
-                zone.claim_for_host(
-                    record,
-                    Some(seq),
-                    carrick_el1_abi::Handback::Control,
-                    &HostLockWait,
-                    &complete,
-                    &passes,
-                ),
-                carrick_el1_abi::HostClaim::Claimed
-            );
-            (zone, record)
-        };
-
         // Soft A64's production entry (`executor::materialize_zone_guest_record`)
         // rewinds an asymmetric high-bit `AfterSyscall` PC and preserves NZCV EL0 flags.
         let high_pc = 0x0000_aaaa_c0de_41fc_u64;
         let el0_nzcv = 0x6000_0000_u64;
-        let (soft_zone, soft_record) = setup_owner_record(
+        let (soft_zone, soft_record) = setup_owner_continuation_record(
             OwnerEntry::Syscall,
             high_pc,
             el0_nzcv,
@@ -828,14 +828,26 @@ mod tests {
             panic!("AArch64 restore");
         };
         let expected_pc = high_pc - carrick_guest_arch::AARCH64_SVC_LEN;
-        assert_eq!(cpu.pc, expected_pc);
+        assert_eq!(
+            cpu.pc, expected_pc,
+            "Soft A64 materialize_zone_guest_record must rewind pc to SVC"
+        );
         assert_eq!(cpu.trap_pc, expected_pc);
         assert_eq!(cpu.elr_el1, expected_pc);
         assert_eq!(cpu.pstate, el0_nzcv);
         assert_eq!(cpu.gprs[0], PLAIN_WAIT_GATE);
+    }
 
-        // Negative cases: every invalid disposition, PC, pstate, or position word is refused
-        // on both `materialize_zone_in` (HVF/shared) and `materialize_zone_guest_record` (Soft A64).
+    /// #4157: negative witness — `OwnerEntry::Exception`, zero/underflowing or
+    /// misaligned PC, non-EL0 `pstate`, and corrupt `saved_syscall_pc` are
+    /// refused on both `materialize_zone_in` (HVF/shared) and
+    /// `materialize_zone_guest_record` (Soft A64).
+    #[test]
+    fn a_materialized_owner_continuation_refuses_invalid_disposition_pc_pstate_and_position() {
+        use carrick_sched_core::SavedSyscallPc::{AfterSyscall, AtSyscall};
+        use carrick_sched_core::object_wait::OwnerEntry;
+
+        let high_pc = 0x0000_aaaa_c0de_41fc_u64;
         let valid_after = carrick_guest_arch::SavedSyscallPcWord::new(AfterSyscall);
         let valid_at = carrick_guest_arch::SavedSyscallPcWord::new(AtSyscall);
         let corrupt_word = carrick_guest_arch::SavedSyscallPcWord::from_stored(0x00de_ad00);
@@ -889,7 +901,7 @@ mod tests {
                 "corrupt syscall position",
             ),
         ] {
-            let (z, rec) = setup_owner_record(entry, pc, pstate, word);
+            let (z, rec) = setup_owner_continuation_record(entry, pc, pstate, word);
             let hvf_err =
                 materialize_zone_in(&z, &pending_read(), rec, ZoneResumeOrigin::GuestRecord)
                     .expect_err(&format!("{label}: materialize_zone_in must refuse"));
