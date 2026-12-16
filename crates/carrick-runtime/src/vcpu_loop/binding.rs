@@ -15715,4 +15715,356 @@ mod tests {
             drop(tmp_dir);
         }
     }
+
+    #[test]
+    fn serial_host_route_outcome_immediate_owner_cancellation_custody() {
+        use carrick_abi::syscall::nr;
+        use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
+        use carrick_el1_abi::ipc::{
+            End, IpcBacking, IpcError, IpcHandback, IpcMmKey, IpcOpKind, IpcOpToken, IpcOperation,
+            IpcUserVa, WriteProgress,
+        };
+        use carrick_el1_linux::mm_portal::test_support::{ROOT, Region, admit_notified};
+        use carrick_kernel::kernel::continuation::OwnerWaitCancellation;
+        use carrick_kernel::kernel::continuation::ipc as host_ipc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum CancelCustodyCase {
+            /// Immediate `OwnerCancelled(NativeFatal)` passes through
+            /// `classify_service_contention` as `Other` and transfers custody to
+            /// `finish_owner_cancellation`, which releases the exact IPC pin
+            /// BEFORE terminal handoff (`cancel_native_owner_wait`) and leaves
+            /// `pending_ipc_owner == None`.
+            ReleasesPinBeforeHandoff,
+            /// If `route_outcome` fails closed BEFORE reaching
+            /// `finish_owner_cancellation` (missing completion origin),
+            /// `classify_service_contention`'s `Other` path must NOT have
+            /// prematurely consumed or dropped `pending_ipc_owner`.
+            MissingOriginPreservesPendingIpc,
+        }
+
+        for (case, seed) in [
+            (CancelCustodyCase::ReleasesPinBeforeHandoff, 72_931_i32),
+            (
+                CancelCustodyCase::MissingOriginPreservesPendingIpc,
+                72_932_i32,
+            ),
+        ] {
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let region = Box::leak(Box::new(Region::new()));
+            let zone = region.zone();
+            let _published = host_globals.publish_el1_region(region.ptr.as_ptr());
+
+            crate::host_globals_tests::with_test_zone(zone, || {
+                let dispatcher = SyscallDispatcher::new();
+                let (runtime, scheduler, kernel, root, process, generation) =
+                    test_carrier_graph_with_dispatcher!(seed, dispatcher);
+                root.thread()
+                    .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
+                let mm_raw = root.shared().mm().id().raw();
+                admit_notified(region, mm_raw, ROOT, 1, 0);
+                let mut native_owner = tests::native_owner_fixture(&root, zone);
+                let sibling = root
+                    .kernel()
+                    .reserve_thread_clone(
+                        &root,
+                        carrick_kernel::kernel::ClonePlan::from_flags(
+                            carrick_abi::LinuxCloneFlags::VM
+                                | carrick_abi::LinuxCloneFlags::SIGHAND
+                                | carrick_abi::LinuxCloneFlags::THREAD,
+                        )
+                        .unwrap(),
+                        None,
+                    )
+                    .unwrap()
+                    .prepare(ThreadId::synthetic_for_tests(seed + 100))
+                    .unwrap()
+                    .commit_for_el1()
+                    .unwrap()
+                    .into_context()
+                    .unwrap();
+                tests::native_owner_add_sibling(&mut native_owner, &sibling);
+                let native_owner = Arc::new(native_owner);
+
+                let registration = scheduler
+                    .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                    .unwrap();
+                let tid = root.thread().registry_id();
+                let registry = Arc::new(ThreadRegistry::new(tid));
+                let futex = Arc::new(FutexTable::new());
+                let kicker: Arc<dyn VcpuRegistry> =
+                    Arc::new(carrick_hal::GenericVcpuRegistry::new());
+                let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&futex),
+                    Arc::new(NoopPlatformFutex),
+                    Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                    kernel.process_fork_barrier.clone(),
+                    kernel.crash_capture.clone(),
+                    Some(root.thread().clone()),
+                    Some(process.pid()),
+                    root.thread().key().tid,
+                    kernel.fatal_signal.current_generation(),
+                    tid,
+                    VcpuThreadRegistry::default(),
+                    kicker.clone(),
+                    carrick_hal::InGuestFlag::for_guest_thread(),
+                    1_000,
+                );
+                state.guest_execution = Some(
+                    kernel
+                        .dispatcher
+                        .enter_mm_executor_for_thread(
+                            Some(root.thread().clone()),
+                            kicker,
+                            tid,
+                            test_execution_slot(),
+                        )
+                        .unwrap(),
+                );
+                state.zone_mm = Some(mm_raw);
+                state.service_kernel_context = Some(root.retain_exact());
+
+                let ipc_owner = root.kernel().ipc().unwrap();
+                let object = ipc_owner.create_pipe(65536).unwrap();
+                let ipc_region = ipc_owner.region();
+                let pin = ipc_region
+                    .fd(host_ipc::HostIpcWait)
+                    .create_pinned(Description::new(
+                        IpcBacking::Pipe {
+                            object,
+                            end: End::Reader,
+                        }
+                        .encode(),
+                        AccessMode::ReadOnly,
+                        StatusFlags::default(),
+                    ))
+                    .unwrap();
+                let table = ipc_owner.create_table(64, 16).unwrap();
+                ipc_region
+                    .fd(host_ipc::HostIpcWait)
+                    .install_pin(table, Fd(3), &pin, false)
+                    .unwrap();
+                let raw_token = ipc_region
+                    .begin_operation(IpcOperation {
+                        kind: IpcOpKind::PipeRead,
+                        pin: pin.into_raw(),
+                        object: object.to_raw(),
+                        mm: IpcMmKey(mm_raw),
+                        buf: IpcUserVa(0x2100),
+                        progress: WriteProgress::new(4),
+                        orig_x0: 3,
+                        nr: nr::READ.raw() as u32,
+                        handback: IpcHandback::Continue,
+                        ..IpcOperation::EMPTY
+                    })
+                    .unwrap()
+                    .into_raw();
+                let retained = host_ipc::RetainedIpcOperation::new(
+                    root.kernel(),
+                    IpcOpToken::from_raw(raw_token),
+                )
+                .unwrap();
+                state.pending_ipc_owner = Some(retained);
+
+                // Baseline before routing: the retained operation is live and
+                // holds its exact endpoint pin (fd hold = 1, op pin + probe = 2).
+                assert!(
+                    ipc_region
+                        .operation(&IpcOpToken::from_raw(raw_token))
+                        .is_ok()
+                );
+                let (pre_pin, _) = ipc_region
+                    .fd(host_ipc::HostIpcWait)
+                    .pin(table, Fd(3))
+                    .unwrap();
+                assert_eq!(
+                    ipc_region
+                        .fd(host_ipc::HostIpcWait)
+                        .holds(&pre_pin)
+                        .unwrap(),
+                    (1, 2),
+                    "retained IPC operation must hold its exact endpoint pin before routing"
+                );
+                ipc_region.fd(host_ipc::HostIpcWait).unpin(pre_pin).unwrap();
+
+                let frame = carrick_hal::RawSyscall {
+                    current_guest_sp: None,
+                    number: nr::READ,
+                    args: [3, 0x2100, 4, 0, 0, 0],
+                    guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                    native_number: carrick_abi::NativeNr(nr::READ.raw()),
+                };
+                if matches!(case, CancelCustodyCase::ReleasesPinBeforeHandoff) {
+                    let request = SyscallRequest::from_raw(frame);
+                    state.syscall_completion =
+                        SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                            PreparedSyscall {
+                                request,
+                                original_args: request.args,
+                            },
+                            root.retain_exact(),
+                            None,
+                        ));
+                }
+
+                let observed_pin_released_before_handoff = Arc::new(AtomicBool::new(false));
+                let observer_kernel = Arc::clone(root.kernel());
+                let observer_flag = Arc::clone(&observed_pin_released_before_handoff);
+                let mut engine = CrashCaptureTestEngine {
+                    exec_support: true,
+                    native_owner: Some(native_owner),
+                    cancel_native_owner_wait_observer: Some(Box::new(move || {
+                        let owner = observer_kernel.ipc().unwrap();
+                        let region = owner.region();
+                        assert!(
+                            matches!(
+                                region.operation(&IpcOpToken::from_raw(raw_token)),
+                                Err(IpcError::Stale)
+                            ),
+                            "explicit cancellation release must retire the IPC operation before terminal handoff"
+                        );
+                        let (check_pin, _) =
+                            region.fd(host_ipc::HostIpcWait).pin(table, Fd(3)).unwrap();
+                        assert_eq!(
+                            region.fd(host_ipc::HostIpcWait).holds(&check_pin).unwrap(),
+                            (1, 1),
+                            "explicit cancellation release must drop the exact IPC pin before terminal handoff"
+                        );
+                        region.fd(host_ipc::HostIpcWait).unpin(check_pin).unwrap();
+                        observer_flag.store(true, Ordering::Release);
+                    })),
+                    ..Default::default()
+                };
+
+                let task = executor::tests::task_state(&root, seed as u64);
+                let binding = executor::tests::hvpatch_test_binding(&root, &task, seed as u64);
+                let mut snapshot = task.cpu;
+                let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
+                    unreachable!()
+                };
+                let cpu = Arc::make_mut(cpu);
+                cpu.asid_generation = process.asid_generation();
+                cpu.syscall_continuation =
+                    Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                        sequence: 1,
+                        state: 1,
+                        trap_kind: 1,
+                        response_action: 0,
+                        flags: 0,
+                        native_nr: frame.number.raw(),
+                        args: frame.args,
+                        x8: frame.number.raw(),
+                        resume_pc: 0x4004,
+                        spsr: 0,
+                        fp: 0x7000,
+                        lr: 0x4100,
+                        sp: 0x430000,
+                        esr: 0x15 << 26,
+                        return_value: 0,
+                        resume_x16: 0,
+                        resume_x17: 0,
+                    });
+                engine.snapshot_cpu = Some(snapshot);
+
+                let mut job =
+                    suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+                let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+                assert_eq!(running.generation(), generation);
+                let need_resched = AtomicBool::new(false);
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: None,
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
+
+                let routed = job.route_outcome(
+                    &mut engine,
+                    &mut control,
+                    frame,
+                    DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::NativeFatal),
+                );
+                match case {
+                    CancelCustodyCase::ReleasesPinBeforeHandoff => {
+                        let exit = routed.expect("immediate OwnerCancelled must settle cleanly");
+                        assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                        assert!(
+                            observed_pin_released_before_handoff.load(Ordering::Acquire),
+                            "terminal handoff must observe the IPC pin already released"
+                        );
+                        assert_eq!(engine.native_owner_cancellations, 1);
+                        assert!(
+                            job.state.pending_ipc_owner.is_none(),
+                            "immediate cancellation must leave no pending_ipc_owner"
+                        );
+                        assert!(job.state.syscall_completion.is_idle());
+                        assert!(engine.completed_syscalls.is_empty());
+                    }
+                    CancelCustodyCase::MissingOriginPreservesPendingIpc => {
+                        let err = routed.expect_err(
+                            "immediate OwnerCancelled without completion origin must fail closed",
+                        );
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(ref msg))
+                                    if msg == "trap owner wait lost guest completion ownership"
+                            ),
+                            "unexpected missing-origin error: {err:?}"
+                        );
+                        assert_eq!(engine.native_owner_cancellations, 0);
+                        assert!(!observed_pin_released_before_handoff.load(Ordering::Acquire));
+                        let kept = job.state.pending_ipc_owner.as_ref().expect(
+                            "Other path before finish_owner_cancellation must not prematurely consume pending_ipc_owner",
+                        );
+                        assert!(
+                            kept.object().is_ok(),
+                            "preserved retained IPC operation must stay live before explicit cancellation release"
+                        );
+                        assert!(
+                            ipc_region
+                                .operation(&IpcOpToken::from_raw(raw_token))
+                                .is_ok(),
+                            "IPC operation must remain live until finish_owner_cancellation releases it"
+                        );
+                        let (still_pin, _) = ipc_region
+                            .fd(host_ipc::HostIpcWait)
+                            .pin(table, Fd(3))
+                            .unwrap();
+                        assert_eq!(
+                            ipc_region
+                                .fd(host_ipc::HostIpcWait)
+                                .holds(&still_pin)
+                                .unwrap(),
+                            (1, 2),
+                            "exact IPC pin must remain held when finish_owner_cancellation is not reached"
+                        );
+                        ipc_region
+                            .fd(host_ipc::HostIpcWait)
+                            .unpin(still_pin)
+                            .unwrap();
+                        // Releasing the preserved token explicitly drops the exact pin.
+                        drop(job.state.pending_ipc_owner.take());
+                        assert!(matches!(
+                            ipc_region.operation(&IpcOpToken::from_raw(raw_token)),
+                            Err(IpcError::Stale)
+                        ));
+                    }
+                }
+                if let Ok(lease) = control.submission.take_execution_lease() {
+                    let _ = running.restore_lease(lease);
+                }
+                drop(runtime);
+            });
+        }
+    }
 }

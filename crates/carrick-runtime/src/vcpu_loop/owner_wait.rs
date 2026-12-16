@@ -231,7 +231,7 @@ pub(super) fn transfer_native_fatal<E: carrick_hal::threaded::ThreadedEngine>(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use super::{OwnerWait, OwnerWaitCancellation, Settlement};
 
@@ -633,17 +633,35 @@ mod tests {
             "refused suspended displacement must leave pending_resume untouched"
         );
 
-        // 5. Non-contention outcomes pass through untouched without mutating pending_resume.
+        // 5. Non-contention outcomes (including immediate OwnerCancelled) pass
+        // through untouched without consuming or dropping pending_resume.
+        #[derive(Debug)]
+        struct LivePendingToken {
+            id: u64,
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for LivePendingToken {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
         for outcome in [
+            DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::NativeFatal),
+            DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::GroupExit),
+            DispatchOutcome::OwnerCancelled(OwnerWaitCancellation::Carrier),
             DispatchOutcome::Returned { value: 42 },
             DispatchOutcome::errno(carrick_abi::LINUX_EFAULT),
         ] {
             let expected = format!("{outcome:?}");
-            let mut preserved = Some(33_u64);
-            match classify_service_contention::<u64, u64>(
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut preserved = Some(LivePendingToken {
+                id: 33,
+                dropped: Arc::clone(&dropped),
+            });
+            match classify_service_contention::<LivePendingToken, u64>(
                 outcome,
                 &mut preserved,
-                |p| p,
+                |p| p.id,
                 || 99,
                 |_| 88,
             )
@@ -652,10 +670,19 @@ mod tests {
                 ServiceContentionRoute::Other(got) => assert_eq!(format!("{got:?}"), expected),
                 _ => panic!("expected Other"),
             }
+            assert!(
+                !dropped.load(Ordering::Acquire),
+                "non-contention passthrough ({expected}) must not prematurely drop pending_resume"
+            );
             assert_eq!(
-                preserved,
+                preserved.as_ref().map(|token| token.id),
                 Some(33),
-                "non-contention passthrough must leave pending_resume untouched"
+                "non-contention passthrough ({expected}) must leave pending_resume untouched"
+            );
+            drop(preserved.take());
+            assert!(
+                dropped.load(Ordering::Acquire),
+                "explicit caller release must drop the preserved token"
             );
         }
     }
