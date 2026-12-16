@@ -924,6 +924,11 @@ pub fn soft_stall_census() -> String {
     use std::sync::atomic::Ordering::Relaxed;
 
     let mut census = String::new();
+    let _ = writeln!(
+        census,
+        "host_uptime_ns: {}",
+        carrick_host::clock::host_clock_uptime_ns(),
+    );
     if let Some(zone) = carrick_el1_abi::zone_tables() {
         let slot = zone.slot(SOFT_ZONE_SLOT);
         let _ = writeln!(
@@ -938,6 +943,14 @@ pub fn soft_stall_census() -> String {
             zone.installed_space(SOFT_ZONE_SLOT),
             carrick_el1_abi::peek_pending_host_work(SOFT_ZONE_SLOT),
         );
+        let _ = zone.write_census(&mut census);
+        if let Some(region) =
+            carrick_el1_abi::ipc_window_host().and_then(|window| window.attach().ok())
+        {
+            let _ = carrick_el1_abi::ipc::write_ipc_wait_census(zone, &region, &mut census);
+            let _ = region.write_host_wake_census(&mut census);
+        }
+        let _ = carrick_el1_abi::write_current_task_census(&mut census);
         let records: Vec<_> = (1u32..=8)
             .filter_map(carrick_el1_abi::RecordId::from_raw)
             .map(|id| {

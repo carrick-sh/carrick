@@ -346,16 +346,27 @@ pub fn run_carrick(
     );
     let mut effective_suite = suite.clone();
     effective_suite.timeout_s = deadline.effective_s;
-    let argv = if matches!(lane, crate::lane::Lane::SoftA64(_)) {
+    let (argv, soft_stall_report) = if matches!(lane, crate::lane::Lane::SoftA64(_)) {
         let soft = soft_ctx.ok_or_else(|| {
             anyhow::anyhow!(
                 "--lane soft-a64 requires an exported rootfs and EL1 ELF for {}",
                 suite.name
             )
         })?;
-        crate::argv::soft_a64_argv(&effective_suite, carrick_bin, soft.rootfs, soft.el1_elf)
+        std::fs::create_dir_all(raw_dir())?;
+        let stall_path = raw_dir().join(format!("{run_id}.stall"));
+        let mut argv =
+            crate::argv::soft_a64_argv(&effective_suite, carrick_bin, soft.rootfs, soft.el1_elf);
+        if let Some(sep) = argv.iter().position(|arg| arg == "--") {
+            argv.insert(sep, stall_path.to_string_lossy().into_owned());
+            argv.insert(sep, "--stall-report".to_string());
+        }
+        (argv, Some(stall_path))
     } else {
-        crate::lane::carrick_invocation_argv(&effective_suite, carrick_bin, run_id, lane)
+        (
+            crate::lane::carrick_invocation_argv(&effective_suite, carrick_bin, run_id, lane),
+            None,
+        )
     };
     // SAFE: argv comes from the version-controlled manifest (suites.toml), not external
     // input; `Command::args` passes each token literally (no shell), so there is no
@@ -412,6 +423,39 @@ pub fn run_carrick(
         Engine::Carrick,
         Some(cleanup),
     )?;
+    if let Some(stall_path) = soft_stall_report {
+        if output.timed_out {
+            let cpu_ms = output
+                .timeout_evidence
+                .as_ref()
+                .and_then(|evidence| evidence.cpu_ms);
+            match std::fs::read_to_string(&stall_path) {
+                Ok(report) if !report.is_empty() => {
+                    eprintln!("  [soft-a64 stall-report {run_id} cpu_ms={cpu_ms:?}]\n{report}");
+                    if let Ok(mut err) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&output.stderr_path)
+                    {
+                        use std::io::Write as _;
+                        let _ = writeln!(
+                            err,
+                            "\n=== soft-a64 stall-report (cpu_ms={cpu_ms:?}) ===\n{report}"
+                        );
+                    }
+                }
+                Ok(_) => {
+                    eprintln!("  [soft-a64 stall-report {run_id} cpu_ms={cpu_ms:?}] <empty>");
+                }
+                Err(error) => {
+                    eprintln!(
+                        "  [soft-a64 stall-report {run_id} cpu_ms={cpu_ms:?}] <unavailable: {error}>"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&stall_path);
+    }
     if let Some((config, directory)) = remote {
         let local = tempfile::tempdir()?;
         let destination = local.path().join("census");
