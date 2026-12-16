@@ -2425,3 +2425,68 @@ fn foreign_stock_exec_predecessor_receipt_refuses_to_settle_other_stocks_predece
     assert_eq!(drained_b, 1);
     assert_eq!(leaked_b, Vec::<u8>::new());
 }
+
+/// Red witness on origin/main for #4149:
+/// `retire_exited_root` accepts a bare MM and quarantines a live child on
+/// a recycled `(mm, root)`, letting `reclaim` release that live child's
+/// custody.
+#[test]
+fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root() {
+    on_both_isas!(retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on);
+}
+
+fn retire_exited_root_refuses_stale_incarnation_on_recycled_mm_and_root_on<
+    T: ChildAddressTags,
+>(
+    mut f: Fixture<T>,
+) {
+    let mut sink = f.sink();
+    let (loan1, done1) = admit_incarnation(&mut f, 302, 1, 1);
+    let root1 = page(loan1.request.child_tables.base);
+    f.commit(loan1, done1);
+    retire(&mut f.stock, child_of(loan1, 43)).unwrap();
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+
+    let (loan2, done2) = admit_incarnation(&mut f, 302, 2, 2);
+    let root2 = page(loan2.request.child_tables.base);
+    assert_eq!(root2, root1, "recycled root page");
+    f.commit(loan2, done2);
+
+    // On origin/main, bare-MM retire_exited_root quarantines live child 2.
+    f.stock.retire_exited_root(done1.child.mm());
+    assert!(
+        !f.stock.is_quarantined(mm(302)),
+        "stale bare-MM retire_exited_root quarantined live child 2"
+    );
+    assert_eq!(f.reclaim(true, &mut sink), Ok(0));
+
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 1);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
+
+/// Red witness on origin/main for #4149:
+/// `child_physical_mut` takes bare `(mm, root)` without owner incarnation and
+/// hands out `&mut C` even when the child is quarantined.
+#[test]
+fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child() {
+    on_both_isas!(child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on);
+}
+
+fn child_physical_mut_refuses_stale_incarnation_and_quarantined_child_on<T: ChildAddressTags>(
+    mut f: Fixture<T>,
+) {
+    let mut sink = f.sink();
+    let (loan1, done1) = admit_incarnation(&mut f, 302, 1, 1);
+    let root1 = page(loan1.request.child_tables.base);
+    f.commit(loan1, done1);
+    retire(&mut f.stock, child_of(loan1, 43)).unwrap();
+    assert!(
+        f.stock.child_physical_mut(done1.child.mm(), root1).is_none(),
+        "child_physical_mut handed out &mut C for a quarantined child"
+    );
+    assert_eq!(f.reclaim(true, &mut sink), Ok(1));
+    let (drained, _, leaked) = f.teardown(&mut sink);
+    assert_eq!(drained, 0);
+    assert_eq!(leaked, Vec::<u8>::new());
+}
