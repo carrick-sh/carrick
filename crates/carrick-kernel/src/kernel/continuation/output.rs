@@ -113,6 +113,9 @@ pub struct RetainedOutputCompletion {
 }
 
 /// One dependency paired with the operation that must resume after settlement.
+///
+/// Construction is private to this module so external crates cannot pair a
+/// retained output operation with an unrelated [`MemoryReadWait`].
 #[derive(Debug, PartialEq, Eq)]
 pub struct SuspendedOutputCompletion {
     operation: RetainedOutputCompletion,
@@ -120,7 +123,7 @@ pub struct SuspendedOutputCompletion {
 }
 
 impl SuspendedOutputCompletion {
-    pub fn new(operation: RetainedOutputCompletion, wait: MemoryReadWait) -> Self {
+    fn new(operation: RetainedOutputCompletion, wait: MemoryReadWait) -> Self {
         Self { operation, wait }
     }
     pub fn wait(&self) -> &MemoryReadWait {

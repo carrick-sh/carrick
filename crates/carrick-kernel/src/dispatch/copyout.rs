@@ -215,8 +215,11 @@ pub enum SuspendedOwnerOperation {
 /// resuming it (#3948).
 ///
 /// Fields are private so external crates cannot pair an arbitrary wait action
-/// with an unrelated retained operation; only
-/// [`DispatchOutcome::split_suspended_owner`] constructs a route.
+/// with an unrelated retained operation, and every suspended-outcome wrapper
+/// constructor (including
+/// [`SuspendedOutputCompletion`](crate::kernel::continuation::output::SuspendedOutputCompletion))
+/// is private to `carrick-kernel`, so only kernel suspension sites can mint a
+/// pair that [`DispatchOutcome::split_suspended_owner`] accepts.
 ///
 /// ```compile_fail,E0451
 /// use carrick_kernel::dispatch::SuspendedOwnerRoute;
@@ -232,6 +235,20 @@ pub enum SuspendedOwnerOperation {
 ///
 /// fn mutate(route: &mut SuspendedOwnerRoute) {
 ///     let _ = &mut route.action;
+/// }
+/// ```
+///
+/// ```compile_fail,E0624
+/// #![forbid(unsafe_code)]
+/// use carrick_kernel::dispatch::{DispatchOutcome, SuspendedOwnerRoute};
+/// use carrick_kernel::kernel::continuation::output::SuspendedOutputCompletion as Output;
+///
+/// pub fn mispair(a: Output, b: Output) -> SuspendedOwnerRoute {
+///     let (operation, _) = a.into_parts();
+///     let (_, wait) = b.into_parts();
+///     DispatchOutcome::OutputSuspended(Box::new(Output::new(operation, wait)))
+///         .split_suspended_owner()
+///         .unwrap()
 /// }
 /// ```
 #[derive(Debug, PartialEq, Eq)]
