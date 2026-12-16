@@ -527,8 +527,10 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
         .sgi_slots()
         .chain(own.filter(|_| effects.queued_own))
     {
-        zone.owe_resched(slot);
-        resched_slot(slot);
+        if placement_owes_resched(zone, slot) {
+            zone.owe_resched(slot);
+            resched_slot(slot);
+        }
     }
     if effects.owes_host_boundary()
         && let Some(slot) = own
@@ -538,7 +540,7 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
     // A host wake that placed a thread straight onto a running slot never
     // reaches `deliver_placement`: publish its demand here, after the
     // placement and its SGI (#4142 review P0-3).
-    if effects.host_placed {
+    if effects.host_placed || effects.queued_own {
         notify_zone_demand_changed();
     }
 }
@@ -1376,10 +1378,27 @@ pub fn resched_slot(slot: SlotId) {
     run_slot_kicker(slot);
 }
 
+/// Whether a host-side placement onto `slot` owes a `resched_slot` kick.
+/// A `Running` host-loaded scheduler-bound slot (`current == None`,
+/// `bound_cpu == Some(...)`) does not: the caller notifies the neutral
+/// scheduler directly (`notify_zone_demand_changed`), and a bare resched
+/// kick cancels a running soft vCPU and turns into a spurious `GIC_KICK_INTID`
+/// exit on every timer wake (#4142). `IdleWfi`, switched-in ring threads, and
+/// unbound slots still owe their kick.
+fn placement_owes_resched<C: carrick_el1_abi::EntryContext>(
+    zone: &carrick_sched_core::ZoneTables<C>,
+    slot: SlotId,
+) -> bool {
+    !(zone.slot(slot).state() == carrick_sched_core::SlotState::Running
+        && zone.slot_host_loaded_on_scheduler(slot))
+}
+
 fn deliver_placement(placed: Option<carrick_el1_abi::HostPlacement>) -> bool {
     match placed {
         Some(placement) => {
-            if placement.resched {
+            if placement.resched
+                && zone_tables().is_none_or(|zone| placement_owes_resched(zone, placement.slot))
+            {
                 resched_slot(placement.slot);
             }
             // The host queued a thread on the slot's zone run queue: demand on
@@ -3967,5 +3986,98 @@ mod tests {
             zone.live(expected).unwrap().claim(),
             Claim::Host { .. }
         ));
+    }
+
+    /// #4142: `deliver_placement` must not fire a spurious `resched_slot` kick
+    /// at a `Running` host-loaded scheduler-bound slot (`current == None`,
+    /// `bound_cpu == Some(...)`): `deliver_placement` notifies the neutral
+    /// scheduler directly (`notify_zone_demand_changed`), whereas a bare
+    /// resched kick cancels the running soft vCPU and becomes a spurious
+    /// `GIC_KICK_INTID` host exit on every timer wake. Switched-in ring
+    /// threads, unbound host-loaded slots, and `IdleWfi` slots keep their kick.
+    #[test]
+    fn serial_host_deliver_placement_suppresses_spurious_resched_on_host_loaded_scheduler_slot() {
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                carrick_el1_abi::record_el1_region_host_ptr(self.0);
+            }
+        }
+        let _restore = Restore(carrick_el1_abi::get_el1_region_host_ptr());
+        carrick_el1_abi::record_el1_region_host_ptr(region.as_ptr() as usize);
+        let zone = carrick_el1_abi::zone_tables().unwrap();
+        let slot = SlotId::new(0);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let kicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let kicks_cb = std::sync::Arc::clone(&kicks);
+        let _kicker = register_slot_kicker(Box::new(move |_| {
+            kicks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }));
+
+        // Case 1: Running host-loaded scheduler-bound slot -> NO kick.
+        zone.drive(slot, 1, &passes);
+        zone.publish_slot(slot, 7, Some(0), 0, &passes);
+        assert!(
+            zone.occupancy
+                .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, 7)
+        );
+        zone.enter_guest(slot);
+        assert!(zone.slot_host_loaded_on_scheduler(slot));
+        assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
+            slot,
+            resched: true,
+        })));
+        assert_eq!(
+            kicks.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "Running host-loaded scheduler slot must not receive a spurious resched kick"
+        );
+
+        // Negative control 1: switched-in ring thread on the same bound slot -> kick.
+        let ring = zone.alloc_record(identity(4142)).unwrap();
+        assert!(zone.mark_native_owned(ring));
+        assert!(zone.requeue_preempted(slot, ring, &passes).is_queued());
+        let _switched = zone.switch_in_full(slot, &passes).unwrap();
+        assert!(!zone.slot_host_loaded_on_scheduler(slot));
+        assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
+            slot,
+            resched: true,
+        })));
+        assert_eq!(
+            kicks.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "switched-in ring thread must still receive resched kick"
+        );
+
+        // Negative control 2: unbound host-loaded slot (`bound_cpu = None`) -> kick.
+        zone.clear_current(slot);
+        zone.publish_slot(slot, 7, None, 0, &passes);
+        assert!(!zone.slot_host_loaded_on_scheduler(slot));
+        assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
+            slot,
+            resched: true,
+        })));
+        assert_eq!(
+            kicks.load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "unbound host-loaded slot must still receive resched kick"
+        );
+
+        // Negative control 3: `IdleWfi` slot -> kick.
+        zone.leave_guest(slot, &HostLockWait, &passes);
+        zone.occupancy
+            .vacate_any(carrick_sched_core::ExecutionSlot::zone(slot));
+        zone.publish_slot(slot, 0, Some(0), 0, &passes);
+        zone.enter_idle(slot, true, &passes);
+        assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
+            slot,
+            resched: true,
+        })));
+        assert_eq!(
+            kicks.load(std::sync::atomic::Ordering::Relaxed),
+            3,
+            "IdleWfi slot must still receive resched kick"
+        );
     }
 }
