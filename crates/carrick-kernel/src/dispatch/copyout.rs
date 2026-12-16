@@ -1421,7 +1421,11 @@ pub(crate) mod owner_fixture {
 #[cfg(test)]
 mod tests {
     use super::owner_fixture::OwnerRefusingMemory;
-    use super::*;
+    use super::{
+        COPYOUT_MAX_BYTES, CopyoutFault, CurrentMmMemory, DispatchOutcome, GuestVa,
+        GuestWriteRange, KernelAbi, PreparedGuestWrite, UserMemoryVenue, UserOut, UserSlot,
+        prepare, prepare_array,
+    };
     use crate::dispatch::LinearMemory;
     use carrick_abi::LinuxTimespec;
     use carrick_guest_mem::GuestMemory;
