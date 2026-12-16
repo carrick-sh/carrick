@@ -339,6 +339,22 @@ impl<Policy: ReservationPolicy, Geometry: ReservationGeometry>
         core::alloc::Layout::new::<[Node; BANK_NODES]>()
     }
 
+    /// Number of dynamic reservation banks currently published in `storage`.
+    pub fn published_bank_count(&self) -> usize {
+        self.storage.count.load(Ordering::Acquire) as usize
+    }
+
+    /// Guest-virtual `[base, len)` of published dynamic reservation bank `index`,
+    /// or `None` if `index` is not yet published.
+    pub fn published_bank_guest_range(&self, index: usize) -> Option<(u64, u64)> {
+        let count = self.storage.count.load(Ordering::Acquire) as usize;
+        if index >= count || index >= BANKS {
+            return None;
+        }
+        let bank = self.storage.bank(index);
+        Some((bank.guest_base, Self::metadata_bank_layout().size() as u64))
+    }
+
     /// The one decision of a host venue whose root was refused
     /// `MetadataRequired` against `observed` (its view's
     /// [`ResolvedReservationNodes::capacity`]) (#3085). It is the only answer

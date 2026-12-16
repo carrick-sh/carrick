@@ -34,45 +34,31 @@ struct ForkCensus {
     samples: Vec<String>,
 }
 
-/// Copy the ring's fork refusal census out of the carrier's counters page.
+/// Sample the ring's fork refusal census directly from the carrier's counters
+/// page via typed `&AtomicU64` loads (never raw `read_gpa` byte copies).
 fn fork_census(run: &SoftProcessRun) -> ForkCensus {
-    use carrick_aarch64::Aarch64Vmm as _;
-    let offset = core::mem::offset_of!(Counters, capacity)
-        + core::mem::offset_of!(carrick_el1_abi::CapacityCensus, fork_refusals);
-    let size = core::mem::size_of::<ForkRefusalCensus>();
-    let bytes = run
-        .engine
+    run.engine
         .backend()
-        .read_gpa(EL1_COUNTERS_BASE + offset as u64, size)
-        .expect("read the EL1 fork refusal census");
-    let census = Box::new(ForkRefusalCensus::new());
-    // SAFETY: `ForkRefusalCensus` is `repr(C)` atomics over plain words; the
-    // guest page holds exactly `size` bytes of one, copied into an owned,
-    // unshared value.
-    unsafe {
-        core::ptr::copy_nonoverlapping(
-            bytes.as_ptr(),
-            (&*census as *const ForkRefusalCensus)
-                .cast_mut()
-                .cast::<u8>(),
-            size,
-        );
-    }
-    let load =
-        |word: &core::sync::atomic::AtomicU64| word.load(core::sync::atomic::Ordering::Relaxed);
-    let mut samples = Vec::new();
-    for index in 0..FORK_REFUSAL_SAMPLES {
-        let mut out = [0u8; FORK_REFUSAL_SAMPLE_BYTES];
-        if let Some(text) = census.sample(index, &mut out) {
-            samples.push(String::from_utf8_lossy(text).into_owned());
-        }
-    }
-    ForkCensus {
-        finals: census.finals.each_ref().map(load),
-        untyped: census.untyped.each_ref().map(load),
-        completed: load(&census.completed),
-        samples,
-    }
+        .with_el1_counters(|counters| {
+            let census = &counters.capacity.fork_refusals;
+            let load = |word: &core::sync::atomic::AtomicU64| {
+                word.load(core::sync::atomic::Ordering::Relaxed)
+            };
+            let mut samples = Vec::new();
+            for index in 0..FORK_REFUSAL_SAMPLES {
+                let mut out = [0u8; FORK_REFUSAL_SAMPLE_BYTES];
+                if let Some(text) = census.sample(index, &mut out) {
+                    samples.push(String::from_utf8_lossy(text).into_owned());
+                }
+            }
+            ForkCensus {
+                finals: census.finals.each_ref().map(load),
+                untyped: census.untyped.each_ref().map(load),
+                completed: load(&census.completed),
+                samples,
+            }
+        })
+        .expect("read the EL1 fork refusal census")
 }
 
 fn run_rootfs(argv: &[&str]) -> SoftProcessRun {

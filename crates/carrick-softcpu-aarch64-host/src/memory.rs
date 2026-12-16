@@ -1747,6 +1747,8 @@ mod tests",
         const RO_DATA: u64 = 0x3_0000;
         const TABLES: u64 = 0x4_0000;
         const HOST_SHARED: u64 = 0x5_0000;
+        const DATA2: u64 = 0x6_0000;
+        const DATA2_ALIAS: u64 = DATA2 + 0x1_0000;
         const HVC_DONE: u32 = 0xd400_0042; // hvc #2
         const ITERS: u64 = 40_000;
 
@@ -1881,11 +1883,12 @@ mod tests",
             memory.write(VirtualAddress(gpa), bytes).unwrap();
         };
         let mut memory = SoftMemory::new().expect("allocate SoftMemory");
-        for frame in [CODE, DATA, RO_DATA] {
+        for frame in [CODE, DATA, RO_DATA, DATA2, DATA2_ALIAS] {
             memory.map_zero(FrameGpa::new(frame)).unwrap();
         }
-        // Map `HOST_SHARED` as an external shared stage-2 window (`HostSharedAbi`),
-        // modeling `EL1_REGION_BASE` / `ZoneTables` mutated by raw host atomics.
+        // Map `HOST_SHARED` as an external shared stage-2 window and register
+        // exact typed host-shared ABI atomic words on it (modeling `ZoneTables`
+        // and `Counters` mutated by raw host atomics).
         // SAFETY: `host_shared_backing` outlives `memory` (dropped after `memory`).
         unsafe {
             memory
@@ -1903,6 +1906,30 @@ mod tests",
                 )
                 .unwrap();
         }
+        {
+            use crate::HostSharedAtomicWidth;
+            let s2 = memory.stage2_mut();
+            s2.register_host_shared_uniform(HOST_SHARED, 1, HostSharedAtomicWidth::U64)
+                .unwrap();
+            s2.register_host_shared_uniform(HOST_SHARED + 0x20, 1, HostSharedAtomicWidth::U32)
+                .unwrap();
+            s2.register_host_shared_uniform(HOST_SHARED + 0x40, 1, HostSharedAtomicWidth::U64)
+                .unwrap();
+            s2.register_host_shared_uniform(HOST_SHARED + 0x80, 2, HostSharedAtomicWidth::U64)
+                .unwrap();
+        }
+        assert!(
+            memory
+                .inline_ram_page(FrameGpa::new(HOST_SHARED), false)
+                .is_none(),
+            "inline_ram_page must refuse read loan on frame containing HostSharedAbi words"
+        );
+        assert!(
+            memory
+                .inline_ram_page(FrameGpa::new(HOST_SHARED), true)
+                .is_none(),
+            "inline_ram_page must refuse write loan on frame containing HostSharedAbi words"
+        );
         memory
             .stage2_mut()
             .protect_stage2(
@@ -1924,7 +1951,7 @@ mod tests",
         put(&mut memory, l0, &(l1 | TABLE).to_le_bytes());
         put(&mut memory, l1, &(l2 | TABLE).to_le_bytes());
         put(&mut memory, l2, &(l3 | TABLE).to_le_bytes());
-        for frame in [CODE, DATA, RO_DATA, HOST_SHARED] {
+        for frame in [CODE, DATA, RO_DATA, HOST_SHARED, DATA2, DATA2_ALIAS] {
             let idx = (frame >> 12) & 511;
             put(&mut memory, l3 + idx * 8, &(frame | LEAF).to_le_bytes());
         }
@@ -2677,6 +2704,271 @@ mod tests",
             (shared_orig_lo, shared_orig_hi),
             "refused STLXR/STLXP on HostSharedAbi must leave memory byte-identical"
         );
+
+        // B5: P0 #1 mixed-width refusal through `run_controlled` (including
+        //     concurrent live host `AtomicU64` updates on the same field).
+        //     1) 1-byte `casalb w2, w3, [x0]` on `AtomicU64` at `HOST_SHARED` ->
+        //        refused with `HostSharedWidthMismatch`, zero host memory corruption.
+        //     2) 64-bit `casal x2, x3, [x0]` on `AtomicU32` at `HOST_SHARED + 0x20` ->
+        //        refused with `HostSharedWidthMismatch`, leaving the U32 untouched.
+        //     3) `ldaxp w1, w3, [x0]` (`PairU64` = 2×U32) on `AtomicU64` at
+        //        `HOST_SHARED + 0x80` -> refused with `HostSharedWidthMismatch`.
+        {
+            use crate::HostSharedAtomicWidth;
+
+            // Seed HOST_SHARED (AtomicU64) and hammer it from a live host thread
+            // while the guest attempts a 1-byte `casalb` on byte +1 of that word.
+            // SAFETY: `host_shared_backing` outlives `peer.join()`.
+            let host_word = unsafe { &*(host_shared_addr as *const AtomicU64) };
+            host_word.store(0x8000_0000_0000_0000, Ordering::Release);
+            let prog_bad_casalb: [u32; 2] = [
+                0x08e2_fc03, // casalb w2, w3, [x0]
+                HVC_DONE,
+            ];
+            for (i, w) in prog_bad_casalb.into_iter().enumerate() {
+                put(&mut memory, CODE + 0x780 + 4 * i as u64, &w.to_le_bytes());
+            }
+            let stop_b5 = Arc::new(AtomicBool::new(false));
+            let stop_b5_peer = Arc::clone(&stop_b5);
+            let peer_b5 = std::thread::spawn(move || -> u64 {
+                let word = unsafe { &*(host_shared_addr as *const AtomicU64) };
+                let mut ops = 0u64;
+                while !stop_b5_peer.load(Ordering::Acquire) {
+                    word.fetch_add(1, Ordering::AcqRel);
+                    ops += 1;
+                }
+                ops
+            });
+            for _ in 0..32 {
+                let mut cpu = make_cpu(CODE + 0x780, HOST_SHARED + 1, 0);
+                cpu.write_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()), RegisterValue(0));
+                cpu.write_operand(
+                    OperandRegister::Gpr(Gpr::new(3).unwrap()),
+                    RegisterValue(0xff),
+                );
+                let report = run_controlled(
+                    &mut cpu,
+                    &mut monitor,
+                    &mut memory,
+                    &mut exec,
+                    BlockLimits::default(),
+                    4,
+                    Controls {
+                        control: &control,
+                        tenure: &mut tenure,
+                    },
+                    &mut cache,
+                );
+                assert!(
+                    matches!(
+                        report.stop,
+                        Stop::Event {
+                            event: Event::MemoryFault(carrick_softcpu_aarch64::handler::MemoryFault {
+                                address: VirtualAddress(addr),
+                            }),
+                            ..
+                        } if addr == HOST_SHARED + 1
+                    ),
+                    "1-byte casalb on AtomicU64 must fault, got {:?}",
+                    report.stop
+                );
+                assert_eq!(
+                    memory.stage2().last_abort(),
+                    Some(crate::facade::Stage2Abort {
+                        gpa: HOST_SHARED + 1,
+                        access: Stage2AbortAccess::Write,
+                        reason: Stage2AbortReason::HostSharedWidthMismatch {
+                            access_bytes: 1,
+                            field_gpa: HOST_SHARED,
+                            field_width: HostSharedAtomicWidth::U64,
+                        },
+                    })
+                );
+            }
+            stop_b5.store(true, Ordering::Release);
+            let peer_ops = peer_b5.join().unwrap();
+            assert!(peer_ops > 0, "concurrent host AtomicU64 writer must run");
+            assert_eq!(
+                host_word.load(Ordering::Acquire),
+                0x8000_0000_0000_0000u64.wrapping_add(peer_ops),
+                "refused concurrent mixed-width guest ops must not corrupt AtomicU64"
+            );
+
+            // 64-bit `casal x2, x3, [x0]` on 32-bit `HOST_SHARED + 0x20`.
+            let u32_word = unsafe { &*((host_shared_addr + 0x20) as *const AtomicU32) };
+            u32_word.store(0x89ab_cdef, Ordering::Release);
+            let prog_bad_casal64: [u32; 2] = [
+                0xc8e2_fc03, // casal x2, x3, [x0]
+                HVC_DONE,
+            ];
+            for (i, w) in prog_bad_casal64.into_iter().enumerate() {
+                put(&mut memory, CODE + 0x790 + 4 * i as u64, &w.to_le_bytes());
+            }
+            let mut cpu = make_cpu(CODE + 0x790, HOST_SHARED + 0x20, 0);
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(2).unwrap()),
+                RegisterValue(0x89ab_cdef),
+            );
+            cpu.write_operand(
+                OperandRegister::Gpr(Gpr::new(3).unwrap()),
+                RegisterValue(0x1111_2222_3333_4444),
+            );
+            let report = run_controlled(
+                &mut cpu,
+                &mut monitor,
+                &mut memory,
+                &mut exec,
+                BlockLimits::default(),
+                4,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut cache,
+            );
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::MemoryFault { .. },
+                    ..
+                }
+            ));
+            assert_eq!(
+                memory.stage2().last_abort(),
+                Some(crate::facade::Stage2Abort {
+                    gpa: HOST_SHARED + 0x20,
+                    access: Stage2AbortAccess::Write,
+                    reason: Stage2AbortReason::HostSharedWidthMismatch {
+                        access_bytes: 8,
+                        field_gpa: HOST_SHARED + 0x20,
+                        field_width: HostSharedAtomicWidth::U32,
+                    },
+                })
+            );
+            assert_eq!(
+                u32_word.load(Ordering::Acquire),
+                0x89ab_cdef,
+                "refused 64-bit casal on AtomicU32 must leave field byte-identical"
+            );
+
+            // `ldaxp w1, w3, [x0]` (`PairU64` = 2×U32) on `AtomicU64` at `HOST_SHARED + 0x80`.
+            let prog_bad_ldaxp32: [u32; 2] = [
+                0x887f_8c01, // ldaxp w1, w3, [x0]
+                HVC_DONE,
+            ];
+            for (i, w) in prog_bad_ldaxp32.into_iter().enumerate() {
+                put(&mut memory, CODE + 0x7a0 + 4 * i as u64, &w.to_le_bytes());
+            }
+            let mut cpu = make_cpu(CODE + 0x7a0, HOST_SHARED + 0x80, 0);
+            let report = run_controlled(
+                &mut cpu,
+                &mut monitor,
+                &mut memory,
+                &mut exec,
+                BlockLimits::default(),
+                4,
+                Controls {
+                    control: &control,
+                    tenure: &mut tenure,
+                },
+                &mut cache,
+            );
+            assert!(matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::MemoryFault { .. },
+                    ..
+                }
+            ));
+            assert_eq!(
+                memory.stage2().last_abort(),
+                Some(crate::facade::Stage2Abort {
+                    gpa: HOST_SHARED + 0x80,
+                    access: Stage2AbortAccess::Read,
+                    reason: Stage2AbortReason::HostSharedWidthMismatch {
+                        access_bytes: 8,
+                        field_gpa: HOST_SHARED + 0x80,
+                        field_width: HostSharedAtomicWidth::U64,
+                    },
+                })
+            );
+        }
+
+        // B6: P0 #2 live witness through `run_controlled`: continuous unrelated
+        //     writes to `DATA2 + 0x10000` (exact 64 KiB stripe alias) must NOT
+        //     revoke open `LDAXR`/`STLXR` commits on `DATA2` (every commit
+        //     succeeds on the first attempt with `status = 0`).
+        {
+            let alias_host_addr = memory
+                .inline_ram_page(FrameGpa::new(DATA2_ALIAS), true)
+                .expect("DATA2_ALIAS writable host loan")
+                .host_va()
+                .raw();
+            let seed = 0x8000_5555_6666_7777u64;
+            put(&mut memory, DATA2, &seed.to_le_bytes());
+            let prog_one_shot: [u32; 4] = [
+                0xc85f_fc01, // ldaxr x1, [x0]
+                0x9100_0421, // add   x1, x1, #1
+                0xc802_fc01, // stlxr w2, x1, [x0]
+                HVC_DONE,
+            ];
+            for (i, w) in prog_one_shot.into_iter().enumerate() {
+                put(&mut memory, CODE + 0x7c0 + 4 * i as u64, &w.to_le_bytes());
+            }
+            let stop_alias = Arc::new(AtomicBool::new(false));
+            let alias_ops = Arc::new(AtomicU64::new(0));
+            let stop_alias_w = Arc::clone(&stop_alias);
+            let alias_ops_w = Arc::clone(&alias_ops);
+            let g_alias = Arc::clone(&granules);
+            let writer = std::thread::spawn(move || {
+                let mut seq = 0u64;
+                while !stop_alias_w.load(Ordering::Relaxed) {
+                    seq = seq.wrapping_add(1);
+                    let _ = g_alias.with_write_range(DATA2_ALIAS, 8, || -> Result<(), ()> {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                seq.to_le_bytes().as_ptr(),
+                                alias_host_addr as *mut u8,
+                                8,
+                            );
+                        }
+                        Ok(())
+                    });
+                    alias_ops_w.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            while alias_ops.load(Ordering::Relaxed) == 0 {
+                core::hint::spin_loop();
+            }
+            for step in 0..200u64 {
+                let mut cpu = make_cpu(CODE + 0x7c0, DATA2, 0);
+                let _ = run_controlled(
+                    &mut cpu,
+                    &mut monitor,
+                    &mut memory,
+                    &mut exec,
+                    BlockLimits::default(),
+                    16,
+                    Controls {
+                        control: &control,
+                        tenure: &mut tenure,
+                    },
+                    &mut cache,
+                );
+                assert_eq!(
+                    cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+                        .0,
+                    0,
+                    "step {step}: continuous +0x10000 stripe-aliased writer must never fail STLXR"
+                );
+            }
+            stop_alias.store(true, Ordering::Relaxed);
+            writer.join().unwrap();
+            assert!(alias_ops.load(Ordering::Relaxed) > 0);
+            let mut out = [0u8; 8];
+            memory.read(VirtualAddress(DATA2), &mut out).unwrap();
+            assert_eq!(u64::from_le_bytes(out), seed.wrapping_add(200));
+        }
 
         // =====================================================================
         // C1. Negative witness: stage-2 read-only page refuses STLXR, LDADDAL,

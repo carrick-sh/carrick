@@ -8629,6 +8629,8 @@ mod host_shared_abi_impls {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+pub use carrick_core_abi::mm::residency::ResidencySegment;
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 pub use host_shared_abi_impls::{
     describe_aarch64_el1_region_host_shared, describe_fd_ceiling_host_shared,
 };
