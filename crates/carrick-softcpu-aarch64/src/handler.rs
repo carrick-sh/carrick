@@ -2328,4 +2328,39 @@ mod loom_models {
             assert_eq!(storage.try_lock().expect("check committed")[0], 0x77);
         });
     }
+
+    /// P0 #2 loom witness: a concurrent write to a different 64-byte granule
+    /// that aliases the EXACT same stripe (`+ EXCLUSIVE_STRIPE_COUNT * 64`)
+    /// MUST NEVER invalidate an open reservation on granule 0, in any
+    /// interleaving.
+    #[test]
+    fn loom_stripe_aliased_unrelated_granule_never_invalidates_reservation() {
+        loom::model(|| {
+            let table = Arc::new(ExclusiveGranuleTable::new());
+            let alias_pa = (EXCLUSIVE_STRIPE_COUNT as u64) << EXCLUSIVE_GRANULE_SHIFT;
+            assert_eq!(
+                ExclusiveGranuleTable::stripe_index(0),
+                ExclusiveGranuleTable::stripe_index(alias_pa),
+                "test setup must hash both granules to the exact same stripe"
+            );
+
+            let token = table.with_read_lock(0, |t| t);
+            let t_peer = Arc::clone(&table);
+            let peer = thread::spawn(move || {
+                t_peer
+                    .with_write_range(alias_pa, 8, || -> Result<(), ()> { Ok(()) })
+                    .unwrap();
+            });
+
+            let committed = table
+                .try_exclusive_commit(0, token, || -> Result<u64, ()> { Ok(0xfeed_face) })
+                .unwrap();
+            peer.join().unwrap();
+            assert_eq!(
+                committed,
+                Some(0xfeed_face),
+                "stripe-aliased write to different granule must never fail exclusive commit"
+            );
+        });
+    }
 }

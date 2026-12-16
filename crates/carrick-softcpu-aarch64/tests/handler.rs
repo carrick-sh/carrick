@@ -1580,3 +1580,286 @@ fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
         "EL0 SWP without ATOMICS must raise EC=0x00"
     );
 }
+
+/// Guest memory backed by a shared `Arc<ExclusiveGranuleTable>` covering
+/// `[0x10000, 0x40000)` so a witness can drive the production `execute` entry
+/// at `addr` while another thread or peer writes at `addr + 0x10000` (the exact
+/// 64 KiB stripe alias of 1024 × 64-byte stripes).
+struct SharedStripeMem {
+    granules: std::sync::Arc<ExclusiveGranuleTable>,
+    bytes: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, u8>>>,
+}
+
+impl SharedStripeMem {
+    fn new(granules: std::sync::Arc<ExclusiveGranuleTable>) -> Self {
+        Self {
+            granules,
+            bytes: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    fn get_u64(&self, addr: u64) -> u64 {
+        let map = self.bytes.lock().unwrap();
+        u64::from_le_bytes(core::array::from_fn(|i| {
+            map.get(&(addr + i as u64)).copied().unwrap_or(0)
+        }))
+    }
+}
+
+impl GuestMemory for SharedStripeMem {
+    fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        self.granules.with_read_range(address.0, bytes.len(), || {
+            let map = self.bytes.lock().unwrap();
+            for (i, b) in bytes.iter_mut().enumerate() {
+                *b = map.get(&(address.0 + i as u64)).copied().unwrap_or(0);
+            }
+            Ok(())
+        })
+    }
+
+    fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        self.granules.with_write_range(address.0, bytes.len(), || {
+            let mut map = self.bytes.lock().unwrap();
+            for (i, b) in bytes.iter().enumerate() {
+                map.insert(address.0 + i as u64, *b);
+            }
+            Ok(())
+        })
+    }
+
+    fn exclusive_load(
+        &mut self,
+        address: VirtualAddress,
+        shape: ExclusiveShape,
+        _ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        let ExclusiveShape::Scalar(width) = shape else {
+            panic!("unexpected exclusive shape {shape:?}");
+        };
+        let bytes_arc = std::sync::Arc::clone(&self.bytes);
+        Ok(self.granules.with_read_lock(address.0, |token| {
+            let map = bytes_arc.lock().unwrap();
+            let mut raw = [0u8; 8];
+            for (i, b) in raw[..width.bytes()].iter_mut().enumerate() {
+                *b = map.get(&(address.0 + i as u64)).copied().unwrap_or(0);
+            }
+            (ExclusiveValue::Scalar(u64::from_le_bytes(raw)), token)
+        }))
+    }
+
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        _ordering: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        let (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(val)) = (shape, value) else {
+            panic!("unexpected exclusive store {shape:?} {value:?}");
+        };
+        let bytes_arc = std::sync::Arc::clone(&self.bytes);
+        let committed = self.granules.try_exclusive_commit(
+            address.0,
+            token,
+            || -> Result<(), MemoryFault> {
+                let mut map = bytes_arc.lock().unwrap();
+                let raw = val.to_le_bytes();
+                for (i, b) in raw[..width.bytes()].iter().enumerate() {
+                    map.insert(address.0 + i as u64, *b);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(committed.is_some())
+    }
+}
+
+/// P0 #2 witness: an unrelated write to `addr + 0x10000` (which hashes to the
+/// exact same stripe `(pa >> 6) & 1023` as `addr`) MUST NOT invalidate an open
+/// `LDAXR` reservation on `addr`, neither for a single write nor under a
+/// continuous concurrent writer hammering `addr + 0x10000`.
+#[test]
+fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writer() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let granules = Arc::new(ExclusiveGranuleTable::new());
+    let mut mem = SharedStripeMem::new(Arc::clone(&granules));
+    let mut cpu = CpuState::default();
+    cpu.pstate.el = ExceptionLevel::El1;
+    cpu.pstate.sp = StackSelect::El1;
+    cpu.pc = ProgramCounter(PC);
+    let mut monitor = ExclusiveMonitor::default();
+
+    let addr = 0x10000u64;
+    let alias_addr = addr + 0x10000; // 64 KiB away: exact same stripe index mod 1024
+    let init = 0x8000_1111_2222_3333u64;
+    mem.write(VirtualAddress(addr), &init.to_le_bytes())
+        .unwrap();
+    mem.write(VirtualAddress(alias_addr), &0u64.to_le_bytes())
+        .unwrap();
+
+    // 1. Single write at `addr + 0x10000` between LDAXR and STLXR at `addr`.
+    cpu.write_operand(
+        OperandRegister::Gpr(Gpr::new(0).unwrap()),
+        RegisterValue(addr),
+    );
+    let ldaxr = GuestInstruction::decode(ProgramCounter(PC), 0xc85f_fc01); // ldaxr x1, [x0]
+    let stlxr = GuestInstruction::decode(ProgramCounter(PC + 4), 0xc802_fc01); // stlxr w2, x1, [x0]
+    assert_eq!(
+        execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+        Outcome::Continue
+    );
+    assert_eq!(
+        cpu.read_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()))
+            .0,
+        init
+    );
+
+    // Peer writes `addr + 0x10000` (different 64-byte granule, same stripe).
+    let alias_val = 0xdead_beef_cafe_babeu64;
+    mem.write(VirtualAddress(alias_addr), &alias_val.to_le_bytes())
+        .unwrap();
+
+    let updated = 0x9000_4444_5555_6666u64;
+    cpu.write_operand(
+        OperandRegister::Gpr(Gpr::new(1).unwrap()),
+        RegisterValue(updated),
+    );
+    assert_eq!(
+        execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+        Outcome::Continue
+    );
+    assert_eq!(
+        cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+            .0,
+        0,
+        "STLXR at addr must succeed (status = 0) after write to +0x10000 stripe alias"
+    );
+    assert_eq!(mem.get_u64(addr), updated);
+    assert_eq!(mem.get_u64(alias_addr), alias_val);
+
+    // 2. Two simultaneous reservations on `addr` and `addr + 0x10000`: writing
+    //    `addr + 0x10000` invalidates only `addr + 0x10000`, never `addr`.
+    let mut monitor_alias = ExclusiveMonitor::default();
+    let mut cpu_alias = CpuState::default();
+    cpu_alias.pstate.el = ExceptionLevel::El1;
+    cpu_alias.pstate.sp = StackSelect::El1;
+    cpu_alias.pc = ProgramCounter(PC);
+    cpu_alias.write_operand(
+        OperandRegister::Gpr(Gpr::new(0).unwrap()),
+        RegisterValue(alias_addr),
+    );
+
+    assert_eq!(
+        execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+        Outcome::Continue
+    );
+    assert_eq!(
+        execute(&mut cpu_alias, &mut monitor_alias, &mut mem, &ldaxr),
+        Outcome::Continue
+    );
+    mem.write(VirtualAddress(alias_addr), &0x1111_2222u64.to_le_bytes())
+        .unwrap();
+
+    // Alias reservation must fail (its granule was written), while `addr` succeeds.
+    cpu_alias.write_operand(
+        OperandRegister::Gpr(Gpr::new(1).unwrap()),
+        RegisterValue(0x3333_4444),
+    );
+    assert_eq!(
+        execute(&mut cpu_alias, &mut monitor_alias, &mut mem, &stlxr),
+        Outcome::Continue
+    );
+    assert_eq!(
+        cpu_alias
+            .read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+            .0,
+        1,
+        "STLXR at alias_addr must fail after write to alias_addr"
+    );
+
+    let updated2 = 0xa000_7777_8888_9999u64;
+    cpu.write_operand(
+        OperandRegister::Gpr(Gpr::new(1).unwrap()),
+        RegisterValue(updated2),
+    );
+    assert_eq!(
+        execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+        Outcome::Continue
+    );
+    assert_eq!(
+        cpu.read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+            .0,
+        0,
+        "STLXR at addr must still succeed after write to co-resident +0x10000 reservation"
+    );
+    assert_eq!(mem.get_u64(addr), updated2);
+
+    // 3. Continuous unrelated writer hammering `addr + 0x10000` concurrently
+    //    while guest executes 500 LDAXR/STLXR commits at `addr`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_ops = Arc::new(AtomicU64::new(0));
+    let started = Arc::new(Barrier::new(2));
+    let g_writer = Arc::clone(&granules);
+    let stop_w = Arc::clone(&stop);
+    let ops_w = Arc::clone(&writer_ops);
+    let started_w = Arc::clone(&started);
+    let writer = std::thread::spawn(move || {
+        started_w.wait();
+        let mut seq = 0u64;
+        while !stop_w.load(Ordering::Relaxed) {
+            let _ = g_writer.with_write_range(alias_addr, 8, || -> Result<(), ()> {
+                seq = seq.wrapping_add(1);
+                Ok(())
+            });
+            ops_w.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    started.wait();
+    // Wait until the unrelated writer has actually executed at least one write
+    // on the same stripe before beginning the guest loop.
+    while writer_ops.load(Ordering::Relaxed) == 0 {
+        std::hint::spin_loop();
+    }
+
+    let mut cur = updated2;
+    for step in 0..500u64 {
+        assert_eq!(
+            execute(&mut cpu, &mut monitor, &mut mem, &ldaxr),
+            Outcome::Continue
+        );
+        assert_eq!(
+            cpu.read_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()))
+                .0,
+            cur
+        );
+        let next = cur.wrapping_add(1);
+        cpu.write_operand(
+            OperandRegister::Gpr(Gpr::new(1).unwrap()),
+            RegisterValue(next),
+        );
+        assert_eq!(
+            execute(&mut cpu, &mut monitor, &mut mem, &stlxr),
+            Outcome::Continue
+        );
+        let status = cpu
+            .read_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()))
+            .0;
+        assert_eq!(
+            status, 0,
+            "step {step}: continuous unrelated writes to +0x10000 must never fail STLXR at addr"
+        );
+        cur = next;
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(
+        writer_ops.load(Ordering::Relaxed) > 0,
+        "unrelated writer must have performed concurrent stripe writes"
+    );
+    assert_eq!(mem.get_u64(addr), updated2.wrapping_add(500));
+}
