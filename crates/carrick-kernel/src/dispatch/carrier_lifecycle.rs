@@ -15,7 +15,7 @@ use carrick_hal::retained_metadata::{
 use parking_lot::Mutex;
 
 use crate::kernel::objects::{
-    ThreadControlLease, ThreadKey, ThreadLedgerActivityLease, ThreadLifecycleLease,
+    TaskKey, ThreadControlLease, ThreadKey, ThreadLedgerActivityLease, ThreadLifecycleLease,
 };
 
 fn publish_for_page<R>(
@@ -100,6 +100,10 @@ struct Mapping<X> {
 struct State<X> {
     pages: BTreeMap<usize, Mapping<X>>,
     threads: BTreeMap<(usize, ThreadKey), ThreadControlLease>,
+    /// Mapped guest lifecycle page VA -> owning process `TaskKey` (`TaskId` +
+    /// `TaskSerial` generation). Used to authenticate a stopped ring-owned
+    /// member's `ThreadIdentity::lifecycle_page` non-circularly (#4118).
+    page_owners: BTreeMap<u64, TaskKey>,
 }
 
 impl<X> Default for State<X> {
@@ -107,6 +111,7 @@ impl<X> Default for State<X> {
         Self {
             pages: BTreeMap::new(),
             threads: BTreeMap::new(),
+            page_owners: BTreeMap::new(),
         }
     }
 }
@@ -206,6 +211,11 @@ impl<M: RetainedMetadataMapper> CarrierLifecycleMappings<M> {
                 state.purge_unregistered();
                 let page = self.map(&mut state, Arc::new(LifecycleBacking(control.lifecycle())))?;
                 let page_offset = lifecycle.page_address().raw() - lifecycle.backing_base().raw();
+                let page_guest_va = GuestVa::new(page.raw() + page_offset as u64);
+                lifecycle.record_guest_page(page_guest_va);
+                state
+                    .page_owners
+                    .insert(page_guest_va.raw(), control.identity().0);
                 let base = self.map(&mut state, Arc::new(ControlBacking(control.clone())))?;
                 let offset = control.slot_address().raw() - control.backing_base().raw();
                 // SAFETY: both exact aliases are retained by this carrier map.
@@ -242,6 +252,17 @@ impl<M: RetainedMetadataMapper> CarrierLifecycleMappings<M> {
             })
         })
         .unwrap_or(Ok(LifecyclePublication::HostServed))
+    }
+
+    /// Resolve the owning host process `TaskKey` (`TaskId` + `TaskSerial`) of
+    /// a carrier-mapped guest `ThreadLifecyclePage` VA, if any. A `vfork` or
+    /// native-fork child's EL1 dynamic lifecycle page is not in this map and
+    /// resolves to `None`.
+    pub fn owner_of_guest_page(&self, guest_page: u64) -> Option<TaskKey> {
+        if guest_page == 0 {
+            return None;
+        }
+        self.state.lock().page_owners.get(&guest_page).copied()
     }
 }
 
