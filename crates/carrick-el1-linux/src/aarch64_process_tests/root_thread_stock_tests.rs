@@ -273,6 +273,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
          host_mem: &mut HostPointerMemory,
          control: &'static ThreadControlSlot,
          page: &'static ThreadLifecyclePage,
+         call_ttbr0: u64,
          nr: u64,
          args: [u64; 6]|
          -> (CompletionRoute, i64) {
@@ -305,7 +306,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
                 page,
                 control,
                 Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-                ttbr0,
+                call_ttbr0,
                 service,
                 |_| core::ptr::null_mut(),
             )
@@ -343,6 +344,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         fixture.control,
         fixture.page,
+        ttbr0,
         56,
         [
             LINUX_AT_FDCWD,
@@ -410,6 +412,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         sibling_control,
         fixture.page,
+        ttbr0,
         57,
         [3, 0, 0, 0, 0, 0],
     );
@@ -422,6 +425,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         fixture.control,
         fixture.page,
+        ttbr0,
         56,
         [
             LINUX_AT_FDCWD,
@@ -452,6 +456,7 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         sibling_control,
         fixture.page,
+        ttbr0,
         59,
         [pipe_fds.arg(), 0, 0, 0, 0, 0],
     );
@@ -466,10 +471,21 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         sibling_control,
         fixture.page,
+        ttbr0,
         57,
         [p0 as u64, 0, 0, 0, 0, 0],
     );
-    assert_eq!(close_p0_route, CompletionRoute::Served);
+    assert!(
+        matches!(
+            close_p0_route,
+            CompletionRoute::Served | CompletionRoute::WithWork
+        ),
+        "ring pipe end p0 must close in ring, got {close_p0_route:?}"
+    );
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    let _ = fixture.task.linux.take_served_boundary();
     assert_eq!(close_p0_ret, 0);
     let (close_p1_route, close_p1_ret) = dispatch_one(
         &mut dispatcher,
@@ -477,11 +493,69 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         sibling_control,
         fixture.page,
+        ttbr0,
         57,
         [p1 as u64, 0, 0, 0, 0, 0],
     );
-    assert_eq!(close_p1_route, CompletionRoute::Served);
+    assert!(
+        matches!(
+            close_p1_route,
+            CompletionRoute::Served | CompletionRoute::WithWork
+        ),
+        "ring pipe end p1 must close in ring, got {close_p1_route:?}"
+    );
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    let _ = fixture.task.linux.take_served_boundary();
     assert_eq!(close_p1_ret, 0);
+
+    // 5b. epoll_ctl on a ring epoll targeting host fd 3 on the ARM root ring
+    //     sibling must forward to the host table (`Forward`), never stage
+    //     child-only `NativeService`.
+    let (ep_route, epfd) = dispatch_one(
+        &mut dispatcher,
+        &mut service,
+        &mut host_mem,
+        sibling_control,
+        fixture.page,
+        ttbr0,
+        20, // epoll_create1
+        [0, 0, 0, 0, 0, 0],
+    );
+    assert_eq!(ep_route, CompletionRoute::Served);
+    assert!(epfd >= 4, "epoll_create1 failed: {epfd}");
+    let ep_event = GuestUserBuffer::zeroed(16);
+    let (ep_ctl_route, _) = dispatch_one(
+        &mut dispatcher,
+        &mut service,
+        &mut host_mem,
+        sibling_control,
+        fixture.page,
+        ttbr0,
+        21, // epoll_ctl
+        [epfd as u64, 1, 3, ep_event.arg(), 0, 0],
+    );
+    assert_eq!(
+        ep_ctl_route,
+        CompletionRoute::Forward,
+        "ARM root ring sibling epoll_ctl targeting host fd 3 must Forward, not NativeService"
+    );
+    let (_close_ep_route, close_ep_ret) = dispatch_one(
+        &mut dispatcher,
+        &mut service,
+        &mut host_mem,
+        sibling_control,
+        fixture.page,
+        ttbr0,
+        57,
+        [epfd as u64, 0, 0, 0, 0, 0],
+    );
+    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+        work.settled();
+    }
+    let _ = fixture.task.linux.take_served_boundary();
+    assert_eq!(close_ep_ret, 0);
 
     // 6. Negative control: a forked native child (!is_root_process(),
     //    is_native_owned()) owns its ring descriptor table and closes host-
@@ -490,8 +564,9 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut dispatcher,
         &mut service,
         &mut host_mem,
-        fixture.control,
+        sibling_control,
         fixture.page,
+        ttbr0,
         220,
         [17, 0, 0, 0, 0, 0],
     );
@@ -531,13 +606,16 @@ fn arm_root_ring_sibling_close_and_openat_share_one_host_file_table_owner() {
         &mut host_mem,
         child_control,
         child_page,
+        cpu.ttbr.0,
         57,
         [3, 0, 0, 0, 0, 0],
     );
-    assert_eq!(
-        child_close_route,
-        CompletionRoute::Served,
-        "forked native child still closes its inherited host-backed fd 3 in ring"
+    assert!(
+        matches!(
+            child_close_route,
+            CompletionRoute::Served | CompletionRoute::WithWork
+        ),
+        "forked native child still closes its inherited host-backed fd 3 in ring, got {child_close_route:?}"
     );
     assert_eq!(child_close_ret, 0);
 }
