@@ -3497,12 +3497,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             .ok_or(NativeProcessError::ServiceQuarantined(
                 NativeServiceQuarantine::RetainedServiceMissing,
             ))?? {
-            NativeResume::NoPending => {
-                // Terminal close discards any completed user-memory copyout:
-                // the closing member retires directly through
-                // `resume_pending_lifecycle` (#4164).
-                self.copyout_ready = None;
-            }
+            NativeResume::NoPending => {}
             deferred @ NativeResume::Left(_) => {
                 if let Some(cause) = self.take_run_failure() {
                     self.handoff = None;
