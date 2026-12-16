@@ -1243,6 +1243,27 @@
       "target_kind": "lib"
     },
     {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock/crossing.rs",
+      "backend": "soft_a64",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock/exec_supply.rs",
+      "backend": "soft_a64",
+      "role": "r8_lifecycle",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
+      "path": "crates/carrick-softcpu-aarch64-host/src/facade/fork_stock/fault_supply.rs",
+      "backend": "soft_a64",
+      "role": "r4_owner_memory",
+      "kind": "mechanics",
+      "target_kind": "lib"
+    },
+    {
       "path": "crates/carrick-softcpu-aarch64-host/src/facade/owner_fork.rs",
       "backend": "soft_a64",
       "role": "r4_owner_memory",

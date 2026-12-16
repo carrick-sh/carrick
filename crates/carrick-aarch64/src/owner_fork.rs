@@ -441,6 +441,10 @@ impl<B: OwnerForkBrand, P, M, N> ForkPhysicalRetention<B, P, M, N> {
 #[must_use = "a child custody ends only through its sealed release"]
 pub struct NativeChildPhysical<B: OwnerForkBrand, P, M, N> {
     inherited: Vec<ForkPhysicalRetention<B, P, M, N>>,
+    /// Backing windows owned directly by this MM from birth (for example a
+    /// prepared native exec successor's root table slot and opaque stack/vDSO
+    /// regions), linearly released through [`Self::release_with_backings`].
+    owned_backings: Vec<N>,
     sources: carrick_hal::fork_stock::ForkHostBackingCustody,
     supplied: Option<carrick_hal::physical_grants::NativePhysicalGrants<N>>,
     rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
@@ -475,7 +479,20 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
         }
         Self {
             inherited,
+            owned_backings: Vec::new(),
             sources,
+            supplied: None,
+            rollback: Arc::default(),
+        }
+    }
+
+    /// Custody for a prepared native exec successor whose stage-2 windows
+    /// (`owned_backings`) are linearly released on retirement/cancellation.
+    pub fn with_owned_backings(_seal: &B::Seal, owned_backings: Vec<N>) -> Self {
+        Self {
+            inherited: Vec::new(),
+            owned_backings,
+            sources: carrick_hal::fork_stock::ForkHostBackingCustody::default(),
             supplied: None,
             rollback: Arc::default(),
         }
@@ -539,6 +556,29 @@ impl<B: OwnerForkBrand, P, M, N> NativeChildPhysical<B, P, M, N> {
     pub fn release(self, seal: &B::Seal, venue: &mut impl OwnerForkPinRelease<P>) {
         for row in self.inherited {
             row.release(seal, venue);
+        }
+    }
+
+    /// End this MM's custody under the owning carrier's seal, releasing every
+    /// inherited pin to `venue` and then every supplied backing owner `N` to
+    /// `release_backing` (for carriers whose supplied backing owners retire
+    /// under a stage-2 borrow rather than a `Drop` impl).
+    pub fn release_with_backings<V: OwnerForkPinRelease<P>>(
+        self,
+        seal: &B::Seal,
+        venue: &mut V,
+        mut release_backing: impl FnMut(&mut V, N),
+    ) where
+        N: Send + 'static,
+    {
+        for row in self.inherited {
+            row.release(seal, venue);
+        }
+        if let Some(supplied) = self.supplied {
+            supplied.release_backings(|backing| release_backing(venue, backing));
+        }
+        for backing in self.owned_backings {
+            release_backing(venue, backing);
         }
     }
 
@@ -641,6 +681,11 @@ impl<B: OwnerForkBrand, P, M, N: Send + 'static>
             .supplied
             .get_or_insert_with(|| carrick_hal::physical_grants::NativePhysicalGrants::new(owner));
         (grants, rollback)
+    }
+    fn host_backing_sources(
+        &mut self,
+    ) -> Option<&mut carrick_hal::fork_stock::ForkHostBackingCustody> {
+        Some(&mut self.sources)
     }
 }
 
@@ -1035,6 +1080,15 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                         destination_host.add(destination_offset),
                         len,
                     );
+                    let child_bytes = std::slice::from_raw_parts_mut(
+                        destination_host.add(destination_offset),
+                        len,
+                    );
+                    clear_inherited_identity_fast_path(
+                        request.kernel_control_ipa,
+                        destination_ipa,
+                        child_bytes,
+                    );
                 }
                 frames.frames[1]
                     .1
@@ -1056,6 +1110,57 @@ impl<B: OwnerForkBrand, C: OwnerForkPhysicalBackend> ForkCustody for ForkPhysica
                     _brand: PhantomData,
                 }))
             }
+        }
+    }
+}
+
+/// Fail closed on the child's copied EL1 identity page before publication.
+///
+/// `StructuralCopy` duplicates the parent's private identity page into the
+/// child's kernel-control window (`kernel_control_ipa + IDENTITY_PAGE_OFFSET`).
+/// Native EL1 fork children enter EL0 directly from EL1 with their PID
+/// published on `CurrentTask::visible_pid()`, without running the legacy host
+/// `bootstrap_hvpatch_process_child_identity` stamper. If the child inherits
+/// the parent's open `IDENTITY_OFF_SHIM_ENABLED` gate and `IDENTITY_OFF_PID`,
+/// the EL1 vector shim answers `SYS_getpid` with the parent's PID before
+/// entering `carrick_el1_syscall`. Zeroing the identity header in the child's
+/// copy closes the stale fast path (both getpid and raw clock) and resets the
+/// child's shim-syscall counter while leaving the parent's page untouched.
+fn clear_inherited_identity_fast_path(
+    kernel_control_ipa: u64,
+    destination_ipa: u64,
+    destination: &mut [u8],
+) {
+    use carrick_mem::memory::{
+        IDENTITY_OFF_CLOCK_GATE, IDENTITY_OFF_PID, IDENTITY_OFF_SHIM_ENABLED,
+        IDENTITY_OFF_SHIM_SYSCALLS, LINUX_IDENTITY_PAGE_BASE, LINUX_KERNEL_REGION_BASE,
+    };
+
+    const IDENTITY_PAGE_OFFSET: u64 = LINUX_IDENTITY_PAGE_BASE - LINUX_KERNEL_REGION_BASE;
+    let Some(identity_ipa) = kernel_control_ipa.checked_add(IDENTITY_PAGE_OFFSET) else {
+        return;
+    };
+    let Some(destination_end) = destination_ipa.checked_add(destination.len() as u64) else {
+        return;
+    };
+    for (field_offset, field_len) in [
+        (IDENTITY_OFF_PID, 4_u64),
+        (IDENTITY_OFF_SHIM_ENABLED, 4_u64),
+        (IDENTITY_OFF_SHIM_SYSCALLS, 8_u64),
+        (IDENTITY_OFF_CLOCK_GATE, 4_u64),
+    ] {
+        let Some(field_start) = identity_ipa.checked_add(field_offset) else {
+            continue;
+        };
+        let Some(field_end) = field_start.checked_add(field_len) else {
+            continue;
+        };
+        let overlap_start = destination_ipa.max(field_start);
+        let overlap_end = destination_end.min(field_end);
+        if overlap_start < overlap_end {
+            let start = (overlap_start - destination_ipa) as usize;
+            let end = (overlap_end - destination_ipa) as usize;
+            destination[start..end].fill(0);
         }
     }
 }
@@ -2123,5 +2228,136 @@ mod tests {
         );
         kept.release(&TestSeal, &mut LedgerVenue(backend));
         assert_eq!(backend.live(), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn structural_copy_of_child_identity_page_closes_parent_shim_and_preserves_parent() {
+        use carrick_mem::memory::{
+            IDENTITY_OFF_CLOCK_GATE, IDENTITY_OFF_PID, IDENTITY_OFF_SHIM_ENABLED,
+            IDENTITY_OFF_SHIM_SYSCALLS, LINUX_IDENTITY_PAGE_BASE, LINUX_KERNEL_REGION_BASE,
+        };
+
+        let identity_offset = LINUX_IDENTITY_PAGE_BASE - LINUX_KERNEL_REGION_BASE;
+        let parent_control_ipa = 0x0000_0004_1000_0000;
+        let child_control_ipa = 0x0000_0004_2000_0000;
+        let src_identity_ipa = parent_control_ipa + identity_offset;
+        let dst_identity_ipa = child_control_ipa + identity_offset;
+        let src_other_ipa = parent_control_ipa + 0x1000;
+        let dst_other_ipa = child_control_ipa + 0x1000;
+
+        let src_identity = VecArena::new(src_identity_ipa, 0x00, 0x1000);
+        let dst_identity = VecArena::new(dst_identity_ipa, 0xee, 0x1000);
+        let src_other = VecArena::new(src_other_ipa, 0x5c, 0x1000);
+        let dst_other = VecArena::new(dst_other_ipa, 0x00, 0x1000);
+
+        let parent_pid: u32 = 0x1234_5678;
+        let parent_syscalls: u64 = 0x8000_0000_0000_0042;
+        {
+            let mut bytes = src_identity.bytes.lock();
+            bytes[IDENTITY_OFF_PID as usize..IDENTITY_OFF_PID as usize + 4]
+                .copy_from_slice(&parent_pid.to_le_bytes());
+            bytes[IDENTITY_OFF_SHIM_ENABLED as usize..IDENTITY_OFF_SHIM_ENABLED as usize + 4]
+                .copy_from_slice(&1_u32.to_le_bytes());
+            bytes[IDENTITY_OFF_SHIM_SYSCALLS as usize..IDENTITY_OFF_SHIM_SYSCALLS as usize + 8]
+                .copy_from_slice(&parent_syscalls.to_le_bytes());
+            bytes[IDENTITY_OFF_CLOCK_GATE as usize..IDENTITY_OFF_CLOCK_GATE as usize + 4]
+                .copy_from_slice(&1_u32.to_le_bytes());
+            bytes[0x100] = 0xa5;
+        }
+
+        let backend = TestBackend {
+            carrier: NonZeroU64::new(9).unwrap(),
+            extents: vec![
+                (101, Arc::clone(&src_identity), None),
+                (202, Arc::clone(&dst_identity), None),
+                (303, Arc::clone(&src_other), None),
+                (404, Arc::clone(&dst_other), None),
+            ],
+            native_upgrades: AtomicUsize::new(0),
+            published_exec: AtomicBool::new(false),
+        };
+        let custody = ForkPhysicalCustody::<TestBrand, TestBackend>::new(
+            &TestSeal,
+            backend,
+            Arc::new(|_, _| None),
+        );
+        let req = sample_request(9, child_control_ipa);
+
+        let _id_pin = custody
+            .retain(
+                req,
+                PortalForkCustody::StructuralCopy {
+                    source_ipa: src_identity_ipa,
+                    destination_ipa: dst_identity_ipa,
+                    len: 0x1000,
+                    executable: false,
+                },
+            )
+            .unwrap()
+            .expect("child identity page structural copy retained");
+
+        let read_u32 = |buf: &[u8], off: u64| -> u32 {
+            let off = off as usize;
+            u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+        };
+        let read_u64 = |buf: &[u8], off: u64| -> u64 {
+            let off = off as usize;
+            u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+        };
+
+        let child = dst_identity.bytes.lock();
+        assert_eq!(
+            read_u32(&child, IDENTITY_OFF_PID),
+            0,
+            "child identity page must not inherit parent PID"
+        );
+        assert_eq!(
+            read_u32(&child, IDENTITY_OFF_SHIM_ENABLED),
+            0,
+            "child identity page must close parent's getpid EL1 shim gate"
+        );
+        assert_eq!(
+            read_u64(&child, IDENTITY_OFF_SHIM_SYSCALLS),
+            0,
+            "child identity page must not inherit parent's EL1 shim syscall counter"
+        );
+        assert_eq!(
+            read_u32(&child, IDENTITY_OFF_CLOCK_GATE),
+            0,
+            "child identity page must close parent's EL1 clock fast-path gate"
+        );
+        assert_eq!(
+            child[0x100], 0xa5,
+            "non-header bytes of the copied control page remain intact"
+        );
+        drop(child);
+
+        let parent = src_identity.bytes.lock();
+        assert_eq!(read_u32(&parent, IDENTITY_OFF_PID), parent_pid);
+        assert_eq!(read_u32(&parent, IDENTITY_OFF_SHIM_ENABLED), 1);
+        assert_eq!(
+            read_u64(&parent, IDENTITY_OFF_SHIM_SYSCALLS),
+            parent_syscalls
+        );
+        assert_eq!(read_u32(&parent, IDENTITY_OFF_CLOCK_GATE), 1);
+        drop(parent);
+
+        // Non-identity control copies are never cleared.
+        let _other_pin = custody
+            .retain(
+                req,
+                PortalForkCustody::StructuralCopy {
+                    source_ipa: src_other_ipa,
+                    destination_ipa: dst_other_ipa,
+                    len: 0x1000,
+                    executable: false,
+                },
+            )
+            .unwrap()
+            .expect("non-identity structural copy retained");
+        assert!(
+            dst_other.bytes.lock()[..0x20].iter().all(|&b| b == 0x5c),
+            "non-identity control copy must remain verbatim"
+        );
     }
 }

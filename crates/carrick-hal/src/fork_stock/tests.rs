@@ -542,6 +542,101 @@ fn native_cow_split_tables_settle_their_linked_prefix_exactly_once() {
 }
 
 #[test]
+fn registered_root_cow_split_tables_reserve_settle_and_cancel_unused_on_release() {
+    use carrick_el1_abi::{COW_GRANT_SIZE, CowGrantCompletion, CowGrantPool, CowGrantPurpose};
+    use carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity;
+    use carrick_sched_core::AddressSpaces;
+
+    let mut stock = stock(UntaggedRoots, 10, 1);
+    let root_mm = mm(77);
+    let root_gpa = page(0x0000_0040_0100_0000);
+    // SAFETY: fixture owns this root MM handle.
+    let root_owner = unsafe { El1MmHandle::from_admitted_owner(CARRIER, root_mm, NonZeroU64::MIN) };
+    // SAFETY: distinct stale incarnation for negative checks.
+    let stale_owner =
+        unsafe { El1MmHandle::from_admitted_owner(CARRIER, root_mm, NonZeroU64::new(2).unwrap()) };
+    stock.register_root(root_owner, root_gpa).unwrap();
+    assert_eq!(
+        stock.registered_root_owner(root_mm),
+        Some((root_owner, root_gpa))
+    );
+
+    let stock_before = stock.table_stock().len();
+    // Negative: stale incarnation is refused before reserving tables.
+    assert_eq!(
+        stock.reserve_native_cow_split_tables(
+            &mut NoTableLedger,
+            stale_owner,
+            root_gpa,
+            0x10_0000,
+            2
+        ),
+        Err(ForkStockServiceError::StaleExecution)
+    );
+    assert_eq!(stock.table_stock().len(), stock_before);
+
+    // Positive 1: reserve 2 split tables for an L1 armed-block root COW grant,
+    // settle linking 1, verifying 1 committed and 1 returned to stock.
+    let grant1_ipa = 0x30_0010_0000u64;
+    let tables1 = stock
+        .reserve_native_cow_split_tables(&mut NoTableLedger, root_owner, root_gpa, grant1_ipa, 2)
+        .expect("reserve 2 split tables for registered root");
+    assert_eq!(tables1.len(), 2);
+    assert_eq!(stock.table_stock().len(), stock_before - 2);
+
+    let pool = CowGrantPool::new();
+    let backing = BackingIdentity {
+        mapping_id: NonZeroU64::new(11).unwrap(),
+        frame_id: NonZeroU64::new(22).unwrap(),
+        owner_generation: NonZeroU64::new(33).unwrap(),
+        inventory_revision: NonZeroU64::new(44).unwrap(),
+    };
+    assert!(
+        pool.publish_with_tables(root_mm.raw(), grant1_ipa, backing, tables1)
+            .is_some()
+    );
+    let claimed = pool.claim(root_mm.raw(), 2).expect("claim 2-table grant");
+    let completion = CowGrantCompletion {
+        purpose: CowGrantPurpose::UserWrite,
+        grant: claimed,
+        span_va: 0x4000_0000,
+        span_len: COW_GRANT_SIZE,
+        old_ipa: 0x4000_0000,
+        new_ipa: grant1_ipa,
+        tables_linked: 1,
+    };
+    stock
+        .settle_native_cow_split_tables(&mut NoTableLedger, root_owner, &completion)
+        .expect("settle registered root split tables");
+    assert_eq!(
+        stock.table_stock().len(),
+        stock_before - 1,
+        "1 linked table stays committed, 1 unused table returned to stock"
+    );
+
+    // Positive 2: unused READY split-table grant cancelled by release_excluded_cow_pool.
+    let grant2_ipa = 0x30_0010_4000u64;
+    let tables2 = stock
+        .reserve_native_cow_split_tables(&mut NoTableLedger, root_owner, root_gpa, grant2_ipa, 1)
+        .expect("reserve 1 split table for registered root");
+    assert!(
+        pool.publish_with_tables(root_mm.raw(), grant2_ipa, backing, tables2)
+            .is_some()
+    );
+    assert_eq!(stock.table_stock().len(), stock_before - 2);
+    let spaces = AddressSpaces::new();
+    let excluded = spaces.unpublished(root_mm.raw()).unwrap();
+    let cancelled = stock.release_excluded_cow_pool(&mut NoTableLedger, &pool, &excluded);
+    assert_eq!(cancelled, 1);
+    assert_eq!(pool.ready(root_mm.raw()).count(), 0);
+    assert_eq!(
+        stock.table_stock().len(),
+        stock_before - 1,
+        "unused READY split table returned to stock on release"
+    );
+}
+
+#[test]
 fn exec_replacement_rejects_stale_predecessor_incarnation() {
     let mut stock = stock(UntaggedRoots, 4, 1);
     let granted = loan(&mut stock, parent(), 302, 1, 1).unwrap();

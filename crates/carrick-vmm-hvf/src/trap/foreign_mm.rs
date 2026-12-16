@@ -427,6 +427,12 @@ pub(crate) struct MmAccessLiveResolver {
     custody: std::sync::Arc<CarrierVmCustody>,
     pub(crate) retained_owners:
         parking_lot::RwLock<std::collections::BTreeMap<u64, (u64, RetainedPhysicalOwner)>>,
+    /// Retained carrier fork-stock table-pool arenas (parent tables installed
+    /// into this root by `owner_fork` mixed-block splits, #4145 P0-2), keyed
+    /// by requested GPA -> `(arena_ipa, entry)`.
+    retained_pool_arenas: parking_lot::RwLock<
+        std::collections::BTreeMap<u64, (u64, std::sync::Arc<StructuralBackingCustodyEntry>)>,
+    >,
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -439,6 +445,7 @@ impl MmAccessLiveResolver {
             mm_access: std::sync::Arc::downgrade(mm_access),
             custody,
             retained_owners: parking_lot::RwLock::new(std::collections::BTreeMap::new()),
+            retained_pool_arenas: parking_lot::RwLock::new(std::collections::BTreeMap::new()),
         })
     }
 }
@@ -611,6 +618,48 @@ unsafe impl carrick_mmu_core::aarch64::HostArenaResolver for MmAccessLiveResolve
                     }
                 }
             }
+        }
+        drop(inventory);
+
+        // 3. Carrier fork-stock table-pool arenas (parent tables installed into
+        //    this root by `owner_fork` mixed-block splits, #4145 P0-2):
+        //    authenticate the live stage-2 record and retain its
+        //    `StructuralBackingCustodyEntry` so the host pointer cannot dangle.
+        let pool_base = carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_BASE;
+        let pool_end = pool_base.saturating_add(carrick_el1_abi::AARCH64_STAGE1_TABLE_POOL_SIZE);
+        if base >= pool_base
+            && base
+                .checked_add(requested_len as u64)
+                .is_some_and(|end| end <= pool_end)
+            && let Some(identity) = self.custody.stage2_record_covering(base, requested_len)
+            && let Some(snapshot) = self.custody.stage2_record_snapshot(identity.record_id)
+            && snapshot.mapped
+            && !snapshot.retirement_requested
+            && let Some(entry) = self
+                .custody
+                .structural_backings
+                .lock()
+                .get(&identity.record_id)
+                .cloned()
+            && !entry
+                .owner_retired
+                .load(std::sync::atomic::Ordering::Acquire)
+            && (entry.mapping.host_base() as usize) == snapshot.host_addr
+            && let Some(offset) = base
+                .checked_sub(snapshot.ipa)
+                .and_then(|off| usize::try_from(off).ok())
+            && offset
+                .checked_add(requested_len)
+                .is_some_and(|end| end <= snapshot.len)
+        {
+            // SAFETY: `offset + requested_len <= snapshot.len`, `snapshot`
+            // verified live mapping bounds and host address, and `entry` is
+            // retained in `self.retained_pool_arenas`.
+            let ptr = unsafe { entry.mapping.host_base().add(offset) };
+            self.retained_pool_arenas
+                .write()
+                .insert(base, (snapshot.ipa, entry));
+            return Some(ptr);
         }
         None
     }

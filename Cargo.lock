@@ -1131,6 +1131,7 @@ dependencies = [
  "carrick-mmu-core",
  "carrick-personality-linux",
  "carrick-runtime",
+ "carrick-sched-core",
  "carrick-signal-linux",
  "carrick-softcpu-aarch64",
  "carrick-softcpu-aarch64-host",

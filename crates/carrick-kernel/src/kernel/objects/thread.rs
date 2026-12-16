@@ -3355,6 +3355,10 @@ impl Thread {
         self.resources.load_full()
     }
 
+    pub(crate) fn fs_context(&self) -> Arc<crate::kernel::FsContext> {
+        self.resources.load_full().fs_context()
+    }
+
     pub(in crate::kernel) fn snapshot_signal_until(
         &self,
         deadline: std::time::Instant,
