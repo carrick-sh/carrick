@@ -89,12 +89,18 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ProcessAlarmWo
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self { due: _, pending: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.due,
+            base_offset + ::core::mem::offset_of!(Self, due) as u64,
             sink,
-            Self {
-                atomic: [due, pending],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.pending,
+            base_offset + ::core::mem::offset_of!(Self, pending) as u64,
+            sink,
         );
     }
 }

@@ -222,12 +222,33 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CompletionQueu
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                initialized: _,
+                head: _,
+                tail: _,
+                stub_next: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.initialized,
+            base_offset + ::core::mem::offset_of!(Self, initialized) as u64,
             sink,
-            Self {
-                atomic: [initialized, head, tail, stub_next],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.head,
+            base_offset + ::core::mem::offset_of!(Self, head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tail,
+            base_offset + ::core::mem::offset_of!(Self, tail) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.stub_next,
+            base_offset + ::core::mem::offset_of!(Self, stub_next) as u64,
+            sink,
         );
     }
 }

@@ -443,36 +443,52 @@ mod tests {
 }
 
 #[cfg(not(target_os = "none"))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
-    };
-
-    impl<A: HostSharedAbiLayout> HostSharedAbiLayout for SeqWord<A> {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SeqWord<A>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    impl<A: HostSharedAbiLayout> HostSharedAbiLayout for ExclusiveSeq<A> {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+#[cfg(not(target_os = "none"))]
+impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ExclusiveSeq<A>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    impl<const WORDS: usize, A: HostSharedAbiLayout> HostSharedAbiLayout for SeqByteBuf<WORDS, A> {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+#[cfg(not(target_os = "none"))]
+impl<const WORDS: usize, A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SeqByteBuf<WORDS, A>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
 }

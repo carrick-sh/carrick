@@ -764,40 +764,76 @@ mod tests {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for SignalIngressSlot {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [sequence],
-                    non_atomic: [record],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SignalIngressSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                sequence: _,
+                record: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.sequence,
+            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
+            sink,
+        );
     }
+}
 
-    impl<const N: usize> HostSharedAbiLayout for SignalIngressQueue<N> {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        head,
-                        tail,
-                        drain_generation,
-                        backpressure,
-                        next_event_generation,
-                        slots,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<const N: usize> carrick_guest_arch::host_shared_abi::HostSharedAbiLayout
+    for SignalIngressQueue<N>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                head: _,
+                tail: _,
+                drain_generation: _,
+                backpressure: _,
+                next_event_generation: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.head,
+            base_offset + ::core::mem::offset_of!(Self, head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tail,
+            base_offset + ::core::mem::offset_of!(Self, tail) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.drain_generation,
+            base_offset + ::core::mem::offset_of!(Self, drain_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.backpressure,
+            base_offset + ::core::mem::offset_of!(Self, backpressure) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_event_generation,
+            base_offset + ::core::mem::offset_of!(Self, next_event_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
+        );
     }
 }

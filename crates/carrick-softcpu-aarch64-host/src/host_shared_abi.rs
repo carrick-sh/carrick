@@ -489,7 +489,7 @@ impl HostSharedAbiTable {
         el1_region_host: *mut u8,
     ) -> Result<(), TrapError> {
         let mut builder = RegionBuilder::new();
-        carrick_kernel::dispatch::mem::el1_reservations::describe_aarch64_el1_region_host_shared(
+        carrick_kernel::dispatch::mem::el1_reservations::describe_el1_region_host_shared(
             region_base,
             &mut builder,
         );

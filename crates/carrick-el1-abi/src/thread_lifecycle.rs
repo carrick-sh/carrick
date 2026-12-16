@@ -4268,169 +4268,580 @@ mod affinity_seed_tests {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
-    };
-
-    impl HostSharedAbiLayout for InZoneStandardPending {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for InZoneStandardPending {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    impl HostSharedAbiLayout for PendingSummary {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PendingSummary {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    impl HostSharedAbiLayout for PoolEntry {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        tid,
-                        visible_tid,
-                        thread_serial,
-                        uid_credit,
-                        caller_task,
-                        caller_serial,
-                        clone_flags,
-                        clear_child_tid,
-                        blocked,
-                        birth,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PoolEntry {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                tid: _,
+                visible_tid: _,
+                thread_serial: _,
+                uid_credit: _,
+                caller_task: _,
+                caller_serial: _,
+                clone_flags: _,
+                clear_child_tid: _,
+                blocked: _,
+                birth: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tid,
+            base_offset + ::core::mem::offset_of!(Self, tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.visible_tid,
+            base_offset + ::core::mem::offset_of!(Self, visible_tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.thread_serial,
+            base_offset + ::core::mem::offset_of!(Self, thread_serial) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.uid_credit,
+            base_offset + ::core::mem::offset_of!(Self, uid_credit) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.caller_task,
+            base_offset + ::core::mem::offset_of!(Self, caller_task) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.caller_serial,
+            base_offset + ::core::mem::offset_of!(Self, caller_serial) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.clone_flags,
+            base_offset + ::core::mem::offset_of!(Self, clone_flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.clear_child_tid,
+            base_offset + ::core::mem::offset_of!(Self, clear_child_tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.blocked,
+            base_offset + ::core::mem::offset_of!(Self, blocked) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.birth,
+            base_offset + ::core::mem::offset_of!(Self, birth) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ClosingVerdictRecord {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [seq, words],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ClosingVerdictRecord {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { seq: _, words: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.words,
+            base_offset + ::core::mem::offset_of!(Self, words) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for HostBornMember {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [task, birth, thread, state],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for HostBornMember {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                task: _,
+                birth: _,
+                thread: _,
+                state: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.task,
+            base_offset + ::core::mem::offset_of!(Self, task) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.birth,
+            base_offset + ::core::mem::offset_of!(Self, birth) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.thread,
+            base_offset + ::core::mem::offset_of!(Self, thread) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ThreadControlSlot {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        visible_tid,
-                        fault_address,
-                        fault_code,
-                        fault_signal,
-                        blocked,
-                        forwarded_saved_mask,
-                        forwarded_mask_armed,
-                        alt_seq,
-                        alt_sp,
-                        alt_size,
-                        alt_flags,
-                        robust_len,
-                        robust_head,
-                        clear_child_tid,
-                        entry,
-                        pending,
-                        zone_seq,
-                        zone_incarnation,
-                        zone_id,
-                        host_exit_requested,
-                        retired_task,
-                        retired_birth,
-                        retired_thread,
-                        birth_task,
-                        birth_serial,
-                        birth_thread,
-                        non_interrupting,
-                        native_pending,
-                        native_pending_writer,
-                        in_zone_standard_pending,
-                        affinity,
-                        affinity_host_alias,
-                        affinity_guest_alias,
-                        release_waiter,
-                        service,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadControlSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                visible_tid: _,
+                fault_address: _,
+                fault_code: _,
+                fault_signal: _,
+                blocked: _,
+                forwarded_saved_mask: _,
+                forwarded_mask_armed: _,
+                alt_seq: _,
+                alt_sp: _,
+                alt_size: _,
+                alt_flags: _,
+                robust_len: _,
+                robust_head: _,
+                clear_child_tid: _,
+                entry: _,
+                pending: _,
+                zone_seq: _,
+                zone_incarnation: _,
+                zone_id: _,
+                host_exit_requested: _,
+                retired_task: _,
+                retired_birth: _,
+                retired_thread: _,
+                birth_task: _,
+                birth_serial: _,
+                birth_thread: _,
+                non_interrupting: _,
+                native_pending: _,
+                native_pending_writer: _,
+                in_zone_standard_pending: _,
+                affinity: _,
+                affinity_host_alias: _,
+                affinity_guest_alias: _,
+                release_waiter: _,
+                service: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.visible_tid,
+            base_offset + ::core::mem::offset_of!(Self, visible_tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_address,
+            base_offset + ::core::mem::offset_of!(Self, fault_address) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_code,
+            base_offset + ::core::mem::offset_of!(Self, fault_code) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_signal,
+            base_offset + ::core::mem::offset_of!(Self, fault_signal) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.blocked,
+            base_offset + ::core::mem::offset_of!(Self, blocked) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forwarded_saved_mask,
+            base_offset + ::core::mem::offset_of!(Self, forwarded_saved_mask) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forwarded_mask_armed,
+            base_offset + ::core::mem::offset_of!(Self, forwarded_mask_armed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.alt_seq,
+            base_offset + ::core::mem::offset_of!(Self, alt_seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.alt_sp,
+            base_offset + ::core::mem::offset_of!(Self, alt_sp) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.alt_size,
+            base_offset + ::core::mem::offset_of!(Self, alt_size) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.alt_flags,
+            base_offset + ::core::mem::offset_of!(Self, alt_flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.robust_len,
+            base_offset + ::core::mem::offset_of!(Self, robust_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.robust_head,
+            base_offset + ::core::mem::offset_of!(Self, robust_head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.clear_child_tid,
+            base_offset + ::core::mem::offset_of!(Self, clear_child_tid) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entry,
+            base_offset + ::core::mem::offset_of!(Self, entry) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.pending,
+            base_offset + ::core::mem::offset_of!(Self, pending) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.zone_seq,
+            base_offset + ::core::mem::offset_of!(Self, zone_seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.zone_incarnation,
+            base_offset + ::core::mem::offset_of!(Self, zone_incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.zone_id,
+            base_offset + ::core::mem::offset_of!(Self, zone_id) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_exit_requested,
+            base_offset + ::core::mem::offset_of!(Self, host_exit_requested) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired_task,
+            base_offset + ::core::mem::offset_of!(Self, retired_task) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired_birth,
+            base_offset + ::core::mem::offset_of!(Self, retired_birth) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired_thread,
+            base_offset + ::core::mem::offset_of!(Self, retired_thread) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.birth_task,
+            base_offset + ::core::mem::offset_of!(Self, birth_task) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.birth_serial,
+            base_offset + ::core::mem::offset_of!(Self, birth_serial) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.birth_thread,
+            base_offset + ::core::mem::offset_of!(Self, birth_thread) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.non_interrupting,
+            base_offset + ::core::mem::offset_of!(Self, non_interrupting) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_pending,
+            base_offset + ::core::mem::offset_of!(Self, native_pending) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_pending_writer,
+            base_offset + ::core::mem::offset_of!(Self, native_pending_writer) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.in_zone_standard_pending,
+            base_offset + ::core::mem::offset_of!(Self, in_zone_standard_pending) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.affinity,
+            base_offset + ::core::mem::offset_of!(Self, affinity) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.affinity_host_alias,
+            base_offset + ::core::mem::offset_of!(Self, affinity_host_alias) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.affinity_guest_alias,
+            base_offset + ::core::mem::offset_of!(Self, affinity_guest_alias) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.release_waiter,
+            base_offset + ::core::mem::offset_of!(Self, release_waiter) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service,
+            base_offset + ::core::mem::offset_of!(Self, service) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ThreadLifecyclePage {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        gate,
-                        live,
-                        pending,
-                        entries,
-                        serving,
-                        root_identity,
-                        ledger_host,
-                        ledger_guest,
-                        controls,
-                        exit_wait_mm,
-                        exit_wait_address,
-                        host_born,
-                        host_birth_mutations,
-                        terminal,
-                        closing_verdict,
-                        extension_host,
-                        extension_guest,
-                        extension_segments,
-                        exit_reservation_wait_mm,
-                        exit_reservation_wait_address,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadLifecyclePage {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                gate: _,
+                live: _,
+                pending: _,
+                entries: _,
+                serving: _,
+                root_identity: _,
+                ledger_host: _,
+                ledger_guest: _,
+                controls: _,
+                exit_wait_mm: _,
+                exit_wait_address: _,
+                host_born: _,
+                host_birth_mutations: _,
+                terminal: _,
+                closing_verdict: _,
+                extension_host: _,
+                extension_guest: _,
+                extension_segments: _,
+                exit_reservation_wait_mm: _,
+                exit_reservation_wait_address: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.gate,
+            base_offset + ::core::mem::offset_of!(Self, gate) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.live,
+            base_offset + ::core::mem::offset_of!(Self, live) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.pending,
+            base_offset + ::core::mem::offset_of!(Self, pending) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entries,
+            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.serving,
+            base_offset + ::core::mem::offset_of!(Self, serving) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.root_identity,
+            base_offset + ::core::mem::offset_of!(Self, root_identity) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ledger_host,
+            base_offset + ::core::mem::offset_of!(Self, ledger_host) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ledger_guest,
+            base_offset + ::core::mem::offset_of!(Self, ledger_guest) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.controls,
+            base_offset + ::core::mem::offset_of!(Self, controls) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exit_wait_mm,
+            base_offset + ::core::mem::offset_of!(Self, exit_wait_mm) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exit_wait_address,
+            base_offset + ::core::mem::offset_of!(Self, exit_wait_address) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_born,
+            base_offset + ::core::mem::offset_of!(Self, host_born) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_birth_mutations,
+            base_offset + ::core::mem::offset_of!(Self, host_birth_mutations) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.terminal,
+            base_offset + ::core::mem::offset_of!(Self, terminal) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.closing_verdict,
+            base_offset + ::core::mem::offset_of!(Self, closing_verdict) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.extension_host,
+            base_offset + ::core::mem::offset_of!(Self, extension_host) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.extension_guest,
+            base_offset + ::core::mem::offset_of!(Self, extension_guest) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.extension_segments,
+            base_offset + ::core::mem::offset_of!(Self, extension_segments) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exit_reservation_wait_mm,
+            base_offset + ::core::mem::offset_of!(Self, exit_reservation_wait_mm) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exit_reservation_wait_address,
+            base_offset + ::core::mem::offset_of!(Self, exit_reservation_wait_address) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for ThreadLifecycleSegment {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [next_host, next_guest, entries, control_addresses, controls,],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadLifecycleSegment {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                next_host: _,
+                next_guest: _,
+                entries: _,
+                control_addresses: _,
+                controls: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_host,
+            base_offset + ::core::mem::offset_of!(Self, next_host) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_guest,
+            base_offset + ::core::mem::offset_of!(Self, next_guest) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entries,
+            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.control_addresses,
+            base_offset + ::core::mem::offset_of!(Self, control_addresses) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.controls,
+            base_offset + ::core::mem::offset_of!(Self, controls) as u64,
+            sink,
+        );
     }
 }

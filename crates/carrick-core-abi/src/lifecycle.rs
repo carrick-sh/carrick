@@ -231,25 +231,35 @@ impl AtomicEntry {
 }
 
 #[cfg(not(target_os = "none"))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
-    };
-
-    impl HostSharedAbiLayout for ThreadLedgerActivity {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(base_offset, sink, Self { atomic: [pending] });
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ThreadLedgerActivity {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { pending: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.pending,
+            base_offset + ::core::mem::offset_of!(Self, pending) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for AtomicEntry {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AtomicEntry {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
 }

@@ -2052,12 +2052,33 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for NotificationSo
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                mm: _,
+                incarnation: _,
+                retirement: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
             sink,
-            Self {
-                atomic: [state, mm, incarnation, retirement],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mm,
+            base_offset + ::core::mem::offset_of!(Self, mm) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.incarnation,
+            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retirement,
+            base_offset + ::core::mem::offset_of!(Self, retirement) as u64,
+            sink,
         );
     }
 }

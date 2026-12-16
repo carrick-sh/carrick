@@ -2821,119 +2821,214 @@ impl<'a, B: SlotBacking, W: LockWait, const T: usize> Authority<'a, B, W, T> {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_sched_core::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, describe_field_via,
-    };
-
-    impl HostSharedAbiLayout for TableRecord {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self {
-                    lock: _,
-                    state: _,
-                    generation: _,
-                    limit: _,
-                    extent_token: _,
-                    extent_capacity: _,
-                    next_free: _,
-                    seq: _,
-                    retired: _,
-                } = v;
-            };
-            macro_rules! field {
-                ($f:ident) => {
-                    describe_field_via(
-                        |v: &Self| &v.$f,
-                        base_offset + core::mem::offset_of!(Self, $f) as u64,
-                        sink,
-                    );
-                };
-            }
-            field!(lock);
-            field!(state);
-            field!(generation);
-            field!(limit);
-            field!(extent_token);
-            field!(extent_capacity);
-            field!(next_free);
-            field!(seq);
-            field!(retired);
-        }
+impl carrick_sched_core::host_shared_abi::HostSharedAbiLayout for TableRecord {
+    fn describe_host_shared_abi<
+        S: carrick_sched_core::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self {
+                lock: _,
+                state: _,
+                generation: _,
+                limit: _,
+                extent_token: _,
+                extent_capacity: _,
+                next_free: _,
+                seq: _,
+                retired: _,
+            } = v;
+        };
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lock,
+            base_offset + ::core::mem::offset_of!(Self, lock) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.limit,
+            base_offset + ::core::mem::offset_of!(Self, limit) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.extent_token,
+            base_offset + ::core::mem::offset_of!(Self, extent_token) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.extent_capacity,
+            base_offset + ::core::mem::offset_of!(Self, extent_capacity) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_free,
+            base_offset + ::core::mem::offset_of!(Self, next_free) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired,
+            base_offset + ::core::mem::offset_of!(Self, retired) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for OfdRecord {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self {
-                    generation: _,
-                    holds: _,
-                    backing: _,
-                    offset: _,
-                    mode: _,
-                    immutable: _,
-                    next_free: _,
-                    close_effects: _,
-                } = v;
-            };
-            macro_rules! field {
-                ($f:ident) => {
-                    describe_field_via(
-                        |v: &Self| &v.$f,
-                        base_offset + core::mem::offset_of!(Self, $f) as u64,
-                        sink,
-                    );
-                };
-            }
-            field!(generation);
-            field!(holds);
-            field!(backing);
-            field!(offset);
-            field!(mode);
-            field!(immutable);
-            field!(next_free);
-            field!(close_effects);
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_sched_core::host_shared_abi::HostSharedAbiLayout for OfdRecord {
+    fn describe_host_shared_abi<
+        S: carrick_sched_core::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self {
+                generation: _,
+                holds: _,
+                backing: _,
+                offset: _,
+                mode: _,
+                immutable: _,
+                next_free: _,
+                close_effects: _,
+            } = v;
+        };
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.holds,
+            base_offset + ::core::mem::offset_of!(Self, holds) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.backing,
+            base_offset + ::core::mem::offset_of!(Self, backing) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.offset,
+            base_offset + ::core::mem::offset_of!(Self, offset) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mode,
+            base_offset + ::core::mem::offset_of!(Self, mode) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.immutable,
+            base_offset + ::core::mem::offset_of!(Self, immutable) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_free,
+            base_offset + ::core::mem::offset_of!(Self, next_free) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.close_effects,
+            base_offset + ::core::mem::offset_of!(Self, close_effects) as u64,
+            sink,
+        );
     }
+}
 
-    impl<const T: usize> HostSharedAbiLayout for Core<T> {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self {
-                    identity: _,
-                    free_tables: _,
-                    free_ofds: _,
-                    ofd_count: _,
-                    free_objects: _,
-                    object_count: _,
-                    retired_tables: _,
-                    retired_ofds: _,
-                    tables: _,
-                    ofd_publication: _,
-                    ofd_published: _,
-                } = v;
-            };
-            macro_rules! field {
-                ($f:ident) => {
-                    describe_field_via(
-                        |v: &Self| &v.$f,
-                        base_offset + core::mem::offset_of!(Self, $f) as u64,
-                        sink,
-                    );
-                };
-            }
-            field!(identity);
-            field!(free_tables);
-            field!(free_ofds);
-            field!(ofd_count);
-            field!(free_objects);
-            field!(object_count);
-            field!(retired_tables);
-            field!(retired_ofds);
-            field!(tables);
-            field!(ofd_publication);
-            field!(ofd_published);
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<const T: usize> carrick_sched_core::host_shared_abi::HostSharedAbiLayout for Core<T> {
+    fn describe_host_shared_abi<
+        S: carrick_sched_core::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |v: &Self| {
+            let Self {
+                identity: _,
+                free_tables: _,
+                free_ofds: _,
+                ofd_count: _,
+                free_objects: _,
+                object_count: _,
+                retired_tables: _,
+                retired_ofds: _,
+                tables: _,
+                ofd_publication: _,
+                ofd_published: _,
+            } = v;
+        };
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.identity,
+            base_offset + ::core::mem::offset_of!(Self, identity) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.free_tables,
+            base_offset + ::core::mem::offset_of!(Self, free_tables) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.free_ofds,
+            base_offset + ::core::mem::offset_of!(Self, free_ofds) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ofd_count,
+            base_offset + ::core::mem::offset_of!(Self, ofd_count) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.free_objects,
+            base_offset + ::core::mem::offset_of!(Self, free_objects) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.object_count,
+            base_offset + ::core::mem::offset_of!(Self, object_count) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired_tables,
+            base_offset + ::core::mem::offset_of!(Self, retired_tables) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retired_ofds,
+            base_offset + ::core::mem::offset_of!(Self, retired_ofds) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tables,
+            base_offset + ::core::mem::offset_of!(Self, tables) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ofd_publication,
+            base_offset + ::core::mem::offset_of!(Self, ofd_publication) as u64,
+            sink,
+        );
+        carrick_sched_core::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ofd_published,
+            base_offset + ::core::mem::offset_of!(Self, ofd_published) as u64,
+            sink,
+        );
     }
 }

@@ -396,31 +396,35 @@ impl<'a> FileTables<'a> {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for FileRegionHeader {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [live_identity],
-                    non_atomic: [guest, physical, bytes],
-                }
-            );
-        }
-    }
-
-    pub(crate) fn describe_file_region_header_host_shared<S: HostSharedAbiSink + ?Sized>(
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for FileRegionHeader {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
         base_offset: u64,
         sink: &mut S,
     ) {
-        FileRegionHeader::describe_host_shared_abi(base_offset, sink);
+        let _exhaustive = |value: &Self| {
+            let Self {
+                live_identity: _,
+                guest: _,
+                physical: _,
+                bytes: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.live_identity,
+            base_offset + ::core::mem::offset_of!(Self, live_identity) as u64,
+            sink,
+        );
     }
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-pub(crate) use host_shared_abi_impls::describe_file_region_header_host_shared;
+pub(crate) fn describe_file_region_header_host_shared<
+    S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+>(
+    base_offset: u64,
+    sink: &mut S,
+) {
+    <FileRegionHeader as carrick_guest_arch::host_shared_abi::HostSharedAbiLayout>::describe_host_shared_abi(base_offset, sink);
+}

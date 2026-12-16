@@ -368,12 +368,45 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MmPortalSlots 
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                carrier: _,
+                executable: _,
+                signal_frames: _,
+                forks: _,
+                grants: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.carrier,
+            base_offset + ::core::mem::offset_of!(Self, carrier) as u64,
             sink,
-            Self {
-                atomic: [carrier, executable, signal_frames, forks, grants, slots],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.executable,
+            base_offset + ::core::mem::offset_of!(Self, executable) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.signal_frames,
+            base_offset + ::core::mem::offset_of!(Self, signal_frames) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forks,
+            base_offset + ::core::mem::offset_of!(Self, forks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.grants,
+            base_offset + ::core::mem::offset_of!(Self, grants) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
         );
     }
 }

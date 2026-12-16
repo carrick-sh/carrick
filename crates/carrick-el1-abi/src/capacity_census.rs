@@ -819,65 +819,178 @@ mod tests {
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{HostSharedAbiLayout, HostSharedAbiSink};
-
-    impl HostSharedAbiLayout for ForkRefusalCensus {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        counts,
-                        attempts,
-                        finals,
-                        untyped,
-                        rerun_causes,
-                        completed,
-                        intent_marks,
-                        intent_give_ups,
-                        rows,
-                        claimed,
-                    ],
-                }
-            );
-        }
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ForkRefusalCensus {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                counts: _,
+                attempts: _,
+                finals: _,
+                untyped: _,
+                rerun_causes: _,
+                completed: _,
+                intent_marks: _,
+                intent_give_ups: _,
+                rows: _,
+                claimed: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.counts,
+            base_offset + ::core::mem::offset_of!(Self, counts) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.attempts,
+            base_offset + ::core::mem::offset_of!(Self, attempts) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.finals,
+            base_offset + ::core::mem::offset_of!(Self, finals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.untyped,
+            base_offset + ::core::mem::offset_of!(Self, untyped) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.rerun_causes,
+            base_offset + ::core::mem::offset_of!(Self, rerun_causes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.completed,
+            base_offset + ::core::mem::offset_of!(Self, completed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.intent_marks,
+            base_offset + ::core::mem::offset_of!(Self, intent_marks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.intent_give_ups,
+            base_offset + ::core::mem::offset_of!(Self, intent_give_ups) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.rows,
+            base_offset + ::core::mem::offset_of!(Self, rows) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.claimed,
+            base_offset + ::core::mem::offset_of!(Self, claimed) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for KernelHeapGauge {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        capacity_bytes,
-                        live_bytes,
-                        high_water_bytes,
-                        misses,
-                        exhausted,
-                        last_miss_bytes,
-                        last_miss_largest_free,
-                        last_miss_live_bytes,
-                        least_largest_free_at_miss_plus_one,
-                    ],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for KernelHeapGauge {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                capacity_bytes: _,
+                live_bytes: _,
+                high_water_bytes: _,
+                misses: _,
+                exhausted: _,
+                last_miss_bytes: _,
+                last_miss_largest_free: _,
+                last_miss_live_bytes: _,
+                least_largest_free_at_miss_plus_one: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.capacity_bytes,
+            base_offset + ::core::mem::offset_of!(Self, capacity_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.live_bytes,
+            base_offset + ::core::mem::offset_of!(Self, live_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.high_water_bytes,
+            base_offset + ::core::mem::offset_of!(Self, high_water_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.misses,
+            base_offset + ::core::mem::offset_of!(Self, misses) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exhausted,
+            base_offset + ::core::mem::offset_of!(Self, exhausted) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.last_miss_bytes,
+            base_offset + ::core::mem::offset_of!(Self, last_miss_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.last_miss_largest_free,
+            base_offset + ::core::mem::offset_of!(Self, last_miss_largest_free) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.last_miss_live_bytes,
+            base_offset + ::core::mem::offset_of!(Self, last_miss_live_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.least_largest_free_at_miss_plus_one,
+            base_offset + ::core::mem::offset_of!(Self, least_largest_free_at_miss_plus_one) as u64,
+            sink,
+        );
     }
+}
 
-    impl HostSharedAbiLayout for CapacityCensus {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [fork_refusals, fault_selection_steps, kernel_heap],
-                }
-            );
-        }
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CapacityCensus {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                fork_refusals: _,
+                fault_selection_steps: _,
+                kernel_heap: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fork_refusals,
+            base_offset + ::core::mem::offset_of!(Self, fork_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_selection_steps,
+            base_offset + ::core::mem::offset_of!(Self, fault_selection_steps) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.kernel_heap,
+            base_offset + ::core::mem::offset_of!(Self, kernel_heap) as u64,
+            sink,
+        );
     }
 }

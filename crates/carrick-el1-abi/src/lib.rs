@@ -8295,342 +8295,806 @@ mod refusal_census_tests;
 mod current_task_census_tests;
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-mod host_shared_abi_impls {
-    use super::*;
-    use carrick_guest_arch::describe_host_shared_fields;
-    use carrick_guest_arch::host_shared_abi::{
-        HostSharedAbiLayout, HostSharedAbiSink, HostSharedAtomicWidth, describe_field_via,
-    };
-
-    impl HostSharedAbiLayout for ForwardedInterruptedOrdinal {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            let _exhaustive = |v: &Self| {
-                let Self(_) = v;
-            };
-            describe_field_via(|v: &Self| &v.0, base_offset, sink);
-        }
-    }
-
-    impl HostSharedAbiLayout for HostLoadedBinding {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [visible_pid, root_generation],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for CurrentTask {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        execution,
-                        linux,
-                        mm,
-                        metadata,
-                        root_generation,
-                        service_notice,
-                        host_loaded,
-                        forwarded_interrupted_ordinal,
-                    ],
-                    non_atomic: [_reserved],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for MetadataGrantMailbox {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        op,
-                        status,
-                        arg1,
-                        arg2,
-                        arg3,
-                        cookie,
-                        request_generation,
-                    ],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for DelegatedInodeIdentity {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(base_offset, sink, Self { atomic: [dev, ino] });
-        }
-    }
-
-    impl HostSharedAbiLayout for DelegatedFile {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        lock,
-                        generation,
-                        size,
-                        dirty_mask,
-                        zero_filled_mask,
-                        notification_generation,
-                        inode,
-                        num_marks,
-                        host_recall_generation,
-                        host_recall_owed,
-                    ],
-                    non_atomic: [
-                        _reserved_offset,
-                        _reserved_flags,
-                        _reserved0,
-                        _reserved1,
-                        marks,
-                        _pad,
-                    ],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for DelegatedOpenFile {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        flags,
-                        generation,
-                        inode_handle,
-                        host_fd,
-                        inode_generation,
-                        offset,
-                        lifetime,
-                    ],
-                    non_atomic: [_pad],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for FdMapSlot {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [file_table, fd, handle, incarnation, fd_flags, mutation_lock,],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for Counters {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        served,
-                        forwarded,
-                        irq_taken,
-                        fault_taken,
-                        exit_reasons,
-                        ipc_leaves,
-                        lifecycle_declines,
-                        anonymous_leaves,
-                        refused,
-                        refused_child,
-                        venue_refused,
-                        venue_refused_child,
-                        copy_refusals,
-                        copy_refusal_slots,
-                        syscall_frames,
-                        syscall_frame_slots,
-                        fault_parks_on_probed_cause,
-                        process_entries,
-                        capacity,
-                    ],
-                }
-            );
-        }
-    }
-
-    impl HostSharedAbiLayout for ApertureControl {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(base_offset, sink, Self { atomic: [control] });
-        }
-    }
-
-    impl HostSharedAbiLayout for DelegatedInotify {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        state,
-                        lock,
-                        generation,
-                        flags,
-                        next_wd,
-                        queued_bytes,
-                        spilled,
-                        num_watches,
-                        host_observed,
-                        wake_owed,
-                    ],
-                    non_atomic: [_reserved, watches, queue],
-                }
-            );
-        }
-    }
-
-    impl<A: HostSharedAbiLayout, const WORDS: usize> HostSharedAbiLayout
-        for InotifyNameCacheEntry<A, WORDS>
-    {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [
-                        seq,
-                        file_table,
-                        cwd_generation,
-                        path_len,
-                        delegated_file_handle,
-                        path_hash,
-                        path_bytes,
-                    ],
-                }
-            );
-        }
-    }
-
-    impl<A: HostSharedAbiLayout, const N: usize, const WORDS: usize> HostSharedAbiLayout
-        for InotifyNameCache<A, N, WORDS>
-    {
-        fn describe_host_shared_abi<S: HostSharedAbiSink + ?Sized>(base_offset: u64, sink: &mut S) {
-            describe_host_shared_fields!(
-                base_offset,
-                sink,
-                Self {
-                    atomic: [global_cwd_generation, entries],
-                }
-            );
-        }
-    }
-
-    /// Emit every fixed host-shared atomic ABI field inside the AArch64 EL1
-    /// region mapped at `region_base`, excluding `EL1_IMAGE`, `EL1_STACKS`,
-    /// `EL1_COW_COPY`, `EL1_STACK_GUARD_TABLES`, `EL1_BOOTSTRAP_METADATA`,
-    /// `EL1_CACHE`, and all non-atomic `UnsafeCell` payloads and padding.
-    ///
-    /// `R` is the carrier's concrete `SharedReservations<Policy, Geometry>` type.
-    pub fn describe_aarch64_el1_region_host_shared<
-        R: HostSharedAbiLayout,
-        S: HostSharedAbiSink + ?Sized,
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ForwardedInterruptedOrdinal {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
     >(
-        region_base: u64,
+        base_offset: u64,
         sink: &mut S,
     ) {
-        const {
-            assert!(
-                core::mem::size_of::<R>()
-                    <= (EL1_RESERVATIONS_END - EL1_RESERVATIONS_OFFSET) as usize
-            );
-        }
-        Counters::describe_host_shared_abi(region_base + EL1_COUNTERS_OFFSET, sink);
-        R::describe_host_shared_abi(region_base + EL1_RESERVATIONS_OFFSET, sink);
-        DescriptorTxnSlots::describe_host_shared_abi(region_base + EL1_DESCRIPTOR_TXN_OFFSET, sink);
-        ServiceCopyTable::describe_host_shared_abi(
-            region_base + EL1_SERVICE_COPY_TABLE_OFFSET,
-            sink,
-        );
-        ApertureControl::describe_host_shared_abi(region_base + EL1_APERTURE_CONTROL_OFFSET, sink);
-        MmPortalSlots::describe_host_shared_abi(region_base + EL1_MM_PORTAL_OFFSET, sink);
-        sink.push_array::<CurrentTask>(region_base + EL1_CURRENT_TASKS_OFFSET, EL1_STACK_SLOTS);
-        MetadataGrantMailbox::describe_host_shared_abi(
-            region_base + EL1_METADATA_MAILBOX_OFFSET,
-            sink,
-        );
-        FrameGrantMailboxes::describe_host_shared_abi(
-            region_base + EL1_FRAME_GRANT_MAILBOX_OFFSET,
-            sink,
-        );
-        FrameGrantResidencyTable::<carrick_core_abi::mm::residency::ResidencyStorage>::describe_host_shared_abi(
-            region_base + EL1_FRAME_GRANT_RESIDENCY_OFFSET,
-            sink,
-        );
-        SharedSignalIngressQueue::describe_host_shared_abi(
-            region_base + EL1_SIGNAL_INGRESS_OFFSET,
-            sink,
-        );
-        sink.push_array::<DelegatedFile>(
-            region_base + EL1_OBJECT_TABLE_OFFSET,
-            MAX_DELEGATED_FILES as u64,
-        );
-        sink.push_array::<FdMapSlot>(region_base + EL1_FD_MAP_OFFSET, FD_MAP_CAPACITY as u64);
-        sink.push_array::<DelegatedOpenFile>(
-            region_base + EL1_OPEN_FILE_TABLE_OFFSET,
-            MAX_ZONE_OPEN_FILES as u64,
-        );
-        OpenReferencePending::describe_host_shared_abi(
-            region_base + OPEN_REFERENCE_PENDING_OFFSET,
-            sink,
-        );
-        file_region::describe_file_region_header_host_shared(
-            region_base + EL1_FILE_REGION_HEADER_OFFSET,
-            sink,
-        );
-        ipc_tables::IpcTableMap::describe_host_shared_abi(
-            region_base + EL1_IPC_TABLE_MAP_OFFSET,
-            sink,
-        );
-        CowGrantPool::describe_host_shared_abi(region_base + EL1_COW_GRANT_POOL_OFFSET, sink);
-        sink.push_array::<DelegatedInotify>(
-            region_base + EL1_INOTIFY_TABLE_OFFSET,
-            MAX_DELEGATED_INOTIFY as u64,
-        );
-        InotifyNameCache::<AtomicU64, NAME_CACHE_ENTRIES, NAME_CACHE_PATH_WORDS>::describe_host_shared_abi(
-            region_base + EL1_NAME_CACHE_OFFSET,
-            sink,
-        );
-        ZoneTables::describe_host_shared_abi(region_base + EL1_ZONE_OFFSET, sink);
+        let _exhaustive = |v: &Self| {
+            let Self(_) = v;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(|v: &Self| &v.0, base_offset, sink);
     }
+}
 
-    /// Emit the exact two 32-bit host-shared atomic words (`ceiling` at +0 and
-    /// `gate` at +4) in the carrier descriptor-ceiling control page.
-    pub fn describe_fd_ceiling_host_shared<S: HostSharedAbiSink + ?Sized>(base: u64, sink: &mut S) {
-        sink.push_word(
-            base + fd_ceiling::EL1_FD_CEILING_OFF_CEILING,
-            HostSharedAtomicWidth::U32,
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for HostLoadedBinding {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                visible_pid: _,
+                root_generation: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.visible_pid,
+            base_offset + ::core::mem::offset_of!(Self, visible_pid) as u64,
+            sink,
         );
-        sink.push_word(
-            base + fd_ceiling::EL1_FD_CEILING_OFF_GATE,
-            HostSharedAtomicWidth::U32,
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.root_generation,
+            base_offset + ::core::mem::offset_of!(Self, root_generation) as u64,
+            sink,
         );
     }
 }
 
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-pub use carrick_core_abi::mm::residency::ResidencySegment;
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for CurrentTask {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                execution: _,
+                linux: _,
+                mm: _,
+                metadata: _,
+                root_generation: _,
+                service_notice: _,
+                host_loaded: _,
+                forwarded_interrupted_ordinal: _,
+                _reserved: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.execution,
+            base_offset + ::core::mem::offset_of!(Self, execution) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.linux,
+            base_offset + ::core::mem::offset_of!(Self, linux) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mm,
+            base_offset + ::core::mem::offset_of!(Self, mm) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.metadata,
+            base_offset + ::core::mem::offset_of!(Self, metadata) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.root_generation,
+            base_offset + ::core::mem::offset_of!(Self, root_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.service_notice,
+            base_offset + ::core::mem::offset_of!(Self, service_notice) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_loaded,
+            base_offset + ::core::mem::offset_of!(Self, host_loaded) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forwarded_interrupted_ordinal,
+            base_offset + ::core::mem::offset_of!(Self, forwarded_interrupted_ordinal) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-pub use host_shared_abi_impls::{
-    describe_aarch64_el1_region_host_shared, describe_fd_ceiling_host_shared,
-};
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MetadataGrantMailbox {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                op: _,
+                status: _,
+                arg1: _,
+                arg2: _,
+                arg3: _,
+                cookie: _,
+                request_generation: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.op,
+            base_offset + ::core::mem::offset_of!(Self, op) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.status,
+            base_offset + ::core::mem::offset_of!(Self, status) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.arg1,
+            base_offset + ::core::mem::offset_of!(Self, arg1) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.arg2,
+            base_offset + ::core::mem::offset_of!(Self, arg2) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.arg3,
+            base_offset + ::core::mem::offset_of!(Self, arg3) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cookie,
+            base_offset + ::core::mem::offset_of!(Self, cookie) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.request_generation,
+            base_offset + ::core::mem::offset_of!(Self, request_generation) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DelegatedInodeIdentity {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { dev: _, ino: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.dev,
+            base_offset + ::core::mem::offset_of!(Self, dev) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ino,
+            base_offset + ::core::mem::offset_of!(Self, ino) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DelegatedFile {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                lock: _,
+                generation: _,
+                size: _,
+                dirty_mask: _,
+                zero_filled_mask: _,
+                notification_generation: _,
+                inode: _,
+                num_marks: _,
+                host_recall_generation: _,
+                host_recall_owed: _,
+                _reserved_offset: _,
+                _reserved_flags: _,
+                _reserved0: _,
+                _reserved1: _,
+                marks: _,
+                _pad: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lock,
+            base_offset + ::core::mem::offset_of!(Self, lock) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.size,
+            base_offset + ::core::mem::offset_of!(Self, size) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.dirty_mask,
+            base_offset + ::core::mem::offset_of!(Self, dirty_mask) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.zero_filled_mask,
+            base_offset + ::core::mem::offset_of!(Self, zero_filled_mask) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.notification_generation,
+            base_offset + ::core::mem::offset_of!(Self, notification_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.inode,
+            base_offset + ::core::mem::offset_of!(Self, inode) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.num_marks,
+            base_offset + ::core::mem::offset_of!(Self, num_marks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_recall_generation,
+            base_offset + ::core::mem::offset_of!(Self, host_recall_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_recall_owed,
+            base_offset + ::core::mem::offset_of!(Self, host_recall_owed) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DelegatedOpenFile {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                flags: _,
+                generation: _,
+                inode_handle: _,
+                host_fd: _,
+                inode_generation: _,
+                offset: _,
+                lifetime: _,
+                _pad: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.flags,
+            base_offset + ::core::mem::offset_of!(Self, flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.inode_handle,
+            base_offset + ::core::mem::offset_of!(Self, inode_handle) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_fd,
+            base_offset + ::core::mem::offset_of!(Self, host_fd) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.inode_generation,
+            base_offset + ::core::mem::offset_of!(Self, inode_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.offset,
+            base_offset + ::core::mem::offset_of!(Self, offset) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lifetime,
+            base_offset + ::core::mem::offset_of!(Self, lifetime) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for FdMapSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                file_table: _,
+                fd: _,
+                handle: _,
+                incarnation: _,
+                fd_flags: _,
+                mutation_lock: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.file_table,
+            base_offset + ::core::mem::offset_of!(Self, file_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fd,
+            base_offset + ::core::mem::offset_of!(Self, fd) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.handle,
+            base_offset + ::core::mem::offset_of!(Self, handle) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.incarnation,
+            base_offset + ::core::mem::offset_of!(Self, incarnation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fd_flags,
+            base_offset + ::core::mem::offset_of!(Self, fd_flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mutation_lock,
+            base_offset + ::core::mem::offset_of!(Self, mutation_lock) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Counters {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                served: _,
+                forwarded: _,
+                irq_taken: _,
+                fault_taken: _,
+                exit_reasons: _,
+                ipc_leaves: _,
+                lifecycle_declines: _,
+                anonymous_leaves: _,
+                refused: _,
+                refused_child: _,
+                venue_refused: _,
+                venue_refused_child: _,
+                copy_refusals: _,
+                copy_refusal_slots: _,
+                syscall_frames: _,
+                syscall_frame_slots: _,
+                fault_parks_on_probed_cause: _,
+                process_entries: _,
+                capacity: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.served,
+            base_offset + ::core::mem::offset_of!(Self, served) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forwarded,
+            base_offset + ::core::mem::offset_of!(Self, forwarded) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.irq_taken,
+            base_offset + ::core::mem::offset_of!(Self, irq_taken) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_taken,
+            base_offset + ::core::mem::offset_of!(Self, fault_taken) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.exit_reasons,
+            base_offset + ::core::mem::offset_of!(Self, exit_reasons) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ipc_leaves,
+            base_offset + ::core::mem::offset_of!(Self, ipc_leaves) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lifecycle_declines,
+            base_offset + ::core::mem::offset_of!(Self, lifecycle_declines) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.anonymous_leaves,
+            base_offset + ::core::mem::offset_of!(Self, anonymous_leaves) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.refused,
+            base_offset + ::core::mem::offset_of!(Self, refused) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.refused_child,
+            base_offset + ::core::mem::offset_of!(Self, refused_child) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.venue_refused,
+            base_offset + ::core::mem::offset_of!(Self, venue_refused) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.venue_refused_child,
+            base_offset + ::core::mem::offset_of!(Self, venue_refused_child) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.copy_refusals,
+            base_offset + ::core::mem::offset_of!(Self, copy_refusals) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.copy_refusal_slots,
+            base_offset + ::core::mem::offset_of!(Self, copy_refusal_slots) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.syscall_frames,
+            base_offset + ::core::mem::offset_of!(Self, syscall_frames) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.syscall_frame_slots,
+            base_offset + ::core::mem::offset_of!(Self, syscall_frame_slots) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_parks_on_probed_cause,
+            base_offset + ::core::mem::offset_of!(Self, fault_parks_on_probed_cause) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.process_entries,
+            base_offset + ::core::mem::offset_of!(Self, process_entries) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.capacity,
+            base_offset + ::core::mem::offset_of!(Self, capacity) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ApertureControl {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self { control: _ } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.control,
+            base_offset + ::core::mem::offset_of!(Self, control) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DelegatedInotify {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                lock: _,
+                generation: _,
+                flags: _,
+                next_wd: _,
+                queued_bytes: _,
+                spilled: _,
+                num_watches: _,
+                host_observed: _,
+                wake_owed: _,
+                _reserved: _,
+                watches: _,
+                queue: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.lock,
+            base_offset + ::core::mem::offset_of!(Self, lock) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.flags,
+            base_offset + ::core::mem::offset_of!(Self, flags) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_wd,
+            base_offset + ::core::mem::offset_of!(Self, next_wd) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.queued_bytes,
+            base_offset + ::core::mem::offset_of!(Self, queued_bytes) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.spilled,
+            base_offset + ::core::mem::offset_of!(Self, spilled) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.num_watches,
+            base_offset + ::core::mem::offset_of!(Self, num_watches) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.host_observed,
+            base_offset + ::core::mem::offset_of!(Self, host_observed) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.wake_owed,
+            base_offset + ::core::mem::offset_of!(Self, wake_owed) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout, const WORDS: usize>
+    carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for InotifyNameCacheEntry<A, WORDS>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                seq: _,
+                file_table: _,
+                cwd_generation: _,
+                path_len: _,
+                delegated_file_handle: _,
+                path_hash: _,
+                path_bytes: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.file_table,
+            base_offset + ::core::mem::offset_of!(Self, file_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cwd_generation,
+            base_offset + ::core::mem::offset_of!(Self, cwd_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.path_len,
+            base_offset + ::core::mem::offset_of!(Self, path_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.delegated_file_handle,
+            base_offset + ::core::mem::offset_of!(Self, delegated_file_handle) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.path_hash,
+            base_offset + ::core::mem::offset_of!(Self, path_hash) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.path_bytes,
+            base_offset + ::core::mem::offset_of!(Self, path_bytes) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<
+    A: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout,
+    const N: usize,
+    const WORDS: usize,
+> carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for InotifyNameCache<A, N, WORDS>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                global_cwd_generation: _,
+                entries: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.global_cwd_generation,
+            base_offset + ::core::mem::offset_of!(Self, global_cwd_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entries,
+            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+/// Emit every fixed host-shared atomic ABI field inside the EL1 region
+/// mapped at `region_base`, excluding `EL1_IMAGE`, `EL1_STACKS`,
+/// `EL1_COW_COPY`, `EL1_STACK_GUARD_TABLES`, `EL1_BOOTSTRAP_METADATA`,
+/// `EL1_CACHE`, and all non-atomic `UnsafeCell` payloads and padding.
+///
+/// `R` is the carrier's concrete `SharedReservations<Policy, Geometry>` type.
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+pub fn describe_el1_region_host_shared<
+    R: carrick_guest_arch::host_shared_abi::HostSharedAbiLayout,
+    S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+>(
+    region_base: u64,
+    sink: &mut S,
+) {
+    const {
+        assert!(
+            core::mem::size_of::<R>() <= (EL1_RESERVATIONS_END - EL1_RESERVATIONS_OFFSET) as usize
+        );
+    }
+    use carrick_guest_arch::host_shared_abi::HostSharedAbiLayout;
+    Counters::describe_host_shared_abi(region_base + EL1_COUNTERS_OFFSET, sink);
+    R::describe_host_shared_abi(region_base + EL1_RESERVATIONS_OFFSET, sink);
+    DescriptorTxnSlots::describe_host_shared_abi(region_base + EL1_DESCRIPTOR_TXN_OFFSET, sink);
+    ServiceCopyTable::describe_host_shared_abi(region_base + EL1_SERVICE_COPY_TABLE_OFFSET, sink);
+    ApertureControl::describe_host_shared_abi(region_base + EL1_APERTURE_CONTROL_OFFSET, sink);
+    MmPortalSlots::describe_host_shared_abi(region_base + EL1_MM_PORTAL_OFFSET, sink);
+    sink.push_array::<CurrentTask>(region_base + EL1_CURRENT_TASKS_OFFSET, EL1_STACK_SLOTS);
+    MetadataGrantMailbox::describe_host_shared_abi(region_base + EL1_METADATA_MAILBOX_OFFSET, sink);
+    FrameGrantMailboxes::describe_host_shared_abi(
+        region_base + EL1_FRAME_GRANT_MAILBOX_OFFSET,
+        sink,
+    );
+    FrameGrantResidencyTable::<carrick_core_abi::mm::residency::ResidencyStorage>::describe_host_shared_abi(
+        region_base + EL1_FRAME_GRANT_RESIDENCY_OFFSET,
+        sink,
+    );
+    SharedSignalIngressQueue::describe_host_shared_abi(
+        region_base + EL1_SIGNAL_INGRESS_OFFSET,
+        sink,
+    );
+    sink.push_array::<DelegatedFile>(
+        region_base + EL1_OBJECT_TABLE_OFFSET,
+        MAX_DELEGATED_FILES as u64,
+    );
+    sink.push_array::<FdMapSlot>(region_base + EL1_FD_MAP_OFFSET, FD_MAP_CAPACITY as u64);
+    sink.push_array::<DelegatedOpenFile>(
+        region_base + EL1_OPEN_FILE_TABLE_OFFSET,
+        MAX_ZONE_OPEN_FILES as u64,
+    );
+    OpenReferencePending::describe_host_shared_abi(
+        region_base + OPEN_REFERENCE_PENDING_OFFSET,
+        sink,
+    );
+    file_region::describe_file_region_header_host_shared(
+        region_base + EL1_FILE_REGION_HEADER_OFFSET,
+        sink,
+    );
+    ipc_tables::IpcTableMap::describe_host_shared_abi(region_base + EL1_IPC_TABLE_MAP_OFFSET, sink);
+    CowGrantPool::describe_host_shared_abi(region_base + EL1_COW_GRANT_POOL_OFFSET, sink);
+    sink.push_array::<DelegatedInotify>(
+        region_base + EL1_INOTIFY_TABLE_OFFSET,
+        MAX_DELEGATED_INOTIFY as u64,
+    );
+    InotifyNameCache::<AtomicU64, NAME_CACHE_ENTRIES, NAME_CACHE_PATH_WORDS>::describe_host_shared_abi(
+        region_base + EL1_NAME_CACHE_OFFSET,
+        sink,
+    );
+    ZoneTables::describe_host_shared_abi(region_base + EL1_ZONE_OFFSET, sink);
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+/// Emit the exact two 32-bit host-shared atomic words (`ceiling` at +0 and
+/// `gate` at +4) in the carrier descriptor-ceiling control page.
+pub fn describe_fd_ceiling_host_shared<
+    S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+>(
+    base: u64,
+    sink: &mut S,
+) {
+    sink.push_word(
+        base + fd_ceiling::EL1_FD_CEILING_OFF_CEILING,
+        carrick_guest_arch::host_shared_abi::HostSharedAtomicWidth::U32,
+    );
+    sink.push_word(
+        base + fd_ceiling::EL1_FD_CEILING_OFF_GATE,
+        carrick_guest_arch::host_shared_abi::HostSharedAtomicWidth::U32,
+    );
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+pub use carrick_core_abi::mm::residency::ResidencySegment;

@@ -1388,13 +1388,22 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Storage {
         base_offset: u64,
         sink: &mut S,
     ) {
-        carrick_guest_arch::describe_host_shared_fields!(
-            base_offset,
+        let _exhaustive = |value: &Self| {
+            let Self {
+                publishing: _,
+                count: _,
+                banks: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.publishing,
+            base_offset + ::core::mem::offset_of!(Self, publishing) as u64,
             sink,
-            Self {
-                atomic: [publishing, count],
-                non_atomic: [banks],
-            }
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.count,
+            base_offset + ::core::mem::offset_of!(Self, count) as u64,
+            sink,
         );
     }
 }
