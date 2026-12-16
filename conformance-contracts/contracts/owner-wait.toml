@@ -1,3 +1,5 @@
+# #4085 L4c: host-side vfork resume now uses shared executor settlement.
+# The production poll witness is bound under kernel.el1.thread-lifecycle.
 # #4085 (#3948, L4c slice 3): introduces sealed SuspendedOwnerRoute,
 # DispatchContention, and OwnerReadProgress in carrick-kernel::dispatch::copyout
 # plus shared classify_service_contention in carrick-runtime::vcpu_loop::owner_wait,

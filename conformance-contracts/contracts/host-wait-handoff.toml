@@ -1,3 +1,5 @@
+# #4085 L4c: host-side vfork resume now uses shared executor settlement.
+# The production poll witness is bound under kernel.el1.thread-lifecycle.
 schema_version = 1
 id = "kernel.scheduler.host-wait-handoff"
 title = "Host-wait scheduler handoff"
