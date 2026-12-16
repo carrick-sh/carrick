@@ -108,9 +108,9 @@ if (( repeat > 0 )); then
     fi
 fi
 
-# Removal mutant on the real soft-A64 spinning-leader fixture: delete the
-# zone-queued demand loop from `recompute_demand_state` and verify the row
-# fails (stalls at its bound) without fairness demand accounting.
+# Removal mutant on the real soft-A64 spinning-leader fixture: zero the
+# zone-queued demand read in `observe_demand` and verify the row fails
+# (stalls at its bound) without fairness demand accounting.
 python3 -I - "$scheduler" <<'PY'
 from pathlib import Path
 import re
@@ -118,8 +118,13 @@ import sys
 
 path = Path(sys.argv[1])
 source = path.read_text()
-pattern = r"if let Some\(zone\) = crate::el1_zone::zone\(\) \{\s*for candidate in &sorted_candidates \{\s*let queued = zone\.queued_on_cpu\(candidate\.cpu\.as_u32\(\)\);\s*if queued > 0 \{\s*matched_executors\.insert\(candidate\.executor\);\s*\*candidate_backlog\.entry\(candidate\.executor\)\.or_insert\(0\) \+= queued;\s*\}\s*\}\s*\}"
-result, count = re.subn(pattern, "/* M-no-zone-demand-loop */", source, flags=re.DOTALL)
+pattern = r"for candidate in &sorted_candidates \{\s*let queued = zone_queued_on_cpu\(kernel, candidate\.cpu\);\s*if queued > 0 \{\s*matched_executors\.insert\(candidate\.executor\);\s*\*candidate_backlog\.entry\(candidate\.executor\)\.or_insert\(0\) \+= queued;\s*\}\s*\}"
+result, count = re.subn(
+    pattern,
+    "let _ = (kernel, &sorted_candidates); /* M-no-zone-demand-loop */",
+    source,
+    flags=re.DOTALL,
+)
 if count != 1:
     raise SystemExit(f"M-no-zone-demand-loop: anchor matched {count} times")
 path.write_text(result)
@@ -137,11 +142,13 @@ else
 fi
 restore
 
-# Report static Go soft-A64 rows on this head (informational — full Go progress
-# also depends on #4118's ring-owned member crossings).
+# Verify static Go soft-A64 rows on the stacked (#4118 + #4142) head.
 go_rc=0
 run_cli static-go "go_" || go_rc=$?
 echo "static-go exit=$go_rc"
 grep -E "^test .* (ok|FAILED)$|^test result:" "$log_dir/static-go.log" 2>/dev/null || true
+if (( go_rc != 0 )); then
+    status=1
+fi
 
 exit "$status"
