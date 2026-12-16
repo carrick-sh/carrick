@@ -250,8 +250,9 @@ pub use spaces::{
     EDITOR_WORD_LAYOUT_HASH, EDITOR_WORD_LAYOUT_VERSION, EditorHolder, EditorRefusalKind,
     ExcludedEditor, FORK_INTENT_RECORD_BITS, FORK_INTENT_RECORD_SHIFT, FORK_INTENT_SERIAL_BITS,
     FORK_INTENT_SERIAL_SHIFT, ForkIntent, ForkIntentClaim, ForkIntentSlot, GATE_CLOSED,
-    IntendingEditRefusal, IntentSerial, JournalFull, SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, SpaceEditor,
-    SpaceGrant, SpaceIndex, VMA_JOURNAL_ENTRIES, VmaEdit,
+    InitialRootBinding, IntendingEditRefusal, IntentSerial, JournalFull,
+    SPACE_ENTRY_ACTIVE_EDITOR_OFFSET, SpaceEditor, SpaceGrant, SpaceIndex, VMA_JOURNAL_ENTRIES,
+    VmaEdit,
 };
 
 /// What [`ZoneTables::release_space`] took off a slot.

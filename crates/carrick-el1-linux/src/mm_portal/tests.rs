@@ -5204,7 +5204,7 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
                 let mut terminals = Vec::new();
                 for owed in request.iter() {
                     carrick_el1::memory::owed_retired_terminals::<
-                        carrick_el1::memory::ArmAnonymousDecode,
+                        carrick_mmu_core::owner_mmu::Aarch64Mmu,
                     >(
                         &|pa| self.words.load(pa).ok(),
                         self.root,
@@ -5246,7 +5246,7 @@ fn fork_child_write_preparation_mode(prepare_first: bool, race_drain: bool) {
                     // clearing it first would violate the COW publication postcondition.
                     let mut terminals = Vec::new();
                     carrick_el1::memory::owed_retired_terminals::<
-                        carrick_el1::memory::ArmAnonymousDecode,
+                        carrick_mmu_core::owner_mmu::Aarch64Mmu,
                     >(
                         &|pa| self.returns.words.load(pa).ok(),
                         self.returns.root,

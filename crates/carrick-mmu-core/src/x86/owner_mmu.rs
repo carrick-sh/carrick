@@ -4,8 +4,8 @@ use crate::aarch64::LeafAccess;
 use crate::aarch64::descriptor_txn::AliasAccess;
 use crate::owner_mmu::{OwnerForkMmu, OwnerMmu, OwnerMmuRefusal, OwnerTranslation};
 use carrick_guest_arch::{
-    EditBacking, EditIntent, EditOperation, EditOwner, EditPermissions, FrameGpa, GuestLen,
-    RootGpa, UserRange, UserVa,
+    AnonymousDescriptorDecode, EditBacking, EditIntent, EditOperation, EditOwner, EditPermissions,
+    El1PrivateLeafState, FrameGpa, GuestLen, RootGpa, UserRange, UserVa,
 };
 
 /// MM-private supervisor branch for the two-page COW copy window.
@@ -100,6 +100,20 @@ impl OwnerForkMmu for X86Mmu {
     }
     fn needs_break_before_make(_: u64, _: u64, _: usize) -> bool {
         false
+    }
+}
+
+impl AnonymousDescriptorDecode for X86Mmu {
+    fn indices(va: UserVa) -> [usize; 4] {
+        [39, 30, 21, 12].map(|shift| ((va.raw() >> shift) & 511) as usize)
+    }
+
+    fn next_table(descriptor: u64, level: usize) -> Option<FrameGpa> {
+        Self::is_table(descriptor, level).then_some(FrameGpa::new(descriptor & Self::ADDRESS_MASK))
+    }
+
+    fn private_state(descriptor: u64) -> El1PrivateLeafState {
+        private_leaf_state(descriptor)
     }
 }
 impl OwnerMmu for X86Mmu {

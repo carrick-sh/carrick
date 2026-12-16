@@ -415,6 +415,11 @@ pub trait NativePreparedSupplyCustody: NativeSupplyCustody {
         &mut NativePhysicalGrants<Self::Backing>,
         Arc<PhysicalGrantRollback>,
     );
+    /// Host byte sources retained by this child MM (inherited at fork or
+    /// acquired by exec/private-file mapping).
+    fn host_backing_sources(&mut self) -> Option<&mut crate::fork_stock::ForkHostBackingCustody> {
+        None
+    }
 }
 /// One exact-MM, exact-root backing publication. Offered custody is never
 /// rolled back by Drop: only authenticated withdrawal or the ring's completed
@@ -775,8 +780,40 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
     pub fn fail_backing_reply(&mut self) {
         self.failed = true;
     }
+
+    /// Consume this retired MM's grant table and hand every retained backing
+    /// owner `R` (applied grants and any unsettled replies) to `release`.
+    /// Carriers whose backing owners retire through a stage-2 borrow rather
+    /// than a `Drop` impl drain them here during MM retirement or teardown.
+    pub fn release_backings(self, mut release: impl FnMut(R)) {
+        for grant in self.grants.into_values() {
+            release(grant._retained);
+        }
+        for mut reply in self.replies.into_values() {
+            if let Some(grant) = reply.physical.take() {
+                release(grant._retained);
+            }
+        }
+    }
     fn reply_failure() -> TrapError {
         TrapError::Hypervisor("native backing transaction settlement indeterminate".into())
+    }
+    /// How many guest COW grants to refill for `mm_raw` given `split_tables`
+    /// needed for the faulting write (`0` when a suitable grant is already
+    /// ready in `pool`, `REFILL_GRANTS` for a 4 KiB page write, `1` for a
+    /// block-split write).
+    pub fn cow_refill_count(
+        pool: &carrick_el1_abi::CowGrantPool,
+        mm_raw: u64,
+        split_tables: usize,
+    ) -> usize {
+        if pool.ready(mm_raw).any(|grant| grant.serves(split_tables)) {
+            0
+        } else if split_tables == 0 {
+            Self::REFILL_GRANTS
+        } else {
+            1
+        }
     }
     /// Retain the inventory receipt and backing before publishing READY. The
     /// exclusion keeps the ring from observing a partly admitted batch.
@@ -788,9 +825,28 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
         &mut self,
         unpublished: UnpublishedPhysicalGrant<R>,
         pool: &carrick_el1_abi::CowGrantPool,
+        admission: carrick_el1_abi::CowSupplyAdmission,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        tables: carrick_el1_abi::CowSplitTables,
+    ) -> Result<(), TrapError>
+    where
+        R: Send + 'static,
+    {
+        self.publish_cow_with_release(unpublished, pool, admission, excluded, tables, |_| {
+            Ok(PhysicalGrantRelease::Released)
+        })
+    }
+    /// [`Self::publish_cow`] for carriers whose backing owner `R` releases its
+    /// stage-2 window linearly through `release_unused` rather than on `Drop`:
+    /// any refusal before handoff aborts inventory AND calls `release_unused`.
+    pub fn publish_cow_with_release(
+        &mut self,
+        unpublished: UnpublishedPhysicalGrant<R>,
+        pool: &carrick_el1_abi::CowGrantPool,
         _admission: carrick_el1_abi::CowSupplyAdmission,
         excluded: &carrick_sched_core::ExcludedEditor<'_>,
         tables: carrick_el1_abi::CowSplitTables,
+        release_unused: impl FnOnce(&R) -> Result<PhysicalGrantRelease, TrapError>,
     ) -> Result<(), TrapError>
     where
         R: Send + 'static,
@@ -809,12 +865,12 @@ impl<R: Send + 'static> NativePhysicalGrants<R> {
                 .count()
                 >= Self::REFILL_GRANTS
         {
-            unpublished.abort_inventory()?;
+            unpublished.abort_with_release(release_unused)?;
             return Err(fail());
         }
         let grant = staged.grants[0];
         if self.grants.contains_key(&grant.gpa.raw()) {
-            unpublished.abort_inventory()?;
+            unpublished.abort_with_release(release_unused)?;
             return Err(fail());
         }
         let (custody, retained) = unpublished.handoff()?;

@@ -24,7 +24,7 @@
 //! steps.
 use super::*;
 use carrick_core_abi::service::refusal::BrokenReason;
-use carrick_el1::memory::{RetiredTerminal, X86AnonymousDecode, owed_retired_terminals};
+use carrick_el1::memory::{RetiredTerminal, owed_retired_terminals};
 use carrick_el1_abi::{
     OwedReturnRetirement, Refusal, ReturnJournal, ReturnSettlementDoorbell,
     ReturnSettlementRequest, SettlementDoorbellAnswer, SettlementDoorbellReply,
@@ -35,6 +35,7 @@ use carrick_hal::return_settlement::{
     settle_cow_then_returns, settle_in_bounded_pauses, settle_ring_owned_returns,
 };
 use carrick_mmu_core::x86::descriptor_txn::LiveDescriptorWords;
+use carrick_mmu_core::x86::owner_mmu::X86Mmu;
 use carrick_sched_core::spaces::notification::{ExclusionRefusal, SpaceWaitCause};
 
 /// What this carrier's settlements did, for witnesses (deterministic counts).
@@ -157,7 +158,7 @@ impl<M: CarrierMemoryIo> OwedReturnRetirement for Cpl0OwedReturns<'_, M> {
             .map(|owed| {
                 let (start, len) = (owed.range.start(), owed.range.len());
                 let mut terminals = Vec::new();
-                owed_retired_terminals::<X86AnonymousDecode>(
+                owed_retired_terminals::<X86Mmu>(
                     &|pa| words.load(pa).ok(),
                     self.root.address().raw(),
                     start,

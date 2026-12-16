@@ -308,7 +308,7 @@ impl TransferCustody for UserTransferCustody {
         // child's is settled at its native exclusion.
         let state = match self.custody.mm_authority(target.handle().mm()) {
             super::MmAuthority::Root(state) => state,
-            super::MmAuthority::NativeChild(_) => {
+            super::MmAuthority::NativeChild => {
                 return Err(TrapError::Hypervisor(
                     "host backing maintenance for a native child's MM".into(),
                 ));

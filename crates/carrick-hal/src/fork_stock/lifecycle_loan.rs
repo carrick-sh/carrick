@@ -302,6 +302,42 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         (live_owner && !exec_pending).then_some(id.key)
     }
 
+    /// Pure read-only validation of [`Self::commit_borrowed_exec`] without
+    /// mutating stock, loans, or tags (#4145 P0-6).
+    pub(super) fn validate_borrowed_exec(
+        &self,
+        id: LifecycleLoanId,
+        borrower: VforkBorrower,
+        execution: GrantExecution,
+        lender_mm: ReservationMm,
+        successor: carrick_el1_abi::El1MmHandle,
+    ) -> Result<(), ForkStockServiceError> {
+        let on = ExecutionIdentity::of(execution).map(|id| id.key);
+        let lender = MmKey::of(lender_mm);
+        let lent = self
+            .lent_lifecycles
+            .get(&id)
+            .ok_or(ForkStockServiceError::LoanMismatch)?;
+        if on != Some(lent.lender_key)
+            || lender != Some(lent.lender_key)
+            || execution.context != lent.lender
+            || borrower != lent.borrower
+        {
+            return Err(ForkStockServiceError::LoanMismatch);
+        }
+        let successor_mm = successor.mm();
+        let successor_key = MmKey::of(successor_mm).ok_or(ForkStockServiceError::InvalidRecord)?;
+        if successor.carrier() != self.carrier
+            || successor_mm == lender_mm
+            || self.children.contains_key(&successor_key)
+            || self.committed_tables.contains_key(&successor_key)
+            || self.quarantine.contains_key(&successor_key)
+        {
+            return Err(ForkStockServiceError::StaleExecution);
+        }
+        Ok(())
+    }
+
     /// A borrowing vfork child's exec commit (#3799): loan `id`'s record and
     /// control window become the successor's process custody, exactly as a
     /// fork child's do at its exec, and the lender's MM keeps every row it
