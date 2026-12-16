@@ -9806,4 +9806,721 @@ mod tests {
             .retire_retained_metadata(&aperture, extent)
             .expect("retire dynamic AbiSlab");
     }
+
+    /// M27 + M28 production-entry witness:
+    /// 1. Non-atomic EL1 kernel heap pages inside `EL1_BOOTSTRAP_METADATA` must
+    ///    remain inline-eligible (`inline_ram_page` returns `Some` and
+    ///    `run_controlled` serves loads/stores through `SoftTlbPlane` inline).
+    /// 2. Publishing a dynamic `ResidencySegment` mid-run via a guest `STLR` to
+    ///    `FrameGrantResidencyTable::storage.directory.count` must advance
+    ///    `tlb_generation()` and immediately flush stale `SoftTlbPlane` inline
+    ///    loans BEFORE the very next instruction (in the same `run_controlled`
+    ///    call!), so a subsequent 1-byte `STRB` to an `AtomicU64` in that
+    ///    newly published segment traps with `HostSharedWidthMismatch` instead
+    ///    of corrupting it through the stale inline write loan.
+    /// 3. Publishing a dynamic `ReservationNode` bank between runs inside an
+    ///    `EL1_DYNAMIC_METADATA` heap extent (`RetainedMetadataLayout::None`)
+    ///    must advance `tlb_generation()`, flush `SoftTlbPlane` on the next
+    ///    `run_controlled` entry, refuse `inline_ram_page`, and abort 1-byte
+    ///    writes with `HostSharedWidthMismatch`.
+    /// 4. Unmapping the EL1 region with live dynamic publications must keep
+    ///    `tlb_generation()` strictly monotonic.
+    #[test]
+    fn el1_bootstrap_heap_is_inline_eligible_and_flushes_on_dynamic_abi_publication() {
+        use carrick_core::mm::reservation::{
+            HostBankGrant, HostBankInstall, ReservationGeometry, SharedReservations,
+        };
+        use carrick_el1_abi::{
+            AnonymousHintVenue, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_SIZE,
+            EL1_FRAME_GRANT_RESIDENCY_BASE, EL1_RESERVATIONS_OFFSET, EL1_ZONE_OFFSET,
+            FrameGrantResidencyTable, MetadataExtent, NO_METADATA_WAITERS, PinnedMetadataExtent,
+            ResidencySegment,
+        };
+        use carrick_guest_arch::GuestVa;
+        use carrick_hal::retained_metadata::{RetainedMetadataBacking, RetainedMetadataLayout};
+        use carrick_mem::arch_sysregs::{
+            MAIR_EL1_BOOTSTRAP, SCTLR_EL1_BOOTSTRAP, TCR_EL1_BOOTSTRAP,
+        };
+        use carrick_personality_linux::mm::LinuxReservationPolicy;
+        use carrick_softcpu_aarch64::dispatch::{
+            AARCH64_RESIDENCY, BlockMemory, Controls, DispatchCache, ExecuteBlock, HandoffRule,
+            RunControl, Stop, Tenure, run_controlled,
+        };
+        use carrick_softcpu_aarch64::handler::{Event, ExclusiveMonitor, GuestMemory as _};
+        use carrick_softcpu_aarch64::state::{
+            CpuState, ExceptionLevel, ProgramCounter, RegisterValue, Sctlr, StackSelect,
+            SystemValue, VirtualAddress,
+        };
+        use carrick_softcpu_aarch64::translate::{
+            BlockExit, BlockLimits, Terminator, TranslatedBlock,
+        };
+        use carrick_softcpu_aarch64::{
+            Gpr, Instruction, MemoryAddress, MemoryOperation, MemoryRegister, OperandRegister,
+        };
+        use carrick_softmmu::{SoftTlb, SoftTlbEntry};
+
+        const PAGE: u64 = GUEST_PAGE_BYTES;
+        const CODE: u64 = 0x1_0000;
+        const VBAR: u64 = 0x2_0000;
+        const TABLES: u64 = 0x4_0000;
+        const TABLES_PAGES: u64 = 32;
+        const HVC_DONE: u32 = 0xd400_0042; // hvc #2
+        const HVC_ABORT: u32 = 0xd400_0062; // hvc #3
+        const TABLE_DESC: u64 = 0b11;
+        const LEAF_DESC: u64 = 0b11 | (1 << 10) | (0b11 << 8);
+
+        struct InlineScalarExecutor {
+            read_hits: u64,
+            write_hits: u64,
+        }
+        impl ExecuteBlock for InlineScalarExecutor {
+            type Error = &'static str;
+            type Code = ();
+            fn retain_blocks(&self) -> bool {
+                true
+            }
+            fn retain_stage1(&self) -> bool {
+                true
+            }
+            fn inline_memory(&self) -> bool {
+                true
+            }
+            fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn execute(
+                &mut self,
+                block: &TranslatedBlock,
+                code: &(),
+                cpu: &mut CpuState,
+            ) -> Result<usize, Self::Error> {
+                self.execute_with_memory(block, code, cpu, BlockMemory::empty())
+            }
+            fn execute_with_memory(
+                &mut self,
+                block: &TranslatedBlock,
+                _: &(),
+                cpu: &mut CpuState,
+                memory: BlockMemory<'_>,
+            ) -> Result<usize, Self::Error> {
+                for i in block.guest().instructions() {
+                    if let Instruction::ScalarMemory(s) = i.instruction() {
+                        let MemoryAddress::Immediate { base, offset, .. } = s.address else {
+                            return Err("unexpected scalar address");
+                        };
+                        let va = cpu
+                            .read_operand(base)
+                            .0
+                            .wrapping_add(offset.bytes() as i64 as u64);
+                        let va_page = va & !(PAGE - 1);
+                        let idx = SoftTlb::index_for(GuestVa::new(va));
+                        let width = usize::from(s.size.bytes());
+                        match s.operation {
+                            MemoryOperation::Load => {
+                                let entry = memory
+                                    .read_tlb()
+                                    .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx));
+                                if (entry.tag & 1) == 0 && entry.tag == va_page {
+                                    let host_ptr = entry.translate(GuestVa::new(va)) as *const u8;
+                                    let mut raw = [0u8; 8];
+                                    // SAFETY: `read_tlb` entry is live for this launch.
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            host_ptr,
+                                            raw.as_mut_ptr(),
+                                            width,
+                                        );
+                                    }
+                                    if let MemoryRegister::Integer { register, .. } = s.register {
+                                        cpu.write_operand(
+                                            register,
+                                            RegisterValue(u64::from_le_bytes(raw)),
+                                        );
+                                    }
+                                    self.read_hits += 1;
+                                    continue;
+                                }
+                            }
+                            MemoryOperation::Store => {
+                                let entry = memory
+                                    .write_tlb()
+                                    .map_or(SoftTlbEntry::INVALID, |v| v.entry(idx));
+                                if (entry.tag & 1) == 0 && entry.tag == va_page {
+                                    let host_ptr = entry.translate(GuestVa::new(va)) as *mut u8;
+                                    let val = match s.register {
+                                        MemoryRegister::Integer { register, .. } => {
+                                            cpu.read_operand(register).0
+                                        }
+                                        _ => return Err("unexpected store reg"),
+                                    };
+                                    let raw = val.to_le_bytes();
+                                    // SAFETY: `write_tlb` entry is live and writable for this launch.
+                                    unsafe {
+                                        core::ptr::copy_nonoverlapping(
+                                            raw.as_ptr(),
+                                            host_ptr,
+                                            width,
+                                        );
+                                    }
+                                    self.write_hits += 1;
+                                    continue;
+                                }
+                            }
+                            _ => return Err("unexpected scalar op"),
+                        }
+                        let exit_idx = block
+                            .exits()
+                            .iter()
+                            .position(|e| *e == BlockExit::Handler(*i))
+                            .ok_or("missing inline handler exit")?;
+                        return Ok(exit_idx);
+                    }
+                    match i.instruction() {
+                        Instruction::Hint(carrick_softcpu_aarch64::Hint::Nop)
+                        | Instruction::Barrier(_) => {}
+                        _ if i.class().terminates() => {}
+                        _ => return Err("unexpected non-inline instruction"),
+                    }
+                }
+                match block.terminator() {
+                    Terminator::Handler(e) | Terminator::Jump(e) | Terminator::Fallthrough(e) => {
+                        Ok(e)
+                    }
+                    Terminator::Conditional { .. } => Err("unexpected conditional"),
+                }
+            }
+        }
+
+        let image = AddressSpace::from_regions(0x40_0000, Vec::new())
+            .expect("empty base image")
+            .with_el1_region()
+            .expect("build EL1 image");
+        let mut stage2 = populate_stage2_for_image(&image, None, None).expect("populate stage 2");
+
+        // Map code, VBAR, and stage-1 table pages.
+        stage2
+            .map_owned_anonymous(
+                CODE,
+                PAGE,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                true,
+            )
+            .expect("map CODE");
+        stage2
+            .map_owned_anonymous(
+                VBAR,
+                PAGE,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: true,
+                },
+                true,
+            )
+            .expect("map VBAR");
+        stage2
+            .map_owned_anonymous(
+                TABLES,
+                TABLES_PAGES * PAGE,
+                MemPerms {
+                    read: true,
+                    write: true,
+                    exec: false,
+                },
+                true,
+            )
+            .expect("map TABLES");
+        stage2
+            .write_gpa_bytes(VBAR + 0x200, &HVC_ABORT.to_le_bytes())
+            .expect("install sync abort vector");
+
+        // Identity-map a 4 KiB VA == PA page into the 4-level stage-1 tables at `TABLES`.
+        let mut next_table_page = TABLES + PAGE;
+        let mut map_s1 = |s2: &mut SoftStage2, va: u64| {
+            let mut tbl = TABLES;
+            for shift in [39u32, 30, 21] {
+                let idx = (va >> shift) & 511;
+                let entry_gpa = tbl + idx * 8;
+                let mut cur = [0u8; 8];
+                s2.read_gpa_bytes(entry_gpa, &mut cur).expect("read pte");
+                let desc = u64::from_le_bytes(cur);
+                if (desc & 1) == 0 {
+                    let child = next_table_page;
+                    next_table_page += PAGE;
+                    assert!(child < TABLES + TABLES_PAGES * PAGE, "stage-1 table pool");
+                    s2.write_gpa_bytes(entry_gpa, &(child | TABLE_DESC).to_le_bytes())
+                        .expect("write table pte");
+                    tbl = child;
+                } else {
+                    tbl = desc & !0xfff;
+                }
+            }
+            let l3_idx = (va >> 12) & 511;
+            s2.write_gpa_bytes(tbl + l3_idx * 8, &(va | LEAF_DESC).to_le_bytes())
+                .expect("write leaf pte");
+        };
+
+        let heap_page_a = EL1_BOOTSTRAP_METADATA_BASE + 0x10_0000;
+        let heap_page_b = EL1_BOOTSTRAP_METADATA_BASE + 0x20_0000;
+        let residency_dir_off =
+            (core::mem::size_of::<ResidencySegment>() as u64).next_multiple_of(8);
+        let residency_count_gpa = EL1_FRAME_GRANT_RESIDENCY_BASE + residency_dir_off + 8;
+        let residency_entry0_gpa = EL1_FRAME_GRANT_RESIDENCY_BASE + residency_dir_off + 16;
+
+        // Initialize FrameGrantResidencyTable in place at EL1_FRAME_GRANT_RESIDENCY_BASE.
+        {
+            let ptr = stage2
+                .host_ptr(
+                    EL1_FRAME_GRANT_RESIDENCY_BASE,
+                    core::mem::size_of::<FrameGrantResidencyTable>(),
+                )
+                .expect("mapped residency table");
+            // SAFETY: aligned live EL1 residency table before guest execution.
+            unsafe {
+                FrameGrantResidencyTable::init_in_place(ptr.cast::<FrameGrantResidencyTable>());
+            }
+        }
+
+        // Map dynamic heap extent (RetainedMetadataLayout::None) in EL1_DYNAMIC_METADATA_BASE.
+        #[derive(Debug)]
+        struct PlainDynamicHeap(TestHostPages);
+        unsafe impl RetainedMetadataBacking for PlainDynamicHeap {
+            fn host_base(&self) -> HostVa {
+                self.0.host_base()
+            }
+            fn mapped_len(&self) -> usize {
+                self.0.mapped_len()
+            }
+            fn host_shared_layout(&self) -> RetainedMetadataLayout {
+                RetainedMetadataLayout::None
+            }
+        }
+        let aperture = SoftAperture::new().expect("aperture");
+        let bank_len = carrick_core::mm::reservation::SharedReservations::<
+            LinuxReservationPolicy,
+            TestReservationGeometry,
+        >::metadata_bank_layout()
+        .size();
+        struct TestReservationGeometry;
+        impl ReservationGeometry for TestReservationGeometry {
+            const RESERVATIONS_OFFSET: usize = EL1_RESERVATIONS_OFFSET as usize;
+            const ZONE_OFFSET: usize = EL1_ZONE_OFFSET as usize;
+            const BOOTSTRAP_BASE: u64 = EL1_BOOTSTRAP_METADATA_BASE;
+            const BOOTSTRAP_SIZE: u64 = EL1_BOOTSTRAP_METADATA_SIZE;
+            const USER_VA_END: u64 = carrick_guest_arch::AARCH64_USER_VA_END;
+            const ROOT_HINT_VENUE: AnonymousHintVenue = AnonymousHintVenue::Host;
+            fn authorizes_identity_write(_: u64, _: u64) -> bool {
+                false
+            }
+            fn authorizes_internal_read(_: u64, _: u64) -> bool {
+                false
+            }
+        }
+        let dyn_pages_len = bank_len.next_multiple_of(PAGE_BYTES_USIZE);
+        let dyn_backing = Arc::new(PlainDynamicHeap(TestHostPages::new(dyn_pages_len)));
+        let dyn_host_base = dyn_backing.host_base();
+        let dyn_extent = stage2
+            .map_retained_metadata(&aperture, dyn_backing)
+            .expect("map plain dynamic heap extent");
+        let dyn_bank_gpa = dyn_extent.base();
+
+        for va in [
+            CODE,
+            VBAR,
+            heap_page_a,
+            heap_page_b,
+            residency_count_gpa & !(PAGE - 1),
+            dyn_bank_gpa,
+        ] {
+            map_s1(&mut stage2, va);
+        }
+
+        // 1. M27: non-atomic EL1_BOOTSTRAP_METADATA and plain EL1_DYNAMIC_METADATA
+        //    heap pages MUST remain inline-eligible (`inline_ram_page` returns `Some`).
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(heap_page_a), false)
+                .is_some(),
+            "non-atomic EL1_BOOTSTRAP_METADATA heap page must be read inline-eligible"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(heap_page_a), true)
+                .is_some(),
+            "non-atomic EL1_BOOTSTRAP_METADATA heap page must be write inline-eligible"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(dyn_bank_gpa), true)
+                .is_some(),
+            "plain EL1_DYNAMIC_METADATA heap page must be write inline-eligible before bank publication"
+        );
+
+        let make_cpu = |pc: u64, x0: u64, x1: u64, x5: u64, x6: u64, x7: u64| {
+            let mut cpu = CpuState::default();
+            cpu.pstate.el = ExceptionLevel::El1;
+            cpu.pstate.sp = StackSelect::El1;
+            cpu.pc = ProgramCounter(pc);
+            cpu.el1.vbar = VirtualAddress(VBAR);
+            cpu.el1.mair = SystemValue(MAIR_EL1_BOOTSTRAP);
+            cpu.el1.tcr = SystemValue(TCR_EL1_BOOTSTRAP);
+            cpu.named.ttbr0 = SystemValue(TABLES);
+            cpu.el1.sctlr = Sctlr(SCTLR_EL1_BOOTSTRAP);
+            for (reg, val) in [(0, x0), (1, x1), (5, x5), (6, x6), (7, x7)] {
+                cpu.write_operand(
+                    OperandRegister::Gpr(Gpr::new(reg).unwrap()),
+                    RegisterValue(val),
+                );
+            }
+            cpu
+        };
+
+        let mut monitor = ExclusiveMonitor::default();
+        let mut cache = DispatchCache::new(AARCH64_RESIDENCY);
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let mut exec = InlineScalarExecutor {
+            read_hits: 0,
+            write_hits: 0,
+        };
+
+        // Run 1 (M27): 3 stores + 3 loads on EL1_BOOTSTRAP_METADATA heap_page_a.
+        // Only the first store and first load cold-miss; the remaining 2 stores
+        // and 2 loads MUST hit SoftTlbPlane inline.
+        let prog_heap: [u32; 7] = [
+            0xf900_0001, // str x1, [x0, #0]
+            0xf940_0002, // ldr x2, [x0, #0]
+            0xf900_0401, // str x1, [x0, #8]
+            0xf940_0403, // ldr x3, [x0, #8]
+            0xf900_0801, // str x1, [x0, #16]
+            0xf940_0804, // ldr x4, [x0, #16]
+            HVC_DONE,    // hvc #2
+        ];
+        for (i, w) in prog_heap.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_heap");
+        }
+        let sentinel: u64 = 0x8000_dead_beef_cafe;
+        let mut cpu = make_cpu(CODE, heap_page_a, sentinel, 0, 0, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut stage2,
+            &mut exec,
+            BlockLimits::default(),
+            32,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(hvc),
+                    ..
+                } if hvc.immediate.value() == 2
+            ),
+            "heap inline loop must finish cleanly at hvc #2: {report}"
+        );
+        assert_eq!(
+            (exec.read_hits, exec.write_hits),
+            (2, 2),
+            "non-atomic EL1_BOOTSTRAP_METADATA heap loads/stores must hit SoftTlbPlane inline"
+        );
+        assert_eq!(
+            report.work.memory_exits, 2,
+            "only cold read/write misses should exit on EL1_BOOTSTRAP_METADATA heap"
+        );
+
+        // 2. M28a/M28b/M28c: mid-run guest dynamic ResidencySegment publication
+        //    into `heap_page_a` (already warm in SoftTlbPlane!) via `STLR` to
+        //    `directory.count` must immediately flush SoftTlbPlane so the very
+        //    next `STRB` to `heap_page_a` aborts with HostSharedWidthMismatch.
+        stage2
+            .write_gpa_bytes(heap_page_a, &sentinel.to_le_bytes())
+            .expect("seed sentinel before publish");
+        // Write entries[0] (`guest_base = heap_page_a`, `extent_base`, `extent_size`, `extent_token`)
+        // via exact 8-byte HostSharedAbi atomic writes while count == 0.
+        for (idx, word) in [
+            heap_page_a,
+            EL1_BOOTSTRAP_METADATA_BASE,
+            EL1_BOOTSTRAP_METADATA_SIZE,
+            0u64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            stage2
+                .write(
+                    VirtualAddress(residency_entry0_gpa + 8 * idx as u64),
+                    &word.to_le_bytes(),
+                )
+                .expect("write residency entry0 word");
+        }
+        let prog_midrun_publish: [u32; 4] = [
+            0xf900_0001, // 0x00: str x1, [x0, #0]  (hits warm write SoftTlbPlane on heap_page_a!)
+            0xc89f_fcc5, // 0x04: stlr x5, [x6]     (publishes directory.count = 1!)
+            0x3900_0007, // 0x08: strb w7, [x0, #0] (MUST NOT hit stale write SoftTlbPlane -> abort!)
+            HVC_DONE,    // 0x0c: hvc #2
+        ];
+        for (i, w) in prog_midrun_publish.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x100 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_midrun_publish");
+        }
+        exec.read_hits = 0;
+        exec.write_hits = 0;
+        let gen_before_publish = stage2.tlb_generation();
+        let mut cpu = make_cpu(
+            CODE + 0x100,
+            heap_page_a,
+            sentinel,
+            1,
+            residency_count_gpa,
+            0xaa,
+        );
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut stage2,
+            &mut exec,
+            BlockLimits::default(),
+            32,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        // Confirm the pre-publish `str` actually hit the warm SoftTlbPlane entry
+        // (proving the stale loan really existed right before `stlr`), while the
+        // post-publish `strb` was refused at the sync abort vector (`hvc #3`).
+        assert_eq!(
+            exec.write_hits, 1,
+            "pre-publish store must hit warm SoftTlbPlane while post-publish strb must miss"
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(hvc),
+                    ..
+                } if hvc.immediate.value() == 3
+            ),
+            "post-publish 1-byte strb to newly published ResidencySegment must abort to VBAR (hvc #3), got {report}"
+        );
+        assert_eq!(
+            stage2.last_abort().map(|a| a.reason),
+            Some(Stage2AbortReason::HostSharedWidthMismatch {
+                access_bytes: 1,
+                field_gpa: heap_page_a,
+                field_width: HostSharedAtomicWidth::U64,
+            }),
+            "post-publish 1-byte strb must fail with HostSharedWidthMismatch"
+        );
+        assert!(
+            stage2.tlb_generation() > gen_before_publish,
+            "publishing dynamic ResidencySegment must advance tlb_generation()"
+        );
+        // Verify the published AtomicU64 word stayed byte-identical.
+        let heap_a_host = stage2.host_ptr(heap_page_a, 8).expect("heap_page_a host");
+        // SAFETY: aligned AtomicU64 slot in live EL1 region.
+        let observed = unsafe { (&*heap_a_host.cast::<AtomicU64>()).load(Ordering::Acquire) };
+        assert_eq!(
+            observed, sentinel,
+            "refused post-publish strb must leave ResidencySegment AtomicU64 byte-identical"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(heap_page_a), false)
+                .is_none(),
+            "published ResidencySegment frame must no longer be read inline-eligible"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(heap_page_a), true)
+                .is_none(),
+            "published ResidencySegment frame must no longer be write inline-eligible"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(heap_page_b), true)
+                .is_some(),
+            "unrelated EL1_BOOTSTRAP_METADATA heap page must stay inline-eligible"
+        );
+
+        // 3. Between-runs publication of a ReservationNode bank inside
+        //    EL1_DYNAMIC_METADATA (`RetainedMetadataLayout::None`): warm
+        //    SoftTlbPlane on `dyn_bank_gpa`, publish the bank into
+        //    `SharedReservations`, then prove run 2 flushes SoftTlbPlane and
+        //    refuses a 1-byte `strb` to `ReservationNode::next_free` (AtomicU64 @+0).
+        let prog_warm_dyn: [u32; 3] = [
+            0xf900_0001, // str x1, [x0, #0] (cold miss populates write_tlb)
+            0xf900_0001, // str x1, [x0, #0] (hits write_tlb inline!)
+            HVC_DONE,    // hvc #2
+        ];
+        for (i, w) in prog_warm_dyn.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x200 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_warm_dyn");
+        }
+        exec.read_hits = 0;
+        exec.write_hits = 0;
+        let mut cpu = make_cpu(CODE + 0x200, dyn_bank_gpa, sentinel, 0, 0, 0);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut stage2,
+            &mut exec,
+            BlockLimits::default(),
+            32,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert!(matches!(
+            report.stop,
+            Stop::Event {
+                event: Event::ProviderExit(hvc),
+                ..
+            } if hvc.immediate.value() == 2
+        ));
+        assert_eq!(exec.write_hits, 1, "dyn_bank_gpa must warm write_tlb");
+
+        // Publish `dyn_bank_gpa` as ReservationNode bank 0 between runs via
+        // production `SharedReservations::install_host_bank`.
+        let gen_before_bank = stage2.tlb_generation();
+        {
+            struct TestBankPin(MetadataExtent, NonNull<u8>);
+            unsafe impl Send for TestBankPin {}
+            unsafe impl Sync for TestBankPin {}
+            unsafe impl PinnedMetadataExtent for TestBankPin {
+                fn extent(&self) -> MetadataExtent {
+                    self.0
+                }
+                fn host_base(&self) -> NonNull<u8> {
+                    self.1
+                }
+            }
+            struct TestBankGrant(MetadataExtent, NonNull<u8>);
+            impl HostBankGrant for TestBankGrant {
+                type Pin = TestBankPin;
+                fn pin(&self) -> Result<Self::Pin, carrick_core::mm::reservation::Refusal> {
+                    Ok(TestBankPin(self.0, self.1))
+                }
+            }
+            let res_ptr = stage2
+                .host_ptr(
+                    LINUX_EL1_KERNEL_BASE + EL1_RESERVATIONS_OFFSET,
+                    core::mem::size_of::<
+                        SharedReservations<LinuxReservationPolicy, TestReservationGeometry>,
+                    >(),
+                )
+                .expect("mapped SharedReservations");
+            // SAFETY: aligned live EL1 SharedReservations region.
+            let table = unsafe {
+                &*res_ptr
+                    .cast::<SharedReservations<LinuxReservationPolicy, TestReservationGeometry>>()
+            };
+            let observed_cap = table.node_capacity();
+            let decision = table.install_host_bank(
+                observed_cap,
+                || {
+                    Ok(Some(TestBankGrant(
+                        dyn_extent,
+                        NonNull::new(dyn_host_base.raw() as *mut u8).unwrap(),
+                    )))
+                },
+                &NO_METADATA_WAITERS,
+            );
+            assert_eq!(decision.answer, Ok(HostBankInstall::Published));
+        }
+        assert!(
+            stage2.tlb_generation() > gen_before_bank,
+            "publishing dynamic ReservationNode bank must advance tlb_generation()"
+        );
+        assert!(
+            stage2
+                .inline_ram_page(FrameGpa::new(dyn_bank_gpa), true)
+                .is_none(),
+            "published ReservationNode bank in EL1_DYNAMIC_METADATA must refuse inline loan"
+        );
+        let bank_sentinel =
+            unsafe { (&*(dyn_host_base.raw() as *const AtomicU64)).load(Ordering::Acquire) };
+        let prog_narrow_bank: [u32; 2] = [
+            0x3900_0007, // strb w7, [x0, #0]
+            HVC_DONE,    // hvc #2
+        ];
+        for (i, w) in prog_narrow_bank.into_iter().enumerate() {
+            stage2
+                .write_gpa_bytes(CODE + 0x300 + 4 * i as u64, &w.to_le_bytes())
+                .expect("write prog_narrow_bank");
+        }
+        exec.write_hits = 0;
+        let mut cpu = make_cpu(CODE + 0x300, dyn_bank_gpa, 0, 0, 0, 0xbb);
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut stage2,
+            &mut exec,
+            BlockLimits::default(),
+            32,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut cache,
+        );
+        assert_eq!(
+            exec.write_hits, 0,
+            "stale SoftTlbPlane write loan on dyn_bank_gpa must be flushed before run 2"
+        );
+        assert!(
+            matches!(
+                report.stop,
+                Stop::Event {
+                    event: Event::ProviderExit(hvc),
+                    ..
+                } if hvc.immediate.value() == 3
+            ),
+            "1-byte strb to published ReservationNode bank in EL1_DYNAMIC_METADATA must abort (hvc #3): {report}"
+        );
+        assert_eq!(
+            stage2.last_abort().map(|a| a.reason),
+            Some(Stage2AbortReason::HostSharedWidthMismatch {
+                access_bytes: 1,
+                field_gpa: dyn_bank_gpa,
+                field_width: HostSharedAtomicWidth::U64,
+            })
+        );
+        let bank_after =
+            unsafe { (&*(dyn_host_base.raw() as *const AtomicU64)).load(Ordering::Acquire) };
+        assert_eq!(
+            bank_after, bank_sentinel,
+            "refused 1-byte strb must leave ReservationNode::next_free byte-identical"
+        );
+
+        // 4. Unmapping the EL1 region with 2 live dynamic publications must keep
+        //    tlb_generation() strictly monotonic (never regress when dynamic count drops to 0).
+        let gen_before_unmap = stage2.tlb_generation();
+        stage2
+            .unmap_stage2(LINUX_EL1_KERNEL_BASE, LINUX_EL1_KERNEL_SIZE)
+            .expect("unmap EL1 region");
+        assert!(
+            stage2.tlb_generation() > gen_before_unmap,
+            "unmap_stage2 dropping live dynamic publications must keep tlb_generation strictly monotonic ({} <= {})",
+            stage2.tlb_generation(),
+            gen_before_unmap
+        );
+    }
 }
