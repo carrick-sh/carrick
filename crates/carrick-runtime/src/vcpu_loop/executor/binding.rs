@@ -522,6 +522,10 @@ impl ExecutorSubmissionContext<'_> {
             .map_err(|error| TrapError::Hypervisor(error.to_string()))
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by soft_a64 on Linux/carrier-pool-test-control builds"
+    )]
     pub(crate) fn execution_lease(&self) -> Result<&ThreadExecutionLease, TrapError> {
         let AuthoritySlotState::Live(lease) = &self.authority.state else {
             return Err(TrapError::Hypervisor(
