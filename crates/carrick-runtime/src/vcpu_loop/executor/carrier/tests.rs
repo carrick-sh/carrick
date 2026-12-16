@@ -2796,11 +2796,13 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
     enum ControlMode {
         ClosingHostFutex,
         OpenControlThenRealWake,
+        MissingControlQuantumFailsClosed,
     }
 
     for mode in [
         ControlMode::ClosingHostFutex,
         ControlMode::OpenControlThenRealWake,
+        ControlMode::MissingControlQuantumFailsClosed,
     ] {
         struct BlockedSeat {
             cpu: ProbeCpu,
@@ -2939,12 +2941,14 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
             futex: Arc<FutexTable>,
             parked: Arc<Mutex<Option<mpsc::Sender<()>>>>,
             resumed_futex: Arc<AtomicUsize>,
+            drop_control_quantum: bool,
         }
         impl IsaExitService<BlockedSeat, BlockedBinding> for BlockedService {
             type Shared = (
                 Arc<FutexTable>,
                 Arc<Mutex<Option<mpsc::Sender<()>>>>,
                 Arc<AtomicUsize>,
+                bool,
             );
             type RunExit = ();
             type Ingress = KernelContext;
@@ -2953,6 +2957,7 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                     futex: Arc::clone(&shared.0),
                     parked: Arc::clone(&shared.1),
                     resumed_futex: Arc::clone(&shared.2),
+                    drop_control_quantum: shared.3,
                 }
             }
             fn publish_ingress(
@@ -2962,10 +2967,46 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                 _: ProbeTask,
                 _: ExecutionGeneration,
             ) -> Result<KernelContext, TrapError> {
-                binding
+                let context = binding
                     .kernel_binding
                     .capture(binding.thread.tid)
-                    .map_err(|e| TrapError::Hypervisor(e.to_string()))
+                    .map_err(|e| TrapError::Hypervisor(e.to_string()))?;
+                if self.drop_control_quantum
+                    && context
+                        .thread()
+                        .scheduler_control_quantum(context.thread().key())
+                        .map_err(|e| TrapError::Hypervisor(e.to_string()))?
+                        .is_some()
+                {
+                    let _ = context
+                        .thread()
+                        .finish_scheduler_control_quantum(context.thread().key())
+                        .map_err(|e| TrapError::Hypervisor(e.to_string()))?;
+                }
+                Ok(context)
+            }
+            fn retire_terminal_blocked(
+                &mut self,
+                lane: &mut Lane<BlockedSeat, BlockedBinding>,
+                _binding: &Arc<BlockedBinding>,
+                _: ProbeTask,
+                ingress: &KernelContext,
+                submission: &mut ExecutorSubmissionContext<'_>,
+            ) -> Result<Option<ExecutorExit>, TrapError> {
+                if !ingress
+                    .thread()
+                    .control_slot()
+                    .terminal_requested(&ingress.lifecycle_page())
+                {
+                    return Ok(None);
+                }
+                super::cancel_terminal_blocked_lease(submission, ingress, false)?;
+                ingress
+                    .kernel()
+                    .exit_thread(ingress, None)
+                    .map_err(|e| TrapError::Hypervisor(format!("{e:?}")))?;
+                lane.publish_exit(())?;
+                Ok(Some(ExecutorExit::Exited))
             }
             fn resume_blocked(
                 &mut self,
@@ -3051,6 +3092,7 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
         let seed = match mode {
             ControlMode::ClosingHostFutex => 41183,
             ControlMode::OpenControlThenRealWake => 41184,
+            ControlMode::MissingControlQuantumFailsClosed => 41185,
         };
         let (kernel, root) = bootstrap(seed);
         let _sibling = sibling(&kernel, &root, seed + 1);
@@ -3112,6 +3154,7 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                         Arc::clone(&futex),
                         Arc::new(Mutex::new(Some(parked_tx))),
                         Arc::clone(&resumed_futex),
+                        mode == ControlMode::MissingControlQuantumFailsClosed,
                     ))
                 }
             },
@@ -3239,8 +3282,35 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                 assert_eq!(completion, Ok(()));
                 assert_eq!(resumed_futex.load(Ordering::Acquire), 1);
             }
+            ControlMode::MissingControlQuantumFailsClosed => {
+                pool.scheduler
+                    .wake_control(root.thread().key())
+                    .expect("wake without retained control quantum");
+                let completion = pool
+                    .completed
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("negative-control completion");
+                let err = completion.expect_err(
+                    "unready continuation without Closing or control_quantum must fail closed",
+                );
+                assert!(
+                    err.contains("MissingContinuation"),
+                    "expected MissingContinuation refusal, got: {err}"
+                );
+                assert_eq!(resumed_futex.load(Ordering::Acquire), 0);
+            }
         }
         assert_eq!(entries.load(Ordering::Acquire), 1);
-        executors.shutdown().expect("shutdown pool");
+        if mode == ControlMode::MissingControlQuantumFailsClosed {
+            let shutdown_err = executors
+                .shutdown()
+                .expect_err("failed worker must surface MissingContinuation on pool shutdown");
+            assert!(
+                shutdown_err.to_string().contains("MissingContinuation"),
+                "unexpected shutdown error: {shutdown_err}"
+            );
+        } else {
+            executors.shutdown().expect("shutdown pool");
+        }
     }
 }

@@ -372,6 +372,22 @@ pub(crate) trait IsaExitService<S: CarrierSeat, B: IsaTaskBinding<S, Service = S
         Ok(None)
     }
 
+    /// Retire a loaded task carrying a blocked continuation when `Closing`
+    /// already requested its exit (e.g. `exit_group` waking a host-blocked
+    /// member via `wake_control`, which publishes no `Ready` event on non-zone
+    /// continuations). Returning `Ok(None)` leaves the continuation to control-
+    /// quantum re-park or `resume_blocked`.
+    fn retire_terminal_blocked(
+        &mut self,
+        _lane: &mut Lane<S, B>,
+        _binding: &Arc<B>,
+        _task: S::TaskId,
+        _ingress: &Self::Ingress,
+        _submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<Option<ExecutorExit>, TrapError> {
+        Ok(None)
+    }
+
     /// Finish the loaded lease's blocked continuation.
     fn resume_blocked(
         &mut self,
@@ -786,6 +802,36 @@ pub(crate) fn resume_blocked_lease(
         .map_err(|error| TrapError::Hypervisor(format!("carrier resume: {error:?}")))
 }
 
+/// Cancel the loaded lease's blocked continuation and clear any latched
+/// `SchedulerControlQuantum` when retiring a thread under `Closing`. Unlike
+/// [`resume_blocked_lease`], this does not require a `Ready` event on the
+/// continuation, because `wake_control` intentionally leaves non-zone
+/// continuations `Enrolled`.
+pub(crate) fn cancel_terminal_blocked_lease(
+    submission: &mut ExecutorSubmissionContext<'_>,
+    context: &KernelContext,
+    zone_wait_consumed: bool,
+) -> Result<(), TrapError> {
+    let lease = submission.execution_lease_mut()?;
+    let _ = lease.cancel_blocked_continuation_for_terminal(
+        carrick_kernel::kernel::continuation::CancellationCause::ThreadExit,
+        zone_wait_consumed,
+    );
+    let key = context.thread().key();
+    if context
+        .thread()
+        .scheduler_control_quantum(key)
+        .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+        .is_some()
+    {
+        let _ = context
+            .thread()
+            .finish_scheduler_control_quantum(key)
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+    }
+    Ok(())
+}
+
 /// An interrupted call whose signal restarts it is dispatched again.
 pub(crate) fn restart_interrupted(
     completion: &mut ContinuationCompletion,
@@ -1036,6 +1082,32 @@ impl<S: CarrierSeat, B: IsaTaskBinding<S>> CarrierExecutor<S, B> {
             .blocked_continuation()
             .is_some()
         {
+            if let Some(exit) =
+                service.retire_terminal_blocked(lane, &binding, task, &ingress, submission)?
+            {
+                return Ok(exit);
+            }
+            if let Some(reason) = submission
+                .execution_lease_mut()?
+                .finish_unready_blocked_control_quantum()
+                .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+            {
+                // Clear-then-probe: re-check both Closing retirement and a
+                // real producer Ready event after clearing control_quantum.
+                if let Some(exit) =
+                    service.retire_terminal_blocked(lane, &binding, task, &ingress, submission)?
+                {
+                    return Ok(exit);
+                }
+                if submission
+                    .execution_lease_mut()?
+                    .blocked_continuation()
+                    .is_none_or(|continuation| continuation.ready_event().is_ok())
+                {
+                    return service.resume_blocked(lane, &binding, task, submission);
+                }
+                return Ok(ExecutorExit::Blocked(reason));
+            }
             return service.resume_blocked(lane, &binding, task, submission);
         }
         let exited = lane.charge_loaded_entry()?;

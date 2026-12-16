@@ -852,6 +852,61 @@ impl ThreadExecutionLease {
         self.blocked_continuation.as_deref()
     }
 
+    /// Cancel and remove this lease's blocked continuation during terminal
+    /// thread retirement (e.g. `Closing` / `exit_group` waking a host-blocked
+    /// or zone-blocked thread via `wake_control` without a `Ready` event).
+    /// When `zone_wait_consumed` is `true`, marks any attached `ZoneWait`
+    /// consumed so dropping it does not double-cancel a record the runtime
+    /// already retired.
+    pub fn cancel_blocked_continuation_for_terminal(
+        &mut self,
+        cause: crate::kernel::continuation::CancellationCause,
+        zone_wait_consumed: bool,
+    ) -> Option<crate::kernel::continuation::CancellationReceipt> {
+        let continuation = self.take_blocked_continuation()?;
+        if zone_wait_consumed && let Some(wait) = continuation.zone_wait() {
+            wait.mark_consumed();
+        }
+        Some(continuation.cancel(cause))
+    }
+
+    /// Consume a pending `SchedulerControlQuantum` that woke this lease while
+    /// its blocked continuation is still `Prepared` or `Enrolled` (awaiting a
+    /// future producer event). Returns `Ok(Some(reason))` when the caller
+    /// should re-park with `Blocked(reason)` preserving the continuation, or
+    /// `Ok(None)` when the continuation is already `Ready`, no longer awaiting
+    /// an event (cancelled/dropped: must fail closed), or no control quantum
+    /// was active.
+    pub fn finish_unready_blocked_control_quantum(
+        &mut self,
+    ) -> Result<Option<BlockedReason>, ThreadExecutionError> {
+        let Some(continuation) = self.blocked_continuation.as_deref() else {
+            return Ok(None);
+        };
+        if continuation.ready_event().is_ok() || !continuation.is_awaiting_event() {
+            return Ok(None);
+        }
+        let thread = self
+            .owner
+            .upgrade()
+            .ok_or(ThreadExecutionError::StaleLease {
+                generation: self.generation,
+                executor: self.executor,
+                executor_epoch: self.executor_epoch,
+            })?;
+        thread.validate_running_execution_lease(self)?;
+        let mut execution = thread.execution.lock();
+        let Some(quantum) = execution.control_quantum.take() else {
+            return Ok(None);
+        };
+        drop(execution);
+        thread.revision.publish();
+        if continuation.ready_event().is_ok() {
+            return Ok(None);
+        }
+        Ok(quantum.blocked_reason)
+    }
+
     pub(crate) fn take_blocked_continuation(
         &mut self,
     ) -> Option<crate::kernel::continuation::BlockedContinuation> {
@@ -2594,6 +2649,13 @@ impl Thread {
                             .as_ref()
                             .is_none_or(|continuation| continuation.accepts_scheduler_wake_now());
                     if generic_wake_ready || control_pending {
+                        if control_pending
+                            && execution.blocked_continuation.is_some()
+                            && let Some(quantum) = execution.control_quantum.as_mut()
+                            && quantum.blocked_reason.is_none()
+                        {
+                            quantum.blocked_reason = Some(reason);
+                        }
                         if let Some(continuation) = execution.blocked_continuation.as_ref() {
                             if generic_wake_ready {
                                 continuation.publish_ready_event(
@@ -2665,6 +2727,12 @@ impl Thread {
                             },
                         );
                     if generic_wake_ready || control_pending {
+                        if control_pending
+                            && let Some(quantum) = execution.control_quantum.as_mut()
+                            && quantum.blocked_reason.is_none()
+                        {
+                            quantum.blocked_reason = Some(reason);
+                        }
                         if generic_wake_ready {
                             continuation.publish_ready_event(
                                 crate::kernel::continuation::ContinuationEvent::Ready,
