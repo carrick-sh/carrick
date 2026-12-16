@@ -199,9 +199,12 @@ core::arch::global_asm!(
     "jnz 3f",
     "mov rdi, rsp",
     "call carrick_x86_restore_extended_state",
+    // Switch back onto the TSS RSP0 fault stack BEFORE clearing fault_active
+    // (gs:[136]) so no instruction window exists where fault_active == 0 while
+    // rsp is still on the private stack and r12 points at fault_stack (#2991).
+    "mov rsp, r12",
     "xor eax, eax",
     "mov qword ptr gs:[136], rax",
-    "mov rsp, r12",
     "swapgs",
     "pop r15",
     "pop r14",

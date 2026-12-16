@@ -977,10 +977,23 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> CarrierSeat for ProductionCpuLease<M
         ProductionCpuLease::physical_slot(self)
     }
 
-    /// The x86 lease also runs forked children, thread-group members and the
-    /// maintenance root, whose images are not the leader's to save.
-    fn can_save_loaded_leader(&self, task: TaskIdentity) -> Result<bool, TrapError> {
-        ProductionCpuLease::can_save_loaded_leader(self, task)
+    /// The x86 lease classifies both leader identity (#2962) and the stopped
+    /// CPL0 stack identity (#2991: TSS RSP0 fault stack, IST stack, swapgs
+    /// prologue/epilogue) so transient non-saveable windows defer and enrol a
+    /// reschedule kick instead of migrating off a per-CPU fault stack.
+    fn leader_save_point(
+        &self,
+        task: TaskIdentity,
+    ) -> Result<carrick_hal::carrier::stop::LeaderSavePoint, TrapError> {
+        ProductionCpuLease::leader_save_point(self, task)
+    }
+
+    fn enrol_deferred_reschedule_kick(
+        &mut self,
+        task: TaskIdentity,
+        reason: carrick_hal::carrier::stop::TransientSaveReason,
+    ) -> Result<(), TrapError> {
+        ProductionCpuLease::enrol_deferred_reschedule_kick(self, task, reason)
     }
 
     fn prepare_entry(&mut self) -> Result<(), TrapError> {

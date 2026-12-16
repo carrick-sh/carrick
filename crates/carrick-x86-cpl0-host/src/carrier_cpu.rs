@@ -843,6 +843,21 @@ impl<I: CarrierCpuIo> CarrierCpu<I> {
         service(&mut self.io)
     }
 
+    /// Read-only inspection of the stopped production CPU for its exact loaded
+    /// task generation (#2991 save-point classification).
+    pub(crate) fn with_stopped_io_ref<R>(
+        &self,
+        task: TaskIdentity,
+        inspect: impl FnOnce(&I) -> Result<R, TrapError>,
+    ) -> Result<R, TrapError> {
+        if !matches!(self.custody, Custody::Loaded { binding, .. } if binding.task() == task) {
+            return Err(boundary_error(
+                "physical inspection requires its loaded task generation",
+            ));
+        }
+        inspect(&self.io)
+    }
+
     pub(crate) fn registered_task_binding(
         &self,
         root_gpa: RootGpa,

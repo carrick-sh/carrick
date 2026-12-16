@@ -10,11 +10,13 @@ use carrick_el1::isa::x86::{
     interrupt, interrupts,
 };
 
-// SAFETY: user-origin gates retain their frame on the private TSS stack,
-// then move Rust and XSAVE to the CPU syscall stack. Kernel-origin gates
-// retain the interrupted kernel stack. The push order is InterruptFrame's
-// asserted layout, and the 896-byte scratch leaves space for the 832-byte
-// extended-state area plus its 64-byte alignment preamble.
+// SAFETY: user-origin gates enter on the per-CPU TSS RSP0 fault stack, copy
+// the 160-byte InterruptFrame onto the CPU's private kernel stack (under
+// `gs:[136] = 1` so no kick can classify the mid-copy window as saveable), and
+// run Rust, XSAVE, and the final `iretq` entirely on the private kernel stack
+// (#2991). Kernel-origin gates retain the interrupted kernel stack.
+const _: () = assert!(core::mem::size_of::<InterruptFrame>() == 160);
+
 #[cfg(target_os = "none")]
 core::arch::global_asm!(
     ".section .irq_header, \"a\"",
@@ -53,13 +55,27 @@ core::arch::global_asm!(
     "swapgs",
     "2:",
     "mov r12, rsp",
+    "mov r13d, edi",
     "test byte ptr [r12 + 128], 3",
     "jz 4f",
+    // Copy the 160-byte user-origin InterruptFrame off the per-CPU TSS RSP0
+    // fault stack onto the private kernel stack so a later reschedule inside
+    // the IRQ handler can migrate the task across CPUs without pinning r12 to
+    // the origin CPU's fault_stack (#2991). Guard the 8-instruction transfer
+    // with gs:[136] = 1 so no mid-copy stop looks saveable.
+    "mov qword ptr gs:[136], 1",
     "mov rsp, gs:[0]",
+    "sub rsp, 160",
+    "cld",
+    "mov rsi, r12",
+    "mov rdi, rsp",
+    "mov ecx, 20",
+    "rep movsq",
+    "mov r12, rsp",
+    "mov qword ptr gs:[136], 0",
     "4:",
     "sub rsp, 896",
     "and rsp, -64",
-    "mov r13d, edi",
     "cld", "xor eax, eax", "mov rdi, rsp", "mov ecx, 104", "rep stosq",
     "mov rdi, rsp",
     "call carrick_x86_save_extended_state",

@@ -417,4 +417,127 @@ mod tests {
             "a load that discharged still holds no stop"
         );
     }
+
+    #[test]
+    fn decide_loaded_reschedule_covers_saveable_transient_off_leader_and_shutdown() {
+        // Shutdown always preempts, regardless of save point or need_resched.
+        for sp in [
+            LeaderSavePoint::Saveable,
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::FaultStack),
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::IstStack),
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::SyscallPrologue),
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::SuspendedRingOperation),
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::OffLeaderContext),
+        ] {
+            assert_eq!(
+                decide_loaded_reschedule(true, false, sp),
+                RescheduleDecision::PreemptNow
+            );
+            assert_eq!(
+                decide_loaded_reschedule(true, true, sp),
+                RescheduleDecision::PreemptNow
+            );
+            assert_eq!(
+                decide_loaded_reschedule(false, false, sp),
+                RescheduleDecision::Continue
+            );
+        }
+        assert_eq!(
+            decide_loaded_reschedule(false, true, LeaderSavePoint::Saveable),
+            RescheduleDecision::PreemptNow
+        );
+        for transient in [
+            TransientSaveReason::FaultStack,
+            TransientSaveReason::IstStack,
+            TransientSaveReason::SyscallPrologue,
+            TransientSaveReason::SuspendedRingOperation,
+        ] {
+            assert_eq!(
+                decide_loaded_reschedule(
+                    false,
+                    true,
+                    LeaderSavePoint::DeferredTransient(transient)
+                ),
+                RescheduleDecision::DeferAndEnrol(transient)
+            );
+        }
+        assert_eq!(
+            decide_loaded_reschedule(
+                false,
+                true,
+                LeaderSavePoint::DeferredTransient(TransientSaveReason::OffLeaderContext)
+            ),
+            RescheduleDecision::Continue
+        );
+    }
+}
+
+/// Why a loaded carrier seat cannot save the lease leader's image at this
+/// exact stop (#2991).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransientSaveReason {
+    /// Stopped on the per-CPU TSS `RSP0` fault stack or with an outer user
+    /// fault frame still live (`fault_active != 0`).
+    FaultStack,
+    /// Stopped on a per-CPU IST emergency stack.
+    IstStack,
+    /// Stopped in Ring 0 with user `GS_BASE` still live (syscall/IRQ entry
+    /// or exit prologue/epilogue outside kernel `swapgs`).
+    SyscallPrologue,
+    /// Stopped mid-operation inside the ring kernel (e.g. an EL1 COW fault).
+    SuspendedRingOperation,
+    /// The carrier is not currently running the lease leader's own context
+    /// (another thread-group member, forked child, idle frame, or maintenance root).
+    OffLeaderContext,
+}
+
+/// Whether the loaded lease leader can be saved and migrated from this exact
+/// stop (#2991).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LeaderSavePoint {
+    /// Reloadable user-mode or private-kernel-stack save point.
+    Saveable,
+    /// Non-saveable stop; a reschedule must defer to the next save point.
+    DeferredTransient(TransientSaveReason),
+}
+
+impl LeaderSavePoint {
+    pub const fn is_saveable(self) -> bool {
+        matches!(self, Self::Saveable)
+    }
+}
+
+/// Neutral reschedule verdict at a loaded carrier boundary (#2991).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RescheduleDecision {
+    /// Save the loaded lease now and yield the carrier seat.
+    PreemptNow,
+    /// Keep the loaded lease for this entry, enrol a deferred reschedule kick
+    /// so the guest surfaces immediately on leaving the transient window, and
+    /// re-evaluate at the next stop.
+    DeferAndEnrol(TransientSaveReason),
+    /// Enter the guest normally (no reschedule owed, or off-leader context).
+    Continue,
+}
+
+/// One ISA-neutral reschedule state transition for every loaded carrier lane
+/// (#2991).
+pub const fn decide_loaded_reschedule(
+    shutdown_requested: bool,
+    need_resched: bool,
+    save_point: LeaderSavePoint,
+) -> RescheduleDecision {
+    if shutdown_requested {
+        return RescheduleDecision::PreemptNow;
+    }
+    if !need_resched {
+        return RescheduleDecision::Continue;
+    }
+    match save_point {
+        LeaderSavePoint::Saveable => RescheduleDecision::PreemptNow,
+        LeaderSavePoint::DeferredTransient(TransientSaveReason::OffLeaderContext) => {
+            RescheduleDecision::Continue
+        }
+        LeaderSavePoint::DeferredTransient(reason) => RescheduleDecision::DeferAndEnrol(reason),
+    }
 }
