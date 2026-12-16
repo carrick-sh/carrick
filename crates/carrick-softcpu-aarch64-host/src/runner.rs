@@ -41,7 +41,7 @@ use carrick_kernel::dispatch::{
 };
 use carrick_kernel::el1_delegation::{
     clear_el1_region_host_ptr, publish_current_task, recall_all_delegated, revalidate_current_task,
-    settle_pending_host_work_for,
+    settle_el1_boundary_for,
 };
 use carrick_kernel::el1_zone::{
     GuestSchedulerScope, SlotKickerRegistration, register_handback_publisher, register_slot_kicker,
@@ -576,9 +576,11 @@ impl SoftZone {
             .map_err(|e| format!("return the soft vCPU to the idle entry: {e}"))
     }
 
-    /// Settle the host work EL1 left its idle loop for on the zone's slot.
+    /// Settle the EL1 boundary and host work EL1 left its idle loop for on the
+    /// zone's slot, consuming any stale `ServedBoundary` from an earlier
+    /// ring-served syscall (mirroring HVF `zone.rs`).
     pub fn settle_idle_host_work(&self, dispatcher: &SyscallDispatcher) {
-        settle_pending_host_work_for(SOFT_ZONE_SLOT.index(), dispatcher);
+        let _ = settle_el1_boundary_for(SOFT_ZONE_SLOT.index(), dispatcher);
     }
 
     /// Wait in EL1's idle loop on the zone's slot while the executor holds
@@ -3623,5 +3625,53 @@ mod tests {
             }
             carrier.retire().expect("retire carrier");
         }
+    }
+
+    /// #4164: `SoftZone::settle_idle_host_work` runs on parked/requeued/idle
+    /// exits where no forwarded syscall is pending. If EL1 left
+    /// `served_with_work` armed from an earlier ring-served syscall that exited
+    /// with pending host work, settling idle host work must consume that
+    /// `ServedBoundary` through `settle_el1_boundary_for` so the next forwarded
+    /// syscall (`getrandom(b.ptr, 256, 0)`) does not falsely take `Completed`
+    /// and return `raw.args[0]` (`b.ptr`) as its byte count.
+    #[test]
+    fn soft_zone_settle_idle_host_work_clears_stale_served_boundary() {
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-idle-served-boundary");
+        carrier.start_zone().expect("start the root's zone");
+        let region = carrick_el1_abi::get_el1_region_host_ptr();
+        assert_ne!(region, 0, "booted soft carrier must publish the EL1 region");
+        // SAFETY: `boot_fork_stock_witness` + `start_zone` keep the EL1 region
+        // mapped for the lifetime of `carrier`, and slot 0 lies within the
+        // `CurrentTask` table.
+        let current_task = unsafe {
+            &*((region
+                + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                + SOFT_ZONE_SLOT.index() * core::mem::size_of::<carrick_el1_abi::CurrentTask>())
+                as *const carrick_el1_abi::CurrentTask)
+        };
+        current_task.linux.record_completed_with_work();
+        current_task.linux.mark_pending_host_work();
+
+        {
+            let zone = carrier.zone.as_ref().expect("the root's zone");
+            let dispatcher = carrier
+                .dispatcher
+                .as_ref()
+                .expect("the root's dispatcher")
+                .lock()
+                .expect("lock soft dispatcher");
+            zone.settle_idle_host_work(&dispatcher);
+        }
+
+        assert_eq!(
+            carrick_el1_abi::take_served_boundary(SOFT_ZONE_SLOT.index()),
+            None,
+            "SoftZone::settle_idle_host_work must consume any stale ServedBoundary"
+        );
+        assert!(
+            !current_task.linux.has_pending_host_work(),
+            "SoftZone::settle_idle_host_work must clear pending host work"
+        );
+        carrier.retire().expect("retire carrier");
     }
 }

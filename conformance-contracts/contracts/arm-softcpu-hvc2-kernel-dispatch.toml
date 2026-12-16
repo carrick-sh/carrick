@@ -126,6 +126,7 @@ vm_free = [
   "carrick-softcpu-aarch64::dispatch::tests::gic_timer_interrupt_preempts_el0_only_when_unmasked",
   "carrick-softcpu-aarch64::handler::virtual_timer_raises_its_ppi_through_the_gic_cpu_interface",
   "carrick-softcpu-aarch64::handler::live_counter_source_is_read_at_every_count_observation",
+  "carrick-softcpu-aarch64-host::runner::tests::soft_zone_settle_idle_host_work_clears_stale_served_boundary (#4164: SoftZone::settle_idle_host_work consumes any stale ServedBoundary through settle_el1_boundary_for)",
 ]
 
 [bindings.unresolved]
