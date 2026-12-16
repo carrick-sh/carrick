@@ -1741,81 +1741,105 @@ fn adopt_born_record(
     custody: carrick_el1_abi::FirstEntryActivation,
 ) -> Result<bool, NextError> {
     let record = custody.record();
-    let Some(live) = zone.live(record) else {
-        return Ok(false);
-    };
-    if live.identity().generation != 0 {
-        return Ok(false);
-    }
-    // One owner per birth (#1100): `needs_host_first_entry` never hands a
-    // native-owned birth to a host executor, so reaching here with one is a
-    // broken invariant. Releasing it would leave it on no queue forever.
-    if live.has_native_execution_owner() {
-        return Err(NextError::Fatal(format!(
-            "native-owned birth reached host first-entry adoption: record={record:?}"
-        )));
-    }
-    let Some(key) = carrick_kernel::el1_zone::thread_key_of(record) else {
-        return Err(NextError::Fatal(format!(
-            "host-owned birth has no host thread key: record={record:?}"
-        )));
-    };
-    // The stopped executor owns this record's first-entry activation. A
-    // birth EL1 ran in the ring and parked in a wait starts with that call
-    // ended, never from its saved arguments (#4099).
-    let frame = carrier::aarch64::FirstEntryContext::of_activation(zone, &custody)
-        .map_err(NextError::Fatal)?;
     let mut custody = Some(custody);
-    let mut retire = || {
-        let custody = custody
-            .take()
-            .ok_or("first-entry retirement invoked twice")?;
-        #[cfg(any(test, feature = "test-support"))]
+    // Single custody funnel (#4157): every early return or error path that did
+    // not retire `custody` via `free_first_entry_activation` releases it back
+    // to `Claim::FirstEntryHost` below so the record is never stranded in
+    // `Claim::Activating`.
+    let outcome = (|| -> Result<bool, NextError> {
+        let Some(live) = zone.live(record) else {
+            if let Some(remaining) = custody.take() {
+                let _ = zone.release_first_entry_activation(remaining);
+            }
+            return Ok(false);
+        };
+        if live.identity().generation != 0 {
+            return Ok(false);
+        }
+        // One owner per birth (#1100): `needs_host_first_entry` never hands a
+        // native-owned birth to a host executor, so reaching here with one is a
+        // broken invariant. Failing closed still releases `Claim::Activating`
+        // through the funnel below.
+        if live.has_native_execution_owner() {
+            return Err(NextError::Fatal(format!(
+                "native-owned birth reached host first-entry adoption: record={record:?}"
+            )));
+        }
+        let Some(key) = carrick_kernel::el1_zone::thread_key_of(record) else {
+            return Err(NextError::Fatal(format!(
+                "host-owned birth has no host thread key: record={record:?}"
+            )));
+        };
+        // The stopped executor owns this record's first-entry activation. A
+        // birth EL1 ran in the ring and parked in a wait or owner continuation
+        // starts with its call and resume disposition lowered through the one
+        // shared ARM host-resume rule (#4099/#4157).
+        let frame = {
+            let active = custody
+                .as_ref()
+                .ok_or_else(|| NextError::Fatal("first-entry activation lost custody".into()))?;
+            carrier::aarch64::FirstEntryContext::of_activation(zone, active)
+                .map_err(NextError::Fatal)?
+        };
+        let mut retire = || {
+            let custody = custody
+                .take()
+                .ok_or("first-entry retirement invoked twice")?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                use carrick_kernel::el1_zone::first_entry_test_control::{Event, emit};
+                emit(Event::Adopted(record));
+                emit(Event::BeforeRetire(record));
+            }
+            if !zone.free_first_entry_activation(custody) {
+                return Err("first-entry activation lost exclusive record custody".into());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            carrick_kernel::el1_zone::first_entry_test_control::emit(
+                carrick_kernel::el1_zone::first_entry_test_control::Event::Retired(record),
+            );
+            #[cfg(any(test, feature = "test-support"))]
+            carrick_kernel::el1_zone::first_entry_test_control::emit(
+                carrick_kernel::el1_zone::first_entry_test_control::Event::ThreadRetired(key),
+            );
+            Ok(())
+        };
+        let adoption = scheduler
+            .kernel()
+            .adopt_born_thread_at_first_entry(key, frame.native(), &mut retire)
+            .map_err(NextError::Fatal)?;
+        if adoption == carrick_kernel::kernel::FirstEntryAdoption::Adopted {
+            if custody.is_some() {
+                return Err(NextError::Fatal(
+                    "first-entry adoption omitted retirement".into(),
+                ));
+            }
+            return Ok(true);
+        }
+        // No adoption consumed the record; the terminal owner may have cancelled it.
+        if adoption == carrick_kernel::kernel::FirstEntryAdoption::NoHostThread
+            && !live.is_cancelled()
         {
-            use carrick_kernel::el1_zone::first_entry_test_control::{Event, emit};
-            emit(Event::Adopted(record));
-            emit(Event::BeforeRetire(record));
+            return Err(NextError::Fatal(format!(
+                "host-owned birth has no host thread: record={record:?} key={key:?}"
+            )));
         }
-        if !zone.free_first_entry_activation(custody) {
-            return Err("first-entry activation lost exclusive record custody".into());
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        carrick_kernel::el1_zone::first_entry_test_control::emit(
-            carrick_kernel::el1_zone::first_entry_test_control::Event::Retired(record),
-        );
-        #[cfg(any(test, feature = "test-support"))]
-        carrick_kernel::el1_zone::first_entry_test_control::emit(
-            carrick_kernel::el1_zone::first_entry_test_control::Event::ThreadRetired(key),
-        );
-        Ok(())
-    };
-    let adoption = scheduler
-        .kernel()
-        .adopt_born_thread_at_first_entry(key, frame.native(), &mut retire)
-        .map_err(NextError::Fatal)?;
-    if adoption == carrick_kernel::kernel::FirstEntryAdoption::Adopted {
-        if custody.is_some() {
+        if custody.is_none() {
             return Err(NextError::Fatal(
-                "first-entry adoption omitted retirement".into(),
+                "unadopted first entry lost custody".into(),
             ));
         }
-        return Ok(true);
+        Ok(false)
+    })();
+    if let Some(remaining) = custody {
+        let released = zone.release_first_entry_activation(remaining);
+        if outcome.is_ok() && !released {
+            return Err(NextError::Fatal(
+                "first-entry activation could not release custody".into(),
+            ));
+        }
     }
-    // No adoption consumed the record; the terminal owner may have cancelled it.
-    if adoption == carrick_kernel::kernel::FirstEntryAdoption::NoHostThread && !live.is_cancelled()
-    {
-        return Err(NextError::Fatal(format!(
-            "host-owned birth has no host thread: record={record:?} key={key:?}"
-        )));
-    }
-    let custody =
-        custody.ok_or_else(|| NextError::Fatal("unadopted first entry lost custody".into()))?;
-    if !zone.release_first_entry_activation(custody) {
-        return Err(NextError::Fatal(
-            "first-entry activation could not release custody".into(),
-        ));
-    }
-    Ok(false)
+    outcome
 }
 
 /// The next thread this executor runs (EL1 plan 1d), or `None` to go round

@@ -125,24 +125,64 @@ fn saved_position(
     })
 }
 
-/// A born thread's first host entry context (#4099): the saved context of
-/// its handed-back record with the ending of the call it parked in written
-/// ([`SyscallEnding`]). A birth EL1 ran in the ring may have parked in a
-/// wait (a timed futex) and been handed to the host by its wake: its saved
-/// `x0` is then still the call's first argument. The only way to the
-/// context is [`Self::of_activation`], under the record's exclusive
-/// first-entry activation custody, so a first entry never starts from a
-/// record context whose call has not ended, and nothing reads a context
-/// another executor or EL1 may be writing.
+/// Resolve the EL0 registers a host executor loads when resuming a handed-back
+/// zone record (#4099/#4157): the one shared ARM rule called by both
+/// steady-state zone residency materialization (`residency::materialize_zone_at`,
+/// used by HVF and Soft A64) and a born thread's first host entry
+/// ([`FirstEntryContext::of_activation`]).
+///
+/// Validates before mutating:
+/// 1. Decide how the parked call ended (`SyscallEnding::of_parked`), refusing a
+///    corrupt `saved_syscall_pc` word.
+/// 2. Lower `ResumeDisposition` via `ctx.host_resume(disposition)` — rewinding
+///    `AfterSyscall` to `SVC` on `OwnerContinuation(OwnerEntry::Syscall)`,
+///    preserving `AtSyscall` without double-rewinding, and refusing
+///    `OwnerContinuation(OwnerEntry::Exception)`, zero/underflowing or
+///    misaligned PCs, and non-EL0 `pstate`.
+/// 3. Apply the syscall ending to `x[0]` (`AsSaved` leaves `x[0]` untouched).
+pub(in crate::vcpu_loop::executor) fn materialize_parked_host_ctx(
+    parked: &carrick_el1_abi::ZoneRecord,
+    ctx: &carrick_el1_abi::Aarch64ParkedContext,
+    record: carrick_el1_abi::RecordRef,
+) -> Result<carrick_el1_abi::ThreadCtx, String> {
+    let ending = SyscallEnding::of_parked(parked, ctx, record)?;
+    let disposition = parked.resume_disposition();
+    let mut native = ctx.host_resume(disposition).ok_or_else(|| {
+        format!(
+            "owned zone continuation cannot resume on host: \
+             record={record:?} disposition={disposition:?} \
+             pc={:#x} pstate={:#x}",
+            ctx.native.pc, ctx.native.pstate,
+        )
+    })?;
+    ending.apply(&mut native.x[0]);
+    Ok(native)
+}
+
+/// A born thread's first host entry context (#4099/#4157): the saved context of
+/// its handed-back record materialized through [`materialize_parked_host_ctx`]
+/// (both [`SyscallEnding`] and `host_resume(parked.resume_disposition())`). A
+/// birth EL1 ran in the ring may have parked in a wait (a timed futex) or an
+/// owner continuation and been handed to the host by its wake: its saved `x0`
+/// is then still the call's first argument, and an `OwnerContinuation(Syscall)`
+/// saved after its `SVC` must rewind to its `SVC`. The only way to the context
+/// is [`Self::of_activation`], under the record's exclusive first-entry
+/// activation custody, so a first entry never starts from a record context
+/// whose call or resume disposition was not lowered, and nothing reads a
+/// context another executor or EL1 may be writing.
 pub(crate) struct FirstEntryContext(carrick_el1_abi::ThreadCtx);
 
 impl FirstEntryContext {
-    /// The context the thread of `custody`'s record starts from. The
-    /// record's handback says how the thread stopped: `Resumed` (a fresh
-    /// birth, or one EL1 preempted at any instruction) starts as saved; a
-    /// finished wait (`Woken`, `Timeout`, `Signal`, `Control`, `GroupStop`)
-    /// starts with its call ended, unless it is saved at its `SVC`, under an
-    /// owner continuation, or with an object operation in custody. A host
+    /// The context the thread of `custody`'s record starts from, resolved
+    /// through [`materialize_parked_host_ctx`]. The record's handback says how
+    /// the thread stopped: `Resumed` (a fresh birth, or one EL1 preempted at
+    /// any instruction) starts as saved; a finished wait (`Woken`, `Timeout`,
+    /// `Signal`, `Control`, `GroupStop`) starts with its call ended, unless it
+    /// is saved at its `SVC`, under an owner continuation, or with an object
+    /// operation in custody. An `OwnerContinuation(Syscall)` saved after its
+    /// `SVC` rewinds `pc` to the `SVC` without overwriting `x0`, while an
+    /// `AtSyscall` save is never double-rewound and an `OwnerEntry::Exception`,
+    /// corrupt position, invalid PC, or non-EL0 `pstate` is refused. A host
     /// request never replaces a settled handback
     /// (`ZoneRecord::apply_first_entry_request`), so the handback is the
     /// thread's own state. A custody whose record is not activating this
@@ -169,8 +209,7 @@ impl FirstEntryContext {
         // activation (its claim is `Activating` for this incarnation, checked
         // above), so no other executor and not EL1 touches its saved context.
         let ctx = unsafe { *parked.ctx_mut() };
-        let mut native = ctx.native;
-        SyscallEnding::of_parked(parked, &ctx, record)?.apply(&mut native.x[0]);
+        let native = materialize_parked_host_ctx(parked, &ctx, record)?;
         Ok(Self(native))
     }
 

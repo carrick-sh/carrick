@@ -12224,16 +12224,110 @@ fn serial_host_first_entry_service_head_rewinds_owner_continuation_into_carrier_
     assert_eq!(cpu.gprs[8], 98);
 }
 
-/// #4157: negative witness — `OwnerContinuation(OwnerEntry::Exception)` is
-/// refused at first host entry on BOTH `PendingAdoption` and `ServiceHead`
-/// arms, leaves the thread unadopted and its saved context byte-identical, and
-/// releases `FirstEntryActivation` custody back to `Claim::FirstEntryHost`
-/// rather than stranding `Claim::Activating`.
+/// #4157: negative witness — `FirstEntryContext::of_activation` refuses
+/// `OwnerContinuation(OwnerEntry::Exception)` directly via `host_resume`,
+/// `adopt_born_record` refuses a native-owned birth (`OwnerEntry::Exception`)
+/// while releasing `Claim::Activating` back to `Claim::FirstEntryHost`, and
+/// `probe_zone_runnable` on BOTH `PendingAdoption` and `ServiceHead` arms
+/// refuses an invalid `OwnerContinuation(Syscall)` frame (non-EL0 `pstate`),
+/// leaves the thread unadopted and saved context byte-identical, and releases
+/// `FirstEntryActivation` custody back to `Claim::FirstEntryHost`.
 #[test]
 fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_custody() {
+    // Part A: `FirstEntryContext::of_activation` itself refuses `OwnerEntry::Exception`
+    // via `materialize_parked_host_ctx` -> `host_resume`, leaving the record untouched.
+    // `adopt_born_record` also refuses it via `has_native_execution_owner()` and
+    // releases `Claim::Activating` back to `Claim::FirstEntryHost`.
+    {
+        let (kernel, root) = bootstrap(19_962);
+        root.thread().set_affinity(CpuAffinity::all(1));
+        let sibling = abi_born_sibling_adopting(&kernel, &root, None);
+        let key = sibling.thread().key();
+        let scheduler = Arc::new(single_cpu_scheduler(kernel));
+        let region =
+            carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
+        // SAFETY: TestEl1Region owns aligned, zeroed ABI storage for this test.
+        let zone: &'static carrick_el1_abi::ZoneTables = unsafe {
+            &*region
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                .cast::<carrick_el1_abi::ZoneTables>()
+        };
+        let id = zone
+            .alloc_host_runnable(carrick_el1_abi::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(key.tid.raw()).raw(),
+                serial: key.serial.raw(),
+                mm: sibling.shared().mm().id().raw(),
+                file_table: sibling.resources().files().id().raw(),
+                generation: 0,
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 1,
+                lifecycle_page: 1,
+                control_slot: 1,
+            })
+            .unwrap();
+        let record = zone.record_ref(id);
+        let custody = zone
+            .claim_current_first_entry_activation(record)
+            .expect("host-runnable birth mints Claim::Activating");
+        // SAFETY: exclusive activation custody is held by this single-threaded test.
+        let saved_before = unsafe {
+            let rec = zone.record(id);
+            rec.publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Exception);
+            let ctx = rec.ctx_mut();
+            ctx.replace_saved_pc(
+                FIRST_ENTRY_PARKED_PC,
+                carrick_sched_core::SavedSyscallPc::AfterSyscall,
+            );
+            ctx.native.x[8] = 98;
+            ctx.native.x[0] = FIRST_ENTRY_GATE;
+            *ctx
+        };
+        let direct_err = super::carrier::aarch64::FirstEntryContext::of_activation(zone, &custody)
+            .err()
+            .expect("FirstEntryContext::of_activation must refuse OwnerEntry::Exception");
+        assert!(
+            direct_err.contains("owned zone continuation cannot resume on host"),
+            "unexpected FirstEntryContext error: {direct_err}"
+        );
+        // SAFETY: exclusive activation custody is still held by this test.
+        let saved_after_direct = unsafe { *zone.record(id).ctx_mut() };
+        assert_eq!(
+            saved_after_direct, saved_before,
+            "refused FirstEntryContext must leave saved context byte-identical"
+        );
+        // Now hand the same activation custody into `adopt_born_record`: it must
+        // refuse the native-owned birth AND release Claim::Activating -> FirstEntryHost.
+        let adopt_err = crate::host_globals_tests::with_test_zone(zone, || {
+            super::adopt_born_record(&scheduler, zone, custody)
+        });
+        assert!(
+            matches!(
+                adopt_err,
+                Err(super::NextError::Fatal(ref why)) if why.contains("native-owned birth")
+            ),
+            "adopt_born_record must refuse OwnerEntry::Exception birth as native-owned"
+        );
+        assert!(
+            sibling.thread().execution_state().generation().is_none(),
+            "refused thread must remain unadopted"
+        );
+        assert_eq!(
+            zone.record(record.id).claim(),
+            carrick_el1_abi::Claim::FirstEntryHost {
+                incarnation: record.incarnation,
+            },
+            "adopt_born_record refusal of native-owned birth must release Claim::Activating"
+        );
+    }
+
+    // Part B: through production `probe_zone_runnable` on BOTH `PendingAdoption` and
+    // `ServiceHead` arms, an `OwnerContinuation(Syscall)` record whose frame fails
+    // `host_resume` (non-EL0 pstate) is refused, unadopted, byte-identical, and
+    // released back to `Claim::FirstEntryHost`.
     for (arm, pid) in [
-        (FirstEntryArm::PendingAdoption, 19_962),
-        (FirstEntryArm::ServiceHead, 19_963),
+        (FirstEntryArm::PendingAdoption, 19_963),
+        (FirstEntryArm::ServiceHead, 19_975),
     ] {
         let (kernel, root) = bootstrap(pid);
         root.thread().set_affinity(CpuAffinity::all(1));
@@ -12281,13 +12375,14 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
                 let before = unsafe {
                     let rec = zone.record(id);
                     rec.publish_owner_continuation(
-                        carrick_sched_core::object_wait::OwnerEntry::Exception,
+                        carrick_sched_core::object_wait::OwnerEntry::Syscall,
                     );
                     let ctx = rec.ctx_mut();
                     ctx.replace_saved_pc(
                         FIRST_ENTRY_PARKED_PC,
                         carrick_sched_core::SavedSyscallPc::AfterSyscall,
                     );
+                    ctx.native.pstate = 0x3c5;
                     ctx.native.x[8] = 98;
                     ctx.native.x[0] = FIRST_ENTRY_GATE;
                     *ctx
@@ -12339,13 +12434,14 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
                 let before = unsafe {
                     let rec = zone.record(id);
                     rec.publish_owner_continuation(
-                        carrick_sched_core::object_wait::OwnerEntry::Exception,
+                        carrick_sched_core::object_wait::OwnerEntry::Syscall,
                     );
                     let ctx = rec.ctx_mut();
                     ctx.replace_saved_pc(
                         FIRST_ENTRY_PARKED_PC,
                         carrick_sched_core::SavedSyscallPc::AfterSyscall,
                     );
+                    ctx.native.pstate = 0x3c5;
                     ctx.native.x[8] = 98;
                     ctx.native.x[0] = FIRST_ENTRY_GATE;
                     *ctx
@@ -12361,17 +12457,28 @@ fn serial_host_first_entry_refuses_exception_owner_continuation_and_releases_cus
             super::probe_zone_runnable(&scheduler, zone, slot, &registration)
         });
         scheduler.unregister_executor(&registration).unwrap();
+        let outcome_desc = match &outcome {
+            Ok(super::ZoneProbe::Empty) => "Ok(Empty)".to_string(),
+            Ok(super::ZoneProbe::Consumed(Some(_))) => "Ok(Consumed(Some))".to_string(),
+            Ok(super::ZoneProbe::Consumed(None)) => "Ok(Consumed(None))".to_string(),
+            Err(super::NextError::Fatal(why)) => format!("Err(Fatal({why:?}))"),
+            Err(super::NextError::Queue(err)) => format!("Err(Queue({err:?}))"),
+            Err(super::NextError::CarrierClosing) => "Err(CarrierClosing)".to_string(),
+        };
         assert!(
             matches!(
                 outcome,
                 Err(super::NextError::Fatal(ref why))
                     if why.contains("owned zone continuation cannot resume on host")
             ),
-            "{arm:?}: OwnerEntry::Exception must be refused at first entry"
+            "{arm:?}: invalid OwnerContinuation must be refused at first entry: got {outcome_desc}, \
+             claim={:?}, disposition={:?}",
+            zone.record(record.id).claim(),
+            zone.record(record.id).resume_disposition()
         );
         assert!(
             frames.lock().is_empty(),
-            "{arm:?}: refused exception owner must not adopt"
+            "{arm:?}: refused invalid owner continuation must not adopt"
         );
         assert!(
             sibling.thread().execution_state().generation().is_none(),
@@ -12629,10 +12736,12 @@ fn adopt_born_record_early_returns_release_activation_custody() {
             .unwrap();
         let record = zone.record_ref(id);
         let custody = zone.claim_current_first_entry_activation(record).unwrap();
-        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            super::adopt_born_record(&scheduler, zone, custody)
+        });
         assert!(matches!(
             outcome,
-            Err(super::NextError::Fatal(ref why)) if why.contains("no host thread")
+            Err(super::NextError::Fatal(ref why)) if why.contains("no host thread:")
         ));
         assert_eq!(
             zone.record(id).claim(),
@@ -12669,7 +12778,9 @@ fn adopt_born_record_early_returns_release_activation_custody() {
             .unwrap();
         let record = zone.record_ref(id);
         let custody = zone.claim_current_first_entry_activation(record).unwrap();
-        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            super::adopt_born_record(&scheduler, zone, custody)
+        });
         assert!(matches!(
             outcome,
             Err(super::NextError::Fatal(ref why)) if why.contains("simulated pre-retire")
@@ -12710,7 +12821,9 @@ fn adopt_born_record_early_returns_release_activation_custody() {
             .unwrap();
         let record = zone.record_ref(id);
         let custody = zone.claim_current_first_entry_activation(record).unwrap();
-        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            super::adopt_born_record(&scheduler, zone, custody)
+        });
         assert!(matches!(
             outcome,
             Err(super::NextError::Fatal(ref why)) if why.contains("simulated post-retire")
@@ -12745,7 +12858,9 @@ fn adopt_born_record_early_returns_release_activation_custody() {
             .unwrap();
         let record = zone.record_ref(id);
         let custody = zone.claim_current_first_entry_activation(record).unwrap();
-        let outcome = super::adopt_born_record(&scheduler, zone, custody);
+        let outcome = crate::host_globals_tests::with_test_zone(zone, || {
+            super::adopt_born_record(&scheduler, zone, custody)
+        });
         assert!(matches!(
             outcome,
             Err(super::NextError::Fatal(ref why)) if why.contains("omitted retirement")
@@ -12762,9 +12877,9 @@ fn adopt_born_record_early_returns_release_activation_custody() {
 
 /// #4157: two live worker threads racing `probe_zone_runnable` over two live
 /// born `OwnerContinuation(Syscall)` threads (`AfterSyscall` and `AtSyscall`)
-/// plus one refused `OwnerEntry::Exception` born thread on the same zone adopt
-/// each valid birth exactly once with its exact PC and `x0`, and leave the
-/// refused birth in `Claim::FirstEntryHost`.
+/// plus one refused `OwnerContinuation(Syscall)` born thread with non-EL0
+/// `pstate` on the same zone adopt each valid birth exactly once with its exact
+/// PC and `x0`, and leave the refused birth in `Claim::FirstEntryHost`.
 #[test]
 fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_contention() {
     use std::sync::Barrier;
@@ -12784,7 +12899,7 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
     };
     let sib_after = abi_born_sibling_adopting(&kernel, &root, Some(script));
     let sib_at = abi_born_sibling_published(&kernel, &root);
-    let sib_exc = abi_born_sibling_published(&kernel, &root);
+    let sib_bad = abi_born_sibling_published(&kernel, &root);
     let scheduler = Arc::new(Scheduler::new(kernel));
     let region =
         carrick_test_support::ZeroedBox::leak(carrick_test_support::TestEl1Region::zeroed());
@@ -12797,8 +12912,8 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
     };
     let mm = root.shared().mm().id().raw();
     let alloc_and_park = |sib: &KernelContext,
-                          entry: carrick_sched_core::object_wait::OwnerEntry,
                           pc: u64,
+                          pstate: u64,
                           position: carrick_sched_core::SavedSyscallPc,
                           gate: u64|
      -> carrick_el1_abi::RecordRef {
@@ -12819,9 +12934,10 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
         // SAFETY: unpublished record owned by this test.
         unsafe {
             let rec = zone.record(id);
-            rec.publish_owner_continuation(entry);
+            rec.publish_owner_continuation(carrick_sched_core::object_wait::OwnerEntry::Syscall);
             let ctx = rec.ctx_mut();
             ctx.replace_saved_pc(pc, position);
+            ctx.native.pstate = pstate;
             ctx.native.x[8] = 98;
             ctx.native.x[0] = gate;
         }
@@ -12856,37 +12972,37 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
     let pc_at = 0x0000_bbbb_c0de_5200_u64;
     let gate_after = FIRST_ENTRY_GATE;
     let gate_at = FIRST_ENTRY_GATE + 0x100;
-    let gate_exc = FIRST_ENTRY_GATE + 0x200;
+    let gate_bad = FIRST_ENTRY_GATE + 0x200;
 
     let rec_after = alloc_and_park(
         &sib_after,
-        carrick_sched_core::object_wait::OwnerEntry::Syscall,
         pc_after,
+        0,
         carrick_sched_core::SavedSyscallPc::AfterSyscall,
         gate_after,
     );
     let rec_at = alloc_and_park(
         &sib_at,
-        carrick_sched_core::object_wait::OwnerEntry::Syscall,
         pc_at,
+        0,
         carrick_sched_core::SavedSyscallPc::AtSyscall,
         gate_at,
     );
-    let rec_exc = alloc_and_park(
-        &sib_exc,
-        carrick_sched_core::object_wait::OwnerEntry::Exception,
+    let rec_bad = alloc_and_park(
+        &sib_bad,
         pc_after,
+        0x3c5,
         carrick_sched_core::SavedSyscallPc::AfterSyscall,
-        gate_exc,
+        gate_bad,
     );
 
     let host_globals = carrick_test_support::HostGlobalsLease::acquire();
-    let total_exc_refusals: usize = std::thread::scope(|scope| {
+    let total_bad_refusals: usize = std::thread::scope(|scope| {
         let barrier = Arc::new(Barrier::new(2));
         let mut handles = Vec::new();
         for (slot_idx, order) in [
-            (0usize, [rec_after, rec_at, rec_exc]),
-            (1usize, [rec_at, rec_after, rec_exc]),
+            (0usize, [rec_after, rec_at, rec_bad]),
+            (1usize, [rec_at, rec_after, rec_bad]),
         ] {
             let scheduler = Arc::clone(&scheduler);
             let barrier = Arc::clone(&barrier);
@@ -12899,7 +13015,7 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
                         ))))
                         .unwrap();
                     barrier.wait();
-                    let mut exc_refusals = 0usize;
+                    let mut bad_refusals = 0usize;
                     for rec in order {
                         crate::vcpu_loop::zone::owe_adoption(rec);
                         let res = super::probe_zone_runnable(
@@ -12908,27 +13024,27 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
                             carrick_sched_core::SlotId::new(slot_idx as u8),
                             &reg,
                         );
-                        if rec == rec_exc {
+                        if rec == rec_bad {
                             match res {
                                 Err(super::NextError::Fatal(why))
                                     if why.contains(
                                         "owned zone continuation cannot resume on host",
                                     ) =>
                                 {
-                                    exc_refusals += 1;
+                                    bad_refusals += 1;
                                 }
                                 Ok(_) => {
                                     // Lost the race while the peer briefly held Claim::Activating;
-                                    // must never have adopted `sib_exc`.
+                                    // must never have adopted `sib_bad`.
                                 }
                                 Err(super::NextError::Fatal(why)) => {
-                                    panic!("unexpected fatal error on rec_exc: {why}")
+                                    panic!("unexpected fatal error on rec_bad: {why}")
                                 }
                                 Err(super::NextError::Queue(err)) => {
-                                    panic!("unexpected queue error on rec_exc: {err:?}")
+                                    panic!("unexpected queue error on rec_bad: {err:?}")
                                 }
                                 Err(super::NextError::CarrierClosing) => {
-                                    panic!("unexpected CarrierClosing on rec_exc")
+                                    panic!("unexpected CarrierClosing on rec_bad")
                                 }
                             }
                         } else {
@@ -12947,7 +13063,7 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
                         }
                     }
                     scheduler.unregister_executor(&reg).unwrap();
-                    exc_refusals
+                    bad_refusals
                 })
             }));
         }
@@ -12958,8 +13074,8 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
     });
     drop(host_globals);
     assert!(
-        total_exc_refusals >= 1,
-        "at least one racing worker must observe the exception owner refusal"
+        total_bad_refusals >= 1,
+        "at least one racing worker must observe the invalid owner continuation refusal"
     );
 
     let mut got = adopted.lock().clone();
@@ -12980,15 +13096,15 @@ fn serial_host_first_entry_concurrent_owner_continuation_rewinds_once_under_cont
     assert!(zone.live(rec_after).is_none());
     assert!(zone.live(rec_at).is_none());
     assert!(
-        zone.live(rec_exc).is_some(),
-        "refused exception record must remain live"
+        zone.live(rec_bad).is_some(),
+        "refused invalid record must remain live"
     );
     assert_eq!(
-        zone.record(rec_exc.id).claim(),
+        zone.record(rec_bad.id).claim(),
         carrick_el1_abi::Claim::FirstEntryHost {
-            incarnation: rec_exc.incarnation,
+            incarnation: rec_bad.incarnation,
         },
-        "refused exception record must not remain stranded in Claim::Activating"
+        "refused invalid record must not remain stranded in Claim::Activating"
     );
 }
 
