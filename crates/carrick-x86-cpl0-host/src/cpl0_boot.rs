@@ -1838,8 +1838,17 @@ mod forward_execution_tests {
                     self.custody.metadata(sibling_slot_offset),
                 )
             };
+            // SAFETY: test exercises ring-stocked clone_vm sibling stop on a dedicated test page.
+            let ring_owner = page
+                .begin_ring_stock_admission(unsafe {
+                    carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+                })
+                .unwrap()
+                .unwrap()
+                .commit();
             let entry = page
-                .stock_with_control(
+                .stock_ring_entry(
+                    &ring_owner,
                     0,
                     carrick_el1_abi::EntryIdentity {
                         tid: sibling_tid,
@@ -1848,9 +1857,7 @@ mod forward_execution_tests {
                         birth: carrick_core_abi::BirthSerial::of_task(birth_serial),
                         uid_credit: 0,
                     },
-                    Some(carrick_guest_arch::KernelVa::new(
-                        METADATA_VA + sibling_slot_offset,
-                    )),
+                    carrick_guest_arch::KernelVa::new(METADATA_VA + sibling_slot_offset),
                 )
                 .unwrap();
             sibling_control

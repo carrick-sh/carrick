@@ -322,12 +322,25 @@ impl ThreadLifecycleLease {
     }
 
     /// Record the EL1 guest VA where the active carrier mapped this page.
-    pub fn record_guest_page(&self, address: carrick_guest_mem::GuestVa) {
+    ///
+    /// Restricted to `carrick-kernel` so only [`CarrierLifecycleMappings`](crate::dispatch::carrier_lifecycle::CarrierLifecycleMappings)
+    /// can publish a carrier-mapped guest page VA (#4118).
+    pub(crate) fn record_guest_page(&self, address: carrick_guest_mem::GuestVa) {
         self.guest_page
             .store(address.raw(), std::sync::atomic::Ordering::Release);
     }
 
     /// The EL1 guest VA where the active carrier mapped this page, if mapped.
+    ///
+    /// Safe external code cannot forge a carrier mapping by calling
+    /// `record_guest_page`:
+    /// ```compile_fail,E0624
+    /// use carrick_guest_mem::GuestVa;
+    /// use carrick_kernel::kernel::objects::ThreadLifecycleLease;
+    /// fn forge_mapping(lease: &ThreadLifecycleLease) {
+    ///     lease.record_guest_page(GuestVa::new(0xFFFF_0000_0040_1000));
+    /// }
+    /// ```
     pub fn guest_page(&self) -> Option<carrick_guest_mem::GuestVa> {
         let raw = self.guest_page.load(std::sync::atomic::Ordering::Acquire);
         (raw != 0).then(|| carrick_guest_mem::GuestVa::new(raw))

@@ -749,7 +749,7 @@ fn admit_entry_runtime(
     };
     REGISTRY.register_root(runtime.clone(), source, task, address)?;
     if let Some(claim) = stock_claim {
-        claim.commit();
+        runtime.commit_thread_stock(claim)?;
     }
     Ok((runtime, address))
 }

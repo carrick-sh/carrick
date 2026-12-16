@@ -6001,6 +6001,31 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         Ok(claim)
     }
 
+    /// Commit a previously admitted root [`carrick_el1_abi::RingStockClaim`]
+    /// and install its linear [`carrick_el1_abi::RingStockOwner`] into this
+    /// root's `NativeThreadStock`. Refuses without committing if the claim does
+    /// not match this root's page or the stock was already committed (#4118).
+    pub fn commit_thread_stock(
+        &self,
+        claim: carrick_el1_abi::RingStockClaim<'a>,
+    ) -> Result<(), NativeProcessError> {
+        let mut graph = self.graph.lock();
+        let key = graph.root_key;
+        let resources = graph
+            .owner
+            .task_mut(key)
+            .map_err(|_| NativeProcessError::Stale)?
+            .native_mut()
+            .resources_mut();
+        let Some(stock) = resources.thread_stock.as_mut() else {
+            return Err(NativeProcessError::Invalid);
+        };
+        if !claim.is_for(resources.page) {
+            return Err(NativeProcessError::Invalid);
+        }
+        stock.commit_claim(claim)
+    }
+
     /// Admit carrier-retained control storage for a fresh native root and
     /// immediately commit ring-stock ownership.
     pub fn admit_thread_stock(
@@ -6008,8 +6033,7 @@ impl<'a, M: Clone, C: ProcessContext> NativeProcessRuntime<'a, M, C> {
         lifecycle: NativeLifecycleResources<'a>,
     ) -> Result<(), NativeProcessError> {
         let claim = self.admit_thread_stock_claim(lifecycle)?;
-        claim.commit();
-        Ok(())
+        self.commit_thread_stock(claim)
     }
 
     /// Import only retained, published thread records. The lifecycle census
@@ -12471,26 +12495,38 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             ) {
                 return Err(NativeProcessError::Invalid);
             }
-            let lifecycle_entry = (0..page.entry_count())
+            // SAFETY: this freshly allocated fork-child lifecycle page is
+            // exclusively owned by the child's ring `NativeThreadStock` and is
+            // never exposed to the host ledger; on abort the loan is discarded.
+            let stock_owner = page
+                .begin_ring_stock_admission(unsafe {
+                    carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+                })
+                .map_err(|_| NativeProcessError::Invalid)?
+                .ok_or(NativeProcessError::Busy)?
+                .commit();
+            let (lifecycle_entry, control) = (0..page.entry_count())
                 .find_map(|index| {
-                    page.stock(
-                        index,
-                        EntryIdentity {
-                            tid: child_key.id.raw() as u32,
-                            visible_tid: visible.get(),
-                            thread_serial: thread_serial.get(),
-                            birth: carrick_core_abi::entry::BirthSerial::of_task(child_key.serial),
-                            uid_credit: 0,
-                        },
-                    )
-                    .ok()
+                    let control = page.pool_control(lifecycle.controls, index)?;
+                    let entry = page
+                        .stock_ring_entry(
+                            &stock_owner,
+                            index,
+                            EntryIdentity {
+                                tid: child_key.id.raw() as u32,
+                                visible_tid: visible.get(),
+                                thread_serial: thread_serial.get(),
+                                birth: carrick_core_abi::entry::BirthSerial::of_task(
+                                    child_key.serial,
+                                ),
+                                uid_credit: 0,
+                            },
+                            carrick_guest_arch::KernelVa::new(control as *const _ as u64),
+                        )
+                        .ok()?;
+                    Some((entry, control))
                 })
                 .ok_or(NativeProcessError::Exhausted)?;
-            let control = lifecycle
-                .born_slot(lifecycle_entry)
-                .ok_or(NativeProcessError::Invalid)?;
-            page.bind_control_address(lifecycle_entry, control as *const _ as u64)
-                .map_err(|_| NativeProcessError::Invalid)?;
             let claim = page
                 .claim(lifecycle_entry)
                 .map_err(|_| busy(NativeForkStage::ChildLifecycleClaim))?;
@@ -12555,10 +12591,10 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 })?;
             page.publish(born)
                 .map_err(|_| NativeProcessError::Invalid)?;
-            Ok(control)
+            Ok((control, stock_owner))
         })();
-        let control = match metadata {
-            Ok(control) => control,
+        let (control, stock_owner) = match metadata {
+            Ok(pair) => pair,
             Err(error) => {
                 self.runtime.graph.lock().owner.rollback_birth(&permit);
                 // A contended claim or control reset is "not now" (#3250):
@@ -12651,11 +12687,12 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         }
         // SAFETY: this exact newly allocated record remains Free and unpublished.
         unsafe { *self.source.zone.record(record).ctx_mut() = *child_words };
-        let thread_stock = match thread_stock::NativeThreadStock::new(
+        let thread_stock = match thread_stock::NativeThreadStock::new_owned(
             page,
             lifecycle.controls,
             self.source.zone,
             self.source.zone.record_ref(record),
+            stock_owner,
         ) {
             Ok(stock) => stock,
             Err(error) => {

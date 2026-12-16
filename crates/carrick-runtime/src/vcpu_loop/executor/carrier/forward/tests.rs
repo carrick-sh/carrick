@@ -1190,23 +1190,165 @@ mod deferred_sink {
 /// exact bound member (`getpid` and `umask`).
 #[test]
 fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
+    use carrick_core_abi::carrier_capabilities::{
+        CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
+        PrivateFileVenue, ProcessFork, SignalDelivery, ThreadExecutors, TimerDelivery, VcpuBudget,
+    };
+    use carrick_el1_abi::MetadataResolutionError;
+    use carrick_guest_mem::GuestVa;
+    use carrick_hal::retained_metadata::{
+        RetainedMetadataBacking, RetainedMetadataExtent, RetainedMetadataMapper,
+    };
+    use carrick_kernel::dispatch::carrier_lifecycle::{
+        CarrierLifecycleMappings, LifecyclePublication,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestPin {
+        extent: carrick_el1_abi::MetadataExtent,
+        host: std::ptr::NonNull<u8>,
+    }
+    // SAFETY: backing is retained inside TestExtent for the test's lifetime.
+    unsafe impl carrick_el1_abi::PinnedMetadataExtent for TestPin {
+        fn extent(&self) -> carrick_el1_abi::MetadataExtent {
+            self.extent
+        }
+        fn host_base(&self) -> std::ptr::NonNull<u8> {
+            self.host
+        }
+    }
+    struct TestExtent {
+        base: GuestVa,
+        backing: Arc<dyn RetainedMetadataBacking>,
+    }
+    impl RetainedMetadataExtent for TestExtent {
+        type Pin = TestPin;
+        fn pin(&self) -> Result<TestPin, MetadataResolutionError> {
+            Ok(TestPin {
+                extent: carrick_el1_abi::MetadataExtent::new(
+                    self.base.raw(),
+                    self.backing.mapped_len() as u64,
+                    1,
+                )
+                .ok_or(MetadataResolutionError::InvalidExtent)?,
+                host: std::ptr::NonNull::new(self.backing.host_base().as_mut_ptr())
+                    .ok_or(MetadataResolutionError::InvalidExtent)?,
+            })
+        }
+        fn try_retire(self) -> Result<(), Self> {
+            Ok(())
+        }
+    }
+    struct TestMapper {
+        region: carrick_test_support::ZeroedBox<carrick_test_support::TestEl1Region>,
+        next_index: AtomicUsize,
+    }
+    impl TestMapper {
+        fn new() -> Self {
+            let region = carrick_test_support::TestEl1Region::zeroed();
+            // SAFETY: TestEl1Region owns aligned storage for ZoneTables at EL1_ZONE_OFFSET.
+            let zone = unsafe {
+                &*region
+                    .as_ptr()
+                    .add(carrick_el1_abi::EL1_ZONE_OFFSET as usize)
+                    .cast::<carrick_el1_abi::ZoneTables>()
+            };
+            // SAFETY: single-threaded test bootstrap stamps carrier capabilities once.
+            let caps = unsafe {
+                CarrierCapabilities::from_parts_unchecked(CarrierCapabilitiesInit {
+                    executors: ThreadExecutors::RingScheduled,
+                    cpu_count: CpuCount::new(core::num::NonZeroU8::MIN),
+                    vcpu_budget: VcpuBudget::new(core::num::NonZeroU32::MIN),
+                    counter_frequency: carrick_guest_arch::CounterFrequency::new(
+                        core::num::NonZeroU64::MIN,
+                    ),
+                    process_fork: ProcessFork::Native,
+                    exec_venue: ExecVenue::NativeSuccessor,
+                    signal_delivery: SignalDelivery::Full,
+                    timer_delivery: TimerDelivery::Full,
+                    job_control: JobControl::Served,
+                    cow_supply: CowSupply::HostOnly,
+                    private_file_venue: PrivateFileVenue::HostEager,
+                })
+            };
+            assert!(unsafe {
+                zone.carrier_capabilities_slot()
+                    .publish_carrier_capabilities_unchecked(caps)
+            });
+            Self {
+                region,
+                next_index: AtomicUsize::new(0),
+            }
+        }
+    }
+    impl RetainedMetadataMapper for TestMapper {
+        type Extent = TestExtent;
+        fn region(&self) -> Result<std::ptr::NonNull<u8>, MetadataResolutionError> {
+            std::ptr::NonNull::new(self.region.as_ptr().cast_mut())
+                .ok_or(MetadataResolutionError::InvalidExtent)
+        }
+        fn map_retained(
+            &self,
+            backing: Arc<dyn RetainedMetadataBacking>,
+        ) -> Result<TestExtent, MetadataResolutionError> {
+            let idx = self.next_index.fetch_add(1, Ordering::AcqRel);
+            Ok(TestExtent {
+                base: GuestVa::new(
+                    carrick_el1_abi::EL1_DYNAMIC_METADATA_BASE + (idx as u64) * 0x10_0000,
+                ),
+                backing,
+            })
+        }
+    }
+
     let (_kernel, context) = bootstrap(4125);
+    let (_other_kernel, other_context) = bootstrap(4126);
+    let mappings = CarrierLifecycleMappings::new(TestMapper::new());
+    let published = mappings
+        .publish(0, context.thread().control_lease())
+        .expect("production CarrierLifecycleMappings::publish binds process A");
+    assert_eq!(published, LifecyclePublication::Published);
+    let other_published = mappings
+        .publish(1, other_context.thread().control_lease())
+        .expect("production CarrierLifecycleMappings::publish binds process B");
+    assert_eq!(other_published, LifecyclePublication::Published);
+
     let page = context.lifecycle_page();
-    let bound_lifecycle_page = 0xFFFF_0000_0040_1000_u64;
-    page.record_guest_page(carrick_guest_mem::GuestVa::new(bound_lifecycle_page));
+    let bound_lifecycle_page = page
+        .guest_page()
+        .expect("CarrierLifecycleMappings::publish records guest_page on the lease")
+        .raw();
+    let other_lifecycle_page = other_context
+        .lifecycle_page()
+        .guest_page()
+        .expect("CarrierLifecycleMappings::publish records guest_page for process B")
+        .raw();
+    assert_ne!(bound_lifecycle_page, other_lifecycle_page);
+
     // SAFETY: test exercises member forward authentication on a ring-stocked process.
-    page.begin_ring_stock_admission(unsafe {
-        carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
-    })
-    .expect("fresh page has no committed owner")
-    .expect("fresh page admits ring stock")
-    .commit();
+    let _ring_owner = page
+        .begin_ring_stock_admission(unsafe {
+            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+        })
+        .expect("fresh page has no committed owner")
+        .expect("fresh page admits ring stock")
+        .commit();
 
     let bound_mm = context.shared().mm().id().raw();
     let bound_files = context.resources().files().id().raw();
     let bound_task = context.task().key();
+    let resolved_owner = mappings.owner_of_guest_page(bound_lifecycle_page);
+    assert_eq!(
+        resolved_owner,
+        Some(bound_task),
+        "production CarrierLifecycleMappings::owner_of_guest_page must resolve bound process TaskKey"
+    );
+    let other_resolved_owner = mappings.owner_of_guest_page(other_lifecycle_page);
+    assert_eq!(other_resolved_owner, Some(other_context.task().key()));
+    assert_ne!(other_resolved_owner, Some(bound_task));
+
     let bound_member = StoppedMemberIdentity {
-        owner_task: Some(bound_task),
+        owner_task: resolved_owner,
         mm: bound_mm,
         file_table: bound_files,
         lifecycle_page: bound_lifecycle_page,
@@ -1227,11 +1369,17 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         }),
         ..bound_member
     };
+    let foreign_mapped_process = StoppedMemberIdentity {
+        owner_task: other_resolved_owner,
+        lifecycle_page: other_lifecycle_page,
+        ..bound_member
+    };
     let vfork_child_same_mm = StoppedMemberIdentity {
-        owner_task: None,
+        owner_task: mappings.owner_of_guest_page(bound_lifecycle_page + 0x4000),
         lifecycle_page: bound_lifecycle_page + 0x4000,
         ..bound_member
     };
+    assert_eq!(vfork_child_same_mm.owner_task, None);
     let unissued_generation = StoppedMemberIdentity {
         execution_generation: 0,
         ..bound_member
@@ -1267,6 +1415,10 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
     for (label, rejected) in [
         ("foreign MM", foreign_mm),
         ("same MM foreign TaskSerial generation", foreign_generation),
+        (
+            "same MM foreign carrier-mapped process lifecycle_page",
+            foreign_mapped_process,
+        ),
         ("same MM vfork child lifecycle_page", vfork_child_same_mm),
         ("same MM unissued execution generation", unissued_generation),
         ("same MM host-owned record", host_owned_record),

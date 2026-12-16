@@ -1842,10 +1842,56 @@ pub struct RingStockClaim<'a> {
     committed: bool,
 }
 
-impl RingStockClaim<'_> {
+/// Linear ownership capability returned by [`RingStockClaim::commit`] proving
+/// the caller is the sole committed ring stock owner of one exact
+/// [`ThreadLifecyclePage`] (#4114, #4118).
+///
+/// The lifetime `'a` pins the target page so a dropped stack page can never be
+/// aliased by a fresh page at the same address. External code cannot construct,
+/// copy, or clone this capability:
+/// ```compile_fail,E0451
+/// use carrick_el1_abi::thread_lifecycle::{RingStockOwner, ThreadLifecyclePage};
+/// let page = ThreadLifecyclePage::new();
+/// let _owner = RingStockOwner { page: &page };
+/// ```
+/// ```compile_fail,E0382
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwner;
+/// fn duplicate(owner: RingStockOwner<'_>) {
+///     let first = owner;
+///     let second = owner;
+///     drop((first, second));
+/// }
+/// ```
+/// ```compile_fail,E0599
+/// use carrick_el1_abi::thread_lifecycle::RingStockOwner;
+/// fn clone_owner(owner: RingStockOwner<'_>) {
+///     let _second = owner.clone();
+/// }
+/// ```
+#[must_use = "retain RingStockOwner to stock ring entries on its page"]
+#[derive(::core::fmt::Debug)]
+pub struct RingStockOwner<'a> {
+    page: &'a ThreadLifecyclePage,
+}
+
+impl RingStockOwner<'_> {
+    /// Whether this capability authorizes ring stocking on `page`.
+    pub fn is_for(&self, page: &ThreadLifecyclePage) -> bool {
+        core::ptr::eq(self.page, page)
+    }
+}
+
+impl<'a> RingStockClaim<'a> {
+    /// Whether this in-flight claim belongs to `page`.
+    pub fn is_for(&self, page: &ThreadLifecyclePage) -> bool {
+        core::ptr::eq(self.page, page)
+    }
+
     /// Atomically publish ring-stock ownership (`Claiming -> RingStocked`)
-    /// after every fallible admission and registration step has succeeded.
-    pub fn commit(mut self) {
+    /// after every fallible admission and registration step has succeeded,
+    /// returning the linear [`RingStockOwner`] capability required by
+    /// [`ThreadLifecyclePage::stock_ring_entry`].
+    pub fn commit(mut self) -> RingStockOwner<'a> {
         let updated = self
             .page
             .serving
@@ -1858,6 +1904,7 @@ impl RingStockClaim<'_> {
             "RingStockClaim lost exclusive SERVING_RING_STOCK_CLAIMING state before commit"
         );
         self.committed = true;
+        RingStockOwner { page: self.page }
     }
 }
 
@@ -2684,12 +2731,17 @@ impl ThreadLifecyclePage {
         Some(unsafe { &*(address as *const ThreadLedgerActivity) })
     }
 
-    /// Publish a control binding while owning its Reserved -> Stocking CAS.
+    /// Publish a host-stocked entry's control binding while owning its
+    /// `Reserved -> Stocking` CAS. Refuses without mutating the page if a ring
+    /// stock claim is in flight or committed (#4118).
     pub fn bind_control_address(
         &self,
         entry: EntryRef,
         address: u64,
     ) -> Result<(), TransitionError> {
+        if !self.allows_host_stock() {
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
         let word = self
             .control_word(entry.index())
             .ok_or(TransitionError::NoSuchEntry)?;
@@ -2724,11 +2776,33 @@ impl ThreadLifecyclePage {
         }
     }
 
+    fn reserve_stock_raw(&self, index: usize) -> Result<EntryRef, TransitionError> {
+        let e = self.entry(index)?;
+        let cur = e.state.load(Ordering::Acquire);
+        let (generation, state) = unpack(cur);
+        if !matches!(
+            state,
+            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
+        ) {
+            return Err(TransitionError::WrongState(state));
+        }
+        let next = generation + 1;
+        e.state
+            .compare_exchange(
+                cur,
+                pack(next, EntryState::Stocking),
+                Ordering::Acquire,
+                Ordering::Acquire,
+            )
+            .map_err(|now| TransitionError::WrongState(unpack(now).1))?;
+        Ok(EntryRef::new(index as u32, next))
+    }
+
     /// Kernel: issue `identity` into a `Vacant`, `Reaped` or `Revoked` entry,
     /// bumping the generation. Returns the reference to the new incarnation.
     ///
-    /// Synchronizes atomically against ring-stock admission inside
-    /// [`Self::stock_with_control`]: refuses without mutating the page if a
+    /// Synchronizes atomically against ring-stock admission: refuses without
+    /// mutating the page if the gate is closed, the slot is not stockable, or a
     /// ring stock claim is in flight or committed, and claims host-stock
     /// ownership (`SERVING_HOST_STOCK`) before publishing.
     pub fn stock(
@@ -2736,43 +2810,85 @@ impl ThreadLifecyclePage {
         index: usize,
         identity: EntryIdentity,
     ) -> Result<EntryRef, TransitionError> {
-        self.stock_with_control(index, identity, None)
-    }
-    /// Publish identity and its retained control address as one stock entry.
-    pub fn stock_with_control(
-        &self,
-        index: usize,
-        identity: EntryIdentity,
-        control: Option<carrick_guest_arch::KernelVa>,
-    ) -> Result<EntryRef, TransitionError> {
-        let host_stock = control.is_none();
         let e = self.entry(index)?;
         let control_word = self
             .control_word(index)
             .ok_or(TransitionError::NoSuchEntry)?;
-        if host_stock {
-            let gate = self.gate();
-            if gate != GateState::Open {
-                return Err(TransitionError::GateClosed(gate));
-            }
-            let (_, state) = unpack(e.state.load(Ordering::Acquire));
-            if !matches!(
-                state,
-                EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
-            ) {
-                return Err(TransitionError::WrongState(state));
-            }
-            if !self.try_claim_host_stock() {
-                return Err(TransitionError::GateClosed(GateState::HostOnly));
-            }
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
         }
-        let reference = self.reserve_stock(index)?;
+        let (_, state) = unpack(e.state.load(Ordering::Acquire));
+        if !matches!(
+            state,
+            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
+        ) {
+            return Err(TransitionError::WrongState(state));
+        }
+        if !self.try_claim_host_stock() {
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
+        let reference = self.reserve_stock_raw(index)?;
         let next = reference.generation();
         e.tid.store(identity.tid, Ordering::Relaxed);
-        control_word.store(
-            control.map_or(0, |address| address.raw()),
-            Ordering::Relaxed,
-        );
+        control_word.store(0, Ordering::Relaxed);
+        e.visible_tid.store(identity.visible_tid, Ordering::Relaxed);
+        e.thread_serial
+            .store(identity.thread_serial, Ordering::Relaxed);
+        e.uid_credit.store(identity.uid_credit, Ordering::Relaxed);
+        e.birth.store(identity.birth, Ordering::Relaxed);
+        e.state
+            .store(pack(next, EntryState::Reserved), Ordering::Release);
+        Ok(reference)
+    }
+
+    /// Ring stock owner: publish `identity` and its retained `control` address
+    /// as one stock entry on this exact ring-stocked page (#4114, #4118).
+    ///
+    /// Requires the committed [`RingStockOwner`] capability returned by
+    /// [`RingStockClaim::commit`] for this exact page; refuses without mutating
+    /// the page if `owner` belongs to another page, the page is not committed
+    /// as ring-stocked, or the gate is not `Open`.
+    ///
+    /// The old unauthenticated `stock_with_control` bypass no longer exists,
+    /// and safe external code cannot supply a forged `RingStockOwner`:
+    /// ```compile_fail,E0599
+    /// use carrick_el1_abi::thread_lifecycle::{EntryIdentity, ThreadLifecyclePage};
+    /// fn bypass(page: &ThreadLifecyclePage, identity: EntryIdentity) {
+    ///     let _ = page.stock_with_control(0, identity, None);
+    /// }
+    /// ```
+    /// ```compile_fail,E0308
+    /// use carrick_el1_abi::thread_lifecycle::{EntryIdentity, ThreadLifecyclePage};
+    /// fn forged(page: &ThreadLifecyclePage, identity: EntryIdentity) {
+    ///     let _ = page.stock_ring_entry(&(), 0, identity, carrick_guest_arch::KernelVa::new(0x1000));
+    /// }
+    /// ```
+    pub fn stock_ring_entry(
+        &self,
+        owner: &RingStockOwner<'_>,
+        index: usize,
+        identity: EntryIdentity,
+        control: carrick_guest_arch::KernelVa,
+    ) -> Result<EntryRef, TransitionError> {
+        if !owner.is_for(self)
+            || (self.serving.load(Ordering::Acquire) & SERVING_STOCK_OWNER_MASK)
+                != SERVING_RING_STOCK
+        {
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
+        }
+        let e = self.entry(index)?;
+        let control_word = self
+            .control_word(index)
+            .ok_or(TransitionError::NoSuchEntry)?;
+        let reference = self.reserve_stock_raw(index)?;
+        let next = reference.generation();
+        e.tid.store(identity.tid, Ordering::Relaxed);
+        control_word.store(control.raw(), Ordering::Relaxed);
         e.visible_tid.store(identity.visible_tid, Ordering::Relaxed);
         e.thread_serial
             .store(identity.thread_serial, Ordering::Relaxed);
@@ -2913,6 +3029,24 @@ impl Lifecycle for ThreadLifecyclePage {
     }
     fn entry_word(&self, index: usize) -> Option<&AtomicEntry> {
         self.entry(index).ok().map(|entry| &entry.state)
+    }
+    fn reserve_stock(&self, index: usize) -> Result<EntryRef, TransitionError> {
+        let e = self.entry(index)?;
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
+        }
+        let (_, state) = unpack(e.state.load(Ordering::Acquire));
+        if !matches!(
+            state,
+            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
+        ) {
+            return Err(TransitionError::WrongState(state));
+        }
+        if !self.try_claim_host_stock() {
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
+        self.reserve_stock_raw(index)
     }
     fn activity(&self) -> Option<&ThreadLedgerActivity> {
         self.activity()
@@ -4628,6 +4762,10 @@ mod affinity_seed_tests {
             page.stock(0, identity(7)).is_err(),
             "host stock must refuse while ring claim is in flight"
         );
+        assert!(
+            Lifecycle::reserve_stock(page, 0).is_err(),
+            "Lifecycle::reserve_stock sibling must refuse while ring claim is in flight"
+        );
         assert_eq!(page.state(0), Some((0, EntryState::Vacant)));
         assert!(!page.host_stocked());
         drop(claim);
@@ -4656,15 +4794,19 @@ mod affinity_seed_tests {
             Some((stocked.generation(), EntryState::Reserved))
         );
 
-        // 3. Committed claim publishes ring_stocked permanently and refuses
-        //    both host stock and a second ring claim.
+        // 3. Committed claim publishes ring_stocked permanently, returns the
+        //    linear RingStockOwner for this exact page, refuses host stock /
+        //    Lifecycle::reserve_stock / bind_control_address / second ring
+        //    claim, and refuses cross-page RingStockOwner use byte-identically.
         let fresh = LifecycleSlot::with_hatches(LifecycleHatches::ON);
         let fresh_page = fresh.page();
         let claim = fresh_page
             .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
             .expect("fresh page has no committed owner")
             .expect("fresh page admits ring claim");
-        claim.commit();
+        let owner = claim.commit();
+        assert!(owner.is_for(fresh_page));
+        assert!(!owner.is_for(page));
         assert!(fresh_page.ring_stocked());
         assert!(!fresh_page.allows_host_stock());
         assert_eq!(
@@ -4676,6 +4818,74 @@ mod affinity_seed_tests {
             RingStockRefusal::AlreadyRingStocked
         );
         assert!(fresh_page.stock(0, identity(11)).is_err());
+        assert!(Lifecycle::reserve_stock(fresh_page, 0).is_err());
         assert_eq!(fresh_page.state(0), Some((0, EntryState::Vacant)));
+
+        // Cross-page refusal: `owner` belongs to `fresh_page`, not `other_page`
+        // (unclaimed) or `second_ring_page` (separately ring-stocked).
+        let other = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let other_page = other.page();
+        let control_va = carrick_guest_arch::KernelVa::new(0xFFFF_0000_0055_0100);
+        assert!(
+            other_page
+                .stock_ring_entry(&owner, 0, identity(12), control_va)
+                .is_err(),
+            "cross-page RingStockOwner must refuse on an unclaimed page"
+        );
+        assert_eq!(other_page.state(0), Some((0, EntryState::Vacant)));
+        assert!(other_page.allows_host_stock());
+        assert!(!other_page.ring_stocked());
+
+        let second_ring = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let second_ring_page = second_ring.page();
+        let _second_owner = second_ring_page
+            .begin_ring_stock_admission(unsafe { RingStockOwnerProof::new_for_installed_owner() })
+            .unwrap()
+            .unwrap()
+            .commit();
+        assert!(
+            second_ring_page
+                .stock_ring_entry(&owner, 0, identity(13), control_va)
+                .is_err(),
+            "cross-page RingStockOwner must refuse even when target page is ring-stocked"
+        );
+        assert_eq!(second_ring_page.state(0), Some((0, EntryState::Vacant)));
+
+        // Positive control: exact owner stocks `fresh_page` and publishes control_va.
+        let ring_entry = fresh_page
+            .stock_ring_entry(&owner, 0, identity(14), control_va)
+            .expect("matching committed RingStockOwner stocks its exact page");
+        assert_eq!(
+            fresh_page.state(ring_entry.index()),
+            Some((ring_entry.generation(), EntryState::Reserved))
+        );
+        assert_eq!(
+            fresh_page.control_address(ring_entry),
+            Some(control_va.raw())
+        );
+        // Sibling bind_control_address must refuse on a ring-stocked page
+        // without altering the published control address or entry state.
+        assert!(
+            fresh_page
+                .bind_control_address(ring_entry, 0xDEAD_BEEF)
+                .is_err(),
+            "bind_control_address must refuse on a ring-stocked page"
+        );
+        assert_eq!(
+            fresh_page.control_address(ring_entry),
+            Some(control_va.raw())
+        );
+        assert_eq!(
+            fresh_page.state(ring_entry.index()),
+            Some((ring_entry.generation(), EntryState::Reserved))
+        );
+        // Closed gate also refuses stock_ring_entry without mutating the slot.
+        fresh_page.close();
+        assert!(
+            fresh_page
+                .stock_ring_entry(&owner, 1, identity(15), control_va)
+                .is_err()
+        );
+        assert_eq!(fresh_page.state(1), Some((0, EntryState::Vacant)));
     }
 }

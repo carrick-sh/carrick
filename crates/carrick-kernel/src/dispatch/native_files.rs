@@ -9739,12 +9739,13 @@ mod tests {
         // Clone and retire one host sibling so the task has a populated
         let page = root.thread().control_lease().lifecycle();
         // SAFETY: test exercises the ring-stocked branch of surviving host-root resources.
-        page.begin_ring_stock_admission(unsafe {
-            carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
-        })
-        .expect("fresh root page has no committed owner")
-        .expect("fresh root page admits ring stock")
-        .commit();
+        let _owner = page
+            .begin_ring_stock_admission(unsafe {
+                carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
+            })
+            .expect("fresh root page has no committed owner")
+            .expect("fresh root page admits ring stock")
+            .commit();
 
         // Capture a non-leader sibling's HostRootResources before retiring it
         // (its clone on a ring-stocked page never host-stocks the page).
