@@ -3,10 +3,11 @@
 //! arm64 host), map the exit index back to a guest exit, run its handler, and
 //! repeat under a block budget. Resident blocks are reused only after checking
 //! the current execute translation and the memory owner's code generation.
+use crate::AtomicRmwOp;
 use crate::exception::{Exception, take_exception};
 use crate::handler::{
-    self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, GuestMemory,
-    InlineRunMemory, MemoryFault, Outcome, TlbiNotice,
+    self, AtomicOrdering, AtomicWidth, CodeGeneration, Event, ExclusiveMonitor, ExclusiveShape,
+    ExclusiveToken, ExclusiveValue, GuestMemory, InlineRunMemory, MemoryFault, Outcome, TlbiNotice,
 };
 use crate::mmu::{
     self, AccessClass, PermissionMode, Stage1Error, Stage1MemoryType, Stage1Registers,
@@ -682,7 +683,8 @@ pub enum MemoryExitCause {
     InlineWriteMonitorOpen,
     InlineNoTlb,
     AtomicTransfer,
-    AtomicAdd,
+    AtomicRmw,
+    AtomicCas,
     SimdScalarOrPair,
     StructureMemory,
     DataCacheZero,
@@ -704,7 +706,8 @@ impl MemoryExitCause {
             Self::InlineWriteMonitorOpen => "inline_write_monitor_open",
             Self::InlineNoTlb => "inline_no_tlb",
             Self::AtomicTransfer => "atomic_transfer",
-            Self::AtomicAdd => "atomic_add",
+            Self::AtomicRmw => "atomic_rmw",
+            Self::AtomicCas => "atomic_cas",
             Self::SimdScalarOrPair => "simd_scalar_or_pair",
             Self::StructureMemory => "structure_memory",
             Self::DataCacheZero => "dc_zva",
@@ -727,7 +730,8 @@ impl SlowPathClass for MemoryExitCause {
         Self::InlineWriteMonitorOpen,
         Self::InlineNoTlb,
         Self::AtomicTransfer,
-        Self::AtomicAdd,
+        Self::AtomicRmw,
+        Self::AtomicCas,
         Self::SimdScalarOrPair,
         Self::StructureMemory,
         Self::DataCacheZero,
@@ -798,7 +802,8 @@ fn classify_memory_exit(
     }
     match i.instruction() {
         crate::Instruction::AtomicTransfer(_) => MemoryExitCause::AtomicTransfer,
-        crate::Instruction::AtomicAdd(_) => MemoryExitCause::AtomicAdd,
+        crate::Instruction::AtomicRmw(_) => MemoryExitCause::AtomicRmw,
+        crate::Instruction::AtomicCas(_) => MemoryExitCause::AtomicCas,
         crate::Instruction::ScalarMemory(op)
             if matches!(op.register, crate::MemoryRegister::Vector { .. }) =>
         {
@@ -1792,7 +1797,7 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         result
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -1800,50 +1805,50 @@ impl GuestMemory for MeasuredMemory<'_, '_, '_> {
         desired: u64,
         success: AtomicOrdering,
         failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
-        self.record_code_write_range(address, width.bytes());
-        let result = self
-            .inner
-            .atomic_compare_exchange(address, width, expected, desired, success, failure);
-        self.code_write_failed |= result.is_err();
-        result
-    }
-
-    fn atomic_fetch_add(
-        &mut self,
-        address: VirtualAddress,
-        width: AtomicWidth,
-        addend: u64,
-        ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         self.record_code_write_range(address, width.bytes());
         let result = self
             .inner
-            .atomic_fetch_add(address, width, addend, ordering);
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure);
         self.code_write_failed |= result.is_err();
         result
     }
 
-    fn atomic_load_u128(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
+        width: AtomicWidth,
+        op: AtomicRmwOp,
+        operand: u64,
         ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        self.inner.atomic_load_u128(address, ordering)
+    ) -> Result<u64, MemoryFault> {
+        self.record_code_write_range(address, width.bytes());
+        let result = self.inner.atomic_rmw(address, width, op, operand, ordering);
+        self.code_write_failed |= result.is_err();
+        result
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
+        shape: ExclusiveShape,
+        ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        self.inner.exclusive_load(address, shape, ordering)
+    }
+
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        self.record_code_write_range(address, 16);
+        self.record_code_write_range(address, shape.bytes());
         let result = self
             .inner
-            .atomic_compare_exchange_u128(address, expected, desired, success, failure);
+            .exclusive_store(address, token, shape, value, ordering);
         self.code_write_failed |= result.is_err();
         result
     }
@@ -2909,11 +2914,11 @@ mod tests {
         classes.sort();
         let mut expected = [
             (Privilege::Kernel, MemoryExitCause::InlineNoTlb, 3),
-            (Privilege::Kernel, MemoryExitCause::AtomicAdd, 3),
+            (Privilege::Kernel, MemoryExitCause::AtomicRmw, 3),
         ];
         expected.sort();
         assert_eq!(classes, expected);
-        for cause in [MemoryExitCause::InlineNoTlb, MemoryExitCause::AtomicAdd] {
+        for cause in [MemoryExitCause::InlineNoTlb, MemoryExitCause::AtomicRmw] {
             assert_eq!(census.count(Privilege::User, cause), 0);
         }
         let mut sites: Vec<_> = census
@@ -2932,7 +2937,7 @@ mod tests {
             ),
             (
                 Privilege::Kernel,
-                MemoryExitCause::AtomicAdd,
+                MemoryExitCause::AtomicRmw,
                 ENTRY + 8,
                 0xf823_0024,
                 3,

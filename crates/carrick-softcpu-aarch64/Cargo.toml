@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Substitutes loom atomics in this crate's unit-test target only.
+loom = []
+
 [dependencies]
 carrick-abi = { path = "../carrick-abi" }
 carrick-guest-arch = { path = "../carrick-guest-arch" }
@@ -15,3 +19,4 @@ carrick-softmmu = { path = "../carrick-softmmu" }
 
 [dev-dependencies]
 carrick-mem = { path = "../carrick-mem" }
+loom = "=0.7.2"

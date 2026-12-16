@@ -874,10 +874,27 @@ mod loader {
     //! Loader leaves, hand-written from the Arm ARM DDI0487G.a PDF.
     use crate::{Instruction, MemorySize, OperandRegister};
 
-    /// Arm ARM DDI0487G.a C6.2.99–101 LDADD byte, halfword, word and doubleword.
+    /// Arm ARM DDI0487G.a C4.1.4 Atomic memory operations (`LDADD`/`LDCLR`/
+    /// `LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`SWP`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum AtomicRmwOp {
+        Add,
+        Clear,
+        Xor,
+        Set,
+        Smax,
+        Smin,
+        Umax,
+        Umin,
+        Swap,
+    }
+
+    /// Arm ARM DDI0487G.a C6.2.99–135 and C6.2.313–315 LSE atomic RMW
+    /// (byte, halfword, word and doubleword).
     /// `acquire` retains the encoded A bit; effective acquisition also needs Rt != ZR.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct AtomicAdd {
+    pub struct AtomicRmw {
+        pub op: AtomicRmwOp,
         pub size: MemorySize,
         pub acquire: bool,
         pub release: bool,
@@ -885,10 +902,22 @@ mod loader {
         pub destination: OperandRegister,
         pub base: OperandRegister,
     }
-    impl AtomicAdd {
+    impl AtomicRmw {
         pub fn acquires(self) -> bool {
             self.acquire && self.destination != OperandRegister::Zr
         }
+    }
+
+    /// Arm ARM DDI0487G.a C6.2.40–42 LSE compare-and-swap (`CAS`/`CASA`/`CASL`/`CASAL`,
+    /// byte, halfword, word and doubleword).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct AtomicCas {
+        pub size: MemorySize,
+        pub acquire: bool,
+        pub release: bool,
+        pub compare: OperandRegister,
+        pub value: OperandRegister,
+        pub base: OperandRegister,
     }
 
     pub(crate) fn decode(word: u32) -> Option<Instruction> {
@@ -919,23 +948,56 @@ mod loader {
                 }));
             }
         }
-        // C6.2.87 ERET. C6.2.88 ERETAA/ERETAB require pointer authentication;
-        // the production loader does not emit them, so they remain Unallocated.
-        if word & 0x3f20fc00 == 0x38200000 {
-            return Some(Instruction::AtomicAdd(AtomicAdd {
+        // C4.1.4 Atomic memory operations: LDADD/LDCLR/LDEOR/LDSET/LDSMAX/
+        // LDSMIN/LDUMAX/LDUMIN (opc 0..=7) and SWP (opc 8).
+        if word & 0x3f20_0c00 == 0x3820_0000 {
+            let op = match (word >> 12) & 0xf {
+                0x0 => Some(AtomicRmwOp::Add),
+                0x1 => Some(AtomicRmwOp::Clear),
+                0x2 => Some(AtomicRmwOp::Xor),
+                0x3 => Some(AtomicRmwOp::Set),
+                0x4 => Some(AtomicRmwOp::Smax),
+                0x5 => Some(AtomicRmwOp::Smin),
+                0x6 => Some(AtomicRmwOp::Umax),
+                0x7 => Some(AtomicRmwOp::Umin),
+                0x8 => Some(AtomicRmwOp::Swap),
+                _ => None,
+            };
+            if let Some(op) = op {
+                return Some(Instruction::AtomicRmw(AtomicRmw {
+                    op,
+                    size: match word >> 30 {
+                        0 => MemorySize::Byte,
+                        1 => MemorySize::Half,
+                        2 => MemorySize::Word,
+                        _ => MemorySize::Double,
+                    },
+                    acquire: word & (1 << 23) != 0,
+                    release: word & (1 << 22) != 0,
+                    source: OperandRegister::field(word >> 16, false),
+                    destination: OperandRegister::field(word, false),
+                    base: OperandRegister::field(word >> 5, true),
+                }));
+            }
+        }
+        // C6.2.40–42 CAS/CASA/CASL/CASAL (byte, halfword, word, doubleword).
+        if word & 0x3fa0_7c00 == 0x08a0_7c00 {
+            return Some(Instruction::AtomicCas(AtomicCas {
                 size: match word >> 30 {
                     0 => MemorySize::Byte,
                     1 => MemorySize::Half,
                     2 => MemorySize::Word,
                     _ => MemorySize::Double,
                 },
-                acquire: word & (1 << 23) != 0,
-                release: word & (1 << 22) != 0,
-                source: OperandRegister::field(word >> 16, false),
-                destination: OperandRegister::field(word, false),
+                acquire: word & (1 << 22) != 0,
+                release: word & (1 << 15) != 0,
+                compare: OperandRegister::field(word >> 16, false),
+                value: OperandRegister::field(word, false),
                 base: OperandRegister::field(word >> 5, true),
             }));
         }
+        // C6.2.87 ERET. C6.2.88 ERETAA/ERETAB require pointer authentication;
+        // the production loader does not emit them, so they remain Unallocated.
         (word == 0xd69f03e0).then_some(Instruction::Eret)
     }
 
@@ -1133,7 +1195,7 @@ mod loader {
         }
     }
 }
-pub use loader::{AtomicAdd, IcOperation, SystemOperation, TlbiOperation};
+pub use loader::{AtomicCas, AtomicRmw, AtomicRmwOp, IcOperation, SystemOperation, TlbiOperation};
 
 mod instruction {
     //! Typed decoding entry point. Unimplemented and reserved leaves fail shut.
@@ -1144,7 +1206,8 @@ mod instruction {
         Unallocated,
         /// Arm ARM DDI0487G.a C6.2.87 ERET (no pointer authentication).
         Eret,
-        AtomicAdd(crate::AtomicAdd),
+        AtomicRmw(crate::AtomicRmw),
+        AtomicCas(crate::AtomicCas),
         InstructionCache(crate::IcOperation),
         DataCacheZero(OperandRegister),
         SimdCopy(SimdCopy),

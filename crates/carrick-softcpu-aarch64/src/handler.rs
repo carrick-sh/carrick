@@ -18,15 +18,29 @@ use crate::state::{
 };
 use crate::translate::GuestInstruction;
 use crate::{
-    AtomicTransferKind, Barrier, BarrierKind, Branch, Crc32, CrcPolynomial, Decoded, ExceptionKind,
-    Extend, GUEST_CPU_PROFILE, Hint, IcOperation, Immediate16, Instruction, MemoryAddress,
-    MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister, PstateField,
-    RegisterBranch, StructureLayout, StructureMemory, StructureWriteback, SystemDirection,
-    SystemRegister, TlbiOperation, Width,
+    AtomicRmwOp, AtomicTransferKind, Barrier, BarrierKind, Branch, Crc32, CrcPolynomial, Decoded,
+    ExceptionKind, Extend, GUEST_CPU_PROFILE, Hint, IcOperation, Immediate16, Instruction,
+    MemoryAddress, MemoryIndex, MemoryOperation, MemoryRegister, MemorySize, OperandRegister,
+    PstateField, RegisterBranch, StructureLayout, StructureMemory, StructureWriteback,
+    SystemDirection, SystemRegister, TlbiOperation, Width,
 };
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::aarch64::stage1_walk::Aarch64Fault;
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
+#[cfg(not(all(test, feature = "loom")))]
+use core::sync::atomic::{AtomicU64, Ordering as HostOrdering};
+#[cfg(all(test, feature = "loom"))]
+use loom::sync::atomic::{AtomicU64, Ordering as HostOrdering};
+
+#[inline]
+fn exclusive_spin_hint() {
+    #[cfg(all(test, feature = "loom"))]
+    loom::thread::yield_now();
+    #[cfg(not(all(test, feature = "loom")))]
+    core::hint::spin_loop();
+}
 
 /// A guest access guest memory cannot serve (an unbacked physical address,
 /// such as MMIO). Not an architectural abort: stage-1 faults are delivered
@@ -88,6 +102,417 @@ pub enum AtomicOrdering {
     AcqRel,
 }
 
+/// Apply one ARMv8.1 LSE scalar RMW operation (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/
+/// `LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`SWP`) to a zero-extended `old` word
+/// and `operand` at `width`, returning the masked new value.
+#[must_use]
+pub const fn apply_atomic_rmw(width: AtomicWidth, op: AtomicRmwOp, old: u64, operand: u64) -> u64 {
+    let mask = width.mask();
+    let old = old & mask;
+    let operand = operand & mask;
+    let result = match op {
+        AtomicRmwOp::Add => old.wrapping_add(operand),
+        AtomicRmwOp::Clear => old & !operand,
+        AtomicRmwOp::Xor => old ^ operand,
+        AtomicRmwOp::Set => old | operand,
+        AtomicRmwOp::Swap => operand,
+        AtomicRmwOp::Umax => {
+            if old > operand {
+                old
+            } else {
+                operand
+            }
+        }
+        AtomicRmwOp::Umin => {
+            if old < operand {
+                old
+            } else {
+                operand
+            }
+        }
+        AtomicRmwOp::Smax => match width {
+            AtomicWidth::U8 => {
+                let a = old as u8 as i8;
+                let b = operand as u8 as i8;
+                (if a > b { a } else { b }) as u8 as u64
+            }
+            AtomicWidth::U16 => {
+                let a = old as u16 as i16;
+                let b = operand as u16 as i16;
+                (if a > b { a } else { b }) as u16 as u64
+            }
+            AtomicWidth::U32 => {
+                let a = old as u32 as i32;
+                let b = operand as u32 as i32;
+                (if a > b { a } else { b }) as u32 as u64
+            }
+            AtomicWidth::U64 => {
+                let a = old as i64;
+                let b = operand as i64;
+                (if a > b { a } else { b }) as u64
+            }
+        },
+        AtomicRmwOp::Smin => match width {
+            AtomicWidth::U8 => {
+                let a = old as u8 as i8;
+                let b = operand as u8 as i8;
+                (if a < b { a } else { b }) as u8 as u64
+            }
+            AtomicWidth::U16 => {
+                let a = old as u16 as i16;
+                let b = operand as u16 as i16;
+                (if a < b { a } else { b }) as u16 as u64
+            }
+            AtomicWidth::U32 => {
+                let a = old as u32 as i32;
+                let b = operand as u32 as i32;
+                (if a < b { a } else { b }) as u32 as u64
+            }
+            AtomicWidth::U64 => {
+                let a = old as i64;
+                let b = operand as i64;
+                (if a < b { a } else { b }) as u64
+            }
+        },
+    };
+    result & mask
+}
+
+/// 64-byte Exclusives Reservation Granule size (Arm ARM DDI 0487 B2.9.2,
+/// matching `DC_ZVA_BYTES` and within `CTR_EL0.ERG = 0`'s `[16, 2048]` bound).
+pub const EXCLUSIVE_GRANULE_BYTES: u64 = 64;
+const EXCLUSIVE_GRANULE_SHIFT: u32 = 6;
+const EXCLUSIVE_GRANULE_MASK: u64 = !(EXCLUSIVE_GRANULE_BYTES - 1);
+
+#[cfg(not(all(test, feature = "loom")))]
+const EXCLUSIVE_STRIPE_COUNT: usize = 1024;
+#[cfg(all(test, feature = "loom"))]
+const EXCLUSIVE_STRIPE_COUNT: usize = 4;
+
+const STRIPE_LOCK_BIT: u64 = 1;
+const STRIPE_GEN_STEP: u64 = 2;
+
+/// Width and layout of an Armv8-A Load-Exclusive / Store-Exclusive transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveShape {
+    Scalar(AtomicWidth),
+    /// 64-bit exclusive pair (`LDXP W` / `STXP W`): two distinct 32-bit halves
+    /// so shared memory never overlaps an `AtomicU64` with `AtomicU32`.
+    PairU64,
+    /// 128-bit exclusive pair (`LDXP X` / `STXP X`): two distinct 64-bit halves
+    /// synchronized under `ExclusiveGranuleTable`, never casting to `AtomicU128`.
+    PairU128,
+}
+
+impl ExclusiveShape {
+    #[must_use]
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::Scalar(width) => width.bytes(),
+            Self::PairU64 => 8,
+            Self::PairU128 => 16,
+        }
+    }
+}
+
+/// Payload read by `LoadExclusive` or written by `StoreExclusive`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExclusiveValue {
+    Scalar(u64),
+    PairU64(u32, u32),
+    PairU128(u64, u64),
+}
+
+/// Opaque, unforgeable proof of the 64-byte granule generation observed by
+/// [`GuestMemory::exclusive_load`].
+///
+/// External crates cannot construct or forge a granule generation token:
+///
+/// ```compile_fail,E0423
+/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
+/// let _ = ExclusiveToken(0);
+/// ```
+///
+/// ```compile_fail,E0451
+/// use carrick_softcpu_aarch64::handler::ExclusiveToken;
+/// let _ = ExclusiveToken { 0: 0 };
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExclusiveToken(ExclusiveTokenInner);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusiveTokenInner {
+    /// Even 63-bit write generation sampled from [`ExclusiveGranuleTable`].
+    Granule(u64),
+    /// Exclusivity cannot be proven (e.g., a host-shared ABI page mutated by
+    /// raw host atomics outside [`ExclusiveGranuleTable`]): `StoreExclusive`
+    /// fails closed (`status = 1`) without mutating memory.
+    Unprovable,
+}
+
+impl ExclusiveToken {
+    /// Token marking a reservation whose exclusivity cannot be proven against
+    /// uncoordinated observers. Any `StoreExclusive` presenting this token
+    /// returns `Ok(false)` (`status = 1`) without mutating memory.
+    #[must_use]
+    pub const fn unprovable() -> Self {
+        Self(ExclusiveTokenInner::Unprovable)
+    }
+
+    #[must_use]
+    pub const fn is_unprovable(self) -> bool {
+        matches!(self.0, ExclusiveTokenInner::Unprovable)
+    }
+}
+
+enum StripeLockSet {
+    Empty,
+    One(usize),
+    Two([usize; 2]),
+    Many(Vec<usize>),
+}
+
+impl StripeLockSet {
+    fn for_range(pa: u64, len: usize) -> Self {
+        if len == 0 {
+            return Self::Empty;
+        }
+        let first_g = pa >> EXCLUSIVE_GRANULE_SHIFT;
+        let last_g = pa.saturating_add(len as u64 - 1) >> EXCLUSIVE_GRANULE_SHIFT;
+        let count = last_g - first_g + 1;
+        let mask = EXCLUSIVE_STRIPE_COUNT - 1;
+        if count == 1 {
+            return Self::One((first_g as usize) & mask);
+        }
+        if count == 2 {
+            let a = (first_g as usize) & mask;
+            let b = (last_g as usize) & mask;
+            return if a < b {
+                Self::Two([a, b])
+            } else {
+                Self::Two([b, a])
+            };
+        }
+        if count >= EXCLUSIVE_STRIPE_COUNT as u64 {
+            return Self::Many((0..EXCLUSIVE_STRIPE_COUNT).collect());
+        }
+        let mut idxs: Vec<usize> = (first_g..=last_g).map(|g| (g as usize) & mask).collect();
+        idxs.sort_unstable();
+        idxs.dedup();
+        Self::Many(idxs)
+    }
+}
+
+enum HeldStripes {
+    Empty,
+    One(usize, u64),
+    Two([(usize, u64); 2]),
+    Many(Vec<(usize, u64)>),
+}
+
+struct StripeGuard<'a> {
+    table: &'a ExclusiveGranuleTable,
+    held: HeldStripes,
+    advance: bool,
+}
+
+impl Drop for StripeGuard<'_> {
+    fn drop(&mut self) {
+        let delta = if self.advance { STRIPE_GEN_STEP } else { 0 };
+        match &self.held {
+            HeldStripes::Empty => {}
+            HeldStripes::One(idx, epoch) => {
+                self.table.stripes[*idx].store(epoch.wrapping_add(delta), HostOrdering::Release);
+            }
+            HeldStripes::Two([(i0, g0), (i1, g1)]) => {
+                self.table.stripes[*i1].store(g1.wrapping_add(delta), HostOrdering::Release);
+                self.table.stripes[*i0].store(g0.wrapping_add(delta), HostOrdering::Release);
+            }
+            HeldStripes::Many(entries) => {
+                for &(idx, epoch) in entries.iter().rev() {
+                    self.table.stripes[idx].store(epoch.wrapping_add(delta), HostOrdering::Release);
+                }
+            }
+        }
+    }
+}
+
+/// Shared striped 64-byte granule monitor and mutual-exclusion table
+/// (Arm ARM DDI 0487 B2.9.4 Global Exclusive Monitor).
+///
+/// Every stripe holds a single `AtomicU64` whose bit 0 is an exclusive
+/// critical-section lock and whose upper 63 bits form a monotonic even write
+/// generation. Any write to a 64-byte physical granule acquires its stripe(s)
+/// in strictly ascending order and advances the generation by `+2`, invalidating
+/// every peer reservation on that granule — including A→B→A writes and writes
+/// to a different word in the same 64-byte granule — while strictly ordering
+/// mixed-width guest accesses (including 128-bit `LDXP`/`STXP` vs 64-bit or
+/// 1-byte accesses) with happens-before edges.
+#[derive(Debug)]
+pub struct ExclusiveGranuleTable {
+    stripes: Box<[AtomicU64]>,
+}
+
+impl Default for ExclusiveGranuleTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExclusiveGranuleTable {
+    #[must_use]
+    pub fn new() -> Self {
+        let mut stripes = Vec::with_capacity(EXCLUSIVE_STRIPE_COUNT);
+        for _ in 0..EXCLUSIVE_STRIPE_COUNT {
+            stripes.push(AtomicU64::new(0));
+        }
+        Self {
+            stripes: stripes.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    const fn stripe_index(pa: u64) -> usize {
+        ((pa >> EXCLUSIVE_GRANULE_SHIFT) as usize) & (EXCLUSIVE_STRIPE_COUNT - 1)
+    }
+
+    fn lock_stripe(&self, idx: usize) -> u64 {
+        let stripe = &self.stripes[idx];
+        loop {
+            let observed = stripe.load(HostOrdering::Relaxed);
+            if observed & STRIPE_LOCK_BIT != 0 {
+                exclusive_spin_hint();
+                continue;
+            }
+            if stripe
+                .compare_exchange_weak(
+                    observed,
+                    observed | STRIPE_LOCK_BIT,
+                    HostOrdering::Acquire,
+                    HostOrdering::Relaxed,
+                )
+                .is_ok()
+            {
+                return observed;
+            }
+        }
+    }
+
+    fn lock_range(&self, pa: u64, len: usize) -> StripeGuard<'_> {
+        let held = match StripeLockSet::for_range(pa, len) {
+            StripeLockSet::Empty => HeldStripes::Empty,
+            StripeLockSet::One(idx) => HeldStripes::One(idx, self.lock_stripe(idx)),
+            StripeLockSet::Two([i0, i1]) => {
+                let g0 = self.lock_stripe(i0);
+                let g1 = self.lock_stripe(i1);
+                HeldStripes::Two([(i0, g0), (i1, g1)])
+            }
+            StripeLockSet::Many(idxs) => {
+                let mut locked = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    locked.push((idx, self.lock_stripe(idx)));
+                }
+                HeldStripes::Many(locked)
+            }
+        };
+        StripeGuard {
+            table: self,
+            held,
+            advance: false,
+        }
+    }
+
+    /// Acquire the single 64-byte granule stripe containing `pa` for a
+    /// `LoadExclusive`, minting an [`ExclusiveToken`] for its exact observed
+    /// write generation. Releases the stripe without advancing its generation.
+    pub fn with_read_lock<R>(&self, pa: u64, f: impl FnOnce(ExclusiveToken) -> R) -> R {
+        let idx = Self::stripe_index(pa);
+        let epoch = self.lock_stripe(idx);
+        let _guard = StripeGuard {
+            table: self,
+            held: HeldStripes::One(idx, epoch),
+            advance: false,
+        };
+        f(ExclusiveToken(ExclusiveTokenInner::Granule(epoch)))
+    }
+
+    /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
+    /// order for a synchronized read, releasing without advancing generation.
+    pub fn with_read_range<R>(&self, pa: u64, len: usize, f: impl FnOnce() -> R) -> R {
+        let _guard = self.lock_range(pa, len);
+        f()
+    }
+
+    /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
+    /// order for a write. Advances the generation by `+2` iff `f` returns `Ok`;
+    /// on `Err` or panic, unlocks without bumping the generation.
+    pub fn with_write_range<R, E>(
+        &self,
+        pa: u64,
+        len: usize,
+        f: impl FnOnce() -> Result<R, E>,
+    ) -> Result<R, E> {
+        let mut guard = self.lock_range(pa, len);
+        let value = f()?;
+        guard.advance = true;
+        Ok(value)
+    }
+
+    /// Advance the write generation of every granule stripe covering
+    /// `[pa, pa + len)` (used after a host-shared ABI atomic write so any
+    /// guest monitor observing that stripe is invalidated).
+    pub fn bump_write_range(&self, pa: u64, len: usize) {
+        let mut guard = self.lock_range(pa, len);
+        guard.advance = true;
+    }
+
+    /// Attempt to commit a `StoreExclusive` at `pa` under `token`.
+    ///
+    /// Returns `Ok(None)` without calling `f` if `token` is unprovable or if
+    /// ANY observer wrote ANY byte in the 64-byte granule since `token` was
+    /// minted (including A→B→A and writes to another word in the granule).
+    /// Otherwise holds exclusive mutual exclusion on the granule stripe while
+    /// `f` runs, advancing the generation by `+2` iff `f` returns `Ok`.
+    pub fn try_exclusive_commit<R, E>(
+        &self,
+        pa: u64,
+        token: ExclusiveToken,
+        f: impl FnOnce() -> Result<R, E>,
+    ) -> Result<Option<R>, E> {
+        let ExclusiveTokenInner::Granule(expected) = token.0 else {
+            return Ok(None);
+        };
+        let idx = Self::stripe_index(pa);
+        let stripe = &self.stripes[idx];
+        loop {
+            match stripe.compare_exchange_weak(
+                expected,
+                expected | STRIPE_LOCK_BIT,
+                HostOrdering::Acquire,
+                HostOrdering::Acquire,
+            ) {
+                Ok(_) => {
+                    let mut guard = StripeGuard {
+                        table: self,
+                        held: HeldStripes::One(idx, expected),
+                        advance: false,
+                    };
+                    let value = f()?;
+                    guard.advance = true;
+                    return Ok(Some(value));
+                }
+                Err(observed) if observed == (expected | STRIPE_LOCK_BIT) => {
+                    // Another thread transiently holds the read/commit lock at
+                    // this exact generation; wait for it to either release at
+                    // `expected` (reader) or advance to `expected + 2` (writer).
+                    exclusive_spin_hint();
+                }
+                Err(_) => return Ok(None),
+            }
+        }
+    }
+}
+
 /// Guest memory as the handlers see it. Little-endian data. Addresses are
 /// physical: with SCTLR_EL1.M clear they equal the virtual address, with M
 /// set they are the stage-1 output.
@@ -95,7 +520,7 @@ pub trait GuestMemory {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault>;
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault>;
 
-    /// Naturally aligned, host-coherent atomic load of `width` bytes.
+    /// Naturally aligned, coherent atomic load of `width` bytes.
     fn atomic_load(
         &mut self,
         address: VirtualAddress,
@@ -107,7 +532,7 @@ pub trait GuestMemory {
         Ok(u64::from_le_bytes(bytes))
     }
 
-    /// Naturally aligned, host-coherent atomic store of `width` bytes.
+    /// Naturally aligned, coherent atomic store of `width` bytes.
     fn atomic_store(
         &mut self,
         address: VirtualAddress,
@@ -118,10 +543,11 @@ pub trait GuestMemory {
         self.write(address, &value.to_le_bytes()[..width.bytes()])
     }
 
-    /// Naturally aligned, host-coherent compare-and-swap of `width` bytes.
-    /// Returns `Ok(true)` iff memory equalled `expected` (truncated to `width`)
-    /// and was atomically replaced with `desired`.
-    fn atomic_compare_exchange(
+    /// Naturally aligned, coherent ARMv8.1 LSE compare-and-swap of `width`
+    /// bytes. Returns the previous zero-extended value observed in memory
+    /// (replacing memory with `desired` iff the observed value equalled
+    /// `expected & width.mask()`).
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -129,65 +555,80 @@ pub trait GuestMemory {
         desired: u64,
         _success: AtomicOrdering,
         _failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         let current = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        if current != (expected & width.mask()) {
-            return Ok(false);
+        if current == (expected & width.mask()) {
+            self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
         }
-        self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
-        Ok(true)
+        Ok(current)
     }
 
-    /// Naturally aligned, host-coherent atomic fetch-add of `width` bytes.
+    /// Naturally aligned, coherent ARMv8.1 LSE atomic RMW (`LDADD`/`LDCLR`/
+    /// `LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/`LDUMAX`/`LDUMIN`/`SWP`).
     /// Returns the previous zero-extended value.
-    fn atomic_fetch_add(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
-        addend: u64,
+        op: AtomicRmwOp,
+        operand: u64,
         _ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         let old = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        let next = old.wrapping_add(addend) & width.mask();
+        let next = apply_atomic_rmw(width, op, old, operand);
         self.atomic_store(address, width, next, AtomicOrdering::Relaxed)?;
         Ok(old)
     }
 
-    /// 16-byte aligned, host-coherent 128-bit load returning `(lo, hi)`.
-    fn atomic_load_u128(
+    /// Load-Exclusive (`LDXR`/`LDAXR`/`LDXP`/`LDAXP`) returning the loaded
+    /// value and an unforgeable [`ExclusiveToken`] bound to the 64-byte granule
+    /// generation. Defaults fail closed (`ExclusiveToken::unprovable()`) so
+    /// providers that do not wire an [`ExclusiveGranuleTable`] never silently
+    /// fall back to value-CAS.
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
-        _ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        let mut bytes = [0u8; 16];
-        self.read(address, &mut bytes)?;
-        let lo = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let hi = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        Ok((lo, hi))
+        shape: ExclusiveShape,
+        ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        let value = match shape {
+            ExclusiveShape::Scalar(width) => {
+                ExclusiveValue::Scalar(self.atomic_load(address, width, ordering)?)
+            }
+            ExclusiveShape::PairU64 => {
+                let lo = self.atomic_load(address, AtomicWidth::U32, ordering)? as u32;
+                let hi = self.atomic_load(
+                    VirtualAddress(address.0.wrapping_add(4)),
+                    AtomicWidth::U32,
+                    ordering,
+                )? as u32;
+                ExclusiveValue::PairU64(lo, hi)
+            }
+            ExclusiveShape::PairU128 => {
+                let lo = self.atomic_load(address, AtomicWidth::U64, ordering)?;
+                let hi = self.atomic_load(
+                    VirtualAddress(address.0.wrapping_add(8)),
+                    AtomicWidth::U64,
+                    ordering,
+                )?;
+                ExclusiveValue::PairU128(lo, hi)
+            }
+        };
+        Ok((value, ExclusiveToken::unprovable()))
     }
 
-    /// 16-byte aligned, host-coherent 128-bit compare-and-swap over `(lo, hi)`.
-    fn atomic_compare_exchange_u128(
+    /// Store-Exclusive (`STXR`/`STLXR`/`STXP`/`STLXP`) committing `value` iff
+    /// `token` still matches the 64-byte granule generation with zero
+    /// intervening observer writes. Defaults fail closed (`Ok(false)`).
+    fn exclusive_store(
         &mut self,
-        address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        _success: AtomicOrdering,
-        _failure: AtomicOrdering,
+        _address: VirtualAddress,
+        _token: ExclusiveToken,
+        _shape: ExclusiveShape,
+        _value: ExclusiveValue,
+        _ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        let current = self.atomic_load_u128(address, AtomicOrdering::Relaxed)?;
-        if current != expected {
-            return Ok(false);
-        }
-        let mut bytes = [0u8; 16];
-        bytes[0..8].copy_from_slice(&desired.0.to_le_bytes());
-        bytes[8..16].copy_from_slice(&desired.1.to_le_bytes());
-        self.write(address, &bytes)?;
-        Ok(true)
+        Ok(false)
     }
 
     /// Fetch instruction bytes from a physical address. Defaults to
@@ -373,7 +814,7 @@ pub trait InlineRunMemory<'run> {
         self.write(address, &value.to_le_bytes()[..width.bytes()])
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -381,61 +822,69 @@ pub trait InlineRunMemory<'run> {
         desired: u64,
         _success: AtomicOrdering,
         _failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         let current = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        if current != (expected & width.mask()) {
-            return Ok(false);
+        if current == (expected & width.mask()) {
+            self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
         }
-        self.atomic_store(address, width, desired, AtomicOrdering::Relaxed)?;
-        Ok(true)
+        Ok(current)
     }
 
-    fn atomic_fetch_add(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
-        addend: u64,
+        op: AtomicRmwOp,
+        operand: u64,
         _ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
         let old = self.atomic_load(address, width, AtomicOrdering::Relaxed)?;
-        let next = old.wrapping_add(addend) & width.mask();
+        let next = apply_atomic_rmw(width, op, old, operand);
         self.atomic_store(address, width, next, AtomicOrdering::Relaxed)?;
         Ok(old)
     }
 
-    fn atomic_load_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
-        _ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        let mut bytes = [0u8; 16];
-        self.read(address, &mut bytes)?;
-        let lo = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let hi = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        Ok((lo, hi))
+        shape: ExclusiveShape,
+        ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        let value = match shape {
+            ExclusiveShape::Scalar(width) => {
+                ExclusiveValue::Scalar(self.atomic_load(address, width, ordering)?)
+            }
+            ExclusiveShape::PairU64 => {
+                let lo = self.atomic_load(address, AtomicWidth::U32, ordering)? as u32;
+                let hi = self.atomic_load(
+                    VirtualAddress(address.0.wrapping_add(4)),
+                    AtomicWidth::U32,
+                    ordering,
+                )? as u32;
+                ExclusiveValue::PairU64(lo, hi)
+            }
+            ExclusiveShape::PairU128 => {
+                let lo = self.atomic_load(address, AtomicWidth::U64, ordering)?;
+                let hi = self.atomic_load(
+                    VirtualAddress(address.0.wrapping_add(8)),
+                    AtomicWidth::U64,
+                    ordering,
+                )?;
+                ExclusiveValue::PairU128(lo, hi)
+            }
+        };
+        Ok((value, ExclusiveToken::unprovable()))
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_store(
         &mut self,
-        address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        _success: AtomicOrdering,
-        _failure: AtomicOrdering,
+        _address: VirtualAddress,
+        _token: ExclusiveToken,
+        _shape: ExclusiveShape,
+        _value: ExclusiveValue,
+        _ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
-        let current = self.atomic_load_u128(address, AtomicOrdering::Relaxed)?;
-        if current != expected {
-            return Ok(false);
-        }
-        let mut bytes = [0u8; 16];
-        bytes[0..8].copy_from_slice(&desired.0.to_le_bytes());
-        bytes[8..16].copy_from_slice(&desired.1.to_le_bytes());
-        self.write(address, &bytes)?;
-        Ok(true)
+        Ok(false)
     }
 
     fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
@@ -513,7 +962,7 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
         self.0.atomic_store(address, width, value, ordering)
     }
 
-    fn atomic_compare_exchange(
+    fn atomic_compare_exchange_value(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
@@ -521,39 +970,41 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
         desired: u64,
         success: AtomicOrdering,
         failure: AtomicOrdering,
-    ) -> Result<bool, MemoryFault> {
+    ) -> Result<u64, MemoryFault> {
         self.0
-            .atomic_compare_exchange(address, width, expected, desired, success, failure)
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
     }
 
-    fn atomic_fetch_add(
+    fn atomic_rmw(
         &mut self,
         address: VirtualAddress,
         width: AtomicWidth,
-        addend: u64,
+        op: AtomicRmwOp,
+        operand: u64,
         ordering: AtomicOrdering,
     ) -> Result<u64, MemoryFault> {
-        self.0.atomic_fetch_add(address, width, addend, ordering)
+        self.0.atomic_rmw(address, width, op, operand, ordering)
     }
 
-    fn atomic_load_u128(
+    fn exclusive_load(
         &mut self,
         address: VirtualAddress,
+        shape: ExclusiveShape,
         ordering: AtomicOrdering,
-    ) -> Result<(u64, u64), MemoryFault> {
-        self.0.atomic_load_u128(address, ordering)
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        self.0.exclusive_load(address, shape, ordering)
     }
 
-    fn atomic_compare_exchange_u128(
+    fn exclusive_store(
         &mut self,
         address: VirtualAddress,
-        expected: (u64, u64),
-        desired: (u64, u64),
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        ordering: AtomicOrdering,
     ) -> Result<bool, MemoryFault> {
         self.0
-            .atomic_compare_exchange_u128(address, expected, desired, success, failure)
+            .exclusive_store(address, token, shape, value, ordering)
     }
 
     fn fetch(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
@@ -593,29 +1044,19 @@ impl<M: GuestMemory + ?Sized> InlineRunMemory<'_> for UnpinnedRunView<'_, M> {
     }
 }
 
-/// 64-byte exclusive reservation granule mask (matching `DC_ZVA_BYTES` /
-/// `CTR_EL0.ERG`).
-const EXCLUSIVE_GRANULE_MASK: u64 = !63;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExclusiveAccess {
-    Scalar { width: AtomicWidth, expected: u64 },
-    PairU64 { expected: u64 },
-    PairU128 { expected: (u64, u64) },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ExclusiveReservation {
     va: u64,
     pa: u64,
-    access: ExclusiveAccess,
+    shape: ExclusiveShape,
+    token: ExclusiveToken,
 }
 
-/// The virtual per-CPU exclusive monitor (D1.7 local monitor): a host
-/// reservation never survives a handler, so the monitor records the guest VA,
-/// translated physical address, access shape, and observed value so that
-/// `StoreExclusive` commits via host-coherent CAS against concurrent host
-/// threads (e.g. `WaitService` mutating `ZoneTables`).
+/// The virtual per-CPU exclusive monitor (Arm ARM DDI 0487 B2.9.2 local
+/// monitor): records the guest VA, translated physical address, access shape,
+/// and opaque [`ExclusiveToken`] minted by the provider's
+/// [`ExclusiveGranuleTable`] so `StoreExclusive` commits iff no observer wrote
+/// any byte in the 64-byte Exclusives Reservation Granule in between.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ExclusiveMonitor {
     reservation: Option<ExclusiveReservation>,
@@ -1572,37 +2013,31 @@ fn memory_operation(
                     } else {
                         AtomicOrdering::Relaxed
                     };
-                    let reservation = match (t.second, width) {
-                        (None, width) => {
-                            let val = memory.atomic_load(VirtualAddress(pa), width, ordering)?;
-                            set_operand(cpu, t.first, val);
-                            ExclusiveAccess::Scalar {
-                                width,
-                                expected: val,
-                            }
-                        }
-                        (Some(second), AtomicWidth::U32) => {
-                            let packed = memory.atomic_load(
-                                VirtualAddress(pa),
-                                AtomicWidth::U64,
-                                ordering,
-                            )?;
-                            set_operand(cpu, t.first, packed & 0xffff_ffff);
-                            set_operand(cpu, second, packed >> 32);
-                            ExclusiveAccess::PairU64 { expected: packed }
-                        }
-                        (Some(second), AtomicWidth::U64) => {
-                            let (lo, hi) = memory.atomic_load_u128(VirtualAddress(pa), ordering)?;
-                            set_operand(cpu, t.first, lo);
-                            set_operand(cpu, second, hi);
-                            ExclusiveAccess::PairU128 { expected: (lo, hi) }
-                        }
+                    let shape = match (t.second, width) {
+                        (None, width) => ExclusiveShape::Scalar(width),
+                        (Some(_), AtomicWidth::U32) => ExclusiveShape::PairU64,
+                        (Some(_), AtomicWidth::U64) => ExclusiveShape::PairU128,
                         (Some(_), _) => return Ok(None),
                     };
+                    let (value, token) =
+                        memory.exclusive_load(VirtualAddress(pa), shape, ordering)?;
+                    match (t.second, value) {
+                        (None, ExclusiveValue::Scalar(val)) => set_operand(cpu, t.first, val),
+                        (Some(second), ExclusiveValue::PairU64(lo, hi)) => {
+                            set_operand(cpu, t.first, u64::from(lo));
+                            set_operand(cpu, second, u64::from(hi));
+                        }
+                        (Some(second), ExclusiveValue::PairU128(lo, hi)) => {
+                            set_operand(cpu, t.first, lo);
+                            set_operand(cpu, second, hi);
+                        }
+                        _ => return Ok(None),
+                    }
                     monitor.reservation = Some(ExclusiveReservation {
                         va: address,
                         pa,
-                        access: reservation,
+                        shape,
+                        token,
                     });
                 }
                 AtomicTransferKind::StoreExclusive { release, status } => {
@@ -1611,59 +2046,43 @@ fn memory_operation(
                     } else {
                         AtomicOrdering::Relaxed
                     };
-                    let matched = monitor.reservation.filter(|res| {
-                        res.va == address
-                            && match (t.second, width, res.access) {
-                                (None, w, ExclusiveAccess::Scalar { width: rw, .. }) => w == rw,
-                                (Some(_), AtomicWidth::U32, ExclusiveAccess::PairU64 { .. }) => {
-                                    true
-                                }
-                                (Some(_), AtomicWidth::U64, ExclusiveAccess::PairU128 { .. }) => {
-                                    true
-                                }
-                                _ => false,
-                            }
-                    });
+                    let shape = match (t.second, width) {
+                        (None, width) => ExclusiveShape::Scalar(width),
+                        (Some(_), AtomicWidth::U32) => ExclusiveShape::PairU64,
+                        (Some(_), AtomicWidth::U64) => ExclusiveShape::PairU128,
+                        (Some(_), _) => return Ok(None),
+                    };
+                    let matched = monitor
+                        .reservation
+                        .filter(|res| res.va == address && res.shape == shape);
                     let succeeded = if let Some(res) = matched {
                         let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
                         if pa != res.pa {
                             false
                         } else {
-                            match (t.second, res.access) {
-                                (None, ExclusiveAccess::Scalar { width, expected }) => memory
-                                    .atomic_compare_exchange(
-                                        VirtualAddress(pa),
-                                        width,
-                                        expected,
+                            let desired = match (t.second, shape) {
+                                (None, ExclusiveShape::Scalar(w)) => {
+                                    ExclusiveValue::Scalar(operand(cpu, t.first) & w.mask())
+                                }
+                                (Some(second), ExclusiveShape::PairU64) => ExclusiveValue::PairU64(
+                                    operand(cpu, t.first) as u32,
+                                    operand(cpu, second) as u32,
+                                ),
+                                (Some(second), ExclusiveShape::PairU128) => {
+                                    ExclusiveValue::PairU128(
                                         operand(cpu, t.first),
-                                        success_ord,
-                                        AtomicOrdering::Relaxed,
-                                    )?,
-                                (Some(second), ExclusiveAccess::PairU64 { expected }) => {
-                                    let lo = operand(cpu, t.first) & 0xffff_ffff;
-                                    let hi = operand(cpu, second) & 0xffff_ffff;
-                                    let desired = lo | (hi << 32);
-                                    memory.atomic_compare_exchange(
-                                        VirtualAddress(pa),
-                                        AtomicWidth::U64,
-                                        expected,
-                                        desired,
-                                        success_ord,
-                                        AtomicOrdering::Relaxed,
-                                    )?
+                                        operand(cpu, second),
+                                    )
                                 }
-                                (Some(second), ExclusiveAccess::PairU128 { expected }) => {
-                                    let desired = (operand(cpu, t.first), operand(cpu, second));
-                                    memory.atomic_compare_exchange_u128(
-                                        VirtualAddress(pa),
-                                        expected,
-                                        desired,
-                                        success_ord,
-                                        AtomicOrdering::Relaxed,
-                                    )?
-                                }
-                                _ => false,
-                            }
+                                _ => return Ok(None),
+                            };
+                            memory.exclusive_store(
+                                VirtualAddress(pa),
+                                res.token,
+                                shape,
+                                desired,
+                                success_ord,
+                            )?
                         }
                     } else {
                         false
@@ -1673,7 +2092,7 @@ fn memory_operation(
                 }
             }
         }
-        Instruction::AtomicAdd(a) => {
+        Instruction::AtomicRmw(a) => {
             let Some(width) = AtomicWidth::from_memory_size(a.size) else {
                 return Ok(None);
             };
@@ -1690,12 +2109,223 @@ fn memory_operation(
                 (false, true) => AtomicOrdering::Release,
                 (true, true) => AtomicOrdering::AcqRel,
             };
-            let addend = operand(cpu, a.source);
-            let old = memory.atomic_fetch_add(VirtualAddress(pa), width, addend, ordering)?;
+            let src = operand(cpu, a.source);
+            let old = memory.atomic_rmw(VirtualAddress(pa), width, a.op, src, ordering)?;
             monitor.invalidate_range(pa, width.bytes());
             set_operand(cpu, a.destination, old);
+        }
+        Instruction::AtomicCas(c) => {
+            let Some(width) = AtomicWidth::from_memory_size(c.size) else {
+                return Ok(None);
+            };
+            let address = operand(cpu, c.base);
+            // TranslateAddressForAtomicAccess checks alignment as a read.
+            check_alignment(address, width.bytes() as u64, DataAccess::Read)?;
+            let data = DataAccessor {
+                class: AccessClass::Ordinary,
+            };
+            let pa = data.translate_aligned(cpu, memory, address, LeafAccess::Write)?;
+            let success_ord = match (c.acquire, c.release) {
+                (false, false) => AtomicOrdering::Relaxed,
+                (true, false) => AtomicOrdering::Acquire,
+                (false, true) => AtomicOrdering::Release,
+                (true, true) => AtomicOrdering::AcqRel,
+            };
+            let failure_ord = if c.acquire {
+                AtomicOrdering::Acquire
+            } else {
+                AtomicOrdering::Relaxed
+            };
+            let expected = operand(cpu, c.compare);
+            let desired = operand(cpu, c.value);
+            let old = memory.atomic_compare_exchange_value(
+                VirtualAddress(pa),
+                width,
+                expected,
+                desired,
+                success_ord,
+                failure_ord,
+            )?;
+            monitor.invalidate_range(pa, width.bytes());
+            set_operand(cpu, c.compare, old);
         }
         _ => return Ok(None),
     }
     Ok(Some(()))
+}
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_models {
+    use super::*;
+    use loom::sync::{Arc, Mutex};
+    use loom::thread;
+
+    /// Exhaustively verify under Loom that concurrent 128-bit `LDXP`/`STXP`
+    /// (two 64-bit halves under `ExclusiveGranuleTable`) racing against a
+    /// 64-bit upper-word write never overlaps in the critical section
+    /// (`try_lock` succeeds on every interleaving -> strict happens-before,
+    /// zero mixed-size concurrent access) and loses zero updates.
+    #[test]
+    fn loom_pair128_exclusive_vs_u64_peer_is_race_free_and_lossless() {
+        loom::model(|| {
+            let table = Arc::new(ExclusiveGranuleTable::new());
+            let storage = Arc::new(Mutex::new([0u8; 128]));
+
+            let t_peer = Arc::clone(&table);
+            let s_peer = Arc::clone(&storage);
+            let peer = thread::spawn(move || {
+                // Coherent 64-bit increment on upper word (+8) of granule 0.
+                t_peer
+                    .with_write_range(8, 8, || -> Result<(), ()> {
+                        let mut bytes = s_peer
+                            .try_lock()
+                            .expect("DATA RACE: concurrent write inside granule stripe lock");
+                        let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                        bytes[8..16].copy_from_slice(&hi.wrapping_add(1).to_le_bytes());
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+
+            // Guest 128-bit LDAXP/STLXP retry loop on [0..16] incrementing both
+            // lo (+0) and hi (+8) atomically as two 64-bit halves under the
+            // granule stripe lock.
+            loop {
+                let ((lo, hi), token) = table.with_read_lock(0, |token| {
+                    let bytes = storage
+                        .try_lock()
+                        .expect("DATA RACE: concurrent read inside granule stripe lock");
+                    let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                    let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                    ((lo, hi), token)
+                });
+                let committed = table
+                    .try_exclusive_commit(0, token, || -> Result<(), ()> {
+                        let mut bytes = storage
+                            .try_lock()
+                            .expect("DATA RACE: concurrent STXP inside granule stripe lock");
+                        bytes[0..8].copy_from_slice(&lo.wrapping_add(1).to_le_bytes());
+                        bytes[8..16].copy_from_slice(&hi.wrapping_add(1).to_le_bytes());
+                        Ok(())
+                    })
+                    .unwrap();
+                if committed.is_some() {
+                    break;
+                }
+            }
+
+            peer.join().unwrap();
+            let bytes = storage.try_lock().expect("quiesced after join");
+            let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+            let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+            assert_eq!((lo, hi), (1, 2));
+        });
+    }
+
+    /// Exhaustively verify under Loom that an intervening A->B->A peer write
+    /// and a peer write to another word in the same 64-byte granule ALWAYS
+    /// invalidate `try_exclusive_commit`, while a write to a different granule
+    /// (+64) lets `try_exclusive_commit` succeed.
+    #[test]
+    fn loom_aba_and_same_granule_other_word_always_fail_stxr() {
+        loom::model(|| {
+            let table = Arc::new(ExclusiveGranuleTable::new());
+            let storage = Arc::new(Mutex::new([0u8; 128]));
+
+            // Seed initial value A = 0x11 at offset 0.
+            table
+                .with_write_range(0, 1, || -> Result<(), ()> {
+                    storage.try_lock().expect("seed lock")[0] = 0x11;
+                    Ok(())
+                })
+                .unwrap();
+
+            // Guest LDXRB samples token before peer runs.
+            let (obs, token) = table.with_read_lock(0, |token| {
+                let v = storage.try_lock().expect("read lock")[0];
+                (v, token)
+            });
+            assert_eq!(obs, 0x11);
+
+            let t_peer = Arc::clone(&table);
+            let s_peer = Arc::clone(&storage);
+            let peer = thread::spawn(move || {
+                // Peer writes A -> B -> A on byte 0.
+                t_peer
+                    .with_write_range(0, 1, || -> Result<(), ()> {
+                        s_peer.try_lock().expect("peer B lock")[0] = 0x22;
+                        Ok(())
+                    })
+                    .unwrap();
+                t_peer
+                    .with_write_range(0, 1, || -> Result<(), ()> {
+                        s_peer.try_lock().expect("peer A lock")[0] = 0x11;
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            peer.join().unwrap();
+
+            // Guest STXRB MUST fail even though byte 0 is 0x11 again.
+            let committed = table
+                .try_exclusive_commit(0, token, || -> Result<(), ()> {
+                    storage.try_lock().expect("commit lock")[0] = 0xff;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(committed.is_none(), "STXRB must fail after A->B->A");
+            assert_eq!(storage.try_lock().expect("check A")[0], 0x11);
+
+            // Same-granule different-word (+56) must invalidate reservation on 0.
+            let token2 = table.with_read_lock(0, |t| t);
+            let t_peer2 = Arc::clone(&table);
+            let s_peer2 = Arc::clone(&storage);
+            let peer2 = thread::spawn(move || {
+                t_peer2
+                    .with_write_range(56, 8, || -> Result<(), ()> {
+                        s_peer2.try_lock().expect("same-granule lock")[56..64]
+                            .copy_from_slice(&0xdead_beefu64.to_le_bytes());
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            peer2.join().unwrap();
+            let committed2 = table
+                .try_exclusive_commit(0, token2, || -> Result<(), ()> {
+                    storage.try_lock().expect("commit2 lock")[0] = 0xee;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                committed2.is_none(),
+                "STXR must fail after same-granule different-word write"
+            );
+
+            // Different granule (+64) must allow commit.
+            let token3 = table.with_read_lock(0, |t| t);
+            let t_peer3 = Arc::clone(&table);
+            let s_peer3 = Arc::clone(&storage);
+            let peer3 = thread::spawn(move || {
+                t_peer3
+                    .with_write_range(64, 8, || -> Result<(), ()> {
+                        s_peer3.try_lock().expect("other-granule lock")[64..72]
+                            .copy_from_slice(&0xcafe_babeu64.to_le_bytes());
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            peer3.join().unwrap();
+            let committed3 = table
+                .try_exclusive_commit(0, token3, || -> Result<(), ()> {
+                    storage.try_lock().expect("commit3 lock")[0] = 0x77;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                committed3.is_some(),
+                "STXR must succeed after different-granule write"
+            );
+            assert_eq!(storage.try_lock().expect("check committed")[0], 0x77);
+        });
+    }
 }

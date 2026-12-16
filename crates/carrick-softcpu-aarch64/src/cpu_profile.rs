@@ -28,7 +28,9 @@ impl GuestCpuProfile {
 
     pub(crate) fn admits(self, instruction: Instruction, el: ExceptionLevel) -> bool {
         let required = match instruction {
-            Instruction::AtomicAdd(_) if el == ExceptionLevel::El0 => LinuxAarch64Hwcap::ATOMICS,
+            Instruction::AtomicRmw(_) | Instruction::AtomicCas(_) if el == ExceptionLevel::El0 => {
+                LinuxAarch64Hwcap::ATOMICS
+            }
             Instruction::SimdCompute(SimdCompute::FloatingPoint) => LinuxAarch64Hwcap::FP,
             Instruction::SimdCompute(SimdCompute::AdvancedSimd) | Instruction::SimdCopy(_) => {
                 LinuxAarch64Hwcap::ASIMD

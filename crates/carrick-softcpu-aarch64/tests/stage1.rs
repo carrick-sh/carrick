@@ -6,7 +6,8 @@
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Stop, run};
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    Event, ExclusiveMonitor, GuestMemory, MemoryFault, Outcome, execute,
+    AtomicOrdering, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape, ExclusiveToken,
+    ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
 };
 use carrick_softcpu_aarch64::mmu::Stage1Error;
 use carrick_softcpu_aarch64::state::*;
@@ -16,13 +17,16 @@ use std::collections::BTreeMap;
 
 const PAGE: u64 = 4096;
 
-/// Page-granular guest physical memory.
+/// Page-granular guest physical memory backed by `ExclusiveGranuleTable`.
 #[derive(Default)]
-struct Physical(BTreeMap<u64, Box<[u8; PAGE as usize]>>);
+struct Physical {
+    pages: BTreeMap<u64, Box<[u8; PAGE as usize]>>,
+    granules: ExclusiveGranuleTable,
+}
 
 impl Physical {
     fn back(&mut self, pa: u64) {
-        self.0
+        self.pages
             .entry(pa & !(PAGE - 1))
             .or_insert_with(|| Box::new([0; PAGE as usize]));
     }
@@ -35,12 +39,18 @@ impl Physical {
         u64::from_le_bytes(b)
     }
     fn byte(&mut self, a: u64) -> Result<&mut u8, MemoryFault> {
-        self.0
+        self.pages
             .get_mut(&(a & !(PAGE - 1)))
             .map(|p| &mut p[(a % PAGE) as usize])
             .ok_or(MemoryFault {
                 address: VirtualAddress(a),
             })
+    }
+    fn read_raw(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = *self.byte(address.0 + i as u64)?;
+        }
+        Ok(())
     }
 }
 
@@ -62,7 +72,72 @@ impl GuestMemory for Physical {
         for (i, b) in bytes.iter().enumerate() {
             *self.byte(address.0 + i as u64)? = *b;
         }
+        self.granules.bump_write_range(address.0, bytes.len());
         Ok(())
+    }
+    fn exclusive_load(
+        &mut self,
+        address: VirtualAddress,
+        shape: ExclusiveShape,
+        _ordering: AtomicOrdering,
+    ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
+        let mut buf = [0u8; 16];
+        self.read_raw(address, &mut buf[..shape.bytes()])?;
+        let token = self.granules.with_read_lock(address.0, |t| t);
+        let val = match shape {
+            ExclusiveShape::Scalar(width) => {
+                let mut b = [0u8; 8];
+                b[..width.bytes()].copy_from_slice(&buf[..width.bytes()]);
+                ExclusiveValue::Scalar(u64::from_le_bytes(b))
+            }
+            ExclusiveShape::PairU64 => ExclusiveValue::PairU64(
+                u32::from_le_bytes(buf[0..4].try_into().unwrap()),
+                u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+            ),
+            ExclusiveShape::PairU128 => ExclusiveValue::PairU128(
+                u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            ),
+        };
+        Ok((val, token))
+    }
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: ExclusiveToken,
+        shape: ExclusiveShape,
+        value: ExclusiveValue,
+        _ordering: AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        for i in 0..shape.bytes() as u64 {
+            self.byte(address.0 + i)?;
+        }
+        let committed = self.granules.try_exclusive_commit(address.0, token, || {
+            let mut buf = [0u8; 16];
+            match (shape, value) {
+                (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(v)) => {
+                    buf[..width.bytes()].copy_from_slice(&v.to_le_bytes()[..width.bytes()]);
+                }
+                (ExclusiveShape::PairU64, ExclusiveValue::PairU64(lo, hi)) => {
+                    buf[0..4].copy_from_slice(&lo.to_le_bytes());
+                    buf[4..8].copy_from_slice(&hi.to_le_bytes());
+                }
+                (ExclusiveShape::PairU128, ExclusiveValue::PairU128(lo, hi)) => {
+                    buf[0..8].copy_from_slice(&lo.to_le_bytes());
+                    buf[8..16].copy_from_slice(&hi.to_le_bytes());
+                }
+                _ => return Ok(()),
+            }
+            let pages = &mut self.pages;
+            for (i, b) in buf[..shape.bytes()].iter().enumerate() {
+                let a = address.0 + i as u64;
+                pages.get_mut(&(a & !(PAGE - 1))).ok_or(MemoryFault {
+                    address: VirtualAddress(a),
+                })?[(a % PAGE) as usize] = *b;
+            }
+            Ok(())
+        })?;
+        Ok(committed.is_some())
     }
 }
 
