@@ -2,22 +2,20 @@
  * Two live threads exercising blocking ring `epoll_pwait(2)` across zone-wait
  * IPC custody (#3901 Runtime P0-1) with zero timing sleeps.
  *
- * Protocol (100% deterministic on a single vCPU seat):
+ * Protocol (100% deterministic under fairness preemption and load):
  *   1. Root creates a ring pipe (`pipe_a`) and a ring epoll instance (`epfd`),
  *      registers `pipe_a[0]` with `EPOLLIN` and a 64-bit asymmetric cookie,
  *      spawns `worker` via `clone`, and immediately blocks in
  *      `epoll_pwait(epfd, &out_ev, 1, -1, NULL, 8)`.
- *   2. `worker` executes a host-crossing `mmap` + `munmap` pair, which forces
- *      the carrier to settle `root` into a host `BlockedContinuation::ZoneWait`
- *      holding `epoll_pwait`'s IPC custody token and adopts `worker` as a
- *      host-owned thread (`ExitHostAdopted`) loaded on seat 0.
- *   3. `worker` writes "EP" to `pipe_a[1]` (waking `root`'s parked record onto
- *      slot 0's run queue with `holds_custody() == true`) and immediately exits
- *      via raw `exit(0)`. Because `worker` is host-adopted (`live > 1`),
- *      `SYS_exit` forwards to the host, retires `worker`, and vacates seat 0
- *      (`mm = 0`), forcing `probe_zone_runnable` to resume `root` through
- *      `ZoneWaitEnding::Custody` -> shared `zone::resume_ipc_operation`
- *      (`ipc_custody_resumes >= 1`).
+ *   2. `worker` waits for one release byte `'K'` from stdin (fd 0). The host
+ *      witness (`ReportWatch`) writes `'K'` only after observing `root` parked
+ *      in `ZoneParkedObjectWait`, eliminating any scheduler race between
+ *      `clone` and `epoll_pwait`.
+ *   3. `worker` executes a host-crossing `mmap` + `munmap` pair, writes "EP"
+ *      to `pipe_a[1]` (waking `root`'s parked record onto slot 0's run queue
+ *      with `holds_custody() == true`), and immediately exits via raw `exit(0)`.
+ *      `root` resumes through `ZoneWaitEnding::Custody` -> shared
+ *      `zone::resume_ipc_operation` (`ipc_custody_resumes >= 1`).
  *   4. `root` verifies the returned event count, `EPOLLIN`, the 64-bit cookie,
  *      reads "EP" from `pipe_a[0]`, joins `worker` on `tidword`, writes
  *      "EPOLL\n" to stdout, and exits 42.
@@ -128,6 +126,11 @@ static volatile u32 worker_state = 0; /* 2 = ok, 3 = err */
 static unsigned char worker_stack[16384] __attribute__((aligned(16)));
 
 static __attribute__((noreturn, used)) void worker_entry(void) {
+    char release = 0;
+    if (sys3(63, 0, (u64)&release, 1) != 1 || release != 'K') {
+        __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
+        exit_thread(0);
+    }
     if (force_host_crossing() != 0) {
         __atomic_store_n(&worker_state, 3, __ATOMIC_RELEASE);
         exit_thread(0);

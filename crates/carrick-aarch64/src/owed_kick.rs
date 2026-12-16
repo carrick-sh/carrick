@@ -261,7 +261,15 @@ pub fn take_slot_resched_sgi_with_host_work(
     slot: carrick_el1_abi::SlotId,
     pending_host_work: bool,
 ) -> bool {
-    if zone.take_resched(slot) {
+    let owed = zone.take_resched(slot);
+    // One owner, no second slice clock for host-loaded slots (#4141): when a
+    // host-loaded thread runs on a scheduler-bound CPU, the neutral scheduler's
+    // preemption driver owns fairness preemption against zone-queued members.
+    // Consume any stale owed resched bit and suppress `GIC_RESCHED_INTID`.
+    if zone.slot_host_loaded_on_scheduler(slot) {
+        return false;
+    }
+    if owed {
         return true;
     }
     !pending_host_work && zone.slot(slot).queued() != 0 && zone.slot(slot).timer_cval() == 0
@@ -965,7 +973,15 @@ mod tests {
         // already set, and stop arming once EL1 arms timer_cval.
         let passes = OwedPasses::new();
         let rec: RecordId = zone
-            .current_or_new(slot, ThreadIdentity::default())
+            .current_or_new(
+                slot,
+                ThreadIdentity {
+                    tid: 1,
+                    serial: 1,
+                    mm: 0x1000,
+                    ..ThreadIdentity::default()
+                },
+            )
             .expect("record");
         assert!(zone.requeue_preempted(slot, rec, &passes).is_queued());
         assert_eq!(zone.slot(slot).queued(), 1);
@@ -977,5 +993,54 @@ mod tests {
         assert!(take_slot_resched_sgi_with_host_work(zone, slot, false));
         zone.slot(slot).set_timer_cval(1234);
         assert!(!take_slot_resched_sgi_with_host_work(zone, slot, false));
+
+        // #4141 (single slice owner): on a host-loaded slot bound to the
+        // neutral scheduler (`current == None`, `installed_space != 0`,
+        // `driver != None`, `bound_cpu != None`), suppress `GIC_RESCHED_INTID`
+        // (and consume any owed bit) so EL1 never runs a competing slice clock.
+        zone.slot(slot).set_timer_cval(0);
+        zone.drive(slot, 7, &OwedPasses::new());
+        zone.publish_slot(slot, 0x1000, Some(0), 0, &OwedPasses::new());
+        assert!(
+            zone.occupancy
+                .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, 0x1000)
+        );
+        assert!(zone.slot_host_loaded_on_scheduler(slot));
+        zone.owe_resched(slot);
+        assert!(
+            !take_slot_resched_sgi_with_host_work(zone, slot, false),
+            "host-loaded scheduler slot must not inject competing GIC_RESCHED_INTID"
+        );
+        // The owed bit was consumed: unbinding the slot must not replay it.
+        zone.publish_slot(slot, 0x1000, None, 0, &OwedPasses::new());
+        assert!(!zone.take_resched(slot));
+
+        // Negative control: a switched-in ring thread (`current != None`) on a
+        // bound scheduler slot still receives `GIC_RESCHED_INTID`.
+        zone.publish_slot(slot, 0x1000, Some(0), 0, &OwedPasses::new());
+        let rec2: RecordId = zone
+            .current_or_new(
+                slot,
+                ThreadIdentity {
+                    tid: 2,
+                    serial: 2,
+                    mm: 0x1000,
+                    ..ThreadIdentity::default()
+                },
+            )
+            .expect("second queued record");
+        assert!(
+            zone.requeue_preempted(slot, rec2, &OwedPasses::new())
+                .is_queued()
+        );
+        let _switched = zone
+            .switch_in_full(slot, &OwedPasses::new())
+            .expect("switch in ring thread");
+        assert!(zone.slot(slot).current().is_some());
+        assert_eq!(zone.slot(slot).queued(), 1);
+        assert!(
+            take_slot_resched_sgi_with_host_work(zone, slot, false),
+            "switched-in ring thread keeps EL1 GIC_RESCHED_INTID"
+        );
     }
 }
