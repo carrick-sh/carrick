@@ -1,6 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 const CACHE_WARM_PATCH_PATH: &str = "docs/ci/patches/3705-cache-warm.patch";
+const SOFT_A64_HEADROOM_PATCH_PATH: &str = "docs/ci/patches/4173-soft-aarch64-headroom.patch";
+const PENDING_CI_WORKFLOW_PATCHES: &[&str] = &[CACHE_WARM_PATCH_PATH, SOFT_A64_HEADROOM_PATCH_PATH];
 
 fn patch_already_applied(root: &std::path::Path, patch: &std::path::Path) -> bool {
     std::process::Command::new("git")
@@ -10,14 +12,18 @@ fn patch_already_applied(root: &std::path::Path, patch: &std::path::Path) -> boo
         .is_ok_and(|o| o.status.success())
 }
 
-/// Loads `.github/workflows/ci.yml`, applying the pending director workflow
-/// patch in an isolated temporary git tree while `CACHE_WARM_PATCH_PATH` is
-/// still unapplied (same handoff pattern as #1648). Once the director applies
-/// (and optionally removes) the patch file, this reads live `ci.yml`.
+/// Loads `.github/workflows/ci.yml`, applying any pending director workflow
+/// patch in an isolated temporary git tree while it is still unapplied (same
+/// handoff pattern as #1648 / #3705). Once the director applies (and removes)
+/// the patch file, this reads live `ci.yml`.
 fn load_ci_workflow_for_cache_warm() -> yaml_rust2::Yaml {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let patch = root.join(CACHE_WARM_PATCH_PATH);
-    let text = if patch.exists() && !patch_already_applied(&root, &patch) {
+    let pending: Vec<std::path::PathBuf> = PENDING_CI_WORKFLOW_PATCHES
+        .iter()
+        .map(|rel| root.join(rel))
+        .filter(|patch| patch.exists() && !patch_already_applied(&root, patch))
+        .collect();
+    let text = if !pending.is_empty() {
         let temp = tempfile::tempdir().unwrap();
         let init = std::process::Command::new("git")
             .current_dir(temp.path())
@@ -32,17 +38,19 @@ fn load_ci_workflow_for_cache_warm() -> yaml_rust2::Yaml {
             workflows_dir.join("ci.yml"),
         )
         .unwrap();
-        let applied = std::process::Command::new("git")
-            .current_dir(temp.path())
-            .args(["apply", patch.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            applied.status.success(),
-            "git apply {} failed: {}",
-            CACHE_WARM_PATCH_PATH,
-            String::from_utf8_lossy(&applied.stderr)
-        );
+        for patch in &pending {
+            let applied = std::process::Command::new("git")
+                .current_dir(temp.path())
+                .args(["apply", patch.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert!(
+                applied.status.success(),
+                "git apply {} failed: {}",
+                patch.display(),
+                String::from_utf8_lossy(&applied.stderr)
+            );
+        }
         std::fs::read_to_string(workflows_dir.join("ci.yml")).unwrap()
     } else {
         std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap()
@@ -140,8 +148,8 @@ fn only_trusted_warmer_publishes_bounded_shared_compiler_caches() {
     let entries = warmer["strategy"]["matrix"]["include"].as_vec().unwrap();
     assert_eq!(
         entries.len(),
-        7,
-        "cache-warm splits linux-x64 (3) + darwin-hosted (3) + linux-arm64 (1)"
+        8,
+        "cache-warm splits linux-x64 (3) + darwin-hosted (3) + linux-arm64 (2)"
     );
     let families: std::collections::BTreeSet<&str> = entries
         .iter()
@@ -1483,9 +1491,10 @@ fn cache_warm_script_dispatches_all_shards_and_refuses_unknown_pairs() {
             &stub,
             format!(
                 "#!/usr/bin/env bash\n\
-                 printf '{tool} %s | XTASK=%s | CC_FBSD=%s | CFLAGS_FBSD=%s | TARGET_DIR=%s\\n' \
+                 printf '{tool} %s | XTASK=%s | CC_FBSD=%s | CFLAGS_FBSD=%s | RELEASE_DA=%s | TARGET_DIR=%s\\n' \
                  \"$*\" \"${{CARRICK_XTASK_BIN:-}}\" \"${{CC_x86_64_unknown_freebsd:-}}\" \
-                 \"${{CFLAGS_x86_64_unknown_freebsd:-}}\" \"${{CARGO_TARGET_DIR:-}}\" >> '{}'\n",
+                 \"${{CFLAGS_x86_64_unknown_freebsd:-}}\" \"${{CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS:-}}\" \
+                 \"${{CARGO_TARGET_DIR:-}}\" >> '{}'\n",
                 log.display()
             ),
         );
@@ -1626,6 +1635,16 @@ fn cache_warm_script_dispatches_all_shards_and_refuses_unknown_pairs() {
         );
     }
 
+    // linux-arm64 shard: soft (#4173).
+    let (code, arm_soft, stderr) = run_shard(&["linux-arm64", "soft"]);
+    assert_eq!(code, Some(0), "linux-arm64/soft failed: {stderr}");
+    assert!(
+        arm_soft.contains(
+            "cargo test --locked --offline --release --no-run -p carrick-softcpu-aarch64 -p carrick-host-jit -p carrick-softcpu-aarch64-host | XTASK= | CC_FBSD= | CFLAGS_FBSD= | RELEASE_DA=true | TARGET_DIR="
+        ),
+        "linux-arm64/soft must warm exact release+debug-assertions soft-aarch64-native union:\n{arm_soft}"
+    );
+
     // No shard may override CARGO_TARGET_DIR (cache keys must match consumers).
     for recorded in [
         &linux_cross,
@@ -1635,6 +1654,7 @@ fn cache_warm_script_dispatches_all_shards_and_refuses_unknown_pairs() {
         &darwin_unit,
         &darwin_integration,
         &arm_all,
+        &arm_soft,
     ] {
         assert!(
             recorded.lines().all(|l| l.ends_with("TARGET_DIR=")),
@@ -1690,8 +1710,16 @@ fn cache_warm_matrix_shards_cross_sysroots_and_preserves_trust_boundary() {
         ("darwin-hosted", "unit", "macos-15"),
         ("darwin-hosted", "integration", "macos-15"),
         ("linux-arm64", "all", "ubuntu-24.04-arm"),
+        ("linux-arm64", "soft", "ubuntu-24.04-arm"),
     ]);
     assert_eq!(actual_pairs, expected_pairs);
+    let arm_soft = entries
+        .iter()
+        .find(|e| e["family"].as_str() == Some("linux-arm64") && e["shard"].as_str() == Some("soft"))
+        .expect("cache-warm must include linux-arm64/soft shard");
+    assert_eq!(arm_soft["cache-size"].as_str(), Some("512M"));
+    assert_eq!(arm_soft["gha-save"].as_bool(), Some(false));
+    assert_eq!(arm_soft["save-registry"].as_bool(), Some(false));
 
     let steps = warmer["steps"].as_vec().unwrap();
     // Cross toolchain apt restore/install and BSD sysroot restore/fetch run ONLY
@@ -2171,5 +2199,189 @@ fn ci_gate_recipes_isolate_fixture_policy_from_exported_rustc_wrapper() {
         allowed.status.success(),
         "env -u RUSTC_WRAPPER fixtures leaf-closure failed: {}",
         String::from_utf8_lossy(&allowed.stderr)
+    );
+}
+
+/// #4173: `soft-aarch64-native` must finish inside its existing 20-minute
+/// limit (never raising `timeout-minutes`) by unifying its debug, standalone
+/// EL1-image, and release compiles into one `--release` build with
+/// `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`, reusing both the compiled
+/// test binaries and the production `carrick-el1` ELF across the unit and
+/// ignored probe steps.
+#[test]
+fn soft_aarch64_native_unifies_single_release_build_within_existing_timeout() {
+    let workflow = load_ci_workflow_for_cache_warm();
+    let job = &workflow["jobs"]["soft-aarch64-native"];
+    assert_eq!(
+        job["timeout-minutes"].as_i64(),
+        Some(20),
+        "soft-aarch64-native must keep its existing 20-minute budget (raising timeout is a P0)"
+    );
+    assert_eq!(
+        job["env"]["CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS"].as_str(),
+        Some("true"),
+        "soft-aarch64-native must enable debug assertions on its unified release build"
+    );
+
+    let steps = job["steps"].as_vec().unwrap();
+    let build_step = steps
+        .iter()
+        .find(|s| {
+            s["run"]
+                .as_str()
+                .is_some_and(|r| r.contains("--no-run") && r.contains("json-render-diagnostics"))
+        })
+        .expect("soft-aarch64-native must have a single unified --release --no-run build step");
+    let build_run = build_step["run"].as_str().unwrap();
+    assert!(
+        build_run.contains("cargo test --locked --offline --release --no-run"),
+        "build step must compile locked offline release tests:\n{build_run}"
+    );
+    for pkg in [
+        "-p carrick-softcpu-aarch64",
+        "-p carrick-host-jit",
+        "-p carrick-softcpu-aarch64-host",
+    ] {
+        assert!(
+            build_run.contains(pkg),
+            "build step missing `{pkg}`:\n{build_run}"
+        );
+    }
+    assert!(
+        build_run.contains("CARRICK_A64_ELF="),
+        "build step must export CARRICK_A64_ELF from carrick-el1-image out_dir:\n{build_run}"
+    );
+
+    let unit_step = steps
+        .iter()
+        .find(|s| {
+            s["name"].as_str() == Some("Soft aarch64 unit and native execution witnesses")
+        })
+        .expect("missing unit witness step");
+    assert_eq!(
+        unit_step["timeout-minutes"].as_i64(),
+        Some(5),
+        "unit test step must stay separately time-bounded (5m)"
+    );
+    let unit_run = unit_step["run"].as_str().unwrap();
+    assert!(
+        unit_run.contains("cargo test --locked --offline --release")
+            && unit_run.contains("-p carrick-softcpu-aarch64")
+            && unit_run.contains("-p carrick-host-jit")
+            && unit_run.contains("-p carrick-softcpu-aarch64-host")
+            && !unit_run.contains("--no-run"),
+        "unit step must execute the unified release test suite without recompiling:\n{unit_run}"
+    );
+
+    let probe_step = steps
+        .iter()
+        .find(|s| s["name"].as_str() == Some("Production EL1 image boot probe"))
+        .expect("missing production EL1 boot probe step");
+    assert_eq!(
+        probe_step["timeout-minutes"].as_i64(),
+        Some(5),
+        "probe test step must stay separately time-bounded (5m)"
+    );
+    let probe_run = probe_step["run"].as_str().unwrap();
+    assert!(
+        probe_run.contains("cargo test --locked --offline --release")
+            && probe_run.contains("-p carrick-softcpu-aarch64")
+            && probe_run.contains("-p carrick-host-jit")
+            && probe_run.contains("-p carrick-softcpu-aarch64-host")
+            && probe_run.contains("--tests")
+            && probe_run.contains("--ignored"),
+        "probe step must execute ignored tests using the identical release package union:\n{probe_run}"
+    );
+    assert!(
+        !probe_run.contains("cargo build -p carrick-el1-image"),
+        "probe step must reuse CARRICK_A64_ELF instead of triggering a second carrick-el1-image build:\n{probe_run}"
+    );
+
+    // No step in soft-aarch64-native may invoke a debug cargo test or standalone
+    // carrick-el1-image build.
+    for step in steps {
+        let Some(run) = step["run"].as_str() else {
+            continue;
+        };
+        assert!(
+            !run.contains("cargo build -p carrick-el1-image"),
+            "unexpected standalone carrick-el1-image build in step {:?}:\n{run}",
+            step["name"]
+        );
+        for line in run.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("cargo test ") {
+                assert!(
+                    trimmed.contains("--release"),
+                    "soft-aarch64-native must not run a second debug cargo test:\n{trimmed}"
+                );
+            }
+        }
+    }
+
+    // Exercise the actual Python ELF-discovery script embedded in the build
+    // step against positive and negative synthetic build.jsonl fixtures.
+    let py_start = build_run
+        .find("python3 -c '")
+        .expect("build step must locate CARRICK_A64_ELF via python3 -c '...'")
+        + "python3 -c '".len();
+    let py_end = build_run[py_start..]
+        .find("\n' ")
+        .map(|off| py_start + off)
+        .expect("unterminated python3 -c block in build step");
+    let py_code = &build_run[py_start..py_end];
+
+    let tmp = tempfile::tempdir().unwrap();
+    let out_dir = tmp.path().join("el1-out");
+    let elf_path = out_dir.join("el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1");
+    std::fs::create_dir_all(elf_path.parent().unwrap()).unwrap();
+    std::fs::write(&elf_path, b"\x7fELF").unwrap();
+
+    let run_locator = |jsonl: &str| {
+        let file = tmp.path().join("build.jsonl");
+        std::fs::write(&file, jsonl).unwrap();
+        std::process::Command::new("python3")
+            .args(["-c", py_code, file.to_str().unwrap()])
+            .output()
+            .unwrap()
+    };
+
+    let valid_line = format!(
+        "{{\"reason\":\"build-script-executed\",\"package_id\":\"path+file:///repo/crates/carrick-el1-image#0.1.0\",\"out_dir\":\"{}\"}}\n",
+        out_dir.display()
+    );
+    let ok = run_locator(&format!(
+        "{{\"reason\":\"compiler-artifact\",\"package_id\":\"other#0.1.0\"}}\n{valid_line}"
+    ));
+    assert!(
+        ok.status.success(),
+        "ELF locator failed on valid build.jsonl: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ok.stdout).trim(),
+        elf_path.to_str().unwrap()
+    );
+
+    // Negative: 0 matching entries must fail closed.
+    let none = run_locator("{\"reason\":\"compiler-artifact\",\"package_id\":\"other#0.1.0\"}\n");
+    assert!(
+        !none.status.success(),
+        "ELF locator must fail when carrick-el1-image build-script-executed is missing"
+    );
+
+    // Negative: duplicate matching entries must fail closed.
+    let dup = run_locator(&format!("{valid_line}{valid_line}"));
+    assert!(
+        !dup.status.success(),
+        "ELF locator must fail when duplicate carrick-el1-image entries appear"
+    );
+
+    // Negative: missing ELF binary at resolved out_dir must fail closed.
+    std::fs::remove_file(&elf_path).unwrap();
+    let missing_file = run_locator(&valid_line);
+    assert!(
+        !missing_file.status.success(),
+        "ELF locator must fail when carrick-el1 ELF file does not exist"
     );
 }
