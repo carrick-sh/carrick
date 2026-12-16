@@ -4420,6 +4420,76 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         Ok(None)
     }
 
+    fn retire_terminal_blocked(
+        &mut self,
+        lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
+        binding: &Arc<SoftA64TaskBinding>,
+        _task: SoftA64Task,
+        ingress: &LoadedHostIngress,
+        submission: &mut ExecutorSubmissionContext<'_>,
+    ) -> Result<Option<ExecutorExit>, TrapError> {
+        if binding.pending_ipc_owner_zone()?.is_some()
+            || binding.pending_syscall_owner_zone()?.is_some()
+        {
+            return Ok(None);
+        }
+        if !ingress
+            .context
+            .thread()
+            .control_slot()
+            .terminal_requested(&ingress.context.lifecycle_page())
+        {
+            return Ok(None);
+        }
+        // A sibling woken out of a host continuation or zone wait by
+        // `exit_group` Closing (`terminal_requested`) via `wake_control` may
+        // carry an `Enrolled` (non-`Ready`) continuation. Retire any zone-wait
+        // IPC custody first, then cancel the continuation directly without
+        // requiring a `Ready` event (`MissingContinuation`).
+        let zone_wait = submission
+            .execution_lease_mut()?
+            .blocked_continuation()
+            .and_then(|continuation| continuation.zone_wait())
+            .map(|wait| wait.record);
+        let mut zone_wait_consumed = false;
+        if let Some(record) = zone_wait
+            && let Some(zone) = carrick_kernel::el1_zone::zone()
+            && let super::aarch64::ZoneWaitEnding::TerminalRetired { custody } =
+                super::aarch64::zone_wait_ending(
+                    zone,
+                    record,
+                    super::aarch64::ZoneWaitResume::Terminal,
+                )
+                .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?
+        {
+            zone_wait_consumed = true;
+            let dispatcher = self
+                .host
+                .dispatcher
+                .lock()
+                .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
+            let engine = lane.seat_mut().engine_mut()?;
+            let zone_mm = Some(ingress.context.shared().mm().id().raw());
+            crate::vcpu_loop::zone::retire_terminal_custody(
+                &dispatcher,
+                &ingress.context,
+                zone_mm,
+                engine,
+                custody,
+            )
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+        }
+        super::cancel_terminal_blocked_lease(submission, &ingress.context, zone_wait_consumed)?;
+        let _ = binding.retained().take();
+        Self::settle_thread_exit(
+            lane,
+            binding,
+            &ingress.context,
+            GuestExitStatus::from_linux_code(0),
+        )
+        .map(Some)
+    }
+
     /// The parked task holds a CPU again: its continuation's completion
     /// folds under the retained frame and completes the stopped call, or
     /// parks it again (the shared [`resume_retained_forward`]). Soft A64
@@ -4453,50 +4523,6 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             let exit = self
                 .resume_syscall_owner_zone(lane, binding, task, record, owner_zone, submission)?;
             return self.before_next_entry(lane, binding, exit);
-        }
-        let context = binding.fresh_context()?;
-        if context
-            .thread()
-            .control_slot()
-            .terminal_requested(&context.lifecycle_page())
-        {
-            // A sibling woken out of a host continuation or zone wait by
-            // `exit_group` Closing (`terminal_requested`) must interrupt any
-            // owned IPC custody through `host_ipc::interrupt(..., Control)`
-            // and retire here rather than re-dispatching or dropping custody.
-            let _ = super::resume_blocked_lease(submission, &context)?;
-            if let Some(record) = zone_wait
-                && let Some(zone) = carrick_kernel::el1_zone::zone()
-                && let super::aarch64::ZoneWaitEnding::TerminalRetired { custody } =
-                    super::aarch64::zone_wait_ending(
-                        zone,
-                        record,
-                        super::aarch64::ZoneWaitResume::Terminal,
-                    )
-                    .map_err(|error| TrapError::Hypervisor(format!("soft A64 {error}")))?
-            {
-                let dispatcher =
-                    self.host.dispatcher.lock().map_err(|_| {
-                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
-                    })?;
-                let engine = lane.seat_mut().engine_mut()?;
-                let zone_mm = Some(context.shared().mm().id().raw());
-                crate::vcpu_loop::zone::retire_terminal_custody(
-                    &dispatcher,
-                    &context,
-                    zone_mm,
-                    engine,
-                    custody,
-                )
-                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-            }
-            let _ = binding.retained().take();
-            return Self::settle_thread_exit(
-                lane,
-                binding,
-                &context,
-                GuestExitStatus::from_linux_code(0),
-            );
         }
         if let Some(record) = zone_wait {
             let exit = self.resume_zone_wait(lane, binding, task, record, submission)?;
