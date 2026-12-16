@@ -2985,3 +2985,617 @@ fn arm_contended_root_fork_reads_the_root_seed_once() {
          prepared its child reads it once"
     );
 }
+
+/// #4164: `go-crypto_x509` crashed with `slice bounds out of range [b.ptr:256]`
+/// when the host carrier completed `ServiceOperation::Entropy` (`getrandom`)
+/// inline before `park_service_link_record` enrolled. `finish_service` stashed
+/// `copyout_ready` and returned `Ok(NativeResume::NoPending)` so service frames
+/// unwind, and ARM's `begin_native_service` passed that directly to
+/// `settle_service_exit` without draining `copyout_ready` — leaving
+/// `frame.x[0]` holding `arg0` (`b.ptr`) at `SVC_PC + 4` and zero bytes
+/// written to the guest buffer.
+///
+/// Drives the exact shipping ARM production path (`native_service_decision` ->
+/// `begin_native_service` -> `native_service_completion` ->
+/// `native_service_user_return`) with two live processes and an inline
+/// carrier completion hook.
+#[test]
+fn arm_native_getrandom_inline_completion_drains_copyout_and_returns_count() {
+    arm_native_getrandom_inline_completion(false);
+}
+
+/// #4164 + #2306: same shipping ARM `begin_native_service` inline `Entropy`
+/// completion, but the first copyout write hits a held MM editor (`Busy` /
+/// `OwnerWait`): contention is "not now" — `drain_copyout` parks
+/// `ServicePayload::Copyout` with an authenticated handoff receipt, and once
+/// the editor releases and the checkpoint resumes, all 256 bytes land in user
+/// memory and `Returned(256)` is delivered (never `arg0` or `NoPending`).
+#[test]
+fn arm_native_getrandom_inline_completion_copyout_busy_once_then_succeeds() {
+    arm_native_getrandom_inline_completion(true);
+}
+
+fn arm_native_getrandom_inline_completion(contend_copyout: bool) {
+    use crate::native_process_runtime::{NativeResume, NativeThreadGroupOwner};
+    use carrick_core_abi::service::entropy;
+    use std::sync::Arc;
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let crossing = Box::leak(Box::new(TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000,
+    ])));
+    let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let child_task: &'static CurrentTask = Box::leak(Box::new(CurrentTask::new()));
+    let registry = Box::leak(Box::new(NativeProcessRegistry::new()));
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    registry
+        .register_root(runtime.clone(), source, &fixture.task, fixture.address)
+        .unwrap();
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &*crossing,
+    )
+    .with_words(&*words);
+    let LifecycleOutcome::Returned { result, .. } = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap()
+        .fork(ProcessForkChildTid::NONE)
+    else {
+        panic!("production fork must publish a child");
+    };
+    assert!(result.raw() > 0);
+    let parent = TaskKey {
+        id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
+        serial: TaskSerial::from_raw_u64(11).unwrap(),
+    };
+    let child_key = runtime
+        .namespace_child_key(parent, result.raw() as u32)
+        .unwrap();
+    let child = runtime.task_binding(child_key).unwrap();
+    let parent_binding = runtime.task_binding(parent).unwrap();
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                parent_binding.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    activate(source, child_task, &child);
+    let child_control = unsafe {
+        &*(child_task.metadata.control_slot.load(Ordering::Acquire) as *const ThreadControlSlot)
+    };
+    let child_identity = fixture.zone.record(child.record.id).identity();
+
+    let mut expected_bytes = [0u8; 256];
+    for (i, byte) in expected_bytes.iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(37).wrapping_add(0x5a);
+    }
+    let output = carrick_test_support::GuestUserBuffer::zeroed(256);
+    let buf_va = output.arg();
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x15 << 26,
+        elr: 0xc1a10,
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    frame.x[8] = carrick_personality_linux::crossing::nr::GETRANDOM.raw();
+    frame.x[0] = buf_va;
+    frame.x[1] = 256;
+    frame.x[2] = 0;
+
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    let decision = super::super::dispatch::native_service_decision(
+        &mut frame,
+        child_task,
+        carrick_el1_abi::Action::Forward,
+        crate::cow_resolver::FaultExit::default(),
+        counters,
+        || NativeThreadGroupOwner::ForkChild,
+        |_| None,
+        |frame, exit| crate::cow_resolver::dispatch_fault(frame, counters, exit),
+    );
+    let begin = match decision {
+        super::super::dispatch::NativeServiceDecision::Begin(begin) => begin,
+        super::super::dispatch::NativeServiceDecision::Decline => {
+            panic!("getrandom must stage Begin, got Decline")
+        }
+        super::super::dispatch::NativeServiceDecision::Reply(r) => {
+            panic!("getrandom must stage Begin, got Reply({r})")
+        }
+        super::super::dispatch::NativeServiceDecision::Action(a) => {
+            panic!("getrandom must stage Begin, got Action({a:?})")
+        }
+    };
+    let operation = begin.operation;
+
+    // Carrier serves the published Entropy ticket inline BEFORE park probes.
+    let expected_copy = expected_bytes;
+    let runtime_id = Arc::as_ptr(&runtime) as usize;
+    let owner_portal: &'static _ = Box::leak(Box::new(crate::aarch64_process::Portal::for_zone(
+        NonZeroU64::MIN,
+        fixture.region.table(),
+        fixture.zone,
+    )));
+    let child_mm = child.address.mm.raw().get();
+    let held_editor = Arc::new(std::sync::Mutex::new(None));
+    let held_editor_hook = held_editor.clone();
+    crate::native_process_runtime::host_test_support::set_service_published_hook(
+        runtime_id,
+        Box::new(move || {
+            let notice = child_task.service_notice.take().unwrap().unwrap();
+            // SAFETY: this exact live child retains its control slot in fixture stock.
+            let ticket = unsafe {
+                carrick_core_abi::service::ServiceCell::claim_notice(
+                    &child_control.service,
+                    notice,
+                    NonZeroU64::MIN,
+                    child_identity,
+                )
+            }
+            .unwrap();
+            let carrick_core_abi::service::ServiceOperation::Entropy { payload } =
+                ticket.request().operation
+            else {
+                panic!("expected Entropy service request");
+            };
+            // SAFETY: the pending ring service retains this exact staging record until ACK.
+            let record = unsafe {
+                core::slice::from_raw_parts_mut(
+                    payload.address().raw() as *mut u8,
+                    payload.length().raw() as usize,
+                )
+            };
+            record[entropy::ENTROPY_HEADER_BYTES..entropy::ENTROPY_HEADER_BYTES + 256]
+                .copy_from_slice(&expected_copy);
+            entropy::publish_reply(record, 256).unwrap();
+            assert!(ticket.complete(true).is_ok());
+            if contend_copyout {
+                // Hold the child MM editor right after inline entropy supply so
+                // `drain_copyout`'s first write meets `OwnerWait` contention.
+                let idx = fixture.zone.spaces.find(child_mm).unwrap();
+                let guard = owner_portal
+                    .space_access(1)
+                    .unwrap()
+                    .try_begin_edit(
+                        idx,
+                        child_mm,
+                        carrick_sched_core::EditorHolder::from_worker(0x2a).unwrap(),
+                    )
+                    .unwrap();
+                *held_editor_hook.lock().unwrap() = Some(guard);
+            }
+        }),
+    );
+
+    let mut child_service = Aarch64NativeProcessService::with_crossing(
+        child_task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &*crossing,
+    )
+    .with_words(&*words);
+    let (settled, phase) = {
+        let mut entry = runtime
+            .enter_registered(
+                registry,
+                source,
+                child_task,
+                child.address,
+                &child.words,
+                &mut child_service,
+            )
+            .unwrap();
+        super::super::dispatch::begin_native_service(
+            &mut entry,
+            frame.x[8],
+            begin,
+            None,
+            counters,
+            counters,
+            || None,
+        )
+    };
+    let resumed = super::super::dispatch::native_service_completion(settled, phase).unwrap();
+    if !contend_copyout {
+        match resumed {
+            NativeResume::Returned(r) if r.raw() == 256 => {}
+            NativeResume::NoPending => panic!(
+                "inline-completed getrandom must drain copyout and return 256, got NoPending (copyout_ready dropped!)"
+            ),
+            NativeResume::Returned(r) => panic!(
+                "inline-completed getrandom must return 256, got Returned({})",
+                r.raw()
+            ),
+            NativeResume::RetrySyscall => {
+                panic!("inline-completed getrandom must return 256, got RetrySyscall")
+            }
+            NativeResume::Left(_) => {
+                panic!("inline-completed getrandom must return 256, got Left")
+            }
+            NativeResume::RetrySavedSyscall => {
+                panic!("inline-completed getrandom must return 256, got RetrySavedSyscall")
+            }
+            NativeResume::Invalid => {
+                panic!("inline-completed getrandom must return 256, got Invalid")
+            }
+        }
+        let action = super::super::dispatch::native_service_user_return(
+            &mut frame,
+            operation,
+            resumed,
+            |_| carrick_el1_abi::Action::Served,
+        );
+        assert_eq!(action, carrick_el1_abi::Action::Served);
+        assert_eq!(
+            frame.x[0], 256,
+            "frame.x[0] must be 256, never the untouched buffer pointer arg0 ({buf_va:#x})"
+        );
+        assert_eq!(frame.elr, 0xc1a10, "PC must remain at SVC_PC + 4");
+        assert_eq!(
+            output.as_bytes(),
+            &expected_bytes,
+            "all 256 entropy bytes must be copied to guest memory"
+        );
+    } else {
+        match resumed {
+            NativeResume::Left(None) => {}
+            NativeResume::NoPending => panic!(
+                "contended inline copyout must park as not now (`Left(None)`), got NoPending (copyout_ready dropped!)"
+            ),
+            NativeResume::Returned(r) => panic!(
+                "contended inline copyout must park as not now (`Left(None)`), got Returned({})",
+                r.raw()
+            ),
+            NativeResume::RetrySyscall => {
+                panic!("contended inline copyout must park as not now, got RetrySyscall")
+            }
+            NativeResume::Left(Some(_)) => {
+                panic!("contended inline copyout must park as `Left(None)`, got `Left(Some(_))`")
+            }
+            NativeResume::RetrySavedSyscall => {
+                panic!("contended inline copyout must park as not now, got RetrySavedSyscall")
+            }
+            NativeResume::Invalid => {
+                panic!("contended inline copyout must park as not now, got Invalid")
+            }
+        }
+        assert!(
+            output.as_bytes().iter().all(|&b| b == 0),
+            "contended copyout must not have written before holder release"
+        );
+        // Release the held editor: the space wake makes the child runnable again.
+        drop(held_editor.lock().unwrap().take());
+        let selected = fixture
+            .zone
+            .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+            .unwrap();
+        if selected != child.record.id {
+            assert_eq!(selected, parent_binding.record.id);
+            assert!(
+                fixture
+                    .zone
+                    .requeue_preempted(
+                        fixture.slot,
+                        selected,
+                        &carrick_sched_core::OwedPasses::new()
+                    )
+                    .is_queued()
+            );
+            assert_eq!(
+                fixture
+                    .zone
+                    .switch_in(fixture.slot, &carrick_sched_core::OwedPasses::new())
+                    .unwrap(),
+                child.record.id
+            );
+        }
+        let saved = unsafe { runtime.record_binding(child.record) }
+            .unwrap()
+            .words;
+        let mut entry = runtime
+            .enter_registered(
+                registry,
+                source,
+                child_task,
+                child.address,
+                &saved,
+                &mut child_service,
+            )
+            .unwrap();
+        let resumed = entry.resume_checkpoint(|_| Ok(None)).unwrap();
+        match resumed {
+            NativeResume::Returned(r) if r.raw() == 256 => {}
+            NativeResume::NoPending => {
+                panic!("resumed copyout after editor release must return 256, got NoPending")
+            }
+            NativeResume::Returned(r) => panic!(
+                "resumed copyout after editor release must return 256, got Returned({})",
+                r.raw()
+            ),
+            NativeResume::RetrySyscall => {
+                panic!("resumed copyout after editor release must return 256, got RetrySyscall")
+            }
+            NativeResume::Left(_) => {
+                panic!("resumed copyout after editor release must return 256, got Left")
+            }
+            NativeResume::RetrySavedSyscall => {
+                panic!(
+                    "resumed copyout after editor release must return 256, got RetrySavedSyscall"
+                )
+            }
+            NativeResume::Invalid => {
+                panic!("resumed copyout after editor release must return 256, got Invalid")
+            }
+        }
+        assert_eq!(
+            output.as_bytes(),
+            &expected_bytes,
+            "resumed copyout must write all 256 retained entropy bytes"
+        );
+    }
+    assert!(
+        runtime.task_binding(parent).is_some(),
+        "sibling parent process remains live"
+    );
+}
+
+/// #4164: ARM `begin_native_service` must also drain `copyout_ready` when a
+/// `HostFile` call with guest output (`read(fd=7, buf, 16)`) completes inline
+/// before park; without `drain_copyout`, `frame.x[0]` stayed `7` (`fd`) and
+/// zero bytes reached the guest buffer.
+#[test]
+fn arm_native_host_file_read_inline_completion_drains_copyout_and_returns_count() {
+    use crate::native_process_runtime::{NativeResume, NativeThreadGroupOwner};
+    use carrick_personality_linux::native_host_file::{DescriptionAccess, NativeDescriptor};
+    use std::sync::Arc;
+
+    let fixture: &'static Fixture = Box::leak(Box::new(Fixture::new(0x10000, asid(1))));
+    let source = BornInZoneSource {
+        zone: fixture.zone,
+        slot: fixture.slot,
+    };
+    let parked = Aarch64ParkedContext::from_parts(ThreadCtx::ZERO, fixture.address);
+    let crossing = Box::leak(Box::new(TestStockCrossing::new(&[
+        0x20000, 0x21000, 0x22000, 0x23000, 0x24000, 0x25000, 0x26000, 0x27000,
+    ])));
+    let words = Box::leak(Box::new(fixture.tables.live(&fixture.maintenance)));
+    let child_task: &'static CurrentTask = Box::leak(Box::new(CurrentTask::new()));
+    let registry = Box::leak(Box::new(NativeProcessRegistry::new()));
+    let runtime = Arc::new(
+        NativeProcessRuntime::admit_fresh_root::<Aarch64Mmu>(
+            source,
+            &fixture.task,
+            fixture.page,
+            fixture.control,
+            fixture.address,
+            fixture.address,
+            parked,
+        )
+        .unwrap(),
+    );
+    registry
+        .register_root(runtime.clone(), source, &fixture.task, fixture.address)
+        .unwrap();
+    let mut service = Aarch64NativeProcessService::with_crossing(
+        &fixture.task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &*crossing,
+    )
+    .with_words(&*words);
+    let LifecycleOutcome::Returned { result, .. } = runtime
+        .enter(source, &fixture.task, parked, &mut service)
+        .unwrap()
+        .fork(ProcessForkChildTid::NONE)
+    else {
+        panic!("production fork must publish a child");
+    };
+    let parent = TaskKey {
+        id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
+        serial: TaskSerial::from_raw_u64(11).unwrap(),
+    };
+    let child_key = runtime
+        .namespace_child_key(parent, result.raw() as u32)
+        .unwrap();
+    let child = runtime.task_binding(child_key).unwrap();
+    let parent_binding = runtime.task_binding(parent).unwrap();
+    assert!(
+        fixture
+            .zone
+            .requeue_preempted(
+                fixture.slot,
+                parent_binding.record.id,
+                &carrick_sched_core::OwedPasses::new()
+            )
+            .is_queued()
+    );
+    activate(source, child_task, &child);
+    let child_control = unsafe {
+        &*(child_task.metadata.control_slot.load(Ordering::Acquire) as *const ThreadControlSlot)
+    };
+    let child_identity = fixture.zone.record(child.record.id).identity();
+
+    const PAYLOAD: &[u8; 16] = b"carrick-4164-ok!";
+    let output = carrick_test_support::GuestUserBuffer::zeroed(16);
+    let mut frame = carrick_el1_abi::TrapFrame {
+        esr: 0x15 << 26,
+        elr: 0x2a6f20,
+        slot: u64::from(fixture.slot.raw()),
+        ..Default::default()
+    };
+    // read(fd=7, buf, 16) on AArch64 (nr = 63)
+    frame.x[8] = 63;
+    frame.x[0] = 7;
+    frame.x[1] = output.arg();
+    frame.x[2] = PAYLOAD.len() as u64;
+
+    let counters: &'static carrick_el1_abi::Counters =
+        Box::leak(Box::new(carrick_el1_abi::Counters::new()));
+    let decision = super::super::dispatch::native_service_decision(
+        &mut frame,
+        child_task,
+        carrick_el1_abi::Action::Forward,
+        crate::cow_resolver::FaultExit::default(),
+        counters,
+        || NativeThreadGroupOwner::ForkChild,
+        |stage_frame| {
+            super::super::dispatch::native_host_file_stage(
+                stage_frame,
+                child_task,
+                &crate::file::HardwareValidator,
+                [5, 1, 0],
+                carrick_core_abi::service::ServiceOrigin::Descendant,
+                |fd| {
+                    assert_eq!(fd, 7);
+                    Some(NativeDescriptor::HostBacked {
+                        access: DescriptionAccess::ReadOnly,
+                    })
+                },
+                &mut |_| panic!("read releases no mapping sources"),
+            )
+        },
+        |frame, exit| crate::cow_resolver::dispatch_fault(frame, counters, exit),
+    );
+    let begin = match decision {
+        super::super::dispatch::NativeServiceDecision::Begin(begin) => begin,
+        super::super::dispatch::NativeServiceDecision::Decline => {
+            panic!("host-file read must stage Begin, got Decline")
+        }
+        super::super::dispatch::NativeServiceDecision::Reply(r) => {
+            panic!("host-file read must stage Begin, got Reply({r})")
+        }
+        super::super::dispatch::NativeServiceDecision::Action(a) => {
+            panic!("host-file read must stage Begin, got Action({a:?})")
+        }
+    };
+    let operation = begin.operation;
+
+    crate::native_process_runtime::host_test_support::set_service_published_hook(
+        Arc::as_ptr(&runtime) as usize,
+        Box::new(move || {
+            let notice = child_task.service_notice.take().unwrap().unwrap();
+            // SAFETY: this exact live child retains its control slot in fixture stock.
+            let ticket = unsafe {
+                carrick_core_abi::service::ServiceCell::claim_notice(
+                    &child_control.service,
+                    notice,
+                    NonZeroU64::MIN,
+                    child_identity,
+                )
+            }
+            .unwrap();
+            let carrick_core_abi::service::ServiceOperation::HostFile { payload, .. } =
+                ticket.request().operation
+            else {
+                panic!("expected HostFile service request");
+            };
+            // SAFETY: the pending ring service retains this exact record until ACK.
+            let record = unsafe {
+                core::slice::from_raw_parts_mut(
+                    payload.address().raw() as *mut u8,
+                    payload.length().raw() as usize,
+                )
+            };
+            let view = carrick_core_abi::host_file::HostFileRequestView::parse(record).unwrap();
+            view.reply(PAYLOAD.len() as i64, PAYLOAD).unwrap();
+            assert!(ticket.complete(true).is_ok());
+        }),
+    );
+
+    let mut child_service = Aarch64NativeProcessService::with_crossing(
+        child_task,
+        fixture.slot,
+        fixture.zone,
+        fixture.region.table(),
+        NonZeroU64::MIN,
+        &*crossing,
+    )
+    .with_words(&*words);
+    let (settled, phase) = {
+        let mut entry = runtime
+            .enter_registered(
+                registry,
+                source,
+                child_task,
+                child.address,
+                &child.words,
+                &mut child_service,
+            )
+            .unwrap();
+        super::super::dispatch::begin_native_service(
+            &mut entry,
+            frame.x[8],
+            begin,
+            None,
+            counters,
+            counters,
+            || None,
+        )
+    };
+    let resumed = super::super::dispatch::native_service_completion(settled, phase).unwrap();
+    match resumed {
+        NativeResume::Returned(r) if r.raw() == 16 => {}
+        NativeResume::NoPending => panic!(
+            "inline-completed HostFile read must drain copyout and return 16, got NoPending (copyout_ready dropped!)"
+        ),
+        NativeResume::Returned(r) => panic!(
+            "inline-completed HostFile read must return 16, got Returned({})",
+            r.raw()
+        ),
+        NativeResume::RetrySyscall => {
+            panic!("inline-completed HostFile read must return 16, got RetrySyscall")
+        }
+        NativeResume::Left(_) => {
+            panic!("inline-completed HostFile read must return 16, got Left")
+        }
+        NativeResume::RetrySavedSyscall => {
+            panic!("inline-completed HostFile read must return 16, got RetrySavedSyscall")
+        }
+        NativeResume::Invalid => {
+            panic!("inline-completed HostFile read must return 16, got Invalid")
+        }
+    }
+    let action =
+        super::super::dispatch::native_service_user_return(&mut frame, operation, resumed, |_| {
+            carrick_el1_abi::Action::Served
+        });
+    assert_eq!(action, carrick_el1_abi::Action::Served);
+    assert_eq!(
+        frame.x[0], 16,
+        "frame.x[0] must be 16, never the untouched fd arg0 (7)"
+    );
+    assert_eq!(
+        output.as_bytes(),
+        PAYLOAD,
+        "inline-completed HostFile read must copy all 16 bytes to guest memory"
+    );
+    assert!(runtime.task_binding(parent).is_some());
+}
