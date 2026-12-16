@@ -4685,4 +4685,107 @@ mod tests {
         drop(retained);
         carrier.retire().expect("retire soft carrier");
     }
+
+    /// #4142: an owed EL1 kick (`Aarch64Vcpu::publish_owed_kick`, raised when
+    /// `PreemptionDriver` cancels a vCPU mid-EL1) must still set
+    /// `pending_host_work` nonzero so the EL1 return vector and `dispatch_irq`
+    /// bounce to the host before EL0 runs, WITHOUT counting as unsettled EL1
+    /// syscall return work in `signal_delivery_before_work`. Otherwise a 4 ms
+    /// preemption slice firing inside `el0_signal_hook_entry` (~5.5 ms on debug
+    /// soft A64) defers `SIGURG` forever and livelocks static Go binaries.
+    #[test]
+    fn soft_vcpu_publish_owed_kick_bounces_boundary_without_deferring_signal_delivery() {
+        use carrick_aarch64::Aarch64Vcpu as _;
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-owed-kick-signal");
+        let engine = carrier.engine.as_mut().expect("booted engine");
+        let slot = carrick_el1_abi::SlotId::new(0);
+        if let Some(doorbell) = carrick_el1_abi::take_host_work_doorbell(0) {
+            doorbell.settled();
+        }
+        assert!(
+            !carrick_el1_abi::peek_pending_host_work(slot),
+            "slot 0 starts with clear doorbell"
+        );
+        engine
+            .vcpu_mut()
+            .publish_owed_kick()
+            .expect("publish owed kick on slot 0");
+        assert!(
+            carrick_el1_abi::peek_pending_host_work(slot),
+            "an owed kick must still trigger the EL1 return host-boundary bounce"
+        );
+        let ptr = carrick_el1_abi::get_el1_region_host_ptr();
+        assert_ne!(ptr, 0, "booted soft root publishes the EL1 region");
+        // SAFETY: slot 0's CurrentTask lives in the mapped EL1 region for the
+        // lifetime of `carrier`; `LinuxTaskState` reads only atomics.
+        let current_task = unsafe {
+            &*((ptr + carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize)
+                as *const carrick_el1_abi::CurrentTask)
+        };
+        assert!(
+            carrick_personality_linux::signal::signal_delivery_before_work(
+                carrick_personality_linux::dispatch::CompletionRoute::Served,
+                &current_task.linux,
+            ),
+            "an owed host kick alone must not defer signal_delivery_before_work"
+        );
+        let doorbell = carrick_el1_abi::take_host_work_doorbell(0)
+            .expect("taking the doorbell clears an owed host kick");
+        doorbell.settled();
+        assert!(
+            !carrick_el1_abi::peek_pending_host_work(slot),
+            "settled doorbell leaves slot 0 clear"
+        );
+        carrier.retire().expect("retire carrier");
+    }
+
+    /// #4142: `soft_native_signal_checkpoint` must inspect both thread-directed
+    /// (`control.pending()`) and process-directed (`page.pending()`) signals
+    /// against the ring's blocked mask so a process-directed deferred signal
+    /// enters `el0_signal_hook_entry` while a blocked signal does not.
+    #[test]
+    fn soft_native_signal_checkpoint_enters_for_process_wide_pending_signal() {
+        use carrick_aarch64::Aarch64Vcpu as _;
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-process-pending");
+        let sigusr1 = 1u64 << (carrick_abi::LINUX_SIGUSR1 - 1);
+        {
+            let SoftRootView {
+                engine, context, ..
+            } = carrier.root_view().expect("root view");
+            let control = context.thread().control_slot();
+            let custody = carrick_core::lifecycle::MemberControlCustody::retain(control)
+                .expect("retain root control");
+            custody.commit_registration();
+            custody.commit_native_signal_owner();
+            engine
+                .vcpu_mut()
+                .set_reg(carrick_hal::Reg::Pstate, 0x3c0)
+                .expect("set EL0 PSTATE");
+            let initial_pc = engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC");
+            let page = context.lifecycle_page();
+            // Blocked process-directed signal must NOT enter the checkpoint.
+            page.pending()
+                .replace_from_locked_queue(carrick_el1_abi::PendingSignals(sigusr1));
+            control.init_blocked(carrick_el1_abi::BlockedMask(sigusr1));
+            soft_native_signal_checkpoint(engine, context)
+                .expect("checkpoint with blocked process signal");
+            assert_eq!(
+                engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC"),
+                initial_pc,
+                "blocked process-directed signal must not enter EL1 signal hook"
+            );
+            // Unblocking it in the ring must enter `el0_signal_hook_entry`.
+            control.init_blocked(carrick_el1_abi::BlockedMask(0));
+            soft_native_signal_checkpoint(engine, context)
+                .expect("checkpoint with unblocked process signal");
+            assert_eq!(
+                engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC"),
+                carrick_mem::memory::el0_signal_hook_entry(),
+                "unblocked process-directed signal on page.pending() must enter el0_signal_hook_entry"
+            );
+            page.pending()
+                .clear(carrick_el1_abi::PendingSignals(sigusr1));
+        }
+        carrier.retire().expect("retire carrier");
+    }
 }
