@@ -4105,7 +4105,10 @@ fn arm_clone_with_pending_host_work_rewinds_for_ring_rerun() {
         counters.refused[SYS_CLONE as usize].load(Ordering::Relaxed),
         0
     );
-    assert_eq!(counters.served[SYS_CLONE as usize].load(Ordering::Relaxed), 0);
+    assert_eq!(
+        counters.served[SYS_CLONE as usize].load(Ordering::Relaxed),
+        0
+    );
 }
 
 /// #4078 C1 (review P1-1): enabling `TrapFrame::rerun_after_owed_work` also

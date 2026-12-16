@@ -3869,7 +3869,10 @@ mod ring_first_tests {
                         1,
                         "set={set:?} native={native}: unallowed x86 clone without rewind is refused"
                     );
-                    assert_eq!(stuck.result, carrick_syscall_abi::LINUX_ENOSYS.guest_retval());
+                    assert_eq!(
+                        stuck.result,
+                        carrick_syscall_abi::LINUX_ENOSYS.guest_retval()
+                    );
                 }
             }
         }
