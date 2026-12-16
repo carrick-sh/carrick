@@ -1732,9 +1732,10 @@ enum CompletionAuthority<'a, C: EntryContext> {
 /// Whether a call has an in-ring family. ARM admits unported crossings;
 /// x86 admits every forwarding completion through its eight-crossing set.
 /// `RingOwedWorkRerun` marks an effect-free pre-service decline of a
-/// ring-owned signal call (#4078) or thread/group exit (#2941) under owed
-/// host work, so either ISA settles that work and rewinds to rerun in ring
-/// rather than forwarding the call to a host that cannot serve it.
+/// ring-owned signal call (#4078), thread/group exit (#2941), or
+/// `clone`/`fork` (#4142) under owed host work, so either ISA settles that
+/// work and rewinds to rerun in ring rather than forwarding the call to a
+/// host that cannot serve it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ForwardReason {
     Unported,
@@ -1876,10 +1877,10 @@ fn finish<'a, C: EntryContext + 'a>(
             return CompletionRoute::Served;
         }
     }
-    // A ring-owned signal or exit call declined solely for owed host work
-    // never crosses to the host: settle the work through the shared rerun
-    // path so the venue rewinds onto its syscall instruction and re-enters
-    // the ring owner once clear (#4078, #2941).
+    // A ring-owned signal, exit, or clone/fork call declined solely for owed
+    // host work never crosses to the host: settle the work through the shared
+    // rerun path so the venue rewinds onto its syscall instruction and
+    // re-enters the ring owner once clear (#4078, #2941, #4142).
     if result == FamilyCompletion::Forward
         && run.forward_reason == ForwardReason::RingOwedWorkRerun
         && rerun_declined_for_work(true, pending)
@@ -2131,10 +2132,18 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                 } else if matches!(
                     family,
                     Family::Signal(_)
-                        | Family::Lifecycle(LifecycleCall::Exit | LifecycleCall::ExitGroup)
+                        | Family::Lifecycle(
+                            LifecycleCall::Exit
+                                | LifecycleCall::ExitGroup
+                                | LifecycleCall::Clone
+                                | LifecycleCall::Fork
+                        )
                 ) {
-                    // A ring-owned terminal is never a host crossing: the
-                    // carrier refuses a member's exit or group exit (#2941).
+                    // A ring-owned terminal or clone/fork is never replayed
+                    // across the host work boundary: the carrier refuses a
+                    // member's exit (#2941) and soft A64 never handles a
+                    // host-replayed thread clone (#4142). Settle owed work
+                    // and rewind so the rerun enters the ring owner cleanly.
                     ForwardReason::RingOwedWorkRerun
                 } else {
                     ForwardReason::FamilyFallback
@@ -3835,16 +3844,34 @@ mod ring_first_tests {
                 "set={set:?} native={native}: owed work stays armed for the boundary"
             );
 
-            // Refusal: a venue that cannot rewind never claims Completed.
+            // Refusal: a venue that cannot rewind never succeeds silently.
+            // ARM falls back to ForwardOriginal; x86 refuses the unallowed
+            // clone crossing with -ENOSYS.
             let mut stuck = venue(set, native, false);
             let route = dispatch(220, u64::MAX, &mut stuck);
             assert_eq!(stuck.reruns, 0);
-            assert_ne!(
-                stuck.state.take_served_boundary(),
-                Some(crate::abi::entry::ServedBoundary::Completed),
-                "set={set:?} native={native}: no rewind, no Completed claim"
-            );
             assert_ne!(route, CompletionRoute::Served);
+            match set {
+                HostCrossingSet::Aarch64 => {
+                    assert_eq!(
+                        stuck.state.take_served_boundary(),
+                        Some(crate::abi::entry::ServedBoundary::ForwardOriginal {
+                            x0: CLONE_FLAGS,
+                        }),
+                        "set={set:?} native={native}: no rewind falls back to ForwardOriginal"
+                    );
+                    assert_eq!(stuck.forwarded.load(Ordering::Relaxed), 1);
+                    assert_eq!(stuck.result, UNTOUCHED);
+                }
+                HostCrossingSet::X86 => {
+                    assert_eq!(
+                        stuck.refused.load(Ordering::Relaxed),
+                        1,
+                        "set={set:?} native={native}: unallowed x86 clone without rewind is refused"
+                    );
+                    assert_eq!(stuck.result, carrick_syscall_abi::LINUX_ENOSYS.guest_retval());
+                }
+            }
         }
     }
 }
