@@ -722,10 +722,9 @@ mod fault_supply;
 pub(crate) use crossing::{service_soft_fork_lifecycle_grant, service_soft_fork_stock};
 pub use exec_supply::SoftNativeExecImage;
 pub(crate) use exec_supply::serve_soft_native_child_exec;
-pub use fault_supply::SoftRootCowOutcome;
 pub(crate) use fault_supply::{
     serve_soft_native_child_fault, serve_soft_native_root_cow_fault,
-    try_serve_soft_root_el0_cow_fault,
+    settle_soft_guest_cow_completions, try_serve_soft_root_el0_cow_fault,
 };
 
 #[cfg(test)]

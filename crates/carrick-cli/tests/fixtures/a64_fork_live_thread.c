@@ -127,6 +127,22 @@ static void write_str(const char *s, u64 len) {
     }
 }
 
+static void write_status_fail(u32 status) {
+    char buf[32];
+    const char hex[] = "0123456789abcdef";
+    const char prefix[] = "CHILD_STATUS=0x";
+    u64 n = 0;
+    while (prefix[n] != '\0') {
+        buf[n] = prefix[n];
+        n++;
+    }
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        buf[n++] = hex[(status >> shift) & 0xfU];
+    }
+    buf[n++] = '\n';
+    sys3(NR_WRITE, 1, (u64)buf, n);
+}
+
 static int pipe_ready[2];
 static int pipe_go[2];
 static volatile u32 worker_tid = 1;
@@ -255,6 +271,7 @@ void _start(void) {
         die(95);
     }
     if ((status & 0x7fU) != 0 || ((status >> 8) & 0xffU) != 37U) {
+        write_status_fail(status);
         die(96);
     }
     // Verify child's COW mutation of inherited_lock did not leak to parent.

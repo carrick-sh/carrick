@@ -8,7 +8,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::SoftRootCowOutcome;
+use carrick_aarch64::fork_crossing::ArmExcludedOutcome;
 use carrick_aarch64::persistent::RetainedNativeService;
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_execution, test_lane};
 use carrick_el1_abi::service::{
@@ -854,7 +854,7 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
                 true,
             )
             .unwrap(),
-            SoftRootCowOutcome::NotCow,
+            ArmExcludedOutcome::Served(false),
         );
         assert!(slot.take_cow_fault_selection(root_window));
         assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
@@ -929,7 +929,7 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
             true,
         )
         .unwrap(),
-        SoftRootCowOutcome::Supplied,
+        ArmExcludedOutcome::Served(true),
     );
     assert!(
         slot.pending_cow_fault_selection(PARENT_MM, fault_va)
@@ -1000,7 +1000,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             false
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
@@ -1015,7 +1015,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             true
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
@@ -1040,7 +1040,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             true
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
     );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
     // Restore stopped lane state with the authenticated non-MIN root generation.
@@ -1058,7 +1058,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             true
         )
         .unwrap(),
-        SoftRootCowOutcome::Supplied,
+        ArmExcludedOutcome::Served(true),
     );
     assert_eq!(
         c.stock
@@ -1089,7 +1089,7 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
             true
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
     );
 
     assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
@@ -1183,7 +1183,7 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
             true,
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
     );
     assert!(slot.take_cow_fault_selection(child_el0_window));
     assert_eq!(c.cow_pool().ready(CHILD_MM).count(), 0);
@@ -1276,7 +1276,7 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
             true,
         )
         .unwrap(),
-        SoftRootCowOutcome::NotCow,
+        ArmExcludedOutcome::Served(false),
         "stale root incarnation must return NotCow on forwarded EL0 root COW"
     );
     assert!(slot.take_cow_fault_selection(stale_root_window));
@@ -1308,8 +1308,8 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
 /// guest fault/denial. Witness Busy once followed by success on BOTH production
 /// entries: op 6 (returns METADATA_GRANT_ERR_NATIVE_SERVICE preserving selection,
 /// then METADATA_GRANT_SUCCESS) and forwarded EL0 root COW selected + unselected
-/// paths (returns SoftRootCowOutcome::Contended(wait) with PortalWaitCause::Editor,
-/// then SoftRootCowOutcome::Supplied).
+/// paths (returns ArmExcludedOutcome::Wait(wait) with PortalWaitCause::Editor,
+/// then ArmExcludedOutcome::Served(true)).
 #[test]
 fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
     use carrick_el1_abi::METADATA_GRANT_ERR_NATIVE_SERVICE;
@@ -1415,7 +1415,7 @@ fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
         NativePhysicalGrants::<()>::REFILL_GRANTS
     );
 
-    // 2. Forwarded EL0 root COW (selected path): Busy once -> SoftRootCowOutcome::Contended(wait)
+    // 2. Forwarded EL0 root COW (selected path): Busy once -> ArmExcludedOutcome::Wait(wait)
     //    with Editor release ticket (selection & bound_selections intact!), drop editor -> Supplied!
     assert!(c.zone().spaces.bind_selection(PARENT_MM));
     assert_eq!(c.zone().spaces.bound_selections(space_idx), 1);
@@ -1439,7 +1439,7 @@ fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
         )
         .unwrap();
         match outcome {
-            SoftRootCowOutcome::Contended(wait) => {
+            ArmExcludedOutcome::Wait(wait) => {
                 assert_eq!(wait.handle().mm().raw(), PARENT_MM);
                 assert_eq!(wait.cause(), PortalWaitCause::Editor);
             }
@@ -1461,7 +1461,7 @@ fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
             true,
         )
         .unwrap(),
-        SoftRootCowOutcome::Supplied,
+        ArmExcludedOutcome::Served(true),
     );
     assert!(
         slot.pending_cow_fault_selection(PARENT_MM, fault_va)
@@ -1534,7 +1534,7 @@ fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
         )
         .unwrap()
         {
-            SoftRootCowOutcome::Contended(wait) => {
+            ArmExcludedOutcome::Wait(wait) => {
                 assert_eq!(wait.handle().mm().raw(), PARENT_MM);
                 assert_eq!(wait.cause(), PortalWaitCause::Editor);
             }
@@ -1552,10 +1552,109 @@ fn soft_root_cow_op6_and_el0_fault_contend_on_busy_editor_then_succeed() {
             true,
         )
         .unwrap(),
-        SoftRootCowOutcome::Supplied,
+        ArmExcludedOutcome::Served(true),
     );
     assert_eq!(
         c2.cow_pool().ready(PARENT_MM).count(),
         NativePhysicalGrants::<()>::REFILL_GRANTS
     );
+}
+
+/// #4145: `settle_soft_guest_cow_completions` settles completed EL1 COW grants
+/// for a live native child under its exclusion proof and fails closed if an
+/// unknown MM holds unsettled completions.
+#[test]
+fn soft_guest_cow_settlement_settles_live_child_and_refuses_unknown_mm() {
+    use carrick_el1_abi::{CowGrantCompletion, CowGrantPurpose};
+
+    let mut c = FaultCarrier::new(true);
+    let fault_va = 0x7f00_5000_0000;
+    let cow_window = PortalGrantWindow {
+        operation: PortalOperation {
+            carrier: c.child_owner.carrier(),
+            mm: c.child_owner.mm(),
+            incarnation: c.child_owner.incarnation(),
+            sequence: NonZeroU64::new(91).unwrap(),
+        },
+        mapping_incarnation: ReservationIncarnation::new(3).unwrap(),
+        range: ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES).unwrap(),
+        protection: ReservationProtection::READ_WRITE,
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    let (svc, id, ctrl, _) = c.take_fault_service(
+        c.child_owner,
+        ServiceFaultSupply::Cow(cow_window),
+        0x5200,
+        0x4200,
+    );
+    serve_soft_native_child_fault(&mut c.stage2, &c.aperture, &c.stock, svc).unwrap();
+    assert_eq!(
+        unsafe { &*ctrl }.service.consume(id),
+        Ok(ServiceResult::Supplied)
+    );
+
+    let pool = c.cow_pool();
+    let grant = pool
+        .claim(CHILD_MM, 0)
+        .expect("claim supplied live child COW grant");
+    assert!(pool.complete(&CowGrantCompletion {
+        purpose: CowGrantPurpose::UserWrite,
+        grant,
+        span_va: 0x7f00_5000_0000,
+        span_len: GUEST_PAGE_BYTES,
+        old_ipa: 0x5000_0000,
+        new_ipa: grant.physical_ipa,
+        tables_linked: 0,
+    }));
+    assert!(pool.has_completions_for(CHILD_MM));
+
+    let spaces = carrick_sched_core::AddressSpaces::new();
+    let child_excluded = spaces
+        .unpublished(CHILD_MM)
+        .expect("unpublished child exclusion");
+    super::settle_soft_guest_cow_completions(&c.stock, pool, &child_excluded)
+        .expect("live child COW completion settles cleanly");
+    assert!(
+        !pool.has_completions_for(CHILD_MM),
+        "live child COW completion must be cleared after settlement"
+    );
+
+    // Negative witness: an unknown MM with an unsettled completion must fail closed.
+    let unknown_mm = CHILD_MM + 99;
+    let nz = |v| NonZeroU64::new(v).unwrap();
+    pool.publish(
+        unknown_mm,
+        0x9_0000_4000,
+        carrick_mmu_core::aarch64::descriptor_txn::BackingIdentity {
+            frame_id: nz(101),
+            mapping_id: nz(102),
+            owner_generation: nz(103),
+            inventory_revision: nz(104),
+        },
+    )
+    .unwrap();
+    let bogus = pool.claim(unknown_mm, 0).expect("claim unknown MM grant");
+    assert!(pool.complete(&CowGrantCompletion {
+        purpose: CowGrantPurpose::UserWrite,
+        grant: bogus,
+        span_va: 0x7f00_6000_0000,
+        span_len: GUEST_PAGE_BYTES,
+        old_ipa: 0x6000_0000,
+        new_ipa: bogus.physical_ipa,
+        tables_linked: 0,
+    }));
+    let unknown_excluded = spaces
+        .unpublished(unknown_mm)
+        .expect("unpublished unknown exclusion");
+    let err = super::settle_soft_guest_cow_completions(&c.stock, pool, &unknown_excluded)
+        .expect_err("unknown MM with unsettled COW completion must fail closed");
+    assert!(
+        err.to_string()
+            .contains("no live native child or root COW custody"),
+        "unexpected error for unknown MM: {err}"
+    );
+    pool.release_mm(&unknown_excluded);
+    assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
 }

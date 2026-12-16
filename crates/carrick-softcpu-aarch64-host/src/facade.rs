@@ -708,7 +708,7 @@ fn soft_carrier_broken(what: core::fmt::Arguments<'_>) -> ! {
 
 mod fork_stock;
 pub(crate) use fork_stock::SoftForkTables;
-pub use fork_stock::{SoftNativeExecImage, SoftRootCowOutcome};
+pub use fork_stock::SoftNativeExecImage;
 mod owner_fork;
 
 /// The soft carrier's venue: a core dropped holding a mapping is a broken
@@ -2620,14 +2620,84 @@ impl MetadataExtentResolver for SoftRetainedMetadata {
     }
 }
 
+/// Soft A64 implementation of [`carrick_el1_abi::CowGrantSettlement`]: settles
+/// completed guest COW grants for live native children and the live root MM
+/// under host editor exclusion, and releases unused pool entries on MM
+/// retirement. Holds a `Weak<ExclusiveStage2>` so the settlement never keeps a
+/// retired carrier alive and becomes a safe no-op once the carrier drops.
+struct SoftGuestCowSettlement {
+    stage2: Weak<ExclusiveStage2>,
+    region: NonNull<u8>,
+}
+
+// SAFETY: `region` is dereferenced only after `self.stage2.upgrade()` succeeds,
+// which retains the mapped EL1 region for the duration of the borrow;
+// `CowGrantPool` synchronizes through atomics and `SoftForkStock` through its
+// leaf mutex.
+unsafe impl Send for SoftGuestCowSettlement {}
+unsafe impl Sync for SoftGuestCowSettlement {}
+
+impl SoftGuestCowSettlement {
+    fn new(stage2: &Arc<ExclusiveStage2>, region: NonNull<u8>) -> Self {
+        Self {
+            stage2: Arc::downgrade(stage2),
+            region,
+        }
+    }
+
+    fn with_live_pool<R>(
+        &self,
+        use_pool: impl FnOnce(&ExclusiveStage2, &carrick_el1_abi::CowGrantPool) -> R,
+    ) -> Option<R> {
+        let stage2 = self.stage2.upgrade()?;
+        let offset = usize::try_from(carrick_el1_abi::EL1_COW_GRANT_POOL_OFFSET).ok()?;
+        let end = offset.checked_add(size_of::<carrick_el1_abi::CowGrantPool>())?;
+        let len = usize::try_from(EL1_REGION_SIZE).ok()?;
+        if end > len {
+            return None;
+        }
+        // SAFETY: `stage2` retains the mapped `EL1_REGION_SIZE` EL1 region for
+        // this borrow, and `end <= len`.
+        let ptr = unsafe { self.region.as_ptr().add(offset) };
+        if !ptr
+            .addr()
+            .is_multiple_of(align_of::<carrick_el1_abi::CowGrantPool>())
+        {
+            return None;
+        }
+        // SAFETY: aligned, initialized `CowGrantPool` inside the live EL1 region.
+        let pool = unsafe { &*ptr.cast::<carrick_el1_abi::CowGrantPool>() };
+        Some(use_pool(&stage2, pool))
+    }
+}
+
+impl carrick_el1_abi::CowGrantSettlement for SoftGuestCowSettlement {
+    fn settle(&self, excluded: &carrick_aarch64::fork_crossing::ExcludedEditor<'_>) {
+        if let Some(Err(error)) = self.with_live_pool(|stage2, pool| {
+            fork_stock::settle_soft_guest_cow_completions(&stage2.fork_stock, pool, excluded)
+        }) {
+            carrick_fatal::carrick_fatal!(
+                "softcpu::guest_cow",
+                "soft COW completion settlement: {error}"
+            );
+        }
+    }
+
+    fn release(&self, excluded: &carrick_aarch64::fork_crossing::ExcludedEditor<'_>) {
+        let _ = self.with_live_pool(|_, pool| pool.release_mm(excluded));
+    }
+}
+
 impl CarrierReservationAccess for SoftRetainedMetadata {
     fn carrier_identity(&self) -> NonZeroU64 {
         self.carrier.raw()
     }
 
-    /// The soft carrier publishes no guest COW grants (#3061).
     fn guest_cow_settlement(&self) -> Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>> {
-        None
+        Some(Arc::new(SoftGuestCowSettlement::new(
+            &self.stage2,
+            self.region,
+        )))
     }
 }
 
@@ -4891,16 +4961,17 @@ impl<X: SpawnExecutor> SoftAarch64Vmm<X> {
     /// Inspect a forwarded root `TrapError::EL0Fault` and refill `CowGrantPool`
     /// when EL1 either published a pending COW fault selection on slot 0 or
     /// forwarded a host-owned write permission fault on a COW-armed leaf.
-    /// Contention on the MM editor returns [`fork_stock::SoftRootCowOutcome::Contended`]
-    /// with the release ticket so the caller waits and reruns instead of
-    /// falling through to a guest fault (#4145 P0-3).
+    /// Contention on the MM editor returns
+    /// [`carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait`] with the
+    /// release ticket so the caller waits and reruns instead of falling through
+    /// to a guest fault (#4145 P0-3).
     pub fn try_serve_root_cow_fault(
         &self,
         root_mm: u64,
         far: u64,
         ttbr0: u64,
         is_write_permission: bool,
-    ) -> Result<fork_stock::SoftRootCowOutcome, TrapError> {
+    ) -> Result<carrick_aarch64::fork_crossing::ArmExcludedOutcome<bool>, TrapError> {
         let mut stage2 = self.stage2.arbiter.borrow_when_released();
         fork_stock::try_serve_soft_root_el0_cow_fault(
             &mut stage2,

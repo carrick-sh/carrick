@@ -322,6 +322,9 @@ pub struct SoftZone {
     in_guest: InGuestFlag,
     /// The zone was closed: its slot left, its space retired.
     closed: bool,
+    /// Global guest COW settlement installed for this carrier while the zone is
+    /// live, cleared on close after `publication` retirement releases the root.
+    cow_settlement: Option<Arc<dyn carrick_el1_abi::CowGrantSettlement>>,
     _kicker: SlotKickerRegistration,
     _scheduler: GuestSchedulerScope,
 }
@@ -451,9 +454,23 @@ impl SoftZone {
             lease_ttbr0,
             in_guest,
             closed: false,
+            cow_settlement: None,
             _kicker: kicker,
             _scheduler: scheduler,
         };
+        if let Ok(retained) = engine.vm().retained_metadata()
+            && let Some(settlement) =
+                carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess::guest_cow_settlement(
+                    &retained,
+                )
+            && carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(
+                carrick_el1_abi::zone_tables()
+                    .and_then(carrick_el1_abi::ZoneTables::carrier_capabilities),
+                Arc::clone(&settlement),
+            )
+        {
+            zone.cow_settlement = Some(settlement);
+        }
         // The soft carrier runs one thread: nothing can freeze its
         // registration.
         if !matches!(
@@ -743,6 +760,9 @@ impl SoftZone {
         self.closed = true;
         drop(self.publication.take());
         drop(self.participation.take());
+        if let Some(settlement) = self.cow_settlement.take() {
+            carrick_kernel::kernel::mm_occupancy::install_guest_cow_settlement(None, settlement);
+        }
         self.registry.unregister(self.tid);
         carrick_kernel::el1_zone::leave_slot(SOFT_ZONE_SLOT, SOFT_ZONE_DRIVER.raw(), None)
             .map_err(|refused| format!("soft zone slot 0 refused to leave: {refused}"))
@@ -2538,9 +2558,9 @@ where
             .try_serve_root_cow_fault(root_mm, far, ttbr0, is_write_permission)
             .map_err(|e| format!("serve soft root COW fault: {e}"))?
         {
-            crate::facade::SoftRootCowOutcome::Supplied => break true,
-            crate::facade::SoftRootCowOutcome::NotCow => break false,
-            crate::facade::SoftRootCowOutcome::Contended(wait) => {
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true) => break true,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(false) => break false,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait(wait) => {
                 let venue = carrick_kernel::dispatch::carrier_loop::OwnerWaitVenue::published()?;
                 carrick_kernel::dispatch::carrier_loop::wait_for_owner_memory_release(
                     venue, pre_ctx, wait, wake_slot,
@@ -3741,5 +3761,297 @@ mod tests {
             }
             carrier.retire().expect("retire carrier");
         }
+    }
+
+    /// #4145 Child 2 `clone(220)` spin witness: once the root performs a guest
+    /// COW write after fork, `CowGrantPool` holds a COMPLETED record for the
+    /// root MM. EL1's next `clone(220)` sees `pool.has_completions_for(mm)` and
+    /// posts `ServiceOperation::CarrierWork { demand: CarrierDemand::Work }`.
+    /// Production `SoftZone::start()` must install `SoftGuestCowSettlement` so
+    /// `settle_carrier_work` settles the completion under exclusion in 1
+    /// placement (bounded <= 2, never spinning 610+ times), while preserving
+    /// "not now" (`EditorHeld`) when an EL1 editor holds the MM, releasing
+    /// unused pool grants on root retirement, and staying inert after carrier
+    /// drop.
+    #[test]
+    fn soft_carrier_work_settles_root_cow_completions_in_bounded_placements() {
+        use carrick_el1_abi::service::{
+            CarrierDemand, CarrierWorkReply, ServiceBirth, ServiceIdentity, ServiceOperation,
+            ServiceOrigin, ServiceRequest,
+        };
+        use carrick_el1_abi::{
+            CowGrantCompletion, CowGrantPurpose, El1MmHandle, EntryThreadGeneration, RecordId,
+            RecordRef, ReservationMm, SnapshotGeneration,
+        };
+        use carrick_kernel::dispatch::mem::el1_reservations::CarrierReservationAccess as _;
+        use carrick_kernel::kernel::mm_occupancy::{
+            GuestCowSettlement, settle_unsettled_guest_cow,
+        };
+        use carrick_sched_core::object_wait::OwnerEntry;
+        use carrick_sched_core::spaces::notification::{
+            SpaceAccess, SpaceReleaseVenue, SpaceWakeDelivery,
+        };
+        use carrick_sched_core::{EditorHolder, SlotId};
+
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-cow-settle");
+        carrier.start_zone().expect("start the root's zone");
+
+        let root_ttbr0 = carrier.zone.as_ref().expect("root zone").root_ttbr0();
+        let root_mm = carrier
+            .context
+            .as_ref()
+            .expect("root context")
+            .shared()
+            .mm()
+            .id();
+        let root_mm_raw = root_mm.raw();
+        let retained = carrier
+            .engine
+            .as_ref()
+            .expect("booted engine")
+            .vm()
+            .retained_metadata()
+            .expect("soft retained metadata");
+        let settlement = retained
+            .guest_cow_settlement()
+            .expect("SoftRetainedMetadata::guest_cow_settlement must return Some");
+
+        // Supply real root COW grants into the carrier's CowGrantPool through
+        // the production root COW supply entry (publishing a portal COW fault
+        // selection on slot 0, as EL1 `fault.rs` does before faulting up).
+        let fault_va = 0x420000u64;
+        let zone = carrick_el1_abi::zone_tables().expect("zone tables");
+        let space_idx = zone.spaces.find(root_mm_raw).expect("published root space");
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let root_window = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                carrier: retained.carrier_identity(),
+                mm: ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                incarnation: NonZeroU64::MIN,
+                sequence: NonZeroU64::new(1).expect("nonzero seq"),
+            },
+            mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+            range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + GUEST_PAGE_BYTES)
+                .unwrap(),
+            protection: carrick_el1_abi::ReservationProtection::READ_WRITE,
+            fault_page: fault_va,
+            host_backing: None,
+            fork_sequence: None,
+        };
+        let region_base = carrick_hal::retained_metadata::RetainedMetadataMapper::region(&retained)
+            .expect("retained EL1 region");
+        // SAFETY: `retained` keeps the initialized EL1 region mapped; slot 0 is stopped.
+        let portal_slots = unsafe {
+            &*(region_base
+                .as_ptr()
+                .add(carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize)
+                .cast::<carrick_el1_abi::MmPortalSlots>())
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(1, root_window)
+        );
+        let supplied = carrier
+            .engine
+            .as_ref()
+            .expect("booted engine")
+            .vm()
+            .try_serve_root_cow_fault(root_mm_raw, fault_va, root_ttbr0, true)
+            .expect("supply soft root COW grants");
+        assert_eq!(
+            supplied,
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        assert_eq!(zone.spaces.bound_selections(space_idx), 0);
+
+        let pool =
+            carrick_el1_abi::cow_grant_pool_host().expect("booted soft carrier owns CowGrantPool");
+        assert!(
+            pool.ready(root_mm_raw).next().is_some(),
+            "root COW supply must publish ready grants into CowGrantPool"
+        );
+
+        // Simulate EL1 completing one root COW write (leaving a COMPLETED record).
+        let grant = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim supplied root COW grant");
+        assert!(pool.complete(&CowGrantCompletion {
+            purpose: CowGrantPurpose::UserWrite,
+            grant,
+            span_va: fault_va,
+            span_len: GUEST_PAGE_BYTES,
+            old_ipa: 0x4000_0000,
+            new_ipa: grant.physical_ipa,
+            tables_linked: 0,
+        }));
+        assert!(pool.has_completions_for(root_mm_raw));
+
+        // 1. Contention is "not now": when an EL1 editor holds the root MM,
+        //    settle_unsettled_guest_cow must return EditorHeld without spinning
+        //    or dropping the completion.
+        let deliver = |_: &carrick_el1_abi::ZoneTables,
+                       _: carrick_sched_core::Waker,
+                       owned: carrick_sched_core::object_wait::OwnedObjectWakeEffects<
+            '_,
+            carrick_el1_abi::Aarch64ParkedContext,
+        >| {
+            let _ = owned.into_parts();
+        };
+        let access = SpaceAccess::notified(SpaceReleaseVenue {
+            zone,
+            waker: carrick_sched_core::Waker::Host,
+            deliver: SpaceWakeDelivery::Captured(&deliver),
+        });
+        {
+            let _editor = access
+                .try_begin_edit(
+                    space_idx,
+                    root_mm_raw,
+                    EditorHolder::from_slot(SlotId::new(1)),
+                )
+                .expect("acquire contending EL1 editor");
+            assert_eq!(
+                settle_unsettled_guest_cow(Some(pool), root_mm),
+                GuestCowSettlement::EditorHeld,
+                "contended EL1 editor must yield EditorHeld"
+            );
+            assert!(
+                pool.has_completions_for(root_mm_raw),
+                "contended settlement must leave completion pending"
+            );
+        }
+
+        // 2. Drive the exact production CarrierWork settlement entry that Child 2's
+        //    clone(220) triggers: placements must stay bounded (== 1, <= 2).
+        let kernel = carrier.kernel.as_ref().expect("booted kernel");
+        let task_key = carrier.context.as_ref().expect("root context").task().key();
+        // SAFETY: carrier_id, root_mm, and initial incarnation belong to this live
+        // booted root space.
+        let mm_handle = unsafe {
+            El1MmHandle::from_admitted_owner(
+                retained.carrier_identity(),
+                ReservationMm::new(root_mm_raw).expect("nonzero root mm"),
+                NonZeroU64::MIN,
+            )
+        };
+        let request = ServiceRequest {
+            identity: ServiceIdentity {
+                birth: ServiceBirth {
+                    origin: ServiceOrigin::Initial,
+                    process: task_key,
+                    thread: EntryThreadGeneration::from_raw(1),
+                    record: RecordRef {
+                        id: RecordId::from_raw(1).expect("record 1"),
+                        incarnation: 1,
+                    },
+                    mm: mm_handle,
+                },
+                execution: SnapshotGeneration::INITIAL,
+                sequence: NonZeroU64::MIN,
+            },
+            operation: ServiceOperation::CarrierWork {
+                entry: OwnerEntry::Syscall,
+                demand: CarrierDemand::Work,
+            },
+            fault_sequence: None,
+        };
+        let mut placements = 0usize;
+        while pool.has_completions_for(root_mm_raw) && placements < 4 {
+            placements += 1;
+            let reply = carrick_kernel::el1_delegation::settle_carrier_work(
+                kernel,
+                Some(zone),
+                &request,
+                None,
+            );
+            assert_eq!(reply, CarrierWorkReply::Delivered);
+        }
+        assert!(
+            !pool.has_completions_for(root_mm_raw),
+            "CarrierWork must settle root COW completions instead of spinning (placements={placements})"
+        );
+        assert!(
+            placements <= 2,
+            "expected bounded CarrierWork placements (<= 2) for one clone, got {placements}"
+        );
+        assert_eq!(placements, 1);
+
+        // 3. Complete a second grant and verify host exclusion (SpaceGate /
+        //    exclude_el1_editor) settles it as well.
+        let grant2 = pool
+            .claim(root_mm_raw, 0)
+            .expect("claim second root COW grant");
+        assert!(pool.complete(&CowGrantCompletion {
+            purpose: CowGrantPurpose::UserWrite,
+            grant: grant2,
+            span_va: fault_va + GUEST_PAGE_BYTES,
+            span_len: GUEST_PAGE_BYTES,
+            old_ipa: 0x4000_4000,
+            new_ipa: grant2.physical_ipa,
+            tables_linked: 0,
+        }));
+        assert!(pool.has_completions_for(root_mm_raw));
+        {
+            let _exclusion = carrick_kernel::kernel::mm_occupancy::exclude_el1_editor(root_mm)
+                .expect("exclude root EL1 editor");
+            assert!(
+                !pool.has_completions_for(root_mm_raw),
+                "exclude_el1_editor must settle pending root COW completions"
+            );
+        }
+
+        // 4. Refill unused root grants, then verify zone close releases them
+        //    from CowGrantPool and clears the global settlement; dropping the
+        //    carrier leaves the Weak-backed settlement inert.
+        assert!(zone.spaces.bind_selection(root_mm_raw));
+        let root_window2 = carrick_el1_abi::PortalGrantWindow {
+            operation: carrick_el1_abi::PortalOperation {
+                sequence: NonZeroU64::new(2).expect("nonzero seq"),
+                ..root_window.operation
+            },
+            ..root_window
+        };
+        assert!(
+            portal_slots
+                .grant(0)
+                .expect("slot 0 grant")
+                .publish_cow_fault_selection(2, root_window2)
+        );
+        assert_eq!(
+            carrier
+                .engine
+                .as_ref()
+                .expect("booted engine")
+                .vm()
+                .try_serve_root_cow_fault(root_mm_raw, fault_va, root_ttbr0, true)
+                .expect("refill root COW grants before close"),
+            carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true)
+        );
+        assert!(
+            pool.ready(root_mm_raw).next().is_some(),
+            "unused grants remain ready before zone close"
+        );
+        carrier
+            .zone
+            .as_mut()
+            .expect("root zone")
+            .close()
+            .expect("close soft zone");
+        assert_eq!(
+            pool.ready(root_mm_raw).count(),
+            0,
+            "zone close must release root COW pool records through SoftGuestCowSettlement::release"
+        );
+        drop(retained);
+        carrier.retire().expect("retire soft carrier");
+        // Expired Weak<ExclusiveStage2>: settle/release must be safe no-ops.
+        let fake_spaces = carrick_sched_core::AddressSpaces::new();
+        let unpublished = fake_spaces
+            .unpublished(root_mm_raw)
+            .expect("unpublished exclusion proof");
+        settlement.settle(&unpublished);
+        settlement.release(&unpublished);
     }
 }

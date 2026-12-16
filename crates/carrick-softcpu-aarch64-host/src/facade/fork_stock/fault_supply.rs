@@ -559,23 +559,10 @@ pub(crate) fn serve_soft_native_root_cow_fault<P: Send + 'static, R: Send + 'sta
     }
 }
 
-/// Outcome of serving op 6 (`GRANT_OP_COW_SUPPLY`) for a positively
-/// authenticated root MM (#4145 P0-2, P0-3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SoftOp6CowOutcome {
-    /// Pool refilled and selection consumed; return `METADATA_GRANT_SUCCESS`.
-    Supplied,
-    /// Root MM editor is held by another lane ("not now"): leave selection
-    /// intact and return `METADATA_GRANT_ERR_NATIVE_SERVICE` so EL1 routes
-    /// through deferred service wait and reruns instead of faulting.
-    Contended,
-    /// Row-7 admission absent or selection disappeared; return `DENIED`.
-    Denied,
-}
-
 /// Serve op 6 (`GRANT_OP_COW_SUPPLY`) for a positively authenticated root MM
 /// ([`AuthenticatedRootCow`]): refills the root's `CowGrantPool` under
-/// [`with_arm_mm_excluded_contending`] (preserving Busy as [`SoftOp6CowOutcome::Contended`],
+/// [`with_arm_mm_excluded_contending`] (preserving Busy as
+/// [`ArmExcludedOutcome::Wait`] with the holder's typed [`PortalOwnerWait`],
 /// never turning contention into `DENIED`) and consumes the stopped CPU's COW
 /// selection from `MmPortalSlots`.
 pub(crate) fn serve_soft_root_cow_op6(
@@ -584,24 +571,24 @@ pub(crate) fn serve_soft_root_cow_op6(
     region: RetainedAbiRegion<'_>,
     cpu: CpuId,
     authenticated: AuthenticatedRootCow,
-) -> Result<SoftOp6CowOutcome, TrapError> {
+) -> Result<ArmExcludedOutcome<bool>, TrapError> {
     let handle = authenticated.handle();
     let root = authenticated.root();
     let window = authenticated.window();
     let Some((_, zone)) = stopped_records(region, cpu) else {
-        return Ok(SoftOp6CowOutcome::Denied);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(pool) = region.cow_grant_pool() else {
-        return Ok(SoftOp6CowOutcome::Denied);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(slots_ptr) = region.record_ptr::<MmPortalSlots>(EL1_MM_PORTAL_OFFSET as usize) else {
-        return Ok(SoftOp6CowOutcome::Denied);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     // SAFETY: retained ABI mapping owns `MmPortalSlots` and stopped `cpu`
     // exclusively owns its slot's selection.
     let slots = unsafe { &*slots_ptr };
     let Some(slot) = slots.grant(cpu.raw() as usize) else {
-        return Ok(SoftOp6CowOutcome::Denied);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let crossing = SoftCrossingStage2::new(stage2);
     match with_arm_mm_excluded_contending(
@@ -627,32 +614,12 @@ pub(crate) fn serve_soft_root_cow_op6(
             )
         },
     )? {
-        ArmExcludedOutcome::Served(true) => {
-            if slot.take_cow_fault_selection(window) {
-                Ok(SoftOp6CowOutcome::Supplied)
-            } else {
-                Ok(SoftOp6CowOutcome::Denied)
-            }
-        }
-        ArmExcludedOutcome::Served(false) => Ok(SoftOp6CowOutcome::Denied),
-        ArmExcludedOutcome::Wait(_wait) => Ok(SoftOp6CowOutcome::Contended),
+        ArmExcludedOutcome::Served(true) => Ok(ArmExcludedOutcome::Served(
+            slot.take_cow_fault_selection(window),
+        )),
+        ArmExcludedOutcome::Served(false) => Ok(ArmExcludedOutcome::Served(false)),
+        ArmExcludedOutcome::Wait(wait) => Ok(ArmExcludedOutcome::Wait(wait)),
     }
-}
-
-/// Outcome of inspecting a forwarded root `TrapError::EL0Fault` COW write fault
-/// on soft A64 (#4145 P0-2, P0-3).
-#[derive(Debug, PartialEq, Eq)]
-pub enum SoftRootCowOutcome {
-    /// COW grant pool refilled (and any portal selection consumed + released);
-    /// resume the guest instruction.
-    Supplied,
-    /// Root MM editor is held ("not now"): enroll on this `PortalOwnerWait`
-    /// release ticket, probe once, and rerun instead of falling through to a
-    /// guest fault.
-    Contended(carrick_el1_abi::PortalOwnerWait),
-    /// Not a positively authenticated root COW write fault; proceed with normal
-    /// fault handling.
-    NotCow,
 }
 
 /// Serve a forwarded root `TrapError::EL0Fault` COW write fault on soft A64:
@@ -661,8 +628,11 @@ pub enum SoftRootCowOutcome {
 ///    against `ForkStock::is_live_registered_root` (rejecting stale child/root
 ///    generations and quarantined entries before mutation, #4145 P0-2).
 /// 2. Acquires editor exclusion through [`with_arm_mm_excluded_contending`],
-///    propagating `Busy` as [`SoftRootCowOutcome::Contended`] with the release
-///    ticket so the runner waits and reruns instead of faulting (#4145 P0-3).
+///    returning [`ArmExcludedOutcome::Wait`] with the holder's release ticket
+///    so the runner waits and reruns instead of faulting (#4145 P0-3).
+///    `ArmExcludedOutcome::Served(true)` means grants were supplied;
+///    `ArmExcludedOutcome::Served(false)` means the fault is not a root COW
+///    write fault.
 pub(crate) fn try_serve_soft_root_el0_cow_fault(
     stage2: &mut SoftStage2,
     stock: &SoftForkStock,
@@ -670,51 +640,51 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     far: u64,
     ttbr0: u64,
     is_write_permission: bool,
-) -> Result<SoftRootCowOutcome, TrapError> {
+) -> Result<ArmExcludedOutcome<bool>, TrapError> {
     let len = usize::try_from(EL1_REGION_SIZE)
         .map_err(|_| TrapError::Hypervisor("EL1 region exceeds usize".into()))?;
     let Some(base) = stage2.host_ptr(EL1_REGION_BASE, len) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     // SAFETY: borrowed stage 2 retains the initialized EL1 region while slot 0
     // is stopped on the host.
     let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some((task, zone)) = stopped_records(region, CpuId::new(0)) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(slots_ptr) = region.record_ptr::<MmPortalSlots>(EL1_MM_PORTAL_OFFSET as usize) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     // SAFETY: retained atomic `MmPortalSlots`; slot 0 is stopped on the host.
     let slots = unsafe { &*slots_ptr };
     let Some(slot) = slots.grant(0) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let carrier = stock.carrier();
     if slots.carrier() != Some(carrier) {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
     let Some(root) = RootGpa::page_aligned(FrameGpa::new(ttbr0 & AARCH64_ROOT_ADDRESS_MASK)) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(mm) = carrick_el1_abi::ReservationMm::new(root_mm) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(mm_nz) = NonZeroU64::new(root_mm) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     // Require a live stopped task context and reject any child/quarantined MM
     // before touching root COW authority.
     if task.root_generation().is_none() || stock.lock().owner.has_child_or_quarantine(mm) {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
     let Some(entry) = zone.space_entry(mm_nz) else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(pool) = region.cow_grant_pool() else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     if let Some((_, window)) = slot.pending_cow_fault_selection(root_mm, far) {
         if window.operation.carrier != carrier
@@ -722,14 +692,14 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
             || window.fault_page != far & !4095
             || entry.notifications(window.operation.incarnation).is_err()
         {
-            return Ok(SoftRootCowOutcome::NotCow);
+            return Ok(ArmExcludedOutcome::Served(false));
         }
         // SAFETY: `window.operation` matched carrier, MM, and live zone
         // notification incarnation on this stopped carrier lane.
         let handle =
             unsafe { El1MmHandle::from_admitted_owner(carrier, mm, window.operation.incarnation) };
         if !stock.lock().owner.is_live_registered_root(handle, root) {
-            return Ok(SoftRootCowOutcome::NotCow);
+            return Ok(ArmExcludedOutcome::Served(false));
         }
         let crossing = SoftCrossingStage2::new(stage2);
         return match with_arm_mm_excluded_contending(
@@ -755,11 +725,11 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
                 )
             },
         )? {
-            ArmExcludedOutcome::Wait(wait) => Ok(SoftRootCowOutcome::Contended(wait)),
-            ArmExcludedOutcome::Served(false) => Ok(SoftRootCowOutcome::NotCow),
+            ArmExcludedOutcome::Wait(wait) => Ok(ArmExcludedOutcome::Wait(wait)),
+            ArmExcludedOutcome::Served(false) => Ok(ArmExcludedOutcome::Served(false)),
             ArmExcludedOutcome::Served(true) => {
                 if !slot.take_cow_fault_selection(window) {
-                    return Ok(SoftRootCowOutcome::NotCow);
+                    return Ok(ArmExcludedOutcome::Served(false));
                 }
                 // EL1's `fault.rs` published this selection through
                 // `SpaceEditor::publish_selection`, incrementing
@@ -769,15 +739,15 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
                     handle,
                     carrick_kernel::el1_zone::complete_host_object_wake,
                 )?;
-                Ok(SoftRootCowOutcome::Supplied)
+                Ok(ArmExcludedOutcome::Served(true))
             }
         };
     }
     if !is_write_permission || CowSupplyAdmission::of_zone(zone).is_none() {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
     let Ok(live_source) = entry.live_notifications() else {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     };
     let incarnation = live_source.identity().incarnation;
     drop(live_source);
@@ -785,17 +755,17 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     // live admitted notification source on this stopped carrier lane.
     let handle = unsafe { El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
     if !stock.lock().owner.is_live_registered_root(handle, root) {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
     if pool.ready(root_mm).any(|grant| grant.serves(0)) {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
     let fault_page = far & !4095;
     let crossing = SoftCrossingStage2::new(stage2);
     if arm_cow_fault_split(&crossing, root, fault_page) != Some(0) {
-        return Ok(SoftRootCowOutcome::NotCow);
+        return Ok(ArmExcludedOutcome::Served(false));
     }
-    match with_arm_mm_excluded_contending(
+    with_arm_mm_excluded_contending(
         region,
         zone,
         &crossing,
@@ -810,11 +780,41 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
                 &crossing, stock, zone, pool, handle, root, fault_page, excluded,
             )
         },
-    )? {
-        ArmExcludedOutcome::Wait(wait) => Ok(SoftRootCowOutcome::Contended(wait)),
-        ArmExcludedOutcome::Served(true) => Ok(SoftRootCowOutcome::Supplied),
-        ArmExcludedOutcome::Served(false) => Ok(SoftRootCowOutcome::NotCow),
+    )
+}
+
+/// Settle one excluded MM's completed EL1 COW grants on soft A64: a live
+/// native child through [`carrick_hal::fork_stock::ForkStock::settle_native_cow_grants`],
+/// or the live root through [`SoftForkStockState::root_cow`]. Runs under the
+/// leaf `SoftForkStock` lock without acquiring the stage-2 borrow (lock order:
+/// `spaces/exclusion -> fork_stock`).
+pub(crate) fn settle_soft_guest_cow_completions(
+    stock: &SoftForkStock,
+    pool: &carrick_el1_abi::CowGrantPool,
+    excluded: &ExcludedEditor<'_>,
+) -> Result<(), TrapError> {
+    if !pool.any_completed() || pool.completions(excluded).next().is_none() {
+        return Ok(());
     }
+    let mm = carrick_el1_abi::ReservationMm::new(excluded.key()).ok_or_else(stale)?;
+    let mut state = stock.lock();
+    if let Some(root) = state.owner.child_root(mm) {
+        let owner = state.owner.child_owner(mm).ok_or_else(stale)?;
+        state
+            .owner
+            .settle_native_cow_grants(&mut NoTableLedger, owner, root, pool, excluded)?;
+        return Ok(());
+    }
+    if let Some(grants) = state.root_cow.as_mut()
+        && grants.owner().native_mm.raw().get() == excluded.key()
+    {
+        grants.settle(pool, excluded)?;
+        return Ok(());
+    }
+    Err(TrapError::Hypervisor(format!(
+        "soft EL1 COW completions for MM {} with no live native child or root COW custody",
+        excluded.key()
+    )))
 }
 
 #[cfg(test)]

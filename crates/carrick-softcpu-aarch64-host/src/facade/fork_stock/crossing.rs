@@ -398,13 +398,16 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                         cpu,
                         authenticated,
                     )? {
-                        super::fault_supply::SoftOp6CowOutcome::Supplied => {
+                        carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(true) => {
                             Ok([carrick_el1_abi::METADATA_GRANT_SUCCESS, 0, 0, 0])
                         }
-                        super::fault_supply::SoftOp6CowOutcome::Contended => {
+                        carrick_aarch64::fork_crossing::ArmExcludedOutcome::Wait(_wait) => {
+                            // Root MM editor is held ("not now"): leave the portal
+                            // COW selection intact and defer through EL1's native
+                            // service path, which enrols on the holder's release.
                             Ok([METADATA_GRANT_ERR_NATIVE_SERVICE, 0, 0, 0])
                         }
-                        super::fault_supply::SoftOp6CowOutcome::Denied => {
+                        carrick_aarch64::fork_crossing::ArmExcludedOutcome::Served(false) => {
                             Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0])
                         }
                     }
@@ -490,22 +493,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     let Some(pool) = region.cow_grant_pool() else {
                         return Ok(());
                     };
-                    let Some(mm) = ReservationMm::new(excluded.key()) else {
-                        return Ok(());
-                    };
-                    let mut state = stock.lock();
-                    if let Some(owner) = state.owner.child_owner(mm)
-                        && let Some(root) = state.owner.live_child_root(owner)
-                    {
-                        state.owner.settle_native_cow_grants(
-                            &mut NoTableLedger,
-                            owner,
-                            root,
-                            pool,
-                            excluded,
-                        )?;
-                    }
-                    Ok(())
+                    super::fault_supply::settle_soft_guest_cow_completions(stock, pool, excluded)
                 },
                 |excluded| {
                     let Some(active) = ReservationMm::new(excluded.key()) else {

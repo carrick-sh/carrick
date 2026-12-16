@@ -913,6 +913,7 @@ pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, 
 pub use carrick_sched_core::{AARCH64_ROOT_ADDRESS_MASK, ExcludedEditor, WakeEffects};
 
 /// Result of running a step under exclusive editor access on an AArch64 MM.
+#[derive(Debug, PartialEq, Eq)]
 pub enum ArmExcludedOutcome<R> {
     /// Editor exclusion was acquired, `f` ran, and the exclusion was released.
     Served(R),
