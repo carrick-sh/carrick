@@ -1575,35 +1575,9 @@ impl SoftA64ExitService {
         use carrick_kernel::kernel::KernelOperationError;
 
         let observed_epoch = context.kernel().reservation_epoch();
-        match context.kernel().exit_thread(context, None) {
-            Ok(_) => {
-                let slot = lane
-                    .seat()
-                    .engine()?
-                    .mailbox_slot()
-                    .unwrap_or(SOFT_A64_SEAT_SLOT);
-                let _ = carrick_kernel::el1_delegation::settle_el1_boundary(slot, context.kernel());
-                Self::clear_and_wake_child_tid(lane, binding, context)?;
-                lane.seat_mut()
-                    .engine_mut()?
-                    .discard_terminal_syscall_continuation()?;
-                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
-                Ok(ExecutorExit::Exited)
-            }
-            Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => {
-                let slot = lane
-                    .seat()
-                    .engine()?
-                    .mailbox_slot()
-                    .unwrap_or(SOFT_A64_SEAT_SLOT);
-                let _ = carrick_kernel::el1_delegation::settle_el1_boundary(slot, context.kernel());
-                lane.seat_mut()
-                    .engine_mut()?
-                    .discard_terminal_syscall_continuation()?;
-                crate::vcpu_loop::threads::publish_host_thread_retirement(context);
-                lane.publish_exit(GuestTerminal::Exited(status))?;
-                Ok(ExecutorExit::Exited)
-            }
+        let last_thread = match context.kernel().exit_thread(context, None) {
+            Ok(_) => false,
+            Err(KernelOperationError::LastThreadRequiresTaskExit(_)) => true,
             Err(KernelOperationError::TaskBusy(_)) => {
                 let subscription = crate::vcpu_loop::threads::subscribe_thread_exit_retry(
                     context,
@@ -1614,15 +1588,34 @@ impl SoftA64ExitService {
                     status,
                     _subscription: subscription,
                 });
-                Ok(ExecutorExit::Blocked(
+                return Ok(ExecutorExit::Blocked(
                     carrick_kernel::kernel::objects::BlockedReason::ChildState,
-                ))
+                ));
             }
-            Err(error) => Err(TrapError::Hypervisor(format!(
-                "retire soft A64 thread {:?}: {error:?}",
-                context.thread().key()
-            ))),
+            Err(error) => {
+                return Err(TrapError::Hypervisor(format!(
+                    "retire soft A64 thread {:?}: {error:?}",
+                    context.thread().key()
+                )));
+            }
+        };
+        let slot = lane
+            .seat()
+            .engine()?
+            .mailbox_slot()
+            .unwrap_or(SOFT_A64_SEAT_SLOT);
+        let _ = carrick_kernel::el1_delegation::settle_el1_boundary(slot, context.kernel());
+        if !last_thread {
+            Self::clear_and_wake_child_tid(lane, binding, context)?;
         }
+        lane.seat_mut()
+            .engine_mut()?
+            .discard_terminal_syscall_continuation()?;
+        crate::vcpu_loop::threads::publish_host_thread_retirement(context);
+        if last_thread {
+            lane.publish_exit(GuestTerminal::Exited(status))?;
+        }
+        Ok(ExecutorExit::Exited)
     }
 
     /// A zone-parked thread holds the seat again after its record came
@@ -2929,10 +2922,12 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         } else {
             false
         };
+        if !switched && stopped.next.is_ok() {
+            self.settle_non_syscall_el1_boundary(lane)?;
+        }
         if let Some(service) = stopped.service {
             if !switched {
                 let _ = stopped.next?;
-                self.settle_non_syscall_el1_boundary(lane)?;
             }
             if matches!(
                 service.request().operation,
@@ -2974,12 +2969,9 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         }
         match stopped.next {
             // EL1 left its idle loop for the host (a service record, or
-            // host work), or a kick: settle any stale EL1 boundary and let
-            // the pool probe the zone again.
-            Ok(None) => {
-                self.settle_non_syscall_el1_boundary(lane)?;
-                Ok(IdleStop::Idle)
-            }
+            // host work), or a kick: its EL1 boundary was already settled
+            // above; let the pool probe the zone again.
+            Ok(None) => Ok(IdleStop::Idle),
             // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier
             // runs one root, which a host executor always loads; a native
             // owner's idle service is not served here.
@@ -4286,6 +4278,7 @@ mod served_boundary_tests {
                     .seat_mut()
                     .run_loaded(task, &armed)
                     .expect("run guest to getrandom");
+                drop(armed);
                 let raw = stopped
                     .next
                     .expect("guest stopped cleanly")
@@ -4390,6 +4383,7 @@ mod served_boundary_tests {
                     .seat_mut()
                     .run_loaded(task, &armed_exit)
                     .expect("run guest to exit_group");
+                drop(armed_exit);
                 let exit_raw = exit_stopped
                     .next
                     .expect("exit_group stopped cleanly")
