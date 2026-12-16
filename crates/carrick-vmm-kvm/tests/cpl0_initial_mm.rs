@@ -7913,6 +7913,83 @@ fn reschedule_owed_inside_cpl0_preempts_inside_a_crossing_free_user_spin() {
     );
 }
 
+/// #2991: a reschedule published while the loaded x86 CPL0 leader is stopped
+/// inside `carrick_x86_user_page_fault` (`OWNER_GRANT_PORT`, outer frame on
+/// TSS `RSP0` `fault_stack` and `fault_active == 1`) must NOT save and preempt
+/// on the fault stack; it must defer (`need_resched` stays set on the very
+/// next entry after the fault resolves), enrol a deferred reschedule kick
+/// (`mark_pending_host_kick` + LAPIC `RESCHED_VECTOR`), and preempt at the
+/// next save point inside the crossing-free user spin rather than waiting for
+/// the guest's later `write("B\n")`.
+#[test]
+fn reschedule_owed_during_user_page_fault_defers_and_preempts_in_user_spin() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let elf = native_exit_fixture("owed_reschedule_user_pf_spin.S");
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (hook_calls, hook_seen) = (std::sync::Arc::clone(&calls), std::sync::Arc::clone(&seen));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = try_run_pool_fixture_with_loaded_pre_entry_hook(
+            &elf,
+            256,
+            256,
+            ROOT_AFFINITY_LOADED,
+            move |need_resched, _kick| {
+                let call = hook_calls.fetch_add(1, Ordering::AcqRel) + 1;
+                hook_seen
+                    .lock()
+                    .expect("hook record")
+                    .push((need_resched.load(Ordering::Acquire), Instant::now()));
+                // Call 1: initial entry -> write("A\n").
+                // Call 2: after write("A\n") -> ring mmap + user #PF -> OWNER_GRANT_PORT.
+                // Call 3: stopped inside carrick_x86_user_page_fault (fault_active=1):
+                //         publish reschedule here; must defer (not preempt on fault_stack)
+                //         and enrol a deferred kick so Call 4 preempts in the user spin.
+                if call == 3 {
+                    need_resched.store(true, Ordering::Release);
+                }
+            },
+        );
+        let _ = tx.send(result);
+    });
+    let outcome = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .expect("user #PF deferred reschedule run must complete")
+        .expect("user #PF deferred reschedule run");
+    let ended = Instant::now();
+    assert_eq!(outcome.run.exit_code, 7);
+    assert_eq!(outcome.run.stdout, b"A\nB\n");
+    let seen = seen.lock().expect("hook record").clone();
+    let owed: Vec<bool> = seen.iter().map(|(owed, _)| *owed).collect();
+    assert!(
+        seen.len() >= 5,
+        "expected defer at #PF (call 3 -> 4) then preempt in spin (call 4 -> 5): {owed:?}"
+    );
+    assert_eq!(
+        &owed[..3],
+        &[false, false, false],
+        "nothing was owed before the #PF stop: {owed:?}"
+    );
+    assert!(
+        owed[3],
+        "reschedule published during user #PF (fault_active=1) must defer instead of preempting on fault_stack: {owed:?}"
+    );
+    assert!(
+        !owed[4],
+        "deferred reschedule must preempt on the enrolled kick after iretq from #PF: {owed:?}"
+    );
+    let published = seen[2].1;
+    let honoured = seen[4].1.duration_since(published);
+    let run_rest = ended.duration_since(published);
+    assert!(
+        honoured * 2 < run_rest,
+        "deferred reschedule waited for write(\"B\\n\") instead of preempting in the user spin: honoured after {honoured:?} of {run_rest:?}; owed={owed:?}"
+    );
+}
+
 /// #2962, pre-review P0 3: a kick that stops the production carrier off the
 /// loaded task's root keeps loaded custody for the same loaded generation,
 /// returns `StoppedTaskExit { state: None, exit: CarrierRunExit::Kick }`, and
