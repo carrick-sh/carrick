@@ -3219,6 +3219,141 @@ pub fn outcome_reclaimed_tables(outcome: &DescriptorOutcome) -> bool {
     }
 }
 
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DescriptorTxnSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                mm_key: _,
+                generation: _,
+                root: _,
+                kind: _,
+                payload: _,
+                backing: _,
+                tables_len: _,
+                tables: _,
+                receipt_digest: _,
+                receipt_outcome: _,
+                receipt_refusal: _,
+                receipt_pages: _,
+                receipt_resident_va: _,
+                receipt_resident_len: _,
+                receipt_tables_linked: _,
+                receipt_live_stores: _,
+                receipt_flush: _,
+                receipt_reclaimed_len: _,
+                receipt_reclaimed: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mm_key,
+            base_offset + ::core::mem::offset_of!(Self, mm_key) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.root,
+            base_offset + ::core::mem::offset_of!(Self, root) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.kind,
+            base_offset + ::core::mem::offset_of!(Self, kind) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.payload,
+            base_offset + ::core::mem::offset_of!(Self, payload) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.backing,
+            base_offset + ::core::mem::offset_of!(Self, backing) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tables_len,
+            base_offset + ::core::mem::offset_of!(Self, tables_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tables,
+            base_offset + ::core::mem::offset_of!(Self, tables) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_digest,
+            base_offset + ::core::mem::offset_of!(Self, receipt_digest) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_outcome,
+            base_offset + ::core::mem::offset_of!(Self, receipt_outcome) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_refusal,
+            base_offset + ::core::mem::offset_of!(Self, receipt_refusal) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_pages,
+            base_offset + ::core::mem::offset_of!(Self, receipt_pages) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_resident_va,
+            base_offset + ::core::mem::offset_of!(Self, receipt_resident_va) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_resident_len,
+            base_offset + ::core::mem::offset_of!(Self, receipt_resident_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_tables_linked,
+            base_offset + ::core::mem::offset_of!(Self, receipt_tables_linked) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_live_stores,
+            base_offset + ::core::mem::offset_of!(Self, receipt_live_stores) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_flush,
+            base_offset + ::core::mem::offset_of!(Self, receipt_flush) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_reclaimed_len,
+            base_offset + ::core::mem::offset_of!(Self, receipt_reclaimed_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.receipt_reclaimed,
+            base_offset + ::core::mem::offset_of!(Self, receipt_reclaimed) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7061,140 +7196,5 @@ mod layout_manifest {
         field!(BackingIdentity, mapping_id, NonZeroU64, 8, 8, 8);
         field!(BackingIdentity, owner_generation, NonZeroU64, 16, 8, 8);
         field!(BackingIdentity, inventory_revision, NonZeroU64, 24, 8, 8);
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DescriptorTxnSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                state: _,
-                mm_key: _,
-                generation: _,
-                root: _,
-                kind: _,
-                payload: _,
-                backing: _,
-                tables_len: _,
-                tables: _,
-                receipt_digest: _,
-                receipt_outcome: _,
-                receipt_refusal: _,
-                receipt_pages: _,
-                receipt_resident_va: _,
-                receipt_resident_len: _,
-                receipt_tables_linked: _,
-                receipt_live_stores: _,
-                receipt_flush: _,
-                receipt_reclaimed_len: _,
-                receipt_reclaimed: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.state,
-            base_offset + ::core::mem::offset_of!(Self, state) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.mm_key,
-            base_offset + ::core::mem::offset_of!(Self, mm_key) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.generation,
-            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.root,
-            base_offset + ::core::mem::offset_of!(Self, root) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.kind,
-            base_offset + ::core::mem::offset_of!(Self, kind) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.payload,
-            base_offset + ::core::mem::offset_of!(Self, payload) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.backing,
-            base_offset + ::core::mem::offset_of!(Self, backing) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.tables_len,
-            base_offset + ::core::mem::offset_of!(Self, tables_len) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.tables,
-            base_offset + ::core::mem::offset_of!(Self, tables) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_digest,
-            base_offset + ::core::mem::offset_of!(Self, receipt_digest) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_outcome,
-            base_offset + ::core::mem::offset_of!(Self, receipt_outcome) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_refusal,
-            base_offset + ::core::mem::offset_of!(Self, receipt_refusal) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_pages,
-            base_offset + ::core::mem::offset_of!(Self, receipt_pages) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_resident_va,
-            base_offset + ::core::mem::offset_of!(Self, receipt_resident_va) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_resident_len,
-            base_offset + ::core::mem::offset_of!(Self, receipt_resident_len) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_tables_linked,
-            base_offset + ::core::mem::offset_of!(Self, receipt_tables_linked) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_live_stores,
-            base_offset + ::core::mem::offset_of!(Self, receipt_live_stores) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_flush,
-            base_offset + ::core::mem::offset_of!(Self, receipt_flush) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_reclaimed_len,
-            base_offset + ::core::mem::offset_of!(Self, receipt_reclaimed_len) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.receipt_reclaimed,
-            base_offset + ::core::mem::offset_of!(Self, receipt_reclaimed) as u64,
-            sink,
-        );
     }
 }

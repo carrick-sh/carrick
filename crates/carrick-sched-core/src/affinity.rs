@@ -228,6 +228,45 @@ impl Drop for MutationGuard<'_> {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AffinityAuthority {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                mask: _,
+                metadata: _,
+                next_epoch: _,
+                active_epoch: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mask,
+            base_offset + ::core::mem::offset_of!(Self, mask) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.metadata,
+            base_offset + ::core::mem::offset_of!(Self, metadata) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_epoch,
+            base_offset + ::core::mem::offset_of!(Self, next_epoch) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.active_epoch,
+            base_offset + ::core::mem::offset_of!(Self, active_epoch) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -438,44 +477,5 @@ mod tests {
         second.change(3, &mut b);
         assert!(a.events.is_empty());
         assert!(b.events.is_empty());
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AffinityAuthority {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                mask: _,
-                metadata: _,
-                next_epoch: _,
-                active_epoch: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.mask,
-            base_offset + ::core::mem::offset_of!(Self, mask) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.metadata,
-            base_offset + ::core::mem::offset_of!(Self, metadata) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.next_epoch,
-            base_offset + ::core::mem::offset_of!(Self, next_epoch) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.active_epoch,
-            base_offset + ::core::mem::offset_of!(Self, active_epoch) as u64,
-            sink,
-        );
     }
 }

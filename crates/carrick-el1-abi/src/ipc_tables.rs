@@ -335,6 +335,91 @@ pub trait IpcTableMapBacking: Send + Sync {
     fn table_map(&self) -> &IpcTableMap;
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcTableMapEntry {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                seq: _,
+                file_table: _,
+                authority: _,
+                index: _,
+                generation: _,
+                retirement: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.seq,
+            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.file_table,
+            base_offset + ::core::mem::offset_of!(Self, file_table) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.authority,
+            base_offset + ::core::mem::offset_of!(Self, authority) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.index,
+            base_offset + ::core::mem::offset_of!(Self, index) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.generation,
+            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.retirement,
+            base_offset + ::core::mem::offset_of!(Self, retirement) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcTableMap {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                writer: _,
+                window: _,
+                entries: _,
+                _reserved: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.writer,
+            base_offset + ::core::mem::offset_of!(Self, writer) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.window,
+            base_offset + ::core::mem::offset_of!(Self, window) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entries,
+            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -482,90 +567,5 @@ mod tests {
                 }
             }
         });
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcTableMapEntry {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                seq: _,
-                file_table: _,
-                authority: _,
-                index: _,
-                generation: _,
-                retirement: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.seq,
-            base_offset + ::core::mem::offset_of!(Self, seq) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.file_table,
-            base_offset + ::core::mem::offset_of!(Self, file_table) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.authority,
-            base_offset + ::core::mem::offset_of!(Self, authority) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.index,
-            base_offset + ::core::mem::offset_of!(Self, index) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.generation,
-            base_offset + ::core::mem::offset_of!(Self, generation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.retirement,
-            base_offset + ::core::mem::offset_of!(Self, retirement) as u64,
-            sink,
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcTableMap {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                writer: _,
-                window: _,
-                entries: _,
-                _reserved: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.writer,
-            base_offset + ::core::mem::offset_of!(Self, writer) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.window,
-            base_offset + ::core::mem::offset_of!(Self, window) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.entries,
-            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
-            sink,
-        );
     }
 }

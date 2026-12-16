@@ -8940,143 +8940,6 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> LockWait<C> for SpinForever {
     }
 }
 
-#[cfg(all(test, feature = "loom"))]
-mod loom_models;
-
-/// This crate's seeded mutants (#3061): each restores a fixed bug at its
-/// fix site, in loom test builds only, so its model proves it would have
-/// found it.
-#[cfg(all(test, feature = "loom"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Mutant {
-    /// S1 (#3053, #3086): `migrate_queued`'s put-back skips
-    /// `kick_idle_thieves`.
-    PutBackNoKick,
-}
-#[cfg(all(test, feature = "loom"))]
-carrick_model::mutants!(Mutant { PutBackNoKick });
-#[cfg(all(test, not(feature = "loom")))]
-mod tests;
-
-// Literal wire layout captured from 3fd7862be on a 64-bit host.
-// Keep these values fixed when moving the shared kernel implementation.
-#[cfg(all(test, not(feature = "loom")))]
-mod layout_manifest {
-    use super::*;
-    use core::mem::{align_of, offset_of, size_of};
-
-    macro_rules! field {
-        ($record:ty, $field:ident, $ty:ty, $offset:literal, $size:literal, $align:literal) => {
-            // Type-check the manifest's field type without constructing a record.
-            let _ = |record: &$record| {
-                let _: &$ty = &record.$field;
-            };
-            assert_eq!(
-                (
-                    offset_of!($record, $field),
-                    size_of::<$ty>(),
-                    align_of::<$ty>()
-                ),
-                ($offset, $size, $align),
-                concat!(stringify!($record), "::", stringify!($field))
-            );
-        };
-    }
-
-    #[test]
-    fn thread_ctx() {
-        assert_eq!((size_of::<ThreadCtx>(), align_of::<ThreadCtx>()), (832, 16));
-        // Exhaustive pattern makes newly added fields require a manifest entry.
-        let _ = |ThreadCtx {
-                     x: _,
-                     pc: _,
-                     pstate: _,
-                     sp_el0: _,
-                     tpidr_el0: _,
-                     tpidrro_el0: _,
-                     contextidr_el1: _,
-                     _pad: _,
-                     v: _,
-                     fpsr: _,
-                     fpcr: _,
-                 }: ThreadCtx| {};
-        field!(ThreadCtx, x, [u64; 31], 0, 248, 8);
-        field!(ThreadCtx, pc, u64, 248, 8, 8);
-        field!(ThreadCtx, pstate, u64, 256, 8, 8);
-        field!(ThreadCtx, sp_el0, u64, 264, 8, 8);
-        field!(ThreadCtx, tpidr_el0, u64, 272, 8, 8);
-        field!(ThreadCtx, tpidrro_el0, u64, 280, 8, 8);
-        field!(ThreadCtx, contextidr_el1, u64, 288, 8, 8);
-        field!(ThreadCtx, _pad, u64, 296, 8, 8);
-        field!(ThreadCtx, v, [u128; 32], 304, 512, 16);
-        field!(ThreadCtx, fpsr, u64, 816, 8, 8);
-        field!(ThreadCtx, fpcr, u64, 824, 8, 8);
-    }
-
-    #[test]
-    fn affinity_alias_preserves_slot_layout() {
-        assert_eq!((size_of::<ZoneSlot>(), align_of::<ZoneSlot>()), (128, 64));
-        field!(ZoneSlot, affinity_source, AtomicU64, 40, 8, 8);
-        field!(ZoneSlot, affinity, AtomicU64, 64, 8, 8);
-    }
-
-    #[test]
-    fn zone_record() {
-        record::assert_zone_record_abi_layout();
-    }
-
-    #[test]
-    fn process_alarm_word() {
-        use process_alarm::{PROCESS_ALARM_WORD_LAYOUT_FACTS, ProcessAlarmWord};
-        assert_eq!(
-            (
-                size_of::<ProcessAlarmWord>(),
-                align_of::<ProcessAlarmWord>()
-            ),
-            (16, 8)
-        );
-        // Exhaustive pattern makes newly added fields require a manifest entry.
-        let _ = |ProcessAlarmWord { due: _, pending: _ }: ProcessAlarmWord| {};
-        field!(ProcessAlarmWord, due, AtomicU64, 0, 8, 8);
-        field!(ProcessAlarmWord, pending, AtomicU64, 8, 8, 8);
-        assert_eq!(PROCESS_ALARM_WORD_LAYOUT_FACTS, [16, 8, 0, 8]);
-        assert_eq!(
-            ZoneTables::<ThreadCtx>::process_alarm_offset(),
-            ZoneTables::<ThreadCtx>::carrier_capabilities_offset() + 32
-        );
-        assert_eq!(
-            ZoneTables::<ParkedContextWords>::process_alarm_offset(),
-            ZoneTables::<ParkedContextWords>::carrier_capabilities_offset() + 32
-        );
-    }
-
-    #[test]
-    fn carrier_capabilities_slot() {
-        assert_eq!(
-            (
-                size_of::<CarrierCapabilitiesSlot>(),
-                align_of::<CarrierCapabilitiesSlot>()
-            ),
-            (32, 8)
-        );
-        // Exhaustive pattern makes newly added fields require a manifest entry.
-        let _ = |CarrierCapabilitiesSlot {
-                     state: _,
-                     facts: _,
-                     frequency: _,
-                     policies: _,
-                 }: CarrierCapabilitiesSlot| {};
-        field!(CarrierCapabilitiesSlot, state, AtomicU32, 0, 4, 4);
-        field!(CarrierCapabilitiesSlot, facts, AtomicU64, 8, 8, 8);
-        field!(CarrierCapabilitiesSlot, frequency, AtomicU64, 16, 8, 8);
-        field!(CarrierCapabilitiesSlot, policies, AtomicU64, 24, 8, 8);
-        assert_eq!(
-            CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
-            [2, 32, 8, 0, 8, 16, 24]
-        );
-    }
-}
-
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IncarnationRequest {
     fn describe_host_shared_abi<
@@ -9915,6 +9778,143 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros>
             |value: &Self| &value.process_alarm,
             base_offset + ::core::mem::offset_of!(Self, process_alarm) as u64,
             sink,
+        );
+    }
+}
+
+#[cfg(all(test, feature = "loom"))]
+mod loom_models;
+
+/// This crate's seeded mutants (#3061): each restores a fixed bug at its
+/// fix site, in loom test builds only, so its model proves it would have
+/// found it.
+#[cfg(all(test, feature = "loom"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mutant {
+    /// S1 (#3053, #3086): `migrate_queued`'s put-back skips
+    /// `kick_idle_thieves`.
+    PutBackNoKick,
+}
+#[cfg(all(test, feature = "loom"))]
+carrick_model::mutants!(Mutant { PutBackNoKick });
+#[cfg(all(test, not(feature = "loom")))]
+mod tests;
+
+// Literal wire layout captured from 3fd7862be on a 64-bit host.
+// Keep these values fixed when moving the shared kernel implementation.
+#[cfg(all(test, not(feature = "loom")))]
+mod layout_manifest {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+
+    macro_rules! field {
+        ($record:ty, $field:ident, $ty:ty, $offset:literal, $size:literal, $align:literal) => {
+            // Type-check the manifest's field type without constructing a record.
+            let _ = |record: &$record| {
+                let _: &$ty = &record.$field;
+            };
+            assert_eq!(
+                (
+                    offset_of!($record, $field),
+                    size_of::<$ty>(),
+                    align_of::<$ty>()
+                ),
+                ($offset, $size, $align),
+                concat!(stringify!($record), "::", stringify!($field))
+            );
+        };
+    }
+
+    #[test]
+    fn thread_ctx() {
+        assert_eq!((size_of::<ThreadCtx>(), align_of::<ThreadCtx>()), (832, 16));
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |ThreadCtx {
+                     x: _,
+                     pc: _,
+                     pstate: _,
+                     sp_el0: _,
+                     tpidr_el0: _,
+                     tpidrro_el0: _,
+                     contextidr_el1: _,
+                     _pad: _,
+                     v: _,
+                     fpsr: _,
+                     fpcr: _,
+                 }: ThreadCtx| {};
+        field!(ThreadCtx, x, [u64; 31], 0, 248, 8);
+        field!(ThreadCtx, pc, u64, 248, 8, 8);
+        field!(ThreadCtx, pstate, u64, 256, 8, 8);
+        field!(ThreadCtx, sp_el0, u64, 264, 8, 8);
+        field!(ThreadCtx, tpidr_el0, u64, 272, 8, 8);
+        field!(ThreadCtx, tpidrro_el0, u64, 280, 8, 8);
+        field!(ThreadCtx, contextidr_el1, u64, 288, 8, 8);
+        field!(ThreadCtx, _pad, u64, 296, 8, 8);
+        field!(ThreadCtx, v, [u128; 32], 304, 512, 16);
+        field!(ThreadCtx, fpsr, u64, 816, 8, 8);
+        field!(ThreadCtx, fpcr, u64, 824, 8, 8);
+    }
+
+    #[test]
+    fn affinity_alias_preserves_slot_layout() {
+        assert_eq!((size_of::<ZoneSlot>(), align_of::<ZoneSlot>()), (128, 64));
+        field!(ZoneSlot, affinity_source, AtomicU64, 40, 8, 8);
+        field!(ZoneSlot, affinity, AtomicU64, 64, 8, 8);
+    }
+
+    #[test]
+    fn zone_record() {
+        record::assert_zone_record_abi_layout();
+    }
+
+    #[test]
+    fn process_alarm_word() {
+        use process_alarm::{PROCESS_ALARM_WORD_LAYOUT_FACTS, ProcessAlarmWord};
+        assert_eq!(
+            (
+                size_of::<ProcessAlarmWord>(),
+                align_of::<ProcessAlarmWord>()
+            ),
+            (16, 8)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |ProcessAlarmWord { due: _, pending: _ }: ProcessAlarmWord| {};
+        field!(ProcessAlarmWord, due, AtomicU64, 0, 8, 8);
+        field!(ProcessAlarmWord, pending, AtomicU64, 8, 8, 8);
+        assert_eq!(PROCESS_ALARM_WORD_LAYOUT_FACTS, [16, 8, 0, 8]);
+        assert_eq!(
+            ZoneTables::<ThreadCtx>::process_alarm_offset(),
+            ZoneTables::<ThreadCtx>::carrier_capabilities_offset() + 32
+        );
+        assert_eq!(
+            ZoneTables::<ParkedContextWords>::process_alarm_offset(),
+            ZoneTables::<ParkedContextWords>::carrier_capabilities_offset() + 32
+        );
+    }
+
+    #[test]
+    fn carrier_capabilities_slot() {
+        assert_eq!(
+            (
+                size_of::<CarrierCapabilitiesSlot>(),
+                align_of::<CarrierCapabilitiesSlot>()
+            ),
+            (32, 8)
+        );
+        // Exhaustive pattern makes newly added fields require a manifest entry.
+        let _ = |CarrierCapabilitiesSlot {
+                     state: _,
+                     facts: _,
+                     frequency: _,
+                     policies: _,
+                 }: CarrierCapabilitiesSlot| {};
+        field!(CarrierCapabilitiesSlot, state, AtomicU32, 0, 4, 4);
+        field!(CarrierCapabilitiesSlot, facts, AtomicU64, 8, 8, 8);
+        field!(CarrierCapabilitiesSlot, frequency, AtomicU64, 16, 8, 8);
+        field!(CarrierCapabilitiesSlot, policies, AtomicU64, 24, 8, 8);
+        assert_eq!(
+            CARRIER_CAPABILITIES_SLOT_LAYOUT_FACTS,
+            [2, 32, 8, 0, 8, 16, 24]
         );
     }
 }

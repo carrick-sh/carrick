@@ -930,6 +930,45 @@ pub trait GrantSlotVenue {
 
 // Literal wire layout captured from 3fd7862be on a 64-bit host.
 // Keep these values fixed when moving the shared kernel implementation.
+#[cfg(not(target_os = "none"))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalGrantSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                window: _,
+                fault_generation: _,
+                descriptor: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.window,
+            base_offset + ::core::mem::offset_of!(Self, window) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.fault_generation,
+            base_offset + ::core::mem::offset_of!(Self, fault_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.descriptor,
+            base_offset + ::core::mem::offset_of!(Self, descriptor) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod layout_manifest {
     extern crate std;
@@ -1325,44 +1364,5 @@ mod layout_manifest {
         field!(PortalGrantSlot, window, [AtomicU64; 13], 8, 104, 8);
         field!(PortalGrantSlot, fault_generation, AtomicU64, 112, 8, 8);
         field!(PortalGrantSlot, descriptor, DescriptorTxnSlot, 128, 384, 64);
-    }
-}
-
-#[cfg(not(target_os = "none"))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalGrantSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                state: _,
-                window: _,
-                fault_generation: _,
-                descriptor: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.state,
-            base_offset + ::core::mem::offset_of!(Self, state) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.window,
-            base_offset + ::core::mem::offset_of!(Self, window) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.fault_generation,
-            base_offset + ::core::mem::offset_of!(Self, fault_generation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.descriptor,
-            base_offset + ::core::mem::offset_of!(Self, descriptor) as u64,
-            sink,
-        );
     }
 }

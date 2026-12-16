@@ -486,6 +486,81 @@ impl<const N: usize> SignalIngressQueue<N> {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SignalIngressSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                sequence: _,
+                record: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.sequence,
+            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl<const N: usize> carrick_guest_arch::host_shared_abi::HostSharedAbiLayout
+    for SignalIngressQueue<N>
+{
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                head: _,
+                tail: _,
+                drain_generation: _,
+                backpressure: _,
+                next_event_generation: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.head,
+            base_offset + ::core::mem::offset_of!(Self, head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.tail,
+            base_offset + ::core::mem::offset_of!(Self, tail) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.drain_generation,
+            base_offset + ::core::mem::offset_of!(Self, drain_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.backpressure,
+            base_offset + ::core::mem::offset_of!(Self, backpressure) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.next_event_generation,
+            base_offset + ::core::mem::offset_of!(Self, next_event_generation) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -760,80 +835,5 @@ mod tests {
         let mut rows = received.lock().unwrap().clone();
         rows.sort_unstable();
         assert_eq!(rows, (1..=TOTAL as u64).collect::<std::vec::Vec<_>>());
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SignalIngressSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                sequence: _,
-                record: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.sequence,
-            base_offset + ::core::mem::offset_of!(Self, sequence) as u64,
-            sink,
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl<const N: usize> carrick_guest_arch::host_shared_abi::HostSharedAbiLayout
-    for SignalIngressQueue<N>
-{
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                head: _,
-                tail: _,
-                drain_generation: _,
-                backpressure: _,
-                next_event_generation: _,
-                slots: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.head,
-            base_offset + ::core::mem::offset_of!(Self, head) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.tail,
-            base_offset + ::core::mem::offset_of!(Self, tail) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.drain_generation,
-            base_offset + ::core::mem::offset_of!(Self, drain_generation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.backpressure,
-            base_offset + ::core::mem::offset_of!(Self, backpressure) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.next_event_generation,
-            base_offset + ::core::mem::offset_of!(Self, next_event_generation) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.slots,
-            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
-            sink,
-        );
     }
 }

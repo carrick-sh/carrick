@@ -3325,9 +3325,6 @@ impl<'a> IpcObjectGuard<'a> {
 
 pub mod epoll;
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcHeader {
     fn describe_host_shared_abi<
@@ -3752,3 +3749,6 @@ pub fn describe_ipc_pool_host_shared<
         );
     }
 }
+
+#[cfg(test)]
+mod tests;
