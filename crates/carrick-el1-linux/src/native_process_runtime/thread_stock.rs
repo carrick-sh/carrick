@@ -223,16 +223,14 @@ impl<'a, C: ProcessContext> NativeThreadStock<'a, C> {
                 carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
             })
             .map_err(|error| match error {
-                carrick_el1_abi::RingStockClaimError::HostStocked => {
+                carrick_el1_abi::RingStockRefusal::HostStocked => {
                     RootStockAdmissionError::HostStocked
                 }
-                carrick_el1_abi::RingStockClaimError::Busy => {
-                    RootStockAdmissionError::Error(NativeProcessError::Busy)
-                }
-                carrick_el1_abi::RingStockClaimError::AlreadyRingStocked => {
+                carrick_el1_abi::RingStockRefusal::AlreadyRingStocked => {
                     RootStockAdmissionError::Error(NativeProcessError::Invalid)
                 }
-            })?;
+            })?
+            .ok_or(RootStockAdmissionError::Error(NativeProcessError::Busy))?;
         let identities =
             StockEntries::for_fresh_root(page).map_err(|_| RootStockAdmissionError::HostStocked)?;
         let stock = Self::new_with_wait(page, controls, zone, record, identities, wait)

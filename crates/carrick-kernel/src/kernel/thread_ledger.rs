@@ -1625,6 +1625,7 @@ mod tests {
         page.begin_ring_stock_admission(unsafe {
             carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
         })
+        .expect("fresh root page has no committed owner")
         .expect("fresh root page admits ring stock")
         .commit();
         let tid = record_ring_abi_birth(&page, &root, 9_872);
@@ -1668,6 +1669,7 @@ mod tests {
         page.begin_ring_stock_admission(unsafe {
             carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
         })
+        .expect("fresh root page has no committed owner")
         .expect("fresh root page admits ring stock")
         .commit();
         let _tid = record_ring_abi_birth(&page, &root, 9_882);
@@ -2591,6 +2593,7 @@ mod tests {
         page.begin_ring_stock_admission(unsafe {
             carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
         })
+        .expect("fresh root page has no committed owner")
         .expect("fresh root page admits ring stock")
         .commit();
         let member = carrick_sched_core::ThreadIdentity {
@@ -2646,6 +2649,7 @@ mod tests {
             .begin_ring_stock_admission(unsafe {
                 carrick_el1_abi::RingStockOwnerProof::new_for_installed_owner()
             })
+            .expect("fresh root page has no committed owner")
             .expect("fresh root page admits ring claim");
         assert!(!page.ring_stocked());
         assert!(!page.allows_host_stock());
@@ -2703,7 +2707,7 @@ mod tests {
         });
         assert_eq!(
             refused.unwrap_err(),
-            carrick_el1_abi::RingStockClaimError::HostStocked
+            carrick_el1_abi::RingStockRefusal::HostStocked
         );
         assert!(!page.ring_stocked());
         assert!(page.host_stocked());
