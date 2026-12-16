@@ -29931,42 +29931,57 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
     let counters = carrick_el1_abi::Counters::new();
     let cache = carrick_el1_abi::InotifyNameCache::new();
 
-    // Clone so root and child are two live processes with distinct tables.
-    let mut clone_frame = carrick_el1_abi::TrapFrame {
-        esr: 0x15 << 26,
-        elr: 0x4000,
-        slot: u64::from(fixture.slot.raw()),
-        ..Default::default()
+    // Fork two live native child processes (`child_a`, `child_b`) with distinct
+    // ring descriptor tables, beside the root process whose descriptor
+    // namespace stays on its single host `FileTable` owner (`#4118`).
+    let mut fork_child = || -> i64 {
+        let mut clone_frame = carrick_el1_abi::TrapFrame {
+            esr: 0x15 << 26,
+            elr: 0x4000,
+            slot: u64::from(fixture.slot.raw()),
+            ..Default::default()
+        };
+        clone_frame.x[0] = 17;
+        clone_frame.x[8] = 220;
+        let clone_route =
+            super::dispatch::dispatch_arm_syscall_with_native_process(
+                &mut clone_frame,
+                &counters,
+                core::slice::from_ref(&fixture.task),
+                crossing.fd_map(),
+                &[],
+                crossing.open_table(),
+                &[],
+                &cache,
+                None::<
+                    crate::dispatch::Zone<
+                        '_,
+                        crate::sched::FakeCpu,
+                        crate::sched::HardwareUserWord,
+                    >,
+                >,
+                Some(&venue),
+                Some(fixture),
+                fixture.page,
+                fixture.control,
+                Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
+                ttbr0,
+                &mut service,
+                |_| core::ptr::null_mut(),
+            )
+            .unwrap();
+        assert_eq!(clone_route, CompletionRoute::WithWork);
+        let child_pid = clone_frame.x[0] as i64;
+        assert!(child_pid > 0);
+        if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
+            work.settled();
+        }
+        let _ = fixture.task.linux.take_served_boundary();
+        child_pid
     };
-    clone_frame.x[0] = 17;
-    clone_frame.x[8] = 220;
-    let clone_route = super::dispatch::dispatch_arm_syscall_with_native_process(
-        &mut clone_frame,
-        &counters,
-        core::slice::from_ref(&fixture.task),
-        crossing.fd_map(),
-        &[],
-        crossing.open_table(),
-        &[],
-        &cache,
-        None::<crate::dispatch::Zone<'_, crate::sched::FakeCpu, crate::sched::HardwareUserWord>>,
-        Some(&venue),
-        Some(fixture),
-        fixture.page,
-        fixture.control,
-        Aarch64EntryContext::saved(&after_svc(ThreadCtx::ZERO)),
-        ttbr0,
-        &mut service,
-        |_| core::ptr::null_mut(),
-    )
-    .unwrap();
-    assert_eq!(clone_route, CompletionRoute::WithWork);
-    let child_pid = clone_frame.x[0] as i64;
-    assert!(child_pid > 0);
-    if let Some(work) = fixture.task.linux.take_host_work_doorbell() {
-        work.settled();
-    }
-    let _ = fixture.task.linux.take_served_boundary();
+    let child_a_pid = fork_child();
+    let child_b_pid = fork_child();
+    assert_ne!(child_a_pid, child_b_pid);
 
     let source = BornInZoneSource {
         zone: fixture.zone,
@@ -29979,11 +29994,15 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
         id: carrick_personality_linux::identity::task_id_from_linux_pid(41).unwrap(),
         serial: TaskSerial::from_raw_u64(11).unwrap(),
     };
-    let child_key = runtime
-        .namespace_child_key(parent_key, child_pid as u32)
+    let child_a_key = runtime
+        .namespace_child_key(parent_key, child_a_pid as u32)
+        .unwrap();
+    let child_b_key = runtime
+        .namespace_child_key(parent_key, child_b_pid as u32)
         .unwrap();
     let parent_binding = runtime.task_binding(parent_key).unwrap();
-    let child_binding = runtime.task_binding(child_key).unwrap();
+    let child_a_binding = runtime.task_binding(child_a_key).unwrap();
+    let child_b_binding = runtime.task_binding(child_b_key).unwrap();
     assert!(
         fixture
             .zone
@@ -30069,90 +30088,120 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
         (route, frame.x[0] as i64)
     };
 
-    // Root duplicates fd 1 -> 3, marks fd 3 CLOEXEC, closes fd 1.
+    // Root keeps its descriptor namespace on its single host `FileTable` owner
+    // (`owns_ring_descriptor_namespace() == false`): dup/fcntl/close on open
+    // host-backed stdio descriptors forward to the host rather than mutating a
+    // ring shadow beside `FileTable`, while an absent fd answers `-EBADF`.
     assert_eq!(
-        call_process(&parent_binding, 23, [1, 0, 0, 0, 0, 0]),
-        (CompletionRoute::Served, 3)
+        call_process(&parent_binding, 23, [1, 0, 0, 0, 0, 0]).0,
+        CompletionRoute::Forward
     );
     assert_eq!(
         call_process(
             &parent_binding,
+            25,
+            [1, LINUX_F_SETFD, LINUX_FD_CLOEXEC, 0, 0, 0]
+        )
+        .0,
+        CompletionRoute::Forward
+    );
+    assert_eq!(
+        call_process(&parent_binding, 57, [1, 0, 0, 0, 0, 0]).0,
+        CompletionRoute::Forward
+    );
+    assert_eq!(
+        call_process(&parent_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
+        (CompletionRoute::Served, -9)
+    );
+
+    // Child A duplicates fd 1 -> 3, marks fd 3 CLOEXEC, closes fd 1 in ring.
+    assert_eq!(
+        call_process(&child_a_binding, 23, [1, 0, 0, 0, 0, 0]),
+        (CompletionRoute::Served, 3)
+    );
+    assert_eq!(
+        call_process(
+            &child_a_binding,
             25,
             [3, LINUX_F_SETFD, LINUX_FD_CLOEXEC, 0, 0, 0]
         ),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(
-        call_process(&parent_binding, 57, [1, 0, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 57, [1, 0, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
 
-    // Child's table is unaffected: fd 1 is still open (F_GETFD == 0) and fd 3 is absent (-EBADF).
+    // Child B's table is unaffected: fd 1 is still open (F_GETFD == 0) and fd 3 is absent (-EBADF).
     assert_eq!(
-        call_process(&child_binding, 25, [1, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_b_binding, 25, [1, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(
-        call_process(&child_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_b_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, -9)
     );
 
-    // Child duplicates fd 1 -> 12 with F_DUPFD_CLOEXEC and closes fd 2; root is unaffected.
+    // Child B duplicates fd 1 -> 12 with F_DUPFD_CLOEXEC and closes fd 2; child A is unaffected.
     assert_eq!(
-        call_process(&child_binding, 25, [1, LINUX_F_DUPFD_CLOEXEC, 12, 0, 0, 0]),
+        call_process(
+            &child_b_binding,
+            25,
+            [1, LINUX_F_DUPFD_CLOEXEC, 12, 0, 0, 0]
+        ),
         (CompletionRoute::Served, 12)
     );
     assert_eq!(
-        call_process(&child_binding, 57, [2, 0, 0, 0, 0, 0]),
+        call_process(&child_b_binding, 57, [2, 0, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(
-        call_process(&parent_binding, 25, [2, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 25, [2, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(
-        call_process(&parent_binding, 25, [12, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 25, [12, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, -9)
     );
     assert_eq!(
-        call_process(&parent_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, LINUX_FD_CLOEXEC as i64)
     );
 
-    // close_range (#2904) in the single-threaded child, through the same
+    // close_range (#2904) in the single-threaded child B, through the same
     // owned close: fds 2, 3, 4 are dups of fd 1, and 12 is open from above.
     const CLOSE_RANGE: u64 = 436;
     for expected in [2, 3, 4] {
         assert_eq!(
-            call_process(&child_binding, 23, [1, 0, 0, 0, 0, 0]),
+            call_process(&child_b_binding, 23, [1, 0, 0, 0, 0, 0]),
             (CompletionRoute::Served, expected)
         );
     }
     macro_rules! child_fd {
         ($fd:expr) => {
-            call_process(&child_binding, 25, [$fd, LINUX_F_GETFD, 0, 0, 0, 0]).1
+            call_process(&child_b_binding, 25, [$fd, LINUX_F_GETFD, 0, 0, 0, 0]).1
         };
     }
     // EINVAL first: an inverted range and an unknown flag change nothing.
     assert_eq!(
-        call_process(&child_binding, CLOSE_RANGE, [4, 3, 0, 0, 0, 0]),
+        call_process(&child_b_binding, CLOSE_RANGE, [4, 3, 0, 0, 0, 0]),
         (CompletionRoute::Served, -22)
     );
     assert_eq!(
-        call_process(&child_binding, CLOSE_RANGE, [2, 4, 8, 0, 0, 0]),
+        call_process(&child_b_binding, CLOSE_RANGE, [2, 4, 8, 0, 0, 0]),
         (CompletionRoute::Served, -22)
     );
     assert_eq!([child_fd!(2), child_fd!(3), child_fd!(4)], [0, 0, 0]);
     // CLOSE_RANGE_CLOEXEC marks without closing.
     assert_eq!(
-        call_process(&child_binding, CLOSE_RANGE, [2, 2, 4, 0, 0, 0]),
+        call_process(&child_b_binding, CLOSE_RANGE, [2, 2, 4, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(child_fd!(2), LINUX_FD_CLOEXEC as i64);
     // A range past the table closes 3, 4 and 12, whatever `last` is.
     assert_eq!(
         call_process(
-            &child_binding,
+            &child_b_binding,
             CLOSE_RANGE,
             [3, u64::from(u32::MAX), 0, 0, 0, 0]
         ),
@@ -30161,22 +30210,35 @@ fn arm_two_live_processes_dup_and_close_isolate_tables() {
     assert_eq!([child_fd!(3), child_fd!(4), child_fd!(12)], [-9, -9, -9]);
     // CLOSE_RANGE_UNSHARE on a table no other thread shares is a plain range.
     assert_eq!(
-        call_process(&child_binding, CLOSE_RANGE, [2, 2, 2, 0, 0, 0]),
+        call_process(&child_b_binding, CLOSE_RANGE, [2, 2, 2, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!([child_fd!(2), child_fd!(1)], [-9, 0]);
     assert_eq!(
-        call_process(&child_binding, CLOSE_RANGE, [100, 200, 0, 0, 0, 0]),
+        call_process(&child_b_binding, CLOSE_RANGE, [100, 200, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
-    // The root's table is untouched by the child's ranges.
+    // Child A's table is untouched by child B's ranges, and the root's host
+    // `FileTable` still owns its original stdio fds untouched by either child.
     assert_eq!(
-        call_process(&parent_binding, 25, [2, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 25, [2, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, 0)
     );
     assert_eq!(
-        call_process(&parent_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
+        call_process(&child_a_binding, 25, [3, LINUX_F_GETFD, 0, 0, 0, 0]),
         (CompletionRoute::Served, LINUX_FD_CLOEXEC as i64)
+    );
+    assert!(files.is_bare_stdio_open(1));
+    assert!(files.is_bare_stdio_open(2));
+    assert!(
+        files
+            .slot(carrick_kernel::kernel::FileSlotNumber::for_open_fd(3).unwrap())
+            .is_none()
+    );
+    assert!(
+        files
+            .slot(carrick_kernel::kernel::FileSlotNumber::for_open_fd(12).unwrap())
+            .is_none()
     );
 
     registry().unregister_root_for_test(&runtime);
