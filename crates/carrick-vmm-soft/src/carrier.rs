@@ -1164,3 +1164,176 @@ const fn emit_va(error: &EmitError) -> u64 {
         | EmitError::InventoryTerminal { va } => va,
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod in_flight_event_tests {
+    use super::*;
+    use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
+    use carrick_softcpu_x86::{X86Exception, X86ExceptionVector};
+    use carrick_x86_cpl0_host::cpl0_boot::{
+        InitialReservationLimits, InitialTaskBinding, VisibleRootIdentity,
+        initial_extent_bytes_for, load_guest_mm,
+    };
+
+    const PRODUCTION: &[u8] = include_bytes!(env!("CARRICK_X86_CPL0_IMAGE"));
+    const TINY_EXIT: &[u8] = &[
+        0x31, 0xff, // xor edi, edi
+        0xb8, 0xe7, 0, 0, 0, // mov eax, 231 (exit_group)
+        0x0f, 0x05, // syscall
+        0x0f, 0x0b, // ud2
+    ];
+
+    fn tiny_static_elf() -> Vec<u8> {
+        const BASE: u64 = 0x40_0000;
+        const HEADERS: u64 = 64 + 56;
+        let size = HEADERS + TINY_EXIT.len() as u64;
+        let mut elf = Vec::new();
+        elf.extend_from_slice(b"\x7fELF");
+        elf.extend_from_slice(&[2, 1, 1, 0]);
+        elf.extend_from_slice(&[0; 8]);
+        elf.extend_from_slice(&2u16.to_le_bytes());
+        elf.extend_from_slice(&62u16.to_le_bytes());
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&(BASE + HEADERS).to_le_bytes());
+        elf.extend_from_slice(&64u64.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&0u32.to_le_bytes());
+        elf.extend_from_slice(&64u16.to_le_bytes());
+        elf.extend_from_slice(&56u16.to_le_bytes());
+        elf.extend_from_slice(&1u16.to_le_bytes());
+        elf.extend_from_slice(&[0; 6]);
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&5u32.to_le_bytes());
+        elf.extend_from_slice(&0u64.to_le_bytes());
+        elf.extend_from_slice(&BASE.to_le_bytes());
+        elf.extend_from_slice(&BASE.to_le_bytes());
+        elf.extend_from_slice(&size.to_le_bytes());
+        elf.extend_from_slice(&size.to_le_bytes());
+        elf.extend_from_slice(&0x1000u64.to_le_bytes());
+        elf.extend_from_slice(TINY_EXIT);
+        elf
+    }
+
+    #[test]
+    fn soft_x86_leader_save_point_defers_and_refuses_detach_on_pending_exception_and_shadow() {
+        let elf = tiny_static_elf();
+        let program =
+            carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("parse tiny ELF");
+        let image = carrick_mem::x86_initial_image::prepare_x86_elf(&program)
+            .expect("prepare static x86 ELF");
+        let extent = initial_extent_bytes_for(&image, &[], &[]).expect("initial extent");
+
+        for case in ["pending_exception", "interrupt_shadow", "clean"] {
+            let inventory: Arc<dyn carrick_hal::PhysicalFrameInventory> =
+                Arc::new(carrick_kernel::kernel::FrameInventoryAuthority::new())
+                    .physical_projection(Arc::new(carrick_kernel::kernel::ObjectIdRegistry::new()));
+            let mut carrier = SoftCarrier::boot(
+                inventory,
+                SoftBootImage {
+                    elf: PRODUCTION,
+                    programs: [&[], &[]],
+                    initial_extent_bytes: Some(extent),
+                    fixture_image: false,
+                    ipc: None,
+                },
+                4_000_000,
+            )
+            .expect("boot soft carrier");
+            carrier
+                .custody_mut()
+                .bind_initial_task_identity(InitialTaskBinding {
+                    mm: carrick_guest_arch::MmGeneration::new(
+                        NonZeroU64::new(911).expect("nonzero"),
+                    ),
+                    task: carrick_sched_core::process::TaskKey {
+                        id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                            std::num::NonZeroI32::new(67).expect("nonzero"),
+                        ),
+                        serial: carrick_sched_core::process::TaskSerial::from_registry_allocation(
+                            NonZeroU64::new(700).expect("nonzero"),
+                        ),
+                    },
+                    thread: carrick_sched_core::ThreadIdentity {
+                        tid: 67,
+                        serial: 701,
+                        mm: 0,
+                        file_table: 702,
+                        generation: 1,
+                        affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                        affinity: 3,
+                        lifecycle_page: 0,
+                        control_slot: 0,
+                    },
+                    visible: VisibleRootIdentity::of_namespace(Some(67), Some(67))
+                        .expect("visible identity"),
+                })
+                .expect("bind root identity");
+            load_guest_mm(
+                &mut carrier,
+                &image,
+                &[],
+                &[],
+                InitialReservationLimits::UNLIMITED,
+            )
+            .expect("load guest mm");
+
+            match case {
+                "pending_exception" => {
+                    carrier.runner.machine_mut().context_mut().pending_exception =
+                        Some(X86Exception::new(
+                            X86ExceptionVector::PageFault,
+                            0x40_17ba,
+                            Some(0x7),
+                            Some(0x40_3040),
+                        ));
+                }
+                "interrupt_shadow" => {
+                    carrier.runner.machine_mut().context_mut().interrupt_shadow = true;
+                }
+                _ => {}
+            }
+
+            let workers = carrier.into_worker_parts().expect("worker handoff");
+            let (root, factory) =
+                workers.into_factory(carrick_kernel::dispatch::serve_native_entropy);
+            let task = root.binding().task();
+            let mut lease = factory.claim(0).expect("claim slot 0");
+            lease.cpu_mut().load(root.clone()).expect("load root");
+
+            if case == "clean" {
+                assert_eq!(
+                    lease.leader_save_point(task).expect("clean save point"),
+                    LeaderSavePoint::Saveable
+                );
+                let saved = lease
+                    .cpu_mut()
+                    .save_and_detach(task)
+                    .expect("clean soft x86 leader must detach");
+                assert_eq!(saved.state(), root.state());
+                lease
+                    .cpu_mut()
+                    .audit_idle()
+                    .expect("detached soft CPU idle");
+            } else {
+                assert_eq!(
+                    lease.leader_save_point(task).expect("in-flight save point"),
+                    LeaderSavePoint::DeferredTransient(TransientSaveReason::InFlightEvent),
+                    "case={case}: soft x86 in-flight state must defer save point"
+                );
+                assert!(
+                    lease.save_kernel_stack(task).is_err(),
+                    "case={case}: save_kernel_stack must refuse in-flight state"
+                );
+                assert!(
+                    lease.cpu_mut().save_and_detach(task).is_err(),
+                    "case={case}: save_and_detach must refuse in-flight state"
+                );
+                assert_eq!(
+                    lease.cpu().loaded_binding(),
+                    Some(root.binding()),
+                    "case={case}: refusal must keep loaded custody intact"
+                );
+            }
+        }
+    }
+}

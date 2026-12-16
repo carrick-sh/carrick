@@ -156,6 +156,24 @@ impl Drop for Watchdog {
     }
 }
 
+/// Whether a stopped KVM vCPU carries an in-flight architectural event
+/// (injected/pending exception, interrupt, or NMI) or an active interrupt
+/// shadow (`STI`/`MOV SS`) that cannot survive a register-snapshot detach and
+/// reload without losing `CR2` or stranding the event on the physical CPU
+/// (#2991).
+pub(crate) fn kvm_vcpu_has_in_flight_event(cpu: &KvmVcpu) -> Result<bool, TrapError> {
+    let events = cpu
+        .fd()
+        .get_vcpu_events()
+        .map_err(|e| TrapError::Hypervisor(format!("KVM_GET_VCPU_EVENTS: {e}")))?;
+    Ok(events.exception.injected != 0
+        || events.exception.pending != 0
+        || events.interrupt.injected != 0
+        || events.nmi.injected != 0
+        || events.nmi.pending != 0
+        || events.interrupt.shadow != 0)
+}
+
 /// Classify a stopped KVM vCPU from its registers and its in-flight event
 /// state (`KVM_GET_VCPU_EVENTS`).
 fn stopped_cpu(cpu: &KvmVcpu) -> Result<StoppedCpu, TrapError> {

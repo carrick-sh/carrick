@@ -512,6 +512,14 @@ pub trait CarrierCpu: Send + 'static {
     fn get_reg(&self, reg: Self::Reg) -> Result<u64, crate::TrapError>;
     fn read_sys_reg(&self, reg: Self::SysReg) -> Result<u64, crate::TrapError>;
     fn write_sys_reg(&mut self, reg: Self::SysReg, value: u64) -> Result<(), crate::TrapError>;
+    /// Whether the stopped physical vCPU carries an in-flight architectural
+    /// event (injected/pending exception, interrupt, or NMI) or an active
+    /// interrupt shadow (`STI`/`MOV SS`) that cannot survive a snapshot detach
+    /// and reload (#2991). Backends whose stops only occur at clean block
+    /// boundaries return `Ok(false)`.
+    fn has_in_flight_event(&self) -> Result<bool, crate::TrapError> {
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

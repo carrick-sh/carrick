@@ -423,6 +423,7 @@ mod tests {
         // Shutdown always preempts, regardless of save point or need_resched.
         for sp in [
             LeaderSavePoint::Saveable,
+            LeaderSavePoint::DeferredTransient(TransientSaveReason::InFlightEvent),
             LeaderSavePoint::DeferredTransient(TransientSaveReason::FaultStack),
             LeaderSavePoint::DeferredTransient(TransientSaveReason::IstStack),
             LeaderSavePoint::DeferredTransient(TransientSaveReason::SyscallPrologue),
@@ -447,6 +448,7 @@ mod tests {
             RescheduleDecision::PreemptNow
         );
         for transient in [
+            TransientSaveReason::InFlightEvent,
             TransientSaveReason::FaultStack,
             TransientSaveReason::IstStack,
             TransientSaveReason::SyscallPrologue,
@@ -476,6 +478,11 @@ mod tests {
 /// exact stop (#2991).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TransientSaveReason {
+    /// An architectural event (exception, interrupt, or NMI) is injected or
+    /// pending on the stopped vCPU, or an interrupt shadow (`STI`/`MOV SS`) is
+    /// active: detaching here would wipe `CR2` or strand the event on the
+    /// physical CPU.
+    InFlightEvent,
     /// Stopped on the per-CPU TSS `RSP0` fault stack or with an outer user
     /// fault frame still live (`fault_active != 0`).
     FaultStack,
