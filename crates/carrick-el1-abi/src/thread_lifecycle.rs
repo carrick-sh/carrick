@@ -2777,10 +2777,15 @@ impl ThreadLifecyclePage {
     }
 
     /// Shared state-machine transition for host `stock`, ring `stock_ring_entry`,
-    /// and `Lifecycle::reserve_stock`: validates index, open gate, and stockable
-    /// entry state before claiming host stock (when `claim_host`), performs the
-    /// `Stocking` CAS, and (when `payload` is `Some`) publishes the entry's
-    /// identity/control and moves `Stocking -> Reserved` (#4118).
+    /// and `Lifecycle::reserve_stock`: validates index and stockable entry state
+    /// before claiming host stock (when `claim_host`), performs the `Stocking`
+    /// CAS, and (when `payload` is `Some`) publishes the entry's identity/control
+    /// and moves `Stocking -> Reserved` (#4118).
+    ///
+    /// Host `stock` / `reserve_stock` intentionally do not check the gate: under
+    /// Carrick's Dekker lifecycle protocol, host replenishment may race a closing
+    /// gate and EL1 `claim` backs out on a closed gate. `stock_ring_entry` checks
+    /// `GateState::Open` before calling here.
     fn stock_or_reserve(
         &self,
         index: usize,
@@ -2796,10 +2801,6 @@ impl ThreadLifecyclePage {
         } else {
             None
         };
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
         let cur = e.state.load(Ordering::Acquire);
         let (generation, state) = unpack(cur);
         if !matches!(
@@ -2841,9 +2842,9 @@ impl ThreadLifecyclePage {
     /// bumping the generation. Returns the reference to the new incarnation.
     ///
     /// Synchronizes atomically against ring-stock admission: refuses without
-    /// mutating the page if the gate is closed, the slot is not stockable, or a
-    /// ring stock claim is in flight or committed, and claims host-stock
-    /// ownership (`SERVING_HOST_STOCK`) before publishing.
+    /// mutating the page if the slot is not stockable or a ring stock claim is
+    /// in flight or committed, and claims host-stock ownership
+    /// (`SERVING_HOST_STOCK`) before publishing.
     pub fn stock(
         &self,
         index: usize,
@@ -2886,6 +2887,10 @@ impl ThreadLifecyclePage {
                 != SERVING_RING_STOCK
         {
             return Err(TransitionError::GateClosed(GateState::HostOnly));
+        }
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
         }
         self.stock_or_reserve(index, false, Some((identity, control.raw())))
     }
@@ -5442,5 +5447,18 @@ mod affinity_seed_tests {
                 .is_err()
         );
         assert_eq!(fresh_page.state(1), Some((0, EntryState::Vacant)));
+        // Host stock keeps the Dekker protocol on a non-ring-stocked closed page
+        // (claim backs out on the closed gate), while still refusing on a
+        // ring-stocked closed page.
+        assert!(fresh_page.stock(1, identity(16)).is_err());
+        assert_eq!(fresh_page.state(1), Some((0, EntryState::Vacant)));
+        page.close();
+        let closed_host = page
+            .stock(1, identity(17))
+            .expect("host stock still obeys Dekker protocol on a closed host-stocked page");
+        assert_eq!(
+            page.state(closed_host.index()),
+            Some((closed_host.generation(), EntryState::Reserved))
+        );
     }
 }
