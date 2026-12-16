@@ -74,6 +74,8 @@ pub(crate) fn nested_image_build(
             "aarch64-unknown-none-softfloat",
             "--profile",
             EL1_PROFILE,
+            "--config",
+            "target.aarch64-unknown-none-softfloat.rustflags=[\"-C\",\"force-frame-pointers=yes\",\"-C\",\"target-feature=+lse\"]",
             "--target-dir",
         ])
         .arg(el1_target_dir);
@@ -86,6 +88,7 @@ pub(crate) fn nested_image_build(
         .env_remove("CARGO_MAKEFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_TARGET_AARCH64_UNKNOWN_NONE_SOFTFLOAT_RUSTFLAGS")
         .env_remove("RUSTC_WORKSPACE_WRAPPER")
         .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
     command
@@ -230,9 +233,14 @@ fn check_no_fp_simd_instructions(
     // `sched.rs`); every other FP/SIMD instruction is a violation.
     const FPSIMD_SWITCH_ROUTINES: [&str; 2] =
         ["carrick_el1_fpsimd_save", "carrick_el1_fpsimd_load"];
+    const LLSC_MNEMONICS: [&str; 16] = [
+        "ldxr", "ldxrb", "ldxrh", "ldaxr", "ldaxrb", "ldaxrh", "ldxp", "ldaxp", "stxr", "stxrb",
+        "stxrh", "stlxr", "stlxrb", "stlxrh", "stxp", "stlxp",
+    ];
     let mut allowed_hits = [0usize; 2];
     let mut in_routine: Option<usize> = None;
     let mut violations = Vec::new();
+    let mut llsc_violations = Vec::new();
     for line in stdout.lines() {
         let trimmed = line.trim();
         // A symbol header: `0000000000001234 <name>:`.
@@ -270,6 +278,12 @@ fn check_no_fp_simd_instructions(
             continue;
         }
         let mnemonic = parts[0];
+        if LLSC_MNEMONICS
+            .iter()
+            .any(|m| mnemonic.eq_ignore_ascii_case(m))
+        {
+            llsc_violations.push(line.to_string());
+        }
         let operands = if parts.len() > 1 {
             code_part[mnemonic.len()..].trim()
         } else {
@@ -337,6 +351,21 @@ fn check_no_fp_simd_instructions(
                  ({hits} FP/SIMD instructions, expected 16 q-pair moves plus FPSR/FPCR)"
             );
         }
+    }
+
+    if !llsc_violations.is_empty() {
+        panic!(
+            "\n\n======================================================================\n\
+             ERROR: LL/SC exclusive instructions detected in carrick-el1 image!\n\
+             EL1 accesses host-shared ABI tables (ZoneTables, IPC, signal ingress)\n\
+             that host threads mutate via raw AtomicU32/AtomicU64 outside soft-a64's\n\
+             ExclusiveGranuleTable, so carrick-el1 must compile with ARMv8.1 +lse\n\
+             and contain zero LDXR/STXR/LDXP/STXP instructions (#4168).\n\
+             Violating instructions ({} found):\n  {}\n\
+             ======================================================================\n\n",
+            llsc_violations.len(),
+            llsc_violations.join("\n  ")
+        );
     }
 
     if !violations.is_empty() {

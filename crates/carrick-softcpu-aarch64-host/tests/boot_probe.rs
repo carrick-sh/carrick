@@ -132,6 +132,77 @@ impl GuestMemory for Pages {
         self.memory.write(address, bytes)
     }
 
+    fn atomic_load(
+        &mut self,
+        address: VirtualAddress,
+        width: carrick_softcpu_aarch64::handler::AtomicWidth,
+        ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.memory.atomic_load(address, width, ordering)
+    }
+
+    fn atomic_store(
+        &mut self,
+        address: VirtualAddress,
+        width: carrick_softcpu_aarch64::handler::AtomicWidth,
+        value: u64,
+        ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<(), MemoryFault> {
+        self.memory.atomic_store(address, width, value, ordering)
+    }
+
+    fn atomic_compare_exchange_value(
+        &mut self,
+        address: VirtualAddress,
+        width: carrick_softcpu_aarch64::handler::AtomicWidth,
+        expected: u64,
+        desired: u64,
+        success: carrick_softcpu_aarch64::handler::AtomicOrdering,
+        failure: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.memory
+            .atomic_compare_exchange_value(address, width, expected, desired, success, failure)
+    }
+
+    fn atomic_rmw(
+        &mut self,
+        address: VirtualAddress,
+        width: carrick_softcpu_aarch64::handler::AtomicWidth,
+        op: carrick_softcpu_aarch64::AtomicRmwOp,
+        operand: u64,
+        ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<u64, MemoryFault> {
+        self.memory
+            .atomic_rmw(address, width, op, operand, ordering)
+    }
+
+    fn exclusive_load(
+        &mut self,
+        address: VirtualAddress,
+        shape: carrick_softcpu_aarch64::handler::ExclusiveShape,
+        ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<
+        (
+            carrick_softcpu_aarch64::handler::ExclusiveValue,
+            carrick_softcpu_aarch64::handler::ExclusiveToken,
+        ),
+        MemoryFault,
+    > {
+        self.memory.exclusive_load(address, shape, ordering)
+    }
+
+    fn exclusive_store(
+        &mut self,
+        address: VirtualAddress,
+        token: carrick_softcpu_aarch64::handler::ExclusiveToken,
+        shape: carrick_softcpu_aarch64::handler::ExclusiveShape,
+        value: carrick_softcpu_aarch64::handler::ExclusiveValue,
+        ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+    ) -> Result<bool, MemoryFault> {
+        self.memory
+            .exclusive_store(address, token, shape, value, ordering)
+    }
+
     fn inline_ram_page(
         &self,
         frame: FrameGpa,
@@ -177,6 +248,71 @@ impl GuestMemory for Pages {
             }
             fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
                 self.inner.write(address, bytes)
+            }
+            fn atomic_load(
+                &mut self,
+                address: VirtualAddress,
+                width: carrick_softcpu_aarch64::handler::AtomicWidth,
+                ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<u64, MemoryFault> {
+                self.inner.atomic_load(address, width, ordering)
+            }
+            fn atomic_store(
+                &mut self,
+                address: VirtualAddress,
+                width: carrick_softcpu_aarch64::handler::AtomicWidth,
+                value: u64,
+                ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<(), MemoryFault> {
+                self.inner.atomic_store(address, width, value, ordering)
+            }
+            fn atomic_compare_exchange_value(
+                &mut self,
+                address: VirtualAddress,
+                width: carrick_softcpu_aarch64::handler::AtomicWidth,
+                expected: u64,
+                desired: u64,
+                success: carrick_softcpu_aarch64::handler::AtomicOrdering,
+                failure: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<u64, MemoryFault> {
+                self.inner.atomic_compare_exchange_value(
+                    address, width, expected, desired, success, failure,
+                )
+            }
+            fn atomic_rmw(
+                &mut self,
+                address: VirtualAddress,
+                width: carrick_softcpu_aarch64::handler::AtomicWidth,
+                op: carrick_softcpu_aarch64::AtomicRmwOp,
+                operand: u64,
+                ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<u64, MemoryFault> {
+                self.inner.atomic_rmw(address, width, op, operand, ordering)
+            }
+            fn exclusive_load(
+                &mut self,
+                address: VirtualAddress,
+                shape: carrick_softcpu_aarch64::handler::ExclusiveShape,
+                ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<
+                (
+                    carrick_softcpu_aarch64::handler::ExclusiveValue,
+                    carrick_softcpu_aarch64::handler::ExclusiveToken,
+                ),
+                MemoryFault,
+            > {
+                self.inner.exclusive_load(address, shape, ordering)
+            }
+            fn exclusive_store(
+                &mut self,
+                address: VirtualAddress,
+                token: carrick_softcpu_aarch64::handler::ExclusiveToken,
+                shape: carrick_softcpu_aarch64::handler::ExclusiveShape,
+                value: carrick_softcpu_aarch64::handler::ExclusiveValue,
+                ordering: carrick_softcpu_aarch64::handler::AtomicOrdering,
+            ) -> Result<bool, MemoryFault> {
+                self.inner
+                    .exclusive_store(address, token, shape, value, ordering)
             }
             fn invalidate_code_frame(&mut self, frame: FrameGpa) -> Result<bool, MemoryFault> {
                 self.inner.invalidate_code_frame(frame)

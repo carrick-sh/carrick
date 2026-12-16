@@ -184,30 +184,27 @@ pub(crate) fn atomic_compare_exchange_u32(
     {
         let fixup = &task.linux.fixup_pc as *const _ as *const u64;
         let mut ok = 1_u64;
-        let observed: u32;
-        // SAFETY: the adapter checked user read/write permissions. Exclusive
-        // instructions have no unprivileged form, so PAN is lowered only for
-        // the guarded operand and restored on both completion and fixup.
+        let mut observed: u32 = expected;
+        // SAFETY: the adapter checked user read/write permissions. LSE `casal`
+        // has no unprivileged form, so PAN is lowered only for the guarded
+        // operand and restored on both completion and fixup. Using LSE instead
+        // of LL/SC keeps the entire EL1 image free of exclusive loops (#4168).
         // No call, scheduler handoff or owner wait occurs with PAN lowered.
         unsafe {
             core::arch::asm!(
                 ".arch_extension pan",
+                ".arch_extension lse",
                 "mrs {pan}, pan",
                 "adr {tmp}, 4f", "str {tmp}, [{fixup}]",
                 "msr pan, #0",
-                "2:",
-                "ldaxr {observed:w}, [{address}]",
-                "cmp {observed:w}, {expected:w}", "b.ne 3f",
-                "stlxr {status:w}, {desired:w}, [{address}]",
-                "cbnz {status:w}, 2b",
+                "casal {observed:w}, {desired:w}, [{address}]",
                 "b 5f",
-                "3:", "clrex", "b 5f",
-                "4:", "clrex", "mov {ok}, #0", "mov {observed:w}, #0",
+                "4:", "mov {ok}, #0", "mov {observed:w}, #0",
                 "5:", "msr pan, {pan}", "str xzr, [{fixup}]",
-                pan = out(reg) _, tmp = out(reg) _, status = out(reg) _,
-                observed = out(reg) observed, address = in(reg) address,
-                fixup = in(reg) fixup, expected = in(reg) expected,
-                desired = in(reg) desired, ok = inout(reg) ok,
+                pan = out(reg) _, tmp = out(reg) _,
+                observed = inout(reg) observed, address = in(reg) address,
+                fixup = in(reg) fixup, desired = in(reg) desired,
+                ok = inout(reg) ok,
                 options(nostack)
             );
         }
