@@ -842,3 +842,341 @@ fn test_batch_clears_ambient_rustc_wrapper_only_for_xtask_execution_not_compile(
         "{imp_stdout}"
     );
 }
+
+/// #3769: `_test-xtask` executes `carrick-xtask` targets containing `serial_host`
+/// tests (including `fixtures::environment::serial_host::isolation_root_ignores_tmpdir`,
+/// which mutates process-wide `TMPDIR` to a short-lived `TempDir`). Without
+/// partitioning `-- --skip serial_host` and `env RUST_TEST_THREADS=1 ... serial_host`,
+/// `test-batch` strips `RUST_TEST_THREADS` and runs `serial_host` concurrently with
+/// sibling tests like `build_environment_contains_only_declared_variables`.
+#[test]
+fn test_xtask_partitions_serial_host_with_single_test_thread() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for extra in [Vec::<String>::new(), vec!["--no-run".to_owned()]] {
+        let lanes = carrick_xtask::test_shards::records(&root, "_test-xtask", &extra).unwrap();
+        assert_eq!(
+            lanes.len(),
+            2,
+            "_test-xtask ({extra:?}) must partition parallel and serial_host lanes: {lanes:#?}"
+        );
+        let parallel = &lanes[0];
+        let serial = &lanes[1];
+
+        assert_eq!(
+            parallel[0], "",
+            "parallel _test-xtask lane must not pin RUST_TEST_THREADS: {parallel:?}"
+        );
+        assert_eq!(
+            serial[0], "1",
+            "serial _test-xtask lane must run with RUST_TEST_THREADS=1: {serial:?}"
+        );
+
+        let parallel_tail: Vec<&str> = parallel
+            .iter()
+            .skip(3)
+            .rev()
+            .take(3)
+            .rev()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            parallel_tail,
+            vec!["--", "--skip", "serial_host"],
+            "parallel _test-xtask lane must exclude serial_host: {parallel:?}"
+        );
+        assert_eq!(
+            serial.last().map(String::as_str),
+            Some("serial_host"),
+            "serial _test-xtask lane must select serial_host: {serial:?}"
+        );
+
+        let parallel_selection = &parallel[3..parallel.len() - 3];
+        let serial_selection = &serial[3..serial.len() - 1];
+        assert_eq!(
+            parallel_selection, serial_selection,
+            "parallel and serial _test-xtask lanes must cover the exact same targets and features"
+        );
+        assert!(
+            parallel_selection.iter().any(|arg| arg == "--all-features"),
+            "missing --all-features in _test-xtask selection: {parallel_selection:?}"
+        );
+        if extra.iter().any(|arg| arg == "--no-run") {
+            assert!(
+                parallel_selection.iter().any(|arg| arg == "--no-run"),
+                "_test-xtask --no-run must forward --no-run to both lanes: {parallel_selection:?}"
+            );
+        }
+    }
+}
+
+/// #3769: production-entry witness through `carrick-xtask test-batch` (both live
+/// and `--export`/`--artifacts` prebuilt paths) proving the exact mechanism:
+/// - Unpartitioned single-lane execution lets a `serial_host` test mutating `TMPDIR`
+///   to a short-lived `TempDir` race with a sibling clean-child spawn, so the child
+///   inherits the transient `TMPDIR` right before drop and fails with `NotFound`.
+/// - Partitioning `-- --skip serial_host` + `env RUST_TEST_THREADS=1 ... serial_host`
+///   runs the sibling and `serial_host` passes in separate processes, with `serial_host`
+///   observing `RUST_TEST_THREADS=1` after the parallel pass has completed.
+#[test]
+fn test_batch_serial_host_partition_isolates_tmpdir_mutation_from_sibling_child_spawn() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |rel: &str, text: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Cargo.toml",
+        "[package]\nname = 'tmpdir-race-fixture'\nversion = '0.1.0'\nedition = '2021'\n",
+    );
+    write(
+        "Cargo.lock",
+        "version = 4\n[[package]]\nname = \"tmpdir-race-fixture\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        "src/lib.rs",
+        r#"
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::{Barrier, OnceLock};
+
+fn sync_barrier() -> &'static Barrier {
+    static BARRIER: OnceLock<Barrier> = OnceLock::new();
+    BARRIER.get_or_init(|| Barrier::new(2))
+}
+
+fn record_event(event: &str) {
+    if let Ok(path) = std::env::var("EVENT_LOG") {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{event}:{}", std::process::id()).unwrap();
+    }
+}
+
+#[test]
+fn sibling_clean_child_creates_scratch_dir() {
+    const CHILD: &str = "FIXTURE_CLEAN_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        if std::env::var_os("FORCE_RACE_SYNC").is_some() {
+            // Wait for parent to finish dropping the transient TMPDIR.
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut buf);
+        }
+        let nested = std::env::temp_dir().join(format!("nested-{}", std::process::id()));
+        fs::create_dir(&nested).unwrap();
+        fs::remove_dir(&nested).unwrap();
+        return;
+    }
+    record_event("sibling_start");
+    let race = std::env::var_os("FORCE_RACE_SYNC").is_some();
+    if race {
+        // Wait until serial_host has pointed process TMPDIR at its transient dir.
+        sync_barrier().wait();
+    }
+    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    cmd.args([
+        "--exact",
+        "sibling_clean_child_creates_scratch_dir",
+        "--nocapture",
+    ])
+    .env(CHILD, "1")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    if race {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().unwrap();
+    if race {
+        // Child has inherited TMPDIR; release serial_host to restore and remove it.
+        sync_barrier().wait();
+        // Wait until serial_host has removed the transient dir, then let child proceed.
+        sync_barrier().wait();
+        drop(child.stdin.take());
+    }
+    let out = child.wait_with_output().unwrap();
+    record_event("sibling_end");
+    assert!(
+        out.status.success(),
+        "clean child failed: {}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+mod serial_host {
+    use super::*;
+
+    #[test]
+    fn mutates_tmpdir_and_drops_it() {
+        record_event("serial_start");
+        let race = std::env::var_os("FORCE_RACE_SYNC").is_some();
+        if !race {
+            assert_eq!(
+                std::env::var("RUST_TEST_THREADS").as_deref(),
+                Ok("1"),
+                "serial_host must run under RUST_TEST_THREADS=1"
+            );
+        }
+        let transient = PathBuf::from(std::env::var("TRANSIENT_TMPDIR").unwrap());
+        fs::create_dir_all(&transient).unwrap();
+        let saved = std::env::var_os("TMPDIR");
+        // SAFETY: deterministic negative control intentionally triggers the
+        // unpartitioned parallel race; partitioned lane runs with RUST_TEST_THREADS=1.
+        unsafe { std::env::set_var("TMPDIR", &transient) };
+        if race {
+            sync_barrier().wait();
+            sync_barrier().wait();
+        }
+        match saved {
+            Some(v) => unsafe { std::env::set_var("TMPDIR", v) },
+            None => unsafe { std::env::remove_var("TMPDIR") },
+        }
+        fs::remove_dir_all(&transient).unwrap();
+        if race {
+            sync_barrier().wait();
+        }
+        record_event("serial_end");
+    }
+}
+"#,
+    );
+    write(
+        "justfile",
+        "unpartitioned:\n    cargo --locked --offline test --lib -- --test-threads=2\npartitioned:\n    cargo --locked --offline test --lib -- --skip serial_host\n    env RUST_TEST_THREADS=1 cargo --locked --offline test --lib serial_host\n",
+    );
+
+    // Negative control: unpartitioned single-lane batch reproduces the exact ENOENT.
+    let transient = root.join("transient-tmpdir");
+    let unpart_log = root.join("unpartitioned.events");
+    let red = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "unpartitioned",
+        ])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("TRANSIENT_TMPDIR", &transient)
+        .env("EVENT_LOG", &unpart_log)
+        .env("FORCE_RACE_SYNC", "1")
+        .output()
+        .unwrap();
+    let red_stdout = String::from_utf8_lossy(&red.stdout);
+    let red_stderr = String::from_utf8_lossy(&red.stderr);
+    assert!(
+        !red.status.success(),
+        "unpartitioned lane must reproduce the TMPDIR race:\nstdout:\n{red_stdout}\nstderr:\n{red_stderr}"
+    );
+    assert!(
+        red_stdout.contains("kind: NotFound") || red_stdout.contains("No such file or directory"),
+        "expected NotFound in clean child:\nstdout:\n{red_stdout}\nstderr:\n{red_stderr}"
+    );
+
+    // Positive witness (live test-batch): partitioned lanes isolate sibling and serial_host.
+    let live_log = root.join("live.events");
+    let live = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "partitioned",
+        ])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("TRANSIENT_TMPDIR", &transient)
+        .env("EVENT_LOG", &live_log)
+        .output()
+        .unwrap();
+    let live_stdout = String::from_utf8_lossy(&live.stdout);
+    let live_stderr = String::from_utf8_lossy(&live.stderr);
+    assert!(
+        live.status.success(),
+        "partitioned live test-batch failed:\nstdout:\n{live_stdout}\nstderr:\n{live_stderr}"
+    );
+    assert!(
+        live_stdout.contains("sibling_clean_child_creates_scratch_dir ... ok"),
+        "{live_stdout}"
+    );
+    assert!(
+        live_stdout.contains("serial_host::mutates_tmpdir_and_drops_it ... ok"),
+        "{live_stdout}"
+    );
+    let live_text = std::fs::read_to_string(&live_log).unwrap();
+    let live_events: Vec<(&str, &str)> = live_text
+        .lines()
+        .map(|line| line.split_once(':').unwrap())
+        .collect();
+    assert_eq!(
+        live_events.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        vec!["sibling_start", "sibling_end", "serial_start", "serial_end"],
+        "parallel pass must finish before serial_host starts: {live_events:?}"
+    );
+    assert_ne!(
+        live_events[0].1, live_events[2].1,
+        "parallel and serial_host must run in separate processes: {live_events:?}"
+    );
+
+    // Positive witness (prebuilt `--export`/`--artifacts` path used by CI `lint-gates`).
+    let export = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "--export",
+            "target/tests.tar.gz",
+            "partitioned",
+        ])
+        .env("CARGO_TARGET_DIR", root.join("target"))
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    std::fs::rename(root.join("target"), root.join("saved-target")).unwrap();
+    let tar = std::fs::File::open(root.join("saved-target/tests.tar.gz")).unwrap();
+    tar::Archive::new(flate2::read::GzDecoder::new(tar))
+        .unpack(root)
+        .unwrap();
+    let art_log = root.join("artifacts.events");
+    let imported = xtask_command()
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "test-batch",
+            "--artifacts",
+            "target/test-batch.json",
+            "partitioned",
+        ])
+        .env("TRANSIENT_TMPDIR", &transient)
+        .env("EVENT_LOG", &art_log)
+        .output()
+        .unwrap();
+    let imp_stdout = String::from_utf8_lossy(&imported.stdout);
+    let imp_stderr = String::from_utf8_lossy(&imported.stderr);
+    assert!(
+        imported.status.success(),
+        "partitioned --artifacts test-batch failed:\nstdout:\n{imp_stdout}\nstderr:\n{imp_stderr}"
+    );
+    let art_text = std::fs::read_to_string(&art_log).unwrap();
+    let art_events: Vec<(&str, &str)> = art_text
+        .lines()
+        .map(|line| line.split_once(':').unwrap())
+        .collect();
+    assert_eq!(
+        art_events.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+        vec!["sibling_start", "sibling_end", "serial_start", "serial_end"],
+        "prebuilt --artifacts parallel pass must finish before serial_host starts: {art_events:?}"
+    );
+    assert_ne!(
+        art_events[0].1, art_events[2].1,
+        "prebuilt --artifacts parallel and serial_host must run in separate processes: {art_events:?}"
+    );
+}
