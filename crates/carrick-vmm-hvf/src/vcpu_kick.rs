@@ -34,7 +34,13 @@ impl carrick_hal::VcpuKick for VcpuKickHandle {
     fn kick(&self) {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
-            if let Some(slot) = self.mailbox_slot {
+            if crate::gic::interrupt_model() == crate::gic::InterruptModel::Gic {
+                if let Some(slot) = self.mailbox_slot {
+                    carrick_el1_abi::mark_pending_host_kick(slot);
+                } else {
+                    carrick_el1_abi::mark_pending_host_kick_all();
+                }
+            } else if let Some(slot) = self.mailbox_slot {
                 carrick_el1_abi::mark_pending_host_work(slot);
             } else {
                 carrick_el1_abi::mark_pending_host_work_all();

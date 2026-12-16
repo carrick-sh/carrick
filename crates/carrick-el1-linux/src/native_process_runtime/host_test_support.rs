@@ -1631,6 +1631,50 @@ impl NativeSignalFixture {
         );
         (drained, route)
     }
+
+    pub fn task(&self) -> &'static carrick_el1_abi::CurrentTask {
+        self.task
+    }
+
+    pub fn drain_and_deliver_with_doorbell(
+        &self,
+        queue: &carrick_el1_abi::SharedSignalIngressQueue,
+        frame: &mut carrick_el1_abi::TrapFrame,
+    ) -> (usize, Option<crate::signal_delivery::SignalReturnRoute>) {
+        use zerocopy::IntoBytes;
+        let mut service = self.service();
+        let drained = self
+            .registry
+            .drain_external_ingress(self.zone, queue, self.slot, &mut service)
+            .unwrap();
+        let mut entry = self
+            .runtime
+            .enter_registered(
+                self.registry,
+                BornInZoneSource {
+                    zone: self.zone,
+                    slot: self.slot,
+                },
+                self.task,
+                self.address,
+                &words(self.address),
+                &mut service,
+            )
+            .unwrap();
+        let fp = carrick_syscall_abi::LinuxFpsimdContext::empty();
+        let mut machine = HostArmSignalMachine {
+            backend: HostArmBackend,
+        };
+        let route = crate::signal_delivery::deliver_signal_on_syscall_return(
+            self.task,
+            self.control,
+            &mut entry,
+            frame,
+            fp.as_bytes(),
+            &mut machine,
+        );
+        (drained, route)
+    }
 }
 
 struct HostArmSignalMachine {

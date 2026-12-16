@@ -1545,21 +1545,21 @@ static HANDBACK_PUBLISHER: parking_lot::RwLock<Option<HandbackPublisher>> =
     parking_lot::RwLock::new(None);
 
 /// How a carrier's native deadline driver learns that the zone's earliest
-/// native deadline moved ([`HandbackEvent::NativeDeadlineChanged`]). The two
-/// carriers serve that deadline differently, so the one publisher keeps each
-/// carrier's edge as a typed choice instead of a per-backend copy (#4142
-/// review P0-5).
+/// native deadline moved ([`HandbackEvent::NativeDeadlineChanged`]). Neither
+/// carrier's executor consumes `zone.native_timed_park()`, so neither pokes
+/// executor control here — poking control while `settle_idle_exit` runs inside
+/// `run_idle_peer` self-kicks the still-live `GuestIdleTarget::Zone(0)` slot
+/// (#4142).
 #[derive(Clone)]
 pub enum CarrierDeadlineNotice {
     /// HVF's runtime directory: its driver serves the carrier of the live
     /// scheduler only, so it is notified only while that scheduler is live.
     /// A retired scheduler's driver is never woken.
     WhileSchedulerLive(Arc<dyn Fn() + Send + Sync>),
-    /// The soft A64 seat: its driver is notified unconditionally (a seat may
-    /// run with no scheduler registered), and the live scheduler's executor
-    /// control is poked, since the seat's executor applies the moved
-    /// deadline at its next control pass.
-    AndPokeExecutors(Arc<dyn Fn() + Send + Sync>),
+    /// The soft A64 seat: its deadline driver (`SoftNativeDeadlineTarget`) is
+    /// notified unconditionally (a seat may run with no scheduler registered),
+    /// and executor control is never poked.
+    Unconditional(Arc<dyn Fn() + Send + Sync>),
 }
 
 /// The handback publisher of a carrier's scheduler: one implementation for
@@ -1582,13 +1582,8 @@ pub fn carrier_handback_publisher(
         let live = scheduler.upgrade();
         if matches!(event, HandbackEvent::NativeDeadlineChanged) {
             match (deadline.as_ref(), live.as_ref()) {
-                (Some(CarrierDeadlineNotice::WhileSchedulerLive(notify)), Some(_)) => notify(),
-                (Some(CarrierDeadlineNotice::AndPokeExecutors(notify)), live) => {
-                    notify();
-                    if let Some(scheduler) = live {
-                        scheduler.poke_executor_control();
-                    }
-                }
+                (Some(CarrierDeadlineNotice::WhileSchedulerLive(notify)), Some(_))
+                | (Some(CarrierDeadlineNotice::Unconditional(notify)), _) => notify(),
                 _ => {}
             }
         }

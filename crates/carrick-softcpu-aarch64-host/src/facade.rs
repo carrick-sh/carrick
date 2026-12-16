@@ -5117,10 +5117,12 @@ where
 
     /// The EL1 hook's pending-host-work check sees an owed kick, as on HVF:
     /// a served syscall still inside the hook leaves through the host on it,
-    /// and one past its last `SPSR_EL1` write keeps the owed unmask.
+    /// and one past its last `SPSR_EL1` write keeps the owed unmask. Publishing
+    /// the kick bit (rather than ordinary return work) lets signal delivery
+    /// finish rewriting the user frame before the boundary exit (#4142).
     fn publish_owed_kick(&mut self) -> Result<(), TrapError> {
         if let Some(slot) = <Self as Aarch64Vcpu>::mailbox_slot(self) {
-            carrick_el1_abi::mark_pending_host_work(slot);
+            carrick_el1_abi::mark_pending_host_kick(slot);
         }
         Ok(())
     }
