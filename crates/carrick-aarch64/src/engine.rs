@@ -2871,11 +2871,15 @@ impl<V: Aarch64Vmm> Aarch64EngineCore<V> {
     /// (>= `LINUX_HIGH_VA_THRESHOLD`, < 2^48) on a non-sparse, host-owned
     /// stage-1 backend that materializes high-VA root reservations on first
     /// touch through its alias arena (soft AArch64).
-    fn first_touch_high_va(&self, address: u64, len: usize) -> bool {
-        len > 0
-            && self.vm.backs_high_va_first_touch()
+    fn high_va_first_touch_capable(&self) -> bool {
+        self.vm.backs_high_va_first_touch()
             && !self.vm.sparse_mmap_arena_enabled()
             && self.page_tables.live_descriptor_owner() != LiveDescriptorOwner::Guest
+    }
+
+    fn first_touch_high_va(&self, address: u64, len: usize) -> bool {
+        len > 0
+            && self.high_va_first_touch_capable()
             && address.is_multiple_of(4096)
             && len.is_multiple_of(4096)
             && carrick_mem::memory::is_high_va(address)
@@ -4148,6 +4152,10 @@ impl<V: Aarch64Vmm> GuestMemory for Aarch64EngineCore<V> {
         self.process_asid.is_some()
             && self.vm.sparse_mmap_arena_enabled()
             && self.vm.deferred_anonymous_state().is_some()
+    }
+
+    fn supports_lazy_high_va_anonymous_mmap(&self) -> bool {
+        self.high_va_first_touch_capable()
     }
 
     fn supports_lazy_private_file_mmap(&self) -> bool {
