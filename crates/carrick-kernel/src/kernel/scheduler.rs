@@ -11984,20 +11984,16 @@ mod tests {
             let running = scheduler.take(&executor).unwrap();
             assert!(!scheduler.has_deadline(executor.id()), "uncontended");
 
-            // Negative case: settling a host-work doorbell while the carrier
+            // Negative case: settling a host-work boundary while the carrier
             // zone is empty must leave the running leader without a deadline.
-            let waker = carrick_el1_abi::CurrentTask::new();
-            waker.linux.mark_pending_host_work();
-            let empty_doorbell = waker.linux.take_host_work_doorbell();
-            assert!(empty_doorbell.is_some());
-            crate::el1_delegation::settle_host_work_boundary(&kernel, false, empty_doorbell);
+            crate::el1_delegation::settle_host_work_boundary(&kernel, true, None);
             assert!(
                 !scheduler.has_deadline(executor.id()),
                 "an empty carrier zone boundary must not arm a fairness deadline"
             );
 
             // Positive case: queue a ring member on slot 0 and settle the
-            // WORK_PORT doorbell through `settle_host_work_boundary`.
+            // WORK_PORT boundary through `settle_host_work_boundary`.
             let member = zone
                 .alloc_record(carrick_sched_core::ThreadIdentity {
                     tid: 41_49,
@@ -12016,10 +12012,7 @@ mod tests {
                 zone.requeue_preempted(slot, member, &OwedPasses::new())
                     .is_queued()
             );
-            waker.linux.mark_pending_host_work();
-            let doorbell = waker.linux.take_host_work_doorbell();
-            assert!(doorbell.is_some());
-            crate::el1_delegation::settle_host_work_boundary(&kernel, false, doorbell);
+            crate::el1_delegation::settle_host_work_boundary(&kernel, true, None);
             assert!(
                 scheduler.has_deadline(executor.id()),
                 "the CPL0 host-work boundary must arm fairness demand on this kernel's scheduler"
