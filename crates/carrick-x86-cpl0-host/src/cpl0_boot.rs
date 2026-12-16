@@ -6174,7 +6174,13 @@ pub struct ProductionPhysicalCapture {
 }
 
 /// Which x86 CPL0 stack a stopped loaded leader stands on (#2991).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
 pub(crate) enum StoppedCpl0Stack {
     /// Ring 3 user space (`CS.RPL == 3`): reloadable save point.
     UserMode,
@@ -6184,8 +6190,10 @@ pub(crate) enum StoppedCpl0Stack {
     /// Per-CPU IST emergency stack (`RSP` in `[ist_stack_base, ist_stack_top]`):
     /// transient, non-saveable.
     IstStack,
-    /// Ring 0 before/after `swapgs` (`GS_BASE != binding.self_address`):
-    /// transient, non-saveable.
+    /// Ring 0 `SYSCALL`/`SYSRET`/`IRETQ` transition window: either `GS_BASE !=
+    /// binding.self_address` (before/after `swapgs`), or right after `swapgs`
+    /// in `carrick_x86_syscall` (`[syscall_entry, syscall_entry + 32)`) while
+    /// `RSP` still holds the caller's canonical user stack before `mov rsp, gs:[0]`.
     SyscallPrologue,
     /// Per-task private CPL0 kernel stack (`RSP` in
     /// `(private_stack_base, private_stack_end]`): reloadable save point.
@@ -6201,9 +6209,11 @@ pub(crate) enum StoppedCpl0Stack {
 )]
 pub(crate) const fn classify_stopped_cpl0_stack(
     cs: u64,
+    rip: u64,
     rsp: u64,
     gs_base: u64,
     binding_self_address: u64,
+    syscall_entry: Option<u64>,
     fault_active: u64,
     fault_stack_base: u64,
     fault_stack_top: u64,
@@ -6212,6 +6222,13 @@ pub(crate) const fn classify_stopped_cpl0_stack(
     private_stack_base: u64,
     private_stack_end: u64,
 ) -> StoppedCpl0Stack {
+    // Upper bound of 48-bit canonical user virtual addresses.
+    const USER_CANONICAL_LIMIT: u64 = 0x0000_8000_0000_0000;
+    // `carrick_x86_syscall` prologue: `swapgs` (3B) + `mov gs:[8], rsp` (9B) +
+    // `mov rsp, gs:[0]` (9B) = 21 bytes; once `mov rsp, gs:[0]` retires, RSP is
+    // in the high-half private stack so `rsp < USER_CANONICAL_LIMIT` is false.
+    const SYSCALL_PROLOGUE_BYTES: u64 = 32;
+
     if (cs & 3) == 3 {
         return StoppedCpl0Stack::UserMode;
     }
@@ -6222,6 +6239,14 @@ pub(crate) const fn classify_stopped_cpl0_stack(
         return StoppedCpl0Stack::IstStack;
     }
     if gs_base != binding_self_address {
+        return StoppedCpl0Stack::SyscallPrologue;
+    }
+    if let Some(entry) = syscall_entry
+        && rsp != 0
+        && rsp < USER_CANONICAL_LIMIT
+        && rip >= entry
+        && rip < entry.saturating_add(SYSCALL_PROLOGUE_BYTES)
+    {
         return StoppedCpl0Stack::SyscallPrologue;
     }
     if rsp > private_stack_base && rsp <= private_stack_end {
@@ -6235,6 +6260,8 @@ pub(crate) const fn classify_stopped_cpl0_stack(
 fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
     const KERNEL_CS: u64 = 0x08;
     const USER_CS: u64 = 0x23;
+    const SYSCALL_ENTRY: u64 = 0xffff_ffff_8000_1000;
+    const KERNEL_RIP: u64 = 0xffff_ffff_8000_4000;
     const BINDING_GS: u64 = 0xffff_8000_0001_0000;
     const USER_GS: u64 = 0x0000_7f00_0000_0800;
     const FAULT_BASE: u64 = 0xffff_8000_0002_0000;
@@ -6244,12 +6271,14 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
     const PRIV_BASE: u64 = 0xffff_8000_0003_0000;
     const PRIV_END: u64 = 0xffff_8000_0003_8000;
 
-    let classify = |cs, rsp, gs_base, fault_active| {
+    let classify = |cs, rip, rsp, gs_base, fault_active| {
         classify_stopped_cpl0_stack(
             cs,
+            rip,
             rsp,
             gs_base,
             BINDING_GS,
+            Some(SYSCALL_ENTRY),
             fault_active,
             FAULT_BASE,
             FAULT_TOP,
@@ -6262,57 +6291,79 @@ fn classify_stopped_cpl0_stack_covers_every_stack_and_boundary() {
 
     // Ring 3 is always a save point regardless of RSP or user GS_BASE.
     assert_eq!(
-        classify(USER_CS, 0x7fff_ffff_f000, USER_GS, 0),
+        classify(USER_CS, 0x40_1000, 0x7fff_ffff_f000, USER_GS, 0),
         StoppedCpl0Stack::UserMode
     );
     // Fault stack by active flag even after RSP switches onto private stack.
     assert_eq!(
-        classify(KERNEL_CS, PRIV_END - 0x40, BINDING_GS, 1),
+        classify(KERNEL_CS, KERNEL_RIP, PRIV_END - 0x40, BINDING_GS, 1),
         StoppedCpl0Stack::FaultStack
     );
     // Fault stack by RSP at inclusive bounds even if fault_active is 0 (e.g. before prologue sets it).
     assert_eq!(
-        classify(KERNEL_CS, FAULT_TOP - 40, USER_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, FAULT_TOP - 40, USER_GS, 0),
         StoppedCpl0Stack::FaultStack
     );
     assert_eq!(
-        classify(KERNEL_CS, FAULT_BASE, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, FAULT_BASE, BINDING_GS, 0),
         StoppedCpl0Stack::FaultStack
     );
     assert_eq!(
-        classify(KERNEL_CS, FAULT_TOP, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, FAULT_TOP, BINDING_GS, 0),
         StoppedCpl0Stack::FaultStack
     );
     // IST stack at inclusive bounds.
     assert_eq!(
-        classify(KERNEL_CS, IST_BASE, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, IST_BASE, BINDING_GS, 0),
         StoppedCpl0Stack::IstStack
     );
     assert_eq!(
-        classify(KERNEL_CS, IST_TOP, USER_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, IST_TOP, USER_GS, 0),
         StoppedCpl0Stack::IstStack
     );
     // Ring 0 syscall entry/exit before/after swapgs.
     assert_eq!(
-        classify(KERNEL_CS, PRIV_END - 0x20, USER_GS, 0),
+        classify(KERNEL_CS, SYSCALL_ENTRY, PRIV_END - 0x20, USER_GS, 0),
         StoppedCpl0Stack::SyscallPrologue
+    );
+    // Ring 0 immediately after `swapgs`, before `mov rsp, gs:[0]` switches off user RSP.
+    assert_eq!(
+        classify(KERNEL_CS, SYSCALL_ENTRY + 3, 0xffff_fefe_80, BINDING_GS, 0),
+        StoppedCpl0Stack::SyscallPrologue
+    );
+    assert_eq!(
+        classify(KERNEL_CS, SYSCALL_ENTRY + 12, 0xffff_fefe_80, BINDING_GS, 0),
+        StoppedCpl0Stack::SyscallPrologue
+    );
+    // User RSP outside the syscall prologue window or zero RSP still fails loud.
+    assert_eq!(
+        classify(KERNEL_CS, SYSCALL_ENTRY + 32, 0xffff_fefe_80, BINDING_GS, 0),
+        StoppedCpl0Stack::OutsideKnownStacks
+    );
+    assert_eq!(
+        classify(KERNEL_CS, KERNEL_RIP, 0xffff_fefe_80, BINDING_GS, 0),
+        StoppedCpl0Stack::OutsideKnownStacks
+    );
+    assert_eq!(
+        classify(KERNEL_CS, SYSCALL_ENTRY + 3, 0, BINDING_GS, 0),
+        StoppedCpl0Stack::OutsideKnownStacks
     );
     // Private per-task kernel stack: (PRIV_BASE, PRIV_END].
     assert_eq!(
-        classify(KERNEL_CS, PRIV_END, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, PRIV_END, BINDING_GS, 0),
         StoppedCpl0Stack::PrivateStack
     );
     assert_eq!(
-        classify(KERNEL_CS, PRIV_BASE + 8, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, PRIV_BASE + 8, BINDING_GS, 0),
         StoppedCpl0Stack::PrivateStack
     );
     // Lower guard page boundary and unrelated Ring 0 RSPs fail loud.
     assert_eq!(
-        classify(KERNEL_CS, PRIV_BASE, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, PRIV_BASE, BINDING_GS, 0),
         StoppedCpl0Stack::OutsideKnownStacks
     );
     assert_eq!(
-        classify(KERNEL_CS, PRIV_END + 8, BINDING_GS, 0),
+        classify(KERNEL_CS, KERNEL_RIP, PRIV_END + 8, BINDING_GS, 0),
         StoppedCpl0Stack::OutsideKnownStacks
     );
 }
@@ -6849,8 +6900,9 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
         custody: &Cpl0HostCustody<Mem>,
         slot: carrick_guest_arch::CpuId,
         io: &M,
-    ) -> Result<(StoppedCpl0Stack, u64, u64, u64), TrapError> {
+    ) -> Result<(StoppedCpl0Stack, u64, u64, u64, u64), TrapError> {
         let cs = io.read_sys_reg(X86SysReg::Cs)?;
+        let rip = io.get_reg(X86Reg::Rip)?;
         let rsp = io.get_reg(X86Reg::Rsp)?;
         let gs_base = io.read_sys_reg(X86SysReg::GsBase)?;
         let binding = custody.binding(slot);
@@ -6872,9 +6924,11 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .ok_or_else(|| fail("CPL0 stack base underflow"))?;
         let stack = classify_stopped_cpl0_stack(
             cs,
+            rip,
             rsp,
             gs_base,
             binding.self_address,
+            custody.syscall_entry.map(|va| va.raw()),
             fault_active,
             fault_base,
             fault_top,
@@ -6883,7 +6937,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             private_base,
             private_end,
         );
-        Ok((stack, cs, rsp, gs_base))
+        Ok((stack, cs, rip, rsp, gs_base))
     }
 
     /// Whether a reschedule may save the host root lease here (#2962, #2991):
@@ -6924,7 +6978,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 TransientSaveReason::OffLeaderContext,
             ));
         }
-        let (stack, cs, rsp, gs_base) = self
+        let (stack, cs, rip, rsp, gs_base) = self
             .cpu
             .with_stopped_io_ref(task, |io| Self::classify_slot_stack(&custody, slot, io))?;
         match stack {
@@ -6941,7 +6995,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 TransientSaveReason::SyscallPrologue,
             )),
             StoppedCpl0Stack::OutsideKnownStacks => Err(fail(format!(
-                "stopped CPL0 leader on slot {} outside known stacks (cs={cs:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
+                "stopped CPL0 leader on slot {} outside known stacks (cs={cs:#x}, rip={rip:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
                 slot.raw()
             ))),
         }
@@ -7001,7 +7055,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
             .lock()
             .map_err(|_| fail("physical custody poisoned"))?;
         self.cpu.with_stopped_io(task, |io| {
-            let (stack, cs, rsp, gs_base) = Self::classify_slot_stack(&custody, slot, io)?;
+            let (stack, cs, rip, rsp, gs_base) = Self::classify_slot_stack(&custody, slot, io)?;
             match stack {
                 StoppedCpl0Stack::UserMode => return Ok(None),
                 StoppedCpl0Stack::PrivateStack => {}
@@ -7010,7 +7064,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> ProductionCpuLease<M, Mem> {
                 | StoppedCpl0Stack::SyscallPrologue
                 | StoppedCpl0Stack::OutsideKnownStacks => {
                     return Err(fail(format!(
-                        "refused to save CPL0 kernel stack on {stack:?} (slot={}, cs={cs:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
+                        "refused to save CPL0 kernel stack on {stack:?} (slot={}, cs={cs:#x}, rip={rip:#x}, rsp={rsp:#x}, gs_base={gs_base:#x})",
                         slot.raw()
                     )));
                 }
@@ -9275,6 +9329,7 @@ pub(crate) struct Cpl0HostCustody<M: CarrierMemoryIo> {
     initial_inventory: Option<InitialInventory>,
     initial_rollback_fault: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
     peer_entry: Option<carrick_guest_arch::KernelVa>,
+    syscall_entry: Option<carrick_guest_arch::KernelVa>,
     peer_admission: InitialPeerAdmission,
     initial_task: Option<InitialTaskBinding>,
     /// The zone's stdio descriptions, admitted once at boot (#2820).
@@ -10817,6 +10872,7 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
             initial_inventory: None,
             initial_rollback_fault: Arc::default(),
             peer_entry: None,
+            syscall_entry: None,
             peer_admission: InitialPeerAdmission::Cold,
             initial_task: None,
             stdio,
@@ -10947,6 +11003,9 @@ impl<M: CarrierMemoryIo> BootstrapCustody<M> {
     }
     pub fn set_peer_entry(&mut self, entry: carrick_guest_arch::KernelVa) {
         self.0.peer_entry = Some(entry);
+    }
+    pub fn set_syscall_entry(&mut self, entry: carrick_guest_arch::KernelVa) {
+        self.0.syscall_entry = Some(entry);
     }
     pub fn peer_ready(&self) -> bool {
         self.0.peer_admission == InitialPeerAdmission::Ready
