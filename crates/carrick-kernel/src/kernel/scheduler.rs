@@ -11755,6 +11755,65 @@ mod tests {
             );
         }
 
+        /// #4142: transferring a native timed park to the carrier deadline
+        /// driver (`HandbackEvent::NativeDeadlineChanged`, emitted by
+        /// `hand_back_foreign_timer` inside `settle_idle_exit`) must wake the
+        /// deadline driver without poking executor control or kicking a live
+        /// guest-idle executor. Poking control while `idle_wait` is still live
+        /// on the exiting worker's stack self-kicked slot 0 on every
+        /// `nanosleep(20us)` handback.
+        #[test]
+        fn native_deadline_changed_never_pokes_control_or_kicks_idle_executor() {
+            use crate::el1_zone::{
+                CarrierDeadlineNotice, HandbackEvent, carrier_handback_publisher,
+            };
+            use std::sync::atomic::AtomicUsize;
+
+            let (kernel, _root) = bootstrap(14_149);
+            let scheduler = Arc::new(Scheduler::new_with_policy(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+            ));
+            let idle_kick = Arc::new(super::GuestIdleKick::default());
+            let _executor = scheduler
+                .register_executor_bound(
+                    Arc::clone(&idle_kick) as Arc<dyn ExecutorKick>,
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .unwrap();
+            let count = Arc::new(AtomicUsize::new(0));
+            let notify: Arc<dyn Fn() + Send + Sync> = {
+                let count = Arc::clone(&count);
+                Arc::new(move || {
+                    count.fetch_add(1, Ordering::AcqRel);
+                })
+            };
+            let publisher = carrier_handback_publisher(
+                Arc::downgrade(&scheduler),
+                Some(CarrierDeadlineNotice::AndPokeExecutors(notify)),
+                None,
+            );
+            let before = scheduler.scheduler_summary().control_epoch;
+            publisher(HandbackEvent::NativeDeadlineChanged);
+            assert_eq!(
+                count.load(Ordering::Acquire),
+                1,
+                "the soft A64 deadline driver must still be notified"
+            );
+            assert_eq!(
+                scheduler.scheduler_summary().control_epoch,
+                before,
+                "NativeDeadlineChanged must never poke executor control"
+            );
+            assert_eq!(
+                idle_kick.idle_wakes.load(Ordering::SeqCst),
+                0,
+                "NativeDeadlineChanged must never self-kick a live guest-idle executor"
+            );
+            scheduler.close();
+        }
+
         /// #4142 review P0-4: a demand observation that read no demand, and
         /// applies only after a newer observation armed the leader's
         /// deadline for a zone-queued member, must not cancel that deadline.
