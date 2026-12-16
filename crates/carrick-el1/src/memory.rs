@@ -1272,8 +1272,7 @@ impl Stage1Backing {
 }
 
 pub use carrick_core::mm::owed_returns::{
-    ArmAnonymousDecode, OwedTerminalRefusal, RetiredTerminal, X86AnonymousDecode,
-    clear_retired_terminals, owed_retired_terminals,
+    OwedTerminalRefusal, RetiredTerminal, clear_retired_terminals, owed_retired_terminals,
 };
 use carrick_guest_arch::{AnonymousDescriptorDecode, UserVa};
 
@@ -1284,7 +1283,7 @@ pub fn classify_stage1_range(
     va: u64,
     len: u64,
 ) -> Stage1Backing {
-    classify_anonymous_range::<ArmAnonymousDecode>(read, root, va, len)
+    classify_anonymous_range::<carrick_mmu_core::owner_mmu::Aarch64Mmu>(read, root, va, len)
 }
 
 /// Classify `[va, va + len)` by walking the live graph rooted at `root`.
@@ -1482,8 +1481,11 @@ mod owed_terminal_tests {
                 "only the exact observed word clears"
             );
         }
-        check::<X86AnonymousDecode>(graph(x86::PRESENT | x86::WRITE | x86::USER, &x86_leaf));
-        check::<ArmAnonymousDecode>(graph(0b11, &arm_leaf));
+        check::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(graph(
+            x86::PRESENT | x86::WRITE | x86::USER,
+            &x86_leaf,
+        ));
+        check::<carrick_mmu_core::owner_mmu::Aarch64Mmu>(graph(0b11, &arm_leaf));
     }
 }
 
@@ -2937,7 +2939,10 @@ mod tests {
                 _ => None,
             };
             assert_eq!(
-                classify_anonymous_range::<X86AnonymousDecode>(&read, root, 0, 4096).summary,
+                classify_anonymous_range::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+                    &read, root, 0, 4096,
+                )
+                .summary,
                 expected
             );
         }
@@ -2979,8 +2984,9 @@ mod tests {
                 0x4008 => Some(leaves[1]),
                 _ => None,
             };
-            let backing =
-                classify_window_range::<X86AnonymousDecode>(&read, root, 0, 0x2000, windows);
+            let backing = classify_window_range::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+                &read, root, 0, 0x2000, windows,
+            );
             assert_eq!(backing.summary, expected, "{leaves:x?} in {windows:x?}");
             if expected == RangeBacking::Foreign {
                 assert_eq!(backing.foreign, ForeignBacking::HostOwnedLeaf);
@@ -2996,7 +3002,12 @@ mod tests {
             reads.set(reads.get() + 1);
             (pa == 0x1000).then_some(0)
         };
-        let backing = classify_anonymous_range::<X86AnonymousDecode>(&read, 0x1000, 0, 1 << 39);
+        let backing = classify_anonymous_range::<carrick_mmu_core::x86::owner_mmu::X86Mmu>(
+            &read,
+            0x1000,
+            0,
+            1 << 39,
+        );
         assert_eq!(backing.summary, RangeBacking::Empty);
         assert_eq!(reads.get(), 1);
     }

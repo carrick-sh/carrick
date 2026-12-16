@@ -89,7 +89,9 @@ impl OwedReturnRetirement for NativeOwedReturns<'_> {
     ) -> Result<Self::Prepared, Self::Error> {
         let mut terminals = Vec::new();
         for owed in request.iter() {
-            carrick_el1::memory::owed_retired_terminals::<carrick_el1::memory::ArmAnonymousDecode>(
+            carrick_core::mm::owed_returns::owed_retired_terminals::<
+                carrick_mmu_core::owner_mmu::Aarch64Mmu,
+            >(
                 &|pa| self.word(pa).map(|word| word.load(Ordering::Acquire)),
                 self.root,
                 owed.range.start(),

@@ -1155,6 +1155,7 @@ surfaces = [
   { path = "crates/carrick-mmu-core/src/aarch64.rs", contract = "kernel.fork.stage1-image" },
   { path = "crates/carrick-mmu-core/src/aarch64.rs", contract = "kernel.mm.image-page-permissions" },
   { path = "crates/carrick-mmu-core/src/aarch64.rs", contract = "kernel.mm.metadata-refusal" },
+  { path = "crates/carrick-mmu-core/src/aarch64/owner_fork.rs", contract = "kernel.el1.fork-cow" },
   # AArch64 stage-1 CPU walk for the test-only arm64 soft-CPU lane (#2480); no production
   # guest runs through it yet. The director registers the ARM soft-CPU contract when A3 makes it guest-visible.
   { path = "crates/carrick-mmu-core/src/aarch64/stage1_walk.rs", contracts = [] },

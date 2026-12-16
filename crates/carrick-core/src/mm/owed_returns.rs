@@ -2,50 +2,9 @@
 //! (#1369 slice 3), shared across both ISAs and every carrier.
 
 use carrick_core_abi::service::refusal::BrokenReason;
-use carrick_guest_arch::{AnonymousDescriptorDecode, FrameGpa, UserVa};
-use carrick_mmu_core::aarch64::El1PrivateLeafState;
+use carrick_guest_arch::{AnonymousDescriptorDecode, El1PrivateLeafState, UserVa};
 
 const PAGE_SIZE: u64 = 4096;
-
-/// AArch64 4-level stage-1 anonymous descriptor decoder.
-pub struct ArmAnonymousDecode;
-
-impl AnonymousDescriptorDecode for ArmAnonymousDecode {
-    fn indices(va: UserVa) -> [usize; 4] {
-        carrick_mmu_core::aarch64::indices(va.raw())
-    }
-
-    fn next_table(descriptor: u64, level: usize) -> Option<FrameGpa> {
-        const VALID: u64 = 1;
-        const TABLE: u64 = 0b11;
-        const TABLE_PA: u64 = 0x0000_FFFF_FFFF_F000;
-        (level < 3 && descriptor & (VALID | TABLE) == VALID | TABLE)
-            .then_some(FrameGpa::new(descriptor & TABLE_PA))
-    }
-
-    fn private_state(descriptor: u64) -> El1PrivateLeafState {
-        carrick_mmu_core::aarch64::el1_private_leaf_state(descriptor)
-    }
-}
-
-/// x86_64 4-level page-table anonymous descriptor decoder.
-pub struct X86AnonymousDecode;
-
-impl AnonymousDescriptorDecode for X86AnonymousDecode {
-    fn indices(va: UserVa) -> [usize; 4] {
-        [39, 30, 21, 12].map(|shift| ((va.raw() >> shift) & 511) as usize)
-    }
-
-    fn next_table(descriptor: u64, level: usize) -> Option<FrameGpa> {
-        use carrick_mmu_core::x86::descriptor_txn::{ADDRESS, HUGE, PRESENT};
-        (level < 3 && descriptor & PRESENT != 0 && descriptor & HUGE == 0)
-            .then_some(FrameGpa::new(descriptor & ADDRESS))
-    }
-
-    fn private_state(descriptor: u64) -> El1PrivateLeafState {
-        carrick_mmu_core::x86::descriptor_txn::private_leaf_state(descriptor)
-    }
-}
 
 /// One retired private terminal observed in an owed return range: its table
 /// slot physical address, its value, and the VA span it covers.
