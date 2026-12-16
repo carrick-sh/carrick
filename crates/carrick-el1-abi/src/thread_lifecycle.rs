@@ -2776,8 +2776,30 @@ impl ThreadLifecyclePage {
         }
     }
 
-    fn reserve_stock_raw(&self, index: usize) -> Result<EntryRef, TransitionError> {
+    /// Shared state-machine transition for host `stock`, ring `stock_ring_entry`,
+    /// and `Lifecycle::reserve_stock`: validates index, open gate, and stockable
+    /// entry state before claiming host stock (when `claim_host`), performs the
+    /// `Stocking` CAS, and (when `payload` is `Some`) publishes the entry's
+    /// identity/control and moves `Stocking -> Reserved` (#4118).
+    fn stock_or_reserve(
+        &self,
+        index: usize,
+        claim_host: bool,
+        payload: Option<(EntryIdentity, u64)>,
+    ) -> Result<EntryRef, TransitionError> {
         let e = self.entry(index)?;
+        let control_word = if payload.is_some() {
+            Some(
+                self.control_word(index)
+                    .ok_or(TransitionError::NoSuchEntry)?,
+            )
+        } else {
+            None
+        };
+        let gate = self.gate();
+        if gate != GateState::Open {
+            return Err(TransitionError::GateClosed(gate));
+        }
         let cur = e.state.load(Ordering::Acquire);
         let (generation, state) = unpack(cur);
         if !matches!(
@@ -2785,6 +2807,9 @@ impl ThreadLifecyclePage {
             EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
         ) {
             return Err(TransitionError::WrongState(state));
+        }
+        if claim_host && !self.try_claim_host_stock() {
+            return Err(TransitionError::GateClosed(GateState::HostOnly));
         }
         let next = generation + 1;
         e.state
@@ -2795,7 +2820,21 @@ impl ThreadLifecyclePage {
                 Ordering::Acquire,
             )
             .map_err(|now| TransitionError::WrongState(unpack(now).1))?;
-        Ok(EntryRef::new(index as u32, next))
+        let reference = EntryRef::new(index as u32, next);
+        if let Some((identity, control_va)) = payload {
+            e.tid.store(identity.tid, Ordering::Relaxed);
+            if let Some(word) = control_word {
+                word.store(control_va, Ordering::Relaxed);
+            }
+            e.visible_tid.store(identity.visible_tid, Ordering::Relaxed);
+            e.thread_serial
+                .store(identity.thread_serial, Ordering::Relaxed);
+            e.uid_credit.store(identity.uid_credit, Ordering::Relaxed);
+            e.birth.store(identity.birth, Ordering::Relaxed);
+            e.state
+                .store(pack(next, EntryState::Reserved), Ordering::Release);
+        }
+        Ok(reference)
     }
 
     /// Kernel: issue `identity` into a `Vacant`, `Reaped` or `Revoked` entry,
@@ -2810,36 +2849,7 @@ impl ThreadLifecyclePage {
         index: usize,
         identity: EntryIdentity,
     ) -> Result<EntryRef, TransitionError> {
-        let e = self.entry(index)?;
-        let control_word = self
-            .control_word(index)
-            .ok_or(TransitionError::NoSuchEntry)?;
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
-        let (_, state) = unpack(e.state.load(Ordering::Acquire));
-        if !matches!(
-            state,
-            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
-        ) {
-            return Err(TransitionError::WrongState(state));
-        }
-        if !self.try_claim_host_stock() {
-            return Err(TransitionError::GateClosed(GateState::HostOnly));
-        }
-        let reference = self.reserve_stock_raw(index)?;
-        let next = reference.generation();
-        e.tid.store(identity.tid, Ordering::Relaxed);
-        control_word.store(0, Ordering::Relaxed);
-        e.visible_tid.store(identity.visible_tid, Ordering::Relaxed);
-        e.thread_serial
-            .store(identity.thread_serial, Ordering::Relaxed);
-        e.uid_credit.store(identity.uid_credit, Ordering::Relaxed);
-        e.birth.store(identity.birth, Ordering::Relaxed);
-        e.state
-            .store(pack(next, EntryState::Reserved), Ordering::Release);
-        Ok(reference)
+        self.stock_or_reserve(index, true, Some((identity, 0)))
     }
 
     /// Ring stock owner: publish `identity` and its retained `control` address
@@ -2877,26 +2887,7 @@ impl ThreadLifecyclePage {
         {
             return Err(TransitionError::GateClosed(GateState::HostOnly));
         }
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
-        let e = self.entry(index)?;
-        let control_word = self
-            .control_word(index)
-            .ok_or(TransitionError::NoSuchEntry)?;
-        let reference = self.reserve_stock_raw(index)?;
-        let next = reference.generation();
-        e.tid.store(identity.tid, Ordering::Relaxed);
-        control_word.store(control.raw(), Ordering::Relaxed);
-        e.visible_tid.store(identity.visible_tid, Ordering::Relaxed);
-        e.thread_serial
-            .store(identity.thread_serial, Ordering::Relaxed);
-        e.uid_credit.store(identity.uid_credit, Ordering::Relaxed);
-        e.birth.store(identity.birth, Ordering::Relaxed);
-        e.state
-            .store(pack(next, EntryState::Reserved), Ordering::Release);
-        Ok(reference)
+        self.stock_or_reserve(index, false, Some((identity, control.raw())))
     }
 
     /// EL1 clone: record the Born payload and move `Claimed -> Born`.
@@ -3031,22 +3022,7 @@ impl Lifecycle for ThreadLifecyclePage {
         self.entry(index).ok().map(|entry| &entry.state)
     }
     fn reserve_stock(&self, index: usize) -> Result<EntryRef, TransitionError> {
-        let e = self.entry(index)?;
-        let gate = self.gate();
-        if gate != GateState::Open {
-            return Err(TransitionError::GateClosed(gate));
-        }
-        let (_, state) = unpack(e.state.load(Ordering::Acquire));
-        if !matches!(
-            state,
-            EntryState::Vacant | EntryState::Reaped | EntryState::Revoked
-        ) {
-            return Err(TransitionError::WrongState(state));
-        }
-        if !self.try_claim_host_stock() {
-            return Err(TransitionError::GateClosed(GateState::HostOnly));
-        }
-        self.reserve_stock_raw(index)
+        self.stock_or_reserve(index, true, None)
     }
     fn activity(&self) -> Option<&ThreadLedgerActivity> {
         self.activity()
