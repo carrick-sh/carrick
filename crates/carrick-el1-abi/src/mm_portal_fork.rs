@@ -399,6 +399,69 @@ pub unsafe fn decode_owner_wait_receipt(
     Some(unsafe { PortalOwnerWait::from_owner(handle, cause, revision) })
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalForkSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                state: _,
+                request: _,
+                parent_len: _,
+                custody_index: _,
+                custody: _,
+                acknowledgment: _,
+                completion: _,
+                errno: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.state,
+            base_offset + ::core::mem::offset_of!(Self, state) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.request,
+            base_offset + ::core::mem::offset_of!(Self, request) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.parent_len,
+            base_offset + ::core::mem::offset_of!(Self, parent_len) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.custody_index,
+            base_offset + ::core::mem::offset_of!(Self, custody_index) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.custody,
+            base_offset + ::core::mem::offset_of!(Self, custody) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.acknowledgment,
+            base_offset + ::core::mem::offset_of!(Self, acknowledgment) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.completion,
+            base_offset + ::core::mem::offset_of!(Self, completion) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.errno,
+            base_offset + ::core::mem::offset_of!(Self, errno) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,68 +610,5 @@ mod layout_manifest {
         field!(PortalForkSlot, acknowledgment, AtomicU64, 144, 8, 8);
         field!(PortalForkSlot, completion, [AtomicU64; 4], 152, 32, 8);
         field!(PortalForkSlot, errno, AtomicU64, 184, 8, 8);
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for PortalForkSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                state: _,
-                request: _,
-                parent_len: _,
-                custody_index: _,
-                custody: _,
-                acknowledgment: _,
-                completion: _,
-                errno: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.state,
-            base_offset + ::core::mem::offset_of!(Self, state) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.request,
-            base_offset + ::core::mem::offset_of!(Self, request) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.parent_len,
-            base_offset + ::core::mem::offset_of!(Self, parent_len) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.custody_index,
-            base_offset + ::core::mem::offset_of!(Self, custody_index) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.custody,
-            base_offset + ::core::mem::offset_of!(Self, custody) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.acknowledgment,
-            base_offset + ::core::mem::offset_of!(Self, acknowledgment) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.completion,
-            base_offset + ::core::mem::offset_of!(Self, completion) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.errno,
-            base_offset + ::core::mem::offset_of!(Self, errno) as u64,
-            sink,
-        );
     }
 }

@@ -111,11 +111,15 @@ pub(crate) struct HostSharedAbiTable {
 /// Flattens one struct type into sorted, coalesced [`RelativeSpan`]s.
 struct FlatSpanCollector {
     spans: Vec<RelativeSpan>,
+    overflow: bool,
 }
 
 impl FlatSpanCollector {
     fn new() -> Self {
-        Self { spans: Vec::new() }
+        Self {
+            spans: Vec::new(),
+            overflow: false,
+        }
     }
 
     fn collect<T: HostSharedAbiLayout>() -> Arc<[RelativeSpan]> {
@@ -125,6 +129,7 @@ impl FlatSpanCollector {
     }
 
     fn finish(mut self, total_bytes: u64) -> Arc<[RelativeSpan]> {
+        assert!(!self.overflow, "host-shared atomic span length overflow");
         self.spans.sort_unstable_by_key(|s| s.offset);
         let mut merged: Vec<RelativeSpan> = Vec::with_capacity(self.spans.len());
         for span in self.spans {
@@ -133,10 +138,16 @@ impl FlatSpanCollector {
                 span.len > 0 && span.offset.is_multiple_of(w) && span.len.is_multiple_of(w),
                 "host-shared atomic span {span:?} misaligned or empty"
             );
-            let span_end = span
-                .offset
-                .checked_add(span.len)
-                .expect("host-shared atomic span overflow");
+            let span_end = match span.offset.checked_add(span.len) {
+                Some(end) => end,
+                None => {
+                    assert!(
+                        span.len == 0,
+                        "host-shared atomic span {span:?} overflows u64"
+                    );
+                    0
+                }
+            };
             assert!(
                 span_end <= total_bytes,
                 "host-shared atomic span {span:?} escapes struct size {total_bytes}"
@@ -163,9 +174,10 @@ impl HostSharedAbiSink for FlatSpanCollector {
         if count == 0 {
             return;
         }
-        let len = count
-            .checked_mul(width.bytes() as u64)
-            .expect("host-shared span length overflow");
+        let Some(len) = count.checked_mul(width.bytes() as u64) else {
+            self.overflow = true;
+            return;
+        };
         self.spans.push(RelativeSpan { offset, len, width });
     }
 }
@@ -174,27 +186,42 @@ impl HostSharedAbiSink for FlatSpanCollector {
 /// or [`RegionKind::Uniform`] entries instead of expanding every element.
 struct RegionBuilder {
     entries: Vec<RegionEntry>,
+    error: Option<String>,
 }
 
 impl RegionBuilder {
     fn new() -> Self {
         Self {
             entries: Vec::new(),
+            error: None,
         }
+    }
+
+    fn finish(self) -> Result<Vec<RegionEntry>, TrapError> {
+        if let Some(err) = self.error {
+            return Err(TrapError::Hypervisor(err));
+        }
+        Ok(self.entries)
     }
 }
 
 impl HostSharedAbiSink for RegionBuilder {
     fn push_words(&mut self, offset: u64, width: HostSharedAtomicWidth, count: u64) {
-        if count == 0 {
+        if count == 0 || self.error.is_some() {
             return;
         }
-        let len = count
-            .checked_mul(width.bytes() as u64)
-            .expect("host-shared uniform length overflow");
-        let end = offset
-            .checked_add(len)
-            .expect("host-shared uniform end overflow");
+        let Some(len) = count.checked_mul(width.bytes() as u64) else {
+            self.error = Some(format!(
+                "host-shared uniform length overflow at {offset:#x} count={count}"
+            ));
+            return;
+        };
+        let Some(end) = offset.checked_add(len) else {
+            self.error = Some(format!(
+                "host-shared uniform end overflow at {offset:#x} len={len:#x}"
+            ));
+            return;
+        };
         self.entries.push(RegionEntry {
             start: offset,
             end,
@@ -203,7 +230,7 @@ impl HostSharedAbiSink for RegionBuilder {
     }
 
     fn push_array<T: HostSharedAbiLayout>(&mut self, offset: u64, count: u64) {
-        if count == 0 {
+        if count == 0 || self.error.is_some() {
             return;
         }
         let stride = core::mem::size_of::<T>() as u64;
@@ -214,12 +241,18 @@ impl HostSharedAbiSink for RegionBuilder {
         if fields.is_empty() {
             return;
         }
-        let total = count
-            .checked_mul(stride)
-            .expect("host-shared array length overflow");
-        let end = offset
-            .checked_add(total)
-            .expect("host-shared array end overflow");
+        let Some(total) = count.checked_mul(stride) else {
+            self.error = Some(format!(
+                "host-shared array length overflow at {offset:#x} count={count} stride={stride}"
+            ));
+            return;
+        };
+        let Some(end) = offset.checked_add(total) else {
+            self.error = Some(format!(
+                "host-shared array end overflow at {offset:#x} total={total:#x}"
+            ));
+            return;
+        };
         if fields.len() == 1 && fields[0].offset == 0 && fields[0].len == stride {
             self.entries.push(RegionEntry {
                 start: offset,
@@ -493,7 +526,7 @@ impl HostSharedAbiTable {
             region_base,
             &mut builder,
         );
-        self.insert_entries(builder.entries)?;
+        self.insert_entries(builder.finish()?)?;
         self.bootstrap_dynamic = Some(BootstrapDynamic {
             el1_region_base: region_base,
             bootstrap_start: region_base + EL1_BOOTSTRAP_METADATA_OFFSET,
@@ -510,7 +543,7 @@ impl HostSharedAbiTable {
     pub(crate) fn register_fd_ceiling(&mut self, base: u64) -> Result<(), TrapError> {
         let mut builder = RegionBuilder::new();
         carrick_el1_abi::describe_fd_ceiling_host_shared(base, &mut builder);
-        self.insert_entries(builder.entries)
+        self.insert_entries(builder.finish()?)
     }
 
     /// Register every host-shared atomic ABI field in `EL1_IPC_BASE`.
@@ -521,7 +554,7 @@ impl HostSharedAbiTable {
     ) -> Result<(), TrapError> {
         let mut builder = RegionBuilder::new();
         carrick_el1_abi::ipc::describe_ipc_directory_host_shared(base, dir_len, &mut builder);
-        self.insert_entries(builder.entries)
+        self.insert_entries(builder.finish()?)
     }
 
     /// Register ONLY `ipc_descriptor_area` (uniform `AtomicU64`) in
@@ -529,7 +562,7 @@ impl HostSharedAbiTable {
     pub(crate) fn register_ipc_pool(&mut self, base: u64, pool_len: u64) -> Result<(), TrapError> {
         let mut builder = RegionBuilder::new();
         carrick_el1_abi::ipc::describe_ipc_pool_host_shared(base, pool_len, &mut builder);
-        self.insert_entries(builder.entries)
+        self.insert_entries(builder.finish()?)
     }
 
     /// Register a retained dynamic metadata extent according to its declared
@@ -617,7 +650,7 @@ impl HostSharedAbiTable {
     ) -> Result<(), TrapError> {
         let mut builder = RegionBuilder::new();
         T::describe_host_shared_abi(gpa, &mut builder);
-        self.insert_entries(builder.entries)
+        self.insert_entries(builder.finish()?)
     }
 
     /// Remove every host-shared descriptor contained within `[start, start + len)`

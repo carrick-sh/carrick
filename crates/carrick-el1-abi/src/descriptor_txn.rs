@@ -296,6 +296,33 @@ pub fn descriptor_txn_slots_guest() -> &'static DescriptorTxnSlots {
     unsafe { &*(EL1_DESCRIPTOR_TXN_BASE as *const DescriptorTxnSlots) }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DescriptorTxnSlots {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                submitted: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.submitted,
+            base_offset + ::core::mem::offset_of!(Self, submitted) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -497,33 +524,6 @@ mod layout_manifest {
             64,
             98304,
             64
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for DescriptorTxnSlots {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                submitted: _,
-                slots: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.submitted,
-            base_offset + ::core::mem::offset_of!(Self, submitted) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.slots,
-            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
-            sink,
         );
     }
 }

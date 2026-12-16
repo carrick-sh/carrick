@@ -802,6 +802,159 @@ pub mod editor_release_hook {
     }
 }
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for JournalSlot {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                start: _,
+                end_prot: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.start,
+            base_offset + ::core::mem::offset_of!(Self, start) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.end_prot,
+            base_offset + ::core::mem::offset_of!(Self, end_prot) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SpaceEntry {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                key: _,
+                ttbr0: _,
+                ttbr1: _,
+                gate: _,
+                cow_published: _,
+                cow_covered: _,
+                active_editor: _,
+                mmap_next: _,
+                brk_current: _,
+                journal_head: _,
+                journal_tail: _,
+                journal: _,
+                notifications: _,
+                bound_selections: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.key,
+            base_offset + ::core::mem::offset_of!(Self, key) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ttbr0,
+            base_offset + ::core::mem::offset_of!(Self, ttbr0) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ttbr1,
+            base_offset + ::core::mem::offset_of!(Self, ttbr1) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.gate,
+            base_offset + ::core::mem::offset_of!(Self, gate) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cow_published,
+            base_offset + ::core::mem::offset_of!(Self, cow_published) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.cow_covered,
+            base_offset + ::core::mem::offset_of!(Self, cow_covered) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.active_editor,
+            base_offset + ::core::mem::offset_of!(Self, active_editor) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.mmap_next,
+            base_offset + ::core::mem::offset_of!(Self, mmap_next) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.brk_current,
+            base_offset + ::core::mem::offset_of!(Self, brk_current) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.journal_head,
+            base_offset + ::core::mem::offset_of!(Self, journal_head) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.journal_tail,
+            base_offset + ::core::mem::offset_of!(Self, journal_tail) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.journal,
+            base_offset + ::core::mem::offset_of!(Self, journal) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.notifications,
+            base_offset + ::core::mem::offset_of!(Self, notifications) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.bound_selections,
+            base_offset + ::core::mem::offset_of!(Self, bound_selections) as u64,
+            sink,
+        );
+    }
+}
+
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AddressSpaces {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                idle_ttbr: _,
+                entries: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.idle_ttbr,
+            base_offset + ::core::mem::offset_of!(Self, idle_ttbr) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.entries,
+            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 pub(super) mod editor_test_hook {
     std::thread_local! {
@@ -3350,158 +3503,5 @@ mod tests {
     #[test]
     fn own_record_ordinary_probe_is_fatal() {
         run_fatal_child("own_record", "spaces::own_record_ordinary_probe");
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for JournalSlot {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                start: _,
-                end_prot: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.start,
-            base_offset + ::core::mem::offset_of!(Self, start) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.end_prot,
-            base_offset + ::core::mem::offset_of!(Self, end_prot) as u64,
-            sink,
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for SpaceEntry {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                key: _,
-                ttbr0: _,
-                ttbr1: _,
-                gate: _,
-                cow_published: _,
-                cow_covered: _,
-                active_editor: _,
-                mmap_next: _,
-                brk_current: _,
-                journal_head: _,
-                journal_tail: _,
-                journal: _,
-                notifications: _,
-                bound_selections: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.key,
-            base_offset + ::core::mem::offset_of!(Self, key) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.ttbr0,
-            base_offset + ::core::mem::offset_of!(Self, ttbr0) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.ttbr1,
-            base_offset + ::core::mem::offset_of!(Self, ttbr1) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.gate,
-            base_offset + ::core::mem::offset_of!(Self, gate) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.cow_published,
-            base_offset + ::core::mem::offset_of!(Self, cow_published) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.cow_covered,
-            base_offset + ::core::mem::offset_of!(Self, cow_covered) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.active_editor,
-            base_offset + ::core::mem::offset_of!(Self, active_editor) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.mmap_next,
-            base_offset + ::core::mem::offset_of!(Self, mmap_next) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.brk_current,
-            base_offset + ::core::mem::offset_of!(Self, brk_current) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.journal_head,
-            base_offset + ::core::mem::offset_of!(Self, journal_head) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.journal_tail,
-            base_offset + ::core::mem::offset_of!(Self, journal_tail) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.journal,
-            base_offset + ::core::mem::offset_of!(Self, journal) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.notifications,
-            base_offset + ::core::mem::offset_of!(Self, notifications) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.bound_selections,
-            base_offset + ::core::mem::offset_of!(Self, bound_selections) as u64,
-            sink,
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AddressSpaces {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                idle_ttbr: _,
-                entries: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.idle_ttbr,
-            base_offset + ::core::mem::offset_of!(Self, idle_ttbr) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.entries,
-            base_offset + ::core::mem::offset_of!(Self, entries) as u64,
-            sink,
-        );
     }
 }

@@ -1850,9 +1850,6 @@ impl<'a> IpcObjectGuard<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
 impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for AtomicEpollUserData {
     fn describe_host_shared_abi<
@@ -1990,3 +1987,6 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for IpcEpollItem {
         );
     }
 }
+
+#[cfg(test)]
+mod tests;

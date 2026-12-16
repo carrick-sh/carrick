@@ -285,6 +285,57 @@ impl carrick_core_abi::GrantSlotVenue for MmPortalSlots {
 
 // Literal wire layout captured from 3fd7862be on a 64-bit host.
 // Keep these values fixed when moving the shared kernel implementation.
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MmPortalSlots {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                carrier: _,
+                executable: _,
+                signal_frames: _,
+                forks: _,
+                grants: _,
+                slots: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.carrier,
+            base_offset + ::core::mem::offset_of!(Self, carrier) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.executable,
+            base_offset + ::core::mem::offset_of!(Self, executable) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.signal_frames,
+            base_offset + ::core::mem::offset_of!(Self, signal_frames) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.forks,
+            base_offset + ::core::mem::offset_of!(Self, forks) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.grants,
+            base_offset + ::core::mem::offset_of!(Self, grants) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.slots,
+            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod layout_manifest {
     use super::*;
@@ -356,57 +407,6 @@ mod layout_manifest {
             208960,
             49152,
             64
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for MmPortalSlots {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                carrier: _,
-                executable: _,
-                signal_frames: _,
-                forks: _,
-                grants: _,
-                slots: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.carrier,
-            base_offset + ::core::mem::offset_of!(Self, carrier) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.executable,
-            base_offset + ::core::mem::offset_of!(Self, executable) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.signal_frames,
-            base_offset + ::core::mem::offset_of!(Self, signal_frames) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.forks,
-            base_offset + ::core::mem::offset_of!(Self, forks) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.grants,
-            base_offset + ::core::mem::offset_of!(Self, grants) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.slots,
-            base_offset + ::core::mem::offset_of!(Self, slots) as u64,
-            sink,
         );
     }
 }

@@ -152,6 +152,33 @@ const _: () = assert!(
 );
 const _: () = assert!(core::mem::offset_of!(ServiceCopyTable, claims) == 4096);
 
+#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
+impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceCopyTable {
+    fn describe_host_shared_abi<
+        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
+    >(
+        base_offset: u64,
+        sink: &mut S,
+    ) {
+        let _exhaustive = |value: &Self| {
+            let Self {
+                leaves: _,
+                claims: _,
+            } = value;
+        };
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.leaves,
+            base_offset + ::core::mem::offset_of!(Self, leaves) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.claims,
+            base_offset + ::core::mem::offset_of!(Self, claims) as u64,
+            sink,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -225,33 +252,6 @@ mod tests {
         assert!(service_slot_from_stack(crate::EL1_STACKS_BASE - 1, 0).is_none());
         assert!(
             service_slot_from_stack(crate::EL1_STACKS_BASE + crate::EL1_STACKS_SIZE, 0).is_none()
-        );
-    }
-}
-
-#[cfg(all(not(target_os = "none"), not(all(test, feature = "loom"))))]
-impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ServiceCopyTable {
-    fn describe_host_shared_abi<
-        S: carrick_guest_arch::host_shared_abi::HostSharedAbiSink + ?Sized,
-    >(
-        base_offset: u64,
-        sink: &mut S,
-    ) {
-        let _exhaustive = |value: &Self| {
-            let Self {
-                leaves: _,
-                claims: _,
-            } = value;
-        };
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.leaves,
-            base_offset + ::core::mem::offset_of!(Self, leaves) as u64,
-            sink,
-        );
-        carrick_guest_arch::host_shared_abi::describe_field_via(
-            |value: &Self| &value.claims,
-            base_offset + ::core::mem::offset_of!(Self, claims) as u64,
-            sink,
         );
     }
 }
