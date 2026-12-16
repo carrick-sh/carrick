@@ -2927,6 +2927,53 @@ fn native_fork_child_clock_nanosleep_clocks_and_flags_match_linux() {
     );
 }
 
+/// #4118 + #4156: once the carrier publishes the zone's realtime calibration
+/// (`ZoneTables::publish_realtime_offset`), `clock_nanosleep(CLOCK_REALTIME,
+/// TIMER_ABSTIME, ...)` is served in ring for a ring-owned thread instead of
+/// falling through to the host (which refuses a member blocking wait with
+/// `ForwardAuthorityRefusal::BlockingWait`). Without a published calibration it
+/// stays refused before any user access.
+#[test]
+fn native_fork_child_clock_nanosleep_realtime_abstime_uses_zone_calibration() {
+    use carrick_guest_arch::{CounterFrequency, CounterTick};
+
+    const OFFSET_NS: u64 = 1_700_000_000_000_000_000;
+    let number = carrick_abi::syscall::nr::CLOCK_NANOSLEEP;
+    // Uncalibrated zone keeps counted ENOSYS before touching the null request.
+    assert_eq!(
+        native_fork_child_time_result(
+            number,
+            carrick_syscall_abi::LINUX_CLOCK_REALTIME,
+            carrick_syscall_abi::LINUX_TIMER_ABSTIME,
+        ),
+        (-38, 1),
+        "uncalibrated CLOCK_REALTIME TIMER_ABSTIME must stay unserved"
+    );
+    // Calibrated zone serves CLOCK_REALTIME TIMER_ABSTIME in ring (reaching
+    // EFAULT on the null request instead of forwarding/refusing ENOSYS).
+    let calibrated = native_fork_child_time_result_with(
+        number,
+        carrick_syscall_abi::LINUX_CLOCK_REALTIME,
+        carrick_syscall_abi::LINUX_TIMER_ABSTIME,
+        |fixture| {
+            fixture
+                .zone
+                .publish_counter_frequency(CounterFrequency::new(
+                    NonZeroU64::new(1_000_000_000).unwrap(),
+                ));
+            fixture.zone.publish_realtime_offset(OFFSET_NS);
+            fixture
+                .zone
+                .cpu_leave_slot(fixture.slot, CounterTick::new(5_000_000));
+        },
+    );
+    assert_eq!(
+        calibrated,
+        (-14, 0),
+        "calibrated CLOCK_REALTIME TIMER_ABSTIME must serve in ring"
+    );
+}
+
 #[test]
 fn native_fork_child_clock_getres_reaches_time_handler() {
     let number = carrick_abi::syscall::nr::CLOCK_GETRES;
