@@ -249,7 +249,8 @@ impl<'a, 's> RootExecVenue for Cpl0RootExecVenue<'a, 's> {
             .settled
             .take()
             .ok_or_else(|| Self::killed("root exec settlement consumed twice"))?;
-        let (_, authenticated) = settled.consume();
+        let (custody, authenticated) = settled.consume();
+        custody.consume();
         let kernel = Arc::clone(self.context.kernel());
         let issued = kernel
             .adopt_authenticated_exec_mm(authenticated)

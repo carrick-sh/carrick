@@ -489,6 +489,7 @@ impl CarrierVmCustody {
     ) -> Option<(
         crate::trap::PreparedNativeExecSuccessor,
         carrick_core_abi::service::ExecSuccessorManifestView,
+        carrick_hal::exec_owner::AdoptedExecCustody,
     )> {
         let mut owner = self.native_exec_preparations.lock();
         carrick_aarch64::fork_crossing::arm_take_exec_preparation(
@@ -737,6 +738,13 @@ impl CarrierVmCustody {
             carrick_fatal::carrick_fatal!("hvf::transfer", "zero carrier identity")
         });
         let asids = carrick_hal::asid::AsidAllocator::new();
+        let fork_stock =
+            crate::fork_stock::ForkStockHostCustody::with_asids(transfer_carrier, asids.clone());
+        let native_exec_preparations = NativeExecOwner::default();
+        let native_exec_predecessors = carrick_hal::fork_stock::ExecPredecessorCustody::new(
+            native_exec_preparations.owner_id(),
+            fork_stock.owner.stock_id(),
+        );
         Self {
             transfer_carrier,
             el1_frame_grants: std::sync::Arc::new(El1FrameGrantLedger::default()),
@@ -748,12 +756,7 @@ impl CarrierVmCustody {
             ),
             native_frame_backings: Default::default(),
             return_settlement: carrick_hal::return_settlement::SettlementLock::new(),
-            fork_stock: parking_lot::Mutex::new(
-                crate::fork_stock::ForkStockHostCustody::with_asids(
-                    transfer_carrier,
-                    asids.clone(),
-                ),
-            ),
+            fork_stock: parking_lot::Mutex::new(fork_stock),
             asids,
             state: CarrierVmLedger::new(&HVF_CUSTODY_SEAL),
             structural_backings: parking_lot::Mutex::new(std::collections::BTreeMap::new()),
@@ -778,8 +781,8 @@ impl CarrierVmCustody {
             ),
             native_root_replies: parking_lot::Mutex::new(Default::default()),
             native_root_waits: Default::default(),
-            native_exec_preparations: parking_lot::Mutex::new(NativeExecOwner::default()),
-            native_exec_predecessors: parking_lot::Mutex::new(Default::default()),
+            native_exec_preparations: parking_lot::Mutex::new(native_exec_preparations),
+            native_exec_predecessors: parking_lot::Mutex::new(native_exec_predecessors),
             guest_capture: std::sync::Arc::new(crate::guest_capture::GuestCapture::new()),
         }
     }

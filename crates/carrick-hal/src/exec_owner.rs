@@ -35,7 +35,148 @@ use carrick_el1_abi::{ExecCommitEffects, ReservationMm};
 use core::num::NonZeroU64;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+static NEXT_EXEC_OWNER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-unique identity of one [`ExecPreparations`] owner across all live
+/// carriers. Private field: only [`ExecPreparations::default`] can mint one.
+/// Fails closed (returns `Self(0)` which never matches any owner) if exhausted.
+///
+/// ```compile_fail,E0451
+/// let _forged = carrick_hal::exec_owner::ExecOwnerId(1);
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct ExecOwnerId(u64);
+
+impl ExecOwnerId {
+    fn fresh() -> Self {
+        loop {
+            let current = NEXT_EXEC_OWNER_ID.load(Ordering::Relaxed);
+            if current == 0 || current == u64::MAX {
+                return Self(0);
+            }
+            if NEXT_EXEC_OWNER_ID
+                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Self(current);
+            }
+        }
+    }
+
+    pub const fn matches(self, other: Self) -> bool {
+        self.0 != 0 && self.0 == other.0
+    }
+}
+
+/// Cross-carrier custody brand binding one adopted exec to its exact issuing
+/// [`ExecPreparations`] owner, adoption receipt, task identity (`TaskKey`),
+/// execution snapshot generation, and successor root generation.
+///
+/// Private fields: external crates cannot forge or mutate a brand.
+///
+/// ```compile_fail,E0451
+/// let _forged = carrick_hal::exec_owner::ExecCustodyBrand {
+///     owner: todo!(),
+///     receipt: todo!(),
+///     process: todo!(),
+///     execution: todo!(),
+///     successor_generation: core::num::NonZeroU64::MIN,
+/// };
+/// ```
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExecCustodyBrand {
+    owner: ExecOwnerId,
+    receipt: ExecAdoptionReceipt,
+    process: carrick_sched_core::process::TaskKey,
+    execution: carrick_core_abi::SnapshotGeneration,
+    successor_generation: NonZeroU64,
+}
+
+impl ExecCustodyBrand {
+    pub const fn owner_id(self) -> ExecOwnerId {
+        self.owner
+    }
+
+    pub const fn receipt(self) -> ExecAdoptionReceipt {
+        self.receipt
+    }
+
+    pub const fn process(self) -> carrick_sched_core::process::TaskKey {
+        self.process
+    }
+
+    pub const fn execution(self) -> carrick_core_abi::SnapshotGeneration {
+        self.execution
+    }
+
+    pub const fn successor_generation(self) -> NonZeroU64 {
+        self.successor_generation
+    }
+}
+
+/// Linear adoption proof minted ONLY by [`ExecPreparations::adopt`]: neither
+/// `Copy` nor `Clone`. Consumed once when adopting a predecessor or borrowed
+/// vfork commit into [`crate::fork_stock::ExecPredecessorCustody`], carrying
+/// the cross-carrier [`ExecCustodyBrand`] rather than a bare numeric receipt.
+///
+/// ```compile_fail,E0451
+/// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
+/// let _forged = carrick_hal::exec_owner::AdoptedExecCustody {
+///     brand: todo!(),
+///     predecessor: mm,
+///     successor: mm,
+/// };
+/// ```
+///
+/// One adoption proof cannot be adopted twice:
+/// ```compile_fail,E0382
+/// use carrick_hal::exec_owner::AdoptedExecCustody;
+/// use carrick_hal::fork_stock::{ExecPredecessorCustody, ExecPredecessorReceipt};
+/// fn replay(
+///     q: &mut ExecPredecessorCustody<()>,
+///     proof: AdoptedExecCustody,
+///     r1: ExecPredecessorReceipt<()>,
+///     r2: ExecPredecessorReceipt<()>,
+/// ) {
+///     let _ = q.adopt(proof, r1);
+///     let _ = q.adopt(proof, r2);
+/// }
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "adopt into the carrier's ExecPredecessorCustody queue"]
+pub struct AdoptedExecCustody {
+    brand: ExecCustodyBrand,
+    predecessor: ReservationMm,
+    successor: ReservationMm,
+}
+
+impl AdoptedExecCustody {
+    pub const fn brand(&self) -> ExecCustodyBrand {
+        self.brand
+    }
+
+    pub const fn owner_id(&self) -> ExecOwnerId {
+        self.brand.owner
+    }
+
+    pub const fn receipt(&self) -> ExecAdoptionReceipt {
+        self.brand.receipt
+    }
+
+    pub const fn predecessor(&self) -> ReservationMm {
+        self.predecessor
+    }
+
+    pub const fn successor(&self) -> ReservationMm {
+        self.successor
+    }
+
+    pub const fn successor_generation(&self) -> NonZeroU64 {
+        self.brand.successor_generation
+    }
+}
 
 /// What a carrier's exec owner did, for run reports and witnesses: every
 /// receipt it reserved is accounted for by one retirement.
@@ -338,13 +479,15 @@ pub struct ExecRetired<D, P, A> {
 }
 
 /// A sealed row the ring adopted: the staged successor, the attachment the
-/// row carried, and the authenticated successor MM.
+/// row carried, the authenticated successor MM, and the linear
+/// [`AdoptedExecCustody`] proof for the carrier's predecessor queue.
 #[derive(Debug)]
 #[must_use]
 pub struct ExecAdoption<D, A> {
     pub data: D,
     pub attachment: Option<A>,
     pub mm: AuthenticatedExecMm,
+    pub custody: AdoptedExecCustody,
     pub retirement: ExecRetirement,
 }
 
@@ -358,40 +501,105 @@ pub enum ExecSettleLane {
     Peer,
 }
 
-/// One adopted exec the ring settled: its adoption receipt, predecessor and
-/// successor MMs. Fields are private so only [`ExecPreparations::settle`] can
-/// mint a settlement proof:
+/// Linear, owner-branded proof of one adopted exec the ring settled: carries
+/// its cross-carrier [`ExecCustodyBrand`] (owning `ExecPreparations` id,
+/// receipt, `TaskKey`, snapshot generation, successor generation), predecessor
+/// MM, and successor MM.
+///
+/// Neither `Copy` nor `Clone`, and fields are private so only
+/// [`ExecPreparations::settle`] can mint a settlement proof and it can be
+/// spent at most once:
 ///
 /// ```compile_fail,E0451
-/// let receipt = carrick_core_abi::service::ExecAdoptionReceipt::new(
-///     core::num::NonZeroU64::MIN,
-/// );
 /// let mm = carrick_el1_abi::ReservationMm::new(7).unwrap();
 /// let _forged = carrick_hal::exec_owner::SettledExec {
-///     receipt,
+///     brand: todo!(),
 ///     predecessor: mm,
 ///     successor: mm,
 /// };
 /// ```
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// Safe external code cannot replay one `SettledExec` across two queues:
+/// ```compile_fail,E0382
+/// use carrick_hal::exec_owner::SettledExec;
+/// use carrick_hal::fork_stock::ExecPredecessorCustody;
+/// fn replay_across_queues(
+///     qa: &mut ExecPredecessorCustody<()>,
+///     qb: &mut ExecPredecessorCustody<()>,
+///     settled: SettledExec,
+/// ) {
+///     let _ = qa.permit_release(settled);
+///     let _ = qb.permit_release(settled);
+/// }
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "spend a settled exec proof once on ExecPredecessorCustody"]
 pub struct SettledExec {
-    receipt: ExecAdoptionReceipt,
+    brand: ExecCustodyBrand,
     predecessor: ReservationMm,
     successor: ReservationMm,
 }
 
 impl SettledExec {
-    pub const fn receipt(self) -> ExecAdoptionReceipt {
-        self.receipt
+    pub const fn brand(&self) -> ExecCustodyBrand {
+        self.brand
     }
 
-    pub const fn predecessor(self) -> ReservationMm {
+    pub const fn owner_id(&self) -> ExecOwnerId {
+        self.brand.owner
+    }
+
+    pub const fn receipt(&self) -> ExecAdoptionReceipt {
+        self.brand.receipt
+    }
+
+    pub const fn predecessor(&self) -> ReservationMm {
         self.predecessor
     }
 
-    pub const fn successor(self) -> ReservationMm {
+    pub const fn successor(&self) -> ReservationMm {
         self.successor
     }
+}
+
+/// Non-spendable root custody obligation split off from [`RootExecSettlement`]
+/// once the linear [`SettledExec`] has been spent on `ExecPredecessorCustody`.
+/// Holds only read-only metadata for the root lane's Kernel commit and cannot
+/// be passed to [`crate::fork_stock::ExecPredecessorCustody::permit_release`].
+///
+/// ```compile_fail,E0308
+/// use carrick_hal::exec_owner::RootExecCustody;
+/// use carrick_hal::fork_stock::ExecPredecessorCustody;
+/// fn spend_custody(q: &mut ExecPredecessorCustody<()>, custody: RootExecCustody) {
+///     let _ = q.permit_release(custody);
+/// }
+/// ```
+#[derive(Debug, Eq, PartialEq)]
+#[must_use = "root exec custody must be consumed once the root's Kernel half commits"]
+pub struct RootExecCustody {
+    brand: ExecCustodyBrand,
+    predecessor: ReservationMm,
+    successor: ReservationMm,
+}
+
+impl RootExecCustody {
+    pub const fn brand(&self) -> ExecCustodyBrand {
+        self.brand
+    }
+
+    pub const fn receipt(&self) -> ExecAdoptionReceipt {
+        self.brand.receipt
+    }
+
+    pub const fn predecessor(&self) -> ReservationMm {
+        self.predecessor
+    }
+
+    pub const fn successor(&self) -> ReservationMm {
+        self.successor
+    }
+
+    pub fn consume(self) {}
 }
 
 /// A settled root exec. The carrier must consume it: it carries the root's
@@ -404,8 +612,20 @@ pub struct RootExecSettlement {
 }
 
 impl RootExecSettlement {
-    pub const fn settled(&self) -> SettledExec {
-        self.settled
+    pub const fn settled(&self) -> &SettledExec {
+        &self.settled
+    }
+
+    /// Split the linear [`SettledExec`] (to spend once on
+    /// `ExecPredecessorCustody`) from the non-spendable [`RootExecCustody`]
+    /// carried until the root lane finishes its Kernel commit.
+    pub fn split_predecessor(self) -> (SettledExec, RootExecCustody) {
+        let custody = RootExecCustody {
+            brand: self.settled.brand,
+            predecessor: self.settled.predecessor,
+            successor: self.settled.successor,
+        };
+        (self.settled, custody)
     }
 
     /// Consume the settlement once the root's custody has moved.
@@ -471,14 +691,16 @@ struct ExecRow<D, P, A> {
 /// owed until the ring's commit effects discharge it.
 #[derive(Clone, Copy, Debug)]
 struct SettlingExec {
-    receipt: ExecAdoptionReceipt,
+    brand: ExecCustodyBrand,
     origin: ServiceOrigin,
     predecessor: ReservationMm,
     successor: ReservationMm,
 }
 
-/// A carrier's exec preparations, keyed by the receipt reserved at claim.
+/// A carrier's exec preparations, keyed by the receipt reserved at claim and
+/// branded by a process-unique [`ExecOwnerId`].
 pub struct ExecPreparations<D, P = (), A = ()> {
+    owner: ExecOwnerId,
     issued: u64,
     rows: BTreeMap<NonZeroU64, ExecRow<D, P, A>>,
     settling: Vec<SettlingExec>,
@@ -488,6 +710,7 @@ pub struct ExecPreparations<D, P = (), A = ()> {
 impl<D, P, A> Default for ExecPreparations<D, P, A> {
     fn default() -> Self {
         Self {
+            owner: ExecOwnerId::fresh(),
             issued: 0,
             rows: BTreeMap::new(),
             settling: Vec::new(),
@@ -508,6 +731,12 @@ impl<D, P, A> core::fmt::Debug for ExecPreparations<D, P, A> {
 }
 
 impl<D, P, A> ExecPreparations<D, P, A> {
+    /// Process-unique identity of this exec owner for binding its paired
+    /// [`crate::fork_stock::ExecPredecessorCustody`] queue.
+    pub const fn owner_id(&self) -> ExecOwnerId {
+        self.owner
+    }
+
     /// Reserve the receipt for the ring's exec request `identity` asked for
     /// `successor`, and open its row. The receipt names the row from here,
     /// before anything is staged or sealed.
@@ -757,8 +986,15 @@ impl<D, P, A> ExecPreparations<D, P, A> {
         else {
             return Err(ExecOwnerError::WrongPhase);
         };
-        self.settling.push(SettlingExec {
+        let brand = ExecCustodyBrand {
+            owner: self.owner,
             receipt,
+            process: claim.identity.birth.process,
+            execution: claim.identity.execution,
+            successor_generation: claim.root_generation,
+        };
+        self.settling.push(SettlingExec {
+            brand,
             origin: claim.origin(),
             predecessor,
             successor: claim.successor,
@@ -772,6 +1008,11 @@ impl<D, P, A> ExecPreparations<D, P, A> {
                 origin: claim.origin(),
                 successor: claim.successor,
                 root_generation: claim.root_generation,
+            },
+            custody: AdoptedExecCustody {
+                brand,
+                predecessor,
+                successor: claim.successor,
             },
             retirement: ExecRetirement {
                 receipt,
@@ -790,7 +1031,7 @@ impl<D, P, A> ExecPreparations<D, P, A> {
         let Some(index) = self
             .settling
             .iter()
-            .position(|entry| entry.receipt == receipt)
+            .position(|entry| entry.brand.receipt == receipt)
         else {
             return false;
         };
@@ -954,7 +1195,7 @@ impl<D, P, A> ExecPreparations<D, P, A> {
         self.census.settled += 1;
         self.census.signal_resets_discharged += 1;
         let settled = SettledExec {
-            receipt: exec.receipt,
+            brand: exec.brand,
             predecessor,
             successor,
         };
@@ -972,6 +1213,24 @@ impl<D, P, A> ExecPreparations<D, P, A> {
             .iter()
             .position(|exec| exec.successor == successor)
         else {
+            return false;
+        };
+        self.settling.swap_remove(index);
+        true
+    }
+
+    /// Abandon a settling successor only when BOTH its numeric `ReservationMm`
+    /// and its `successor_generation` match the committed retiring child's
+    /// owner handle, so a recycled successor MM of a newer generation is never
+    /// abandoned by an older retirement.
+    pub fn abandon_settling_incarnation(
+        &mut self,
+        successor: ReservationMm,
+        successor_generation: NonZeroU64,
+    ) -> bool {
+        let Some(index) = self.settling.iter().position(|exec| {
+            exec.successor == successor && exec.brand.successor_generation == successor_generation
+        }) else {
             return false;
         };
         self.settling.swap_remove(index);

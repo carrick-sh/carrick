@@ -471,18 +471,20 @@ fn a_root_settlement_on_the_peer_is_handed_back_unchanged() {
     ) else {
         panic!("the root's lane settles it");
     };
-    assert_eq!(root.consume().successor, mm(900));
+    assert_eq!(root.settled().successor(), mm(900));
+    let (settled_root, _custody) = root.split_predecessor();
+    assert_eq!(settled_root.successor(), mm(900));
 
     adopted(&mut owner, ServiceOrigin::Descendant, 901);
-    assert!(matches!(
-        owner.settle(
-            mm(PREDECESSOR),
-            mm(901),
-            ExecCommitEffects::COMPLETE,
-            ExecSettleLane::Peer
-        ),
-        Ok(ExecSettlement::Child(SettledExec { .. }))
-    ));
+    let Ok(ExecSettlement::Child(child_settled)) = owner.settle(
+        mm(PREDECESSOR),
+        mm(901),
+        ExecCommitEffects::COMPLETE,
+        ExecSettleLane::Peer,
+    ) else {
+        panic!("descendant exec settles on the peer lane");
+    };
+    assert_eq!(child_settled.successor(), mm(901));
     let census = owner.census();
     assert_eq!(
         (census.settled, census.handed_back, owner.settling()),
@@ -540,5 +542,18 @@ fn an_unsettled_successor_is_abandoned_on_retirement() {
     adopted(&mut owner, ServiceOrigin::Descendant, 900);
     assert!(owner.abandon_settling(mm(900)));
     assert!(!owner.abandon_settling(mm(900)));
+    assert_eq!(owner.settling(), 0);
+}
+
+#[test]
+fn abandon_settling_incarnation_refuses_mismatched_successor_generation() {
+    let mut owner = Owner::default();
+    adopted(&mut owner, ServiceOrigin::Descendant, 900);
+    assert!(
+        !owner.abandon_settling_incarnation(mm(900), NonZeroU64::new(99).unwrap()),
+        "wrong successor_generation must leave settling untouched"
+    );
+    assert_eq!(owner.settling(), 1);
+    assert!(owner.abandon_settling_incarnation(mm(900), generation()));
     assert_eq!(owner.settling(), 0);
 }

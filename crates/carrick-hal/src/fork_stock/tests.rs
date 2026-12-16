@@ -5294,7 +5294,7 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
             }
         };
         let mut owner = ExecPreparations::<()>::default();
-        let adopt_a = owner
+        let adopt_a_receipt = owner
             .claim(
                 make_identity(41, first.request.child_mm),
                 succ_a_mm,
@@ -5302,11 +5302,14 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
             )
             .unwrap()
             .receipt();
-        owner.stage(adopt_a, ()).unwrap();
-        owner.seal(adopt_a).unwrap();
-        let _ = owner.adopt(adopt_a, first.request.child_mm).unwrap();
+        owner.stage(adopt_a_receipt, ()).unwrap();
+        owner.seal(adopt_a_receipt).unwrap();
+        let adopt_a = owner
+            .adopt(adopt_a_receipt, first.request.child_mm)
+            .unwrap()
+            .custody;
 
-        let adopt_b = owner
+        let adopt_b_receipt = owner
             .claim(
                 make_identity(42, second.request.child_mm),
                 succ_b_mm,
@@ -5314,44 +5317,45 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
             )
             .unwrap()
             .receipt();
-        owner.stage(adopt_b, ()).unwrap();
-        owner.seal(adopt_b).unwrap();
-        let _ = owner.adopt(adopt_b, second.request.child_mm).unwrap();
+        owner.stage(adopt_b_receipt, ()).unwrap();
+        owner.seal(adopt_b_receipt).unwrap();
+        let adopt_b = owner
+            .adopt(adopt_b_receipt, second.request.child_mm)
+            .unwrap()
+            .custody;
 
-        let mut custody = ExecPredecessorCustody::<T::Tag>::new();
+        let mut custody = ExecPredecessorCustody::<T::Tag>::new(owner.owner_id(), stock.stock_id());
+        // Mismatched `(pred, succ)` adoption proof is refused before mutating custody.
+        let (adopt_b, receipt_a) = *custody.adopt(adopt_b, receipt_a).unwrap_err();
+        assert_eq!(custody.adopted_len(), 0);
         custody.adopt(adopt_a, receipt_a).unwrap();
-        // Duplicate adoption receipt is refused without mutating custody.
-        let receipt_b = custody.adopt(adopt_a, receipt_b).unwrap_err();
         assert_eq!(custody.adopted_len(), 1);
         custody.adopt(adopt_b, receipt_b).unwrap();
         assert_eq!(custody.adopted_len(), 2);
 
-        // A `SettledExec` carrying the same `(predecessor, successor)` pair but
-        // a DIFFERENT `ExecAdoptionReceipt` (e.g. recycled numeric MMs across
-        // generations) must be refused without mutating custody.
-        let mut stale_owner = ExecPreparations::<()>::default();
-        let _bump = stale_owner
-            .claim(
-                make_identity(99, first.request.child_mm),
-                ReservationMm::new(999).unwrap(),
-                NonZeroU64::new(9).unwrap(),
-            )
-            .unwrap();
-        let adopt_stale = stale_owner
+        // Round-3 P0-1 witness: a SEPARATE `ExecPreparations` issuing the EXACT
+        // SAME numeric receipt (#1), same `TaskKey`, same `(pred, succ)`, and
+        // same `successor_generation` must be refused by `ExecOwnerId` branding,
+        // leaving `custody` byte-identical.
+        let mut foreign_owner = ExecPreparations::<()>::default();
+        let foreign_receipt = foreign_owner
             .claim(
                 make_identity(41, first.request.child_mm),
                 succ_a_mm,
-                NonZeroU64::new(10).unwrap(),
+                NonZeroU64::new(2).unwrap(),
             )
             .unwrap()
             .receipt();
-        assert_ne!(adopt_stale, adopt_a);
-        stale_owner.stage(adopt_stale, ()).unwrap();
-        stale_owner.seal(adopt_stale).unwrap();
-        let _ = stale_owner
-            .adopt(adopt_stale, first.request.child_mm)
+        assert_eq!(
+            foreign_receipt, adopt_a_receipt,
+            "independent ExecPreparations both start numeric receipts at 1"
+        );
+        foreign_owner.stage(foreign_receipt, ()).unwrap();
+        foreign_owner.seal(foreign_receipt).unwrap();
+        let _foreign_adopt = foreign_owner
+            .adopt(foreign_receipt, first.request.child_mm)
             .unwrap();
-        let ExecSettlement::Child(settled_stale) = stale_owner
+        let ExecSettlement::Child(settled_foreign) = foreign_owner
             .settle(
                 first.request.child_mm,
                 succ_a_mm,
@@ -5363,12 +5367,13 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
             panic!("expected descendant settlement");
         };
         assert!(
-            custody.permit_release(settled_stale).is_none(),
-            "settlement with mismatched ExecAdoptionReceipt for same (pred, succ) must be refused"
+            custody.permit_release(settled_foreign).is_none(),
+            "cross-owner SettledExec with identical numeric receipt #1 and (pred, succ) must be refused"
         );
         assert_eq!(custody.adopted_len(), 2);
+        assert_eq!(custody.release_permitted_len(), 0);
 
-        // Settle A in ExecPreparations -> sealed `SettledExec` permits ONLY A, once.
+        // Settle A in ExecPreparations -> linear `SettledExec` permits ONLY A, once.
         let ExecSettlement::Child(settled_a) = owner
             .settle(
                 first.request.child_mm,
@@ -5384,10 +5389,6 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
         assert_eq!(permitted_a.predecessor(), first.request.child_mm);
         assert_eq!(permitted_a.successor(), succ_a_mm);
         assert_eq!(custody.adopted_len(), 1);
-        assert!(
-            custody.permit_release(settled_a).is_none(),
-            "settled receipt must be spent at most once"
-        );
         // Deferring returns via `take_permitted` and settles linearly once.
         custody.defer_permitted(permitted_a);
         assert_eq!(custody.release_permitted_len(), 1);
@@ -5406,32 +5407,76 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
             )
             .unwrap();
 
-        // `permit_for_retiring_child` requires an authenticated retiring child
-        // matching the exact adopted successor; an unrelated child leaves B adopted.
+        // Round-3 P0-2 witness: `permit_for_retiring_child` requires a
+        // `CommittedChildRetire` matching BOTH `StockId` and exact
+        // `(ChildIncarnation, El1MmHandle)`.
+        // (1) Unrelated committed child A on the same stock leaves B adopted.
         let succ_a_exec = incarnation_of(execution(41, 1, succ_a_mm.raw(), 0x90_0000), 2);
         let mut retire_a =
             NativeChildRetire::new(succ_a_exec.binding, succ_a_exec.context).unwrap();
         let auth_a = stock
             .authenticate_child_retire(succ_a_exec, &mut retire_a)
             .unwrap();
+        let committed_a = stock.commit_authenticated_child_retire(auth_a).unwrap();
         assert!(
-            custody.permit_for_retiring_child(&auth_a).is_none(),
-            "unrelated retiring child must not steal B's adopted predecessor"
+            custody.permit_for_retiring_child(&committed_a).is_none(),
+            "unrelated committed retiring child must not steal B's adopted predecessor"
         );
         assert_eq!(custody.adopted_len(), 1);
-        auth_a.defer();
 
+        // (2a) Foreign `ForkStock` committing a child with the EXACT SAME numeric
+        //      `succ_b_mm`, incarnation (3), and root (0x91_0000) must be refused
+        //      by `StockId`, leaving `custody` byte-identical!
+        let mut foreign_stock = self::stock(UntaggedRoots, 16, 4);
+        let foreign_first = loan(&mut foreign_stock, parent(), 303, 1, 1).unwrap();
+        commit(&mut foreign_stock, parent(), foreign_first, 1, 0).unwrap();
+        let foreign_child = child_of(foreign_first, 42);
+        // SAFETY: test owns closed successor handle for foreign stock fixture.
+        let foreign_succ_handle = unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, succ_b_mm, NonZeroU64::new(3).unwrap())
+        };
+        let _foreign_receipt = foreign_stock
+            .replace_child_for_exec_with_tag(
+                foreign_child,
+                foreign_succ_handle,
+                page(0x91_0000),
+                (),
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let foreign_succ_exec = incarnation_of(execution(42, 1, succ_b_mm.raw(), 0x91_0000), 3);
+        let mut retire_foreign =
+            NativeChildRetire::new(foreign_succ_exec.binding, foreign_succ_exec.context).unwrap();
+        let auth_foreign = foreign_stock
+            .authenticate_child_retire(foreign_succ_exec, &mut retire_foreign)
+            .unwrap();
+        let committed_foreign = foreign_stock
+            .commit_authenticated_child_retire(auth_foreign)
+            .unwrap();
+        assert!(
+            custody
+                .permit_for_retiring_child(&committed_foreign)
+                .is_none(),
+            "cross-stock CommittedChildRetire with identical numeric MM/incarnation/root must be refused"
+        );
+        assert_eq!(custody.adopted_len(), 1);
+        assert_eq!(custody.release_permitted_len(), 0);
+
+        // (3) Real committed child B (incarnation 3) on the owning stock permits
+        //     B's predecessor and settles it cleanly BEFORE reclaiming B.
         let succ_b_exec = incarnation_of(execution(42, 1, succ_b_mm.raw(), 0x91_0000), 3);
         let mut retire_b =
             NativeChildRetire::new(succ_b_exec.binding, succ_b_exec.context).unwrap();
         let auth_b = stock
             .authenticate_child_retire(succ_b_exec, &mut retire_b)
             .unwrap();
-        let permitted_b = custody.permit_for_retiring_child(&auth_b).unwrap();
+        let committed_b = stock.commit_authenticated_child_retire(auth_b).unwrap();
+        let permitted_b = custody.permit_for_retiring_child(&committed_b).unwrap();
         assert_eq!(permitted_b.predecessor(), second.request.child_mm);
         assert_eq!(permitted_b.successor(), succ_b_mm);
         assert_eq!(custody.adopted_len(), 0);
-        auth_b.defer();
         stock
             .settle_exec_predecessor(
                 &mut NoTableLedger,
@@ -5442,6 +5487,129 @@ fn exec_predecessor_custody_enforces_exact_adoption_settlement_and_retire_proofs
                 &mut sink(),
             )
             .unwrap();
+
+        // (4) SAME `ForkStock` and SAME numeric `succ_b_mm`, but a DIFFERENT
+        //     (recycled) incarnation: reclaim `succ_b_mm` (inc 3), adopt a new
+        //     predecessor for `succ_b_mm` (inc 4), retire & reclaim `succ_b_mm`
+        //     (inc 4) without consuming custody, then admit and retire
+        //     `succ_b_mm` (inc 5). `permit_for_retiring_child(&committed_inc5)`
+        //     MUST return `None` while `&committed_inc4` matches!
+        let mut ledger = NoTableLedger;
+        let maint = page(0x1_0000);
+        let reclaimed = stock
+            .reclaim(
+                &mut ledger,
+                crate::fork_stock::ReclaimExecution::maintenance_root(maint, maint).unwrap(),
+                absent,
+                |_| true,
+                |_| true,
+                |_| done(true),
+                &mut sink(),
+            )
+            .unwrap();
+        assert!(reclaimed >= 1);
+
+        let third = loan(&mut stock, parent(), 304, 1, 1).unwrap();
+        commit(&mut stock, parent(), third, 1, 0).unwrap();
+        let child_c = child_of(third, 43);
+        // SAFETY: test owns recycled incarnation 4 for numeric MM `succ_b_mm`.
+        let succ_b_inc4 = unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, succ_b_mm, NonZeroU64::new(4).unwrap())
+        };
+        let tag_c = next_tag(&mut stock);
+        let receipt_c = stock
+            .replace_child_for_exec_with_tag(
+                child_c,
+                succ_b_inc4,
+                page(0x92_0000),
+                tag_c,
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .map_err(|(e, _)| e)
+            .unwrap()
+            .owed_settlement()
+            .unwrap();
+        let adopt_c_receipt = owner
+            .claim(
+                make_identity(43, third.request.child_mm),
+                succ_b_mm,
+                NonZeroU64::new(4).unwrap(),
+            )
+            .unwrap()
+            .receipt();
+        owner.stage(adopt_c_receipt, ()).unwrap();
+        owner.seal(adopt_c_receipt).unwrap();
+        let adopt_c = owner
+            .adopt(adopt_c_receipt, third.request.child_mm)
+            .unwrap()
+            .custody;
+        custody.adopt(adopt_c, receipt_c).unwrap();
+        assert_eq!(custody.adopted_len(), 1);
+
+        let succ_b_inc4_exec = incarnation_of(execution(43, 1, succ_b_mm.raw(), 0x92_0000), 4);
+        let mut retire_b_inc4 =
+            NativeChildRetire::new(succ_b_inc4_exec.binding, succ_b_inc4_exec.context).unwrap();
+        let auth_b_inc4 = stock
+            .authenticate_child_retire(succ_b_inc4_exec, &mut retire_b_inc4)
+            .unwrap();
+        let committed_b_inc4 = stock
+            .commit_authenticated_child_retire(auth_b_inc4)
+            .unwrap();
+        let reclaimed2 = stock
+            .reclaim(
+                &mut ledger,
+                crate::fork_stock::ReclaimExecution::maintenance_root(maint, maint).unwrap(),
+                absent,
+                |_| true,
+                |_| true,
+                |_| done(true),
+                &mut sink(),
+            )
+            .unwrap();
+        assert!(reclaimed2 >= 1);
+
+        let fourth = loan(&mut stock, parent(), 305, 1, 1).unwrap();
+        commit(&mut stock, parent(), fourth, 1, 0).unwrap();
+        let child_d = child_of(fourth, 44);
+        // SAFETY: test owns recycled incarnation 5 for the same numeric MM `succ_b_mm`.
+        let succ_b_inc5 = unsafe {
+            El1MmHandle::from_admitted_owner(CARRIER, succ_b_mm, NonZeroU64::new(5).unwrap())
+        };
+        let tag_d = next_tag(&mut stock);
+        let _receipt_d = stock
+            .replace_child_for_exec_with_tag(
+                child_d,
+                succ_b_inc5,
+                page(0x93_0000),
+                tag_d,
+                (),
+                carrick_el1_abi::ExecPredecessorCustody::Replace,
+            )
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let succ_b_inc5_exec = incarnation_of(execution(44, 1, succ_b_mm.raw(), 0x93_0000), 5);
+        let mut retire_b_inc5 =
+            NativeChildRetire::new(succ_b_inc5_exec.binding, succ_b_inc5_exec.context).unwrap();
+        let auth_b_inc5 = stock
+            .authenticate_child_retire(succ_b_inc5_exec, &mut retire_b_inc5)
+            .unwrap();
+        let committed_b_inc5 = stock
+            .commit_authenticated_child_retire(auth_b_inc5)
+            .unwrap();
+        assert!(
+            custody
+                .permit_for_retiring_child(&committed_b_inc5)
+                .is_none(),
+            "same-stock recycled incarnation on same numeric MM must not match older adopted predecessor"
+        );
+        assert_eq!(custody.adopted_len(), 1);
+        assert_eq!(custody.release_permitted_len(), 0);
+        let permitted_c = custody
+            .permit_for_retiring_child(&committed_b_inc4)
+            .unwrap();
+        assert_eq!(permitted_c.predecessor(), third.request.child_mm);
+        assert_eq!(custody.adopted_len(), 0);
     }
 
     check_on(stock(UntaggedRoots, 16, 4), |_| ());

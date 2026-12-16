@@ -1083,7 +1083,7 @@ fn serve_child_retire_refuses_other_childs_valid_pending_record_leaving_stock_an
         |_, _, excluded| {
             let _ = pool.release_mm(excluded);
         },
-        |_, _, _| ChildRetirePredecessorOutcome::Ready,
+        |_, _, _| {},
         |_| {},
         |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
     )
@@ -1216,8 +1216,8 @@ fn serve_child_retire_with_held_editor_quarantines_and_defers_pool_release_until
                 immediate_pool_release = true;
                 let _ = pool.release_mm(excluded);
             },
-            |_, _, _| ChildRetirePredecessorOutcome::Ready,
-            |auth| abandoned_mm = Some(auth.owner().mm().raw()),
+            |_, _, _| {},
+            |committed| abandoned_mm = Some(committed.owner().mm().raw()),
             |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
         )
         .unwrap();
@@ -1329,11 +1329,13 @@ fn serve_child_retire_with_held_editor_quarantines_and_defers_pool_release_until
     );
 }
 
-/// P0-5b + P0-5c witness: `serve_child_retire` propagates the real `loan_pending`
-/// boolean into owed-return settlement (suppressing retired-leaf clearing while
-/// a vfork loan is pending, and clearing once false), and keeps `CowGrantPool`
-/// READY grants and stock intact whenever `settle_predecessor` returns
-/// `NotNow` or `Refused`.
+/// P0-5b + Round-3 P0-3 witness: `serve_child_retire` propagates the real
+/// `loan_pending` boolean into owed-return settlement (suppressing retired-leaf
+/// clearing while a vfork loan is pending, and clearing once false), and
+/// commits retirement BEFORE releasing `CowGrantPool` READY grants or calling
+/// post-commit `abandon_settling` / `settle_predecessor`, so a `commit_retire`
+/// refusal leaves BOTH the READY COW pool and `ExecPredecessorCustody`
+/// byte-identical (verified without republishing).
 #[test]
 fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_predecessor_clears() {
     let carrier = core::num::NonZeroU64::new(1).unwrap();
@@ -1395,8 +1397,12 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     let lock = carrick_hal::return_settlement::SettlementLock::new();
 
     let stock = core::cell::RefCell::new(stock);
-    // Case 1: loan_pending == true AND predecessor Refused -> leaf NOT cleared,
-    // pool NOT released, record refused Stale, stock still live.
+    let mut post_commit_abandon = false;
+    let mut post_commit_predecessor = false;
+    // Case 1: loan_pending == true AND `commit_retire` refuses -> leaf NOT
+    // cleared, READY pool grant NOT released (`pool.ready(5).count() == 1`
+    // WITHOUT republishing), post-commit hooks NOT invoked, record refused
+    // Stale, stock still live.
     {
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
@@ -1414,9 +1420,16 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             |_, _, excluded| {
                 let _ = pool.release_mm(excluded);
             },
-            |_, _, _| ChildRetirePredecessorOutcome::Refused,
-            |_| {},
-            |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
+            |_, _, _| {
+                post_commit_predecessor = true;
+            },
+            |_| {
+                post_commit_abandon = true;
+            },
+            |auth| {
+                auth.refuse_stale();
+                Err(carrick_hal::fork_stock::ForkStockServiceError::StaleExecution)
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1428,6 +1441,15 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
         venue.read_u64(l3_gpa + i3),
         leaf,
         "loan_pending == true must suppress clearing the retired L3 leaf"
+    );
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "refused commit_retire must leave READY COW pool grants intact (no pre-commit release)"
+    );
+    assert!(
+        !post_commit_abandon && !post_commit_predecessor,
+        "post-commit hooks must not run when commit_retire refuses"
     );
     assert!(!stock.borrow().is_quarantined(mm5));
     // SAFETY: exclusive test read after crossing ended.
@@ -1441,10 +1463,11 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
         Some(Err(carrick_el1_abi::ChildRetireRefusal::Stale))
     );
 
-    // Case 2: fresh pending wire record, loan_pending == false AND predecessor
-    // Ready (with deferred NotNow predecessor queued in `release_permitted`):
-    // retired L3 leaf IS cleared, child A retires cleanly (METADATA_GRANT_SUCCESS,
-    // never DENIED), READY grants released, stock quarantined.
+    // Case 2: fresh pending wire record WITHOUT republishing the READY grant
+    // (the original grant from before Case 1 must still be live!), loan_pending == false,
+    // and real `commit_authenticated_child_retire`: retired L3 leaf IS cleared,
+    // child A retires cleanly (METADATA_GRANT_SUCCESS), original READY grant is
+    // released strictly post-commit, post-commit hooks run once, stock quarantined.
     let fresh_record = carrick_el1_abi::NativeChildRetire::new(binding_a, context_a).unwrap();
     // SAFETY: aligned stack slot owned by this test.
     unsafe {
@@ -1452,8 +1475,11 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             .cast::<carrick_el1_abi::NativeChildRetire>()
             .write(fresh_record);
     }
-    publish_one_ready_grant(&pool, 5, 0x20_0000);
-    let mut deferred_predecessor = false;
+    assert_eq!(
+        pool.ready(5).count(),
+        1,
+        "original READY grant must still be present before Case 2 commits"
+    );
     {
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
@@ -1471,21 +1497,24 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             |_, _, excluded| {
                 let _ = pool.release_mm(excluded);
             },
-            |_, _, _| {
-                deferred_predecessor = true;
-                ChildRetirePredecessorOutcome::Ready
+            |_, _, committed| {
+                assert_eq!(committed.owner().mm(), mm5);
+                post_commit_predecessor = true;
             },
-            |_| {},
+            |committed| {
+                assert_eq!(committed.owner().mm(), mm5);
+                post_commit_abandon = true;
+            },
             |auth| stock.borrow_mut().commit_authenticated_child_retire(auth),
         )
         .unwrap();
         assert_eq!(
             outcome,
             ChildRetireOutcome::Served([METADATA_GRANT_SUCCESS, 0, 0, 0]),
-            "NotNow predecessor must defer reclamation rather than denying child retirement"
+            "committed retirement must succeed with METADATA_GRANT_SUCCESS"
         );
     }
-    assert!(deferred_predecessor);
+    assert!(post_commit_abandon && post_commit_predecessor);
     assert_eq!(
         venue.read_u64(l3_gpa + i3),
         0,
@@ -1506,6 +1535,7 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     assert_eq!(accepted.take(binding_a, context_a), Some(Ok(())));
 }
 
+#[derive(Debug)]
 struct StubPrepared {
     root: carrick_guest_arch::RootGpa,
     asid: carrick_hal::asid::AsidGeneration,
@@ -1667,12 +1697,12 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
             },
             |_, _, _| {
                 took_a = true;
-                None::<(StubPrepared, _)>
+                None::<(StubPrepared, _, carrick_hal::exec_owner::AdoptedExecCustody)>
             },
             |_| {},
             |_, _, _, _, _, _| unreachable!(),
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
             drop,
             |_, _| unreachable!(),
         )
@@ -1695,8 +1725,77 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
     let succ_b_root = 0xb_0000u64;
     let succ_b_index = zone.spaces.publish_closed(7, 0, 0).unwrap();
     assert!(zone.spaces.mark_initial_bindable(succ_b_index));
-    let (receipt_b, manifest_b, view_b, succ_b_root_gpa) =
-        make_manifest(7, succ_b_root, succ_b_asid, 102);
+    let mut exec_owner = carrick_hal::exec_owner::ExecPreparations::<StubPrepared>::default();
+    // SAFETY: test owns closed predecessor handle for Part B exec owner claim.
+    let pred_birth_mm = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            carrick_el1_abi::ReservationMm::new(5).unwrap(),
+            execution.context.generation.raw(),
+        )
+    };
+    let part_b_identity = carrick_core_abi::service::ServiceIdentity {
+        birth: carrick_core_abi::service::ServiceBirth {
+            origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+            process: carrick_sched_core::process::TaskKey {
+                id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                    core::num::NonZeroI32::new(execution.binding.task.raw() as i32).unwrap(),
+                ),
+                serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                    execution.binding.thread_generation.raw(),
+                )
+                .unwrap(),
+            },
+            thread: execution.binding.thread_generation,
+            record: carrick_sched_core::RecordRef {
+                id: carrick_sched_core::RecordId::PLACEHOLDER,
+                incarnation: 1,
+            },
+            mm: pred_birth_mm,
+        },
+        execution: execution.binding.generation,
+        sequence: core::num::NonZeroU64::MIN,
+    };
+    let succ_b_root_gpa =
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(succ_b_root))
+            .unwrap();
+    let receipt_b = exec_owner
+        .claim(
+            part_b_identity,
+            carrick_el1_abi::ReservationMm::new(7).unwrap(),
+            core::num::NonZeroU64::new(55).unwrap(),
+        )
+        .unwrap()
+        .receipt();
+    exec_owner
+        .stage(
+            receipt_b,
+            StubPrepared {
+                root: succ_b_root_gpa,
+                asid: succ_b_asid,
+            },
+        )
+        .unwrap();
+    exec_owner.seal(receipt_b).unwrap();
+    let manifest_b = carrick_core_abi::service::ExecSuccessorManifest::propose(
+        part_b_identity,
+        carrick_el1_abi::ReservationMm::new(7).unwrap(),
+        core::num::NonZeroU64::new(55).unwrap(),
+    )
+    .seal(
+        part_b_identity,
+        receipt_b,
+        carrick_core_abi::service::ExecSuccessorBacking {
+            root: succ_b_root_gpa,
+            asid: succ_b_asid.asid(),
+            asid_generation: core::num::NonZeroU64::new(succ_b_asid.generation()).unwrap(),
+        },
+        carrick_core_abi::service::ExecSuccessorEntry {
+            entry: carrick_guest_arch::UserVa::new(0x40_0000),
+            stack_pointer: carrick_guest_arch::UserVa::new(0x7f_f000),
+        },
+    )
+    .unwrap();
     let req_b = carrick_el1_abi::NativeExecAdoption::new(
         receipt_b,
         carrick_guest_arch::KernelVa::new(0xdead_0000),
@@ -1712,6 +1811,7 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
     let mut aborted_b = false;
     let mut released_asid_b = None;
     let stock_cell = core::cell::RefCell::new(stock);
+    let exec_owner_cell = core::cell::RefCell::new(exec_owner);
     let reply_b = {
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
@@ -1725,13 +1825,13 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
                 // SAFETY: `manifest_b` lives across this synchronous call.
                 unsafe { RetainedRingRead::new(core::ptr::NonNull::from(&manifest_b), Some(())) }
             },
-            |_, _, _| Some(view_b),
+            |r, m, e| arm_validate_exec_preparation(&exec_owner_cell.borrow(), carrier, r, m, e),
             |exec, handle, custody| {
                 stock_cell
                     .borrow()
                     .validate_exec_replacement(exec, handle, custody)
             },
-            |_, _, _| {
+            |r, m, e| {
                 // Quarantine predecessor right before commit so the REAL
                 // `ForkStock::replace_execution_for_exec_with_tag` refuses it.
                 let mut retire =
@@ -1741,15 +1841,11 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
                     .borrow_mut()
                     .retire_child(execution, &mut retire)
                     .unwrap();
-                Some((
-                    StubPrepared {
-                        root: succ_b_root_gpa,
-                        asid: succ_b_asid,
-                    },
-                    view_b,
-                ))
+                arm_take_exec_preparation(&mut exec_owner_cell.borrow_mut(), carrier, r, m, e)
             },
-            |_| aborted_b = true,
+            |r| {
+                aborted_b = exec_owner_cell.borrow_mut().abort_adopted_refusal(r);
+            },
             |exec, handle, root, asid, physical, custody| {
                 stock_cell
                     .borrow_mut()
@@ -1758,8 +1854,8 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
                     )
                     .map_err(|(_err, physical)| Box::new(physical))
             },
-            |_, _| unreachable!(),
-            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
             drop,
             |_, asid| released_asid_b = Some(asid),
         )
@@ -1873,16 +1969,16 @@ fn serve_exec_settle_defers_while_slot_or_release_blocks_then_settles_once() {
     let adoption_receipt = claim.receipt();
     owner.stage(adoption_receipt, ()).unwrap();
     owner.seal(adoption_receipt).unwrap();
-    let _ = owner.adopt(adoption_receipt, pred_mm).unwrap();
+    let adopted_custody = owner.adopt(adoption_receipt, pred_mm).unwrap().custody;
     assert_eq!(owner.settling(), 1);
     assert_eq!(owner.census().settled, 0);
 
     let mut predecessors = carrick_hal::fork_stock::ExecPredecessorCustody::<
         carrick_hal::asid::AsidGeneration,
-    >::default();
+    >::new(owner.owner_id(), stock.stock_id());
     match commit {
         carrick_hal::fork_stock::ExecCommit::Replaced(receipt) => {
-            predecessors.adopt(adoption_receipt, receipt).unwrap()
+            predecessors.adopt(adopted_custody, receipt).unwrap()
         }
         _ => panic!("expected Replaced exec commit"),
     }

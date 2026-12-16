@@ -1232,7 +1232,7 @@ pub struct NativeExecLoad {
 /// retargets the root's loaded custody, consuming this.
 #[must_use = "a root exec settlement owns the run root's custody move; dropping it leaves its CPU refusing guest entry"]
 pub struct RootExecSettled {
-    settlement: carrick_hal::exec_owner::RootExecSettlement,
+    custody: carrick_hal::exec_owner::RootExecCustody,
     successor: AddressContext<RootGpa>,
     /// The ring's execution generation of the root thread it switched to
     /// the successor: exec advances it.
@@ -1275,9 +1275,9 @@ impl RootExecSettled {
         self.execution
     }
 
-    /// The adopted exec's receipt, predecessor and successor MMs.
-    pub fn settled(&self) -> carrick_hal::exec_owner::SettledExec {
-        self.settlement.settled()
+    /// The adopted exec's read-only non-spendable custody summary.
+    pub fn settled(&self) -> &carrick_hal::exec_owner::RootExecCustody {
+        &self.custody
     }
 
     /// Take the loader's Kernel half; the settlement stays owed.
@@ -1290,10 +1290,10 @@ impl RootExecSettled {
     pub fn consume(
         self,
     ) -> (
-        carrick_hal::exec_owner::SettledExec,
+        carrick_hal::exec_owner::RootExecCustody,
         carrick_hal::exec_owner::AuthenticatedExecMm,
     ) {
-        (self.settlement.consume(), self.mm)
+        (self.custody, self.mm)
     }
 }
 
@@ -1791,12 +1791,22 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
             .map_err(|(error, _)| fail(format!("exec successor stock custody: {error:?}")))?;
         match committed {
             carrick_hal::fork_stock::ExecCommit::Replaced(replaced) => {
-                if self.exec_predecessors.adopt(receipt, replaced).is_err() {
+                if self
+                    .exec_predecessors
+                    .adopt(adoption.custody, replaced)
+                    .is_err()
+                {
                     return Err(fail("duplicate exec predecessor adoption custody"));
                 }
             }
             carrick_hal::fork_stock::ExecCommit::Borrowed(borrowed) => {
-                self.exec_predecessors.adopt_borrowed(receipt, borrowed);
+                if self
+                    .exec_predecessors
+                    .adopt_borrowed(adoption.custody, borrowed)
+                    .is_err()
+                {
+                    return Err(fail("borrowed exec predecessor adoption custody mismatch"));
+                }
             }
         }
         // The data extent is now the successor's: its frames are published.
@@ -2003,21 +2013,29 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                 // A borrowed commit owes no predecessor release: its
                 // settlement only retires the adoption row, and its neutral
                 // quarantine-drain verdict runs once the successor is bound.
-                borrowed_commit = self.exec_predecessors.settle_borrowed(settlement);
-                if borrowed_commit.is_none()
-                    && !self.exec_predecessors.permit_release_queued(settlement)
-                {
-                    return Err(fail("exec settlement without its predecessor custody"));
+                match self.exec_predecessors.settle_borrowed(settlement) {
+                    Ok(commit) => {
+                        borrowed_commit = Some(commit);
+                    }
+                    Err(settlement) => {
+                        if !self.exec_predecessors.permit_release_queued(settlement) {
+                            return Err(fail("exec settlement without its predecessor custody"));
+                        }
+                    }
                 }
                 true
             }
             Ok(ExecSettlement::Root(settlement)) => {
-                let settled = settlement.settled();
-                borrowed_commit = self.exec_predecessors.settle_borrowed(settled);
-                if borrowed_commit.is_none()
-                    && !self.exec_predecessors.permit_release_queued(settled)
-                {
-                    return Err(fail("exec settlement without its predecessor custody"));
+                let (settled, custody) = settlement.split_predecessor();
+                match self.exec_predecessors.settle_borrowed(settled) {
+                    Ok(commit) => {
+                        borrowed_commit = Some(commit);
+                    }
+                    Err(settled) => {
+                        if !self.exec_predecessors.permit_release_queued(settled) {
+                            return Err(fail("exec settlement without its predecessor custody"));
+                        }
+                    }
                 }
                 // The executor consumes the root's settlement: it commits
                 // the Kernel half and moves the root's loaded custody.
@@ -2026,7 +2044,7 @@ impl<M: CarrierMemoryIo> Cpl0HostCustody<M> {
                     _ => return Err(fail("root exec settlement without its adopted load")),
                 };
                 root = Some(RootExecSettled {
-                    settlement,
+                    custody,
                     successor: context,
                     execution: ExecutionGeneration::new(
                         NonZeroU64::new(binding.generation.raw())
