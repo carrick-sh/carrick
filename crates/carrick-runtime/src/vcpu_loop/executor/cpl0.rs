@@ -679,6 +679,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                             ))
                         })?;
                     let outcome = sink.outcome(outcome)?;
+                    let outcome = settle_shared_futex_outcome(&dispatcher, outcome);
                     return settle_dispatched(
                         outcome,
                         host_context,
@@ -779,6 +780,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 .dispatch_deferring_stdio(&kernel, request, venue, &self.reporter)
                 .map_err(|error| TrapError::Hypervisor(format!("dispatch x86 syscall: {error}")))?;
             let outcome = sink.outcome(outcome)?;
+            let outcome = settle_shared_futex_outcome(&dispatcher, outcome);
             settle_dispatched(
                 outcome,
                 host_context,

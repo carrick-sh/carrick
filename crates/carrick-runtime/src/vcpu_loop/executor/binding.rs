@@ -522,6 +522,15 @@ impl ExecutorSubmissionContext<'_> {
             .map_err(|error| TrapError::Hypervisor(error.to_string()))
     }
 
+    pub(crate) fn execution_lease(&self) -> Result<&ThreadExecutionLease, TrapError> {
+        let AuthoritySlotState::Live(lease) = &self.authority.state else {
+            return Err(TrapError::Hypervisor(
+                "quantum has no live execution lease authority".to_owned(),
+            ));
+        };
+        Ok(lease)
+    }
+
     pub(crate) fn execution_lease_mut(&mut self) -> Result<&mut ThreadExecutionLease, TrapError> {
         self.authority.as_mut().ok_or_else(|| {
             TrapError::Hypervisor("quantum has no mutable execution lease authority".to_owned())

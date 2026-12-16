@@ -1685,8 +1685,8 @@ pub enum ContinuationBuildError {
     StaleExecutionAuthority,
     #[error("HVPatch child selector is stale or invalid")]
     StaleChildSelector,
-    #[error("dispatch outcome is not blocking")]
-    NonBlockingOutcome,
+    #[error("dispatch outcome is not blocking ({0})")]
+    NonBlockingOutcome(&'static str),
     #[error("failed to pin an exact fd description")]
     FdPinFailed,
     #[error("guest output range is empty or overflows")]
@@ -2100,7 +2100,9 @@ impl BlockedContinuation {
             // parked the thread; a zone wake completes at once.
             | DispatchOutcome::ZoneFutexWait { .. }
             | DispatchOutcome::ZoneFutexWoken { .. } => {
-                return Err(ContinuationBuildError::NonBlockingOutcome);
+                return Err(ContinuationBuildError::NonBlockingOutcome(
+                    outcome.variant_name(),
+                ));
             }
         })
     }

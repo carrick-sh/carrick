@@ -2776,3 +2776,98 @@ fn member_forward_from_a_foreign_address_context_is_refused_before_dispatch() {
         "the foreign refusal holds for every call, not only a write"
     );
 }
+
+/// #4118 Bug 2: `settle_shared_futex_outcome` settles `SharedFutexWake` and
+/// `SharedFutexRequeue` into `DispatchOutcome::Returned` for every carrier so
+/// they never fall through to `BlockedContinuation::from_dispatch_outcome` as
+/// `NonBlockingOutcome`, while leaving real blocking waits untouched.
+/// `ContinuationBuildError::NonBlockingOutcome` names the exact variant.
+#[test]
+fn settle_shared_futex_outcome_converts_wake_and_requeue_and_names_non_blocking_variants() {
+    use carrick_guest_mem::{HostVa, SharedFutexLocation};
+    use carrick_kernel::dispatch::SharedFutexTarget;
+    use carrick_kernel::kernel::continuation::{
+        BlockedContinuation, ContinuationBuildError, ContinuationCapture, RestartClass,
+    };
+    use std::time::Duration;
+
+    let dispatcher = SyscallDispatcher::new();
+    let target = SharedFutexTarget {
+        location: SharedFutexLocation::Direct {
+            word: HostVa::new(0xdead_beef_0000),
+            waiter_key: 0x1122_3344,
+        },
+        waiter_key: 0x1122_3344,
+    };
+    let wake = DispatchOutcome::SharedFutexWake { target, count: 1 };
+    assert!(matches!(
+        settle_shared_futex_outcome(&dispatcher, wake),
+        DispatchOutcome::Returned { value: 0 }
+    ));
+    let requeue = DispatchOutcome::SharedFutexRequeue {
+        from: target,
+        to: target,
+        wake: 1,
+        requeue: 2,
+    };
+    assert!(matches!(
+        settle_shared_futex_outcome(&dispatcher, requeue),
+        DispatchOutcome::Returned { value: 0 }
+    ));
+    // Negative control: a real blocking outcome passes through untouched.
+    let sleep = DispatchOutcome::WaitOnSleep {
+        duration: Duration::from_millis(5),
+        remaining: None,
+    };
+    assert!(matches!(
+        settle_shared_futex_outcome(&dispatcher, sleep),
+        DispatchOutcome::WaitOnSleep { .. }
+    ));
+
+    // ContinuationBuildError::NonBlockingOutcome carries the exact variant name.
+    let (kernel, context) = bootstrap(41183);
+    let scheduler = Arc::new(crate::vcpu_loop::executor::tests::single_cpu_scheduler(
+        kernel,
+    ));
+    let kick = Arc::new(crate::vcpu_loop::executor::WorkerKick::new(Arc::new(
+        crate::vcpu_loop::executor::ReceiptLog::default(),
+    )));
+    let registration = scheduler
+        .register_executor(kick)
+        .expect("register executor");
+    let generation = carrick_kernel::kernel::continuation::test_support::publish(&context, 0x4118);
+    let _auth = crate::vcpu_loop::executor::tests::enqueue_root(&scheduler, &context, generation);
+    let mut running = scheduler
+        .try_take(&registration)
+        .expect("take root")
+        .expect("root runnable");
+    let lease = running.take_lease();
+    let capture = ContinuationCapture::from_lease(
+        &context,
+        &lease,
+        syscall_request().syscall().unwrap(),
+        RestartClass::Never,
+    )
+    .expect("capture lease");
+    let err = BlockedContinuation::from_dispatch_outcome(
+        DispatchOutcome::SharedFutexWake { target, count: 1 },
+        capture,
+    )
+    .expect_err("SharedFutexWake is non-blocking");
+    assert!(
+        matches!(
+            err,
+            ContinuationBuildError::NonBlockingOutcome("SharedFutexWake")
+        ),
+        "expected NonBlockingOutcome(\"SharedFutexWake\"), got {err:?}"
+    );
+    assert!(
+        err.to_string().contains("SharedFutexWake"),
+        "display string must name the offending variant: {err}"
+    );
+    running.restore_lease(lease).expect("restore lease");
+    scheduler
+        .settle_runnable_successor(running)
+        .expect("settle running");
+    scheduler.close();
+}
