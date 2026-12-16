@@ -160,7 +160,7 @@ void _start(void) {
         if (cur == 0) {
             break;
         }
-        (void)sys4(98, (u64)&worker_tidword, FUTEX_WAIT_PRIVATE, cur, 0);
+        (void)sys4(98, (u64)&worker_tidword, 0 /* FUTEX_WAIT */, cur, 0);
     }
     const char ok[2] = { 'R', '\n' };
     if (sys3(64, 1, (u64)ok, 2) != 2) {
