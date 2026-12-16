@@ -129,7 +129,7 @@ static void write_str(const char *s, u64 len) {
 
 static int pipe_ready[2];
 static int pipe_go[2];
-static volatile u32 worker_tid = 0;
+static volatile u32 worker_tid = 1;
 static volatile u32 worker_ok = 0;
 static volatile u32 inherited_lock = 0;
 __attribute__((aligned(16))) static unsigned char worker_stack[32768];

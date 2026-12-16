@@ -2377,14 +2377,13 @@ fn compile_fixture_into(rootfs: &Path, source: &str, name: &str) {
 #[test]
 fn soft_run_fork_child_writes_cow_and_parent_waits() {
     let rootfs = fixture_rootfs("a64_fork_wait.c", "fork_wait");
-    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_wait");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_wait", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
     assert_eq!(
-        out.status.code(),
+        status,
         Some(0),
-        "soft_run_fork_child_writes_cow_and_parent_waits failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
-        out.status
+        "soft_run_fork_child_writes_cow_and_parent_waits failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         stdout.contains("CHILD_COW\n")
@@ -2405,14 +2404,13 @@ fn soft_run_fork_child_writes_cow_and_parent_waits() {
 fn soft_run_fork_child_execs_helper_and_parent_waits() {
     let rootfs = fixture_rootfs("a64_fork_exec_wait.c", "fork_exec_wait");
     compile_fixture_into(rootfs.path(), "a64_exec_helper.S", "exec_helper");
-    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_exec_wait");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_exec_wait", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
     assert_eq!(
-        out.status.code(),
+        status,
         Some(0),
-        "soft_run_fork_child_execs_helper_and_parent_waits failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
-        out.status
+        "soft_run_fork_child_execs_helper_and_parent_waits failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         stdout.matches("EXEC_HELPER\n").count() == 2 && stdout.contains("PARENT_EXEC_OK\n"),
@@ -2431,14 +2429,13 @@ fn soft_run_fork_child_execs_helper_and_parent_waits() {
 #[test]
 fn soft_run_fork_beside_live_sibling_thread() {
     let rootfs = fixture_rootfs("a64_fork_live_thread.c", "fork_live_thread");
-    let (out, record, _elapsed) = soft_run_recorded(rootfs.path(), "/fork_live_thread");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/fork_live_thread", THREAD_RUN_BOUND);
+    let stdout = String::from_utf8_lossy(&out);
     assert_eq!(
-        out.status.code(),
+        status,
         Some(0),
-        "soft_run_fork_beside_live_sibling_thread failed: status={:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}",
-        out.status
+        "soft_run_fork_beside_live_sibling_thread failed: status={status:?}\nstdout={stdout}\nstderr={stderr}\nrecord={record}\nstall={stall:?}"
     );
     assert!(
         stdout.contains("FORK_CHILD\n")

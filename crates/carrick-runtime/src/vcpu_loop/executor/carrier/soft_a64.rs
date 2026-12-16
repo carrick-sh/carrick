@@ -1505,26 +1505,50 @@ impl SoftA64ExitService {
                 )
             })
         };
+        let settle_host_work =
+            |lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>| -> Result<(), TrapError> {
+                let dispatcher =
+                    self.host.dispatcher.lock().map_err(|_| {
+                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                    })?;
+                if let Some(zone) = lane.seat_mut().view()?.zone {
+                    zone.settle_idle_host_work(&dispatcher);
+                }
+                Ok(())
+            };
         if let Some(service) = service {
             // `own` parked to await this native service (e.g. `CarrierWork`
             // thread stock, `Fault`, `HostFile` or `Entropy`): finish it,
-            // waking `own`. If `own` is the sole thread and still in-zone,
-            // re-enter EL1's idle entry; if siblings exist or `own` returned
-            // to host custody, release the seat into a zone wait so a sibling
-            // at the run-queue head can be adopted without livelocking.
+            // waking `own`. If `own` is the sole thread and still in-zone
+            // after settling pending host work, re-enter EL1's idle entry; if
+            // siblings exist or `own` returned to host custody, release the
+            // seat into a zone wait so a sibling at the run-queue head can be
+            // adopted or `own`'s host handback can resume without stranding
+            // in WFI.
             self.finish_service(lane, binding, service, submission)?;
             if !siblings && !is_host_owned() {
-                return self.service_idle_exit(lane, Ok(None));
+                settle_host_work(lane)?;
+                if !is_host_owned() {
+                    return self.service_idle_exit(lane, Ok(None));
+                }
             }
             return self.park_in_zone_wait(lane, binding, &context, own, submission);
-        }
-        if !siblings && !is_host_owned() {
-            return self.service_idle_exit(lane, if requeued { Ok(None) } else { next });
         }
         if !requeued && !matches!(next, Ok(None)) {
             return Err(TrapError::Hypervisor(format!(
                 "EL1's idle exit with the loaded thread parked surfaced as {next:?}"
             )));
+        }
+        if !siblings && !is_host_owned() {
+            // Settle pending host work (such as a native child's retired IPC
+            // table closing a pipe write-end) BEFORE deciding whether `own`
+            // stays in-zone: if host work handed `own` back to `Claim::Host`,
+            // re-entering EL1's idle entry would sleep in WFI forever while
+            // `own` waits for host resumption.
+            settle_host_work(lane)?;
+            if !is_host_owned() {
+                return self.service_idle_exit(lane, Ok(None));
+            }
         }
         self.park_in_zone_wait(lane, binding, &context, own, submission)
     }
@@ -3075,8 +3099,20 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         }
         match stopped.next {
             // EL1 left its idle loop for the host (a service record, or
-            // host work), or a kick: the pool probes the zone again.
-            Ok(None) => Ok(IdleStop::Idle),
+            // host work such as a native child's retired IPC table), or a
+            // kick: settle any pending host-work doorbell before returning to
+            // the pool's idle probe so EL1's next idle entry does not
+            // immediately exit again without draining it.
+            Ok(None) => {
+                let dispatcher =
+                    self.host.dispatcher.lock().map_err(|_| {
+                        TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
+                    })?;
+                if let Some(zone) = lane.seat_mut().view()?.zone {
+                    zone.settle_idle_host_work(&dispatcher);
+                }
+                Ok(IdleStop::Idle)
+            }
             // EL1 ran a thread at EL0 on the idle vCPU. The soft carrier
             // runs one root, which a host executor always loads; a native
             // owner's idle service is not served here.
