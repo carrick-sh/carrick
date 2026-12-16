@@ -2552,7 +2552,7 @@ mod tests {
         let successor_arm = ReservationMm::new(7).unwrap();
         let successor_x86 = ReservationMm::new(8).unwrap();
         let mem_layout = carrick_kernel::memory::MemoryLayout::hvf_default();
-        let res_layout = carrick_el1::memory::reservations::Layout {
+        let res_layout = carrick_core_abi::Layout {
             heap: carrick_el1_abi::ReservationRange::new(
                 mem_layout.heap_base,
                 mem_layout.heap_base + mem_layout.heap_size,
@@ -2563,11 +2563,13 @@ mod tests {
                 mem_layout.mmap_base + mem_layout.mmap_size,
             )
             .unwrap(),
-            brk: mem_layout.heap_base,
-            address_limit: u64::MAX,
-            data_limit: u64::MAX,
-            external_address_bytes: 0,
-            external_data_bytes: 0,
+            policy: carrick_core_abi::ReservationPolicyPayload::new([
+                mem_layout.heap_base,
+                u64::MAX,
+                u64::MAX,
+                0,
+                0,
+            ]),
         };
         let arm_idx = region
             .zone()
