@@ -6783,6 +6783,18 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             && s.bound_cpu().is_some()
     }
 
+    /// Whether a host-side placement onto `slot` owes a `resched_slot` kick.
+    ///
+    /// A `Running` host-loaded scheduler-bound slot (`current == None`,
+    /// `bound_cpu == Some(...)`) does not: the caller notifies the neutral
+    /// scheduler directly, whereas a bare resched kick cancels a running soft
+    /// vCPU and turns into a spurious `GIC_KICK_INTID` exit on every timer
+    /// wake (#4142). `IdleWfi`, switched-in ring threads, and unbound slots
+    /// still owe their kick.
+    pub fn slot_owes_host_placement_resched(&self, slot: SlotId) -> bool {
+        !(self.slot(slot).state() == SlotState::Running && self.slot_host_loaded_on_scheduler(slot))
+    }
+
     /// The end of the running thread's slice on `slot` while a thread waits
     /// on its run queue, in the caller's counter ticks; `None` with nothing
     /// queued or when the neutral scheduler owns fairness for a host-loaded

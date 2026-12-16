@@ -527,7 +527,7 @@ pub(crate) fn complete_object_wake<C: carrick_el1_abi::EntryContext>(
         .sgi_slots()
         .chain(own.filter(|_| effects.queued_own))
     {
-        if placement_owes_resched(zone, slot) {
+        if zone.slot_owes_host_placement_resched(slot) {
             zone.owe_resched(slot);
             resched_slot(slot);
         }
@@ -1378,26 +1378,12 @@ pub fn resched_slot(slot: SlotId) {
     run_slot_kicker(slot);
 }
 
-/// Whether a host-side placement onto `slot` owes a `resched_slot` kick.
-/// A `Running` host-loaded scheduler-bound slot (`current == None`,
-/// `bound_cpu == Some(...)`) does not: the caller notifies the neutral
-/// scheduler directly (`notify_zone_demand_changed`), and a bare resched
-/// kick cancels a running soft vCPU and turns into a spurious `GIC_KICK_INTID`
-/// exit on every timer wake (#4142). `IdleWfi`, switched-in ring threads, and
-/// unbound slots still owe their kick.
-fn placement_owes_resched<C: carrick_el1_abi::EntryContext>(
-    zone: &carrick_sched_core::ZoneTables<C>,
-    slot: SlotId,
-) -> bool {
-    !(zone.slot(slot).state() == carrick_sched_core::SlotState::Running
-        && zone.slot_host_loaded_on_scheduler(slot))
-}
-
 fn deliver_placement(placed: Option<carrick_el1_abi::HostPlacement>) -> bool {
     match placed {
         Some(placement) => {
             if placement.resched
-                && zone_tables().is_none_or(|zone| placement_owes_resched(zone, placement.slot))
+                && zone_tables()
+                    .is_none_or(|zone| zone.slot_owes_host_placement_resched(placement.slot))
             {
                 resched_slot(placement.slot);
             }
