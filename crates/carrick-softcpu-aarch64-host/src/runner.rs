@@ -2169,13 +2169,13 @@ where
         }
         record_el1_region_host_ptr(ptr);
         aperture_scope.el1_host_ptr = ptr;
-        // The container's clock owns the ring realtime word from here on, as
-        // HVF's and x86 CPL0's carriers bind theirs: the ring serves
-        // CLOCK_REALTIME as `counter_ns + word` for a ring-owned thread,
-        // which has no host thread to forward it to (#4125), and every
-        // offset change (clock_settime, settimeofday, adjtimex)
-        // re-publishes it.
-        if let Some(host_off) = engine.vcpu().virtual_clock().realtime_host_off() {
+        // The engine published the initial realtime calibration from
+        // `carrick_host::clock::host_realtime_offset_ns()` at bring-up (#4156).
+        // Bind the container's `ClockDomain` to that same single calibration so
+        // every subsequent offset change (`clock_settime`, `settimeofday`,
+        // `adjtimex`) re-publishes the ring realtime word, matching HVF and
+        // x86 CPL0 (#4125).
+        if let Some(host_off) = carrick_el1_abi::zone_tables().and_then(|z| z.realtime_offset()) {
             dispatcher
                 .container()
                 .clock()
@@ -3147,12 +3147,11 @@ mod tests {
     }
 
     /// #4125 (P3 of #4114): the production soft A64 root boot binds the
-    /// carrier's ring realtime word to the container clock, as HVF and x86
-    /// CPL0 do, so EL1 serves CLOCK_REALTIME (`counter_ns + word`) for a
-    /// ring-owned thread that has no host thread to forward it to. The zone's
-    /// word is published at boot, and `counter_ns + word` is the wall clock
-    /// to within a second (the calibration's own sub-millisecond precision
-    /// is not witnessed here: a soft boot's count at bind is that small).
+    /// carrier's single realtime calibration (#4156) to the container's
+    /// `ClockDomain`, as HVF and x86 CPL0 do, so EL1 serves CLOCK_REALTIME
+    /// (`counter_ns + word`) for ring-owned threads AND every container clock
+    /// adjustment (`clock_settime`, `settimeofday`, `adjtimex`) re-publishes
+    /// the ring realtime word.
     #[test]
     fn soft_a64_root_boot_binds_the_ring_realtime_word() {
         let _guard = SOFT_SIGNAL_TEST_LOCK
@@ -3169,9 +3168,9 @@ mod tests {
             )
             .expect("wall clock in u64 nanoseconds")
         };
-        let carrier = boot_soft_root(&config, BootOnlySoftExecutor)
-            .expect("boot soft root")
-            .into_carrier();
+        let booted = boot_soft_root(&config, BootOnlySoftExecutor).expect("boot soft root");
+        let container = booted.dispatcher.container();
+        let carrier = booted.into_carrier();
         let word = carrick_el1_abi::zone_tables()
             .expect("the booted soft root's zone tables")
             .realtime_offset()
@@ -3186,14 +3185,36 @@ mod tests {
             .raw();
         let after = unix_ns();
         let realtime = count.wrapping_add(word);
-        // The word was calibrated during boot from two back-to-back reads; a
-        // second either side covers that skew and any preemption, and an
-        // unset word (or one missing the epoch) is far outside it.
+        // The word was calibrated during boot from the shared host uptime
+        // clock (#4156); a second either side covers preemption skew.
         assert!(
             realtime >= before.saturating_sub(1_000_000_000)
                 && realtime <= after.saturating_add(1_000_000_000),
             "counter_ns + word is the wall clock: count {count}, word {word}, \
              realtime {realtime}, wall clock [{before}, {after}]"
+        );
+        // Stepping the container's ClockDomain must re-publish the ring
+        // realtime word (and expose the carrier's bound calibration on
+        // `vvar_realtime_off_ns`); without `bind_ring_realtime`, the zone
+        // word stays frozen at its boot value.
+        const STEP_NS: i64 = 5_123_456_789;
+        container
+            .clock()
+            .try_step_realtime_offset_ns(STEP_NS)
+            .expect("step container realtime clock");
+        let expected = word.wrapping_add(STEP_NS as u64);
+        let updated = carrick_el1_abi::zone_tables()
+            .expect("the booted soft root's zone tables")
+            .realtime_offset()
+            .expect("ring realtime word remains published after step");
+        assert_eq!(
+            updated, expected,
+            "container clock step must re-publish the soft A64 ring realtime word"
+        );
+        assert_eq!(
+            container.clock().vvar_realtime_off_ns(),
+            Some(expected),
+            "container clock must keep the soft carrier's bound realtime calibration"
         );
     }
 
