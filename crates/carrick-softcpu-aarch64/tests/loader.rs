@@ -249,6 +249,7 @@ fn cas_exact_encoding_and_neighbours() {
                             let Instruction::AtomicCas(cas) = decode_instruction(w) else {
                                 panic!("expected AtomicCas for {w:08x}");
                             };
+                            assert_eq!(classify(w), A64Class::LseAtomic, "{w:08x}");
                             assert_eq!(cas.size.bytes(), 1 << size);
                             assert_eq!(cas.acquire, acquire);
                             assert_eq!(cas.release, release);
@@ -277,15 +278,29 @@ fn cas_exact_encoding_and_neighbours() {
                                     format!("x{rn}")
                                 }
                             );
-                            // Flipping any fixed bit in [29:23], 21, or [14:10] must leave AtomicCas.
+                            // Flipping any fixed bit in [29:23], 21, or [14:10] must leave AtomicCas
+                            // and must leave classify()'s A64Class::LseAtomic.
                             for bit in [29, 28, 27, 26, 25, 24, 23, 21, 14, 13, 12, 11, 10] {
+                                let neighbour = w ^ (1 << bit);
                                 assert!(
                                     !matches!(
-                                        decode_instruction(w ^ (1 << bit)),
+                                        decode_instruction(neighbour),
                                         Instruction::AtomicCas(_)
                                     ),
                                     "{w:08x} bit {bit}"
                                 );
+                                assert_ne!(
+                                    classify(neighbour),
+                                    A64Class::LseAtomic,
+                                    "{w:08x} bit {bit}"
+                                );
+                                if (10..=14).contains(&bit) {
+                                    assert_eq!(
+                                        classify(neighbour),
+                                        A64Class::Unknown,
+                                        "reserved rt2 neighbour {neighbour:08x} bit {bit}"
+                                    );
+                                }
                             }
                         }
                     }

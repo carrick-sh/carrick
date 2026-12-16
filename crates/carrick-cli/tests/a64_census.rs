@@ -94,10 +94,11 @@ fn command_rejects_reserved_code_excludes_literals_and_is_deterministic() -> any
             .any(|word| word["span"] == "" && word["address"] == 0x1008)
     );
     assert!(!unknown.iter().any(|word| word["address"] == 0x1008));
-    // A recognized LSE atomic is deliberately outside this typed decoder.
-    // Strict must reject it even though the classifier has no unknown words.
+    // A recognized DC cache-maintenance word (DC CVAU, DDI0487G.a C6.2.72) is
+    // deliberately outside this typed decoder. Strict must reject it even though
+    // the classifier has no unknown words.
     let mut typed_gap = fixture();
-    put(&mut typed_gap, 68, 0xf8208000, 4);
+    put(&mut typed_gap, 68, 0xd50b7b20, 4);
     std::fs::write(&path, typed_gap)?;
     let typed = invoke()?;
     assert_eq!(typed.status.code(), Some(1));
@@ -109,7 +110,34 @@ fn command_rejects_reserved_code_excludes_literals_and_is_deterministic() -> any
             .is_some_and(|words| {
                 words
                     .iter()
-                    .any(|word| word["address"] == 0x1004 && word["encoding"] == "0xf8208000")
+                    .any(|word| word["address"] == 0x1004 && word["encoding"] == "0xd50b7b20")
+            })
+    );
+    // A neighbouring reserved CAS encoding (rt2 == 30 != 31, DDI0487G.a C6.2.40)
+    // must be rejected as both unknown and typed-undecoded, never swallowed by CAS.
+    let mut reserved_cas_neighbour = fixture();
+    put(&mut reserved_cas_neighbour, 68, 0xc8bff820, 4);
+    std::fs::write(&path, reserved_cas_neighbour)?;
+    let cas_neighbour = invoke()?;
+    assert_eq!(cas_neighbour.status.code(), Some(1));
+    let cas_neighbour_report: serde_json::Value = serde_json::from_slice(&cas_neighbour.stdout)?;
+    assert_eq!(cas_neighbour_report["unknown_count"], 1);
+    assert!(
+        cas_neighbour_report["unknown"]
+            .as_array()
+            .is_some_and(|words| {
+                words
+                    .iter()
+                    .any(|word| word["address"] == 0x1004 && word["encoding"] == "0xc8bff820")
+            })
+    );
+    assert!(
+        cas_neighbour_report["typed_undecoded"]
+            .as_array()
+            .is_some_and(|words| {
+                words
+                    .iter()
+                    .any(|word| word["address"] == 0x1004 && word["encoding"] == "0xc8bff820")
             })
     );
     Ok(())
