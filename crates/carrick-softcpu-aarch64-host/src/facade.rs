@@ -194,24 +194,6 @@ impl SoftVirtualClock {
         carrick_guest_arch::CounterTick::new(soft_physical_count().saturating_sub(self.boot_count))
     }
 
-    /// The ring realtime word's delta-free calibration for this counter:
-    /// wall-clock nanoseconds less the virtual count now, read back to back.
-    /// The count is nanoseconds (`DEFAULT_CNTFRQ_HZ`), so EL1's
-    /// `counter_ns + word` is the wall clock, the base HVF's and x86 CPL0's
-    /// carriers hand `ClockDomain::bind_ring_realtime` from their own
-    /// counters. `None` before the Unix epoch.
-    #[must_use]
-    pub fn realtime_host_off(&self) -> Option<u64> {
-        const _: () = assert!(DEFAULT_CNTFRQ_HZ == 1_000_000_000);
-        let count = self.now().raw();
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        u64::try_from(unix.as_nanos())
-            .ok()
-            .map(|unix_ns| unix_ns.wrapping_sub(count))
-    }
-
     /// The host instant the virtual counter reaches `count`.
     fn counter_instant(&self, count: u64) -> Option<Instant> {
         let remaining = self.until_virtual_count(count)?;
