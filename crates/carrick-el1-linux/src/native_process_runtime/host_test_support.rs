@@ -3008,6 +3008,7 @@ fn native_clock_sample_retains_reply_across_copyout_busy() {
 /// `ServiceOperation::Clock` inline before park; without `drain_copyout`,
 /// `begin_clock_sample` returned `Ok(NativeResume::NoPending)` and silently
 /// dropped the 16-byte timespec output.
+#[cfg(test)]
 #[test]
 fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
     use carrick_core_abi::clock::{CLOCK_RECORD_BYTES, ClockCapabilityId};
@@ -3114,6 +3115,7 @@ fn x86_begin_clock_sample_inline_completion_drains_copyout_and_returns_zero() {
 /// #4164: x86 `begin_entropy_call` and `begin_host_file_call` drive the shared
 /// drained settlement funnel on x86 `ParkedContextWords` when the carrier
 /// supplies inline before park.
+#[cfg(test)]
 #[test]
 fn x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout() {
     use carrick_core_abi::service::{ServiceCell, ServiceOperation, entropy};
@@ -3313,6 +3315,7 @@ fn x86_begin_entropy_and_host_file_calls_inline_completion_drain_copyout() {
 /// #4164 negative witness: `settle_service_exit` refuses to return an `Ok`
 /// resume while `copyout_ready` is still armed, and leaves both
 /// `service_phase` and `copyout_ready` untouched (validate-then-mutate).
+#[cfg(test)]
 #[test]
 fn settle_service_exit_refuses_undrained_copyout_without_mutating_state() {
     use super::service::{CopyoutData, DrainedServiceExit, OwnedCopyout};
