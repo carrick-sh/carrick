@@ -2287,3 +2287,478 @@ fn carrier_executor_parks_busy_thread_exit_on_reservation_epoch_and_retries_with
         "exiting thread retired from kernel graph"
     );
 }
+
+/// #4118 / #4142 Bug 1 (portable x86+arm64 production-pool witness):
+/// A `Runnable` host leader with no blocked continuation whose process entered
+/// `Closing` (`terminal_requested == true`) retires through
+/// `CarrierExecutor::run_loaded_lane`'s `retire_terminal_before_entry` (strictly
+/// after `arm_loaded_kick` and before `run_loaded`), with zero extra guest
+/// entries; while `Open` (`terminal_requested == false`), the same leader
+/// enters the guest normally (negative control).
+///
+/// And a `Running`, never-yielding, compute-spinning host leader blocked inside
+/// `run_loaded` is kicked immediately (no timer) by `wake_native_terminal_members`
+/// -> `Scheduler::wake_control` -> `deliver_exact` -> `armed.kick()`, exits
+/// `run_loaded` once, and retires on the next entry via
+/// `retire_terminal_before_entry` without ever re-entering the spin loop.
+#[test]
+fn carrier_executor_kicks_running_and_retires_runnable_host_leader_on_closing() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use super::super::{
+        ExecutorBoundaryAudit, ExecutorPool, ExecutorPoolConfig, TaskActivationProof,
+    };
+    use super::{CarrierRootPoolConfig, assemble_carrier_root_pool};
+
+    #[derive(Clone, Copy)]
+    enum SpinMode {
+        /// First entry returns a kick while Open (negative control), then the
+        /// test sets `Closing` while the leader is Runnable (no continuation)
+        /// and expects retirement before a second guest entry.
+        RunnablePreempted,
+        /// First entry spins inside `run_loaded` waiting on `armed.kick()`
+        /// (no timer, no syscalls) until `wake_native_terminal_members` kicks
+        /// it; then it must retire without re-entering `run_loaded`.
+        RunningSpinner,
+    }
+
+    for mode in [SpinMode::RunnablePreempted, SpinMode::RunningSpinner] {
+        struct ClosingSeat {
+            cpu: ProbeCpu,
+            mode: SpinMode,
+            entries: Arc<AtomicUsize>,
+            in_guest: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            allow_resume: Arc<(Mutex<bool>, Condvar)>,
+        }
+        struct ClosingSeats {
+            mode: SpinMode,
+            entries: Arc<AtomicUsize>,
+            in_guest: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            allow_resume: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl CarrierSeatFactory for ClosingSeats {
+            type Seat = ClosingSeat;
+            fn claim(&self, _: usize) -> Result<ClosingSeat, TrapError> {
+                Ok(ClosingSeat {
+                    cpu: ProbeCpu::new(),
+                    mode: self.mode,
+                    entries: Arc::clone(&self.entries),
+                    in_guest: Arc::clone(&self.in_guest),
+                    allow_resume: Arc::clone(&self.allow_resume),
+                })
+            }
+        }
+        impl CarrierSeat for ClosingSeat {
+            type TaskId = ProbeTask;
+            type Cpu = ProbeCpu;
+            type Factory = ClosingSeats;
+            type Stopped = ();
+            type IdleStopped = ();
+            fn physical_slot(&self) -> Option<CpuId> {
+                Some(CpuId::new(0))
+            }
+            fn can_save_loaded_leader(&self, _: ProbeTask) -> Result<bool, TrapError> {
+                Ok(true)
+            }
+            fn prepare_entry(&mut self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn arm_loaded_kick(
+                &mut self,
+                _: ProbeTask,
+                kick: &ProbeKick,
+            ) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+                ArmedKick::arm(&mut self.cpu, kick)
+            }
+            fn run_loaded(
+                &mut self,
+                _: ProbeTask,
+                armed: &ArmedKick<ProbeCpu>,
+            ) -> Result<(), TrapError> {
+                let n = self.entries.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some(tx) = self.in_guest.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                match self.mode {
+                    SpinMode::RunnablePreempted => {
+                        if n == 1 {
+                            // First entry ran while Open; yield back so test
+                            // marks Closing while Runnable.
+                            let (lock, cv) = &*self.allow_resume;
+                            let mut ready = lock.lock().unwrap();
+                            while !*ready {
+                                ready = cv.wait(ready).unwrap();
+                            }
+                        } else {
+                            // A second entry means `retire_terminal_before_entry`
+                            // failed to retire the Runnable Closing leader!
+                            return Err(TrapError::Hypervisor(
+                                "Closing Runnable leader re-entered guest".into(),
+                            ));
+                        }
+                    }
+                    SpinMode::RunningSpinner => {
+                        if n == 1 {
+                            // Compute-spinning host leader: blocks strictly on
+                            // the armed kick latch (no timer, no syscall).
+                            let (lock, cv) = &*armed.kick().0;
+                            let mut state = lock.lock().unwrap();
+                            while !state.kicked {
+                                state = cv.wait(state).unwrap();
+                            }
+                        } else {
+                            return Err(TrapError::Hypervisor(
+                                "Closing kicked leader re-entered spin loop".into(),
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn reset_for_shutdown(&mut self, _: ProbeTask) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn audit_boundary(&mut self) -> Result<(), TrapError> {
+                Ok(())
+            }
+            fn is_idle_peer_slot(&self) -> bool {
+                false
+            }
+            fn arm_idle_kick(
+                &mut self,
+                kick: &ProbeKick,
+            ) -> Result<ArmedKick<ProbeCpu>, TrapError> {
+                ArmedKick::arm(&mut self.cpu, kick)
+            }
+            fn run_idle_peer(&mut self, _: &ArmedKick<ProbeCpu>) -> Result<(), TrapError> {
+                no_guest()
+            }
+            fn zone_slot(&self) -> Option<carrick_el1_abi::SlotId> {
+                None
+            }
+        }
+
+        struct ClosingBinding {
+            identity: TaskLoadIdentity,
+            thread: ThreadKey,
+            kernel_binding: carrick_kernel::kernel::KernelTaskBinding,
+            loaded: Mutex<Option<GuestCpuState>>,
+        }
+        impl PersistentTaskBinding for ClosingBinding {
+            fn load_identity(&self) -> TaskLoadIdentity {
+                self.identity
+            }
+            fn validate_task_state(&self, _: &MigratableTaskState) -> Result<(), TrapError> {
+                Ok(())
+            }
+        }
+        impl super::super::binding::TaskBindingResolver<ClosingBinding>
+            for super::super::binding::TaskBindingDirectory<ClosingBinding>
+        {
+            fn install_scheduler(
+                self: &Arc<Self>,
+                scheduler: &Arc<Scheduler>,
+            ) -> Result<(), TrapError> {
+                super::super::binding::TaskBindingDirectory::install_scheduler(self, scheduler)
+            }
+            fn resolve(
+                &self,
+                thread: ThreadKey,
+                generation: ExecutionGeneration,
+            ) -> Result<Arc<ClosingBinding>, TrapError> {
+                self.resolve_active(thread, generation)
+            }
+        }
+        impl IsaTaskBinding<ClosingSeat> for ClosingBinding {
+            type Service = ClosingService;
+            type SavedSide = ();
+            fn task(&self) -> ProbeTask {
+                TASK
+            }
+            fn thread(&self) -> ThreadKey {
+                self.thread
+            }
+            fn is_exec_transferred(&self) -> bool {
+                false
+            }
+            fn load_image(
+                &self,
+                _: &mut ClosingSeat,
+                _: &ThreadExecutionLease,
+                state: &MigratableTaskState,
+            ) -> Result<(), TrapError> {
+                *self.loaded.lock().unwrap() = Some(state.cpu.clone());
+                Ok(())
+            }
+            fn save_image(
+                &self,
+                _: &mut ClosingSeat,
+                _: ProbeTask,
+            ) -> Result<(GuestCpuState, ()), TrapError> {
+                Ok((self.loaded.lock().unwrap().clone().unwrap(), ()))
+            }
+            fn commit_saved(&self, (): ()) -> Result<(), TrapError> {
+                Ok(())
+            }
+        }
+
+        struct ClosingService {
+            retired: Arc<Mutex<Option<mpsc::Sender<()>>>>,
+            preempt_once: bool,
+        }
+        impl IsaExitService<ClosingSeat, ClosingBinding> for ClosingService {
+            type Shared = (Arc<Mutex<Option<mpsc::Sender<()>>>>, bool);
+            type RunExit = ();
+            type Ingress = KernelContext;
+            fn create(shared: &Self::Shared) -> Self {
+                Self {
+                    retired: Arc::clone(&shared.0),
+                    preempt_once: shared.1,
+                }
+            }
+            fn publish_ingress(
+                &mut self,
+                _: &mut Lane<ClosingSeat, ClosingBinding>,
+                binding: &Arc<ClosingBinding>,
+                _: ProbeTask,
+                _: ExecutionGeneration,
+            ) -> Result<KernelContext, TrapError> {
+                binding
+                    .kernel_binding
+                    .capture(binding.thread.tid)
+                    .map_err(|e| TrapError::Hypervisor(e.to_string()))
+            }
+            fn resume_blocked(
+                &mut self,
+                _: &mut Lane<ClosingSeat, ClosingBinding>,
+                _: &Arc<ClosingBinding>,
+                _: ProbeTask,
+                _: &mut ExecutorSubmissionContext<'_>,
+            ) -> Result<ExecutorExit, TrapError> {
+                no_guest()
+            }
+            fn signal_pending_at_entry(
+                &self,
+                _: &Lane<ClosingSeat, ClosingBinding>,
+                _: &KernelContext,
+            ) -> bool {
+                false
+            }
+            fn retire_terminal_before_entry(
+                &mut self,
+                lane: &mut Lane<ClosingSeat, ClosingBinding>,
+                _binding: &Arc<ClosingBinding>,
+                _: ProbeTask,
+                ingress: &KernelContext,
+            ) -> Result<Option<ExecutorExit>, TrapError> {
+                if !ingress
+                    .thread()
+                    .control_slot()
+                    .terminal_requested(&ingress.lifecycle_page())
+                {
+                    return Ok(None);
+                }
+                ingress
+                    .kernel()
+                    .exit_thread(ingress, None)
+                    .map_err(|e| TrapError::Hypervisor(format!("{e:?}")))?;
+                if let Some(tx) = self.retired.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                lane.publish_exit(())?;
+                Ok(Some(ExecutorExit::Exited))
+            }
+            fn service_loaded_stop(
+                &mut self,
+                _: &mut Lane<ClosingSeat, ClosingBinding>,
+                _: &Arc<ClosingBinding>,
+                _: ProbeTask,
+                _: ExecutionGeneration,
+                _: KernelContext,
+                (): (),
+                _: usize,
+                _: &mut ExecutorSubmissionContext<'_>,
+            ) -> Result<LoadedStop, TrapError> {
+                if self.preempt_once {
+                    self.preempt_once = false;
+                    Ok(LoadedStop::Settled(ExecutorExit::Preempted))
+                } else {
+                    Ok(LoadedStop::Kick)
+                }
+            }
+            fn service_idle_stop(
+                &mut self,
+                _: &mut Lane<ClosingSeat, ClosingBinding>,
+                (): (),
+            ) -> Result<IdleStop, TrapError> {
+                Ok(IdleStop::Unsupported)
+            }
+            fn retarget_loaded_exec(
+                &mut self,
+                _: &mut ClosingSeat,
+                _: &Arc<ClosingBinding>,
+                _: &Arc<ClosingBinding>,
+            ) -> Result<(), TrapError> {
+                no_guest()
+            }
+            fn root_exit_terminal(
+                &self,
+                _: carrick_sched_core::process::TerminationStatus,
+                _: usize,
+            ) -> Result<(), TrapError> {
+                no_guest()
+            }
+        }
+
+        let seed = match mode {
+            SpinMode::RunnablePreempted => 41181,
+            SpinMode::RunningSpinner => 41182,
+        };
+        let (kernel, root) = bootstrap(seed);
+        let _sibling = sibling(&kernel, &root, seed + 1);
+        let mm = root.shared().mm().id();
+        let GuestCpuState::Aarch64V1(cpu) =
+            crate::vcpu_loop::executor::tests::test_guest_cpu_state(0x4000)
+        else {
+            unreachable!("the test image is AArch64");
+        };
+        let mut cpu = (*cpu).clone();
+        cpu.mm_generation = mm.raw();
+        cpu.asid_generation = mm.raw();
+        let state = MigratableTaskState {
+            cpu: GuestCpuState::from_aarch64_v1(cpu),
+            mm,
+            asid_generation: mm.raw(),
+        };
+        let entries = Arc::new(AtomicUsize::new(0));
+        let (in_guest_tx, in_guest_rx) = mpsc::channel();
+        let (retired_tx, retired_rx) = mpsc::channel();
+        let allow_resume = Arc::new((Mutex::new(false), Condvar::new()));
+        let pool = assemble_carrier_root_pool::<ClosingSeat, ClosingBinding>(
+            &root,
+            CarrierRootPoolConfig {
+                seats: Arc::new(ClosingSeats {
+                    mode,
+                    entries: Arc::clone(&entries),
+                    in_guest: Arc::new(Mutex::new(Some(in_guest_tx))),
+                    allow_resume: Arc::clone(&allow_resume),
+                }),
+                cpu_count: 1,
+                state: state.clone(),
+                max_loaded_exits: 16,
+                max_idle_exits: 16,
+                #[cfg(feature = "carrier-pool-test-control")]
+                loaded_pre_entry_hook: None,
+                #[cfg(feature = "carrier-pool-test-control")]
+                injected_death: None,
+            },
+            {
+                let root_key = root.thread().key();
+                let kernel_binding = root.task_binding();
+                move |state, _| {
+                    Ok(ClosingBinding {
+                        identity: TaskLoadIdentity {
+                            abi: LinuxGuestAbi::Aarch64,
+                            version: 1,
+                            mm: state.mm,
+                            asid_generation: state.asid_generation,
+                        },
+                        thread: root_key,
+                        kernel_binding,
+                        loaded: Mutex::new(None),
+                    })
+                }
+            },
+            move |_| {
+                Ok((
+                    Arc::new(Mutex::new(Some(retired_tx))),
+                    matches!(mode, SpinMode::RunnablePreempted),
+                ))
+            },
+        )
+        .expect("assemble pool");
+
+        let executors = ExecutorPool::start(
+            ExecutorPoolConfig {
+                bound_workers: 1,
+                spare_executors: 0,
+                vcpu_ceiling: 1,
+                reserve: 0,
+            },
+            Arc::clone(&pool.scheduler),
+            Arc::clone(&pool.factory),
+            Arc::clone(&pool.directory),
+            ExecutorBoundaryAudit,
+        )
+        .expect("start pool");
+
+        let start_gate = root
+            .thread()
+            .take_opened_start_gate(pool.generation)
+            .expect("start gate");
+        let proof = TaskActivationProof::validate(
+            &root,
+            &state,
+            pool.generation,
+            pool.binding.load_identity(),
+            start_gate,
+        )
+        .expect("activation proof");
+        pool.dormant
+            .activate(&pool.scheduler, Arc::clone(root.thread()), proof)
+            .expect("activate host leader");
+
+        in_guest_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Open host leader must enter guest (negative control)");
+        assert_eq!(entries.load(Ordering::Acquire), 1);
+
+        // Enter Closing on the process's lifecycle page: request host exit on
+        // the leader and publish `exit_wait`, then dispatch the shared terminal
+        // wake batch (`wake_native_terminal_members`).
+        root.thread().control_slot().request_host_exit();
+        root.lifecycle_page()
+            .publish_exit_wait(carrick_core_abi::EntryMmKey::from_raw(mm.raw()), 0x9000);
+        match mode {
+            SpinMode::RunnablePreempted => {
+                // Let entry 1 preempt back to Runnable; next entry must retire
+                // before touching run_loaded.
+                let (lock, cv) = &*allow_resume;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+                let woken =
+                    crate::vcpu_loop::threads::wake_native_terminal_members(&root, &pool.scheduler)
+                        .expect("wake closing leader");
+                assert_eq!(woken, 1, "Closing wake batch must target the host leader");
+            }
+            SpinMode::RunningSpinner => {
+                let woken =
+                    crate::vcpu_loop::threads::wake_native_terminal_members(&root, &pool.scheduler)
+                        .expect("kick running spinning host leader");
+                assert_eq!(woken, 1, "Closing wake must kick the running host leader");
+            }
+        }
+
+        retired_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("Closing host leader must retire promptly without a timer");
+        let completion = pool
+            .completed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("pool completion");
+        assert_eq!(completion, Ok(()));
+        executors.shutdown().expect("shutdown pool");
+        assert_eq!(
+            entries.load(Ordering::Acquire),
+            1,
+            "Closing leader must retire before any second guest entry"
+        );
+        assert!(
+            root.task_binding()
+                .capture(root.thread().key().tid)
+                .is_err(),
+            "Closing host leader retired from kernel graph"
+        );
+    }
+}

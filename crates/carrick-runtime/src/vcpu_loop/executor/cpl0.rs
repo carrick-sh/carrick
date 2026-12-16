@@ -58,7 +58,7 @@ use super::carrier::forward::{
     ForwardStats, GuestTerminal, HostAliasForward, HostContextCrossing, RetainedForwardSlot,
     RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject, block_bound_forward,
     lower_forwarded_outcome, refuse_host_file, resume_retained_forward, serve_seat_forward,
-    settle_dispatched,
+    settle_dispatched, settle_shared_futex_outcome,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,
@@ -670,6 +670,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                             ))
                         })?;
                     let outcome = sink.outcome(outcome)?;
+                    let outcome = settle_shared_futex_outcome(&dispatcher, outcome);
                     return settle_dispatched(
                         outcome,
                         host_context,
@@ -770,6 +771,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo> Cpl0ExitService<M, Mem> {
                 .dispatch_deferring_stdio(&kernel, request, venue, &self.reporter)
                 .map_err(|error| TrapError::Hypervisor(format!("dispatch x86 syscall: {error}")))?;
             let outcome = sink.outcome(outcome)?;
+            let outcome = settle_shared_futex_outcome(&dispatcher, outcome);
             settle_dispatched(
                 outcome,
                 host_context,
@@ -1248,6 +1250,7 @@ impl<M: CarrierCpuIo, Mem: CarrierMemoryIo>
                 HostReadinessStep::Wait(fds) => Ok(Self::host_readiness_wait(readiness, fds)
                     .unwrap_or(DispatchOutcome::Returned { value: 0 })),
             },
+            |_, frame, _, other, _| Ok(Err((frame, other))),
         )
     }
 

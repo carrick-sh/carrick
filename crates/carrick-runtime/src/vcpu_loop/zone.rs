@@ -546,6 +546,65 @@ pub(super) fn enroll_owner_memory_zone_record<E: ThreadedEngine>(
     }
 }
 
+/// Authenticate an IPC-lock wait against the carrier's zone, allocate a zone
+/// record carrying `OperationToken::metadata_request(serial)`, and defer
+/// `pending` onto that lock's release queue. Shared by HVF (`ipc_lock_park`)
+/// and Soft A64 (`SoftA64ExitService`).
+pub(super) fn enroll_ipc_lock_zone_record<E: ThreadedEngine>(
+    context: &carrick_kernel::kernel::KernelContext,
+    zone_mm: Option<u64>,
+    submission_generation: u64,
+    engine: &mut E,
+    snapshot_exit: ZoneExit,
+    pending: &carrick_kernel::kernel::continuation::ipc_lock::RetainedIpcLockOperation,
+) -> Result<(carrick_hal::threaded::GuestCpuState, RecordRef, u32), RuntimeError> {
+    use carrick_sched_core::object_wait::OperationToken;
+
+    let Some((zone, mm)) = zone_for(zone_mm) else {
+        return Err(RuntimeError::Configuration(
+            "IPC lock wait has no exact carrier zone".to_owned(),
+        ));
+    };
+    if !std::ptr::eq(zone, pending.zone()) {
+        return Err(RuntimeError::Configuration(
+            "IPC lock wait names another carrier's zone".to_owned(),
+        ));
+    }
+    let state = engine.snapshot_guest_state_for_publication()?;
+    let ctx = zone_ctx_from_state(&state, snapshot_exit)?;
+    let identity = ThreadIdentity {
+        tid: carrick_el1_abi::El1TaskId::from_linux_tid(context.thread().key().tid.raw()).raw(),
+        serial: context.thread().key().serial.raw(),
+        mm,
+        file_table: context.resources().files().id().raw(),
+        generation: submission_generation,
+        affinity_source: context.thread().control_slot().affinity_source(),
+        affinity: context.thread().affinity().words()[0],
+        lifecycle_page: 0,
+        control_slot: 0,
+    };
+    let token = OperationToken::metadata_request(context.thread().key().serial.raw())
+        .ok_or_else(|| RuntimeError::Configuration("IPC lock wait serial is zero".to_owned()))?;
+    let record = zone.alloc_record(identity).map_err(|error| {
+        RuntimeError::Configuration(format!("IPC lock wait record unavailable: {error:?}"))
+    })?;
+    // SAFETY: this freshly allocated record has not been published.
+    unsafe { *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)? };
+    let seq = zone.next_seq(record);
+    if let Err((error, _token)) = pending.defer(record, token) {
+        // Nothing was transferred; a release race is not an error here
+        // (it hands the enrolled record back), so this is an invariant.
+        zone.free_record(record);
+        return Err(RuntimeError::Configuration(format!(
+            "IPC lock wait enrollment refused: {error:?}"
+        )));
+    }
+    zone.counters
+        .host_parks
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok((state, zone.record_ref(record), seq))
+}
+
 /// Authenticate and free a handed-back owner-memory zone wait receipt record.
 /// Shared by HVF (`consume_owner_zone_for`) and Soft A64 (`resume_blocked`).
 pub(super) fn consume_owner_zone_record(
@@ -1322,20 +1381,6 @@ where
         frame: carrick_hal::RawSyscall,
         pending: Box<carrick_kernel::kernel::continuation::ipc_lock::RetainedIpcLockOperation>,
     ) -> Result<executor::ExecutorExit, ProductionHvpatchPollError> {
-        use carrick_sched_core::object_wait::OperationToken;
-        let Some((zone, mm)) = zone_for(self.state.zone_mm) else {
-            return Err(RuntimeError::Configuration(
-                "IPC lock wait has no exact carrier zone".to_owned(),
-            )
-            .into());
-        };
-        if !std::ptr::eq(zone, pending.zone()) {
-            return Err(RuntimeError::Configuration(
-                "IPC lock wait names another carrier's zone".to_owned(),
-            )
-            .into());
-        }
-        let state = engine.snapshot_guest_state_for_publication()?;
         let (exit, request) = match self.state.ipc_user_return {
             Some(request) => (ZoneExit::El0, request),
             None => (
@@ -1347,54 +1392,28 @@ where
                     .request,
             ),
         };
-        let ctx = zone_ctx_from_state(&state, exit)?;
         let context = self.state.service_kernel_context.as_ref().ok_or_else(|| {
             RuntimeError::Configuration("IPC lock wait lost its Kernel context".to_owned())
         })?;
-        let identity = ThreadIdentity {
-            tid: carrick_el1_abi::El1TaskId::from_linux_tid(self.state.linux_tid.raw()).raw(),
-            serial: context.thread().key().serial.raw(),
-            mm,
-            file_table: context.resources().files().id().raw(),
-            generation: control
-                .current_submission_key()
-                .map(|(_, generation)| generation.raw())
-                .unwrap_or(0),
-            affinity_source: context.thread().control_slot().affinity_source(),
-            affinity: context.thread().affinity().words()[0],
-            lifecycle_page: 0,
-            control_slot: 0,
-        };
-        // The owner-wait receipt `consume_owner_zone` authenticates.
-        let token = OperationToken::metadata_request(context.thread().key().serial.raw())
-            .ok_or_else(|| {
-                RuntimeError::Configuration("IPC lock wait serial is zero".to_owned())
-            })?;
-        let record = zone.alloc_record(identity).map_err(|error| {
-            RuntimeError::Configuration(format!("IPC lock wait record unavailable: {error:?}"))
-        })?;
-        // SAFETY: this freshly allocated record has not been published.
-        unsafe { *zone.record(record).ctx_mut() = parked_context(&ctx, &state, identity)? };
-        let seq = zone.next_seq(record);
-        if let Err((error, _token)) = pending.defer(record, token) {
-            // Nothing was transferred; a release race is not an error here
-            // (it hands the enrolled record back), so this is an invariant.
-            zone.free_record(record);
-            return Err(RuntimeError::Configuration(format!(
-                "IPC lock wait enrollment refused: {error:?}"
-            ))
-            .into());
-        }
-        zone.counters
-            .host_parks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let generation = control
+            .current_submission_key()
+            .map(|(_, generation)| generation.raw())
+            .unwrap_or(0);
+        let (state, record, seq) = enroll_ipc_lock_zone_record(
+            context,
+            self.state.zone_mm,
+            generation,
+            engine,
+            exit,
+            &pending,
+        )?;
         let origin = self.state.owner_wait_origin()?;
         let resume = OwnedSyscallResume::IpcLock(pending);
         let exit = self.settle_into_zone(
             control,
             continuation::quantum::ZoneSave {
                 base: state,
-                record: zone.record_ref(record),
+                record,
                 origin: match origin {
                     carrick_hal::threaded::NativeOwnerWaitOrigin::HostEl0 => {
                         executor::residency::ZoneResumeOrigin::HostEl0
