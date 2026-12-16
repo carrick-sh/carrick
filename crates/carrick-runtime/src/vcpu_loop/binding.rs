@@ -14825,4 +14825,813 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn serial_host_route_outcome_services_suspended_copyin_ipc_lock_and_owner_read_prefix() {
+        use carrick_abi::{KernelAbi, LINUX_EFAULT, LinuxIovec, syscall::nr};
+        use carrick_el1_abi::ipc::fd::{AccessMode, Description, Fd, StatusFlags};
+        use carrick_el1_abi::ipc::{
+            End, IpcBacking, IpcHandback, IpcMmKey, IpcOpKind, IpcOperation, IpcUserVa,
+            WriteProgress,
+        };
+        use carrick_el1_abi::{
+            Aarch64ParkedContext, EL1_MM_PORTAL_OFFSET, El1MmHandle, MmPortalSlots,
+            PortalGrantWindow, PortalOwnerWait, PortalWaitCause, ReservationMm,
+        };
+        use carrick_guest_mem::{
+            CurrentMmMemory, GuestMemory, GuestVa, GuestWriteRange, MemoryError,
+            MemoryPrepareError, MemoryReadSuspension, MemoryReadWait, MemorySupplyRequest,
+            OwnedReadContinuation, PreparedGuestWrite, UserMemoryVenue,
+        };
+        use carrick_kernel::dispatch::OwnerReadProgress;
+        use carrick_kernel::kernel::continuation::ipc as host_ipc;
+        use carrick_kernel::kernel::continuation::{
+            ContinuationCompletion, GuestOutputRange, fold_continuation_completion,
+        };
+        use carrick_sched_core::spaces::notification::SpaceWaitCause;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct NoWait;
+
+        impl carrick_sched_core::LockWait<Aarch64ParkedContext> for NoWait {
+            fn wait(&self, _attempt: u32) -> bool {
+                false
+            }
+        }
+
+        fn contended_pipe2_in_zone(
+            zone: &'static carrick_el1_abi::ZoneTables,
+            dispatcher: &SyscallDispatcher,
+            context: &carrick_kernel::kernel::KernelContext,
+            tid: ThreadId,
+        ) -> Box<carrick_kernel::kernel::continuation::ipc_lock::RetainedIpcLockOperation> {
+            use carrick_el1_abi::ipc::pipe::WaitFor;
+            use carrick_el1_abi::ipc::object_wait_key;
+            use carrick_kernel::el1_zone::HostLockWait;
+            use std::sync::mpsc;
+            use std::time::Duration;
+
+            let owner = context.kernel().ipc().unwrap();
+            let old = owner.create_pipe(65536).unwrap();
+            for end in [End::Reader, End::Writer] {
+                owner
+                    .release(IpcBacking::Pipe { object: old, end }.encode())
+                    .unwrap();
+            }
+            std::thread::scope(|scope| {
+                let (held_tx, held_rx) = mpsc::channel();
+                let (rel_tx, rel_rx) = mpsc::channel::<()>();
+                let (done_tx, done_rx) = mpsc::channel();
+                scope.spawn(move || {
+                    let guard = zone
+                        .object_wait(
+                            object_wait_key(old, WaitFor::Writable).unwrap(),
+                            &HostLockWait,
+                            &|owned| {
+                                let z = owned.zone();
+                                carrick_sched_core::LockWait::complete_object_wake(
+                                    &HostLockWait,
+                                    z,
+                                    owned,
+                                );
+                            },
+                        )
+                        .unwrap();
+                    held_tx.send(()).unwrap();
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(10));
+                    drop(guard);
+                    let _ = done_tx.send(());
+                });
+                held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let registry = ThreadRegistry::new(tid);
+                let futex = FutexTable::new();
+                let mut memory =
+                    carrick_kernel::dispatch::LinearMemory::new(0x71_0000, vec![0; 0x2000]);
+                let outcome = dispatcher
+                    .dispatch_threaded(
+                        context,
+                        SyscallRequest::new(
+                            nr::PIPE2.raw(),
+                            carrick_kernel::compat::SyscallArgs::from([0x71_1020, 0, 0, 0, 0, 0]),
+                        ),
+                        &mut memory,
+                        &carrick_kernel::compat::CompatReporter::default(),
+                        ThreadCtx::new(tid, &registry, &futex),
+                    )
+                    .unwrap();
+                let _ = rel_tx.send(());
+                done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let DispatchOutcome::IpcLockContended(op) = outcome else {
+                    panic!("held lane lock must retain pipe2 create, got {outcome:?}");
+                };
+                op
+            })
+        }
+
+        struct RefusingMemory {
+            wait: PortalOwnerWait,
+            inner: carrick_kernel::dispatch::LinearMemory,
+            suspend_reads: bool,
+            suspend_prepares: bool,
+        }
+
+        impl GuestMemory for RefusingMemory {
+            fn read_bytes_raw(&self, address: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+                if self.suspend_reads {
+                    return Err(MemoryError::ReadSuspended(Box::new(MemoryReadSuspension {
+                        wait: MemoryReadWait::Owner(self.wait),
+                        continuation: OwnedReadContinuation::new(vec![0u8; len]),
+                    })));
+                }
+                self.inner.read_bytes_raw(address, len)
+            }
+
+            fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+                self.inner.write_bytes_raw(address, bytes)
+            }
+
+            fn resume_read(
+                &self,
+                continuation: OwnedReadContinuation,
+            ) -> Result<Vec<u8>, MemoryError> {
+                Ok(continuation.take::<Vec<u8>>().unwrap())
+            }
+
+            fn user_memory_venue(&self) -> UserMemoryVenue {
+                UserMemoryVenue::Owner
+            }
+
+            fn prepare_write(
+                &mut self,
+                _ranges: &[GuestWriteRange],
+            ) -> Result<Box<dyn PreparedGuestWrite + '_>, MemoryPrepareError> {
+                if self.suspend_prepares {
+                    return Err(MemoryPrepareError::OwnerWait(self.wait));
+                }
+                Err(MemoryPrepareError::Fault(MemoryError::OutOfBounds {
+                    address: 0,
+                    length: 0,
+                }))
+            }
+        }
+        impl CurrentMmMemory for RefusingMemory {}
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            OutputSuspended,
+            WriteCopyInSuspended,
+            PipeReadSuspended,
+            SleepCopyInSuspended,
+            IpcLockContended,
+            IpcLockDisplacesRetained,
+            PrefixRewritesErrno,
+            ZeroPrefixPreservesErrno,
+            ReturnPrefixOverflow,
+            PreadSupplyReadyAdvancesOffset,
+        }
+
+        let cases = [
+            (Case::OutputSuspended, 72_911),
+            (Case::WriteCopyInSuspended, 72_912),
+            (Case::PipeReadSuspended, 72_913),
+            (Case::SleepCopyInSuspended, 72_914),
+            (Case::IpcLockContended, 72_915),
+            (Case::IpcLockDisplacesRetained, 72_916),
+            (Case::PrefixRewritesErrno, 72_917),
+            (Case::ZeroPrefixPreservesErrno, 72_918),
+            (Case::ReturnPrefixOverflow, 72_919),
+            (Case::PreadSupplyReadyAdvancesOffset, 72_920),
+        ];
+
+        for (case, seed) in cases {
+            let tmp_dir = if matches!(case, Case::PreadSupplyReadyAdvancesOffset) {
+                let dir = tempfile::tempdir().unwrap();
+                // 17 bytes prefix ("0123456789abcdef_") + 4 bytes at offset 17 ("HIJK")
+                std::fs::write(dir.path().join("data"), b"0123456789abcdef_HIJKzzzz").unwrap();
+                Some(dir)
+            } else {
+                None
+            };
+            let mut dispatcher = SyscallDispatcher::new();
+            if let Some(dir) = &tmp_dir {
+                dispatcher.set_fs_backend(Box::new(
+                    carrick_vfs::fs_backend::HostFsBackend::from_path(dir.path()).unwrap(),
+                ));
+            }
+            let (runtime, scheduler, kernel, root, process, generation) =
+                test_carrier_graph_with_dispatcher!(seed, dispatcher);
+            let registration = scheduler
+                .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                .unwrap();
+            let region = carrick_test_support::TestEl1Region::zeroed();
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+            // SAFETY: `region` is a complete zeroed TestEl1Region published for this scope.
+            let slots = unsafe {
+                &*((region.as_ptr() as usize + EL1_MM_PORTAL_OFFSET as usize)
+                    as *const MmPortalSlots)
+            };
+            let carrier = NonZeroU64::MIN;
+            assert!(slots.bind_carrier(carrier));
+            let mm_raw = root.shared().mm().id().raw();
+            let space_index = zone.spaces.publish_closed(mm_raw, 0x1000, 0x2000).unwrap();
+            zone.spaces.open(space_index);
+            let incarnation = NonZeroU64::MIN;
+            let entry = zone.space_entry(NonZeroU64::new(mm_raw).unwrap()).unwrap();
+            entry
+                .admit_notifications(incarnation, &NoWait, &|_| {})
+                .unwrap();
+            assert!(zone.spaces.bind_selection(mm_raw));
+            let revision = entry
+                .notifications(incarnation)
+                .unwrap()
+                .observe(SpaceWaitCause::Selection)
+                .revision();
+            let mm = ReservationMm::new(mm_raw).unwrap();
+            // SAFETY: `carrier`, `mm`, `incarnation`, and `revision` were just admitted above.
+            let wait = unsafe {
+                PortalOwnerWait::from_owner(
+                    El1MmHandle::from_admitted_owner(carrier, mm, incarnation),
+                    PortalWaitCause::Selection,
+                    revision,
+                )
+            };
+
+            crate::host_globals_tests::with_test_zone(zone, || {
+                let tid = root.thread().registry_id();
+                let registry = Arc::new(ThreadRegistry::new(tid));
+                let futex = Arc::new(FutexTable::new());
+                let kicker: Arc<dyn VcpuRegistry> =
+                    Arc::new(carrick_hal::GenericVcpuRegistry::new());
+                let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&futex),
+                    Arc::new(NoopPlatformFutex),
+                    Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                    kernel.process_fork_barrier.clone(),
+                    kernel.crash_capture.clone(),
+                    Some(root.thread().clone()),
+                    Some(process.pid()),
+                    root.thread().key().tid,
+                    kernel.fatal_signal.current_generation(),
+                    tid,
+                    VcpuThreadRegistry::default(),
+                    kicker.clone(),
+                    carrick_hal::InGuestFlag::for_guest_thread(),
+                    1_000,
+                );
+                state.guest_execution = Some(
+                    kernel
+                        .dispatcher
+                        .enter_mm_executor_for_thread(
+                            Some(root.thread().clone()),
+                            kicker,
+                            tid,
+                            test_execution_slot(),
+                        )
+                        .unwrap(),
+                );
+                state.zone_mm = Some(mm.raw());
+                state.service_kernel_context = Some(root.retain_exact());
+
+                let mut engine = CrashCaptureTestEngine {
+                    exec_support: true,
+                    ..Default::default()
+                };
+                let reporter = carrick_kernel::compat::CompatReporter::default();
+
+                let (frame, initial_progress, outcome) = match case {
+                    Case::OutputSuspended => {
+                        let mut mem = RefusingMemory {
+                            wait,
+                            inner: carrick_kernel::dispatch::LinearMemory::new(
+                                0x2000,
+                                vec![0; 0x2000],
+                            ),
+                            suspend_reads: false,
+                            suspend_prepares: true,
+                        };
+                        let completion = ContinuationCompletion::ReturnWithGuestWrites(
+                            0,
+                            vec![
+                                GuestOutputRange::new(
+                                    GuestVa::new(0x2100),
+                                    16,
+                                    root.shared().mm().id(),
+                                    mm_raw,
+                                )
+                                .unwrap(),
+                            ],
+                        );
+                        let outcome = fold_continuation_completion(
+                            completion,
+                            &kernel.dispatcher,
+                            &root,
+                            &mut mem,
+                            (root.shared().mm().id(), mm_raw),
+                        )
+                        .unwrap()
+                        .unwrap();
+                        assert!(matches!(outcome, DispatchOutcome::OutputSuspended(_)));
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::READ,
+                            args: [0, 0x2100, 16, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::READ.raw()),
+                        };
+                        (frame, 0_u64, outcome)
+                    }
+                    Case::WriteCopyInSuspended => {
+                        let mut mem = RefusingMemory {
+                            wait,
+                            inner: carrick_kernel::dispatch::LinearMemory::new(
+                                0x2000,
+                                vec![0; 0x2000],
+                            ),
+                            suspend_reads: true,
+                            suspend_prepares: false,
+                        };
+                        let outcome = kernel
+                            .dispatcher
+                            .dispatch_threaded(
+                                &root,
+                                SyscallRequest::new(
+                                    nr::WRITE.raw(),
+                                    crate::compat::SyscallArgs([1, 0x2100, 4, 0, 0, 0]),
+                                ),
+                                &mut mem,
+                                &reporter,
+                                ThreadCtx::new(tid, &registry, &futex),
+                            )
+                            .unwrap();
+                        assert!(matches!(outcome, DispatchOutcome::WriteCopyInSuspended(_)));
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::WRITE,
+                            args: [1, 0x2100, 4, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::WRITE.raw()),
+                        };
+                        (frame, 0_u64, outcome)
+                    }
+                    Case::PipeReadSuspended => {
+                        let mut pipe_mem =
+                            carrick_kernel::dispatch::LinearMemory::new(0x2000, vec![0; 0x2000]);
+                        assert_eq!(
+                            kernel
+                                .dispatcher
+                                .dispatch_threaded(
+                                    &root,
+                                    SyscallRequest::new(
+                                        nr::PIPE2.raw(),
+                                        crate::compat::SyscallArgs([0x2020, 0, 0, 0, 0, 0]),
+                                    ),
+                                    &mut pipe_mem,
+                                    &reporter,
+                                    ThreadCtx::new(tid, &registry, &futex),
+                                )
+                                .unwrap(),
+                            DispatchOutcome::Returned { value: 0 }
+                        );
+                        let rfd = i32::from_le_bytes(
+                            pipe_mem.read_bytes(0x2020, 4).unwrap().try_into().unwrap(),
+                        ) as u64;
+                        let wfd = i32::from_le_bytes(
+                            pipe_mem.read_bytes(0x2024, 4).unwrap().try_into().unwrap(),
+                        ) as u64;
+                        pipe_mem.write_bytes(0x2080, b"pipe").unwrap();
+                        assert_eq!(
+                            kernel
+                                .dispatcher
+                                .dispatch_threaded(
+                                    &root,
+                                    SyscallRequest::new(
+                                        nr::WRITE.raw(),
+                                        crate::compat::SyscallArgs([wfd, 0x2080, 4, 0, 0, 0]),
+                                    ),
+                                    &mut pipe_mem,
+                                    &reporter,
+                                    ThreadCtx::new(tid, &registry, &futex),
+                                )
+                                .unwrap(),
+                            DispatchOutcome::Returned { value: 4 }
+                        );
+                        let iov = LinuxIovec {
+                            iov_base: 0x2200,
+                            iov_len: 4,
+                        };
+                        pipe_mem.write_bytes(0x2040, &iov.abi_bytes()).unwrap();
+                        let mut mem = RefusingMemory {
+                            wait,
+                            inner: pipe_mem,
+                            suspend_reads: false,
+                            suspend_prepares: true,
+                        };
+                        let outcome = kernel
+                            .dispatcher
+                            .dispatch_threaded(
+                                &root,
+                                SyscallRequest::new(
+                                    nr::READV.raw(),
+                                    crate::compat::SyscallArgs([rfd, 0x2040, 1, 0, 0, 0]),
+                                ),
+                                &mut mem,
+                                &reporter,
+                                ThreadCtx::new(tid, &registry, &futex),
+                            )
+                            .unwrap();
+                        assert!(matches!(outcome, DispatchOutcome::PipeReadSuspended(_)));
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::READV,
+                            args: [rfd, 0x2040, 1, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::READV.raw()),
+                        };
+                        (frame, 0_u64, outcome)
+                    }
+                    Case::SleepCopyInSuspended => {
+                        let mut mem = RefusingMemory {
+                            wait,
+                            inner: carrick_kernel::dispatch::LinearMemory::new(
+                                0x2000,
+                                vec![0; 0x2000],
+                            ),
+                            suspend_reads: true,
+                            suspend_prepares: false,
+                        };
+                        let outcome = kernel
+                            .dispatcher
+                            .dispatch_threaded(
+                                &root,
+                                SyscallRequest::new(
+                                    nr::NANOSLEEP.raw(),
+                                    crate::compat::SyscallArgs([0x2100, 0, 0, 0, 0, 0]),
+                                ),
+                                &mut mem,
+                                &reporter,
+                                ThreadCtx::new(tid, &registry, &futex),
+                            )
+                            .unwrap();
+                        assert!(matches!(outcome, DispatchOutcome::SleepCopyInSuspended(_)));
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::NANOSLEEP,
+                            args: [0x2100, 0, 0, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::NANOSLEEP.raw()),
+                        };
+                        (frame, 0_u64, outcome)
+                    }
+                    Case::IpcLockContended => {
+                        let op = contended_pipe2_in_zone(zone, &kernel.dispatcher, &root, tid);
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::PIPE2,
+                            args: [0x2800, 0, 0, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::PIPE2.raw()),
+                        };
+                        (frame, 0_u64, DispatchOutcome::IpcLockContended(op))
+                    }
+                    Case::IpcLockDisplacesRetained => {
+                        let ipc_owner = root.kernel().ipc().unwrap();
+                        let object = ipc_owner.create_pipe(65536).unwrap();
+                        let ipc_region = ipc_owner.region();
+                        let pin = ipc_region
+                            .fd(host_ipc::HostIpcWait)
+                            .create_pinned(Description::new(
+                                IpcBacking::Pipe {
+                                    object,
+                                    end: End::Reader,
+                                }
+                                .encode(),
+                                AccessMode::ReadOnly,
+                                StatusFlags::default(),
+                            ))
+                            .unwrap();
+                        let table = ipc_owner.create_table(64, 16).unwrap();
+                        ipc_region
+                            .fd(host_ipc::HostIpcWait)
+                            .install_pin(table, Fd(3), &pin, false)
+                            .unwrap();
+                        let token = ipc_region
+                            .begin_operation(IpcOperation {
+                                kind: IpcOpKind::PipeRead,
+                                pin: pin.into_raw(),
+                                object: object.to_raw(),
+                                mm: IpcMmKey(mm_raw),
+                                buf: IpcUserVa(0x2100),
+                                progress: WriteProgress::new(4),
+                                orig_x0: 3,
+                                nr: nr::READ.raw() as u32,
+                                handback: IpcHandback::Continue,
+                                ..IpcOperation::EMPTY
+                            })
+                            .unwrap();
+                        let retained =
+                            host_ipc::RetainedIpcOperation::new(root.kernel(), token).unwrap();
+                        state.pending_ipc_owner = Some(retained);
+                        let op = contended_pipe2_in_zone(zone, &kernel.dispatcher, &root, tid);
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::PIPE2,
+                            args: [0x2800, 0, 0, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::PIPE2.raw()),
+                        };
+                        (frame, 0_u64, DispatchOutcome::IpcLockContended(op))
+                    }
+                    Case::PrefixRewritesErrno => {
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::READ,
+                            args: [3, 0x2000, 32, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::READ.raw()),
+                        };
+                        (frame, 17_u64, DispatchOutcome::errno(LINUX_EFAULT))
+                    }
+                    Case::ZeroPrefixPreservesErrno => {
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::READ,
+                            args: [3, 0x2000, 32, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::READ.raw()),
+                        };
+                        (frame, 0_u64, DispatchOutcome::errno(LINUX_EFAULT))
+                    }
+                    Case::ReturnPrefixOverflow => {
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::READ,
+                            args: [3, 0x2000, 32, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::READ.raw()),
+                        };
+                        (
+                            frame,
+                            i64::MAX as u64,
+                            DispatchOutcome::Returned { value: 1 },
+                        )
+                    }
+                    Case::PreadSupplyReadyAdvancesOffset => {
+                        let mut open_mem =
+                            carrick_kernel::dispatch::LinearMemory::new(0x2800, vec![0; 0x100]);
+                        open_mem.write_bytes(0x2800, b"/data\0").unwrap();
+                        let DispatchOutcome::Returned { value: fd } = kernel
+                            .dispatcher
+                            .dispatch_threaded(
+                                &root,
+                                SyscallRequest::new(
+                                    nr::OPENAT.raw(),
+                                    crate::compat::SyscallArgs([
+                                        carrick_abi::LINUX_AT_FDCWD,
+                                        0x2800,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                    ]),
+                                ),
+                                &mut open_mem,
+                                &reporter,
+                                ThreadCtx::new(tid, &registry, &futex),
+                            )
+                            .unwrap()
+                        else {
+                            panic!("OPENAT must succeed");
+                        };
+                        engine
+                            .supply_memory_outcomes
+                            .lock()
+                            .unwrap()
+                            .push_back(Ok(true));
+                        let grant = MemorySupplyRequest::Grant(
+                            PortalGrantWindow::decode([
+                                1, 2, 3, 1, 1, 0x1000, 0x2000, 3, 0x1000, 0, 0, 0, 0,
+                            ])
+                            .expect("valid grant window"),
+                        );
+                        let frame = carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::PREAD64,
+                            args: [fd as u64, 0x2000, 21, 0, 0, 0],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::PREAD64.raw()),
+                        };
+                        (
+                            frame,
+                            10_u64,
+                            DispatchOutcome::OwnerMemorySupply {
+                                request: grant,
+                                committed: 7,
+                            },
+                        )
+                    }
+                };
+
+                let request = SyscallRequest::from_raw(frame);
+                state.syscall_completion =
+                    SyscallCompletionOwnership::Guest(SyscallCompletionToken::new(
+                        PreparedSyscall {
+                            request,
+                            original_args: request.args,
+                        },
+                        root.retain_exact(),
+                        None,
+                    ));
+                state.owner_read_progress = OwnerReadProgress::new()
+                    .checked_add(initial_progress)
+                    .expect("initial progress");
+
+                let task = executor::tests::task_state(&root, seed as u64);
+                let binding = executor::tests::hvpatch_test_binding(&root, &task, seed as u64);
+                let mut snapshot = task.cpu;
+                let carrick_hal::threaded::GuestCpuState::Aarch64V1(cpu) = &mut snapshot else {
+                    unreachable!()
+                };
+                let cpu = Arc::make_mut(cpu);
+                cpu.asid_generation = process.asid_generation();
+                cpu.syscall_continuation =
+                    Some(carrick_hal::threaded::Aarch64SyscallContinuationV1 {
+                        sequence: 1,
+                        state: 1,
+                        trap_kind: 1,
+                        response_action: 0,
+                        flags: 0,
+                        native_nr: frame.number.raw(),
+                        args: frame.args,
+                        x8: frame.number.raw(),
+                        resume_pc: 0x4004,
+                        spsr: 0,
+                        fp: 0x7000,
+                        lr: 0x4100,
+                        sp: 0x430000,
+                        esr: 0x15 << 26,
+                        return_value: 0,
+                        resume_x16: 0,
+                        resume_x17: 0,
+                    });
+                engine.snapshot_cpu = Some(snapshot);
+
+                let mut job =
+                    suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+                let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+                assert_eq!(running.generation(), generation);
+                let need_resched = AtomicBool::new(false);
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: None,
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
+
+                let routed = job.route_outcome(&mut engine, &mut control, frame, outcome);
+                match case {
+                    Case::OutputSuspended => {
+                        let exit = routed.expect("OutputSuspended must park");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone {
+                                resume: OwnedSyscallResume::Output(_),
+                                ..
+                            }
+                        ));
+                    }
+                    Case::WriteCopyInSuspended => {
+                        let exit = routed.expect("WriteCopyInSuspended must park");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone {
+                                resume: OwnedSyscallResume::Io(OwnedIoResume::PreparedWrite(_)),
+                                ..
+                            }
+                        ));
+                    }
+                    Case::PipeReadSuspended => {
+                        let exit = routed.expect("PipeReadSuspended must park");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone {
+                                resume: OwnedSyscallResume::Io(OwnedIoResume::PipeRead(_)),
+                                ..
+                            }
+                        ));
+                    }
+                    Case::SleepCopyInSuspended => {
+                        let exit = routed.expect("SleepCopyInSuspended must park");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone {
+                                resume: OwnedSyscallResume::Sleep(_),
+                                ..
+                            }
+                        ));
+                    }
+                    Case::IpcLockContended => {
+                        let exit = routed.expect("IpcLockContended must park");
+                        assert!(matches!(
+                            exit,
+                            executor::ExecutorExit::BlockedContinuation { .. }
+                        ));
+                        assert!(matches!(
+                            job.phase,
+                            HvpatchProductionPhase::ResumeOwnerZone {
+                                resume: OwnedSyscallResume::IpcLock(_),
+                                ..
+                            }
+                        ));
+                    }
+                    Case::IpcLockDisplacesRetained => {
+                        let err = routed.expect_err("IPC lock displacement must fail closed");
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(ref msg))
+                                    if msg == "IPC lock wait would displace another retained operation"
+                            ),
+                            "unexpected displacement error: {err:?}"
+                        );
+                        assert!(matches!(job.phase, HvpatchProductionPhase::Resident));
+                        assert!(engine.completed_syscalls.is_empty());
+                    }
+                    Case::PrefixRewritesErrno => {
+                        let exit = routed.expect("prefix Errno rewrite must succeed");
+                        assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                        assert_eq!(engine.completed_syscalls, vec![17]);
+                        assert_eq!(job.state.owner_read_progress.committed(), 0);
+                    }
+                    Case::ZeroPrefixPreservesErrno => {
+                        let exit = routed.expect("zero-prefix Errno must succeed as errno");
+                        assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                        assert_eq!(
+                            engine.completed_syscalls,
+                            vec![LINUX_EFAULT.guest_retval()]
+                        );
+                        assert_eq!(job.state.owner_read_progress.committed(), 0);
+                    }
+                    Case::ReturnPrefixOverflow => {
+                        let err = routed.expect_err("return prefix overflow must fail closed");
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(RuntimeError::Configuration(ref msg))
+                                    if msg == "owner read return overflow"
+                            ),
+                            "unexpected return overflow error: {err:?}"
+                        );
+                        assert_eq!(
+                            job.state.owner_read_progress.committed(),
+                            i64::MAX as u64,
+                            "refused return overflow must leave owner_read_progress byte-identical"
+                        );
+                        assert!(engine.completed_syscalls.is_empty());
+                    }
+                    Case::PreadSupplyReadyAdvancesOffset => {
+                        let exit = routed.expect("PREAD64 supply-ready must complete");
+                        assert!(matches!(exit, executor::ExecutorExit::Syscall));
+                        assert_eq!(engine.supply_memory_calls.load(Ordering::Acquire), 1);
+                        assert_eq!(engine.completed_syscalls, vec![21]);
+                        assert_eq!(
+                            engine.guest_memory.get(&0x2011).map(Vec::as_slice),
+                            Some(b"HIJK".as_slice())
+                        );
+                        assert_eq!(job.state.owner_read_progress.committed(), 0);
+                    }
+                }
+                if let Ok(lease) = control.submission.take_execution_lease() {
+                    let _ = running.restore_lease(lease);
+                }
+                drop(runtime);
+            });
+            drop(tmp_dir);
+        }
+    }
 }

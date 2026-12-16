@@ -877,3 +877,343 @@ fn readv_pipe_gate(later: bool, drained: bool) {
     assert_eq!(output, b"abcdefgh");
     assert_eq!(pipe.buffered_bytes(), 0);
 }
+
+fn exercise_production_dispatch_contention_and_owner_read_progress(
+    abi: carrick_abi::LinuxGuestAbi,
+) {
+    use super::copyout::{
+        DispatchContention, OwnerMemoryAction, OwnerReadProgress, SuspendedOwnerOperation,
+    };
+    use crate::kernel::continuation::{
+        ContinuationCompletion, GuestOutputRange, fold_continuation_completion,
+    };
+    use carrick_guest_mem::{
+        GuestWriteRange, MemoryError, MemoryPrepareError, MemoryReadSuspension, MemoryReadWait,
+        OwnedMemoryWait, OwnedReadContinuation, PhysicalMemoryWait, PreparedGuestWrite,
+        UserMemoryVenue,
+    };
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct StaticPhysicalWait;
+
+    impl PhysicalMemoryWait for StaticPhysicalWait {
+        fn is_ready(&self) -> bool {
+            false
+        }
+
+        fn enroll(
+            &self,
+            _wake: Arc<dyn Fn() + Send + Sync>,
+        ) -> (Box<dyn std::fmt::Debug + Send + Sync>, bool) {
+            (Box::new(()), false)
+        }
+    }
+
+    struct SuspendingMemory {
+        wait: MemoryReadWait,
+        physical_prepare: Option<OwnedMemoryWait>,
+        inner: crate::dispatch::LinearMemory,
+        suspend_reads: bool,
+        suspend_prepares: bool,
+    }
+
+    impl GuestMemory for SuspendingMemory {
+        fn read_bytes_raw(&self, address: u64, len: usize) -> Result<Vec<u8>, MemoryError> {
+            if self.suspend_reads {
+                return Err(MemoryError::ReadSuspended(Box::new(MemoryReadSuspension {
+                    wait: self.wait.clone(),
+                    continuation: OwnedReadContinuation::new(vec![0u8; len]),
+                })));
+            }
+            self.inner.read_bytes_raw(address, len)
+        }
+
+        fn write_bytes_raw(&mut self, address: u64, bytes: &[u8]) -> Result<(), MemoryError> {
+            self.inner.write_bytes_raw(address, bytes)
+        }
+
+        fn resume_read(&self, continuation: OwnedReadContinuation) -> Result<Vec<u8>, MemoryError> {
+            Ok(continuation.take::<Vec<u8>>().unwrap())
+        }
+
+        fn user_memory_venue(&self) -> UserMemoryVenue {
+            UserMemoryVenue::Owner
+        }
+
+        fn prepare_write(
+            &mut self,
+            _ranges: &[GuestWriteRange],
+        ) -> Result<Box<dyn PreparedGuestWrite + '_>, MemoryPrepareError> {
+            if self.suspend_prepares {
+                if let Some(physical) = &self.physical_prepare {
+                    return Err(MemoryPrepareError::Physical(physical.clone()));
+                }
+                if let MemoryReadWait::Owner(wait) = self.wait {
+                    return Err(MemoryPrepareError::OwnerWait(wait));
+                }
+            }
+            Err(MemoryPrepareError::Fault(MemoryError::OutOfBounds {
+                address: 0,
+                length: 0,
+            }))
+        }
+    }
+    impl CurrentMmMemory for SuspendingMemory {}
+
+    let mut dispatcher = SyscallDispatcher::new();
+    let root = dispatcher.capture_one_task_context().unwrap();
+    let mm_id = root.shared().mm().id();
+    let reporter = crate::compat::CompatReporter::default();
+    let wait = unsafe {
+        carrick_el1_abi::PortalOwnerWait::from_owner(
+            carrick_el1_abi::El1MmHandle::from_admitted_owner(
+                NonZeroU64::new(1).unwrap(),
+                carrick_el1_abi::ReservationMm::new(mm_id.raw()).unwrap(),
+                NonZeroU64::new(5).unwrap(),
+            ),
+            PortalWaitCause::Editor,
+            19,
+        )
+    };
+    let req = |nr: carrick_abi::CanonicalNr, args: [u64; 6]| {
+        SyscallRequest::new(nr.raw(), SyscallArgs::from(args)).with_guest_abi(abi)
+    };
+
+    // 1. Real WRITE copy-in suspension -> split_suspended_owner & into_contention.
+    let mut write_mem = SuspendingMemory {
+        wait: MemoryReadWait::Owner(wait),
+        physical_prepare: None,
+        inner: crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]),
+        suspend_reads: true,
+        suspend_prepares: false,
+    };
+    let write_outcome = dispatcher
+        .dispatch(&root, req(nr::WRITE, [1, VA + 0x100, 4, 0, 0, 0]), &mut write_mem, &reporter)
+        .unwrap();
+    assert!(matches!(write_outcome, DispatchOutcome::WriteCopyInSuspended(_)));
+    let DispatchContention::SuspendedOwner(write_route) = write_outcome
+        .into_contention()
+        .expect("WriteCopyInSuspended must classify as contention")
+    else {
+        panic!("WriteCopyInSuspended must lower to SuspendedOwner");
+    };
+    assert_eq!(
+        write_route.action(),
+        &OwnerMemoryAction::Wait { wait, committed: 0 }
+    );
+    assert!(matches!(
+        write_route.operation(),
+        SuspendedOwnerOperation::PreparedWrite(_)
+    ));
+
+    // 2. Real NANOSLEEP copy-in suspension -> split_suspended_owner.
+    let sleep_outcome = dispatcher
+        .dispatch(
+            &root,
+            req(nr::NANOSLEEP, [VA + 0x100, 0, 0, 0, 0, 0]),
+            &mut write_mem,
+            &reporter,
+        )
+        .unwrap();
+    assert!(matches!(sleep_outcome, DispatchOutcome::SleepCopyInSuspended(_)));
+    let sleep_route = sleep_outcome
+        .split_suspended_owner()
+        .expect("SleepCopyInSuspended must split");
+    assert_eq!(
+        sleep_route.action(),
+        &OwnerMemoryAction::Wait { wait, committed: 0 }
+    );
+    assert!(matches!(
+        sleep_route.operation(),
+        SuspendedOwnerOperation::Sleep(_)
+    ));
+
+    // 3. Real pipe READV output suspension -> PipeReadSuspended -> split_suspended_owner.
+    let mut pipe_mem = crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]);
+    assert_eq!(
+        dispatcher
+            .dispatch(&root, req(nr::PIPE2, [VA + 0x20, 0, 0, 0, 0, 0]), &mut pipe_mem, &reporter)
+            .unwrap(),
+        DispatchOutcome::Returned { value: 0 }
+    );
+    let rfd = i32::from_le_bytes(pipe_mem.read_bytes(VA + 0x20, 4).unwrap().try_into().unwrap());
+    let wfd = i32::from_le_bytes(pipe_mem.read_bytes(VA + 0x24, 4).unwrap().try_into().unwrap());
+    pipe_mem.write_bytes(VA + 0x80, b"xyzw").unwrap();
+    assert_eq!(
+        dispatcher
+            .dispatch(
+                &root,
+                req(nr::WRITE, [wfd as u64, VA + 0x80, 4, 0, 0, 0]),
+                &mut pipe_mem,
+                &reporter,
+            )
+            .unwrap(),
+        DispatchOutcome::Returned { value: 4 }
+    );
+    let iov = carrick_abi::LinuxIovec {
+        iov_base: VA + 0x200,
+        iov_len: 4,
+    };
+    pipe_mem.write_bytes(VA + 0x40, &iov.abi_bytes()).unwrap();
+    let mut pipe_refuse = SuspendingMemory {
+        wait: MemoryReadWait::Owner(wait),
+        physical_prepare: None,
+        inner: pipe_mem,
+        suspend_reads: false,
+        suspend_prepares: true,
+    };
+    let pipe_outcome = dispatcher
+        .dispatch(
+            &root,
+            req(nr::READV, [rfd as u64, VA + 0x40, 1, 0, 0, 0]),
+            &mut pipe_refuse,
+            &reporter,
+        )
+        .unwrap();
+    assert!(matches!(pipe_outcome, DispatchOutcome::PipeReadSuspended(_)));
+    let pipe_route = pipe_outcome
+        .split_suspended_owner()
+        .expect("PipeReadSuspended must split");
+    assert_eq!(
+        pipe_route.action(),
+        &OwnerMemoryAction::Wait { wait, committed: 0 }
+    );
+    assert!(matches!(
+        pipe_route.operation(),
+        SuspendedOwnerOperation::PipeRead(_)
+    ));
+
+    // 4. Real OutputSuspended with physical wait -> split_suspended_owner consumes wait
+    //    without cloning the Arc (strong_count remains 2).
+    let physical_dep: Arc<dyn PhysicalMemoryWait> = Arc::new(StaticPhysicalWait);
+    let mut out_mem = SuspendingMemory {
+        wait: MemoryReadWait::Physical(OwnedMemoryWait(Arc::clone(&physical_dep))),
+        physical_prepare: Some(OwnedMemoryWait(Arc::clone(&physical_dep))),
+        inner: crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]),
+        suspend_reads: false,
+        suspend_prepares: true,
+    };
+    let completion = ContinuationCompletion::ReturnWithGuestWrites(
+        0,
+        vec![GuestOutputRange::new(carrick_guest_mem::GuestVa::new(VA + 0x300), 8, mm_id, mm_id.raw()).unwrap()],
+    );
+    let output_outcome = fold_continuation_completion(
+        completion,
+        &dispatcher,
+        &root,
+        &mut out_mem,
+        (mm_id, mm_id.raw()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(matches!(output_outcome, DispatchOutcome::OutputSuspended(_)));
+    drop(out_mem);
+    let output_route = output_outcome
+        .split_suspended_owner()
+        .expect("OutputSuspended must split");
+    assert!(matches!(
+        output_route.action(),
+        OwnerMemoryAction::PhysicalWait { committed: 0, .. }
+    ));
+    assert!(matches!(
+        output_route.operation(),
+        SuspendedOwnerOperation::Output(_)
+    ));
+    assert_eq!(
+        Arc::strong_count(&physical_dep),
+        2,
+        "OutputSuspended split must consume wait via into_parts without retaining a second dependency"
+    );
+    drop(output_route);
+    assert_eq!(Arc::strong_count(&physical_dep), 1);
+
+    // 5. Real non-contention GETPID is refused untouched by all contention classifiers.
+    let getpid = dispatcher
+        .dispatch(&root, req(nr::GETPID, [0; 6]), &mut write_mem, &reporter)
+        .unwrap();
+    assert!(matches!(getpid, DispatchOutcome::Returned { value } if value > 0));
+    let getpid = getpid
+        .into_contention()
+        .expect_err("GETPID Returned must not classify as contention");
+    assert!(matches!(getpid, DispatchOutcome::Returned { value } if value > 0));
+
+    // 6. Real PREAD64 on a regular file through OwnerReadProgress:
+    //    partial committed prefix -> adjust_redispatch_request -> later EFAULT rewrites to prefix;
+    //    zero prefix -> EFAULT is preserved.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("data"), b"0123456789ABCDEFGH").unwrap();
+    dispatcher.set_fs_backend(Box::new(
+        carrick_vfs::fs_backend::HostFsBackend::from_path(dir.path()).unwrap(),
+    ));
+    let mut fd_mem = crate::dispatch::LinearMemory::new(VA, vec![0; 0x2000]);
+    fd_mem.write_bytes(VA + 0x10, b"/data\0").unwrap();
+    let DispatchOutcome::Returned { value: fd } = dispatcher
+        .dispatch(
+            &root,
+            req(
+                nr::OPENAT,
+                [carrick_abi::LINUX_AT_FDCWD, VA + 0x10, 0, 0, 0, 0],
+            ),
+            &mut fd_mem,
+            &reporter,
+        )
+        .unwrap()
+    else {
+        panic!("OPENAT must return a regular-file fd");
+    };
+    let fd = fd as u64;
+
+    let pread = req(nr::PREAD64, [fd, VA + 0x100, 10, 4, 0, 0]);
+    let first = dispatcher
+        .dispatch(&root, pread, &mut fd_mem, &reporter)
+        .unwrap();
+    assert_eq!(first, DispatchOutcome::Returned { value: 10 });
+    assert_eq!(fd_mem.read_bytes(VA + 0x100, 10).unwrap(), b"456789ABCD");
+
+    // Now simulate a partial prefix (6 bytes committed) followed by a later fault at an unmapped VA.
+    let mut progress = OwnerReadProgress::new().checked_add(6).unwrap();
+    let mut fault_pread = req(nr::PREAD64, [fd, VA + 0x1ffe, 10, 4, 0, 0]);
+    progress
+        .adjust_redispatch_request(&mut fault_pread)
+        .expect("adjust PREAD64 request");
+    assert_eq!(fault_pread.args.0[1], VA + 0x2004);
+    assert_eq!(fault_pread.args.0[2], 4);
+    assert_eq!(fault_pread.args.0[3], 10);
+    let remainder = dispatcher
+        .dispatch(&root, fault_pread, &mut fd_mem, &reporter)
+        .unwrap();
+    assert_eq!(remainder, DispatchOutcome::errno(carrick_abi::LINUX_EFAULT));
+    let folded = progress.fold_errno_with_prefix(remainder);
+    assert_eq!(folded, DispatchOutcome::Returned { value: 0 });
+    assert_eq!(progress.take_and_add_return(0), Ok(6));
+    assert_eq!(progress.committed(), 0);
+
+    // Zero progress MUST keep EFAULT untouched.
+    let zero_fault = dispatcher
+        .dispatch(
+            &root,
+            req(nr::PREAD64, [fd, VA + 0x4000, 4, 0, 0, 0]),
+            &mut fd_mem,
+            &reporter,
+        )
+        .unwrap();
+    assert_eq!(
+        progress.fold_errno_with_prefix(zero_fault),
+        DispatchOutcome::errno(carrick_abi::LINUX_EFAULT)
+    );
+}
+
+#[test]
+fn arm_production_dispatch_contention_and_owner_read_progress() {
+    exercise_production_dispatch_contention_and_owner_read_progress(
+        carrick_abi::LinuxGuestAbi::Aarch64,
+    );
+}
+
+#[test]
+fn x86_production_dispatch_contention_and_owner_read_progress() {
+    exercise_production_dispatch_contention_and_owner_read_progress(
+        carrick_abi::LinuxGuestAbi::X86_64,
+    );
+}

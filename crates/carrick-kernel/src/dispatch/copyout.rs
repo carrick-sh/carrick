@@ -1922,4 +1922,218 @@ mod owner_memory_action_tests {
             None
         );
     }
+
+    #[test]
+    fn owner_read_progress_accumulates_adjusts_folds_and_refuses_overflow_without_mutating() {
+        use super::{OwnerReadProgress, OwnerReadProgressError};
+        use crate::compat::SyscallArgs;
+        use crate::dispatch::SyscallRequest;
+        use carrick_abi::syscall::nr;
+
+        let mut progress = OwnerReadProgress::new();
+        assert_eq!(progress.committed(), 0);
+        assert!(!progress.has_progress());
+
+        // Zero progress never rewrites Errno and leaves non-read requests untouched.
+        assert_eq!(
+            progress.fold_errno_with_prefix(DispatchOutcome::errno(carrick_abi::LINUX_EFAULT)),
+            DispatchOutcome::errno(carrick_abi::LINUX_EFAULT),
+            "zero progress must never rewrite Errno into Returned(0)"
+        );
+        let mut getpid_req =
+            SyscallRequest::new(nr::GETPID.raw(), SyscallArgs::from([1, 2, 3, 4, 5, 6]));
+        let getpid_before = getpid_req;
+        progress
+            .adjust_redispatch_request(&mut getpid_req)
+            .expect("zero progress leaves unrelated syscall untouched");
+        assert_eq!(getpid_req, getpid_before);
+
+        // High-bit accumulation preserves all 64 bits and refuses overflow without mutating.
+        let high_prefix = 0x1000_0000_0000_002a_u64;
+        let wait = owner_fixture::editor_wait();
+        let advanced = progress
+            .checked_add_action(&OwnerMemoryAction::Wait {
+                wait,
+                committed: high_prefix,
+            })
+            .expect("high-bit addition must fit u64");
+        assert_eq!(advanced.committed(), high_prefix);
+        assert!(advanced.has_progress());
+        assert_eq!(
+            advanced.checked_add(u64::MAX),
+            Err(OwnerReadProgressError::ProgressOverflow)
+        );
+        assert_eq!(advanced.committed(), high_prefix);
+
+        // Non-zero progress rewrites Errno -> Returned(0), leaving non-Errno untouched.
+        assert_eq!(
+            advanced.fold_errno_with_prefix(DispatchOutcome::errno(carrick_abi::LINUX_EFAULT)),
+            DispatchOutcome::Returned { value: 0 }
+        );
+        assert_eq!(
+            advanced.fold_errno_with_prefix(DispatchOutcome::Returned { value: 9 }),
+            DispatchOutcome::Returned { value: 9 }
+        );
+        assert_eq!(
+            advanced.fold_errno_with_prefix(DispatchOutcome::SchedulerYield),
+            DispatchOutcome::SchedulerYield
+        );
+
+        // take_and_add_return preserves 64-bit high bits and clears on success.
+        let mut high_take = advanced;
+        assert_eq!(
+            high_take.take_and_add_return(5),
+            Ok(0x1000_0000_0000_002f_i64)
+        );
+        assert_eq!(high_take.committed(), 0);
+
+        // take_and_add_return refuses high-bit > i64::MAX and i64 addition overflow
+        // WITHOUT clearing committed progress (validate-before-mutate).
+        let mut unrepresentable = OwnerReadProgress::new()
+            .checked_add(0x8000_0000_0000_0000_u64)
+            .expect("high bit fits u64");
+        assert_eq!(
+            unrepresentable.take_and_add_return(0),
+            Err(OwnerReadProgressError::ReturnOverflow)
+        );
+        assert_eq!(
+            unrepresentable.committed(),
+            0x8000_0000_0000_0000_u64,
+            "refused return overflow must leave progress byte-identical"
+        );
+        let mut sum_overflow = OwnerReadProgress::new()
+            .checked_add(10)
+            .expect("small prefix");
+        assert_eq!(
+            sum_overflow.take_and_add_return(i64::MAX - 3),
+            Err(OwnerReadProgressError::ReturnOverflow)
+        );
+        assert_eq!(
+            sum_overflow.committed(),
+            10,
+            "refused sum overflow must leave progress byte-identical"
+        );
+
+        // adjust_redispatch_request advances READ (buf, count; leaves arg3) and PREAD64 (buf, count, offset).
+        let step = OwnerReadProgress::new().checked_add(17).expect("step");
+        let mut read_req = SyscallRequest::new(
+            nr::READ.raw(),
+            SyscallArgs::from([3, 0x0000_7fff_8000_1000, 100, 0xdead_beef, 0, 0]),
+        );
+        step.adjust_redispatch_request(&mut read_req)
+            .expect("READ adjustment");
+        assert_eq!(read_req.args.0[1], 0x0000_7fff_8000_1011);
+        assert_eq!(read_req.args.0[2], 83);
+        assert_eq!(read_req.args.0[3], 0xdead_beef);
+
+        let mut pread_req = SyscallRequest::new(
+            nr::PREAD64.raw(),
+            SyscallArgs::from([3, 0x0000_7fff_8000_1000, 100, 0x0000_0001_0000_0200, 0, 0]),
+        );
+        step.adjust_redispatch_request(&mut pread_req)
+            .expect("PREAD64 adjustment");
+        assert_eq!(pread_req.args.0[1], 0x0000_7fff_8000_1011);
+        assert_eq!(pread_req.args.0[2], 83);
+        assert_eq!(pread_req.args.0[3], 0x0000_0001_0000_0211);
+
+        // Negative + validate-before-mutate witnesses for every adjust_redispatch_request refusal.
+        let mut bad_nr =
+            SyscallRequest::new(nr::WRITE.raw(), SyscallArgs::from([1, 0x1000, 100, 0, 0, 0]));
+        let bad_nr_before = bad_nr;
+        assert_eq!(
+            step.adjust_redispatch_request(&mut bad_nr),
+            Err(OwnerReadProgressError::UnsupportedSyscall(nr::WRITE.raw()))
+        );
+        assert_eq!(bad_nr, bad_nr_before);
+
+        let mut bad_va = SyscallRequest::new(
+            nr::READ.raw(),
+            SyscallArgs::from([3, u64::MAX - 5, 100, 0, 0, 0]),
+        );
+        let bad_va_before = bad_va;
+        assert_eq!(
+            step.adjust_redispatch_request(&mut bad_va),
+            Err(OwnerReadProgressError::BufferVaOverflow)
+        );
+        assert_eq!(bad_va, bad_va_before);
+
+        let mut bad_count = SyscallRequest::new(
+            nr::READ.raw(),
+            SyscallArgs::from([3, 0x1000, 5, 0xbeef, 0, 0]),
+        );
+        let bad_count_before = bad_count;
+        assert_eq!(
+            step.adjust_redispatch_request(&mut bad_count),
+            Err(OwnerReadProgressError::CountUnderflow)
+        );
+        assert_eq!(
+            bad_count, bad_count_before,
+            "count underflow must not leave mutated VA behind"
+        );
+
+        let mut bad_offset = SyscallRequest::new(
+            nr::PREAD64.raw(),
+            SyscallArgs::from([3, 0x1000, 100, u64::MAX - 5, 0, 0]),
+        );
+        let bad_offset_before = bad_offset;
+        assert_eq!(
+            step.adjust_redispatch_request(&mut bad_offset),
+            Err(OwnerReadProgressError::PreadOffsetOverflow)
+        );
+        assert_eq!(
+            bad_offset, bad_offset_before,
+            "pread offset overflow must not leave mutated VA or count behind"
+        );
+
+        progress = step;
+        progress.reset();
+        assert_eq!(progress.committed(), 0);
+    }
+
+    #[test]
+    fn into_contention_and_split_refuse_non_contention_outcomes() {
+        use super::DispatchContention;
+
+        let wait = owner_fixture::editor_wait();
+        let request = grant_request();
+        let physical = OwnedMemoryWait(Arc::new(DummyPhysicalWait));
+
+        for action in [
+            OwnerMemoryAction::Supply {
+                request,
+                committed: 3,
+            },
+            OwnerMemoryAction::Wait { wait, committed: 4 },
+            OwnerMemoryAction::PhysicalWait {
+                wait: physical.clone(),
+                committed: 5,
+            },
+        ] {
+            assert_eq!(
+                action.clone().into_dispatch_outcome().into_contention(),
+                Ok(DispatchContention::OwnerMemory(action))
+            );
+        }
+
+        for non_contention in [
+            DispatchOutcome::Returned { value: 77 },
+            DispatchOutcome::errno(carrick_abi::LINUX_EAGAIN),
+            DispatchOutcome::SchedulerYield,
+            DispatchOutcome::Exit { code: 0 },
+        ] {
+            let expected = format!("{non_contention:?}");
+            let other = non_contention
+                .split_suspended_owner()
+                .expect_err("non-suspended outcome must not split");
+            assert_eq!(format!("{other:?}"), expected);
+            let other = other
+                .into_ipc_lock_contention()
+                .expect_err("non-ipc-lock outcome must not extract");
+            assert_eq!(format!("{other:?}"), expected);
+            let other = other
+                .into_contention()
+                .expect_err("non-contention outcome must not classify as contention");
+            assert_eq!(format!("{other:?}"), expected);
+        }
+    }
 }
