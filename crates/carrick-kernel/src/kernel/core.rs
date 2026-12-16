@@ -293,10 +293,7 @@ impl KernelTaskBinding {
                 if context.thread().key() != leader {
                     return Err(KernelError::StaleTaskBinding(self.task.id));
                 }
-                return Ok((
-                    Arc::clone(context.task()),
-                    Arc::clone(context.resources()),
-                ));
+                return Ok((Arc::clone(context.task()), Arc::clone(context.resources())));
             }
             Err(KernelError::UnknownThread(_)) => {}
             Err(error) => return Err(error),
