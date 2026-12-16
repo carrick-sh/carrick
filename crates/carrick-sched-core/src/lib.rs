@@ -2043,6 +2043,22 @@ pub struct ZoneSlot {
 /// host ([`ZoneTables::step_away`]); driver identities never use it.
 pub const SLOT_AWAY: u64 = 1 << 63;
 
+/// Bit 0 of [`ZoneSlot::resched_owed`]: a host placement owes this slot a
+/// reschedule SGI before re-entry ([`ZoneTables::owe_resched`] /
+/// [`ZoneTables::take_resched`]).
+const RESCHED_OWED_BIT: u32 = 1 << 0;
+/// Bit 1 of [`ZoneSlot::resched_owed`]: a host neutral `Scheduler` with a live
+/// `PreemptionDriver` owns fairness preemption for host-loaded threads on this
+/// slot, so EL1 does not run a second competing slice timer (#4141/#4142).
+/// Standalone EL1 fixtures without an attached host scheduler leave this bit 0
+/// and keep EL1's slice timer.
+const HOST_FAIRNESS_OWNER_BIT: u32 = 1 << 1;
+/// Bit 2 of [`ZoneSlot::resched_owed`]: EL1 just completed a caught-signal
+/// delivery or `rt_sigreturn` transition (`refresh_started_slice`) on a
+/// host-fairness-owned slot and owes the host scheduler one fresh EL0 fairness
+/// slice if a mid-EL1 fairness kick bounced the boundary before EL0 ran (#4142).
+const HOST_SLICE_REFRESH_BIT: u32 = 1 << 2;
+
 impl ZoneSlot {
     /// The executor driving this slot, whether or not it is away.
     pub fn driver(&self) -> Option<u64> {
@@ -4220,7 +4236,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             return None;
         };
         if placement.resched {
-            self.slot(slot).resched_owed.store(1, Ordering::Release);
+            self.owe_resched(slot);
             self.counters
                 .host_resched_kicks
                 .fetch_add(1, Ordering::Relaxed);
@@ -6934,19 +6950,58 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         transfer.publish()
     }
 
+    /// Mark whether a neutral host `Scheduler` owns fairness preemption for
+    /// host-loaded slots in this zone (#4141/#4142).
+    pub fn set_host_fairness_owner(&self, enabled: bool) {
+        for index in 0..ZONE_SLOTS {
+            let word = &self.slots[index].resched_owed;
+            if enabled {
+                word.fetch_or(HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
+            } else {
+                word.fetch_and(!HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
+            }
+        }
+    }
+
+    /// Whether a neutral host `Scheduler` owns fairness preemption on `slot`.
+    pub fn slot_host_fairness_owner(&self, slot: SlotId) -> bool {
+        self.slot(slot).resched_owed.load(Ordering::Acquire) & HOST_FAIRNESS_OWNER_BIT != 0
+    }
+
+    /// Record that EL1 completed a caught-signal delivery or `rt_sigreturn`
+    /// transition on host-loaded `slot` and owes a fresh EL0 fairness slice
+    /// if a mid-EL1 host fairness kick bounced the boundary before EL0 ran (#4142).
+    pub fn owe_host_slice_refresh(&self, slot: SlotId) {
+        self.slot(slot)
+            .resched_owed
+            .fetch_or(HOST_SLICE_REFRESH_BIT, Ordering::Release);
+    }
+
+    /// Consume any owed host fairness-slice refresh on `slot`.
+    pub fn take_host_slice_refresh(&self, slot: SlotId) -> bool {
+        self.slot(slot)
+            .resched_owed
+            .fetch_and(!HOST_SLICE_REFRESH_BIT, Ordering::AcqRel)
+            & HOST_SLICE_REFRESH_BIT
+            != 0
+    }
+
     /// Whether `slot` is currently running a host-loaded thread on a CPU bound
-    /// to the neutral scheduler (`current == None`, `installed_space != 0`,
-    /// `driver != None`, `bound_cpu != None`).
+    /// to an attached neutral host scheduler (`host_fairness_owner`,
+    /// `current == None`, `installed_space != 0`, `driver != None`,
+    /// `bound_cpu != None`).
     ///
     /// For such a slot, the neutral scheduler's preemption driver is the single
     /// owner of fairness preemption against zone-queued members (#4141): neither
     /// the ring's `PREEMPT_SLICE_NS` timer nor ARM's `GIC_RESCHED_INTID` entry
     /// check runs a competing slice clock. Ring-owned / switched-in threads
-    /// (`current.is_some()`), idle slots (`installed_space == 0`), and unbound
-    /// slots (`bound_cpu.is_none()`) keep the ring's own slice clock.
+    /// (`current.is_some()`), idle slots (`installed_space == 0`), unbound
+    /// slots (`bound_cpu.is_none()`), and zones without an attached host
+    /// fairness scheduler keep the ring's own slice clock.
     pub fn slot_host_loaded_on_scheduler(&self, slot: SlotId) -> bool {
         let s = self.slot(slot);
-        s.current().is_none()
+        self.slot_host_fairness_owner(slot)
+            && s.current().is_none()
             && self.installed_space(slot) != 0
             && s.driver().is_some()
             && s.bound_cpu().is_some()
@@ -7968,7 +8023,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             drop(guard);
             let resched = matches!(state, SlotState::Running | SlotState::IdleWfi);
             if resched {
-                self.slot(home).resched_owed.store(1, Ordering::Release);
+                self.owe_resched(home);
             }
             self.counters
                 .host_ready_placements
@@ -8020,7 +8075,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             drop(guard);
             let resched = matches!(state, SlotState::Running | SlotState::IdleWfi);
             if resched {
-                self.slot(slot).resched_owed.store(1, Ordering::Release);
+                self.owe_resched(slot);
                 self.counters
                     .host_resched_kicks
                     .fetch_add(1, Ordering::Relaxed);
@@ -8104,7 +8159,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
             drop(guard);
             let resched = matches!(state, SlotState::Running | SlotState::IdleWfi);
             if resched {
-                self.slot(slot).resched_owed.store(1, Ordering::Release);
+                self.owe_resched(slot);
                 self.counters
                     .host_resched_kicks
                     .fetch_add(1, Ordering::Relaxed);
@@ -8327,11 +8382,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// placement owes it.
     /// Record the interrupt a host completion venue must deliver on re-entry.
     pub fn owe_resched(&self, slot: SlotId) {
-        self.slot(slot).resched_owed.store(1, Ordering::Release);
+        self.slot(slot)
+            .resched_owed
+            .fetch_or(RESCHED_OWED_BIT, Ordering::Release);
     }
 
     pub fn take_resched(&self, slot: SlotId) -> bool {
-        self.slot(slot).resched_owed.swap(0, Ordering::AcqRel) != 0
+        self.slot(slot)
+            .resched_owed
+            .fetch_and(!RESCHED_OWED_BIT, Ordering::AcqRel)
+            & RESCHED_OWED_BIT
+            != 0
     }
 
     /// Whether `slot`'s vCPU owes the in-guest scheduler a reschedule SGI,
@@ -8341,7 +8402,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
     /// vCPU again.
     pub fn reschedule_owed(&self, slot: SlotId) -> bool {
         let s = self.slot(slot);
-        s.resched_owed.load(Ordering::Acquire) != 0 || (s.queued() != 0 && s.timer_cval() == 0)
+        (s.resched_owed.load(Ordering::Acquire) & RESCHED_OWED_BIT != 0)
+            || (s.queued() != 0 && s.timer_cval() == 0)
     }
 
     fn begin_host_transfer(&self, record: RecordRef, from: Claim) -> Option<HostTransfer<'_, C>> {

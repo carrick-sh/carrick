@@ -6162,13 +6162,43 @@ impl Scheduler {
         self.preemption.lock().attach_driver()?;
         self.kernel
             .attach_zone_demand_scheduler(Arc::downgrade(self));
+        if let Some(zone) = crate::el1_zone::zone() {
+            zone.set_host_fairness_owner(true);
+        }
         Ok(())
     }
 
     /// Detach the preemption driver from this scheduler.
     pub fn detach_preemption_driver(&self) {
+        if let Some(zone) = crate::el1_zone::zone() {
+            zone.set_host_fairness_owner(false);
+        }
         self.kernel.detach_zone_demand_scheduler(self);
         self.preemption.lock().detach_driver();
+    }
+
+    /// Re-anchor `running`'s fairness slice after an EL1 signal-delivery or
+    /// `rt_sigreturn` transition was bounced by a pure-`FAIRNESS` kick before
+    /// EL0 could retire an instruction (#4142).
+    ///
+    /// Takes `executors.state` before `preemption` (matching
+    /// [`Self::deliver_preemption`]) so clearing `need_resched` and advancing
+    /// the residency ticket are atomic against any in-flight delivery.
+    pub fn refresh_fairness_slice_for_signal(
+        &self,
+        running: &RunnableThread,
+        need_resched: &std::sync::atomic::AtomicBool,
+    ) -> bool {
+        let _executors = self.executors.state.lock();
+        let mut preemption = self.preemption.lock();
+        if !preemption.refresh_fairness_slice_for_signal(&running.binding) {
+            return false;
+        }
+        need_resched.store(false, Ordering::Release);
+        drop(preemption);
+        drop(_executors);
+        self.preemption_condvar.notify_all();
+        true
     }
 
     /// Check if a preemption driver is attached to this scheduler.
@@ -11809,6 +11839,136 @@ mod tests {
                 0,
                 "NativeDeadlineChanged must never self-kick a live guest-idle executor"
             );
+            scheduler.close();
+        }
+
+        /// #4142: `Scheduler::refresh_fairness_slice_for_signal` re-anchors a
+        /// pure-`FAIRNESS` residency after an EL1 signal-delivery or
+        /// `rt_sigreturn` bounce (advancing `ticket` so stale requests are
+        /// rejected, clearing `need_resched`, re-arming the fairness deadline,
+        /// and bounding refreshes at `MAX_SIGNAL_SLICE_REFRESHES`), while
+        /// refusing any non-`FAIRNESS` preemption reason (`SIGNAL`, `CONTROL`)
+        /// without mutating state.
+        #[test]
+        fn signal_slice_refresh_reanchors_pure_fairness_and_caps_refreshes() {
+            use super::RecordingKick;
+            use crate::kernel::scheduler::{
+                DeliveryOutcome, ManualClock, MonotonicClock, PreemptionReasons,
+            };
+            use std::time::{Duration, Instant};
+
+            let clock = Arc::new(ManualClock::new(Instant::now()));
+            let (kernel, root) = bootstrap(14_150);
+            publish(&root, 50);
+            let scheduler = Arc::new(Scheduler::new_with_policy_and_clock(
+                Arc::clone(&kernel),
+                Arc::new(PinToCpuZero(1)),
+                Arc::clone(&clock) as Arc<dyn MonotonicClock>,
+            ));
+            scheduler
+                .attach_preemption_driver()
+                .expect("attach preemption driver");
+            let reg = scheduler
+                .register_executor_bound(
+                    Arc::new(RecordingKick::default()),
+                    Some(GuestCpuId::new(0)),
+                    false,
+                )
+                .expect("register executor");
+            let exec_id = reg.id();
+            let need_resched = std::sync::atomic::AtomicBool::new(false);
+            scheduler
+                .make_runnable(root.thread().key())
+                .expect("make root runnable");
+            let running = scheduler.take(&reg).expect("claim root");
+            let quantum = scheduler
+                .binding_residency(exec_id)
+                .expect("residency")
+                .budget
+                .quantum();
+            // Arm a fairness deadline, advance past the quantum, and fire it.
+            {
+                let mut preemption = scheduler.preemption.lock();
+                let due = clock.now() + quantum;
+                preemption.schedule_deadline(exec_id, due, PreemptionReasons::FAIRNESS);
+            }
+            clock.advance(quantum + Duration::from_millis(1));
+            let due_requests = scheduler.preemption.lock().poll_due_requests();
+            assert_eq!(due_requests.len(), 1);
+            let stale_req = due_requests[0];
+            assert_eq!(
+                scheduler.deliver_preemption(stale_req),
+                DeliveryOutcome::Delivered
+            );
+            need_resched.store(true, Ordering::Release);
+            assert!(need_resched.load(Ordering::Acquire));
+
+            // Negative control: a concurrent `CONTROL` reason alongside
+            // `FAIRNESS` must refuse the refresh and leave state untouched.
+            scheduler
+                .preemption
+                .lock()
+                .add_preemption_reason(exec_id, PreemptionReasons::CONTROL);
+            assert!(
+                !scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "non-FAIRNESS reason must refuse signal slice refresh"
+            );
+            assert!(need_resched.load(Ordering::Acquire));
+            scheduler
+                .preemption
+                .lock()
+                .clear_preemption_reason(exec_id, PreemptionReasons::CONTROL);
+
+            // Refresh #1 (signal delivery) succeeds: clears need_resched,
+            // advances ticket (rejecting stale_req), and re-arms a fresh deadline.
+            assert!(
+                scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "first pure-FAIRNESS signal slice refresh must succeed"
+            );
+            assert!(!need_resched.load(Ordering::Acquire));
+            assert_eq!(
+                scheduler.deliver_preemption(stale_req),
+                DeliveryOutcome::Stale,
+                "stale request from pre-refresh ticket must be refused"
+            );
+            assert!(
+                scheduler.preemption.lock().deadline_for(exec_id).is_some(),
+                "refresh must re-arm a fresh fairness deadline"
+            );
+
+            // Fire the refreshed deadline and take Refresh #2 (`rt_sigreturn`).
+            clock.advance(quantum + Duration::from_millis(1));
+            let due2 = scheduler.preemption.lock().poll_due_requests();
+            assert_eq!(due2.len(), 1);
+            assert_eq!(
+                scheduler.deliver_preemption(due2[0]),
+                DeliveryOutcome::Delivered
+            );
+            need_resched.store(true, Ordering::Release);
+            assert!(
+                scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "second pure-FAIRNESS signal slice refresh must succeed"
+            );
+            assert!(!need_resched.load(Ordering::Acquire));
+
+            // Fire again: Refresh #3 exceeds `MAX_SIGNAL_SLICE_REFRESHES` (2)
+            // and must be refused so a guest cannot starve siblings forever.
+            clock.advance(quantum + Duration::from_millis(1));
+            let due3 = scheduler.preemption.lock().poll_due_requests();
+            assert_eq!(due3.len(), 1);
+            assert_eq!(
+                scheduler.deliver_preemption(due3[0]),
+                DeliveryOutcome::Delivered
+            );
+            need_resched.store(true, Ordering::Release);
+            assert!(
+                !scheduler.refresh_fairness_slice_for_signal(&running, &need_resched),
+                "third refresh on one residency must be refused to prevent starvation"
+            );
+            assert!(need_resched.load(Ordering::Acquire));
+
+            drop(running);
+            scheduler.detach_preemption_driver();
             scheduler.close();
         }
 

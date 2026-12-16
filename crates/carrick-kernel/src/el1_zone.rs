@@ -1575,6 +1575,11 @@ pub fn carrier_handback_publisher(
     deadline: Option<CarrierDeadlineNotice>,
     ready: Option<Arc<crate::dispatch::carrier_loop::SingleCarrierHandbackWait>>,
 ) -> HandbackPublisher {
+    if scheduler.upgrade().is_some()
+        && let Some(zone) = zone_tables()
+    {
+        zone.set_host_fairness_owner(true);
+    }
     Arc::new(move |event| {
         if let (HandbackEvent::Ready(record), Some(ready)) = (event, ready.as_ref()) {
             ready.notify_ready(record);
@@ -3996,7 +4001,9 @@ mod tests {
             kicks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }));
 
-        // Case 1: Running host-loaded scheduler-bound slot -> NO kick.
+        // Case 1: Running host-loaded scheduler-bound slot -> NO kick once the
+        // host scheduler owns fairness; without a host fairness owner attached,
+        // EL1 still owns the slot's slice and keeps the resched kick.
         zone.drive(slot, 1, &passes);
         zone.publish_slot(slot, 7, Some(0), 0, &passes);
         assert!(
@@ -4004,6 +4011,17 @@ mod tests {
                 .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, 7)
         );
         zone.enter_guest(slot);
+        assert!(!zone.slot_host_loaded_on_scheduler(slot));
+        assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
+            slot,
+            resched: true,
+        })));
+        assert_eq!(
+            kicks.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "without an attached host fairness scheduler, Running host-loaded slot keeps resched kick"
+        );
+        zone.set_host_fairness_owner(true);
         assert!(zone.slot_host_loaded_on_scheduler(slot));
         assert!(deliver_placement(Some(carrick_el1_abi::HostPlacement {
             slot,
@@ -4011,7 +4029,7 @@ mod tests {
         })));
         assert_eq!(
             kicks.load(std::sync::atomic::Ordering::Relaxed),
-            0,
+            1,
             "Running host-loaded scheduler slot must not receive a spurious resched kick"
         );
 
@@ -4027,7 +4045,7 @@ mod tests {
         })));
         assert_eq!(
             kicks.load(std::sync::atomic::Ordering::Relaxed),
-            1,
+            2,
             "switched-in ring thread must still receive resched kick"
         );
 
@@ -4041,7 +4059,7 @@ mod tests {
         })));
         assert_eq!(
             kicks.load(std::sync::atomic::Ordering::Relaxed),
-            2,
+            3,
             "unbound host-loaded slot must still receive resched kick"
         );
 
@@ -4057,7 +4075,7 @@ mod tests {
         })));
         assert_eq!(
             kicks.load(std::sync::atomic::Ordering::Relaxed),
-            3,
+            4,
             "IdleWfi slot must still receive resched kick"
         );
     }
