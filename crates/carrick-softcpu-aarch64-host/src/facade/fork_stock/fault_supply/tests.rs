@@ -5,23 +5,23 @@
 
 use std::num::{NonZeroI32, NonZeroU64};
 use std::ptr::NonNull;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use carrick_aarch64::persistent::RetainedNativeService;
-use carrick_aarch64::stopped_abi::{stopped_execution, test_lane, RetainedAbiRegion};
+use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_execution, test_lane};
 use carrick_el1_abi::service::{
     ServiceBirth, ServiceFaultSupply, ServiceOperation, ServiceOrigin, ServiceResult,
 };
 use carrick_el1_abi::{
-    BlockedMask, CowSupplyAdmission, CurrentTask, El1MmHandle, EntryThreadGeneration,
-    ForkStockExchange, ForkStockRequest, ForkStockSettlement, HostBackingIdentity, MmPortalSlots,
-    PortalForkCompletion, PortalForkCustody, PortalGrantSlot, PortalGrantWindow, PortalOperation,
-    PortalWaitCause, ReservationGeneration, ReservationIncarnation, ReservationMm,
-    ReservationProtection, ReservationRange, SnapshotGeneration, ThreadControlSlot, ZoneTables,
-    COW_GRANT_SIZE, EL1_BOOTSTRAP_METADATA_BASE, EL1_BOOTSTRAP_METADATA_OFFSET,
-    EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, EL1_REGION_BASE, EL1_ZONE_OFFSET,
-    GRANT_OP_COW_SUPPLY, METADATA_GRANT_ERR_DENIED, METADATA_GRANT_SUCCESS,
+    BlockedMask, COW_GRANT_SIZE, CowSupplyAdmission, CurrentTask, EL1_BOOTSTRAP_METADATA_BASE,
+    EL1_BOOTSTRAP_METADATA_OFFSET, EL1_CURRENT_TASKS_OFFSET, EL1_MM_PORTAL_OFFSET, EL1_REGION_BASE,
+    EL1_ZONE_OFFSET, El1MmHandle, EntryThreadGeneration, ForkStockExchange, ForkStockRequest,
+    ForkStockSettlement, GRANT_OP_COW_SUPPLY, HostBackingIdentity, METADATA_GRANT_ERR_DENIED,
+    METADATA_GRANT_SUCCESS, MmPortalSlots, PortalForkCompletion, PortalForkCustody,
+    PortalGrantSlot, PortalGrantWindow, PortalOperation, PortalWaitCause, ReservationGeneration,
+    ReservationIncarnation, ReservationMm, ReservationProtection, ReservationRange,
+    SnapshotGeneration, ThreadControlSlot, ZoneTables,
 };
 use carrick_guest_arch::carrier_capabilities::{
     CarrierCapabilities, CarrierCapabilitiesInit, CowSupply, CpuCount, ExecVenue, JobControl,
@@ -31,9 +31,9 @@ use carrick_guest_arch::{
     Access, CounterFrequency, CpuId, FaultCause, FaultInfo, FrameGpa, KernelVa, RootGpa, SlotId,
     UserVa,
 };
+use carrick_hal::MemPerms;
 use carrick_hal::fork_stock::{HostBackingRead, HostBackingReadError, HostBackingRetention};
 use carrick_hal::physical_grants::NativePhysicalGrants;
-use carrick_hal::MemPerms;
 use carrick_mmu_core::aarch64::descriptor_txn::DescriptorOp;
 use carrick_sched_core::object_wait::{ObjectWaitKey, OwnedObjectWakeEffects, OwnerEntry};
 use carrick_sched_core::process::{TaskId, TaskKey, TaskSerial};
@@ -43,7 +43,7 @@ use super::super::crossing::{service_soft_fork_lifecycle_grant, service_soft_for
 use super::super::tests::resources;
 use super::super::{SoftForkStock, SoftForkTables};
 use super::{serve_soft_native_child_fault, try_serve_soft_root_el0_cow_fault};
-use crate::facade::{SoftAperture, SoftStage2, GUEST_PAGE_BYTES};
+use crate::facade::{GUEST_PAGE_BYTES, SoftAperture, SoftStage2};
 
 const CPU: u32 = 0;
 const PARENT_MM: u64 = 5;
@@ -691,10 +691,11 @@ fn soft_child_cow_fault_contends_on_busy_editor_then_refills_and_drains_cleanly(
     // 1. Contention ("not now"): held editor completes as OwnerWait(Editor), zero grants issued.
     let space_idx = c.zone().spaces.find(CHILD_MM).unwrap();
     let holder = EditorHolder::from_slot(SlotId::new(1));
-    assert!(c
-        .zone()
-        .spaces
-        .fixture_claim_editor(space_idx, CHILD_MM, holder));
+    assert!(
+        c.zone()
+            .spaces
+            .fixture_claim_editor(space_idx, CHILD_MM, holder)
+    );
     let (svc, id, ctrl, _) = c.take_fault_service(
         c.child_owner,
         ServiceFaultSupply::Cow(cow_window),
@@ -816,15 +817,17 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
         )
         .unwrap();
         assert_eq!(reply[0], METADATA_GRANT_ERR_DENIED);
-        assert!(!try_serve_soft_root_el0_cow_fault(
-            &mut c.stage2,
-            &c.stock,
-            PARENT_MM,
-            fault_va,
-            TTBR0,
-            true,
-        )
-        .unwrap());
+        assert!(
+            !try_serve_soft_root_el0_cow_fault(
+                &mut c.stage2,
+                &c.stock,
+                PARENT_MM,
+                fault_va,
+                TTBR0,
+                true,
+            )
+            .unwrap()
+        );
         assert!(slot.take_cow_fault_selection(root_window));
         assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
     }
@@ -865,9 +868,10 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
     )
     .unwrap();
     assert_eq!(reply[0], METADATA_GRANT_SUCCESS);
-    assert!(slot
-        .pending_cow_fault_selection(PARENT_MM, fault_va)
-        .is_none());
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
     let ready: Vec<u64> = c
         .cow_pool()
         .ready(PARENT_MM)
@@ -887,18 +891,21 @@ fn soft_root_cow_op6_and_el0_fault_refill_only_when_admitted_and_release_bound_s
         ..root_window
     };
     assert!(slot.publish_cow_fault_selection(42, el0_window));
-    assert!(try_serve_soft_root_el0_cow_fault(
-        &mut c.stage2,
-        &c.stock,
-        PARENT_MM,
-        fault_va + 0x18,
-        TTBR0,
-        true,
-    )
-    .unwrap());
-    assert!(slot
-        .pending_cow_fault_selection(PARENT_MM, fault_va)
-        .is_none());
+    assert!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va + 0x18,
+            TTBR0,
+            true,
+        )
+        .unwrap()
+    );
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_none()
+    );
     assert_eq!(
         c.zone().spaces.bound_selections(space_idx),
         0,
@@ -954,39 +961,45 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     write_desc(&mut c.stage2, l3, ro_va, 12, ro_leaf);
 
     // Negative 1: non-write-permission fault on a COW-armed leaf returns Ok(false).
-    assert!(!try_serve_soft_root_el0_cow_fault(
-        &mut c.stage2,
-        &c.stock,
-        PARENT_MM,
-        cow_va + 0x88,
-        TTBR0,
-        false
-    )
-    .unwrap());
+    assert!(
+        !try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            false
+        )
+        .unwrap()
+    );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
     // Negative 2: write-permission fault on a plain RO leaf returns Ok(false).
-    assert!(!try_serve_soft_root_el0_cow_fault(
-        &mut c.stage2,
-        &c.stock,
-        PARENT_MM,
-        ro_va + 0x10,
-        TTBR0,
-        true
-    )
-    .unwrap());
+    assert!(
+        !try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            ro_va + 0x10,
+            TTBR0,
+            true
+        )
+        .unwrap()
+    );
     assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
 
     // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool.
-    assert!(try_serve_soft_root_el0_cow_fault(
-        &mut c.stage2,
-        &c.stock,
-        PARENT_MM,
-        cow_va + 0x88,
-        TTBR0,
-        true
-    )
-    .unwrap());
+    assert!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap()
+    );
     let ready: Vec<u64> = c
         .cow_pool()
         .ready(PARENT_MM)
@@ -995,15 +1008,17 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     assert_eq!(ready.len(), NativePhysicalGrants::<()>::REFILL_GRANTS);
 
     // Negative 3: when pool already holds a ready grant, unselected retry returns Ok(false) (no loop).
-    assert!(!try_serve_soft_root_el0_cow_fault(
-        &mut c.stage2,
-        &c.stock,
-        PARENT_MM,
-        cow_va + 0x88,
-        TTBR0,
-        true
-    )
-    .unwrap());
+    assert!(
+        !try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap()
+    );
 
     assert_eq!(c.stock.drain_at_teardown(&mut c.stage2), 1);
     for ipa in ready {
