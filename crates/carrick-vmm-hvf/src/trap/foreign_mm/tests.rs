@@ -12246,18 +12246,19 @@ fn live_resolver_retains_fork_stock_table_pool_arena_and_rejects_retired_stale_o
         "control: restoring live owner resumes resolution"
     );
 
-    // 4. Retirement requested on stage-2 record fails closed.
-    let record_id = owner.retained.record_identity.lock().record_id;
+    // 4. Retirement requested via production custody API fails closed.
+    let identity = *owner.retained.record_identity.lock();
+    let record_id = identity.record_id;
     let saved_record = {
-        let mut records = transport.custody.stage2_records.lock();
-        let rec = records
-            .iter_mut()
-            .find(|r| r.record_id == record_id)
-            .expect("stage2 record present");
-        let saved = (rec.mapped, rec.retirement_requested, rec.vm_generation);
-        rec.retirement_requested = true;
-        saved
+        let state = transport.custody.ledger_state();
+        let rec = state.record(record_id).expect("stage2 record present");
+        (
+            rec.snapshot.mapped,
+            rec.snapshot.retirement_requested,
+            rec.snapshot.vm_generation,
+        )
     };
+    let _ = transport.custody.request_stage2_record_retirement(identity);
     assert!(
         resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
         "stage2 record with retirement_requested must fail closed"
@@ -12265,13 +12266,10 @@ fn live_resolver_retains_fork_stock_table_pool_arena_and_rejects_retired_stale_o
 
     // 5. Unmapped stage-2 record fails closed.
     {
-        let mut records = transport.custody.stage2_records.lock();
-        let rec = records
-            .iter_mut()
-            .find(|r| r.record_id == record_id)
-            .expect("stage2 record present");
-        rec.retirement_requested = false;
-        rec.mapped = false;
+        let mut state = transport.custody.ledger_state();
+        let rec = state.record_mut(record_id).expect("stage2 record present");
+        rec.snapshot.retirement_requested = false;
+        rec.snapshot.mapped = false;
     }
     assert!(
         resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
@@ -12280,14 +12278,11 @@ fn live_resolver_retains_fork_stock_table_pool_arena_and_rejects_retired_stale_o
 
     // 6. Mismatched VM generation fails closed.
     {
-        let mut records = transport.custody.stage2_records.lock();
-        let rec = records
-            .iter_mut()
-            .find(|r| r.record_id == record_id)
-            .expect("stage2 record present");
-        rec.mapped = saved_record.0;
-        rec.retirement_requested = saved_record.1;
-        rec.vm_generation = saved_record.2.saturating_add(1);
+        let mut state = transport.custody.ledger_state();
+        let rec = state.record_mut(record_id).expect("stage2 record present");
+        rec.snapshot.mapped = saved_record.0;
+        rec.snapshot.retirement_requested = saved_record.1;
+        rec.snapshot.vm_generation = CarrierVmGeneration(saved_record.2.0.saturating_add(1));
     }
     assert!(
         resolver.host_const_ptr_for_range(pool_ipa, 4096).is_none(),
@@ -12296,11 +12291,11 @@ fn live_resolver_retains_fork_stock_table_pool_arena_and_rejects_retired_stale_o
 
     // Restore saved fields before drop so StructuralBackingOwner teardown stays clean.
     {
-        let mut records = transport.custody.stage2_records.lock();
-        if let Some(rec) = records.iter_mut().find(|r| r.record_id == record_id) {
-            rec.mapped = saved_record.0;
-            rec.retirement_requested = saved_record.1;
-            rec.vm_generation = saved_record.2;
+        let mut state = transport.custody.ledger_state();
+        if let Some(rec) = state.record_mut(record_id) {
+            rec.snapshot.mapped = saved_record.0;
+            rec.snapshot.retirement_requested = saved_record.1;
+            rec.snapshot.vm_generation = saved_record.2;
         }
     }
     drop(resolver);
