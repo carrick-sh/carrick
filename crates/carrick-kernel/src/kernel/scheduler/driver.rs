@@ -3,7 +3,36 @@
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use super::{PreemptionDriverError, Scheduler};
+use super::{PreemptionDriverError, PreemptionWork, Scheduler};
+
+/// Proof of the driver thread's execution, minted inside the spawned thread.
+pub(in crate::kernel) struct RunningDriver<'scheduler> {
+    scheduler: &'scheduler Scheduler,
+}
+
+impl<'scheduler> RunningDriver<'scheduler> {
+    pub(in crate::kernel) fn scheduler(&self) -> &'scheduler Scheduler {
+        self.scheduler
+    }
+
+    fn serve(self, started: std::sync::mpsc::SyncSender<()>) {
+        let admitted = Scheduler::claim_host_fairness(&self).is_ok();
+        let _ = started.send(());
+        if admitted {
+            while let PreemptionWork::Due(requests) = self.scheduler.wait_preemption_work() {
+                for request in requests {
+                    self.scheduler.deliver_preemption(request);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for RunningDriver<'_> {
+    fn drop(&mut self) {
+        self.scheduler.stop_preemption_driver();
+    }
+}
 
 /// Carrier-owned scheduling-deadline driver.
 ///
@@ -22,17 +51,20 @@ use super::{PreemptionDriverError, Scheduler};
 ///     let _ = scheduler.attach_preemption_driver();
 /// }
 /// ```
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// fn claim(scheduler: &carrick_kernel::kernel::Scheduler) {
 ///     let _ = scheduler.claim_host_fairness();
 /// }
+/// ```
+/// ```compile_fail,E0603
+/// fn forge(_driver: carrick_kernel::kernel::scheduler::RunningDriver<'_>) {}
 /// ```
 /// ```compile_fail,E0624
 /// fn stop(scheduler: &carrick_kernel::kernel::Scheduler) {
 ///     scheduler.stop_preemption_driver();
 /// }
 /// ```
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// fn serve(scheduler: &carrick_kernel::kernel::Scheduler) {
 ///     let (running, _) = std::sync::mpsc::sync_channel(1);
 ///     scheduler.serve_preemption_driver(running);
@@ -80,8 +112,12 @@ impl PreemptionDriver {
         let (running, claimed) = std::sync::mpsc::sync_channel(1);
         let thread = match std::thread::Builder::new()
             .name("carrick-preemption-driver".to_string())
-            .spawn(move || driver_sched.serve_preemption_driver(running))
-        {
+            .spawn(move || {
+                RunningDriver {
+                    scheduler: &driver_sched,
+                }
+                .serve(running);
+            }) {
             Ok(thread) => thread,
             Err(e) => {
                 scheduler.detach_preemption_driver();
@@ -114,7 +150,7 @@ impl PreemptionDriver {
         self.thread.take().expect("started worker").join()
     }
 
-    /// Whether the preemption driver thread is enabled and running.
+    /// Whether the driver was configured to spawn a background thread.
     pub const fn is_enabled(&self) -> bool {
         self.enabled
     }

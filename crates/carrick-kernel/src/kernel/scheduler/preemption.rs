@@ -239,7 +239,7 @@ pub struct PreemptionState {
     pub(crate) shutdown: bool,
     pub(crate) driver_attached: bool,
     /// The running driver's host-fairness claim, taken by its own thread
-    /// (`Scheduler::serve_preemption_driver`) and retired by
+    /// (`RunningDriver`) and retired by
     /// [`Self::stop_driver`], which every detach follows.
     pub(crate) host_fairness: Option<super::HostFairnessOwner>,
 }

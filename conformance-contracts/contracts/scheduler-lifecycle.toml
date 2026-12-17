@@ -13,6 +13,7 @@ rationale = "A stale request never affects a successor; control reasons survive 
 [bindings]
 vm_free = [
   "carrick-kernel-example::scheduler_lifecycle_contract",
+  "carrick-kernel::kernel::scheduler::tests::serial_host::{host_fairness_is_owned_by_a_running_driver_thread_alone,host_fairness_retires_when_the_driver_thread_unwinds} (running-driver admission and retirement, including scheduler restart after close and driver-thread exit)",
   "carrick-kernel::kernel::scheduler::tests::serial_host::drain_work_double_release_is_fatal (conserved DrainWork/DrainObligation custody across SubmissionAuthority publication, queued rows, unactivated QueueClaim drop and checked release underflow; VM-free run-queue drain lifecycle only, no new preemption, scaling or runtime-ratio acceptance)",
   "carrick-kernel::kernel::scheduler::tests::serial_host::failed_zone_load_settlement_retires_only_its_owned_continuation (test-only extension: exact continuation transfer and failed-load retirement, zero queued rows after failure/stale delivery; no new preemption, scaling or runtime-ratio acceptance)",
   "carrick-kernel::kernel::scheduler::tests::{a_deferred_zone_handback_does_not_audit_a_reaped_target,zone_handback_authenticates_the_registered_continuation,zone_handback_before_registration_kicks_the_running_owner_once} (zone delivery target authentication, retired no-op, and one kick/zero queue rows before enrollment; no new preemption-policy or runtime-cost acceptance)",

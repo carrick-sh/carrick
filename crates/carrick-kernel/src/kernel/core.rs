@@ -650,28 +650,21 @@ impl ZoneDemandTarget for super::scheduler::Scheduler {
     }
 }
 
-/// The newest host-fairness claim's token and the last one issued
-/// (`Kernel::claim_host_fairness`), and the zone grant the newest claim
-/// holds with the zone it asserted: present exactly while `owner != 0`.
-#[derive(Debug, Default)]
+/// The newest host-fairness claim's token and last issued token, plus the
+/// asserted zone receipt when this kernel has an EL1 zone.
+#[derive(Default)]
 struct HostFairnessClaims {
     owner: u64,
     issued: u64,
-    grant: Option<HostFairnessAssertion>,
+    grant: Option<carrick_sched_core::HostFairnessGrant<'static>>,
 }
 
-/// A grant and the zone it asserted fairness on, so the release retires
-/// the bit on that zone whichever thread releases it.
-struct HostFairnessAssertion {
-    zone: Option<&'static carrick_el1_abi::ZoneTables>,
-    grant: carrick_sched_core::HostFairnessGrant,
-}
-
-impl std::fmt::Debug for HostFairnessAssertion {
+impl std::fmt::Debug for HostFairnessClaims {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HostFairnessAssertion")
-            .field("zone", &self.zone.is_some())
-            .field("grant", &self.grant)
+        f.debug_struct("HostFairnessClaims")
+            .field("owner", &self.owner)
+            .field("issued", &self.issued)
+            .field("zone_asserted", &self.grant.is_some())
             .finish()
     }
 }
@@ -1753,26 +1746,22 @@ impl Kernel {
             .is_some_and(|carrier| carrier.zone().has_queued())
     }
 
-    /// Bind this kernel's live preemption-driven scheduler so carrier-zone
-    /// host-work boundaries (`el1_delegation::deliver_boundary_wakes`)
-    /// recompute fairness demand on THIS kernel's scheduler (#4142 P0-2).
-    /// Make a new host-fairness claim the newest and take fairness for
-    /// host-loaded slots from EL1's slice clock; returns its token. Called
-    /// only from a preemption driver's own thread once it runs
-    /// (`Scheduler::serve_preemption_driver`).
-    pub(super) fn claim_host_fairness(&self) -> u64 {
-        let mut claims = self.host_fairness.lock();
+    /// Record the running driver's claim as the newest. The driver type
+    /// supplies the owning kernel, so a foreign driver cannot claim this
+    /// kernel's fairness by passing in a separate receiver.
+    pub(super) fn claim_host_fairness(driver: &super::scheduler::RunningDriver<'_>) -> u64 {
+        let mut claims = driver.scheduler().kernel().host_fairness.lock();
         claims.issued = claims.issued.wrapping_add(1).max(1);
         claims.owner = claims.issued;
-        let held = claims.grant.get_or_insert_with(|| HostFairnessAssertion {
-            zone: crate::el1_zone::zone(),
-            // SAFETY: the caller is a running preemption driver's claim, and
-            // `release_host_fairness` retires the grant before that driver
-            // stops serving preemption (`PreemptionState::stop_driver`).
-            grant: unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() },
-        });
-        if let Some(zone) = held.zone {
-            zone.assert_host_fairness_owner(&held.grant);
+        if claims.grant.is_none()
+            && let Some(zone) = crate::el1_zone::zone()
+        {
+            // SAFETY: the driver's thread earned this claim under the
+            // preemption lock. The ledger admits one grant and the stop
+            // transition retires it, including on thread unwind.
+            claims.grant = Some(unsafe {
+                carrick_sched_core::HostFairnessGrant::new_for_running_driver(zone)
+            });
         }
         claims.owner
     }
@@ -1785,15 +1774,13 @@ impl Kernel {
             return;
         }
         claims.owner = 0;
-        if let Some(HostFairnessAssertion {
-            zone: Some(zone),
-            grant,
-        }) = claims.grant.take()
-        {
-            zone.retire_host_fairness_owner(grant);
+        if let Some(grant) = claims.grant.take() {
+            grant.retire();
         }
     }
 
+    /// Bind this kernel's preemption scheduler for carrier-zone demand
+    /// recomputation at host-work boundaries.
     pub(crate) fn attach_zone_demand_scheduler(
         &self,
         scheduler: std::sync::Weak<super::scheduler::Scheduler>,
