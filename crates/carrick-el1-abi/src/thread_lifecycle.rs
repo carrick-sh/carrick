@@ -2811,6 +2811,10 @@ impl ThreadLifecyclePage {
             return Err(TransitionError::WrongState(state));
         }
         let next = generation + 1;
+        // A competing stock writer may run here, between the state read and
+        // the CAS; the witness injects one at exactly this point.
+        #[cfg(test)]
+        stock_interleave::before_entry_cas(self, index);
         // The entry CAS is the last validation, and it mutates nothing when it
         // loses: only a won `Stocking` custody may claim host stock ownership,
         // so a lost CAS can never leave the page host-claimed with nothing
@@ -3051,6 +3055,35 @@ impl Lifecycle for ThreadLifecyclePage {
 impl Default for ThreadLifecyclePage {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Deterministic interleaving for the stock CAS-order witness: runs one
+/// competing writer, on the calling thread, after `stock_or_reserve` read its
+/// entry's state and immediately before its entry CAS (#4118).
+#[cfg(test)]
+pub(crate) mod stock_interleave {
+    extern crate std;
+    use core::cell::RefCell;
+    use std::boxed::Box;
+
+    type Writer = Box<dyn FnOnce(&super::ThreadLifecyclePage, usize)>;
+
+    std::thread_local! {
+        static BEFORE_ENTRY_CAS: RefCell<Option<Writer>> = const { RefCell::new(None) };
+    }
+
+    /// Arm `writer` for the next stock on this thread. It is taken before it
+    /// runs, so a stock it performs itself is not interleaved again.
+    pub(crate) fn arm(writer: impl FnOnce(&super::ThreadLifecyclePage, usize) + 'static) {
+        BEFORE_ENTRY_CAS.with(|hook| *hook.borrow_mut() = Some(Box::new(writer)));
+    }
+
+    pub(super) fn before_entry_cas(page: &super::ThreadLifecyclePage, index: usize) {
+        let writer = BEFORE_ENTRY_CAS.with(|hook| hook.borrow_mut().take());
+        if let Some(writer) = writer {
+            writer(page, index);
+        }
     }
 }
 
@@ -4708,6 +4741,95 @@ mod affinity_seed_tests {
         assert_eq!(result.unwrap(), Err(super::AffinitySeedRefused));
         assert_eq!(slot.affinity().words(), &[3]);
         assert!(slot.affinity_authority().unbind(token));
+    }
+
+    /// A ring stock owner that admits, commits and stocks the entry after a
+    /// host stock read it `Vacant` but before the host's entry CAS wins the
+    /// race outright: the host stock loses its CAS and must leave the page
+    /// without `SERVING_HOST_STOCK`, so ring admission was possible in the
+    /// window and the ring's entry stands. The old order (host claim before
+    /// the CAS) sets the sticky host bit first, refuses the ring admission as
+    /// `HostStocked` and then wins the CAS (#4118). Both host entry points,
+    /// `stock` and `Lifecycle::reserve_stock`, take the same CAS.
+    #[test]
+    fn host_stock_losing_its_entry_cas_to_a_ring_writer_leaves_the_page_ring_admissible() {
+        extern crate std;
+        use super::{
+            EntryIdentity, EntryRef, EntryState, Lifecycle, LifecycleHatches, LifecycleSlot,
+            RingStockOwnerProof, RingStockRefusal, ThreadLifecyclePage, TransitionError,
+        };
+        use std::{cell::Cell, rc::Rc};
+        let identity = |tid: u32| EntryIdentity {
+            tid,
+            visible_tid: tid,
+            thread_serial: u64::from(tid) + 100,
+            birth: carrick_core_abi::entry::BirthSerial::of_task(
+                carrick_sched_core::process::TaskSerial::from_raw_u64(1).unwrap(),
+            ),
+            uid_credit: 0,
+        };
+        type Outcome = Option<Result<EntryRef, Option<RingStockRefusal>>>;
+        let control_va = carrick_guest_arch::KernelVa::new(0xFFFF_0000_0055_0A40);
+        let arm_ring_writer = |tid: u32| {
+            let outcome: Rc<Cell<Outcome>> = Rc::new(Cell::new(None));
+            let seen = Rc::clone(&outcome);
+            super::stock_interleave::arm(move |page: &ThreadLifecyclePage, index| {
+                // SAFETY: the witness is the ring stock owner racing the host.
+                let proof = unsafe { RingStockOwnerProof::new_for_installed_owner() };
+                let result = match page.begin_ring_stock_admission(proof) {
+                    Ok(Some(claim)) => {
+                        let owner = claim.commit();
+                        page.stock_ring_entry(&owner, index, identity(tid), control_va)
+                            .map_err(|_| None)
+                    }
+                    Ok(None) => Err(None),
+                    Err(refusal) => Err(Some(refusal)),
+                };
+                seen.set(Some(result));
+            });
+            outcome
+        };
+        let assert_ring_won = |page: &ThreadLifecyclePage, outcome: Outcome, tid: u32| {
+            let ring = outcome
+                .expect("the competing writer ran between the state read and the CAS")
+                .expect("ring admission must be possible while the host has stocked nothing");
+            assert!(
+                !page.host_stocked(),
+                "a host stock that lost its entry CAS must not leave the page host-claimed"
+            );
+            assert!(page.ring_stocked());
+            assert_eq!(
+                page.state(0),
+                Some((ring.generation(), EntryState::Reserved))
+            );
+            assert_eq!(ring.generation(), 1);
+            assert_eq!(page.identity(ring).map(|id| id.tid), Some(tid));
+            assert_eq!(page.control_address(ring), Some(control_va.raw()));
+        };
+
+        // `stock`: the host loses its CAS to the ring's stocked entry.
+        let slot = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let page = slot.page();
+        let outcome = arm_ring_writer(0x5A21);
+        let host = page.stock(0, identity(0x0A17));
+        assert_ring_won(page, outcome.take(), 0x5A21);
+        assert_eq!(
+            host,
+            Err(TransitionError::WrongState(EntryState::Reserved)),
+            "the host stock must lose its entry CAS to the ring writer"
+        );
+
+        // `Lifecycle::reserve_stock`: the same CAS, without a payload.
+        let sibling = LifecycleSlot::with_hatches(LifecycleHatches::ON);
+        let sibling_page = sibling.page();
+        let outcome = arm_ring_writer(0x5A33);
+        let host = Lifecycle::reserve_stock(sibling_page, 0);
+        assert_ring_won(sibling_page, outcome.take(), 0x5A33);
+        assert_eq!(
+            host,
+            Err(TransitionError::WrongState(EntryState::Reserved)),
+            "reserve_stock must lose its entry CAS to the ring writer"
+        );
     }
 
     #[test]
