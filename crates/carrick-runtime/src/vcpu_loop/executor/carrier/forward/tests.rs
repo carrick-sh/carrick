@@ -80,6 +80,95 @@ fn authority_of_a_foreign_task_is_an_in_zone_child() {
     );
 }
 
+mod vfork_release {
+    use carrick_kernel::dispatch::{DispatchOutcome, LinearMemory, SyscallDispatcher};
+    use carrick_kernel::kernel::KernelContext;
+    use carrick_kernel::kernel::continuation::test_support::bootstrap;
+    use carrick_kernel::run_result::RuntimeError;
+
+    use super::super::settle_vfork_release;
+    use crate::memory::{LINUX_IDENTITY_PAGE_BASE, LINUX_IDENTITY_PAGE_SIZE};
+
+    fn vfork_identity_page() -> LinearMemory {
+        LinearMemory::new(
+            LINUX_IDENTITY_PAGE_BASE,
+            vec![0xa7; LINUX_IDENTITY_PAGE_SIZE as usize],
+        )
+    }
+
+    #[test]
+    fn vfork_release_preserves_thread_exit_code_and_identity_page() {
+        let (_kernel, parent) = bootstrap(23_610);
+        let dispatcher = SyscallDispatcher::new();
+        let mut memory = vfork_identity_page();
+        let before = memory.clone();
+        let exit_code = i32::from_be_bytes([0x96, 0x31, 0xb7, 0x4d]);
+        let outcome = settle_vfork_release(
+            Some(DispatchOutcome::ThreadExit { code: exit_code }),
+            23_611,
+            &dispatcher,
+            Some(&parent),
+            &mut memory,
+        );
+        assert!(
+            memory == before,
+            "terminal vfork release changed the identity page"
+        );
+        assert!(
+            matches!(&outcome, Ok(DispatchOutcome::ThreadExit { code }) if *code == exit_code),
+            "terminal vfork release must preserve the full exit code, got {outcome:?}"
+        );
+    }
+
+    fn assert_vfork_release_configuration_error(
+        resumed: Option<DispatchOutcome>,
+        parent: Option<&KernelContext>,
+        expected: &str,
+    ) {
+        let dispatcher = SyscallDispatcher::new();
+        let mut memory = vfork_identity_page();
+        let before = memory.clone();
+        let outcome = settle_vfork_release(resumed, 23_611, &dispatcher, parent, &mut memory);
+        assert!(
+            memory == before,
+            "refused vfork release changed the identity page"
+        );
+        assert!(
+            matches!(&outcome, Err(RuntimeError::Configuration(message)) if message == expected),
+            "expected configuration error {expected:?}, got {outcome:?}"
+        );
+    }
+
+    #[test]
+    fn vfork_release_refuses_missing_completion() {
+        let (_kernel, parent) = bootstrap(23_610);
+        assert_vfork_release_configuration_error(
+            None,
+            Some(&parent),
+            "vfork parent resumed without release completion",
+        );
+    }
+
+    #[test]
+    fn vfork_release_refuses_unrelated_completion() {
+        let (_kernel, parent) = bootstrap(23_610);
+        assert_vfork_release_configuration_error(
+            Some(DispatchOutcome::errno(carrick_abi::LINUX_EINTR)),
+            Some(&parent),
+            "vfork parent resumed without release completion",
+        );
+    }
+
+    #[test]
+    fn vfork_release_refuses_return_without_parent_context() {
+        assert_vfork_release_configuration_error(
+            Some(DispatchOutcome::returned_i32(23_611)),
+            None,
+            "vfork parent identity restore lost Kernel context",
+        );
+    }
+}
+
 /// #2780: a member's finished call resumes it; a call that must wait
 /// is a `Continuation` and fails closed; a process terminal is refused.
 #[test]
