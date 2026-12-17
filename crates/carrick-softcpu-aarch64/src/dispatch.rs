@@ -290,6 +290,32 @@ pub struct ChainBudget<'a> {
     pub poll_mask: u8,
 }
 
+/// The steps one chained launch may run, and what set them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaunchBound {
+    steps: u64,
+    /// [`CHAIN_QUANTUM`] set `steps`, not the run budget or the tenure.
+    quantum: bool,
+}
+
+/// How far one chained launch may run before it returns to the dispatcher:
+/// the run budget (`budget_left`), the tenure quantum (`until_quantum`) and
+/// [`CHAIN_QUANTUM`].
+fn launch_bound(budget_left: u64, until_quantum: u64) -> LaunchBound {
+    let run = budget_left.min(until_quantum);
+    if CHAIN_QUANTUM < run {
+        LaunchBound {
+            steps: CHAIN_QUANTUM,
+            quantum: true,
+        }
+    } else {
+        LaunchBound {
+            steps: run,
+            quantum: false,
+        }
+    }
+}
+
 /// Exit of the final block. The intermediate successful edges have already
 /// retired their entire blocks and spent one step apiece.
 pub struct ChainExit<C> {
@@ -461,6 +487,10 @@ pub struct RunWork {
     pub code_flushes: u64,
     /// Stage-1 TLB invalidations taken (`TLBI` events).
     pub tlb_invalidations: u64,
+    /// Chained launches that ran every step [`CHAIN_QUANTUM`] gave them and
+    /// returned to the dispatcher for nothing else: no handler, table miss,
+    /// request, run budget or tenure quantum ended them (#4171).
+    pub quantum_exits: u64,
     /// Shared target-table and chaining counters (#3863).
     pub chain: ChainWorkCounters,
 }
@@ -478,6 +508,7 @@ impl RunWork {
             memory_exits,
             code_flushes,
             tlb_invalidations,
+            quantum_exits,
             chain,
         } = other;
         self.retired_instructions = self
@@ -491,6 +522,7 @@ impl RunWork {
         self.memory_exits = self.memory_exits.saturating_add(memory_exits);
         self.code_flushes = self.code_flushes.saturating_add(code_flushes);
         self.tlb_invalidations = self.tlb_invalidations.saturating_add(tlb_invalidations);
+        self.quantum_exits = self.quantum_exits.saturating_add(quantum_exits);
         self.chain.accumulate(chain);
     }
 }
@@ -2323,6 +2355,10 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
             // Every successor inherits these loans. The memory owner refuses
             // writable loans to all tracked code, including other linked pages.
             let chain_exit = chaining && !matches!(block.terminator(), Terminator::Handler(_));
+            // The steps this launch was given, and whether the chain quantum
+            // (not the run budget or the tenure) set them.
+            let mut launch_steps = 1;
+            let mut launch_quantum_bound = false;
             let inline_ram = if block.has_inline_memory()
                 || (chain_exit && inline_memory && mmu::enabled(cpu))
             {
@@ -2358,17 +2394,16 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                             0 => u64::MAX,
                             left => left,
                         });
+                let bound = launch_bound(budget - blocks, until_quantum);
+                launch_quantum_bound = resident.is_some() && bound.quantum;
+                launch_steps = if resident.is_some() { bound.steps } else { 1 };
                 executor.execute_chain(
                     block,
                     executable,
                     cpu,
                     inline_ram,
                     ChainBudget {
-                        steps: if resident.is_some() {
-                            (budget - blocks).min(CHAIN_QUANTUM).min(until_quantum)
-                        } else {
-                            1
-                        },
+                        steps: launch_steps,
                         pending: control.map(|control| &control.0),
                         poll_mask,
                     },
@@ -2400,6 +2435,13 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 break RunStep::Done(Stop::BadExit(index));
             };
             work.executed_blocks += 1;
+            if launch_quantum_bound
+                && !result.table_miss
+                && result.preceding_blocks + 1 == launch_steps
+                && matches!(exit, BlockExit::Continue(_) | BlockExit::Indirect)
+            {
+                work.quantum_exits += 1;
+            }
             let instructions = block.guest().instructions().len() as u64;
             match exit {
                 BlockExit::Continue(pc) => {
@@ -2864,6 +2906,7 @@ mod tests {
                 memory_exits: 1,
                 code_flushes: 0,
                 tlb_invalidations: 0,
+                quantum_exits: 0,
                 chain: ChainWorkCounters::default(),
             }
         );

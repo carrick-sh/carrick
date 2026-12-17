@@ -5336,13 +5336,14 @@ impl<X: ExecuteBlock> Drop for SoftAarch64Vcpu<X> {
             let work = self.work;
             let chain = work.chain.work_entries();
             let mut counters =
-                [("", 0u64); 5 + carrick_softmmu::slow_path::ChainWorkCounters::WORK_COUNT];
+                [("", 0u64); 6 + carrick_softmmu::slow_path::ChainWorkCounters::WORK_COUNT];
             counters[0] = ("retired_instructions", work.retired_instructions);
             counters[1] = ("blocks", work.executed_blocks);
             counters[2] = ("dispatches", work.dispatches);
             counters[3] = ("memory_exits", work.memory_exits);
             counters[4] = ("decoded_blocks", work.decoded_blocks);
-            counters[5..].copy_from_slice(&chain);
+            counters[5] = ("quantum_exits", work.quantum_exits);
+            counters[6..].copy_from_slice(&chain);
             let records = carrick_softmmu::slow_path::CensusRecords {
                 isa: "a64",
                 vcpu: self.seat_lease.as_ref().map_or(0, |(slot, _)| *slot as u64),
