@@ -80,7 +80,7 @@ K1_TO='            let _ = hardware;'
 K2_FROM='        if let Some(seat) = self.bound().as_ref() {
             seat.kick();
         }'
-K2_TO='        let _ = self.bound();'
+K2_TO='        drop(self.bound());'
 
 mutant M4 "$dispatch" "inside the budget" "$M4_FROM" "$M4_TO"
 mutant K1 "$pool" "inside the budget" "$K1_FROM" "$K1_TO"
