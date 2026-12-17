@@ -1913,7 +1913,7 @@ impl PersistentExecutor for FakeExecutor {
     }
 }
 
-fn bootstrap(pid: i32) -> (Arc<Kernel>, KernelContext) {
+pub(super) fn bootstrap(pid: i32) -> (Arc<Kernel>, KernelContext) {
     let input = RootBootstrap::for_reference_model(
         pid,
         ThreadId::synthetic_for_tests(pid),
@@ -2280,7 +2280,7 @@ fn task_state_with_continuation(
     }
 }
 
-fn publish(context: &KernelContext, marker: u64) -> ExecutionGeneration {
+pub(super) fn publish(context: &KernelContext, marker: u64) -> ExecutionGeneration {
     context
         .thread()
         .publish_initial_task_state(task_state(context, marker))
