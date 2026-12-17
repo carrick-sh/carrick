@@ -234,7 +234,10 @@ pub(crate) fn prepare_native_child_exec<G: carrick_hal::GuestArch>(
         payload,
         |table, fd| dispatcher.native_descriptor_exec_source(table, fd),
         |files, target, argv, env| {
-            load_guest_arch_exec_image::<G>(&cap.loader, files, target, argv, env, false)
+            // Non-HVF carriers (soft A64, KVM) do not run HVF's host vvar stamper;
+            // request the syscall-backed no-fastpaths vDSO so `clock_gettime` and
+            // `getrandom` trap through `svc #0` while retaining `__kernel_rt_sigreturn`.
+            load_guest_arch_exec_image::<G>(&cap.loader, files, target, argv, env, true)
         },
     )
     .map_err(service_failure_from_errno)?;

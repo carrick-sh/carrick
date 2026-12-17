@@ -957,7 +957,7 @@ unsafe impl NativeRootCowAuthenticator for RegisteredStockRootAuthenticator {
         handle: carrick_el1_abi::El1MmHandle,
     ) -> Option<()> {
         stock
-            .is_live_registered_root(handle, execution.context.root)
+            .is_live_registered_root_execution(handle, execution)
             .then_some(())
     }
 }

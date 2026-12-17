@@ -4819,6 +4819,7 @@ const STALL_REPORT_AFTER: std::time::Duration = std::time::Duration::from_secs(1
 enum RootReadWaitEvidence {
     ZoneParkedObjectWait,
     ZoneParkedFutexWait,
+    ZoneParkedChildWait,
     Absent,
 }
 
@@ -4836,20 +4837,19 @@ fn root_read_wait_evidence(root: &carrick_kernel::kernel::Thread) -> RootReadWai
     if !matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. }) {
         return RootReadWaitEvidence::Absent;
     }
-    let evidence = if zone
+    let evidence = match zone
         .parked_futex_snapshot(reference)
-        .is_some_and(|wait| wait.registers.number == 98)
+        .map(|wait| wait.registers.number)
     {
-        RootReadWaitEvidence::ZoneParkedFutexWait
-    } else if !parked.holds_custody() {
-        RootReadWaitEvidence::Absent
-    } else {
-        match parked.object_wait_census() {
+        Some(98) => RootReadWaitEvidence::ZoneParkedFutexWait,
+        Some(260) => RootReadWaitEvidence::ZoneParkedChildWait,
+        _ if !parked.holds_custody() => RootReadWaitEvidence::Absent,
+        _ => match parked.object_wait_census() {
             Some(wait) if wait.queue != 0 && wait.operation != 0 => {
                 RootReadWaitEvidence::ZoneParkedObjectWait
             }
             _ => RootReadWaitEvidence::Absent,
-        }
+        },
     };
     if matches!(parked.claim(), carrick_el1_abi::Claim::Parked { .. })
         && carrick_kernel::el1_zone::thread_record_runs(reference, root.key()) == Some(false)
