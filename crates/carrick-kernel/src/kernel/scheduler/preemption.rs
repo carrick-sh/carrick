@@ -236,12 +236,12 @@ pub struct PreemptionState {
     pub(crate) demand_applied: DemandObservationSeq,
     pub(crate) event_sequence: Arc<AtomicU64>,
     pub(crate) clock: Arc<dyn MonotonicClock>,
-    pub(crate) shutdown: bool,
-    pub(crate) driver_attached: bool,
+    shutdown: bool,
+    driver_attached: bool,
     /// The running driver's host-fairness claim, taken by its own thread
     /// (`RunningDriver`) and retired by
     /// [`Self::stop_driver`], which every detach follows.
-    pub(crate) host_fairness: Option<super::HostFairnessOwner>,
+    pub(super) host_fairness: Option<super::HostFairnessOwner>,
 }
 
 impl fmt::Debug for PreemptionState {
@@ -453,7 +453,7 @@ impl PreemptionState {
 
     /// Stop the driver. Its fairness claim retires here, atomically with
     /// the stop: a stopped driver never holds host fairness.
-    pub fn stop_driver(&mut self) {
+    pub(super) fn stop_driver(&mut self) {
         self.shutdown = true;
         drop(self.host_fairness.take());
     }
@@ -462,7 +462,7 @@ impl PreemptionState {
         self.shutdown
     }
 
-    pub fn attach_driver(&mut self) -> Result<(), PreemptionDriverError> {
+    pub(super) fn attach_driver(&mut self) -> Result<(), PreemptionDriverError> {
         if self.driver_attached {
             return Err(PreemptionDriverError::AlreadyAttached);
         }
@@ -470,7 +470,7 @@ impl PreemptionState {
         Ok(())
     }
 
-    pub fn detach_driver(&mut self) {
+    pub(super) fn detach_driver(&mut self) {
         self.driver_attached = false;
         self.shutdown = false;
     }

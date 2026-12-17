@@ -13,7 +13,7 @@ use carrick_fatal::carrick_fatal;
 use parking_lot::{Condvar, Mutex};
 
 /// A running preemption driver's claim on fairness for host-loaded slots
-/// (`ZoneTables::assert_host_fairness_owner`, #4141): while the newest claim
+/// (`HostFairnessGrant`, #4141): while the newest claim
 /// is held, EL1 runs no slice clock on a slot that runs a host-loaded thread,
 /// and this scheduler's driver is that fairness's one owner. Only the
 /// driver's own thread takes it, once it runs
@@ -26,11 +26,11 @@ use parking_lot::{Condvar, Mutex};
 /// hold one.
 ///
 /// ```compile_fail,E0603
-/// fn hold(_owner: carrick_kernel::kernel::HostFairnessOwner) {}
+/// fn hold(_owner: carrick_kernel::kernel::scheduler::HostFairnessOwner) {}
 /// ```
 #[must_use = "dropping the claim hands fairness back to EL1's slice clock"]
 #[derive(Debug)]
-pub(crate) struct HostFairnessOwner {
+struct HostFairnessOwner {
     kernel: Arc<Kernel>,
     token: u64,
 }
