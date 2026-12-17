@@ -407,8 +407,19 @@ fn soft_zone_host_futex_wake_reaches_the_parked_ring_waiter() {
             carrick_guest_arch::UserVa::new(DATA_VA + WORD_OFFSET),
         )
         .expect("an aligned futex word");
+        use carrick_softcpu_aarch64_host::SoftKickHandle;
+        let before = SoftKickHandle::requests_on_current_thread();
         let wake = queue.wake(key, u32::MAX, 1);
+        let after = SoftKickHandle::requests_on_current_thread();
         carrick_kernel::el1_zone::hand_back(&wake.handed);
+        assert!(
+            after.0 > before.0,
+            "the futex wake must request a reschedule"
+        );
+        assert_eq!(
+            after.1, before.1,
+            "the futex wake issued a raw cancellation"
+        );
         *woken_by_host.lock().unwrap() = Some(wake.count);
     });
     let (run, elapsed) = run(
@@ -433,18 +444,14 @@ fn soft_zone_host_futex_wake_reaches_the_parked_ring_waiter() {
     assert_eq!(run.exit_code, 0, "the woken wait returns 0");
     // A placement wakes WFI through the scheduler SGI. Turning that same
     // request into host work as well strands a returning owner (#4208).
-    let (reschedules, kicks) = run
+    let reschedules = run
         .engine
         .backend()
         .with_el1_counters(|c| {
-            (
-                c.irq_taken[carrick_el1_abi::GIC_RESCHED_INTID as usize].load(Ordering::Acquire),
-                c.irq_taken[carrick_el1_abi::GIC_KICK_INTID as usize].load(Ordering::Acquire),
-            )
+            c.irq_taken[carrick_el1_abi::GIC_RESCHED_INTID as usize].load(Ordering::Acquire)
         })
         .expect("retained EL1 counters");
     assert!(reschedules > 0, "the host wake must reach EL1");
-    assert_eq!(kicks, 0, "a reschedule must not become a host kick");
     assert!(
         elapsed < LONG_WAIT,
         "the wake must end the wait before its {LONG_WAIT:?} timeout ({elapsed:?})"

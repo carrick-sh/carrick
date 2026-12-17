@@ -39,21 +39,34 @@ kill "$load_pid"
 wait "$load_pid" || true
 load_pid=
 
-for site in ring present; do
+for site in double ring present; do
     git restore --source=HEAD -- "$src"
     case "$site" in
-        ring) sed -i '/^        self\.seat\.ring();$/d' "$src" ;;
-        present) sed -i '/^                                self\.present_reschedule();$/d' "$src" ;;
+        double)
+            sed -i '/^        self\.seat\.control\.request_reschedule();$/a\        self.seat.kick();' "$src"
+            delta=$'1\t0'
+            assertion='the futex wake issued a raw cancellation'
+            ;;
+        ring)
+            sed -i '/^        self\.seat\.ring();$/d' "$src"
+            delta=$'0\t1'
+            assertion='the wake must end the wait before'
+            ;;
+        present)
+            sed -i '/^                                self\.present_reschedule();$/d' "$src"
+            delta=$'0\t1'
+            assertion='the host wake must reach EL1'
+            ;;
     esac
-    [[ $(git diff --numstat -- "$src") == $'0\t1\t'"$src" ]] || exit 2
+    [[ $(git diff --numstat -- "$src") == "$delta"$'\t'"$src" ]] || exit 2
     rc=0
     run_wake "$site" || rc=$?
     if [[ $rc != 101 ]] || ! grep -Fq "    $test_name" "$logs/$site.log" ||
-       ! grep -Eq 'the host wake must reach EL1|the wake must end the wait before' "$logs/$site.log"; then
+       ! grep -Fq "$assertion" "$logs/$site.log"; then
         echo "$site: no matching assertion (exit $rc)"
         cat "$logs/$site.log"
         exit 1
     fi
     echo "$site: KILLED (exit $rc)"
-    grep -E 'the host wake must reach EL1|the wake must end the wait before' "$logs/$site.log"
+    grep -F "$assertion" "$logs/$site.log"
 done
