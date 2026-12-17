@@ -650,6 +650,14 @@ impl ZoneDemandTarget for super::scheduler::Scheduler {
     }
 }
 
+/// The newest host-fairness claim's token and the last one issued
+/// (`Kernel::claim_host_fairness`).
+#[derive(Debug, Default)]
+struct HostFairnessClaims {
+    owner: u64,
+    issued: u64,
+}
+
 /// One backend-neutral Linux kernel instance.
 #[derive(Debug)]
 pub struct Kernel {
@@ -666,6 +674,11 @@ pub struct Kernel {
     /// carriers deliver `WORK_PORT` zone-demand notices only to their own
     /// scheduler (#4142 review P0-2).
     zone_demand_scheduler: Mutex<Option<std::sync::Weak<dyn ZoneDemandTarget>>>,
+    /// The newest host-fairness claim (`Scheduler::claim_host_fairness`,
+    /// #4142 review P1): its token (0 when none) and the last one issued.
+    /// Claims and releases serialize here, so a release's clear never
+    /// lands after a newer claim's set.
+    host_fairness: Mutex<HostFairnessClaims>,
     domain: Arc<KernelDomain>,
     registry: Registry,
     ids: IdRegistry,
@@ -1725,6 +1738,31 @@ impl Kernel {
     /// Bind this kernel's live preemption-driven scheduler so carrier-zone
     /// host-work boundaries (`el1_delegation::deliver_boundary_wakes`)
     /// recompute fairness demand on THIS kernel's scheduler (#4142 P0-2).
+    /// Make a new host-fairness claim the newest and take fairness for
+    /// host-loaded slots from EL1's slice clock; returns its token.
+    pub(crate) fn claim_host_fairness(&self) -> u64 {
+        let mut claims = self.host_fairness.lock();
+        claims.issued = claims.issued.wrapping_add(1).max(1);
+        claims.owner = claims.issued;
+        if let Some(zone) = crate::el1_zone::zone() {
+            zone.set_host_fairness_owner(true);
+        }
+        claims.owner
+    }
+
+    /// Release the claim `token`: hand fairness back to EL1 only while it
+    /// is still the newest claim.
+    pub(crate) fn release_host_fairness(&self, token: u64) {
+        let mut claims = self.host_fairness.lock();
+        if claims.owner != token {
+            return;
+        }
+        claims.owner = 0;
+        if let Some(zone) = crate::el1_zone::zone() {
+            zone.set_host_fairness_owner(false);
+        }
+    }
+
     pub(crate) fn attach_zone_demand_scheduler(
         &self,
         scheduler: std::sync::Weak<super::scheduler::Scheduler>,
@@ -1999,6 +2037,7 @@ impl Kernel {
             ipc: Mutex::new(None),
             ipc_once: std::sync::OnceLock::new(),
             zone_demand_scheduler: Mutex::new(None),
+            host_fairness: Mutex::new(HostFairnessClaims::default()),
             hvpatch_child_token_issuer,
             hvpatch_child_token_verifier,
             observations: Mutex::new(observations),
