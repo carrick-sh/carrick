@@ -1996,7 +1996,6 @@ surfaces = [
   { path = "crates/carrick-vmm-soft/build.rs", contracts = [] },
   { path = "crates/carrick-vmm-soft/src/backend.rs", contract = "softmmu.x86.tlb-walker" },
   { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "kernel.el1.thread-lifecycle" },
-  { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "kernel.scheduler.host-wait-handoff" },
   { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "softmmu.x86.tlb-walker" },
   { path = "crates/carrick-vmm-soft/src/carrier.rs", contract = "x86.softcpu.block-clock" },
   { path = "crates/carrick-vmm-soft/src/clock_tests.rs", contract = "x86.softcpu.block-clock" },
