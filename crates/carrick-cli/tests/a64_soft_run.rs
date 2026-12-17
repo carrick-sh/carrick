@@ -370,9 +370,39 @@ fn soft_run_bounded(
     soft_run_bounded_with_release(rootfs, command, bound, false)
 }
 
+/// [`soft_run_bounded`] for a command with arguments (`argv[0]` first).
+fn soft_run_bounded_argv(
+    rootfs: &Path,
+    argv: &[&str],
+    bound: Duration,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
+    soft_run_bounded_inner(rootfs, argv, bound, false)
+}
+
 fn soft_run_bounded_with_release(
     rootfs: &Path,
     command: &str,
+    bound: Duration,
+    release_after_host_wait: bool,
+) -> (
+    Option<i32>,
+    Vec<u8>,
+    String,
+    serde_json::Value,
+    Option<String>,
+) {
+    soft_run_bounded_inner(rootfs, &[command], bound, release_after_host_wait)
+}
+
+fn soft_run_bounded_inner(
+    rootfs: &Path,
+    argv: &[&str],
     bound: Duration,
     release_after_host_wait: bool,
 ) -> (
@@ -407,7 +437,8 @@ fn soft_run_bounded_with_release(
                 dir.path().file_name().unwrap().to_string_lossy()
             ),
         )
-        .args(["--", command])
+        .arg("--")
+        .args(argv)
         .stdin(if release_after_host_wait {
             std::process::Stdio::piped()
         } else {
@@ -974,6 +1005,73 @@ fn soft_run_static_go_os_pipe_netpoller_roundtrip_exits_zero() {
         forwarded_syscall_count(&record, 441),
         0,
         "ring-first epoll_pwait2(441) forwarded calls to the host: {record}"
+    );
+}
+
+/// #4172 P0-1: a static Go `main` parsing math/big TestIssue45910's
+/// huge-exponent rationals exits 0 with every case's verdict. On #4172's
+/// 5aed4caf2b the soft A64 go-math_big row stopped making progress at that
+/// test for 332 s (run 49965650247) while its earlier 191 tests passed.
+#[test]
+fn soft_run_static_go_big_rat_huge_exponents_exit_zero() {
+    let rootfs = go_fixture_rootfs("a64_go_big_rat_exponent", "big_rat_exponent");
+    let (status, out, stderr, record, stall) =
+        soft_run_bounded(rootfs.path(), "/big_rat_exponent", Duration::from_secs(180));
+    let expected = "1e-1000001 ok=false\n1e-1000000 ok=true\n1e+1000000 ok=true\n\
+                    1e+1000001 ok=false\n0p1000000000000 ok=true\n1p-10000001 ok=false\n\
+                    1p-10000000 ok=true\n1p+10000000 ok=true\n1p+10000001 ok=false\n\
+                    1.770p02041010010011001001 ok=false\nrat exponents done\n";
+    assert_eq!(
+        (status, String::from_utf8_lossy(&out).as_ref()),
+        (Some(0), expected),
+        "static Go math/big huge-exponent parse did not exit 0 on soft A64: {record}; stall: {stall:?}; stderr: {stderr}"
+    );
+}
+
+/// #4172 P0-1, the row's own shape: the host toolchain's static math/big
+/// test binary, run as the go-math_big language row runs it (`-test.short
+/// -test.run Test`), passes. On #4172's 5aed4caf2b the row passed 191 tests
+/// in about 27 s and then made no progress in TestIssue45910 for 332 s
+/// (run 49965650247); its parent passed all 231 in 31 s.
+#[test]
+fn soft_run_static_go_math_big_short_tests_pass() {
+    let rootfs = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let build = Command::new(go_tool())
+        .timeout(Duration::from_secs(600))
+        .env("CGO_ENABLED", "0")
+        .env("GOOS", "linux")
+        .env("GOARCH", "arm64")
+        .env("GOCACHE", cache.path())
+        .args(["test", "-c", "-trimpath", "-o"])
+        .arg(rootfs.path().join("math_big.test"))
+        .arg("math/big")
+        .output()
+        .expect("run go test -c math/big (the hosted arm64 runner image carries Go)");
+    assert!(
+        build.status.success(),
+        "go test -c math/big: {}; stderr: {}",
+        build.status,
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let (status, out, stderr, record, stall) = soft_run_bounded_argv(
+        rootfs.path(),
+        &[
+            "/math_big.test",
+            "-test.short",
+            "-test.run",
+            "Test",
+            "-test.v",
+        ],
+        Duration::from_secs(300),
+    );
+    let out = String::from_utf8_lossy(&out);
+    let last = out.lines().rev().take(4).collect::<Vec<_>>();
+    assert_eq!(
+        (status, out.lines().last()),
+        (Some(0), Some("PASS")),
+        "math/big -test.short did not pass on soft A64; last lines {last:?}; \
+         record: {record}; stall: {stall:?}; stderr: {stderr}"
     );
 }
 
