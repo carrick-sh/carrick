@@ -12,12 +12,6 @@ use std::time::Instant;
 use carrick_fatal::carrick_fatal;
 use parking_lot::{Condvar, Mutex};
 
-/// The newest [`HostFairnessOwner`]'s token (0: none). Claims and releases
-/// serialize on it, so a release's clear can never land after a newer
-/// claim's set.
-static HOST_FAIRNESS_OWNER: Mutex<u64> = Mutex::new(0);
-static HOST_FAIRNESS_TOKENS: AtomicU64 = AtomicU64::new(1);
-
 /// A running preemption driver's claim on fairness for host-loaded slots
 /// (`ZoneTables::set_host_fairness_owner`, #4141): while the newest claim is
 /// held, EL1 runs no slice clock on a slot that runs a host-loaded thread,
@@ -29,8 +23,10 @@ static HOST_FAIRNESS_TOKENS: AtomicU64 = AtomicU64::new(1);
 /// It is linear: not constructible outside this crate, not cloneable.
 ///
 /// ```compile_fail,E0451
-/// fn forge() -> carrick_kernel::kernel::HostFairnessOwner {
-///     carrick_kernel::kernel::HostFairnessOwner { token: 1 }
+/// fn forge(
+///     kernel: std::sync::Arc<carrick_kernel::kernel::Kernel>,
+/// ) -> carrick_kernel::kernel::HostFairnessOwner {
+///     carrick_kernel::kernel::HostFairnessOwner { kernel, token: 1 }
 /// }
 /// ```
 ///
@@ -50,19 +46,13 @@ static HOST_FAIRNESS_TOKENS: AtomicU64 = AtomicU64::new(1);
 #[must_use = "dropping the claim hands fairness back to EL1's slice clock"]
 #[derive(Debug)]
 pub struct HostFairnessOwner {
+    kernel: Arc<Kernel>,
     token: u64,
 }
 
 impl Drop for HostFairnessOwner {
     fn drop(&mut self) {
-        let mut owner = HOST_FAIRNESS_OWNER.lock();
-        if *owner != self.token {
-            return;
-        }
-        *owner = 0;
-        if let Some(zone) = crate::el1_zone::zone() {
-            zone.set_host_fairness_owner(false);
-        }
+        self.kernel.release_host_fairness(self.token);
     }
 }
 
@@ -6237,15 +6227,12 @@ impl Scheduler {
         if !preemption.is_driver_attached() || preemption.is_shutdown() {
             return Err(PreemptionDriverError::NotAttached);
         }
-        let mut owner = HOST_FAIRNESS_OWNER.lock();
-        let token = HOST_FAIRNESS_TOKENS.fetch_add(1, Ordering::Relaxed);
-        *owner = token;
-        if let Some(zone) = crate::el1_zone::zone() {
-            zone.set_host_fairness_owner(true);
-        }
-        drop(owner);
+        let token = self.kernel.claim_host_fairness();
         drop(preemption);
-        Ok(HostFairnessOwner { token })
+        Ok(HostFairnessOwner {
+            kernel: Arc::clone(&self.kernel),
+            token,
+        })
     }
 
     /// Re-anchor `running`'s fairness slice after an EL1 signal-delivery or
