@@ -443,6 +443,23 @@ fn soft_run_bounded_inner(
         Some(status) => (status.code(), None),
         None => {
             let threads = stalled_threads(child.id(), Duration::from_millis(500));
+            // DIAGNOSTIC ONLY (never lands): sample the stalled carrier's host
+            // stacks with gdb three times, one second apart.
+            let gdb = std::process::Command::new("sudo")
+                .args([
+                    "-n",
+                    "sh",
+                    "-c",
+                    &format!(
+                        "command -v gdb >/dev/null || {{ apt-get update -qq >/dev/null 2>&1; apt-get install -y -qq gdb >/dev/null 2>&1; }}; \
+                         for i in 1 2 3; do echo \"== sample $i\"; gdb -p {} -batch -nx -ex 'set pagination off' -ex 'info threads' -ex 'thread apply all bt 48' 2>&1 | grep -v '^\\[New LWP\\|^Reading\\|^Downloading\\|^warning: could not find'; sleep 1; done",
+                        child.id()
+                    ),
+                ])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_else(|error| format!("no gdb: {error}"));
+            let threads = format!("{threads}\nGDB SAMPLES:\n{gdb}\nEND GDB SAMPLES\n");
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
                 .status();
@@ -875,7 +892,7 @@ fn soft_run_static_go_os_pipe_netpoller_roundtrip_exits_zero() {
 fn soft_run_static_go_big_rat_huge_exponents_exit_zero() {
     let rootfs = go_fixture_rootfs("a64_go_big_rat_exponent", "big_rat_exponent");
     let (status, out, stderr, record, stall) =
-        soft_run_bounded(rootfs.path(), "/big_rat_exponent", Duration::from_secs(180));
+        soft_run_bounded(rootfs.path(), "/big_rat_exponent", Duration::from_secs(90));
     let expected = "1e-1000001 ok=false\n1e-1000000 ok=true\n1e+1000000 ok=true\n\
                     1e+1000001 ok=false\n0p1000000000000 ok=true\n1p-10000001 ok=false\n\
                     1p-10000000 ok=true\n1p+10000000 ok=true\n1p+10000001 ok=false\n\
