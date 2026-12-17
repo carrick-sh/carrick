@@ -17,7 +17,7 @@ use parking_lot::{Condvar, Mutex};
 /// is held, EL1 runs no slice clock on a slot that runs a host-loaded thread,
 /// and this scheduler's driver is that fairness's one owner. Only the
 /// driver's own thread takes it, once it runs
-/// ([`Scheduler::serve_preemption_driver`]); it lives in the scheduler's
+/// (`RunningDriver`); it lives in the scheduler's
 /// preemption state, and stopping the driver retires it under the same lock
 /// ([`PreemptionState::stop_driver`]). Dropping it clears the zone's bit only
 /// while it is still the newest claim, so neither a retiring owner nor an
@@ -56,6 +56,7 @@ use super::objects::{
 
 mod driver;
 pub use driver::PreemptionDriver;
+pub(super) use driver::RunningDriver;
 pub mod preemption;
 pub use preemption::{
     BindingResidency, BindingResidencySnapshot, DeadlineEntry, DeliveryOutcome, DemandTicket,
@@ -6190,7 +6191,7 @@ impl Scheduler {
 
     /// Attach a preemption driver to this scheduler ([`PreemptionDriver`]).
     /// Attaching alone does not take fairness from EL1: only the driver's
-    /// thread, once it runs, claims it ([`Self::serve_preemption_driver`]).
+    /// thread, once it runs, claims it (`RunningDriver`).
     fn attach_preemption_driver(self: &Arc<Self>) -> Result<(), PreemptionDriverError> {
         self.preemption.lock().attach_driver()?;
         self.kernel
@@ -6206,37 +6207,21 @@ impl Scheduler {
         self.preemption.lock().detach_driver();
     }
 
-    /// The preemption driver thread's body ([`PreemptionDriver::start`]).
-    ///
-    /// The running thread, and only it, claims host fairness: under the
-    /// preemption lock and only while the driver is attached and not stopped,
-    /// so a stop either precedes the claim (refused) or retires it
-    /// ([`PreemptionState::stop_driver`]). `running` reports that the claim
-    /// settled, so `start` returns with fairness in the driver's hands.
-    fn serve_preemption_driver(&self, running: std::sync::mpsc::SyncSender<()>) {
-        // Refused only on a scheduler already stopped: its driver serves no
-        // fairness and EL1 keeps its slice clock.
-        let _ = self.claim_host_fairness();
-        let _ = running.send(());
-        while let PreemptionWork::Due(requests) = self.wait_preemption_work() {
-            for req in requests {
-                self.deliver_preemption(req);
-            }
-        }
-    }
-
-    /// Claim fairness for host-loaded slots for this scheduler's running
-    /// preemption driver. Refused (zone unchanged) unless the driver is
-    /// attached and not stopped; a claim already held stands.
-    fn claim_host_fairness(&self) -> Result<(), PreemptionDriverError> {
-        let mut preemption = self.preemption.lock();
-        if !preemption.is_driver_attached() || preemption.is_shutdown() {
+    /// Claim fairness for the running driver under the same lock used by
+    /// stop. Refusal leaves the zone untouched.
+    fn claim_host_fairness(driver: &RunningDriver<'_>) -> Result<(), PreemptionDriverError> {
+        let scheduler = driver.scheduler();
+        let mut preemption = scheduler.preemption.lock();
+        if !preemption.is_driver_attached()
+            || preemption.is_shutdown()
+            || scheduler.queue.inner.lifecycle() != QueueLifecycle::Open
+        {
             return Err(PreemptionDriverError::NotAttached);
         }
         if preemption.host_fairness.is_none() {
             preemption.host_fairness = Some(HostFairnessOwner {
-                kernel: Arc::clone(&self.kernel),
-                token: self.kernel.claim_host_fairness(),
+                kernel: Arc::clone(&scheduler.kernel),
+                token: Kernel::claim_host_fairness(driver),
             });
         }
         Ok(())
