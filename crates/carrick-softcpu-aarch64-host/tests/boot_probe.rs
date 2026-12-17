@@ -1570,6 +1570,53 @@ fn a_chained_launch_before_the_quantum_ends_where_the_quantum_is_met() {
     );
 }
 
+/// #4171 one-host A/B workload (`scripts/mutants/4171-ab-pairs.sh` times it
+/// against the parent's launch bound): a resident native loop through the
+/// production `run_controlled` with the monitor closed, for
+/// `CARRICK_A64_CHAIN_BENCH_BLOCKS` blocks (default 2^28). It asserts only
+/// that the run spent its budget, and prints its work and elapsed time.
+#[test]
+#[ignore = "one-host A/B workload for #4171, run by scripts/mutants/4171-ab-pairs.sh"]
+fn closed_monitor_chain_throughput() {
+    const LOOP: u64 = 0x4000;
+    let blocks = std::env::var("CARRICK_A64_CHAIN_BENCH_BLOCKS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1u64 << 28);
+    let control = RunControl::default();
+    let mut memory = Pages::default();
+    // add x5, x5, #1; eor x6, x6, x5; b to add.
+    load_words(&mut memory, LOOP, &[0x9100_04a5, 0xca05_00c6, 0x17ff_fffe]);
+    let mut cpu = el1_at(LOOP);
+    let mut runner = HostBlockRunner::new().unwrap().with_chaining(true);
+    let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+    let start = std::time::Instant::now();
+    let report = run_controlled(
+        &mut cpu,
+        &mut ExclusiveMonitor::default(),
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        blocks,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut DispatchCache::default(),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(
+        (report.stop, report.blocks, x(&cpu, 5)),
+        (Stop::Budget, blocks, blocks)
+    );
+    println!(
+        "CHAIN_BENCH blocks={blocks} dispatches={} quantum_exits={} elapsed_ns={}",
+        report.work.dispatches,
+        report.work.quantum_exits,
+        elapsed.as_nanos()
+    );
+}
+
 /// #4171: a closed-monitor chained launch is bounded by the step budget, not
 /// by [`CHAIN_QUANTUM`]: a resident self loop spends any budget in exactly one
 /// launch, and stops on it exactly.
