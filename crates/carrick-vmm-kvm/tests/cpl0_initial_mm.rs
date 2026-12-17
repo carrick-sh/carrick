@@ -8001,7 +8001,7 @@ fn reschedule_owed_during_user_page_fault_defers_and_preempts_in_user_spin() {
 #[test]
 fn leader_save_point_defers_and_refuses_detach_on_kvm_in_flight_event_and_shadow() {
     use carrick_hal::carrier::stop::{LeaderSavePoint, TransientSaveReason};
-    use carrick_vmm_kvm::cpl0_boot::StoppedCpu;
+    use carrick_vmm_kvm::cpl0_boot::{PendingEvent, StoppedCpu};
     use carrick_x86::interrupts::{KICK_VECTOR, RESCHED_VECTOR};
 
     for vector in [RESCHED_VECTOR, KICK_VECTOR] {
@@ -8046,6 +8046,9 @@ fn leader_save_point_defers_and_refuses_detach_on_kvm_in_flight_event_and_shadow
         carrier
             .load_guest_mm(&image, &[], &[], InitialReservationLimits::UNLIMITED)
             .expect("shared MM owner");
+        carrier
+            .fixture_stop_before_user_rip(0, image.entry)
+            .expect("reach the real user entry before interrupt delivery");
         assert_eq!(
             carrier.fixture_stopped_cpu(0).expect("pre-injection state"),
             StoppedCpu::UserInterruptible,
@@ -8054,6 +8057,13 @@ fn leader_save_point_defers_and_refuses_detach_on_kvm_in_flight_event_and_shadow
         carrier
             .fixture_stop_delivering_interrupt(0, vector)
             .expect("arm injected interrupt on slot 0");
+        assert_eq!(
+            carrier.fixture_stopped_cpu(0).expect("in-flight vector"),
+            StoppedCpu::UserEventPending {
+                event: PendingEvent::Interrupt { vector },
+                rip: image.entry,
+            }
+        );
         let workers = carrier.into_worker_parts(8).expect("worker handoff");
         let (root, factory) = workers.into_factory(carrick_kernel::dispatch::serve_native_entropy);
         let task = root.binding().task();
