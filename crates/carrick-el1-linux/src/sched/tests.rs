@@ -1191,6 +1191,114 @@ fn an_el1_futex_wake_always_finishes_in_ring() {
     assert_eq!(zone.record(b).result(), 1, "the index that fired");
 }
 
+/// #4142 review P0 (a cross-vCPU EL1 wake onto a host-loaded slot): with a
+/// neutral host scheduler owning fairness, EL1 runs no slice clock on a
+/// slot that runs a host-loaded thread (`slot_host_loaded_on_scheduler`),
+/// and the reschedule SGI a wake owes that slot stays in the guest: its
+/// IRQ decision returns `Served`. A ring thread on SLOT that wakes a waiter
+/// onto busy, host-loaded OTHER must therefore owe the host its boundary
+/// (the waker's pending-host-work doorbell, whose settlement recomputes
+/// zone demand: `kernel::scheduler::tests::serial_host::
+/// an_el1_wake_doorbell_boundary_is_fairness_demand_on_its_cpu`), or the
+/// waiter never runs while OTHER's loaded thread spins. Without a host
+/// fairness owner the same wake owes nothing: OTHER's own slice clock runs.
+#[test]
+fn an_el1_wake_onto_another_host_loaded_slot_owes_the_host_a_demand_boundary() {
+    const OTHER: SlotId = SlotId::new(4);
+    const OTHER_SGI: u64 = 0x0000_0000_00b0_0077;
+    let scenario = |fairness_owner: bool| {
+        let zone = zone();
+        // SLOT runs guest CPU 0 and OTHER guest CPU 1, each busy running a
+        // host-loaded thread.
+        for (slot, cpu) in [(SLOT, 0), (OTHER, 1)] {
+            assert!(zone.reset_slot(slot));
+            host_publish(&zone, slot, MM, Some(cpu), 0);
+            zone.enter_guest(slot);
+        }
+        zone.slot(OTHER).set_sgi_target(OTHER_SGI);
+        zone.set_host_fairness_owner(fairness_owner);
+        assert_eq!(zone.slot_host_loaded_on_scheduler(OTHER), fairness_owner);
+        // The waiter may only run on CPU 1: OTHER's.
+        let word = AtomicU32::new(0);
+        let uaddr = word.as_ptr() as u64;
+        let waiter = zone
+            .alloc_record(ThreadIdentity {
+                affinity: 1 << 1,
+                ..identity(202)
+            })
+            .unwrap();
+        assert!(zone.mark_native_owned(waiter));
+        // SAFETY: freshly allocated and unpublished.
+        unsafe {
+            *zone.record(waiter).ctx_mut() =
+                Aarch64ParkedContext::from_register(thread_ctx(0xB, uaddr), TTBR_MM, MM, 1)
+        };
+        let seq = zone.next_seq(waiter);
+        {
+            let guard = zone
+                .lock(ZoneTables::bucket_of_with_context(MM, uaddr), &HostWait)
+                .unwrap();
+            zone.enqueue(&guard, waiter, seq, MM, uaddr, u32::MAX, 0)
+                .unwrap();
+        }
+        zone.publish_park(waiter, seq);
+
+        // The production EL1 futex wake on SLOT.
+        let task = task_for(101);
+        let (mut frame, mut cpu) = live(0xA, uaddr, FUTEX_WAKE_PRIVATE, 1);
+        let served = serve_on(SLOT, &mut frame, &task, &zone, &mut cpu, counters());
+        assert_eq!(served, RETURNED);
+        assert_eq!(frame.x[0], 1, "one waiter woken");
+        assert_eq!(
+            zone.record(waiter).claim(),
+            Claim::Queued { slot: OTHER, seq }
+        );
+        assert_eq!(zone.slot(SLOT).queued(), 0, "nothing queued on the waker");
+        assert_eq!(
+            cpu.sgis,
+            [OTHER_SGI | (u64::from(GIC_RESCHED_INTID) << 24)],
+            "OTHER is sent its reschedule SGI either way"
+        );
+
+        // OTHER's EL1 takes that SGI. With a fairness owner it runs no slice
+        // clock for its host-loaded thread: the SGI alone never reaches the
+        // host scheduler.
+        let other_task = task_for(303);
+        let (mut other_frame, mut other_cpu) = live(0xC, 0x1000, FUTEX_WAKE_PRIVATE, 1);
+        other_frame.slot = u64::from(OTHER.raw());
+        other_cpu.pending.push_back(GIC_RESCHED_INTID);
+        let other_action = Sched {
+            handoff: None,
+            zone: &zone,
+            slot: OTHER,
+            task: &other_task,
+            cpu: &mut other_cpu,
+            user: &HardwareUserWord,
+            counters: counters(),
+        }
+        .serve_irq(&mut other_frame);
+        assert_eq!(other_action, carrick_el1_abi::Action::Served);
+        assert_eq!(
+            other_cpu.timer.is_some(),
+            !fairness_owner,
+            "EL1 arms OTHER's slice clock only without a host fairness owner"
+        );
+        assert!(!other_task.linux.has_pending_host_work());
+        task.linux.has_pending_host_work()
+    };
+
+    assert!(
+        scenario(true),
+        "a wake onto another host-loaded slot must ring the waker's host-work \
+         doorbell so the neutral scheduler recomputes that CPU's demand"
+    );
+    assert!(
+        !scenario(false),
+        "without a host fairness owner the target's own slice clock serves the \
+         waiter: the waker owes the host nothing"
+    );
+}
+
 /// Timer preemption at EL0: a thread queued behind a compute loop runs once
 /// its slice has passed, and the preempted loop later resumes with exactly
 /// its registers (no syscall result applied); neither ever left the guest.
