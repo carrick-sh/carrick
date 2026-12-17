@@ -3408,8 +3408,9 @@ mod tests {
     }
 
     /// #4206 C10. Keep the root dormant so the second physical CPU has
-    /// no work. With HLT exiting enabled the production ring's sti/hlt
-    /// yields the seat to the host wait, without a kick or a task lease.
+    /// no work. Ring the APIC after the real sti/hlt has parked, with no
+    /// pending vector or carrier cancellation. The resulting Halt yields
+    /// the taskless seat to the host wait.
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
     #[test]
     fn soft_peer_halt_returns_to_the_host_wait() {
@@ -3465,7 +3466,14 @@ mod tests {
             InitialReservationLimits::UNLIMITED,
         )
         .unwrap();
-        machine.exit_on_peer_hlt();
+        let apic = machine
+            .machine()
+            .context()
+            .lapic()
+            .cluster()
+            .expect("production APIC cluster")
+            .node(1)
+            .expect("CPU 1's APIC");
         let pool = assemble_cpl0_root_pool(
             machine,
             &root,
@@ -3484,7 +3492,15 @@ mod tests {
         let mut peer = pool.factory.create(&registration).unwrap();
         assert!(peer.has_physical_idle_lane());
         peer.arm_guest_idle().unwrap();
-        let verdict = peer.wait_in_guest().expect("dispatch the idle peer's halt");
+        let wake = std::thread::spawn(move || {
+            // The park publishes enrolment under the APIC wait lock.
+            // A carrier kick here would consume the HLT as a cancellation.
+            assert!(apic.wait_until_parked(std::time::Duration::from_secs(5)));
+            apic.kick();
+        });
+        let result = peer.wait_in_guest();
+        wake.join().unwrap();
+        let verdict = result.expect("dispatch the idle peer's halt");
         assert!(
             matches!(verdict, GuestIdleExit::Unsupported),
             "HLT must yield to the host wait"
