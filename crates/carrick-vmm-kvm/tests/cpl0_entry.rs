@@ -6122,16 +6122,9 @@ die:
     assert_eq!(record.cs & 3, 3);
 }
 
-/// #4076: the idle seat's half of the one fault-record arm, through the
-/// runtime's `Cpl0ExitService::service_stop`. The root and every thread it
-/// clones may run only on CPU 1 (affinity 2), the idle peer: the root starts
-/// on the executor's loaded CPU 0, clones a sibling that EL1 can queue only
-/// on CPU 1, and parks in `FUTEX_WAIT`. The sibling raises #UD there, so its
-/// fault doorbell stops the idle peer, never the loaded seat, and the record
-/// is captured by the idle arm (charge the idle stop, disarm the idle kick,
-/// capture from `StoppedSeat::IdlePeer`, publish `InitialProcessExit::Fault`).
-/// `idle_peer_user_fault_doorbell_publishes_fault_record` lets EL1 place the
-/// sibling on either CPU, so either arm can capture its record.
+/// #4076: exercise a thread sibling with inherited CPU 1 affinity. A
+/// same-MM sibling can be switched onto a loaded seat. The fork witness
+/// below exercises the idle peer with an independent address space.
 #[test]
 fn idle_seat_user_fault_doorbell_publishes_fault_record() {
     let asm = r#"
@@ -6181,7 +6174,7 @@ _start:
     jmp 1b
 
 sibling_fault:
-    /* #UD (vector 6 -> FAULT_DOORBELL_PORT) on the idle peer, with a
+    /* #UD (vector 6 -> FAULT_DOORBELL_PORT) on the sibling, with a
      * high-bit, asymmetric rax the record must carry whole. */
     movabs $0x8badf00d40760002, %rax
     ud2
@@ -6205,15 +6198,59 @@ die:
         .expect("idle seat fault doorbell must publish FaultDoorbellRecord");
     assert_eq!(record.vector, 6);
     assert_eq!(record.cs & 3, 3);
-    // Every record word came from the idle peer's own re-entries.
+    // Keep the sibling's register intact across all record-word entries.
     assert_eq!(record.saved_rax, 0x8bad_f00d_4076_0002);
+}
+
+/// A forked child inherits CPU 1 while the loaded parent waits for it.
+/// Unlike a thread clone it has its own MM, so it cannot resume as a
+/// switched member of the parent's loaded space.
+#[test]
+fn idle_child_user_fault_doorbell_publishes_fault_record() {
+    let asm = r#"
+.global _start
+.text
+_start:
+    mov $57, %eax
+    syscall
+    test %eax, %eax
+    js fail
+    jz child
+    mov %eax, %edi
+    lea status(%rip), %rsi
+    xor %edx, %edx
+    xor %r10d, %r10d
+    mov $61, %eax
+    syscall
+fail:
+    mov $94, %edi
+    mov $231, %eax
+    syscall
+    ud2
+child:
+    movabs $0x9badf00d40760003, %rax
+    ud2
+.section .bss
+.balign 4
+status: .space 4
+"#;
+    let elf = compile_static_gas_witness(asm);
+    let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).expect("ELF program");
+    let outcome = kvm_pool_fixture::try_run_program_with_root_affinity(&program, 32, 2, |_| {})
+        .expect("idle child fault run");
+    assert_eq!(outcome.run.terminating_signal, Some(libc::SIGILL));
+    assert_eq!(outcome.run.exit_code, 128 + libc::SIGILL);
+    let record = outcome.fault_record.expect("idle child fault record");
+    assert_eq!(record.vector, 6);
+    assert_eq!(record.cs & 3, 3);
+    assert_eq!(record.saved_rax, 0x9bad_f00d_4076_0003);
 }
 
 /// #4057: the loaded seat's half of the one fault-record arm. The root may
 /// run only on CPU 0 (affinity 1), the executor's claimed and loaded seat,
 /// and raises #UD there before any syscall, so its fault doorbell stops a
 /// loaded CPU and the record is captured by re-entering that loaded task.
-/// The idle peer's half is `idle_peer_user_fault_doorbell_publishes_fault_record`.
+/// The idle peer's half is `idle_child_user_fault_doorbell_publishes_fault_record`.
 #[test]
 fn loaded_seat_user_fault_doorbell_publishes_fault_record() {
     let asm = r#"
