@@ -6,47 +6,17 @@
 use carrick_softcpu_aarch64::dispatch::{ExecuteBlock, Stop, run};
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, AtomicWidth, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape,
-    ExclusiveToken, ExclusiveValue, ExclusiveView, GuestMemory, MemoryFault, Outcome, execute,
+    AtomicOrdering, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape, ExclusiveToken,
+    ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
 };
 use carrick_softcpu_aarch64::mmu::Stage1Error;
 use carrick_softcpu_aarch64::state::*;
 use carrick_softcpu_aarch64::translate::{BlockLimits, GuestInstruction, TranslatedBlock};
 use carrick_softcpu_aarch64::{Gpr, OperandRegister};
+use carrick_softmmu::ExclusiveFrame;
 use std::collections::BTreeMap;
 
 const PAGE: u64 = 4096;
-
-/// Same-width atomic views of the test bytes at `ptr`, as a provider hands
-/// them to `ExclusiveGranuleTable::exclusive_load`.
-///
-/// # Safety
-///
-/// `ptr` is valid for reads of `shape.bytes()` bytes for `'a` and aligned to
-/// the shape's element width.
-unsafe fn test_view<'a>(ptr: *const u8, shape: ExclusiveShape) -> ExclusiveView<'a> {
-    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
-    unsafe {
-        match shape {
-            ExclusiveShape::Scalar(AtomicWidth::U8) => ExclusiveView::U8(&*ptr.cast::<AtomicU8>()),
-            ExclusiveShape::Scalar(AtomicWidth::U16) => {
-                ExclusiveView::U16(&*ptr.cast::<AtomicU16>())
-            }
-            ExclusiveShape::Scalar(AtomicWidth::U32) => {
-                ExclusiveView::U32(&*ptr.cast::<AtomicU32>())
-            }
-            ExclusiveShape::Scalar(AtomicWidth::U64) => {
-                ExclusiveView::U64(&*ptr.cast::<AtomicU64>())
-            }
-            ExclusiveShape::PairU64 => {
-                ExclusiveView::PairU64(&*ptr.cast::<AtomicU32>(), &*ptr.add(4).cast::<AtomicU32>())
-            }
-            ExclusiveShape::PairU128 => {
-                ExclusiveView::PairU128(&*ptr.cast::<AtomicU64>(), &*ptr.add(8).cast::<AtomicU64>())
-            }
-        }
-    }
-}
 
 /// One backed page, aligned so a naturally aligned exclusive access is
 /// aligned on the host too.
@@ -119,13 +89,22 @@ impl GuestMemory for Physical {
     ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
         let mut buf = [0u8; 16];
         self.read_raw(address, &mut buf[..shape.bytes()])?;
-        let page = &self.pages[&(address.0 & !(PAGE - 1))];
-        let src = page.0.as_ptr().wrapping_add((address.0 % PAGE) as usize);
-        // SAFETY: `read_raw` proved all `shape.bytes()` bytes are backed, a
-        // naturally aligned access stays in its 64-byte-aligned page, and
+        let page = self
+            .pages
+            .get_mut(&(address.0 & !(PAGE - 1)))
+            .ok_or(MemoryFault { address })?;
+        // SAFETY: `read_raw` proved the bytes are backed; the boxed page backs
+        // frame `address & !0xfff` and stays live while `self` is borrowed;
         // this memory's writers run on this thread.
-        let view = unsafe { test_view(src, shape) };
-        Ok(self.granules.exclusive_load(address.0, view))
+        let frame = unsafe {
+            ExclusiveFrame::new(
+                carrick_guest_arch::FrameGpa::new(address.0 & !(PAGE - 1)),
+                core::ptr::NonNull::from(&mut page.0),
+            )
+        };
+        self.granules
+            .exclusive_load(address.0, &frame, shape)
+            .ok_or(MemoryFault { address })
     }
     fn exclusive_store(
         &mut self,

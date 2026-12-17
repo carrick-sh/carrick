@@ -2261,6 +2261,9 @@ mod tests",
         let done = Arc::new(AtomicBool::new(false));
         let done_peer = Arc::clone(&done);
         let g_peer = Arc::clone(&granules);
+        // The guest starts only after the peer's first write, so the peer
+        // contends by construction, not by scheduling luck.
+        let (started_peer, started) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || -> u64 {
             let mut adds = 0u64;
             while !done_peer.load(Ordering::Acquire) {
@@ -2283,6 +2286,9 @@ mod tests",
                     Ok(())
                 });
                 adds += 1;
+                if adds == 1 {
+                    let _ = started_peer.send(());
+                }
                 for _ in 0..256 {
                     if done_peer.load(Ordering::Acquire) {
                         break;
@@ -2292,6 +2298,9 @@ mod tests",
             }
             adds
         });
+        started
+            .recv()
+            .expect("the coherent peer made its first write");
         let mut cpu = make_cpu(CODE, DATA, ITERS);
         let report = run_controlled(
             &mut cpu,
@@ -2728,18 +2737,27 @@ mod tests",
             for (i, w) in prog_bad_casalb.into_iter().enumerate() {
                 put(&mut memory, CODE + 0x780 + 4 * i as u64, &w.to_le_bytes());
             }
-            let stop_b5 = Arc::new(AtomicBool::new(false));
-            let stop_b5_peer = Arc::clone(&stop_b5);
+            // Deterministic interleaving: before each guest attempt the host
+            // peer performs exactly one AtomicU64 write and acknowledges it,
+            // so every refused guest op lands between two host writes.
+            const B5_ATTEMPTS: u64 = 32;
+            let (step_b5, step_b5_peer) = std::sync::mpsc::channel::<()>();
+            let (ack_b5_peer, ack_b5) = std::sync::mpsc::channel::<()>();
             let peer_b5 = std::thread::spawn(move || -> u64 {
                 let word = unsafe { &*(host_shared_addr as *const AtomicU64) };
                 let mut ops = 0u64;
-                while !stop_b5_peer.load(Ordering::Acquire) {
+                while step_b5_peer.recv().is_ok() {
                     word.fetch_add(1, Ordering::AcqRel);
                     ops += 1;
+                    if ack_b5_peer.send(()).is_err() {
+                        break;
+                    }
                 }
                 ops
             });
-            for _ in 0..32 {
+            for _ in 0..B5_ATTEMPTS {
+                step_b5.send(()).expect("host peer is waiting for its step");
+                ack_b5.recv().expect("host peer acknowledged its write");
                 let mut cpu = make_cpu(CODE + 0x780, HOST_SHARED + 1, 0);
                 cpu.write_operand(OperandRegister::Gpr(Gpr::new(2).unwrap()), RegisterValue(0));
                 cpu.write_operand(
@@ -2785,13 +2803,13 @@ mod tests",
                     })
                 );
             }
-            stop_b5.store(true, Ordering::Release);
+            drop(step_b5);
             let peer_ops = peer_b5.join().unwrap();
-            assert!(peer_ops > 0, "concurrent host AtomicU64 writer must run");
+            assert_eq!(peer_ops, B5_ATTEMPTS, "one host write per guest attempt");
             assert_eq!(
                 host_word.load(Ordering::Acquire),
-                0x8000_0000_0000_0000u64.wrapping_add(peer_ops),
-                "refused concurrent mixed-width guest ops must not corrupt AtomicU64"
+                0x8000_0000_0000_0000u64.wrapping_add(B5_ATTEMPTS),
+                "refused interleaved mixed-width guest ops must not corrupt AtomicU64"
             );
 
             // 64-bit `casal x2, x3, [x0]` on 32-bit `HOST_SHARED + 0x20`.

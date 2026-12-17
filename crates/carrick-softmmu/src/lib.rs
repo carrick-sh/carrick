@@ -42,6 +42,7 @@ extern crate std;
 pub mod arbiter;
 pub mod block_cache;
 pub mod domains;
+pub mod exclusive;
 pub mod physical_tlb;
 pub mod placement;
 pub mod retirement;
@@ -65,6 +66,7 @@ pub use domains::{
     WalkError, X86Page4K, has_hardware_reserved_bits_when_present, reserved_phyaddr_mask,
     translate_leaf_hardware,
 };
+pub use exclusive::ExclusiveFrame;
 pub use placement::{
     HostVa, LAPIC_MMIO_BASE_GPA, LAPIC_MMIO_SIZE_BYTES, LinearPlacement, MAX_MMIO_HOLES, MmioHole,
     MmioHoles, PlacementError, PlacementGpa, PlacementSegment, X86HostPage4K,

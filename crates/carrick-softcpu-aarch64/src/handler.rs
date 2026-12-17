@@ -29,6 +29,7 @@ use alloc::vec::Vec;
 use carrick_guest_arch::{FrameGpa, Gpa, GuestVa};
 use carrick_mmu_core::aarch64::stage1_walk::Aarch64Fault;
 use carrick_mmu_core::stage1::{LeafAccess, Stage1Leaf};
+use carrick_softmmu::ExclusiveFrame;
 #[cfg(not(all(test, feature = "loom")))]
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering as HostOrdering};
 #[cfg(all(test, feature = "loom"))]
@@ -249,10 +250,18 @@ pub enum ExclusiveValue {
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use carrick_softcpu_aarch64::handler::{ExclusiveGranuleTable, ExclusiveView};
+/// use carrick_guest_arch::FrameGpa;
+/// use carrick_softcpu_aarch64::handler::{AtomicWidth, ExclusiveGranuleTable, ExclusiveShape};
+/// use carrick_softmmu::{ExclusiveFrame, PAGE_SIZE_4K_USIZE};
+/// #[repr(align(4096))]
+/// struct Page([u8; PAGE_SIZE_4K_USIZE]);
+/// let mut page = Page([0; PAGE_SIZE_4K_USIZE]);
+/// // SAFETY: `page` lives for the example and nothing else writes it.
+/// let frame =
+///     unsafe { ExclusiveFrame::new(FrameGpa::new(0x1000), core::ptr::NonNull::from(&mut page.0)) };
 /// let table = ExclusiveGranuleTable::new();
-/// let word = core::sync::atomic::AtomicU64::new(0);
-/// let (_, token) = table.exclusive_load(0x1000, ExclusiveView::U64(&word));
+/// let shape = ExclusiveShape::Scalar(AtomicWidth::U64);
+/// let (_, token) = table.exclusive_load(0x1000, &frame, shape).unwrap();
 /// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
 /// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
 /// ```
@@ -575,17 +584,19 @@ impl ExclusiveGranuleTable {
         }
     }
 
-    /// Perform a `LoadExclusive` at guest physical `pa`: read `view` in place
-    /// under the 64-byte granule's stripe lock, register the exact-granule
-    /// watch, and return the value read with the [`ExclusiveToken`] bound to
-    /// `(table, granule, slot, ticket)`.
+    /// Perform a `LoadExclusive` of `shape` at guest physical `pa`, reading
+    /// it in place from `frame`, the provider-vouched host backing of `pa`'s
+    /// frame: under the 64-byte granule's stripe lock, register the
+    /// exact-granule watch, read, and return the value read with the
+    /// [`ExclusiveToken`] bound to `(table, granule, slot, ticket)`.
     ///
     /// This is the only way to mint a committable token, and the read that
-    /// earns it runs here, in the owning crate, never in a caller closure: the
-    /// provider hands over its same-width views of the guest bytes at `pa`,
-    /// and the value it gets back is the one this read observed. The closure
-    /// entry that handed the token to its caller (so a no-op closure minted
-    /// one without reading) is gone:
+    /// earns it runs here, in the owning crate, never in a caller closure.
+    /// It refuses (`None`, with no watch registered) a `frame` that does not
+    /// back `pa`, and an access that is not naturally aligned in it. Only the
+    /// memory provider can build an [`ExclusiveFrame`] (its constructor is
+    /// `unsafe`), so safe code cannot hand in a buffer of its own. The
+    /// closure entry that handed out the token is gone:
     ///
     /// ```compile_fail,E0599
     /// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
@@ -593,16 +604,23 @@ impl ExclusiveGranuleTable {
     /// let token = table.with_read_lock(0x1000, |token| token);
     /// ```
     ///
-    /// The provider owns the binding of `view` to `pa`, as it owns every
-    /// address it serves; a token commits only in the table that minted it
-    /// and only for `pa`'s granule ([`Self::try_exclusive_commit`]).
+    /// and so is the public view a caller could build over its own atomic:
+    ///
+    /// ```compile_fail,E0603
+    /// use carrick_softcpu_aarch64::handler::ExclusiveView;
+    /// ```
     #[must_use]
     pub fn exclusive_load(
         &self,
         pa: u64,
-        view: ExclusiveView<'_>,
-    ) -> (ExclusiveValue, ExclusiveToken) {
-        self.exclusive_load_locked(pa, || view.read())
+        frame: &ExclusiveFrame<'_>,
+        shape: ExclusiveShape,
+    ) -> Option<(ExclusiveValue, ExclusiveToken)> {
+        if frame.frame().raw() != pa & !PAGE_OFFSET_MASK {
+            return None;
+        }
+        let view = ExclusiveView::of(frame, (pa & PAGE_OFFSET_MASK) as usize, shape)?;
+        Some(self.exclusive_load_locked(pa, || view.read()))
     }
 
     /// The `LoadExclusive` critical section: `read` runs under the granule's
@@ -714,41 +732,46 @@ impl ExclusiveGranuleTable {
     }
 }
 
-/// The guest bytes a `LoadExclusive` reads, as the provider's same-width
-/// atomic views of them in place: a 4-byte read stays an `AtomicU32` access,
-/// as the host's shared futex word is, and a pair reads two distinct halves,
-/// never one wider access. [`ExclusiveGranuleTable::exclusive_load`] performs
-/// the read under the granule's stripe lock.
+const PAGE_OFFSET_MASK: u64 = 0xfff;
+
+/// Same-width atomic views of the guest bytes a `LoadExclusive` reads, taken
+/// from a provider-vouched [`ExclusiveFrame`]: a 4-byte read stays an
+/// `AtomicU32` access, as the host's shared futex word is, and a pair reads
+/// two distinct halves, never one wider access. Private: only
+/// [`ExclusiveGranuleTable::exclusive_load`] builds one.
 #[derive(Debug, Clone, Copy)]
-pub enum ExclusiveView<'a> {
+enum ExclusiveView<'a> {
     U8(&'a core::sync::atomic::AtomicU8),
     U16(&'a core::sync::atomic::AtomicU16),
     U32(&'a core::sync::atomic::AtomicU32),
     U64(&'a core::sync::atomic::AtomicU64),
-    /// `LDXP W`: two 32-bit halves.
     PairU64(
         &'a core::sync::atomic::AtomicU32,
         &'a core::sync::atomic::AtomicU32,
     ),
-    /// `LDXP X`: two 64-bit halves.
     PairU128(
         &'a core::sync::atomic::AtomicU64,
         &'a core::sync::atomic::AtomicU64,
     ),
 }
 
-impl ExclusiveView<'_> {
-    /// The shape this view reads.
-    #[must_use]
-    pub const fn shape(&self) -> ExclusiveShape {
-        match self {
-            Self::U8(_) => ExclusiveShape::Scalar(AtomicWidth::U8),
-            Self::U16(_) => ExclusiveShape::Scalar(AtomicWidth::U16),
-            Self::U32(_) => ExclusiveShape::Scalar(AtomicWidth::U32),
-            Self::U64(_) => ExclusiveShape::Scalar(AtomicWidth::U64),
-            Self::PairU64(..) => ExclusiveShape::PairU64,
-            Self::PairU128(..) => ExclusiveShape::PairU128,
-        }
+impl<'a> ExclusiveView<'a> {
+    /// The view of `shape` at `offset` in `frame`, when it is in the page and
+    /// naturally aligned.
+    fn of(frame: &'a ExclusiveFrame<'_>, offset: usize, shape: ExclusiveShape) -> Option<Self> {
+        Some(match shape {
+            ExclusiveShape::Scalar(AtomicWidth::U8) => Self::U8(frame.u8_at(offset)?),
+            ExclusiveShape::Scalar(AtomicWidth::U16) => Self::U16(frame.u16_at(offset)?),
+            ExclusiveShape::Scalar(AtomicWidth::U32) => Self::U32(frame.u32_at(offset)?),
+            ExclusiveShape::Scalar(AtomicWidth::U64) => Self::U64(frame.u64_at(offset)?),
+            ExclusiveShape::PairU64 if offset.is_multiple_of(8) => {
+                Self::PairU64(frame.u32_at(offset)?, frame.u32_at(offset + 4)?)
+            }
+            ExclusiveShape::PairU128 if offset.is_multiple_of(16) => {
+                Self::PairU128(frame.u64_at(offset)?, frame.u64_at(offset + 8)?)
+            }
+            ExclusiveShape::PairU64 | ExclusiveShape::PairU128 => return None,
+        })
     }
 
     /// Relaxed loads: the caller holds the stripe lock, whose acquire orders
