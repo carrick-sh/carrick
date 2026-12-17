@@ -4,8 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use carrick_softcpu_aarch64::exception::Syndrome;
 use carrick_softcpu_aarch64::handler::{
-    AtomicOrdering, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape, ExclusiveToken,
-    ExclusiveValue, GuestMemory, MemoryFault, Outcome, execute,
+    AtomicOrdering, AtomicWidth, Event, ExclusiveGranuleTable, ExclusiveMonitor, ExclusiveShape,
+    ExclusiveToken, ExclusiveValue, ExclusiveView, GuestMemory, MemoryFault, Outcome, execute,
 };
 use carrick_softcpu_aarch64::state::*;
 use carrick_softcpu_aarch64::translate::GuestInstruction;
@@ -15,12 +15,73 @@ use std::collections::BTreeMap;
 const PC: u64 = 0x2d04_0000_1000;
 const VBAR: u64 = 0x2d04_0000_8000;
 
+/// Same-width atomic views of the test bytes at `ptr`, as a provider hands
+/// them to `ExclusiveGranuleTable::exclusive_load`.
+///
+/// # Safety
+///
+/// `ptr` is valid for reads of `shape.bytes()` bytes for `'a` and aligned to
+/// the shape's element width.
+unsafe fn test_view<'a>(ptr: *const u8, shape: ExclusiveShape) -> ExclusiveView<'a> {
+    use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64};
+    unsafe {
+        match shape {
+            ExclusiveShape::Scalar(AtomicWidth::U8) => ExclusiveView::U8(&*ptr.cast::<AtomicU8>()),
+            ExclusiveShape::Scalar(AtomicWidth::U16) => {
+                ExclusiveView::U16(&*ptr.cast::<AtomicU16>())
+            }
+            ExclusiveShape::Scalar(AtomicWidth::U32) => {
+                ExclusiveView::U32(&*ptr.cast::<AtomicU32>())
+            }
+            ExclusiveShape::Scalar(AtomicWidth::U64) => {
+                ExclusiveView::U64(&*ptr.cast::<AtomicU64>())
+            }
+            ExclusiveShape::PairU64 => {
+                ExclusiveView::PairU64(&*ptr.cast::<AtomicU32>(), &*ptr.add(4).cast::<AtomicU32>())
+            }
+            ExclusiveShape::PairU128 => {
+                ExclusiveView::PairU128(&*ptr.cast::<AtomicU64>(), &*ptr.add(8).cast::<AtomicU64>())
+            }
+        }
+    }
+}
+
+/// One 4 KiB page of test memory, aligned so a naturally aligned exclusive
+/// access is aligned on the host too (`ExclusiveGranuleTable::exclusive_load`
+/// reads it in place).
+#[repr(C, align(64))]
+struct TestPage([u8; TEST_PAGE as usize]);
+const TEST_PAGE: u64 = 4096;
+
+/// Page-granular test bytes: a page exists once a byte in it was written or
+/// exclusively loaded, so `is_empty` still says nothing was touched.
+type TestPages = BTreeMap<u64, Box<TestPage>>;
+
+fn page_byte(map: &TestPages, a: u64) -> u8 {
+    map.get(&(a & !(TEST_PAGE - 1)))
+        .map_or(0, |p| p.0[(a % TEST_PAGE) as usize])
+}
+
+fn page_set(map: &mut TestPages, a: u64, v: u8) {
+    map.entry(a & !(TEST_PAGE - 1))
+        .or_insert_with(|| Box::new(TestPage([0; TEST_PAGE as usize])))
+        .0[(a % TEST_PAGE) as usize] = v;
+}
+
+/// The host address of `a` in its (now backed) page, for an exclusive load.
+fn page_ptr(map: &mut TestPages, a: u64) -> *const u8 {
+    let page = map
+        .entry(a & !(TEST_PAGE - 1))
+        .or_insert_with(|| Box::new(TestPage([0; TEST_PAGE as usize])));
+    page.0.as_ptr().wrapping_add((a % TEST_PAGE) as usize)
+}
+
 /// Flat byte-addressed guest memory over [0x10000, 0x20000) plus the code page,
 /// backed by `ExclusiveGranuleTable` so every peer write advances the 64-byte
 /// reservation granule generation.
 #[derive(Default)]
 struct Flat {
-    bytes: BTreeMap<u64, u8>,
+    bytes: TestPages,
     granules: ExclusiveGranuleTable,
 }
 
@@ -33,37 +94,37 @@ impl Flat {
     }
     fn get(&self, a: u64) -> u64 {
         u64::from_le_bytes(core::array::from_fn(|i| {
-            self.bytes.get(&(a + i as u64)).copied().unwrap_or(0)
+            page_byte(&self.bytes, a + i as u64)
         }))
     }
+    fn unmapped(address: VirtualAddress, len: usize) -> Result<(), MemoryFault> {
+        match (address.0..address.0 + len as u64).find(|a| !Self::mapped(*a)) {
+            Some(a) => Err(MemoryFault {
+                address: VirtualAddress(a),
+            }),
+            None => Ok(()),
+        }
+    }
     fn read_raw(
-        map: &BTreeMap<u64, u8>,
+        map: &TestPages,
         address: VirtualAddress,
         bytes: &mut [u8],
     ) -> Result<(), MemoryFault> {
         for (i, b) in bytes.iter_mut().enumerate() {
             let a = address.0 + i as u64;
-            if !Self::mapped(a) {
-                return Err(MemoryFault {
-                    address: VirtualAddress(a),
-                });
-            }
-            *b = map.get(&a).copied().unwrap_or(0);
+            Self::unmapped(VirtualAddress(a), 1)?;
+            *b = page_byte(map, a);
         }
         Ok(())
     }
     fn write_raw(
-        map: &mut BTreeMap<u64, u8>,
+        map: &mut TestPages,
         address: VirtualAddress,
         bytes: &[u8],
     ) -> Result<(), MemoryFault> {
-        if let Some(a) = (address.0..address.0 + bytes.len() as u64).find(|a| !Self::mapped(*a)) {
-            return Err(MemoryFault {
-                address: VirtualAddress(a),
-            });
-        }
+        Self::unmapped(address, bytes.len())?;
         for (i, b) in bytes.iter().enumerate() {
-            map.insert(address.0 + i as u64, *b);
+            page_set(map, address.0 + i as u64, *b);
         }
         Ok(())
     }
@@ -88,31 +149,13 @@ impl GuestMemory for Flat {
         shape: ExclusiveShape,
         _ordering: AtomicOrdering,
     ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        let map = &self.bytes;
-        self.granules.with_read_lock(address.0, |token| {
-            let val = match shape {
-                ExclusiveShape::Scalar(width) => {
-                    let mut buf = [0u8; 8];
-                    Self::read_raw(map, address, &mut buf[..width.bytes()])?;
-                    ExclusiveValue::Scalar(u64::from_le_bytes(buf))
-                }
-                ExclusiveShape::PairU64 => {
-                    let mut buf = [0u8; 8];
-                    Self::read_raw(map, address, &mut buf)?;
-                    let lo = u32::from_le_bytes(buf[0..4].try_into().unwrap());
-                    let hi = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                    ExclusiveValue::PairU64(lo, hi)
-                }
-                ExclusiveShape::PairU128 => {
-                    let mut buf = [0u8; 16];
-                    Self::read_raw(map, address, &mut buf)?;
-                    let lo = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-                    let hi = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                    ExclusiveValue::PairU128(lo, hi)
-                }
-            };
-            Ok((val, token))
-        })
+        Self::unmapped(address, shape.bytes())?;
+        let src = page_ptr(&mut self.bytes, address.0);
+        // SAFETY: `src` is `address` in its live, 64-byte-aligned page; the
+        // handler checked natural alignment, so the access stays in the page;
+        // this memory's writers run on this thread.
+        let view = unsafe { test_view(src, shape) };
+        Ok(self.granules.exclusive_load(address.0, view))
     }
     fn exclusive_store(
         &mut self,
@@ -1587,41 +1630,40 @@ fn lse_cas_and_rmw_operations_execute_architecturally_and_gate_el0() {
 /// 64 KiB stripe alias of 1024 × 64-byte stripes).
 struct SharedStripeMem {
     granules: std::sync::Arc<ExclusiveGranuleTable>,
-    bytes: std::sync::Arc<std::sync::Mutex<BTreeMap<u64, u8>>>,
+    bytes: TestPages,
 }
 
 impl SharedStripeMem {
     fn new(granules: std::sync::Arc<ExclusiveGranuleTable>) -> Self {
         Self {
             granules,
-            bytes: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            bytes: TestPages::new(),
         }
     }
 
     fn get_u64(&self, addr: u64) -> u64 {
-        let map = self.bytes.lock().unwrap();
         u64::from_le_bytes(core::array::from_fn(|i| {
-            map.get(&(addr + i as u64)).copied().unwrap_or(0)
+            page_byte(&self.bytes, addr + i as u64)
         }))
     }
 }
 
 impl GuestMemory for SharedStripeMem {
     fn read(&mut self, address: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+        let map = &self.bytes;
         self.granules.with_read_range(address.0, bytes.len(), || {
-            let map = self.bytes.lock().unwrap();
             for (i, b) in bytes.iter_mut().enumerate() {
-                *b = map.get(&(address.0 + i as u64)).copied().unwrap_or(0);
+                *b = page_byte(map, address.0 + i as u64);
             }
             Ok(())
         })
     }
 
     fn write(&mut self, address: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+        let map = &mut self.bytes;
         self.granules.with_write_range(address.0, bytes.len(), || {
-            let mut map = self.bytes.lock().unwrap();
             for (i, b) in bytes.iter().enumerate() {
-                map.insert(address.0 + i as u64, *b);
+                page_set(map, address.0 + i as u64, *b);
             }
             Ok(())
         })
@@ -1633,18 +1675,15 @@ impl GuestMemory for SharedStripeMem {
         shape: ExclusiveShape,
         _ordering: AtomicOrdering,
     ) -> Result<(ExclusiveValue, ExclusiveToken), MemoryFault> {
-        let ExclusiveShape::Scalar(width) = shape else {
+        let ExclusiveShape::Scalar(_) = shape else {
             panic!("unexpected exclusive shape {shape:?}");
         };
-        let bytes_arc = std::sync::Arc::clone(&self.bytes);
-        Ok(self.granules.with_read_lock(address.0, |token| {
-            let map = bytes_arc.lock().unwrap();
-            let mut raw = [0u8; 8];
-            for (i, b) in raw[..width.bytes()].iter_mut().enumerate() {
-                *b = map.get(&(address.0 + i as u64)).copied().unwrap_or(0);
-            }
-            (ExclusiveValue::Scalar(u64::from_le_bytes(raw)), token)
-        }))
+        let src = page_ptr(&mut self.bytes, address.0);
+        // SAFETY: `src` is `address` in its live, 64-byte-aligned page; the
+        // handler checked natural alignment; this memory's bytes are written
+        // only on this thread (peer threads write only the granule table).
+        let view = unsafe { test_view(src, shape) };
+        Ok(self.granules.exclusive_load(address.0, view))
     }
 
     fn exclusive_store(
@@ -1658,15 +1697,14 @@ impl GuestMemory for SharedStripeMem {
         let (ExclusiveShape::Scalar(width), ExclusiveValue::Scalar(val)) = (shape, value) else {
             panic!("unexpected exclusive store {shape:?} {value:?}");
         };
-        let bytes_arc = std::sync::Arc::clone(&self.bytes);
+        let map = &mut self.bytes;
         let committed = self.granules.try_exclusive_commit(
             address.0,
             token,
             || -> Result<(), MemoryFault> {
-                let mut map = bytes_arc.lock().unwrap();
                 let raw = val.to_le_bytes();
                 for (i, b) in raw[..width.bytes()].iter().enumerate() {
-                    map.insert(address.0 + i as u64, *b);
+                    page_set(map, address.0 + i as u64, *b);
                 }
                 Ok(())
             },
@@ -1874,8 +1912,13 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     // 4. Negative check: presenting a linear token minted for `addr` to
     //    `addr + 0x10000` (same stripe, wrong granule) must be refused without
     //    running `f`, and an open watch for `addr` must remain intact.
-    let token_wrong = granules.with_read_lock(addr, |t| t);
-    let token_ok = granules.with_read_lock(addr, |t| t);
+    let scalar = ExclusiveShape::Scalar(AtomicWidth::U64);
+    let (_, token_wrong) = mem
+        .exclusive_load(VirtualAddress(addr), scalar, AtomicOrdering::Relaxed)
+        .unwrap();
+    let (_, token_ok) = mem
+        .exclusive_load(VirtualAddress(addr), scalar, AtomicOrdering::Relaxed)
+        .unwrap();
     let mut wrong_granule_called = false;
     let refused = granules
         .try_exclusive_commit(alias_addr, token_wrong, || -> Result<(), ()> {
@@ -1901,8 +1944,9 @@ fn exclusive_reservation_survives_64k_stripe_alias_and_continuous_unrelated_writ
     //    refused without running `f` and without disturbing table B's watch.
     let table_a = ExclusiveGranuleTable::new();
     let table_b = ExclusiveGranuleTable::new();
-    let token_a = table_a.with_read_lock(addr, |t| t);
-    let token_b = table_b.with_read_lock(addr, |t| t);
+    let word = AtomicU64::new(0);
+    let (_, token_a) = table_a.exclusive_load(addr, ExclusiveView::U64(&word));
+    let (_, token_b) = table_b.exclusive_load(addr, ExclusiveView::U64(&word));
     let mut foreign_called = false;
     let foreign_refused = table_b
         .try_exclusive_commit(addr, token_a, || -> Result<u64, ()> {

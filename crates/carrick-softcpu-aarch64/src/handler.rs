@@ -249,9 +249,10 @@ pub enum ExclusiveValue {
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
+/// use carrick_softcpu_aarch64::handler::{ExclusiveGranuleTable, ExclusiveView};
 /// let table = ExclusiveGranuleTable::new();
-/// let token = table.with_read_lock(0x1000, |t| t);
+/// let word = core::sync::atomic::AtomicU64::new(0);
+/// let (_, token) = table.exclusive_load(0x1000, ExclusiveView::U64(&word));
 /// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
 /// let _ = table.try_exclusive_commit(0x1000, token, || -> Result<(), ()> { Ok(()) });
 /// ```
@@ -574,10 +575,41 @@ impl ExclusiveGranuleTable {
         }
     }
 
-    /// Acquire the single 64-byte granule stripe containing `pa` for a
-    /// `LoadExclusive`, registering an exact-granule watch and minting an
-    /// [`ExclusiveToken`] bound to `(granule, slot, ticket)`.
-    pub fn with_read_lock<R>(&self, pa: u64, f: impl FnOnce(ExclusiveToken) -> R) -> R {
+    /// Perform a `LoadExclusive` at guest physical `pa`: read `view` in place
+    /// under the 64-byte granule's stripe lock, register the exact-granule
+    /// watch, and return the value read with the [`ExclusiveToken`] bound to
+    /// `(table, granule, slot, ticket)`.
+    ///
+    /// This is the only way to mint a committable token, and the read that
+    /// earns it runs here, in the owning crate, never in a caller closure: the
+    /// provider hands over its same-width views of the guest bytes at `pa`,
+    /// and the value it gets back is the one this read observed. The closure
+    /// entry that handed the token to its caller (so a no-op closure minted
+    /// one without reading) is gone:
+    ///
+    /// ```compile_fail,E0599
+    /// use carrick_softcpu_aarch64::handler::ExclusiveGranuleTable;
+    /// let table = ExclusiveGranuleTable::new();
+    /// let token = table.with_read_lock(0x1000, |token| token);
+    /// ```
+    ///
+    /// The provider owns the binding of `view` to `pa`, as it owns every
+    /// address it serves; a token commits only in the table that minted it
+    /// and only for `pa`'s granule ([`Self::try_exclusive_commit`]).
+    #[must_use]
+    pub fn exclusive_load(
+        &self,
+        pa: u64,
+        view: ExclusiveView<'_>,
+    ) -> (ExclusiveValue, ExclusiveToken) {
+        self.exclusive_load_locked(pa, || view.read())
+    }
+
+    /// The `LoadExclusive` critical section: `read` runs under the granule's
+    /// stripe lock, after the watch is registered, and the token is minted
+    /// here. Private, so only this crate's reads earn a token; the loom models
+    /// drive it with an instrumented read.
+    fn exclusive_load_locked<V>(&self, pa: u64, read: impl FnOnce() -> V) -> (V, ExclusiveToken) {
         let granule = pa & EXCLUSIVE_GRANULE_MASK;
         let idx = Self::stripe_index(granule);
         self.lock_stripe(idx);
@@ -587,12 +619,16 @@ impl ExclusiveGranuleTable {
             invalidate_granules: None,
         };
         let (slot, ticket) = self.stripes[idx].acquire_watch_locked(granule);
-        f(ExclusiveToken(ExclusiveTokenInner::Granule {
-            table_id: self.id,
-            granule,
-            ticket,
-            slot,
-        }))
+        let value = read();
+        (
+            value,
+            ExclusiveToken(ExclusiveTokenInner::Granule {
+                table_id: self.id,
+                granule,
+                ticket,
+                slot,
+            }),
+        )
     }
 
     /// Acquire every granule stripe covering `[pa, pa + len)` in ascending
@@ -675,6 +711,58 @@ impl ExclusiveGranuleTable {
         let value = f()?;
         guard.invalidate_granules = Some((granule, granule));
         Ok(Some(value))
+    }
+}
+
+/// The guest bytes a `LoadExclusive` reads, as the provider's same-width
+/// atomic views of them in place: a 4-byte read stays an `AtomicU32` access,
+/// as the host's shared futex word is, and a pair reads two distinct halves,
+/// never one wider access. [`ExclusiveGranuleTable::exclusive_load`] performs
+/// the read under the granule's stripe lock.
+#[derive(Debug, Clone, Copy)]
+pub enum ExclusiveView<'a> {
+    U8(&'a core::sync::atomic::AtomicU8),
+    U16(&'a core::sync::atomic::AtomicU16),
+    U32(&'a core::sync::atomic::AtomicU32),
+    U64(&'a core::sync::atomic::AtomicU64),
+    /// `LDXP W`: two 32-bit halves.
+    PairU64(
+        &'a core::sync::atomic::AtomicU32,
+        &'a core::sync::atomic::AtomicU32,
+    ),
+    /// `LDXP X`: two 64-bit halves.
+    PairU128(
+        &'a core::sync::atomic::AtomicU64,
+        &'a core::sync::atomic::AtomicU64,
+    ),
+}
+
+impl ExclusiveView<'_> {
+    /// The shape this view reads.
+    #[must_use]
+    pub const fn shape(&self) -> ExclusiveShape {
+        match self {
+            Self::U8(_) => ExclusiveShape::Scalar(AtomicWidth::U8),
+            Self::U16(_) => ExclusiveShape::Scalar(AtomicWidth::U16),
+            Self::U32(_) => ExclusiveShape::Scalar(AtomicWidth::U32),
+            Self::U64(_) => ExclusiveShape::Scalar(AtomicWidth::U64),
+            Self::PairU64(..) => ExclusiveShape::PairU64,
+            Self::PairU128(..) => ExclusiveShape::PairU128,
+        }
+    }
+
+    /// Relaxed loads: the caller holds the stripe lock, whose acquire orders
+    /// them after every table write to the granule.
+    fn read(self) -> ExclusiveValue {
+        use core::sync::atomic::Ordering::Relaxed;
+        match self {
+            Self::U8(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
+            Self::U16(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
+            Self::U32(v) => ExclusiveValue::Scalar(u64::from(v.load(Relaxed))),
+            Self::U64(v) => ExclusiveValue::Scalar(v.load(Relaxed)),
+            Self::PairU64(lo, hi) => ExclusiveValue::PairU64(lo.load(Relaxed), hi.load(Relaxed)),
+            Self::PairU128(lo, hi) => ExclusiveValue::PairU128(lo.load(Relaxed), hi.load(Relaxed)),
+        }
     }
 }
 
@@ -2371,13 +2459,13 @@ mod loom_models {
             // lo (+0) and hi (+8) atomically as two 64-bit halves under the
             // granule stripe lock.
             loop {
-                let ((lo, hi), token) = table.with_read_lock(0, |token| {
+                let ((lo, hi), token) = table.exclusive_load_locked(0, || {
                     let bytes = storage
                         .try_lock()
                         .expect("DATA RACE: concurrent read inside granule stripe lock");
                     let lo = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
                     let hi = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
-                    ((lo, hi), token)
+                    (lo, hi)
                 });
                 let committed = table
                     .try_exclusive_commit(0, token, || -> Result<(), ()> {
@@ -2421,10 +2509,8 @@ mod loom_models {
                 .unwrap();
 
             // Guest LDXRB samples token before peer runs.
-            let (obs, token) = table.with_read_lock(0, |token| {
-                let v = storage.try_lock().expect("read lock")[0];
-                (v, token)
-            });
+            let (obs, token) =
+                table.exclusive_load_locked(0, || storage.try_lock().expect("read lock")[0]);
             assert_eq!(obs, 0x11);
 
             let t_peer = Arc::clone(&table);
@@ -2457,7 +2543,7 @@ mod loom_models {
             assert_eq!(storage.try_lock().expect("check A")[0], 0x11);
 
             // Same-granule different-word (+56) must invalidate reservation on 0.
-            let token2 = table.with_read_lock(0, |t| t);
+            let token2 = table.exclusive_load_locked(0, || ()).1;
             let t_peer2 = Arc::clone(&table);
             let s_peer2 = Arc::clone(&storage);
             let peer2 = thread::spawn(move || {
@@ -2482,7 +2568,7 @@ mod loom_models {
             );
 
             // Different granule (+64) must allow commit.
-            let token3 = table.with_read_lock(0, |t| t);
+            let token3 = table.exclusive_load_locked(0, || ()).1;
             let t_peer3 = Arc::clone(&table);
             let s_peer3 = Arc::clone(&storage);
             let peer3 = thread::spawn(move || {
@@ -2524,7 +2610,7 @@ mod loom_models {
                 "test setup must hash both granules to the exact same stripe"
             );
 
-            let token = table.with_read_lock(0, |t| t);
+            let token = table.exclusive_load_locked(0, || ()).1;
             let t_peer = Arc::clone(&table);
             let peer = thread::spawn(move || {
                 t_peer
@@ -2553,8 +2639,8 @@ mod loom_models {
         loom::model(|| {
             let table_a = ExclusiveGranuleTable::new();
             let table_b = ExclusiveGranuleTable::new();
-            let token_a = table_a.with_read_lock(0x1000, |t| t);
-            let token_b = table_b.with_read_lock(0x1000, |t| t);
+            let token_a = table_a.exclusive_load_locked(0x1000, || ()).1;
+            let token_b = table_b.exclusive_load_locked(0x1000, || ()).1;
 
             let mut foreign_called = false;
             let refused = table_b
