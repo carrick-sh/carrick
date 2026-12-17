@@ -2789,8 +2789,10 @@ impl WakeEffects {
     /// it released the bucket lock: kick the slots owed a reschedule, start
     /// the wait of a run queue that gained its first thread
     /// ([`WakerQueue`]), owe the host its boundary for a misplaced or
-    /// host-handed waiter, and arm the slice for a thread queued here. The
-    /// one consumer every ISA's EL1/CPL0 waker uses (#1941).
+    /// host-handed waiter or for new demand on a host-loaded slot the
+    /// neutral scheduler preempts (this one or another), and arm the slice
+    /// for a thread queued here. The one consumer every ISA's EL1/CPL0
+    /// waker uses (#1941).
     pub fn apply<C: Copy + Send + Sync + zerocopy::FromZeros>(
         &self,
         zone: &ZoneTables<C>,
@@ -2802,22 +2804,34 @@ impl WakeEffects {
         if self.queued_own && before.stamps() {
             zone.note_queued_since(waker, mechanics.queue_tick());
         }
-        if self.owes_host_boundary() {
-            // A woken thread sits here but may not run here, or a waitv
-            // waiter is on the completion chain: the exit this causes hands
-            // it to the host, which places or resumes it.
-            mechanics.mark_pending_host_work();
-        }
+        // A woken thread sits here but may not run here, or a waitv waiter
+        // is on the completion chain: the exit this causes hands it to the
+        // host, which places or resumes it.
+        let mut owes_host = self.owes_host_boundary();
         if self.queued_own {
             if zone.slot_host_loaded_on_scheduler(waker) {
                 // One owner, no second slice clock for host-loaded slots
                 // (#4141): hand the new zone demand to the neutral scheduler
                 // through the host boundary instead of arming the ring's
                 // competing 2 ms slice clock.
-                mechanics.mark_pending_host_work();
+                owes_host = true;
             } else {
                 mechanics.arm_slice_timer();
             }
+        }
+        // The same holds for a thread placed on ANOTHER slot that runs a
+        // host-loaded thread under the neutral scheduler's fairness: that
+        // slot's EL1 runs no slice clock, and the reschedule SGI it was just
+        // sent stays in the guest, where its IRQ decision returns `Served`.
+        // Only the host's demand recompute at this waker's boundary can
+        // preempt the loaded thread for it (#4142 review P0).
+        owes_host |= self
+            .sgi_slots()
+            .any(|slot| slot != waker && !zone.slot_owes_host_placement_resched(slot));
+        if owes_host {
+            // One doorbell, whatever the causes: the host settles them all
+            // at the one boundary it rings.
+            mechanics.mark_pending_host_work();
         }
     }
 }
