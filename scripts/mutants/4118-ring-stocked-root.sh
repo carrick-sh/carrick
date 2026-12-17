@@ -79,8 +79,13 @@ if [ "$rc" -eq 0 ]; then
     tail -40 "$logs/mutant.log"
     exit 1
 fi
-if ! grep -Fq 'served=2 forwarded=0 clone_declines=1' "$logs/mutant.log" || \
-   ! grep -Fq 'soft_root_thread_clone_under_pending_host_work_reruns_in_ring ... FAILED' "$logs/mutant.log"; then
+# --nocapture interleaves the census and panic with libtest's status line.
+# Bind the failure to the exact test in the failures list and its assertion.
+if [ "$rc" -ne 101 ] || \
+   ! grep -Fxq '    soft_root_thread_clone_under_pending_host_work_reruns_in_ring' "$logs/mutant.log" || \
+   ! grep -Fq 'test result: FAILED. 0 passed; 1 failed;' "$logs/mutant.log" || \
+   ! grep -Fq 'served=2 forwarded=0 clone_declines=1 ' "$logs/mutant.log" || \
+   ! grep -Fq 'failed: root ring stock must birth directly on the one rerun after owed work' "$logs/mutant.log"; then
     echo "WRONG-REASON: mutant exited $rc without served=2 clone failure"
     tail -40 "$logs/mutant.log"
     exit 1
