@@ -70,6 +70,23 @@ impl Drop for RunningDriver<'_> {
 ///     scheduler.serve_preemption_driver(running);
 /// }
 /// ```
+///
+/// Its underlying state transitions are internal as well.
+/// ```compile_fail,E0624
+/// fn attach_driver(state: &mut carrick_kernel::kernel::scheduler::preemption::PreemptionState) {
+///     let _ = state.attach_driver();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// fn detach_driver(state: &mut carrick_kernel::kernel::scheduler::preemption::PreemptionState) {
+///     let _ = state.detach_driver();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// fn stop_driver(state: &mut carrick_kernel::kernel::scheduler::preemption::PreemptionState) {
+///     let _ = state.stop_driver();
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PreemptionDriver {
     thread: Option<JoinHandle<()>>,
