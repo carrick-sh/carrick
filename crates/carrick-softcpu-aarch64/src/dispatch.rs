@@ -3962,6 +3962,285 @@ mod tests {
         assert!(mem.code_generation(vbar_frame).is_some());
     }
 
+    /// A chaining executor whose launch runs a resident self loop for as many
+    /// steps as the dispatcher grants, stopping early only where `chain_tail`
+    /// does: a request the poll mask names, or an edge it has not linked. It
+    /// records every launch's granted steps (#4171).
+    struct SelfLoopChain {
+        linked: std::collections::BTreeSet<u64>,
+        granted: Vec<u64>,
+    }
+
+    impl SelfLoopChain {
+        fn new() -> Self {
+            Self {
+                linked: std::collections::BTreeSet::new(),
+                granted: Vec::new(),
+            }
+        }
+    }
+
+    impl ExecuteBlock for SelfLoopChain {
+        type Error = &'static str;
+        type Code = ();
+
+        fn chain_blocks(&self) -> bool {
+            true
+        }
+
+        fn link_block(&mut self, resident: &Arc<ResidentBlock<()>>) -> bool {
+            self.linked.insert(resident.prepared().0.guest().start().0)
+        }
+
+        fn unlink(&mut self, _frame: Option<FrameGpa>) -> bool {
+            let had = !self.linked.is_empty();
+            self.linked.clear();
+            had
+        }
+
+        fn prepare(&mut self, _: &TranslatedBlock) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &(),
+            cpu: &mut CpuState,
+        ) -> Result<usize, Self::Error> {
+            GuestSemantics.execute(block, code, cpu)
+        }
+
+        fn execute_chain(
+            &mut self,
+            block: &TranslatedBlock,
+            code: &(),
+            cpu: &mut CpuState,
+            _memory: BlockMemory<'_>,
+            budget: ChainBudget<'_>,
+        ) -> Result<ChainExit<()>, Self::Error> {
+            self.granted.push(budget.steps);
+            let start = block.guest().start().0;
+            let len = block.guest().instructions().len() as u64;
+            let mut out = ChainExit::single(0, cpu.pc);
+            let mut ran = 0;
+            loop {
+                let exit = GuestSemantics.execute(block, code, cpu)?;
+                ran += 1;
+                out.exit = exit;
+                let Some(crate::translate::BlockExit::Continue(target)) =
+                    block.exits().get(exit).copied()
+                else {
+                    break;
+                };
+                cpu.pc = target;
+                if ran == budget.steps {
+                    break;
+                }
+                if target.0 != start || !self.linked.contains(&target.0) {
+                    out.table_miss = true;
+                    break;
+                }
+                if budget
+                    .pending
+                    .is_some_and(|p| p.load(Ordering::Acquire) & budget.poll_mask != 0)
+                {
+                    break;
+                }
+            }
+            out.preceding_blocks = ran - 1;
+            out.preceding_instructions = (ran - 1) * len;
+            Ok(out)
+        }
+    }
+
+    /// Resident, chained memory: one local stage 1 and one code generation.
+    struct ChainFlat(Flat);
+    impl GuestMemory for ChainFlat {
+        fn read(&mut self, a: VirtualAddress, bytes: &mut [u8]) -> Result<(), MemoryFault> {
+            self.0.read(a, bytes)
+        }
+        fn write(&mut self, a: VirtualAddress, bytes: &[u8]) -> Result<(), MemoryFault> {
+            self.0.write(a, bytes)
+        }
+        fn stage1_is_local(&self) -> bool {
+            true
+        }
+        fn mark_code_page(&mut self, _: FrameGpa) -> Option<CodeGeneration> {
+            Some(CodeGeneration(1))
+        }
+        fn code_generation(&self, _: FrameGpa) -> Option<CodeGeneration> {
+            Some(CodeGeneration(1))
+        }
+    }
+
+    fn xreg(cpu: &CpuState, n: u8) -> u64 {
+        cpu.read_operand(crate::OperandRegister::Gpr(crate::Gpr::new(n).unwrap()))
+            .0
+    }
+
+    const SELF_LOOP: [u32; 2] = [0x9100_04a5, 0x17ff_ffff]; // add x5, x5, #1; b to add.
+    const LDXR_X1_X0: u32 = 0xc85f_7c01;
+    const EXCLUSIVE_DATA: u64 = 0x9000;
+
+    /// #4171: with the exclusive monitor closed, a chained launch is bounded
+    /// by the run budget and the tenure quantum, not by [`CHAIN_QUANTUM`]. A
+    /// resident self loop runs `8 * CHAIN_QUANTUM + 3` blocks in one launch
+    /// uncontrolled, and in two controlled launches (the first ends where the
+    /// tenure quantum is met). Before #4171 each took one dispatch per chain
+    /// quantum.
+    #[test]
+    fn a_closed_monitor_chain_runs_to_its_budget_in_one_launch() {
+        const BUDGET: u64 = 8 * CHAIN_QUANTUM + 3;
+        let mut mem = ChainFlat(Flat::default());
+        mem.0.code(ENTRY, &SELF_LOOP);
+        let mut exec = SelfLoopChain::new();
+        let mut cpu = el1();
+        let report = run(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            BUDGET,
+        );
+        assert_eq!(report.stop, Stop::Budget);
+        assert_eq!((report.blocks, xreg(&cpu, 5)), (BUDGET, BUDGET));
+        assert_eq!(report.work.retired_instructions, 2 * BUDGET);
+        assert_eq!(
+            exec.granted,
+            [BUDGET],
+            "one launch, granted the whole budget"
+        );
+        assert_eq!((report.work.dispatches, report.work.quantum_exits), (1, 0));
+
+        let mut exec = SelfLoopChain::new();
+        let mut cpu = el1();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule::DEFAULT);
+        let report = run_controlled(
+            &mut cpu,
+            &mut ExclusiveMonitor::default(),
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            BUDGET,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut DispatchCache::new(AARCH64_RESIDENCY),
+        );
+        assert_eq!(report.stop, Stop::Budget);
+        assert_eq!((report.blocks, xreg(&cpu, 5)), (BUDGET, BUDGET));
+        let q = HandoffRule::DEFAULT_QUANTUM.get();
+        assert_eq!(
+            exec.granted,
+            [q, BUDGET - q],
+            "the tenure quantum, then the rest of the budget"
+        );
+        assert_eq!((report.work.dispatches, report.work.quantum_exits), (2, 0));
+    }
+
+    /// #4171: while the exclusive monitor is open the launch does not poll a
+    /// withheld hand-off, so [`CHAIN_QUANTUM`] still bounds it; the census
+    /// counts each launch the quantum ended.
+    #[test]
+    fn an_open_monitor_chain_is_still_bounded_by_the_chain_quantum() {
+        const LOOP: u64 = ENTRY + 4;
+        let mut mem = ChainFlat(Flat::default());
+        mem.0.code(ENTRY, &[LDXR_X1_X0]);
+        mem.0.code(LOOP, &SELF_LOOP);
+        mem.0
+            .write(VirtualAddress(EXCLUSIVE_DATA), &[0; 8])
+            .unwrap();
+        let mut exec = SelfLoopChain::new();
+        let mut cpu = el1();
+        cpu.write_operand(
+            crate::OperandRegister::Gpr(crate::Gpr::new(0).unwrap()),
+            crate::state::RegisterValue(EXCLUSIVE_DATA),
+        );
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        let mut tenure = Tenure::new(HandoffRule {
+            quantum: NonZeroU64::MIN,
+            ..HandoffRule::DEFAULT
+        });
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            1 + 4 * CHAIN_QUANTUM,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut DispatchCache::new(AARCH64_RESIDENCY),
+        );
+        assert_eq!(report.stop, Stop::Budget);
+        assert!(monitor.is_open(), "no STXR closed the window");
+        assert_eq!(xreg(&cpu, 5), 4 * CHAIN_QUANTUM);
+        assert_eq!(exec.granted, [CHAIN_QUANTUM; 4]);
+        assert_eq!(
+            (report.work.dispatches, report.work.quantum_exits),
+            (5, 3),
+            "the LDXR, then four quantum launches; the last met the budget too"
+        );
+    }
+
+    /// #4171 negative row: a hand-off withheld under an open monitor is still
+    /// served within `cap` chain quanta. The window outlasts `cap` boundaries,
+    /// so the hand-off is forced and the STXR never runs.
+    #[test]
+    fn a_withheld_hand_off_is_forced_within_cap_chain_quanta() {
+        const LOOP: u64 = ENTRY + 4;
+        let mut mem = ChainFlat(Flat::default());
+        mem.0.code(ENTRY, &[LDXR_X1_X0]);
+        mem.0.code(LOOP, &SELF_LOOP);
+        mem.0
+            .write(VirtualAddress(EXCLUSIVE_DATA), &[0; 8])
+            .unwrap();
+        let mut exec = SelfLoopChain::new();
+        let mut cpu = el1();
+        cpu.write_operand(
+            crate::OperandRegister::Gpr(crate::Gpr::new(0).unwrap()),
+            crate::state::RegisterValue(EXCLUSIVE_DATA),
+        );
+        let mut monitor = ExclusiveMonitor::default();
+        let control = RunControl::default();
+        control.request_handoff();
+        let rule = HandoffRule {
+            quantum: NonZeroU64::MIN,
+            ..HandoffRule::DEFAULT
+        };
+        let mut tenure = Tenure::new(rule);
+        let budget = 64 * CHAIN_QUANTUM;
+        let report = run_controlled(
+            &mut cpu,
+            &mut monitor,
+            &mut mem,
+            &mut exec,
+            BlockLimits::default(),
+            budget,
+            Controls {
+                control: &control,
+                tenure: &mut tenure,
+            },
+            &mut DispatchCache::new(AARCH64_RESIDENCY),
+        );
+        assert_eq!(report.stop, Stop::Handoff, "{report}");
+        assert_eq!(tenure.withheld(), u64::from(rule.cap));
+        let bound = rule.quantum.get() + u64::from(rule.cap) * CHAIN_QUANTUM;
+        assert!(
+            report.blocks <= bound,
+            "the waiter waited {} blocks (bound Q + CAP * CHAIN_QUANTUM = {bound})",
+            report.blocks
+        );
+        assert!(monitor.is_open(), "the forced hand-off cut the window");
+    }
+
     #[test]
     fn run_controlled_accounts_chain_table_hits_misses_links_and_drop_causes() {
         struct ChainRecording {

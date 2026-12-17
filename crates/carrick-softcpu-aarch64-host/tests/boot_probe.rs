@@ -1006,14 +1006,16 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
     }
 
     // 3. Distinct exit indices + `CHAIN_LAST` ownership on the SIMD bank:
-    // a 3-block SIMD ring (`SIMD_A` -> `SIMD_B` -> `SIMD_C`) runs `87`
-    // iterations (`3 * 87 = 261` blocks before the final `hvc #2`). Because
-    // `CHAIN_QUANTUM == 256 == 85 * 3 + 1`, the warm dispatch starting at
-    // `SIMD_C` stops at `SIMD_A` with `x0 == 1`. The next launch enters at
-    // `SIMD_A` (1 exit: `b SIMD_B`), chains in SIMD bank 1 through `SIMD_B`
-    // (1 exit: `blr x4`) to `SIMD_C` (2 exits: exit 0 = `b.ne SIMD_A`,
-    // exit 1 = fallthrough to `hvc #2`), and leaves on exit index 1 — proving
-    // `CHAIN_LAST` lookup selects `SIMD_C`'s pinned owner, not `SIMD_A`.
+    // a 3-block SIMD ring (`SIMD_A` -> `SIMD_B` -> `SIMD_C`) entered at
+    // `SIMD_B` runs `87` passes of `SIMD_C` (`1 + 1 + 3 * 86 = 260` blocks
+    // before the final `hvc #2`). The cold launches at `SIMD_B` and `SIMD_C`
+    // miss their successors, so the first warm launch enters at `SIMD_A`
+    // (1 exit: `b SIMD_B`), chains in SIMD bank 1 through `SIMD_B` (1 exit:
+    // `blr x4`) to `SIMD_C` (2 exits: exit 0 = `b.ne SIMD_A`, exit 1 =
+    // fallthrough to `hvc #2`) for the whole ring (#4171: a closed-monitor
+    // launch is bounded only by the budget), and leaves on exit index 1 —
+    // proving `CHAIN_LAST` lookup selects `SIMD_C`'s pinned owner, not
+    // `SIMD_A`, which has no exit 1.
     {
         const SIMD_A: u64 = 0x7000;
         const SIMD_B: u64 = 0x7804;
@@ -1047,7 +1049,7 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
                     0xd400_0042,
                 ],
             );
-            let mut cpu = el1_at(SIMD_A);
+            let mut cpu = el1_at(SIMD_B);
             set_x(&mut cpu, 0, ITERATIONS);
             set_x(&mut cpu, 4, SIMD_C);
             cpu.vectors[0] = 0;
@@ -1062,19 +1064,27 @@ fn target_table_move_preserves_exit_ownership_collision_simd_and_per_frame_unlin
                     event: Event::ProviderExit(_),
                 } if instruction.pc() == ProgramCounter(SIMD_C + 12)
             ));
+            // `SIMD_A` and `SIMD_B` add `v1` on every pass but the first,
+            // which skips `SIMD_A`; `SIMD_C` adds `v2` on every pass.
             let lo = (lane_a as u64)
-                .wrapping_mul(2)
-                .wrapping_add(lane_b as u64)
-                .wrapping_mul(ITERATIONS);
+                .wrapping_mul(2 * ITERATIONS - 1)
+                .wrapping_add((lane_b as u64).wrapping_mul(ITERATIONS));
             let hi = ((lane_a >> 64) as u64)
-                .wrapping_mul(2)
-                .wrapping_add((lane_b >> 64) as u64)
-                .wrapping_mul(ITERATIONS);
+                .wrapping_mul(2 * ITERATIONS - 1)
+                .wrapping_add(((lane_b >> 64) as u64).wrapping_mul(ITERATIONS));
             assert_eq!(cpu.vectors[0], u128::from(lo) | (u128::from(hi) << 64));
+            // `SIMD_B`, `SIMD_C`, 86 warm passes, then the `hvc #2` block.
+            assert_eq!(
+                report.work.executed_blocks,
+                1 + 1 + 3 * (ITERATIONS - 1) + 1
+            );
             if let Some((before, state)) = &previous {
                 assert_same_execution(before, &report);
                 assert_eq!(&cpu, state);
-                assert_eq!(report.work.dispatches, 5);
+                // `SIMD_B` and `SIMD_C` cold, the warm ring from `SIMD_A`,
+                // then the `hvc #2` block.
+                assert_eq!(report.work.dispatches, 4);
+                assert_eq!(report.work.quantum_exits, 0);
             } else {
                 previous = Some((report, cpu));
             }
@@ -1357,10 +1367,19 @@ fn a_chained_launch_before_the_quantum_ends_where_the_quantum_is_met() {
     );
 }
 
+/// #4171: a closed-monitor chained launch is bounded by the step budget, not
+/// by [`CHAIN_QUANTUM`]: a resident self loop spends any budget in exactly one
+/// launch, and stops on it exactly.
 #[test]
 fn chain_stops_on_exact_step_budget() {
     const LOOP: u64 = 0x4000;
-    for budget in [0, 1, CHAIN_QUANTUM, CHAIN_QUANTUM + 1] {
+    for budget in [
+        0,
+        1,
+        CHAIN_QUANTUM,
+        CHAIN_QUANTUM + 1,
+        8 * CHAIN_QUANTUM + 3,
+    ] {
         let mut memory = Pages::default();
         load_words(&mut memory, LOOP, &[0x9100_04a5, 0x17ff_ffff]); // add x5, x5, #1; b to add.
         let mut cpu = el1_at(LOOP);
@@ -1372,7 +1391,8 @@ fn chain_stops_on_exact_step_budget() {
         assert_eq!(report.blocks, budget);
         assert_eq!(report.work.executed_blocks, budget);
         assert_eq!(report.work.retired_instructions, budget * 2);
-        assert_eq!(report.work.dispatches, budget.div_ceil(CHAIN_QUANTUM));
+        assert_eq!(report.work.dispatches, budget.min(1));
+        assert_eq!(report.work.quantum_exits, 0);
     }
 }
 

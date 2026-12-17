@@ -685,9 +685,9 @@ fn chain_table_holds_128_hot_blocks_without_thrashing() {
         report.work.chain.table_misses(),
         report.work.chain.table_hits()
     );
-    // `CHAIN_QUANTUM = 256` re-enters the first block of each quantum through
-    // Rust (10 quantum boundaries across 2,560 blocks), so hot iterations log
-    // ~128 * 19 - 10 = 2,422 hits (vs 0 hits on the old 64-slot table).
+    // Hot iterations chain natively on every edge (vs 0 hits on the old
+    // 64-slot table); `chain_table_holds_8192_hot_blocks_without_thrashing`
+    // pins the exact warm-edge count.
     assert!(
         report.work.chain.table_hits() >= (CHAIN_BLOCKS as u64) * (ITERS - 2),
         "128-block loop must chain natively across hot iterations (got {} hits)",
@@ -1496,11 +1496,21 @@ fn chain_table_holds_8192_hot_blocks_without_thrashing() {
     assert_eq!(x(&cpu, 0), 0);
     // 8,192 distinct hot blocks must fit in 65,536-slot TargetTable without
     // conflict eviction: pass 1 suffers cold misses (<= 8,192 + 8), and passes
-    // 2..=ITERS take a target-table hit on every edge except the fuel-quantum
-    // dispatches (`CHAIN_QUANTUM = 256`, i.e., `warm_edges.div_ceil(256)`).
+    // 2..=ITERS take a target-table hit on every edge. With the monitor closed
+    // a launch is bounded by the run budget and the tenure quantum, not by
+    // `CHAIN_QUANTUM` (#4171), so the warm passes run in one launch and no
+    // edge returns to the dispatcher for the chain quantum.
     let warm_edges = (CHAIN_BLOCKS as u64) * (ITERS - 1);
-    let quantum_exits = warm_edges.div_ceil(carrick_softcpu_aarch64::dispatch::CHAIN_QUANTUM);
-    let min_hits = warm_edges - quantum_exits - 8;
+    let min_hits = warm_edges - 8;
+    assert_eq!(
+        report.work.quantum_exits, 0,
+        "no closed-monitor launch ends at the chain quantum: {report}"
+    );
+    assert!(
+        report.work.dispatches <= CHAIN_BLOCKS as u64 + 8,
+        "only the cold pass and the `hvc` dispatch (got {} dispatches)",
+        report.work.dispatches
+    );
     assert!(
         report.work.chain.table_misses() <= CHAIN_BLOCKS as u64 + 8,
         "8,192-block loop must only suffer cold table misses in 64K TargetTable (got {} misses, {} hits)",
