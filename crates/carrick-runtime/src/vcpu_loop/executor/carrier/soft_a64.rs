@@ -21,7 +21,7 @@
 //!   the shared soft root boot, then the root's pool over this seat,
 //!   binding and service, as KVM x86 and soft x86 run theirs.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use carrick_aarch64::{Aarch64Vcpu as _, Aarch64Vmm as _};
@@ -49,7 +49,6 @@ use super::forward::{
     HostContextCrossing, RetainedDeferred, RetainedForwardSlot, SeatForwardHost, SeatServed,
     SharedForwardHost, ZoneFutexWaitForward, block_bound_forward, lower_forwarded_outcome,
     resume_retained_forward, serve_seat_forward, serve_shared_futex, settle_dispatched,
-    settle_shared_futex_outcome,
 };
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleRootExit, IdleStop, IsaExitService, IsaTaskBinding, Lane,
