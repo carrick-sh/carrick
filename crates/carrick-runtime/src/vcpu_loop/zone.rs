@@ -3868,6 +3868,25 @@ mod ipc_tests {
         unsafe { Box::from_raw(std::alloc::alloc_zeroed(Layout::new::<ZoneTables>()).cast()) }
     }
 
+    /// `slot`'s `CurrentTask` in a published test EL1 region: where EL1
+    /// records the boundary a slot's last served call owes the host.
+    fn region_current_task(
+        region: &carrick_test_support::TestEl1Region,
+        slot: SlotId,
+    ) -> &carrick_el1_abi::CurrentTask {
+        // SAFETY: `TestEl1Region` provides ABI alignment and owns the backing
+        // pages for every slot's `CurrentTask`.
+        unsafe {
+            &*region
+                .as_ptr()
+                .add(
+                    carrick_el1_abi::EL1_CURRENT_TASKS_OFFSET as usize
+                        + slot.index() * core::mem::size_of::<carrick_el1_abi::CurrentTask>(),
+                )
+                .cast::<carrick_el1_abi::CurrentTask>()
+        }
+    }
+
     #[test]
     fn el1_ipc_completion_maps_results_and_marks_sigpipe_unless_ignored() {
         let (dispatcher, context, tid) = dispatcher_and_context();
@@ -5085,6 +5104,10 @@ mod ipc_tests {
     #[test]
     fn requeue_switched_native_el0_preserves_el0_state_requeues_behind_peer_and_refuses_host_record()
      {
+        // The requeue settles the slot's EL1 boundary through the published
+        // region: hold the host-globals lease so no other test's owed
+        // boundary is visible on slot 0 while this one runs.
+        let _host_globals = carrick_test_support::HostGlobalsLease::acquire();
         let zone = Box::leak(zone());
         let slot = SlotId::new(0);
         let passes = carrick_sched_core::OwedPasses::new();
@@ -5121,10 +5144,12 @@ mod ipc_tests {
                     gprs,
                     pc: 0x6000_1234,
                     pstate: 0x2000_0000,
-                    trap_pc: 0x6000_1234,
+                    // Distinct live, EL0t trap and EL1 vector PCs: the requeue
+                    // must save the trap source for an EL0t stop.
+                    trap_pc: 0x6000_5678,
                     trap_pstate: 0x2000_0000,
                     sp_el0: 0x7fff_f000,
-                    elr_el1: 0x6000_1234,
+                    elr_el1: 0x6000_9abc,
                     spsr_el1: 0x2000_0000,
                     ttbr0: 0,
                     ttbr1: 0,
@@ -5189,7 +5214,10 @@ mod ipc_tests {
         );
         // SAFETY: member is queued off-CPU in this unit test.
         let saved = unsafe { *zone.record(member).ctx_mut() };
-        assert_eq!(saved.native.pc, 0x6000_1234);
+        assert_eq!(
+            saved.native.pc, 0x6000_5678,
+            "an EL0t stop saves the trap PC, not the live PC or the EL1 vector's ELR"
+        );
         assert_eq!(saved.native.sp_el0, 0x7fff_f000);
         assert_eq!(saved.native.x[0], 0xdead_beef_cafe_0001);
         assert_eq!(saved.native.x[1], 0x1122_3344_5566_7788);
@@ -5217,10 +5245,122 @@ mod ipc_tests {
         );
     }
 
+    /// #4118 P1: the requeue settles the boundary the switched member's own
+    /// last served call left on `slot` (`settle_el1_boundary_for`) before it
+    /// parks the member's context. A `ReplayOriginal { x0 }` restores the
+    /// member's original argument 0 in its saved ctx, and the slot owes
+    /// nothing afterwards: the next thread to stop on `slot` cannot inherit
+    /// the member's boundary (HVF's loaded `(Some(current), _)` arm would
+    /// otherwise consume it with the loaded thread's state).
+    #[test]
+    fn requeue_switched_native_el0_settles_the_members_owed_boundary_into_its_ctx() {
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let zone = Box::leak(zone());
+        let slot = SlotId::new(0);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let space_idx = zone.spaces.publish_closed(1, 0x1000, 0x2000).unwrap();
+        zone.spaces.open(space_idx);
+        zone.publish_slot(slot, 1, None, 1, &passes);
+        let member = zone
+            .alloc_record(ThreadIdentity {
+                tid: 41,
+                serial: 4118,
+                mm: 1,
+                file_table: 1,
+                generation: 0,
+                affinity: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(zone.mark_native_owned(member));
+        assert!(zone.requeue_preempted(slot, member, &passes).is_queued());
+        assert_eq!(zone.switch_in(slot, &passes), Some(member));
+
+        // The member's served call left a host commit owed: replay with its
+        // original x0 (asymmetric high-bit value, distinct from the live x0).
+        const ORIGINAL_X0: u64 = 0x8000_4118_00f0_0d01;
+        const LIVE_X0: u64 = 0x0000_0000_0000_0041;
+        let owed = region_current_task(&region, slot);
+        owed.linux.record_commit_owed(ORIGINAL_X0);
+        assert!(owed.linux.served_boundary_pending());
+
+        let mut gprs = [0u64; 31];
+        gprs[0] = LIVE_X0;
+        gprs[1] = 0x7766_5544_3322_1100;
+        let mut engine = super::super::tests::CrashCaptureTestEngine {
+            exec_support: true,
+            snapshot_cpu: Some(carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+                carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                    gprs,
+                    pc: 0x6100_0010,
+                    pstate: 0x2000_0000,
+                    trap_pc: 0x6100_0020,
+                    trap_pstate: 0x2000_0000,
+                    sp_el0: 0x7fff_d000,
+                    elr_el1: 0x6100_0030,
+                    spsr_el1: 0x2000_0000,
+                    ttbr0: 0,
+                    ttbr1: 0,
+                    tcr: 0,
+                    sctlr_el1: 0,
+                    mair_el1: 0,
+                    vbar_el1: 0,
+                    cpacr_el1: 0,
+                    cntkctl_el1: 0,
+                    tpidr_el1: 0,
+                    actlr_el1: 0,
+                    tpidr_el0: 0,
+                    tpidrro_el0: 0,
+                    contextidr_el1: 0,
+                    vregs: [0; 32],
+                    fpsr: 0,
+                    fpcr: 0,
+                    pending_resume_pc: None,
+                    last_syscall_nr: None,
+                    last_syscall_orig_x0: 0,
+                    last_fault_esr: 0,
+                    last_exit_class: 0,
+                    is_forked_child: false,
+                    syscall_continuation: None,
+                    mm_generation: 0x4118,
+                    asid_generation: 0x4118,
+                },
+            )),
+            ..Default::default()
+        };
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+        let expected = SwitchedRecordIdentity::capture(zone, member);
+        requeue_switched_native_el0(&mut engine, &dispatcher, zone, slot, expected).unwrap();
+
+        assert!(
+            !owed.linux.served_boundary_pending(),
+            "the member's requeue must settle the boundary it owes on the slot"
+        );
+        assert_eq!(owed.linux.take_served_boundary(), None);
+        assert_eq!(zone.slot(slot).current(), None);
+        assert_eq!(zone.runnable_head(slot), Some(member));
+        // SAFETY: member is queued off-CPU in this unit test.
+        let saved = unsafe { *zone.record(member).ctx_mut() };
+        assert_eq!(
+            saved.native.x[0], ORIGINAL_X0,
+            "the settled ReplayOriginal boundary restores the member's original x0"
+        );
+        assert_eq!(saved.native.x[1], 0x7766_5544_3322_1100);
+        assert_eq!(saved.native.pc, 0x6100_0020);
+        assert_eq!(saved.native.sp_el0, 0x7fff_d000);
+    }
+
     /// #4118 / #4142: `requeue_switched_native_el0` must validate
     /// `slot.current() == Some(expected.record)` (`id` + non-zero
     /// `incarnation`), TaskKey `(tid, serial)` + `generation`, and `OnCpu`
-    /// ownership BEFORE any `ctx_mut()` write or enqueue attempt.
+    /// ownership BEFORE any boundary settlement, `ctx_mut()` write or enqueue
+    /// attempt. Row 4 is the `Claim::OnCpu` precheck's own negative: the
+    /// record is still `slot.current()` with an exact identity, but EL1 has
+    /// already published its guest park (`Claim::Parked`) before switching it
+    /// out. The refusal leaves its ctx byte-identical, its claim and the
+    /// slot's current untouched, and the slot's owed `ServedBoundary` unsettled.
     #[test]
     fn requeue_switched_native_el0_refuses_off_slot_free_and_stale_identity_without_mutating_ctx() {
         use zerocopy::FromZeros as _;
@@ -5309,6 +5449,14 @@ mod ipc_tests {
             ..Default::default()
         };
         let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+        // The slot owes a boundary (a forwarded call's ReplayOriginal) that a
+        // refusal must leave for the slot's real owner to settle.
+        let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+        let region = carrick_test_support::TestEl1Region::zeroed();
+        let _published = host_globals.publish_el1_region(region.as_ptr());
+        let owed = region_current_task(&region, slot);
+        owed.linux.record_commit_owed(0x8000_4118_0000_0a5a);
+        assert!(owed.linux.served_boundary_pending());
 
         // 1. Off-slot `Claim::Queued` record refused without mutating ctx_mut().
         assert!(
@@ -5397,7 +5545,61 @@ mod ipc_tests {
                 "refused stale/mismatched identity {bad:?} must keep ctx_mut byte-identical"
             );
             assert_eq!(zone.slot(slot).current(), Some(on_cpu));
+            assert!(
+                owed.linux.served_boundary_pending(),
+                "refused stale/mismatched identity {bad:?} must leave the slot's boundary owed"
+            );
         }
+
+        // 4. Current on `slot` with an exact identity, but no longer OnCpu:
+        //    EL1 published the running record's guest park (the production
+        //    `publish_guest_park` CAS OnCpu -> Parked) and the vCPU stopped
+        //    before EL1 switched it out. Only the `Claim::OnCpu` precheck
+        //    refuses this before the boundary settles and ctx is written.
+        let seq = zone.next_seq(on_cpu);
+        {
+            let guard = zone.futex_bucket(0, 0x4118_9000);
+            zone.enqueue(&guard, on_cpu, seq, 0, 0x4118_9000, u32::MAX, 0)
+                .unwrap();
+            assert!(zone.publish_guest_park(&guard, slot, on_cpu, seq));
+        }
+        assert_eq!(
+            zone.record(on_cpu).claim(),
+            carrick_sched_core::Claim::Parked { seq }
+        );
+        assert_eq!(zone.slot(slot).current(), Some(on_cpu));
+        let parked_identity = SwitchedRecordIdentity::capture(zone, on_cpu);
+        assert_eq!(
+            parked_identity, live,
+            "the parked record keeps its exact identity"
+        );
+        let queued_before = zone.slot(slot).queued();
+        let err =
+            requeue_switched_native_el0(&mut engine, &dispatcher, zone, slot, parked_identity)
+                .expect_err("a current record EL1 already parked must not be requeued");
+        // SAFETY: on_cpu is stopped in this unit test.
+        let after_parked = unsafe { *zone.record(on_cpu).ctx_mut() };
+        assert_eq!(
+            after_parked, sentinel_on_cpu,
+            "a refused parked record must keep ctx_mut byte-identical"
+        );
+        assert_eq!(
+            zone.record(on_cpu).claim(),
+            carrick_sched_core::Claim::Parked { seq }
+        );
+        assert_eq!(zone.slot(slot).current(), Some(on_cpu));
+        assert_eq!(zone.slot(slot).queued(), queued_before);
+        assert_eq!(
+            owed.linux.take_served_boundary(),
+            Some(carrick_el1_abi::ServedBoundary::ReplayOriginal {
+                x0: 0x8000_4118_0000_0a5a
+            }),
+            "a refused requeue must leave the slot's owed boundary unsettled"
+        );
+        assert!(
+            err.to_string().contains("is not OnCpu on this slot"),
+            "refused by the OnCpu precheck, not a later step: {err}"
+        );
     }
 
     /// #4118 P0 #1: on a loaded HVF lane, a switched-in native-owned member
