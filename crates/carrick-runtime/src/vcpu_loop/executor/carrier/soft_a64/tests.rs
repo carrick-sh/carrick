@@ -2382,7 +2382,7 @@ fn soft_a64_settle_syscall_decision_handles_physical_wait_shared_futex_and_carri
 #[cfg(feature = "carrier-pool-test-control")]
 struct LongLaunchFlag {
     inner: HostBlockRunner,
-    started: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    started: Arc<parking_lot::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
     returned_short: Arc<std::sync::OnceLock<bool>>,
 }
 
@@ -2451,8 +2451,9 @@ impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for LongLaunchFlag {
         if steps <= LONG_LAUNCH {
             return self.inner.execute_chain(block, code, cpu, memory, budget);
         }
-        if let Some(started) = self.started.lock().unwrap().take() {
-            started.send(()).expect("deadline trigger still listening");
+        if let Some(started) = self.started.lock().take() {
+            // If the observer timed out, deadline_triggered will be false.
+            let _ = started.send(());
         }
         let result = self.inner.execute_chain(block, code, cpu, memory, budget)?;
         let _ = self
@@ -2531,7 +2532,7 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
     // The seat: a soft carrier over the native runner, its loaded task the
     // loop, one `run` bounded by `BUDGET` blocks.
     let (launch_tx, launch_rx) = std::sync::mpsc::channel();
-    let started = Arc::new(std::sync::Mutex::new(Some(launch_tx)));
+    let started = Arc::new(parking_lot::Mutex::new(Some(launch_tx)));
     let returned_short = Arc::new(std::sync::OnceLock::new());
     let image = finalize_soft_root_image(loaded_program(&program_elf(&LOOP, &[])))
         .expect("seed the root image's EL1 surfaces");
@@ -2628,7 +2629,7 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
             .expect("arm the loaded seat");
         let stop = seat.run_loaded(task, &armed);
         // Disconnect the observer on an early return before the launch.
-        drop(started.lock().unwrap().take());
+        drop(started.lock().take());
         (stop, launch.join().expect("the deadline trigger"))
     });
     driver.shutdown();
