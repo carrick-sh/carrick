@@ -1166,13 +1166,8 @@ impl SoftA64ExitService {
         Ok(ServicedStop::Returned)
     }
 
-    /// Finish one native-service ticket EL1 posted on slot 0 (`Fault`,
-    /// `HostFile`, `CarrierWork`, `Entropy`, or a refused
-    /// `Crossing`/`Exception`), on the seat that stopped on it.
-    /// `ServiceOperation::Fault` resolves against the root MM through the same
-    /// host first-touch service (`resolve_host_first_touch_with_owner_wait`)
-    /// that [`serve_soft_el0_fault`] uses, and `HostFile` through
-    /// [`Self::finish_host_file_service`], on either seat. A loaded seat
+    /// Both seats finish Fault, HostFile and Exec through the same owners.
+    /// A loaded seat
     /// (`loaded`: its binding and submission) finishes every other operation
     /// through the shared `finish_native_service` path. The idle peer holds no
     /// task lease, so it finishes only the thread-stock carrier work, from the
@@ -6089,7 +6084,18 @@ mod switched_native_el0_tests {
                 exec_replacement: None,
             };
             service
-                .service_stop(&mut lane, StopSeat::Loaded(LoadedSeat {binding: &binding,task,generation,ingress,exited:0,submission:&mut submission},SoftA64Stop {
+                .service_stop(
+                    &mut lane,
+                    StopSeat::Loaded(
+                        LoadedSeat {
+                            binding: &binding,
+                            task,
+                            generation,
+                            ingress,
+                            exited: 0,
+                            submission: &mut submission,
+                        },
+                        SoftA64Stop {
                         next,
                         exit: SoftZoneExit::Switched {
                             current: target_record,
