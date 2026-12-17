@@ -1168,14 +1168,11 @@ impl SoftA64ExitService {
     }
 
     /// Both seats finish Fault, HostFile and Exec through the same owners.
-    /// A loaded seat
-    /// (`loaded`: its binding and submission) finishes every other operation
-    /// through the shared `finish_native_service` path. The idle peer holds no
-    /// task lease, so it finishes only the thread-stock carrier work, from the
-    /// root context, and returns every other ticket for the pool (`Some`).
-    /// When the request stocked thread births (`CarrierDemand::ThreadStock`),
-    /// publish the newly stocked birth controls on slot 0 so EL1's rerun sees
-    /// their guest control addresses immediately.
+    /// The idle seat returns other tickets to the pool. Its ring-owned
+    /// worker shares the root's managed stock or has its native child's
+    /// stock. Only an unmanaged pool can request host ThreadStock.
+    /// A loaded seat finishes service with its submission and republishes
+    /// any host-stocked birth controls through the loaded binding.
     fn finish_service<X: PoolExecutor>(
         &self,
         lane: &mut Lane<SoftA64Seat<X>, SoftA64TaskBinding>,
@@ -1195,6 +1192,9 @@ impl SoftA64ExitService {
             }
             _ => {}
         }
+        let Some((binding, submission)) = loaded else {
+            return Ok(Some(service));
+        };
         let thread_stock = matches!(
             service.request().operation,
             carrick_core_abi::service::ServiceOperation::CarrierWork {
@@ -1202,30 +1202,13 @@ impl SoftA64ExitService {
                 ..
             }
         );
-        match loaded {
-            Some((binding, submission)) => {
-                crate::vcpu_loop::executor::backend::finish_native_service(
-                    service,
-                    submission.scheduler.kernel(),
-                )?;
-                if thread_stock {
-                    let context = binding.fresh_context()?;
-                    lane.seat().publish_thread_lifecycle(context.thread())?;
-                }
-            }
-            None if thread_stock => {
-                let context = lane.seat().carrier()?.root_context().ok_or_else(|| {
-                    TrapError::Hypervisor(
-                        "soft A64 idle thread-stock service has no root context".into(),
-                    )
-                })?;
-                crate::vcpu_loop::executor::backend::finish_native_service(
-                    service,
-                    context.kernel(),
-                )?;
-                lane.seat().publish_thread_lifecycle(context.thread())?;
-            }
-            None => return Ok(Some(service)),
+        crate::vcpu_loop::executor::backend::finish_native_service(
+            service,
+            submission.scheduler.kernel(),
+        )?;
+        if thread_stock {
+            let context = binding.fresh_context()?;
+            lane.seat().publish_thread_lifecycle(context.thread())?;
         }
         Ok(None)
     }
