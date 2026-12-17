@@ -2163,8 +2163,9 @@ fn soft_root_exit_group_under_pending_host_work_reruns_in_ring() {
 /// EL1 while its task owes host work. The shared dispatcher declines it before
 /// `serve_clone` runs (`CloneDispatchHostWork`); that decline rewinds onto
 /// `svc #0` and publishes `ServedBoundary::Completed`, so the soft carrier
-/// settles the work and `clone` reruns in ring, spawning the child thread and
-/// exiting 0 with `clone` served once in ring and never forwarded.
+/// settles the work and `clone` reruns in ring. The admitted root owns ring
+/// thread stock (#4118), so the rerun births directly: one declined entry,
+/// one ring service, and no unmanaged stock demand or host dispatch.
 ///
 /// Red before the fix: EL1 declined `clone(220)` with `ForwardOriginal`,
 /// forwarding `DispatchOutcome::CloneThread` to `soft_a64`, which killed the
@@ -2309,17 +2310,22 @@ fn soft_root_thread_clone_under_pending_host_work_reruns_in_ring() {
     );
     assert_eq!(run.terminating_fault, None);
     assert_eq!(run.counted_enosys, Vec::new());
-    assert!(
-        clone_declines >= 1,
-        "witness must exercise the CloneDispatchHostWork owed-work decline"
+    assert_eq!(
+        clone_declines, 1,
+        "one CloneDispatchHostWork decline rewinds the SVC"
     );
     assert_eq!(
         forwarded, 0,
         "a declined thread clone must never take the ForwardOriginal host replay"
     );
     assert_eq!(
-        served, 2,
-        "thread clone must be served in ring across birth-stock suspension and birth completion (1 await_unmanaged_thread_stock + 1 ring birth)"
+        run.reply_census.kernel_dispatched, 0,
+        "ring stock needs no host dispatch"
+    );
+    assert_eq!(run.reply_census.runner_refused, 0);
+    assert_eq!(
+        served, 1,
+        "root ring stock must birth directly on the one rerun after owed work"
     );
     assert_eq!(run.exit_code, 0);
 }
