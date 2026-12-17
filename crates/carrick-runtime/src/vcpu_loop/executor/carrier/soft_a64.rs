@@ -1697,7 +1697,8 @@ impl SoftA64ExitService {
         }
         let exit = match &next {
             Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
-            Ok(None) | Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0,
+            Ok(None) => crate::vcpu_loop::zone::ZoneExit::El0,
+            Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0Fault,
             Err(error) => {
                 return Err(Self::unserved(&format!("the switched-in stop {error}")));
             }
@@ -1705,46 +1706,39 @@ impl SoftA64ExitService {
         let zone = carrick_kernel::el1_zone::zone().ok_or_else(|| {
             TrapError::Hypervisor("soft A64 switched exit without zone tables".into())
         })?;
-        if let Ok(Some(raw)) = &next
-            && zone.record(current).is_native_owned()
-        {
-            // A ring-owned member has no host thread to adopt it: its
-            // forward is served here and it stays the ring's (#4125).
-            self.serve_switched_member(lane, Some(binding.fresh_context()?), current, *raw)?;
-        } else {
+        let slot = lane.seat().zone_slot().ok_or_else(|| {
+            TrapError::Hypervisor("soft A64 switched exit without zone slot".into())
+        })?;
+        let expected = crate::vcpu_loop::zone::SwitchedRecordIdentity::capture(zone, current);
+        let disposition = {
             let dispatcher = self
                 .host
                 .dispatcher
                 .lock()
                 .map_err(|_| TrapError::Hypervisor("soft A64 dispatcher poisoned".into()))?;
-            let slot = lane.seat().zone_slot().ok_or_else(|| {
-                TrapError::Hypervisor("soft A64 switched exit without zone slot".into())
-            })?;
-            let boundary = carrick_kernel::el1_delegation::settle_el1_boundary_for(
-                usize::from(slot.raw()),
-                &dispatcher,
-            );
-            let exit = match exit {
-                crate::vcpu_loop::zone::ZoneExit::Syscall { .. } => {
-                    crate::vcpu_loop::zone::ZoneExit::Syscall {
-                        completed: matches!(
-                            boundary,
-                            Some(carrick_el1_abi::ServedBoundary::Completed)
-                        ),
-                    }
-                }
-                other => other,
-            };
             let engine = lane.seat_mut().engine_mut()?;
-            crate::vcpu_loop::zone::handback_switched_current(
+            crate::vcpu_loop::zone::settle_switched_current(
                 engine,
                 &dispatcher,
                 zone,
                 slot,
-                current,
+                expected,
                 exit,
             )
-            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+            .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+        };
+        if matches!(
+            disposition,
+            crate::vcpu_loop::zone::SwitchedCurrentDisposition::NativeSyscallForward
+        ) {
+            let Ok(Some(raw)) = &next else {
+                return Err(TrapError::Hypervisor(
+                    "soft A64 switched native syscall forward without raw syscall".into(),
+                ));
+            };
+            // A ring-owned member has no host thread to adopt it: its
+            // forward is served here and it stays the ring's (#4125).
+            self.serve_switched_member(lane, Some(binding.fresh_context()?), current, *raw)?;
         }
         let own = own.ok_or_else(|| {
             TrapError::Hypervisor(
@@ -3827,7 +3821,8 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         let switched = if let Some(current) = stopped.switched_current {
             let exit = match &stopped.next {
                 Ok(Some(_)) => crate::vcpu_loop::zone::ZoneExit::Syscall { completed: false },
-                Ok(None) | Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0,
+                Ok(None) => crate::vcpu_loop::zone::ZoneExit::El0,
+                Err(TrapError::EL0Fault { .. }) => crate::vcpu_loop::zone::ZoneExit::El0Fault,
                 Err(error) => {
                     return Err(Self::unserved(&format!(
                         "the idle switched-in stop {error}"
@@ -3840,42 +3835,36 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
             let slot = lane.seat().zone_slot().ok_or_else(|| {
                 TrapError::Hypervisor("soft A64 idle switched exit without zone slot".into())
             })?;
-            if let Ok(Some(raw)) = &stopped.next
-                && zone_tables.record(current).is_native_owned()
-            {
-                // A ring-owned member has no host thread to adopt it: its
-                // forward is served here and it stays the ring's (#4125).
-                self.serve_switched_member(lane, None, current, *raw)?;
-            } else {
+            let expected =
+                crate::vcpu_loop::zone::SwitchedRecordIdentity::capture(zone_tables, current);
+            let disposition = {
                 let dispatcher =
                     self.host.dispatcher.lock().map_err(|_| {
                         TrapError::Hypervisor("soft A64 dispatcher poisoned".into())
                     })?;
-                let boundary = carrick_kernel::el1_delegation::settle_el1_boundary_for(
-                    usize::from(slot.raw()),
-                    &dispatcher,
-                );
-                let exit = match exit {
-                    crate::vcpu_loop::zone::ZoneExit::Syscall { .. } => {
-                        crate::vcpu_loop::zone::ZoneExit::Syscall {
-                            completed: matches!(
-                                boundary,
-                                Some(carrick_el1_abi::ServedBoundary::Completed)
-                            ),
-                        }
-                    }
-                    other => other,
-                };
                 let SoftSeatView { engine, .. } = lane.seat_mut().view()?;
-                crate::vcpu_loop::zone::handback_switched_current(
+                crate::vcpu_loop::zone::settle_switched_current(
                     engine,
                     &dispatcher,
                     zone_tables,
                     slot,
-                    current,
+                    expected,
                     exit,
                 )
-                .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
+                .map_err(|error| TrapError::Hypervisor(error.to_string()))?
+            };
+            if matches!(
+                disposition,
+                crate::vcpu_loop::zone::SwitchedCurrentDisposition::NativeSyscallForward
+            ) {
+                let Ok(Some(raw)) = &stopped.next else {
+                    return Err(TrapError::Hypervisor(
+                        "soft A64 idle switched native syscall forward without raw syscall".into(),
+                    ));
+                };
+                // A ring-owned member has no host thread to adopt it: its
+                // forward is served here and it stays the ring's (#4125).
+                self.serve_switched_member(lane, None, current, *raw)?;
             }
             let SoftSeatView { engine, zone, .. } = lane.seat_mut().view()?;
             // EL1 installed the switched thread's space onto slot 0 during
@@ -5662,10 +5651,11 @@ mod switched_native_el0_tests {
 
         // Declaration order ensures `service` drops before `lane`, which hands
         // the carrier back to `factory` before `factory` drops.
+        let switched_is_native = !matches!(case, SoftSwitchedCase::HostEl0FaultHandsBack);
         let factory = SoftA64SeatFactory::supplied(Some(carrier));
         factory.bind_scheduler(&scheduler);
         let mut seat = factory.claim(SOFT_A64_SEAT_SLOT).expect("claim slot 0");
-        if idle_path {
+        if idle_path && switched_is_native {
             seat.view()
                 .expect("seat view")
                 .zone
@@ -5756,7 +5746,6 @@ mod switched_native_el0_tests {
             None
         };
 
-        let switched_is_native = !matches!(case, SoftSwitchedCase::HostEl0FaultHandsBack);
         let switched = zone
             .alloc_record(make_identity(
                 501,
@@ -5778,6 +5767,14 @@ mod switched_native_el0_tests {
             assert!(zone.requeue_preempted(slot, own_id, &passes).is_queued());
         }
         assert_eq!(zone.switch_in(slot, &passes), Some(switched));
+        if idle_path && !switched_is_native {
+            lane.seat_mut()
+                .view()
+                .expect("seat view")
+                .zone
+                .expect("seat zone")
+                .vacate_task_slot();
+        }
         assert!(zone.requeue_preempted(slot, peer, &passes).is_queued());
 
         let mut sentinel = Aarch64ParkedContext::new_zeroed();
@@ -5819,6 +5816,8 @@ mod switched_native_el0_tests {
             .load(Ordering::Relaxed);
         let queued_before = zone.slot(slot).queued();
 
+        let mut outcome_ok = false;
+        let mut live_loaded_stop = None;
         let result: Result<(), TrapError> = if idle_path {
             service
                 .service_idle_stop(
@@ -5830,7 +5829,7 @@ mod switched_native_el0_tests {
                     },
                 )
                 .map(|idle| {
-                    assert!(matches!(idle, IdleStop::Idle));
+                    outcome_ok = matches!(idle, IdleStop::Idle);
                 })
         } else {
             let task = binding.task();
@@ -5867,21 +5866,28 @@ mod switched_native_el0_tests {
                     &mut submission,
                 )
                 .map(|stopped| {
-                    assert!(matches!(
+                    outcome_ok = matches!(
                         stopped,
                         LoadedStop::Settled(
-                            crate::vcpu_loop::executor::ExecutorExit::Blocked(_)
-                                | crate::vcpu_loop::executor::ExecutorExit::Preempted
-                                | crate::vcpu_loop::executor::ExecutorExit::Syscall
+                            crate::vcpu_loop::executor::ExecutorExit::BlockedContinuation {
+                                ref continuation,
+                                ..
+                            }
+                        ) if matches!(
+                            continuation.as_ref(),
+                            carrick_kernel::kernel::continuation::BlockedContinuation::ZoneFutexWait(_)
                         )
-                    ));
+                    );
+                    live_loaded_stop = Some(stopped);
                 })
         };
 
-        // Ensure slot 0 has no lingering switched record before any assert can
-        // unwind, so `SoftSeatCarrier::drop` closes the zone cleanly.
+        // Sample post-state while `live_loaded_stop` (and thus `own`'s
+        // `ZoneWait` continuation) is still live, then drop everything before
+        // `carrier.retire()` so no assert unwind can leave a live zone open.
         let slot_current_after = zone.slot(slot).current();
         let slot_queued_after = zone.slot(slot).queued();
+        let switched_claim_after = zone.record(switched).claim();
         let adoptions_after = zone.counters.exit_adoptions.load(Ordering::Relaxed);
         let refusals_after = zone
             .counters
@@ -5891,6 +5897,7 @@ mod switched_native_el0_tests {
         let saved_switched = unsafe { *zone.record(switched).ctx_mut() };
         let saved_peer = unsafe { *zone.record(peer).ctx_mut() };
 
+        drop(live_loaded_stop);
         if let Some(left) = slot_current_after {
             let _ = zone.requeue_checkpoint_tail(slot, left, &passes);
         }
@@ -5906,8 +5913,16 @@ mod switched_native_el0_tests {
         match case {
             SoftSwitchedCase::NativeEl0Requeues => {
                 result.expect("switched ring-owned Ok(None) must requeue cleanly");
+                assert!(outcome_ok, "expected ZoneFutexWait/Idle outcome on requeue");
                 assert_eq!(slot_current_after, None);
                 assert_eq!(slot_queued_after, queued_before + 1);
+                assert!(
+                    matches!(
+                        switched_claim_after,
+                        carrick_sched_core::Claim::Queued { slot: s, .. } if s == slot
+                    ),
+                    "requeued ring-owned record must be Claim::Queued on slot 0, got {switched_claim_after:?}"
+                );
                 assert_eq!(adoptions_after, adoptions_before);
                 assert_eq!(refusals_after, refusals_before);
                 assert_eq!(saved_switched.native.pc, 0x0040_0040);
@@ -5939,6 +5954,10 @@ mod switched_native_el0_tests {
             }
             SoftSwitchedCase::HostEl0FaultHandsBack => {
                 result.expect("switched host-owned EL0Fault must hand back to host custody");
+                assert!(
+                    outcome_ok,
+                    "expected ZoneFutexWait/Idle outcome on handback"
+                );
                 assert_eq!(adoptions_after, adoptions_before + 1);
                 assert_eq!(refusals_after, refusals_before);
             }

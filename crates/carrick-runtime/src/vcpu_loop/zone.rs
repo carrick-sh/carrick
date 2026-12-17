@@ -164,10 +164,15 @@ pub(crate) enum ZoneExit {
     /// done (served in-guest with pending host work, or a host park), so the
     /// thread resumes after the `svc`; otherwise it is rewound to re-issue it.
     Syscall { completed: bool },
-    /// Stopped at an EL0 instruction (a kick, a direct EL0 abort, a halt) or
-    /// at an EL0 fault the EL1 vector forwarded (resume at the faulting
-    /// instruction).
+    /// Stopped at a non-fault EL0 boundary (a kick, preemption, or host-work
+    /// bounce): resume at the interrupted EL0 instruction.
     El0,
+    /// Stopped at a synchronous EL0 fault (`TrapError::EL0Fault`): a
+    /// host-owned thread hands back with its trapping EL0 PC so its host
+    /// executor delivers the fault signal, whereas a ring-owned member has no
+    /// host executor and must fail closed instead of requeuing at the faulting
+    /// instruction (#4118 / #4142).
+    El0Fault,
 }
 
 /// The EL0 context a thread resumes with, from a live-vCPU capture, saved
@@ -205,7 +210,7 @@ pub(super) fn zone_ctx_from_state(
             ZoneExit::Syscall { completed: true } => {
                 carrick_sched_core::SavedSyscallPc::AfterSyscall
             }
-            ZoneExit::Syscall { completed: false } | ZoneExit::El0 => {
+            ZoneExit::Syscall { completed: false } | ZoneExit::El0 | ZoneExit::El0Fault => {
                 carrick_sched_core::SavedSyscallPc::AtSyscall
             }
         },
@@ -293,7 +298,7 @@ fn apply_zone_exit(
                 continuation.resume_pc.wrapping_sub(4)
             };
         }
-        ZoneExit::El0 => {
+        ZoneExit::El0 | ZoneExit::El0Fault => {
             // EL0t: the vCPU stopped in guest code. Otherwise it is in the EL1
             // vector, whose ELR/SPSR hold the EL0 state it trapped from.
             if trap.1 & 0xf == 0 {
@@ -732,7 +737,7 @@ pub(crate) fn handback_switched_current<E: ThreadedEngine>(
         &ctx_state,
         match exit {
             ZoneExit::Syscall { .. } => ZoneExit::Syscall { completed },
-            ZoneExit::El0 => ZoneExit::El0,
+            ZoneExit::El0 | ZoneExit::El0Fault => exit,
         },
     )?;
     engine.discard_terminal_syscall_continuation()?;
@@ -820,6 +825,166 @@ pub(crate) fn requeue_served_native_forward<E: ThreadedEngine>(
         )));
     }
     Ok(())
+}
+
+/// Authenticated switched-in record identity (`RecordRef` = `id` +
+/// `incarnation`, plus TaskKey `(tid, serial)` and snapshot `generation`),
+/// validated against `slot.current()` before any `ctx_mut()` write (#4118).
+#[derive(
+    ::core::clone::Clone,
+    ::core::marker::Copy,
+    ::core::fmt::Debug,
+    ::core::cmp::Eq,
+    ::core::cmp::PartialEq,
+)]
+pub(crate) struct SwitchedRecordIdentity {
+    pub(crate) record: RecordRef,
+    pub(crate) tid: u64,
+    pub(crate) serial: u64,
+    pub(crate) generation: u64,
+}
+
+impl SwitchedRecordIdentity {
+    /// Capture the live identity of `id` from `zone`.
+    pub(crate) fn capture(zone: &ZoneTables, id: carrick_el1_abi::RecordId) -> Self {
+        let identity = zone.record(id).identity();
+        Self {
+            record: zone.record_ref(id),
+            tid: identity.tid,
+            serial: identity.serial,
+            generation: identity.generation,
+        }
+    }
+}
+
+/// Shared disposition for a thread EL1 switched onto `slot` that exited to the
+/// host (#4118 / #4142). Both HVF (`reconcile_zone_exit`) and Soft A64
+/// (`service_switched`, `service_idle_stop`) call [`settle_switched_current`]
+/// so the two backends cannot diverge on ring-owned EL0 preemptions,
+/// ring-owned EL0 faults, or host-owned handbacks.
+pub(crate) enum SwitchedCurrentDisposition {
+    /// Settled: either a host-owned record was handed back to host custody, or
+    /// a ring-owned member stopped at a non-fault EL0 boundary (`ZoneExit::El0`)
+    /// was saved and requeued onto `slot`'s ring run queue.
+    Settled(GuestCpuState),
+    /// A ring-owned member stopped at a forwarded syscall (`ZoneExit::Syscall`):
+    /// Soft A64 serves the forward through its member-service owner, while HVF
+    /// fails closed with [`executor::backend::NativeMemberForwardRefusal`].
+    NativeSyscallForward,
+}
+
+/// Settle a thread EL1 switched onto `slot` (`expected`) at `exit`: one shared
+/// decision for HVF and Soft A64 (#4118 / #4142).
+pub(crate) fn settle_switched_current<E: ThreadedEngine>(
+    engine: &mut E,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    zone: &ZoneTables,
+    slot: SlotId,
+    expected: SwitchedRecordIdentity,
+    exit: ZoneExit,
+) -> Result<SwitchedCurrentDisposition, RuntimeError> {
+    let current = expected.record.id;
+    if zone.record(current).is_native_owned() {
+        return match exit {
+            ZoneExit::El0 => requeue_switched_native_el0(engine, dispatcher, zone, slot, expected)
+                .map(SwitchedCurrentDisposition::Settled),
+            ZoneExit::Syscall { .. } => Ok(SwitchedCurrentDisposition::NativeSyscallForward),
+            ZoneExit::El0Fault => Err(executor::backend::NativeMemberForwardRefusal::record(
+                zone,
+                slot,
+                zone.record_ref(current),
+                None,
+                "persistent_loaded",
+            )
+            .into_runtime_error()),
+        };
+    }
+    handback_switched_current(engine, dispatcher, zone, slot, current, exit)
+        .map(SwitchedCurrentDisposition::Settled)
+}
+
+/// Return `expected`, a ring-owned record currently `OnCpu` on `slot` that
+/// stopped at a non-fault EL0 boundary (`ZoneExit::El0`), back to `slot`'s
+/// ring run queue with its live EL0 state preserved (#4118 / #4142).
+///
+/// Validates `slot.current() == Some(expected.record)` (`id` + non-zero
+/// `incarnation`), native ownership, TaskKey `(tid, serial)` + `generation`,
+/// and `Claim::OnCpu`/`OnCpuRequested` ownership on `slot` BEFORE any boundary
+/// settlement, continuation discard, or `ctx_mut()` write.
+pub(crate) fn requeue_switched_native_el0<E: ThreadedEngine>(
+    engine: &mut E,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+    zone: &ZoneTables,
+    slot: SlotId,
+    expected: SwitchedRecordIdentity,
+) -> Result<GuestCpuState, RuntimeError> {
+    let current = expected.record.id;
+    let live_ref = zone.current_record_ref(slot).ok_or_else(|| {
+        RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} has no current switched record (expected {expected:?})"
+        ))
+    })?;
+    if expected.record.incarnation == 0 || live_ref != expected.record {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} current record {live_ref:?} does not match expected {expected:?}"
+        )));
+    }
+    let rec = zone.record(current);
+    if !rec.is_native_owned() {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} record {current:?} is host-owned: hand it back to host custody"
+        )));
+    }
+    let identity = rec.identity();
+    if identity.tid == 0
+        || identity.serial == 0
+        || (identity.tid, identity.serial, identity.generation)
+            != (expected.tid, expected.serial, expected.generation)
+    {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} record {current:?} identity ({}, {}, {}) does not match expected ({}, {}, {})",
+            identity.tid,
+            identity.serial,
+            identity.generation,
+            expected.tid,
+            expected.serial,
+            expected.generation,
+        )));
+    }
+    let claim = rec.claim();
+    if !matches!(
+        claim,
+        carrick_sched_core::Claim::OnCpu { slot: owner, .. }
+            | carrick_sched_core::Claim::OnCpuRequested { slot: owner, .. }
+            if owner == slot
+    ) {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} record {current:?} is not OnCpu on this slot ({claim:?})"
+        )));
+    }
+    let state = engine.snapshot_guest_state_for_publication()?;
+    let boundary =
+        carrick_kernel::el1_delegation::settle_el1_boundary_for(slot.raw().into(), dispatcher);
+    let (ctx_state, _completed) = settle_served_state(state.clone(), boundary);
+    let ctx = zone_ctx_from_state(&ctx_state, ZoneExit::El0)?;
+    let parked = parked_context(&ctx, &ctx_state, identity)?;
+    engine.discard_terminal_syscall_continuation()?;
+    // SAFETY: `current` was just verified `OnCpu` on `slot` with exact
+    // `RecordRef` (`id` + `incarnation`) and `(tid, serial, generation)` while
+    // the vCPU is stopped: this executor is its only owner until the requeue
+    // below.
+    unsafe {
+        *rec.ctx_mut() = parked;
+    };
+    let passes = carrick_sched_core::OwedPasses::new();
+    let requeued = zone.requeue_checkpoint_tail(slot, current, &passes);
+    passes.deliver(carrick_kernel::el1_zone::resched_slot);
+    if !requeued.is_queued() {
+        return Err(RuntimeError::Configuration(format!(
+            "EL1 zone slot {slot:?} could not requeue preempted ring-owned record {current:?}: {requeued:?}"
+        )));
+    }
+    Ok(state)
 }
 
 /// Park the stopped thread's live EL0 state in `queue` for a host-served
@@ -1076,34 +1241,33 @@ where
             };
         let state = match (current, own) {
             (None, None) => return self.own_space_installed(zone, slot).map(|()| None),
-            (Some(current), _) if zone.record(current).is_native_owned() => {
-                // HVF does not yet route a ring-owned member's plain forward
-                // through the shared member-service owner (#4118 P0 #1 /
-                // #4125; soft A64 serves it via `serve_member_forward`). Fail
-                // closed with the typed, counted, named refusal instead of
-                // handing a hostless member to host adoption.
-                return Err(executor::backend::NativeMemberForwardRefusal::record(
-                    zone,
-                    slot,
-                    zone.record_ref(current),
-                    None,
-                    "persistent_loaded",
-                )
-                .into_runtime_error()
-                .into());
-            }
             (Some(current), _) => {
-                // Another thread is on the vCPU. Take it off with its live
-                // state; this executor claims it next. This job's thread,
-                // which EL1 parked, settles below.
-                handback_switched_current(
+                // One shared switched-current decision across HVF and Soft A64
+                // (#4118 / #4142): ring-owned non-fault EL0 stops requeue onto
+                // the slot's ring queue, ring-owned EL0 faults and HVF syscall
+                // forwards fail closed with NativeMemberForwardRefusal, and
+                // host-owned threads hand back to host custody.
+                match settle_switched_current(
                     engine,
                     &self.kernel.dispatcher,
                     zone,
                     slot,
-                    current,
+                    SwitchedRecordIdentity::capture(zone, current),
                     exit,
-                )?
+                )? {
+                    SwitchedCurrentDisposition::Settled(state) => state,
+                    SwitchedCurrentDisposition::NativeSyscallForward => {
+                        return Err(executor::backend::NativeMemberForwardRefusal::record(
+                            zone,
+                            slot,
+                            zone.record_ref(current),
+                            None,
+                            "persistent_loaded",
+                        )
+                        .into_runtime_error()
+                        .into());
+                    }
+                }
             }
             (None, Some(_)) => {
                 // The vCPU left EL1 with no thread on it (the idle exit)
@@ -4889,6 +5053,329 @@ mod ipc_tests {
             requeue_served_native_forward(&mut engine, zone, slot, host_rec, 0).is_err(),
             "host-owned record must be refused by requeue_served_native_forward"
         );
+    }
+
+    /// #4118 / #4142: a ring-owned member (including a ring-born clone thread
+    /// with `generation == 0`) switched onto `slot` that stops at a non-fault
+    /// EL0 boundary must be requeued onto `slot`'s ring run queue with live EL0
+    /// state preserved and zero host adoptions/refusals, while host-owned
+    /// records are refused.
+    #[test]
+    fn requeue_switched_native_el0_preserves_el0_state_requeues_behind_peer_and_refuses_host_record()
+     {
+        let zone = Box::leak(zone());
+        let slot = SlotId::new(0);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let make_identity = |tid: u64, serial: u64, generation: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm: 1,
+            file_table: 1,
+            generation,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let space_idx = zone.spaces.publish_closed(1, 0x1000, 0x2000).unwrap();
+        zone.spaces.open(space_idx);
+        zone.publish_slot(slot, 1, None, 1, &passes);
+        let peer = zone.alloc_record(make_identity(20, 20, 0)).unwrap();
+        // Ring-born clone thread (`generation == 0`, matching `lifecycle.rs:1738`).
+        let member = zone.alloc_record(make_identity(21, 210, 0)).unwrap();
+        assert!(zone.mark_native_owned(member));
+
+        assert!(zone.requeue_preempted(slot, member, &passes).is_queued());
+        assert_eq!(zone.switch_in(slot, &passes), Some(member));
+        assert!(zone.requeue_preempted(slot, peer, &passes).is_queued());
+
+        let mut gprs = [0u64; 31];
+        gprs[0] = 0xdead_beef_cafe_0001;
+        gprs[1] = 0x1122_3344_5566_7788;
+        let mut engine = super::super::tests::CrashCaptureTestEngine {
+            exec_support: true,
+            snapshot_cpu: Some(carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+                carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                    gprs,
+                    pc: 0x6000_1234,
+                    pstate: 0x2000_0000,
+                    trap_pc: 0x6000_1234,
+                    trap_pstate: 0x2000_0000,
+                    sp_el0: 0x7fff_f000,
+                    elr_el1: 0x6000_1234,
+                    spsr_el1: 0x2000_0000,
+                    ttbr0: 0,
+                    ttbr1: 0,
+                    tcr: 0,
+                    sctlr_el1: 0,
+                    mair_el1: 0,
+                    vbar_el1: 0,
+                    cpacr_el1: 0,
+                    cntkctl_el1: 0,
+                    tpidr_el1: 0,
+                    actlr_el1: 0,
+                    tpidr_el0: 0x6000_8000,
+                    tpidrro_el0: 0,
+                    contextidr_el1: 0,
+                    vregs: [0; 32],
+                    fpsr: 0,
+                    fpcr: 0,
+                    pending_resume_pc: None,
+                    last_syscall_nr: None,
+                    last_syscall_orig_x0: 0,
+                    last_fault_esr: 0,
+                    last_exit_class: 0,
+                    is_forked_child: false,
+                    syscall_continuation: None,
+                    mm_generation: 0x4142,
+                    asid_generation: 0x4142,
+                },
+            )),
+            ..Default::default()
+        };
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+        let adoptions_before = zone
+            .counters
+            .exit_adoptions
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let refusals_before = zone
+            .counters
+            .native_member_forward_refusals
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let expected = SwitchedRecordIdentity::capture(zone, member);
+        let state =
+            requeue_switched_native_el0(&mut engine, &dispatcher, zone, slot, expected).unwrap();
+        assert!(matches!(
+            state,
+            carrick_hal::threaded::GuestCpuState::Aarch64V1(ref cpu) if cpu.pc == 0x6000_1234 && cpu.gprs[0] == 0xdead_beef_cafe_0001
+        ));
+        assert_eq!(zone.slot(slot).current(), None);
+        assert_eq!(zone.runnable_head(slot), Some(peer));
+        assert_eq!(zone.slot(slot).queued(), 2);
+        assert_eq!(
+            zone.counters
+                .exit_adoptions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            adoptions_before
+        );
+        assert_eq!(
+            zone.counters
+                .native_member_forward_refusals
+                .load(std::sync::atomic::Ordering::Relaxed),
+            refusals_before
+        );
+        // SAFETY: member is queued off-CPU in this unit test.
+        let saved = unsafe { *zone.record(member).ctx_mut() };
+        assert_eq!(saved.native.pc, 0x6000_1234);
+        assert_eq!(saved.native.sp_el0, 0x7fff_f000);
+        assert_eq!(saved.native.x[0], 0xdead_beef_cafe_0001);
+        assert_eq!(saved.native.x[1], 0x1122_3344_5566_7788);
+
+        // Negative: host-owned record even when OnCpu on slot must be refused.
+        let host_rec = zone.alloc_record(make_identity(22, 22, 1)).unwrap();
+        assert!(zone.requeue_preempted(slot, host_rec, &passes).is_queued());
+        // Drain peer & member so host_rec becomes OnCpu.
+        assert_eq!(zone.switch_in(slot, &passes), Some(peer));
+        assert!(
+            zone.requeue_checkpoint_tail(slot, peer, &passes)
+                .is_queued()
+        );
+        assert_eq!(zone.switch_in(slot, &passes), Some(member));
+        assert!(
+            zone.requeue_checkpoint_tail(slot, member, &passes)
+                .is_queued()
+        );
+        assert_eq!(zone.switch_in(slot, &passes), Some(host_rec));
+        let host_expected = SwitchedRecordIdentity::capture(zone, host_rec);
+        assert!(
+            requeue_switched_native_el0(&mut engine, &dispatcher, zone, slot, host_expected)
+                .is_err(),
+            "host-owned record must be refused by requeue_switched_native_el0"
+        );
+    }
+
+    /// #4118 / #4142: `requeue_switched_native_el0` must validate
+    /// `slot.current() == Some(expected.record)` (`id` + non-zero
+    /// `incarnation`), TaskKey `(tid, serial)` + `generation`, and `OnCpu`
+    /// ownership BEFORE any `ctx_mut()` write or enqueue attempt.
+    #[test]
+    fn requeue_switched_native_el0_refuses_off_slot_free_and_stale_identity_without_mutating_ctx() {
+        use zerocopy::FromZeros as _;
+        let zone = Box::leak(zone());
+        let slot = SlotId::new(0);
+        let passes = carrick_sched_core::OwedPasses::new();
+        let make_identity = |tid: u64, serial: u64, generation: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm: 0,
+            file_table: 1,
+            generation,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+        let on_cpu = zone.alloc_record(make_identity(30, 300, 1)).unwrap();
+        let off_slot = zone.alloc_record(make_identity(31, 310, 1)).unwrap();
+        let free_rec = zone.alloc_record(make_identity(32, 320, 1)).unwrap();
+        assert!(zone.mark_native_owned(on_cpu));
+        assert!(zone.mark_native_owned(off_slot));
+        assert!(zone.mark_native_owned(free_rec));
+
+        assert!(zone.requeue_preempted(slot, on_cpu, &passes).is_queued());
+        assert_eq!(zone.switch_in(slot, &passes), Some(on_cpu));
+        assert!(zone.requeue_preempted(slot, off_slot, &passes).is_queued());
+
+        let mut sentinel_on_cpu = Aarch64ParkedContext::new_zeroed();
+        sentinel_on_cpu.native.pc = 0xfeed_face_0000;
+        sentinel_on_cpu.native.x[0] = 0xdead_0000_beef_0000;
+        let mut sentinel_off = Aarch64ParkedContext::new_zeroed();
+        sentinel_off.native.pc = 0xfeed_face_0001;
+        sentinel_off.native.x[0] = 0xdead_0000_beef_0001;
+        let mut sentinel_free = Aarch64ParkedContext::new_zeroed();
+        sentinel_free.native.pc = 0xfeed_face_0002;
+        sentinel_free.native.x[0] = 0xdead_0000_beef_0002;
+        // SAFETY: records are not executing on any vCPU in this unit test.
+        unsafe {
+            *zone.record(on_cpu).ctx_mut() = sentinel_on_cpu;
+            *zone.record(off_slot).ctx_mut() = sentinel_off;
+            *zone.record(free_rec).ctx_mut() = sentinel_free;
+        }
+
+        let mut gprs = [0u64; 31];
+        gprs[0] = 0xbaad_f00d_cafe_9999;
+        let mut engine = super::super::tests::CrashCaptureTestEngine {
+            exec_support: true,
+            snapshot_cpu: Some(carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+                carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                    gprs,
+                    pc: 0x6000_9999,
+                    pstate: 0x2000_0000,
+                    trap_pc: 0x6000_9999,
+                    trap_pstate: 0x2000_0000,
+                    sp_el0: 0x7fff_e000,
+                    elr_el1: 0x6000_9999,
+                    spsr_el1: 0x2000_0000,
+                    ttbr0: 0,
+                    ttbr1: 0,
+                    tcr: 0,
+                    sctlr_el1: 0,
+                    mair_el1: 0,
+                    vbar_el1: 0,
+                    cpacr_el1: 0,
+                    cntkctl_el1: 0,
+                    tpidr_el1: 0,
+                    actlr_el1: 0,
+                    tpidr_el0: 0,
+                    tpidrro_el0: 0,
+                    contextidr_el1: 0,
+                    vregs: [0; 32],
+                    fpsr: 0,
+                    fpcr: 0,
+                    pending_resume_pc: None,
+                    last_syscall_nr: None,
+                    last_syscall_orig_x0: 0,
+                    last_fault_esr: 0,
+                    last_exit_class: 0,
+                    is_forked_child: false,
+                    syscall_continuation: None,
+                    mm_generation: 0x4142,
+                    asid_generation: 0x4142,
+                },
+            )),
+            ..Default::default()
+        };
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::new();
+
+        // 1. Off-slot `Claim::Queued` record refused without mutating ctx_mut().
+        assert!(
+            requeue_switched_native_el0(
+                &mut engine,
+                &dispatcher,
+                zone,
+                slot,
+                SwitchedRecordIdentity::capture(zone, off_slot),
+            )
+            .is_err()
+        );
+        // SAFETY: off_slot is queued off-CPU.
+        let after_off = unsafe { *zone.record(off_slot).ctx_mut() };
+        assert_eq!(
+            (after_off.native.pc, after_off.native.x[0]),
+            (sentinel_off.native.pc, sentinel_off.native.x[0]),
+            "refused off-slot record must keep ctx_mut byte-identical"
+        );
+
+        // 2. `Claim::Free` native-owned record refused without mutating ctx_mut() or enqueueing.
+        let queued_before = zone.slot(slot).queued();
+        assert!(
+            requeue_switched_native_el0(
+                &mut engine,
+                &dispatcher,
+                zone,
+                slot,
+                SwitchedRecordIdentity::capture(zone, free_rec),
+            )
+            .is_err()
+        );
+        // SAFETY: free_rec is never on any vCPU.
+        let after_free = unsafe { *zone.record(free_rec).ctx_mut() };
+        assert_eq!(
+            (after_free.native.pc, after_free.native.x[0]),
+            (sentinel_free.native.pc, sentinel_free.native.x[0]),
+            "refused Claim::Free record must keep ctx_mut byte-identical"
+        );
+        assert_eq!(zone.slot(slot).queued(), queued_before);
+        assert!(matches!(
+            zone.record(free_rec).claim(),
+            carrick_sched_core::Claim::Free
+        ));
+
+        // 3. Stale incarnation, wrong TaskKey (tid/serial), and wrong generation
+        //    on the live OnCpu record must all be refused without mutating ctx_mut().
+        let live = SwitchedRecordIdentity::capture(zone, on_cpu);
+        for bad in [
+            SwitchedRecordIdentity {
+                record: RecordRef {
+                    incarnation: live.record.incarnation.wrapping_add(1),
+                    ..live.record
+                },
+                ..live
+            },
+            SwitchedRecordIdentity {
+                record: RecordRef {
+                    incarnation: 0,
+                    ..live.record
+                },
+                ..live
+            },
+            SwitchedRecordIdentity {
+                tid: live.tid + 1,
+                ..live
+            },
+            SwitchedRecordIdentity {
+                serial: live.serial + 1,
+                ..live
+            },
+            SwitchedRecordIdentity {
+                generation: live.generation + 1,
+                ..live
+            },
+        ] {
+            assert!(
+                requeue_switched_native_el0(&mut engine, &dispatcher, zone, slot, bad).is_err(),
+                "mismatched/stale SwitchedRecordIdentity {bad:?} must be refused"
+            );
+            // SAFETY: on_cpu is stopped in this unit test.
+            let after_on_cpu = unsafe { *zone.record(on_cpu).ctx_mut() };
+            assert_eq!(
+                (after_on_cpu.native.pc, after_on_cpu.native.x[0]),
+                (sentinel_on_cpu.native.pc, sentinel_on_cpu.native.x[0]),
+                "refused stale/mismatched identity {bad:?} must keep ctx_mut byte-identical"
+            );
+            assert_eq!(zone.slot(slot).current(), Some(on_cpu));
+        }
     }
 
     /// #4118 P0 #1: on a loaded HVF lane, a switched-in native-owned member
