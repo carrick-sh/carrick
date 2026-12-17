@@ -1143,6 +1143,31 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
     max_traps: usize,
     debug_server: Option<PreparedKvmDebugServer>,
 ) -> Result<RunResult, RuntimeError> {
+    load_prepared_cpl0_root(&mut machine, image, argv, env, &root_context, &dispatcher)?;
+    run_prepared_cpl0_pool_with_debug(
+        machine,
+        root_context,
+        dispatcher,
+        max_traps,
+        debug_server,
+        #[cfg(feature = "carrier-pool-test-control")]
+        Cpl0PoolTestControl::default(),
+        None,
+    )
+    .map_err(|failure| failure.error)
+    .map(|outcome| outcome.run)
+}
+
+/// Bind the kernel-issued root and install its image before any CPU runs.
+#[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+fn load_prepared_cpl0_root<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    machine: &mut C,
+    image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
+    argv: &[String],
+    env: &[String],
+    root_context: &carrick_kernel::kernel::KernelContext,
+    dispatcher: &carrick_kernel::dispatch::SyscallDispatcher,
+) -> Result<(), RuntimeError> {
     // Native x86_64 CPL0 carriers (both KVM and soft-x86) run x86_64 guests:
     // mark the dispatcher so arch-dependent synthetic `/proc` files such as
     // `/proc/cpuinfo` and `/proc/config.gz` report x86_64 instead of aarch64.
@@ -1208,25 +1233,14 @@ fn run_prepared_x86_cpl0_carrier<C: carrick_x86_cpl0_host::cpl0_boot::Production
         && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
     .then(|| clock.realtime_offset_ns());
     carrick_x86_cpl0_host::cpl0_boot::load_guest_mm_for_clock(
-        &mut machine,
+        machine,
         image,
         argv,
         env,
         limits,
         native_realtime_delta,
     )?;
-    run_prepared_cpl0_pool_with_debug(
-        machine,
-        root_context,
-        dispatcher,
-        max_traps,
-        debug_server,
-        #[cfg(feature = "carrier-pool-test-control")]
-        Cpl0PoolTestControl::default(),
-        None,
-    )
-    .map_err(|failure| failure.error)
-    .map(|outcome| outcome.run)
+    Ok(())
 }
 
 /// What [`try_run_prepared_cpl0_pool`] returns for carrier `C`.
@@ -2659,10 +2673,6 @@ impl PreparedRun {
     }
 }
 
-#[cfg(all(test, feature = "platform-linux", target_arch = "x86_64"))]
-#[path = "../../carrick-vmm-soft/tests/common/mod.rs"]
-mod soft_fixture;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3417,9 +3427,7 @@ mod tests {
         use crate::vcpu_loop::executor::{
             GuestIdleExit, PersistentExecutor, PersistentExecutorFactory, ReceiptLog, WorkerKick,
         };
-        use carrick_x86_cpl0_host::cpl0_boot::{
-            InitialReservationLimits, initial_extent_bytes_for, load_guest_mm,
-        };
+        use carrick_x86_cpl0_host::cpl0_boot::initial_extent_bytes_for;
 
         const CHILD: &str = "CARRICK_PEER_HALT_CHILD";
         if std::env::var_os(CHILD).is_none() {
@@ -3447,25 +3455,17 @@ mod tests {
         }
         let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
         let root = dispatcher.capture_one_task_context().unwrap();
-        let elf = soft_fixture::static_elf(&[0x0f, 0x0b]); // UD2 if the root ever runs.
+        let elf = crate::runtime::exec::static_x86_successor();
         let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).unwrap();
         let image = carrick_mem::x86_initial_image::prepare_x86_elf(&program).unwrap();
         let mut machine = carrick_vmm_soft::SoftCarrier::boot_production_with_topology(
-            soft_fixture::inventory(),
+            root.kernel().physical_frame_inventory(),
             initial_extent_bytes_for(&image, &[], &[]).unwrap(),
             carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher),
             &carrick_hal::carrier::carrier_topology(&carrick_vmm_soft::carrier::SoftX86Carrier),
         )
         .unwrap();
-        soft_fixture::bind_issued_root(&mut machine, &root).unwrap();
-        load_guest_mm(
-            &mut machine,
-            &image,
-            &[],
-            &[],
-            InitialReservationLimits::UNLIMITED,
-        )
-        .unwrap();
+        load_prepared_cpl0_root(&mut machine, &image, &[], &[], &root, &dispatcher).unwrap();
         let apic = machine
             .machine()
             .context()

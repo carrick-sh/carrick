@@ -98,7 +98,7 @@ pub fn bind_issued_root(
                 carrick_kernel::namespace::pid::ns_visible_task_pid(root.task()),
                 carrick_kernel::namespace::pid::ns_visible_thread_tid(root.thread()),
             )
-            .ok_or("missing root namespace identity")?,
+            .expect("root namespace identity"),
         })
         .map_err(|error| error.to_string())
 }

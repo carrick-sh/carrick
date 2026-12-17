@@ -1145,6 +1145,9 @@ pub(crate) fn load_x86_exec_image<'a>(
 #[cfg(feature = "platform-macos")]
 pub(crate) use carrick_kernel::exec_helpers::{forked_child_die_by_signal, stop_by_signal};
 
+#[cfg(all(test, feature = "platform-linux", target_arch = "x86_64"))]
+pub(crate) use tests::static_x86_successor;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2149,7 +2152,7 @@ mod tests {
     /// A static ET_EXEC x86-64 ELF whose one R+X PT_LOAD maps its own
     /// program headers, as the x86 CPL0 build requires, entering at 0x401000.
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
-    fn static_x86_successor() -> Vec<u8> {
+    pub(crate) fn static_x86_successor() -> Vec<u8> {
         let mut elf = synthetic_exec(EM_X86_64, [0x0f, 0x05, 0x0f, 0x0b]);
         let ph = 64;
         elf[24..32].copy_from_slice(&0x401000_u64.to_le_bytes());
