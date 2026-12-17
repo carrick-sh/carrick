@@ -4279,15 +4279,11 @@ where
                             quanta += 1;
                             spent = 0;
                         }
-                        // The SGI was delivered above, before this seat runs another
-                        // block (#3409). The stop keeps the borrow, so the monitor
-                        // stays: no context switch happened, and the guest is owed
-                        // no kick.
+                        // Guest SGI writes were delivered above (#3409). For a
+                        // host placement, check the slot's scheduler debt here.
+                        // Both stops keep the borrow and exclusive monitor and
+                        // charge the blocks before the stop once.
                         Stop::SgiSent | Stop::Reschedule => {
-                            // A host placement interrupts a chain just like
-                            // an SGI write. Only the scheduler decides if the
-                            // slot still owes an interrupt. Keep the borrow
-                            // and charge the blocks before the stop once.
                             if matches!(report.stop, Stop::Reschedule) {
                                 self.present_reschedule();
                             }

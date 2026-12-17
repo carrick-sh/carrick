@@ -977,6 +977,25 @@ test-soft-x86 *ARGS:
         exit 1
     fi
 
+# Print the production guest image for the runtime and removal witnesses.
+# Its inner el1-image profile is independent of the host test profile.
+[private]
+_soft-a64-el1 logs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    logs={{quote(logs)}}
+    mkdir -p "$logs"
+    # Other feature sets can leave an older image in a sibling build
+    # directory. Use this invocation's OUT_DIR, as in a64-census-gate.
+    {{_admit}} {{_cargo}} build --locked -p carrick-el1-image --message-format=json-render-diagnostics \
+        > "$logs/el1-build.json" 2> "$logs/el1-build.log" || {
+        cat "$logs/el1-build.log" >&2; echo "soft-a64-el1: EL1 image build failed" >&2; exit 1; }
+    out=$(jq -er 'select(.reason == "build-script-executed" and (.package_id | contains("carrick-el1-image"))) | .out_dir' "$logs/el1-build.json")
+    elf="$out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1"
+    [ -s "$elf" ] || { echo "soft-a64-el1: production EL1 ELF not found" >&2; exit 1; }
+    sha256sum "$elf" > "$logs/el1.sha256"
+    printf '%s\n' "$elf"
+
 # Soft AArch64 runtime/CLI lane (Linux arm64 only, #3711): builds the
 # production EL1 image, then runs carrick-runtime's lib tests (where the shared
 # executor and the wait routing live) and every `soft-a64` lane target
@@ -1058,12 +1077,8 @@ test-soft-a64-runtime *ARGS:
     fi
     filter_args=()
     [ -z "$filter" ] || filter_args=("$filter")
-    # The production EL1 ELF, built as the soft-a64 ignored pass builds it.
-    {{_admit}} {{_cargo}} build --locked -p carrick-el1-image > "$logs/el1-build.log" 2>&1 || {
-        cat "$logs/el1-build.log"; echo "test-soft-a64-runtime: EL1 image build failed" >&2; exit 1; }
-    elf=$(find "${CARGO_TARGET_DIR:-target}/debug/build" -path '*carrick-el1-image-*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
-    [ -n "$elf" ] || { echo "test-soft-a64-runtime: production EL1 ELF not found" >&2; exit 1; }
-    export CARRICK_A64_ELF="$(realpath "$elf")"
+    CARRICK_A64_ELF=$(just --justfile {{justfile()}} _soft-a64-el1 "$logs")
+    export CARRICK_A64_ELF
     export CARRICK_VCPU=soft
     echo "test-soft-a64-runtime: CARRICK_A64_ELF=$CARRICK_A64_ELF"
     red=()
