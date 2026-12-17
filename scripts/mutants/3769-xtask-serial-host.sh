@@ -2,11 +2,13 @@
 # #3769 known-answer mutants for `_test-xtask` serial_host partitioning.
 # Each mutant removes or weakens one part of the fix; its witness must fail
 # for the stated reason.
-#   M1 justfile: collapse `_test-xtask` back to one unpartitioned parallel lane.
-#   M2 justfile: weaken `RUST_TEST_THREADS=1` to `RUST_TEST_THREADS=2` on the serial lane.
-#   M3 justfile: drop `--test fixtures` from the serial lane (target skew).
-#   M4 test_batch: strip `RUST_TEST_THREADS` even when the serial lane declares it.
-#   M5 test_shards: stop clearing ambient `RUST_TEST_THREADS` in `capture_records`.
+#   M1  justfile: collapse `_test-xtask` back to one unpartitioned parallel lane.
+#   M2  justfile: weaken `RUST_TEST_THREADS=1` to `RUST_TEST_THREADS=2` on the serial lane.
+#   M3  justfile: drop `--test fixtures` from the serial lane (target skew).
+#   M4  test_batch: strip `RUST_TEST_THREADS` even when the serial lane declares it.
+#   M5  test_shards: stop clearing ambient `RUST_TEST_THREADS` in `capture_records`.
+#   M6  test_shards: stop clearing ambient `RUST_MIN_STACK` in `capture_records` (self-contained witness).
+#   M6b test_shards: stop clearing ambient `RUST_MIN_STACK` in `capture_records` (direct ambient env on partition test).
 set -euo pipefail
 
 if ! (git diff --quiet HEAD && git diff --cached --quiet); then
@@ -19,6 +21,7 @@ mkdir -p "$LOG_DIR"
 trap 'git checkout HEAD -- justfile crates/carrick-xtask/src/test_batch.rs crates/carrick-xtask/src/test_shards.rs' EXIT
 
 TEST_PARTITION=test_xtask_partitions_serial_host_with_single_test_thread
+TEST_STACK=capture_records_scrubs_ambient_rust_min_stack_and_preserves_explicit_recipe_stack
 TEST_MECHANISM=test_batch_serial_host_partition_isolates_tmpdir_mutation_from_sibling_child_spawn
 
 run_witness() {
@@ -33,7 +36,7 @@ mutate() {
     ! git diff --quiet -- "$file" || { echo "MUTANT-NO-CHANGE $file" >&2; exit 1; }
 }
 
-for test in "$TEST_PARTITION" "$TEST_MECHANISM"; do
+for test in "$TEST_PARTITION" "$TEST_STACK" "$TEST_MECHANISM"; do
     log="$LOG_DIR/baseline-$test.log"
     run_witness "$test" "$log" || { echo "BASELINE-FAILED $test (log: $log)" >&2; exit 1; }
     grep -F -q "test result: ok. 1 passed" "$log" || { echo "BASELINE-RAN-NOTHING $test (log: $log)" >&2; exit 1; }
@@ -118,4 +121,28 @@ if ! grep -F -q -- "parallel _test-xtask lane must not pin RUST_TEST_THREADS" "$
 fi
 echo "KILLED M5 rc=$rc (parallel _test-xtask lane must not pin RUST_TEST_THREADS)"
 
-echo "ALL 5 MUTANTS KILLED"
+# M6: stop clearing ambient RUST_MIN_STACK in `test_shards::capture_records` (self-contained witness).
+mutate crates/carrick-xtask/src/test_shards.rs \
+    "        .env_remove(\"RUST_MIN_STACK\")" \
+    "        // mutated: keep ambient RUST_MIN_STACK"
+run_mutant M6 "$TEST_STACK" "parallel _test-xtask lane must not inherit or pin RUST_MIN_STACK"
+
+# M6b: same removal mutant verified directly under ambient RUST_TEST_THREADS=1 RUST_MIN_STACK=8388608.
+mutate crates/carrick-xtask/src/test_shards.rs \
+    "        .env_remove(\"RUST_MIN_STACK\")" \
+    "        // mutated: keep ambient RUST_MIN_STACK"
+rc=0
+log="$LOG_DIR/M6b.log"
+RUST_TEST_THREADS=1 RUST_MIN_STACK=8388608 run_witness "$TEST_PARTITION" "$log" || rc=$?
+git checkout HEAD -- justfile crates/carrick-xtask/src/test_batch.rs crates/carrick-xtask/src/test_shards.rs
+if [ "$rc" -eq 0 ]; then
+    echo "SURVIVED M6b ($TEST_PARTITION passed under ambient RUST_MIN_STACK=8388608; log: $log)" >&2
+    exit 1
+fi
+if ! grep -F -q -- "parallel _test-xtask lane must not inherit or pin RUST_MIN_STACK" "$log"; then
+    echo "WRONG-REASON M6b ($TEST_PARTITION exited $rc without expected message; log: $log)" >&2
+    exit 1
+fi
+echo "KILLED M6b rc=$rc (parallel _test-xtask lane must not inherit or pin RUST_MIN_STACK)"
+
+echo "ALL 7 MUTANTS KILLED"

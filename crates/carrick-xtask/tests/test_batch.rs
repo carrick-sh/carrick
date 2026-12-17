@@ -870,6 +870,14 @@ fn test_xtask_partitions_serial_host_with_single_test_thread() {
             serial[0], "1",
             "serial _test-xtask lane must run with RUST_TEST_THREADS=1: {serial:?}"
         );
+        assert_eq!(
+            parallel[1], "",
+            "parallel _test-xtask lane must not inherit or pin RUST_MIN_STACK: {parallel:?}"
+        );
+        assert_eq!(
+            serial[1], "",
+            "serial _test-xtask lane must not inherit or pin RUST_MIN_STACK: {serial:?}"
+        );
 
         let parallel_tail: Vec<&str> = parallel
             .iter()
@@ -907,6 +915,95 @@ fn test_xtask_partitions_serial_host_with_single_test_thread() {
             );
         }
     }
+}
+
+/// #3769: negative witness proving `test_shards::capture_records` scrubs a
+/// non-empty ambient `RUST_MIN_STACK` (and `RUST_TEST_THREADS`) so both
+/// captured stack fields for `_test-xtask` remain empty, while a recipe that
+/// explicitly sets `env RUST_MIN_STACK=8388608` preserves its declared value.
+#[test]
+fn capture_records_scrubs_ambient_rust_min_stack_and_preserves_explicit_recipe_stack() {
+    const CHILD_ROOT_ENV: &str = "CARRICK_XTASK_STACK_CAPTURE_CHILD_ROOT";
+    if let Ok(child_root) = std::env::var(CHILD_ROOT_ENV) {
+        let lanes = carrick_xtask::test_shards::records(
+            std::path::Path::new(&child_root),
+            "stack_mix",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            lanes.len(),
+            2,
+            "expected two captured lanes in stack_mix: {lanes:#?}"
+        );
+        assert_eq!(
+            lanes[0][0], "",
+            "ambient RUST_TEST_THREADS leaked into unpinned lane: {:?}",
+            lanes[0]
+        );
+        assert_eq!(
+            lanes[0][1], "",
+            "ambient RUST_MIN_STACK leaked into unpinned lane: {:?}",
+            lanes[0]
+        );
+        assert_eq!(
+            lanes[1][0], "",
+            "ambient RUST_TEST_THREADS leaked into explicit-stack lane: {:?}",
+            lanes[1]
+        );
+        assert_eq!(
+            lanes[1][1], "8388608",
+            "explicit recipe RUST_MIN_STACK must be preserved over ambient value: {:?}",
+            lanes[1]
+        );
+        return;
+    }
+
+    // 1. Real `_test-xtask` recipe under non-empty ambient RUST_MIN_STACK and
+    //    RUST_TEST_THREADS: both parallel[1] and serial[1] must be empty.
+    let xtask_out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_xtask_partitions_serial_host_with_single_test_thread",
+            "--nocapture",
+        ])
+        .env("RUST_TEST_THREADS", "1")
+        .env("RUST_MIN_STACK", "16777216")
+        .output()
+        .unwrap();
+    let xtask_stdout = String::from_utf8_lossy(&xtask_out.stdout);
+    let xtask_stderr = String::from_utf8_lossy(&xtask_out.stderr);
+    assert!(
+        xtask_out.status.success() && xtask_stdout.contains("test result: ok. 1 passed;"),
+        "ambient RUST_MIN_STACK/RUST_TEST_THREADS leaked into _test-xtask capture:\nstdout:\n{xtask_stdout}\nstderr:\n{xtask_stderr}"
+    );
+
+    // 2. Explicit recipe `env RUST_MIN_STACK=8388608` still captures `"8388608"`
+    //    while a sibling lane without an explicit stack captures `""` even when
+    //    ambient `RUST_MIN_STACK=16777216` is set.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("justfile"),
+        "stack_mix:\n    cargo --locked --offline test --lib -- --skip explicit_stack\n    env RUST_MIN_STACK=8388608 cargo --locked --offline test --lib explicit_stack\n",
+    )
+    .unwrap();
+    let mix_out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "capture_records_scrubs_ambient_rust_min_stack_and_preserves_explicit_recipe_stack",
+            "--nocapture",
+        ])
+        .env(CHILD_ROOT_ENV, dir.path())
+        .env("RUST_TEST_THREADS", "1")
+        .env("RUST_MIN_STACK", "16777216")
+        .output()
+        .unwrap();
+    let mix_stdout = String::from_utf8_lossy(&mix_out.stdout);
+    let mix_stderr = String::from_utf8_lossy(&mix_out.stderr);
+    assert!(
+        mix_out.status.success() && mix_stdout.contains("test result: ok. 1 passed;"),
+        "explicit/scrubbed RUST_MIN_STACK witness failed:\nstdout:\n{mix_stdout}\nstderr:\n{mix_stderr}"
+    );
 }
 
 /// #3769: production-entry witness through `carrick-xtask test-batch` (both live
