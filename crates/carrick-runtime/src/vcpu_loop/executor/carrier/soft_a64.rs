@@ -6511,3 +6511,465 @@ mod served_boundary_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod switched_native_el0_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    use carrick_aarch64::Aarch64Vcpu as _;
+    use carrick_hal::CarrierCpu as _;
+    use carrick_hal::{Reg, ThreadId, TrapError};
+    use carrick_kernel::kernel::Scheduler;
+    use carrick_kernel::kernel::objects::{ExecutionGeneration, ExecutorId, MigratableTaskState};
+    use carrick_sched_core::{Aarch64ParkedContext, OwedPasses, SlotId, ThreadIdentity};
+    use carrick_softcpu_aarch64_host::{
+        SoftSingleProcessConfig, SoftZoneExit, boot_soft_root, soft_carrier_capabilities,
+    };
+    use zerocopy::FromZeros as _;
+
+    use super::super::forward::SharedForwardHost;
+    use super::super::{
+        CarrierSeatFactory as _, IdleStop, IsaExitService, IsaTaskBinding as _, Lane, LoadedStop,
+    };
+    use super::{
+        SOFT_A64_SEAT_SLOT, SoftA64Cpu, SoftA64ExitService, SoftA64IdleStop, SoftA64Seat,
+        SoftA64SeatFactory, SoftA64Stop, SoftA64TaskBinding,
+    };
+    use crate::vcpu_loop::executor::{ExecutionLeaseAuthoritySlot, ExecutorSubmissionContext};
+
+    struct BootOnlySoftExecutor;
+
+    impl carrick_softcpu_aarch64::dispatch::ExecuteBlock for BootOnlySoftExecutor {
+        type Error = String;
+        type Code = ();
+
+        fn prepare(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+
+        fn execute(
+            &mut self,
+            _block: &carrick_softcpu_aarch64::translate::TranslatedBlock,
+            _code: &(),
+            _cpu: &mut carrick_softcpu_aarch64::state::CpuState,
+        ) -> Result<usize, Self::Error> {
+            Err("BootOnlySoftExecutor does not execute guest blocks".to_owned())
+        }
+    }
+
+    impl carrick_softcpu_aarch64_host::SpawnExecutor for BootOnlySoftExecutor {
+        type Spawner = ();
+
+        fn spawner(&self) -> Self::Spawner {}
+
+        fn spawn(_spawner: &Self::Spawner) -> Result<Self, Self::Error> {
+            Ok(Self)
+        }
+    }
+
+    fn minimal_soft_aarch64_elf() -> Vec<u8> {
+        const ENTRY_VA: u64 = 0x0040_0000;
+        const A64_NOP: u32 = 0xd503_201f;
+        let mut elf = vec![0u8; 0x2000];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[6] = 1;
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..32].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        let ph = 64usize;
+        elf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 16..ph + 24].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[ph + 24..ph + 32].copy_from_slice(&ENTRY_VA.to_le_bytes());
+        elf[ph + 32..ph + 40].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 40..ph + 48].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+        elf[0x1000..0x1004].copy_from_slice(&A64_NOP.to_le_bytes());
+        elf
+    }
+
+    #[derive(Clone, Copy)]
+    enum SoftSwitchedCase {
+        NativeEl0Requeues,
+        NativeEl0FaultRefuses,
+        NativeOffSlotRefusesWithoutClobber,
+        HostEl0FaultHandsBack,
+    }
+
+    fn run_soft_switched_case(path: &str, idle_path: bool, case: SoftSwitchedCase) {
+        let _lease = carrick_test_support::HostGlobalsLease::acquire();
+        let elf = minimal_soft_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, path);
+        let mut carrier = boot_soft_root(&config, BootOnlySoftExecutor)
+            .expect("boot soft root")
+            .into_carrier();
+        carrier.start_zone().expect("start soft zone");
+
+        let root_ctx = carrier.root_context().expect("root context").retain_exact();
+        let dispatcher = Arc::clone(carrier.root_view().expect("root view").dispatcher);
+        let mm_raw = root_ctx.shared().mm().id().raw();
+        let scheduler = Arc::new(Scheduler::new(Arc::clone(root_ctx.kernel())));
+        let state = MigratableTaskState {
+            cpu: carrier
+                .root_view()
+                .expect("root view")
+                .engine
+                .snapshot_initial_task_state()
+                .expect("snapshot initial"),
+            mm: root_ctx.shared().mm().id(),
+            asid_generation: mm_raw,
+        };
+        let _ = root_ctx.thread().publish_initial_task_state(state.clone());
+        let exec_lease = root_ctx
+            .thread()
+            .claim_runnable(
+                ExecutorId::for_transitional_thread(ThreadId::synthetic_for_tests(74_142))
+                    .expect("executor id"),
+            )
+            .expect("claim runnable");
+        let generation = exec_lease.generation();
+        let binding = Arc::new(
+            SoftA64TaskBinding::new(
+                &root_ctx,
+                &state,
+                Arc::new(carrick_thread::thread::FutexTable::new()),
+            )
+            .expect("bind task"),
+        );
+
+        // Declaration order ensures `service` drops before `lane`, which hands
+        // the carrier back to `factory` before `factory` drops.
+        let factory = SoftA64SeatFactory::supplied(Some(carrier));
+        factory.bind_scheduler(&scheduler);
+        let mut seat = factory.claim(SOFT_A64_SEAT_SLOT).expect("claim slot 0");
+        if idle_path {
+            seat.view()
+                .expect("seat view")
+                .zone
+                .expect("seat zone")
+                .vacate_task_slot();
+        } else {
+            binding
+                .load_image(&mut seat, &exec_lease, &state)
+                .expect("load root image onto slot 0");
+        }
+        let (completed, _completions) = std::sync::mpsc::channel();
+        let mut lane = Lane::<SoftA64Seat<BootOnlySoftExecutor>, SoftA64TaskBinding> {
+            seat,
+            idle_kick: <SoftA64Cpu<BootOnlySoftExecutor>>::for_current_thread_kick(),
+            idle_armed: None,
+            completed,
+            loaded_exits: Arc::default(),
+            idle_exits: Arc::default(),
+            total_exits: Arc::default(),
+            max_loaded_exits: 8,
+            max_idle_exits: 8,
+            scheduler: Arc::clone(&scheduler),
+            binding: (!idle_path).then(|| Arc::clone(&binding)),
+            task: (!idle_path).then(|| binding.task()),
+            loaded_generation: (!idle_path).then_some(generation),
+            completion_sent: false,
+            #[cfg(feature = "carrier-pool-test-control")]
+            loaded_pre_entry_hook: None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            injected_death: None,
+        };
+        let capabilities = soft_carrier_capabilities().expect("soft capabilities");
+        let mut service = <SoftA64ExitService as IsaExitService<
+            SoftA64Seat<BootOnlySoftExecutor>,
+            SoftA64TaskBinding,
+        >>::create(&(
+            SharedForwardHost::new(dispatcher),
+            capabilities,
+            Arc::default(),
+            None,
+        ));
+
+        {
+            let engine = lane.seat_mut().engine_mut().expect("seat engine");
+            engine
+                .vcpu_mut()
+                .set_reg(Reg::Pc, 0x0040_0040)
+                .expect("set pc");
+            engine
+                .vcpu_mut()
+                .set_reg(Reg::Pstate, 0x2000_0000)
+                .expect("set pstate EL0t");
+            engine
+                .vcpu_mut()
+                .set_reg(Reg::X(0), 0xdead_beef_cafe_7777)
+                .expect("set x0");
+        }
+
+        let zone = carrick_kernel::el1_zone::zone().expect("zone tables");
+        let slot = SlotId::new(SOFT_A64_SEAT_SLOT as u8);
+        let passes = OwedPasses::new();
+        let make_identity = |tid: u64, serial: u64, generation_raw: u64| ThreadIdentity {
+            tid,
+            serial,
+            mm: mm_raw,
+            file_table: 1,
+            generation: generation_raw,
+            affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+            affinity: 1,
+            lifecycle_page: 0,
+            control_slot: 0,
+        };
+
+        let own = if !idle_path {
+            let own = zone
+                .current_or_new(
+                    slot,
+                    make_identity(
+                        root_ctx.thread().key().tid.raw() as u64,
+                        root_ctx.thread().key().serial.raw(),
+                        generation.raw(),
+                    ),
+                )
+                .expect("own home record");
+            assert!(zone.requeue_preempted(slot, own, &passes).is_queued());
+            Some(own)
+        } else {
+            None
+        };
+
+        let switched_is_native = !matches!(case, SoftSwitchedCase::HostEl0FaultHandsBack);
+        let switched = zone
+            .alloc_record(make_identity(
+                501,
+                1501,
+                if switched_is_native { 0 } else { 1 },
+            ))
+            .expect("switched record");
+        if switched_is_native {
+            assert!(zone.mark_native_owned(switched));
+        }
+        let peer = zone
+            .alloc_record(make_identity(502, 1502, 0))
+            .expect("peer record");
+        assert!(zone.mark_native_owned(peer));
+
+        assert!(zone.requeue_preempted(slot, switched, &passes).is_queued());
+        if let Some(own_id) = own {
+            assert_eq!(zone.switch_in(slot, &passes), Some(own_id));
+            assert!(zone.requeue_preempted(slot, own_id, &passes).is_queued());
+        }
+        assert_eq!(zone.switch_in(slot, &passes), Some(switched));
+        assert!(zone.requeue_preempted(slot, peer, &passes).is_queued());
+
+        let mut sentinel = Aarch64ParkedContext::new_zeroed();
+        sentinel.native.pc = 0xfeed_face_7777;
+        sentinel.native.x[0] = 0x1111_2222_3333_4444;
+        // SAFETY: peer is queued off-CPU.
+        unsafe {
+            *zone.record(peer).ctx_mut() = sentinel;
+        }
+
+        let target_record = if matches!(case, SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber)
+        {
+            peer
+        } else {
+            switched
+        };
+        let next = match case {
+            SoftSwitchedCase::NativeEl0Requeues
+            | SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber => Ok(None),
+            SoftSwitchedCase::NativeEl0FaultRefuses | SoftSwitchedCase::HostEl0FaultHandsBack => {
+                Err(TrapError::el0_fault(
+                    0x9200_0007,
+                    0x0040_0040,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                ))
+            }
+        };
+
+        let adoptions_before = zone.counters.exit_adoptions.load(Ordering::Relaxed);
+        let refusals_before = zone
+            .counters
+            .native_member_forward_refusals
+            .load(Ordering::Relaxed);
+        let queued_before = zone.slot(slot).queued();
+
+        let result: Result<(), TrapError> = if idle_path {
+            service
+                .service_idle_stop(
+                    &mut lane,
+                    SoftA64IdleStop {
+                        next,
+                        service: None,
+                        switched_current: Some(target_record),
+                    },
+                )
+                .map(|idle| {
+                    assert!(matches!(idle, IdleStop::Idle));
+                })
+        } else {
+            let task = binding.task();
+            let ingress = service
+                .publish_ingress(&mut lane, &binding, task, generation)
+                .expect("publish ingress");
+            let reject = |_: Arc<carrick_kernel::kernel::Thread>,
+                          _: ExecutionGeneration|
+             -> Result<(), TrapError> { unreachable!("no descendant") };
+            let mut submission = ExecutorSubmissionContext {
+                scheduler: &scheduler,
+                registration: None,
+                publish_test_descendant: &reject,
+                current: None,
+                authority: ExecutionLeaseAuthoritySlot::from(Some(exec_lease)),
+                exec_replacement: None,
+            };
+            service
+                .service_loaded_stop(
+                    &mut lane,
+                    &binding,
+                    task,
+                    generation,
+                    ingress,
+                    SoftA64Stop {
+                        next,
+                        exit: SoftZoneExit::Switched {
+                            current: target_record,
+                            own,
+                        },
+                        service: None,
+                    },
+                    0,
+                    &mut submission,
+                )
+                .map(|stopped| {
+                    assert!(matches!(
+                        stopped,
+                        LoadedStop::Settled(
+                            crate::vcpu_loop::executor::ExecutorExit::Blocked(_)
+                                | crate::vcpu_loop::executor::ExecutorExit::Preempted
+                                | crate::vcpu_loop::executor::ExecutorExit::Syscall
+                        )
+                    ));
+                })
+        };
+
+        // Ensure slot 0 has no lingering switched record before any assert can
+        // unwind, so `SoftSeatCarrier::drop` closes the zone cleanly.
+        let slot_current_after = zone.slot(slot).current();
+        let slot_queued_after = zone.slot(slot).queued();
+        let adoptions_after = zone.counters.exit_adoptions.load(Ordering::Relaxed);
+        let refusals_after = zone
+            .counters
+            .native_member_forward_refusals
+            .load(Ordering::Acquire);
+        // SAFETY: both records are sampled while the vCPU is stopped.
+        let saved_switched = unsafe { *zone.record(switched).ctx_mut() };
+        let saved_peer = unsafe { *zone.record(peer).ctx_mut() };
+
+        if let Some(left) = slot_current_after {
+            let _ = zone.requeue_checkpoint_tail(slot, left, &passes);
+        }
+        drop(service);
+        drop(lane);
+        drop(binding);
+        drop(scheduler);
+        drop(root_ctx);
+        if let Some(carrier) = factory.take_back() {
+            let _ = carrier.retire();
+        }
+
+        match case {
+            SoftSwitchedCase::NativeEl0Requeues => {
+                result.expect("switched ring-owned Ok(None) must requeue cleanly");
+                assert_eq!(slot_current_after, None);
+                assert_eq!(slot_queued_after, queued_before + 1);
+                assert_eq!(adoptions_after, adoptions_before);
+                assert_eq!(refusals_after, refusals_before);
+                assert_eq!(saved_switched.native.pc, 0x0040_0040);
+                assert_eq!(saved_switched.native.x[0], 0xdead_beef_cafe_7777);
+            }
+            SoftSwitchedCase::NativeEl0FaultRefuses => {
+                let err = result.expect_err("switched ring-owned EL0Fault must fail closed");
+                assert!(
+                    err.to_string()
+                        .contains("native-owned member forward unsupported"),
+                    "expected NativeMemberForwardUnsupported error, got {err:?}"
+                );
+                assert_eq!(refusals_after, refusals_before + 1);
+                assert_eq!(adoptions_after, adoptions_before);
+                assert_eq!(slot_current_after, Some(switched));
+                assert_eq!(slot_queued_after, queued_before);
+            }
+            SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber => {
+                assert!(
+                    result.is_err(),
+                    "off-slot ring-owned record must be refused"
+                );
+                assert_eq!(
+                    (saved_peer.native.pc, saved_peer.native.x[0]),
+                    (sentinel.native.pc, sentinel.native.x[0]),
+                    "refused off-slot ring-owned record must keep its ctx_mut byte-identical"
+                );
+                assert_eq!(slot_current_after, Some(switched));
+            }
+            SoftSwitchedCase::HostEl0FaultHandsBack => {
+                result.expect("switched host-owned EL0Fault must hand back to host custody");
+                assert_eq!(adoptions_after, adoptions_before + 1);
+                assert_eq!(refusals_after, refusals_before);
+            }
+        }
+    }
+
+    #[test]
+    fn serial_host_soft_a64_service_switched_requeues_native_el0_and_refuses_fault_or_off_slot() {
+        for (path, case) in [
+            ("/soft-switched-el0", SoftSwitchedCase::NativeEl0Requeues),
+            (
+                "/soft-switched-fault",
+                SoftSwitchedCase::NativeEl0FaultRefuses,
+            ),
+            (
+                "/soft-switched-offslot",
+                SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber,
+            ),
+            (
+                "/soft-switched-host-fault",
+                SoftSwitchedCase::HostEl0FaultHandsBack,
+            ),
+        ] {
+            run_soft_switched_case(path, false, case);
+        }
+    }
+
+    #[test]
+    fn serial_host_soft_a64_service_idle_stop_requeues_native_el0_and_refuses_fault_or_off_slot() {
+        for (path, case) in [
+            ("/soft-idle-el0", SoftSwitchedCase::NativeEl0Requeues),
+            ("/soft-idle-fault", SoftSwitchedCase::NativeEl0FaultRefuses),
+            (
+                "/soft-idle-offslot",
+                SoftSwitchedCase::NativeOffSlotRefusesWithoutClobber,
+            ),
+            (
+                "/soft-idle-host-fault",
+                SoftSwitchedCase::HostEl0FaultHandsBack,
+            ),
+        ] {
+            run_soft_switched_case(path, true, case);
+        }
+    }
+}

@@ -16210,4 +16210,325 @@ mod tests {
             });
         }
     }
+
+    /// #4118 / #4142: HVF production entry (`ProductionHvpatchLoopJob::poll_with_engine_typed`
+    /// -> `binding.rs` `zone_exit` classification -> `reconcile_zone_exit` ->
+    /// shared `zone::settle_switched_current`).
+    ///
+    /// Covers all four switched-current stops on one loaded HVF slot:
+    /// 1. Ring-owned member stopped on `Ok(None)` (non-fault EL0 preemption):
+    ///    requeued onto the slot's ring run queue behind its peer with live EL0
+    ///    registers preserved, zero host adoptions, zero forward refusals.
+    /// 2. Ring-owned member stopped on `Err(TrapError::EL0Fault)`: fails closed
+    ///    with typed, counted `NativeMemberForwardUnsupported` (never requeued
+    ///    at the faulting instruction -> no livelock, never host-adopted).
+    /// 3. Host-owned sibling stopped on `Err(TrapError::EL0Fault)`: still hands
+    ///    back to host custody (`exit_adoptions += 1`) so its own executor can
+    ///    deliver the fault signal.
+    /// 4. Ring-owned member stopped on `Ok(Some(raw))` syscall forward: fails
+    ///    closed with `NativeMemberForwardUnsupported` and zero host adoption.
+    #[test]
+    fn serial_host_hvf_reconcile_zone_exit_requeues_native_el0_and_refuses_native_el0_fault() {
+        use carrick_abi::syscall::nr;
+        use carrick_el1_abi::SlotId;
+        use carrick_sched_core::ThreadIdentity;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            NativeEl0Requeues,
+            NativeEl0FaultRefuses,
+            HostEl0FaultHandsBack,
+            NativeSyscallRefuses,
+        }
+
+        for (case, seed) in [
+            (Case::NativeEl0Requeues, 72_941_i32),
+            (Case::NativeEl0FaultRefuses, 72_942_i32),
+            (Case::HostEl0FaultHandsBack, 72_943_i32),
+            (Case::NativeSyscallRefuses, 72_944_i32),
+        ] {
+            let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+            let region = Box::leak(Box::new(carrick_test_support::TestEl1Region::zeroed()));
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().unwrap();
+
+            crate::host_globals_tests::with_test_zone(zone, || {
+                let dispatcher = SyscallDispatcher::new();
+                let (runtime, scheduler, kernel, root, process, generation) =
+                    test_carrier_graph_with_dispatcher!(seed, dispatcher);
+                root.thread()
+                    .set_affinity(carrick_hal::CpuAffinity::from_words(&[1]));
+                let mm_raw = root.shared().mm().id().raw();
+                let space_index = zone
+                    .spaces
+                    .publish_closed(mm_raw, 0x8000_0000, 0x8000_0000)
+                    .unwrap();
+                zone.spaces.open(space_index);
+                let slot = SlotId::new(0);
+                let passes = carrick_sched_core::OwedPasses::new();
+                zone.drive(slot, 1, &passes);
+                zone.publish_slot(slot, mm_raw, Some(0), 0, &passes);
+
+                let make_identity = |tid: u64, serial: u64, generation_raw: u64| ThreadIdentity {
+                    tid,
+                    serial,
+                    mm: mm_raw,
+                    file_table: 1,
+                    generation: generation_raw,
+                    affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                    affinity: 1,
+                    lifecycle_page: 0,
+                    control_slot: 0,
+                };
+                // Park the loaded host thread's home record on slot 0.
+                let own = zone
+                    .current_or_new(
+                        slot,
+                        make_identity(
+                            root.thread().key().tid.raw() as u64,
+                            root.thread().key().serial.raw(),
+                            generation.raw(),
+                        ),
+                    )
+                    .unwrap();
+                assert!(zone.requeue_preempted(slot, own, &passes).is_queued());
+                assert_eq!(zone.slot(slot).host_record(), Some(own));
+
+                let switched_is_native = !matches!(case, Case::HostEl0FaultHandsBack);
+                let switched = zone
+                    .alloc_record(make_identity(
+                        (seed + 10) as u64,
+                        (seed + 110) as u64,
+                        if switched_is_native { 0 } else { 1 },
+                    ))
+                    .unwrap();
+                if switched_is_native {
+                    assert!(zone.mark_native_owned(switched));
+                }
+                let peer = zone
+                    .alloc_record(make_identity((seed + 20) as u64, (seed + 120) as u64, 0))
+                    .unwrap();
+                assert!(zone.mark_native_owned(peer));
+                assert!(zone.requeue_preempted(slot, switched, &passes).is_queued());
+                assert_eq!(zone.switch_in(slot, &passes), Some(own));
+                assert!(zone.requeue_preempted(slot, own, &passes).is_queued());
+                assert_eq!(zone.switch_in(slot, &passes), Some(switched));
+                assert!(zone.requeue_preempted(slot, peer, &passes).is_queued());
+                assert_eq!(zone.slot(slot).current(), Some(switched));
+                assert_eq!(zone.slot(slot).host_record(), Some(own));
+
+                let registration = scheduler
+                    .register_executor(Arc::new(RuntimeTestExecutorKick::default()))
+                    .unwrap();
+                let tid = root.thread().registry_id();
+                let registry = Arc::new(ThreadRegistry::new(tid));
+                let futex = Arc::new(FutexTable::new());
+                let kicker: Arc<dyn VcpuRegistry> =
+                    Arc::new(carrick_hal::GenericVcpuRegistry::new());
+                let mut state = ThreadRuntimeState::<CrashCaptureTestEngine>::new(
+                    Arc::clone(&registry),
+                    Arc::clone(&futex),
+                    Arc::new(NoopPlatformFutex),
+                    Arc::new(|_| Arc::new(NoopPlatformFutex)),
+                    kernel.process_fork_barrier.clone(),
+                    kernel.crash_capture.clone(),
+                    Some(root.thread().clone()),
+                    Some(process.pid()),
+                    root.thread().key().tid,
+                    kernel.fatal_signal.current_generation(),
+                    tid,
+                    VcpuThreadRegistry::default(),
+                    kicker.clone(),
+                    carrick_hal::InGuestFlag::for_guest_thread(),
+                    1_000,
+                );
+                state.zone_mm = Some(mm_raw);
+                state.service_kernel_context = Some(root.retain_exact());
+
+                let task = executor::tests::task_state(&root, seed as u64);
+                let binding = executor::tests::hvpatch_test_binding(&root, &task, seed as u64);
+                let mut gprs = [0u64; 31];
+                gprs[0] = 0xdead_beef_cafe_4142;
+                gprs[1] = 0x1122_3344_5566_7788;
+                let snapshot = carrick_hal::threaded::GuestCpuState::from_aarch64_v1(
+                    carrick_hal::threaded::Aarch64TaskCpuStateV1 {
+                        gprs,
+                        pc: 0x6000_4142,
+                        pstate: 0x2000_0000,
+                        trap_pc: 0x6000_4142,
+                        trap_pstate: 0x2000_0000,
+                        sp_el0: 0x7fff_f000,
+                        elr_el1: 0x6000_4142,
+                        spsr_el1: 0x2000_0000,
+                        ttbr0: 0,
+                        ttbr1: 0,
+                        tcr: 0,
+                        sctlr_el1: 0,
+                        mair_el1: 0,
+                        vbar_el1: 0,
+                        cpacr_el1: 0,
+                        cntkctl_el1: 0,
+                        tpidr_el1: 0,
+                        actlr_el1: 0,
+                        tpidr_el0: 0x6000_8000,
+                        tpidrro_el0: 0,
+                        contextidr_el1: 0,
+                        vregs: [0; 32],
+                        fpsr: 0,
+                        fpcr: 0,
+                        pending_resume_pc: None,
+                        last_syscall_nr: None,
+                        last_syscall_orig_x0: 0,
+                        last_fault_esr: 0,
+                        last_exit_class: 0,
+                        is_forked_child: false,
+                        syscall_continuation: None,
+                        mm_generation: mm_raw,
+                        asid_generation: process.asid_generation(),
+                    },
+                );
+                let mut engine = CrashCaptureTestEngine {
+                    exec_support: true,
+                    mailbox_slot: Some(0),
+                    snapshot_cpu: Some(snapshot),
+                    ..Default::default()
+                };
+                match case {
+                    Case::NativeEl0Requeues => {}
+                    Case::NativeEl0FaultRefuses | Case::HostEl0FaultHandsBack => {
+                        engine.next_syscall_error = Some(TrapError::el0_fault(
+                            0x9200_0007,
+                            0x6000_4142,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            false,
+                        ));
+                    }
+                    Case::NativeSyscallRefuses => {
+                        engine.next_syscall = Some(carrick_hal::RawSyscall {
+                            current_guest_sp: None,
+                            number: nr::GETPID,
+                            args: [0; 6],
+                            guest_abi: carrick_abi::LinuxGuestAbi::Aarch64,
+                            native_number: carrick_abi::NativeNr(nr::GETPID.raw()),
+                        });
+                    }
+                }
+
+                let mut job =
+                    suffix_failure_test_job(&kernel, state, HvpatchProductionPhase::Resident, None);
+                let mut running = scheduler.try_take(&registration).unwrap().unwrap();
+                assert_eq!(running.generation(), generation);
+                let need_resched = AtomicBool::new(false);
+                let mut submission = executor::ExecutorSubmissionContext {
+                    registration: Some(&registration),
+                    scheduler: &scheduler,
+                    publish_test_descendant: &|_, _| unreachable!(),
+                    current: None,
+                    authority: executor::ExecutionLeaseAuthoritySlot::from(Some(
+                        running.take_lease(),
+                    )),
+                    exec_replacement: None,
+                };
+                let mut control =
+                    executor::HvpatchQuantumControl::for_test(&need_resched, &mut submission);
+                control.binding = Some(&binding);
+
+                let adoptions_before = zone.counters.exit_adoptions.load(Ordering::Relaxed);
+                let refusals_before = zone
+                    .counters
+                    .native_member_forward_refusals
+                    .load(Ordering::Relaxed);
+                let queued_before = zone.slot(slot).queued();
+
+                let outcome = job.poll_with_engine_typed(&mut engine, &mut control);
+                match case {
+                    Case::NativeEl0Requeues => {
+                        let exit = outcome.expect("native EL0 preemption must requeue cleanly");
+                        assert!(
+                            matches!(exit, executor::ExecutorExit::Blocked(_)),
+                            "expected own thread to settle into ZoneWait, got {exit:?}"
+                        );
+                        assert_eq!(zone.slot(slot).current(), None);
+                        assert_eq!(zone.slot(slot).queued(), queued_before + 1);
+                        assert_eq!(
+                            zone.counters.exit_adoptions.load(Ordering::Relaxed),
+                            adoptions_before
+                        );
+                        assert_eq!(
+                            zone.counters
+                                .native_member_forward_refusals
+                                .load(Ordering::Relaxed),
+                            refusals_before
+                        );
+                        // SAFETY: switched is queued off-CPU.
+                        let saved = unsafe { *zone.record(switched).ctx_mut() };
+                        assert_eq!(saved.native.pc, 0x6000_4142);
+                        assert_eq!(saved.native.x[0], 0xdead_beef_cafe_4142);
+                    }
+                    Case::NativeEl0FaultRefuses | Case::NativeSyscallRefuses => {
+                        let err = outcome.expect_err(
+                            "switched ring-owned EL0Fault or HVF syscall forward must fail closed",
+                        );
+                        assert!(
+                            matches!(
+                                err,
+                                ProductionHvpatchPollError::Runtime(
+                                    RuntimeError::NativeMemberForwardUnsupported {
+                                        lane: "persistent_loaded",
+                                        slot: 0,
+                                        record,
+                                        incarnation,
+                                        native: None,
+                                    }
+                                ) if record == switched.raw()
+                                    && incarnation == zone.record_ref(switched).incarnation
+                            ),
+                            "expected typed NativeMemberForwardUnsupported, got {err:?}"
+                        );
+                        assert_eq!(
+                            zone.counters
+                                .native_member_forward_refusals
+                                .load(Ordering::Acquire),
+                            refusals_before + 1
+                        );
+                        assert_eq!(
+                            zone.counters.exit_adoptions.load(Ordering::Relaxed),
+                            adoptions_before
+                        );
+                        assert_eq!(
+                            zone.slot(slot).current(),
+                            Some(switched),
+                            "refused ring-owned member must remain OnCpu, never requeued"
+                        );
+                        assert_eq!(zone.slot(slot).queued(), queued_before);
+                    }
+                    Case::HostEl0FaultHandsBack => {
+                        let exit = outcome.expect("host-owned EL0Fault must hand back to host");
+                        assert!(matches!(exit, executor::ExecutorExit::Blocked(_)));
+                        assert_eq!(
+                            zone.counters.exit_adoptions.load(Ordering::Relaxed),
+                            adoptions_before + 1
+                        );
+                        assert_eq!(
+                            zone.counters
+                                .native_member_forward_refusals
+                                .load(Ordering::Relaxed),
+                            refusals_before
+                        );
+                    }
+                }
+
+                if let Ok(lease) = control.submission.take_execution_lease() {
+                    let _ = running.restore_lease(lease);
+                }
+                drop(runtime);
+            });
+        }
+    }
 }
