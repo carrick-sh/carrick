@@ -814,6 +814,15 @@ impl SoftCarrier {
         .carrier_capabilities()
     }
 
+    /// Use the soft machine's exit-on-HLT mode on the stopped peers.
+    /// The idle guest still has to execute HLT with no deliverable IRQ.
+    #[cfg(feature = "test-support")]
+    pub fn exit_on_peer_hlt(&mut self) {
+        for peer in &mut self.peers {
+            peer.machine_mut().set_hlt_wait_timeout(None);
+        }
+    }
+
     /// Attach a custom [`carrick_softcpu_x86::TscClock`] to the root soft CPU.
     pub fn set_clock(&mut self, clock: Arc<dyn carrick_softcpu_x86::TscClock>) {
         self.runner.machine_mut().set_clock_with_timer_wait(clock);

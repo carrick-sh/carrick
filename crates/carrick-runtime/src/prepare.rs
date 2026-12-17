@@ -2659,6 +2659,10 @@ impl PreparedRun {
     }
 }
 
+#[cfg(all(test, feature = "platform-linux", target_arch = "x86_64"))]
+#[path = "../../carrick-vmm-soft/tests/common/mod.rs"]
+mod soft_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3401,6 +3405,93 @@ mod tests {
         carrier
             .shutdown_wait()
             .expect("explicit carrier shutdown must succeed after soft A64 runs");
+    }
+
+    /// #4206 C10. Keep the root dormant so the second physical CPU has
+    /// no work. With HLT exiting enabled the production ring's sti/hlt
+    /// yields the seat to the host wait, without a kick or a task lease.
+    #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
+    #[test]
+    fn soft_peer_halt_returns_to_the_host_wait() {
+        use crate::vcpu_loop::executor::{
+            GuestIdleExit, PersistentExecutor, PersistentExecutorFactory, ReceiptLog, WorkerKick,
+        };
+        use carrick_x86_cpl0_host::cpl0_boot::{
+            InitialReservationLimits, initial_extent_bytes_for, load_guest_mm,
+        };
+
+        const CHILD: &str = "CARRICK_PEER_HALT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let current = std::thread::current();
+            let out = carrick_test_support::report_watch::bounded_self_test_command(
+                45,
+                current.name().expect("named libtest thread"),
+            )
+            .unwrap()
+            .env(CHILD, "1")
+            .env("CARRICK_EXPOSED_CPUS", "2")
+            .env(
+                "CARRICK_RUN_ID",
+                format!("peer-halt-{}", std::process::id()),
+            )
+            .output()
+            .unwrap();
+            assert!(
+                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                "peer halt: {} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let dispatcher = carrick_kernel::dispatch::SyscallDispatcher::default();
+        let root = dispatcher.capture_one_task_context().unwrap();
+        let elf = soft_fixture::static_elf(&[0x0f, 0x0b]); // UD2 if the root ever runs.
+        let program = carrick_mem::elf::ElfProgram::load(&elf, 62, &|_| None).unwrap();
+        let image = carrick_mem::x86_initial_image::prepare_x86_elf(&program).unwrap();
+        let mut machine = carrick_vmm_soft::SoftCarrier::boot_production_with_topology(
+            soft_fixture::inventory(),
+            initial_extent_bytes_for(&image, &[], &[]).unwrap(),
+            carrick_kernel::kernel::continuation::ipc::host_window_backing(&dispatcher),
+            &carrick_hal::carrier::carrier_topology(&carrick_vmm_soft::carrier::SoftX86Carrier),
+        )
+        .unwrap();
+        soft_fixture::bind_issued_root(&mut machine, &root).unwrap();
+        load_guest_mm(
+            &mut machine,
+            &image,
+            &[],
+            &[],
+            InitialReservationLimits::UNLIMITED,
+        )
+        .unwrap();
+        machine.exit_on_peer_hlt();
+        let pool = assemble_cpl0_root_pool(
+            machine,
+            &root,
+            dispatcher,
+            16,
+            None,
+            #[cfg(feature = "carrier-pool-test-control")]
+            Cpl0PoolTestControl::default(),
+        )
+        .unwrap();
+        let kick = Arc::new(WorkerKick::new(Arc::new(ReceiptLog::default())));
+        let registration = pool
+            .scheduler
+            .register_executor_bound(kick, Some(carrick_hal::GuestCpuId::new(1)), false)
+            .unwrap();
+        let mut peer = pool.factory.create(&registration).unwrap();
+        assert!(peer.has_physical_idle_lane());
+        peer.arm_guest_idle().unwrap();
+        let verdict = peer.wait_in_guest().expect("dispatch the idle peer's halt");
+        assert!(
+            matches!(verdict, GuestIdleExit::Unsupported),
+            "HLT must yield to the host wait"
+        );
+        peer.disarm_guest_idle();
+        drop(peer);
+        pool.scheduler.unregister_executor(&registration).unwrap();
     }
 
     #[cfg(all(feature = "platform-linux", target_arch = "x86_64"))]
