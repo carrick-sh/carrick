@@ -6,11 +6,11 @@
 #       crates/carrick-softcpu-aarch64-host/src/runner.rs back to
 #       settle_pending_host_work_for (runs on Linux x86_64 and Linux aarch64).
 #   M1-loaded-kick: remove settle_non_syscall_el1_boundary in
-#       soft_a64.rs::service_loaded_stop Ok(None) (runs on Linux aarch64).
+#       soft_a64.rs::service_stop (loaded) Ok(None) (runs on Linux aarch64).
 #   M2-loaded-el0-fault: remove settle_non_syscall_el1_boundary in
-#       soft_a64.rs::service_loaded_stop Err(TrapError::EL0Fault) (Linux aarch64).
+#       soft_a64.rs::service_stop (loaded) Err(TrapError::EL0Fault) (Linux aarch64).
 #   M3-idle-stop: remove settle_non_syscall_el1_boundary in
-#       soft_a64.rs::service_idle_stop non-switched stop (Linux aarch64).
+#       soft_a64.rs::service_stop (idle) non-switched stop (Linux aarch64).
 #   M4-thread-exit: remove settle_el1_boundary in
 #       soft_a64.rs::settle_thread_exit committed retirement (Linux aarch64).
 #
@@ -108,26 +108,26 @@ if name == "M-runner-idle-host-work":
     }"""
 elif name == "M1-loaded-kick":
     p = Path(soft_a64_path)
-    before = """            Ok(None) => {
+    before = """            (Ok(None), Some((binding, ..))) => {
                 self.settle_non_syscall_el1_boundary(lane)?;
-                return match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
-    after = """            Ok(None) => {
-                return match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
+                match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
+    after = """            (Ok(None), Some((binding, ..))) => {
+                match self.before_next_entry(lane, binding, ExecutorExit::ResumeEl1)? {"""
 elif name == "M2-loaded-el0-fault":
     p = Path(soft_a64_path)
-    before = """            Err(fault @ TrapError::EL0Fault { .. }) => {
+    before = """            (Err(fault @ TrapError::EL0Fault { .. }), Some((binding, ..))) => {
                 self.settle_non_syscall_el1_boundary(lane)?;
                 let exit = self.service_fault(lane, binding, fault)?;"""
-    after = """            Err(fault @ TrapError::EL0Fault { .. }) => {
+    after = """            (Err(fault @ TrapError::EL0Fault { .. }), Some((binding, ..))) => {
                 let exit = self.service_fault(lane, binding, fault)?;"""
 elif name == "M3-idle-stop":
     p = Path(soft_a64_path)
-    before = """        if !switched && stopped.next.is_ok() {
-            self.settle_non_syscall_el1_boundary(lane)?;
-        }"""
-    after = """        if !switched && stopped.next.is_ok() {
-            let _ = &lane;
-        }"""
+    before = """                if !switched && stopped.next.is_ok() {
+                    self.settle_non_syscall_el1_boundary(lane)?;
+                }"""
+    after = """                if !switched && stopped.next.is_ok() {
+                    let _ = &lane;
+                }"""
 elif name == "M4-thread-exit":
     p = Path(soft_a64_path)
     before = """        let slot = lane
@@ -213,12 +213,12 @@ for mutant in "$@"; do
         M2-loaded-el0-fault)
             expect_red_soft_a64 "$mutant" \
                 soft_a64_idle_fault_and_thread_exit_clear_stale_served_boundary \
-                "service_loaded_stop EL0Fault must clear stale ServedBoundary"
+                "service_stop (loaded) EL0Fault must clear stale ServedBoundary"
             ;;
         M3-idle-stop)
             expect_red_soft_a64 "$mutant" \
                 soft_a64_idle_fault_and_thread_exit_clear_stale_served_boundary \
-                "service_idle_stop Ok(None) must clear stale ServedBoundary"
+                "service_stop (idle) Ok(None) must clear stale ServedBoundary"
             ;;
         M4-thread-exit)
             expect_red_soft_a64 "$mutant" \
