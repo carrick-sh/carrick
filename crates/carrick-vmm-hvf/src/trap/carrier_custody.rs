@@ -506,7 +506,7 @@ impl CarrierVmCustody {
         receipt: carrick_core_abi::service::ExecAdoptionReceipt,
         manifest: &carrick_core_abi::service::ExecSuccessorManifest,
         execution: carrick_hal::fork_stock::GrantExecution,
-    ) -> Option<carrick_core_abi::service::ExecSuccessorManifestView> {
+    ) -> Option<carrick_aarch64::fork_crossing::ValidatedArmExecSuccessor> {
         let owner = self.native_exec_preparations.lock();
         carrick_aarch64::fork_crossing::arm_validate_exec_preparation(
             &owner,

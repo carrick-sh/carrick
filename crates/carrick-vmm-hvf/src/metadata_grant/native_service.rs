@@ -1172,6 +1172,11 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
                 carrick_el1_abi::Aarch64ParkedContext,
             >| deliver(zone, carrick_sched_core::Waker::Host, effects);
         let pool_opt = carrick_el1_abi::cow_grant_pool_host();
+        let mut settlement = super::return_settlement::HvfExclusionSettlement::new(
+            &custody,
+            pool_opt,
+            Some((region, zone)),
+        );
         let outcome = carrick_aarch64::fork_crossing::with_arm_mm_excluded_contending(
             region,
             zone,
@@ -1179,38 +1184,7 @@ impl carrick_aarch64::persistent::Aarch64NativeService for NativeService {
             &custody.return_settlement,
             handle,
             &deliver_host,
-            |excluded| {
-                pool_opt.map_or(Ok(()), |pool| {
-                    crate::trap::settle_cow_completions(&custody, pool, excluded)
-                })
-            },
-            |excluded| {
-                let Some(active) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
-                    return Ok(());
-                };
-                let mut stock = custody.fork_stock.lock();
-                let mut ledger = crate::fork_stock::fork_table_accounting(&custody);
-                super::reclaim_fork_stock(
-                    &custody,
-                    &mut stock,
-                    &mut ledger,
-                    region,
-                    zone,
-                    active.into(),
-                )
-                .map(|_| ())
-                .map_err(|error| {
-                    TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
-                })
-            },
-            |mm| {
-                let stock = custody.fork_stock.lock();
-                let root = stock
-                    .owner
-                    .child_root(mm)
-                    .filter(|_| !stock.owner.is_quarantined(mm))?;
-                Some((root, stock.owner.loan_names(mm)))
-            },
+            &mut settlement,
             |excluded| {
                 let pool = pool_opt.ok_or_else(|| stale())?;
                 let admission =

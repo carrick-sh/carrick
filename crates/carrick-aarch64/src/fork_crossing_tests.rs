@@ -968,47 +968,69 @@ fn publish_one_ready_grant(pool: &carrick_el1_abi::CowGrantPool, mm: u64, ipa: u
 /// retained EL1 region or global `ZoneTables`).
 #[test]
 fn settle_arm_exclusion_runs_cow_and_reclaim_without_zone_state() {
+    struct TestSettlement {
+        cow_key: Option<u64>,
+        reclaim_key: Option<u64>,
+        loan_looked_up: bool,
+    }
+    // SAFETY: test-only settlement recorder verifying settle_arm_exclusion
+    // invokes cow and reclaim steps even when zone_state is None.
+    unsafe impl ArmExclusionSettlementVenue for TestSettlement {
+        fn settle_cow_completions(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            self.cow_key = Some(excluded.key());
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            self.reclaim_key = Some(excluded.key());
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            _: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            self.loan_looked_up = true;
+            None
+        }
+    }
+
     let spaces = carrick_sched_core::AddressSpaces::new();
     let index = spaces.publish_closed(5, TTBR0, TTBR0).unwrap();
     spaces.open(index);
     let excluded = spaces.raise_and_wait_for_editor(index, || {});
     let lock = carrick_hal::return_settlement::SettlementLock::new();
-    let mut cow_key = None;
-    let mut reclaim_key = None;
-    let mut loan_looked_up = false;
+    let mut settlement = TestSettlement {
+        cow_key: None,
+        reclaim_key: None,
+        loan_looked_up: false,
+    };
     let settled = settle_arm_exclusion(
         &excluded,
         None,
         &NoVenue,
         &lock,
         &noop_deliver,
-        |excluded| {
-            cow_key = Some(excluded.key());
-            Ok(())
-        },
-        |excluded| {
-            reclaim_key = Some(excluded.key());
-            Ok(())
-        },
-        |_| {
-            loan_looked_up = true;
-            None
-        },
+        &mut settlement,
     )
     .unwrap();
     assert!(settled.is_none());
     assert_eq!(
-        cow_key,
+        settlement.cow_key,
         Some(5),
         "COW settlement must run without zone_state"
     );
     assert_eq!(
-        reclaim_key,
+        settlement.reclaim_key,
         Some(5),
         "quarantine reclaim must run without zone_state"
     );
     assert!(
-        !loan_looked_up,
+        !settlement.loan_looked_up,
         "owed-return lookup is skipped when zone_state is None"
     );
 }
@@ -1066,7 +1088,42 @@ fn serve_child_retire_refuses_other_childs_valid_pending_record_leaving_stock_an
     // SAFETY: test owns the region exclusively.
     let region =
         unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    struct TestRetireSettlement<'a, T: carrick_hal::fork_stock::ChildAddressTags, C> {
+        stock: &'a core::cell::RefCell<carrick_hal::fork_stock::ForkStock<T, C>>,
+        loan_override: Option<bool>,
+    }
+    // SAFETY: test settlement venue reading child root & loan state from test `ForkStock`.
+    unsafe impl<T: carrick_hal::fork_stock::ChildAddressTags, C> ArmExclusionSettlementVenue
+        for TestRetireSettlement<'_, T, C>
+    {
+        fn settle_cow_completions(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            let stock = self.stock.borrow();
+            let root = stock.child_root(mm).filter(|_| !stock.is_quarantined(mm))?;
+            let pending = self.loan_override.unwrap_or_else(|| stock.loan_names(mm));
+            Some((root, pending))
+        }
+    }
+
     let stock = core::cell::RefCell::new(stock);
+    let mut settlement = TestRetireSettlement {
+        stock: &stock,
+        loan_override: None,
+    };
     // SAFETY: CPU 3 is stopped at op 5 with exclusive stack access.
     let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
     let outcome = serve_child_retire(
@@ -1077,9 +1134,7 @@ fn serve_child_retire_refuses_other_childs_valid_pending_record_leaving_stock_an
         ttbr_a,
         &noop_deliver,
         |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-        |mm| stock.borrow().loan_names(mm),
-        |_, _, _| Ok(()),
-        |_| Ok(()),
+        &mut settlement,
         |_, _, excluded| {
             let _ = pool.release_mm(excluded);
         },
@@ -1193,7 +1248,37 @@ fn serve_child_retire_with_held_editor_quarantines_and_defers_pool_release_until
     )
     .expect("acquire contending editor");
 
+    struct HeldEditorSettlement<'a> {
+        stock: &'a core::cell::RefCell<
+            carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+        >,
+    }
+    // SAFETY: test settlement venue delegating live child lookup to `ForkStock`.
+    unsafe impl ArmExclusionSettlementVenue for HeldEditorSettlement<'_> {
+        fn settle_cow_completions(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            let stock = self.stock.borrow();
+            let root = stock.child_root(mm).filter(|_| !stock.is_quarantined(mm))?;
+            Some((root, stock.loan_names(mm)))
+        }
+    }
+
     let stock = core::cell::RefCell::new(stock);
+    let mut settlement = HeldEditorSettlement { stock: &stock };
     let mut immediate_pool_release = false;
     let mut abandoned_mm = None;
     // 1. Op 5 while SpaceEditor is held -> QuarantinedDeferredPoolRelease (wire SUCCESS),
@@ -1209,9 +1294,7 @@ fn serve_child_retire_with_held_editor_quarantines_and_defers_pool_release_until
             ttbr_a,
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |mm| stock.borrow().loan_names(mm),
-            |_, _, _| Ok(()),
-            |_| Ok(()),
+            &mut settlement,
             |_, _, excluded| {
                 immediate_pool_release = true;
                 let _ = pool.release_mm(excluded);
@@ -1396,6 +1479,36 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     publish_one_ready_grant(&pool, 5, 0x20_0000);
     let lock = carrick_hal::return_settlement::SettlementLock::new();
 
+    struct LoanSettlement<'a> {
+        stock: &'a core::cell::RefCell<
+            carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+        >,
+        loan_pending: bool,
+    }
+    // SAFETY: test settlement venue exercising `loan_pending` propagation on owed returns.
+    unsafe impl ArmExclusionSettlementVenue for LoanSettlement<'_> {
+        fn settle_cow_completions(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            let stock = self.stock.borrow();
+            let root = stock.child_root(mm).filter(|_| !stock.is_quarantined(mm))?;
+            Some((root, self.loan_pending))
+        }
+    }
+
     let stock = core::cell::RefCell::new(stock);
     let mut post_commit_abandon = false;
     let mut post_commit_predecessor = false;
@@ -1404,6 +1517,10 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
     // WITHOUT republishing), post-commit hooks NOT invoked, record refused
     // Stale, stock still live.
     {
+        let mut settlement = LoanSettlement {
+            stock: &stock,
+            loan_pending: true,
+        };
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
         let outcome = serve_child_retire(
@@ -1414,9 +1531,7 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             ttbr_a,
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |_| true,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
+            &mut settlement,
             |_, _, excluded| {
                 let _ = pool.release_mm(excluded);
             },
@@ -1481,6 +1596,10 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
         "original READY grant must still be present before Case 2 commits"
     );
     {
+        let mut settlement = LoanSettlement {
+            stock: &stock,
+            loan_pending: false,
+        };
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region, cpu) };
         let outcome = serve_child_retire(
@@ -1491,9 +1610,7 @@ fn serve_child_retire_propagates_loan_pending_and_defers_pool_release_until_pred
             ttbr_a,
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |_| false,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
+            &mut settlement,
             |_, _, excluded| {
                 let _ = pool.release_mm(excluded);
             },
@@ -1540,7 +1657,8 @@ struct StubPrepared {
     root: carrick_guest_arch::RootGpa,
     asid: carrick_hal::asid::AsidGeneration,
 }
-impl ArmPreparedExecSuccessor<()> for StubPrepared {
+// SAFETY: test staged successor matching test exec manifests.
+unsafe impl ArmPreparedExecSuccessor<()> for StubPrepared {
     fn root(&self) -> carrick_guest_arch::RootGpa {
         self.root
     }
@@ -1657,7 +1775,78 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
     let succ_a_ttbr = (u64::from(succ_a_asid.asid().raw()) << 48) | succ_a_root;
     let succ_a_index = zone.spaces.publish_closed(6, 0, 0).unwrap();
     assert!(zone.spaces.mark_initial_bindable(succ_a_index));
-    let (receipt_a, manifest_a, view_a, _) = make_manifest(6, succ_a_root, succ_a_asid, 101);
+    let mut exec_owner_a = carrick_hal::exec_owner::ExecPreparations::<StubPrepared>::default();
+    let succ_a_root_gpa =
+        carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(succ_a_root))
+            .unwrap();
+    // SAFETY: test owns closed predecessor handle for Part A exec owner claim.
+    let pred_a_birth_mm = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            carrick_el1_abi::ReservationMm::new(5).unwrap(),
+            execution.context.generation.raw(),
+        )
+    };
+    let part_a_identity = carrick_core_abi::service::ServiceIdentity {
+        birth: carrick_core_abi::service::ServiceBirth {
+            origin: carrick_core_abi::service::ServiceOrigin::Descendant,
+            process: carrick_sched_core::process::TaskKey {
+                id: carrick_sched_core::process::TaskId::from_registry_allocation(
+                    core::num::NonZeroI32::new(execution.binding.task.raw() as i32).unwrap(),
+                ),
+                serial: carrick_sched_core::process::TaskSerial::from_raw_u64(
+                    execution.binding.thread_generation.raw(),
+                )
+                .unwrap(),
+            },
+            thread: execution.binding.thread_generation,
+            record: carrick_sched_core::RecordRef {
+                id: carrick_sched_core::RecordId::PLACEHOLDER,
+                incarnation: 1,
+            },
+            mm: pred_a_birth_mm,
+        },
+        execution: execution.binding.generation,
+        sequence: core::num::NonZeroU64::MIN,
+    };
+    let receipt_a = exec_owner_a
+        .claim(
+            part_a_identity,
+            carrick_el1_abi::ReservationMm::new(6).unwrap(),
+            core::num::NonZeroU64::new(55).unwrap(),
+        )
+        .unwrap()
+        .receipt();
+    exec_owner_a
+        .stage(
+            receipt_a,
+            StubPrepared {
+                root: succ_a_root_gpa,
+                asid: succ_a_asid,
+            },
+        )
+        .unwrap();
+    exec_owner_a.seal(receipt_a).unwrap();
+    let manifest_a = carrick_core_abi::service::ExecSuccessorManifest::propose(
+        part_a_identity,
+        carrick_el1_abi::ReservationMm::new(6).unwrap(),
+        core::num::NonZeroU64::new(55).unwrap(),
+    )
+    .seal(
+        part_a_identity,
+        receipt_a,
+        carrick_core_abi::service::ExecSuccessorBacking {
+            root: succ_a_root_gpa,
+            asid: succ_a_asid.asid(),
+            asid_generation: core::num::NonZeroU64::new(succ_a_asid.generation()).unwrap(),
+        },
+        carrick_core_abi::service::ExecSuccessorEntry {
+            entry: carrick_guest_arch::UserVa::new(0x40_0000),
+            stack_pointer: carrick_guest_arch::UserVa::new(0x7f_f000),
+        },
+    )
+    .unwrap();
+    let _ = make_manifest;
     let req_a = carrick_el1_abi::NativeExecAdoption::new(
         receipt_a,
         carrick_guest_arch::KernelVa::new(0xdead_0000),
@@ -1684,7 +1873,7 @@ fn serve_exec_adopt_competing_same_root_bind_preserves_winner_and_real_stock_ref
                 // SAFETY: `manifest_a` lives across this synchronous call.
                 unsafe { RetainedRingRead::new(core::ptr::NonNull::from(&manifest_a), Some(())) }
             },
-            |_, _, _| Some(view_a),
+            |r, m, e| arm_validate_exec_preparation(&exec_owner_a, carrier, r, m, e),
             |exec, handle, custody| {
                 stock.validate_exec_replacement(exec, handle, custody)?;
                 // Racing winner binds the exact same `(succ_a_ttbr, succ_a_ttbr)` now.
@@ -3172,6 +3361,35 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
         0xa_0000,
         41,
     );
+    struct RequeueSettlement<'a> {
+        stock: &'a core::cell::RefCell<
+            carrick_hal::fork_stock::ForkStock<carrick_hal::asid::AsidAllocator, ()>,
+        >,
+    }
+    // SAFETY: test settlement venue delegating live child lookup to `ForkStock`.
+    unsafe impl ArmExclusionSettlementVenue for RequeueSettlement<'_> {
+        fn settle_cow_completions(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            _: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            let stock = self.stock.borrow();
+            let root = stock.child_root(mm).filter(|_| !stock.is_quarantined(mm))?;
+            Some((root, false))
+        }
+    }
+
     let venue_a = MapVenue::new(&[0x9_0000, 0xa_0000]);
     let stock = core::cell::RefCell::new(stock);
     // SAFETY: test owns `storage_a` exclusively.
@@ -3179,6 +3397,7 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
         RetainedAbiRegion::new(ptr_a, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap()
     };
     {
+        let mut settlement = RequeueSettlement { stock: &stock };
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region_a, cpu) };
         let outcome = serve_child_retire(
@@ -3189,9 +3408,7 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
             succ_ttbr_a,
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |_| false,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
+            &mut settlement,
             |_, _, _| {},
             |_region, _zone, committed| {
                 let adopted = predecessors
@@ -3283,6 +3500,7 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
         .unwrap();
     zone_b.spaces.open(pred_space_b);
     {
+        let mut settlement = RequeueSettlement { stock: &stock };
         // SAFETY: stopped crossing on CPU 3.
         let mut crossing = unsafe { crate::stopped_abi::StoppedAbiCrossing::new(region_b, cpu) };
         let outcome = serve_child_retire(
@@ -3293,9 +3511,7 @@ fn serve_child_retire_requeues_post_commit_refused_and_not_now_exec_predecessors
             succ_ttbr_b,
             &noop_deliver,
             |exec, retire| stock.borrow_mut().authenticate_child_retire(exec, retire),
-            |_| false,
-            |_, _, _| Ok(()),
-            |_| Ok(()),
+            &mut settlement,
             |_, _, _| {},
             |region, zone, committed| {
                 let adopted = predecessors
@@ -3401,26 +3617,63 @@ fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error
     let holder = EditorHolder::from_slot(SlotId::new(0));
     let lock = carrick_hal::return_settlement::SettlementLock::new();
 
+    struct StepRecorder<'a> {
+        steps: &'a core::cell::RefCell<Vec<&'static str>>,
+        expected_key: Option<u64>,
+        fail_reclaim: bool,
+    }
+    // SAFETY: test-only settlement recorder verifying exclusion step ordering
+    // and gate release on failure/drop.
+    unsafe impl ArmExclusionSettlementVenue for StepRecorder<'_> {
+        fn settle_cow_completions(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            if let Some(key) = self.expected_key {
+                assert_eq!(excluded.key(), key);
+            }
+            self.steps.borrow_mut().push("cow");
+            Ok(())
+        }
+        fn reclaim_retired_holders(
+            &mut self,
+            excluded: &carrick_sched_core::ExcludedEditor<'_>,
+        ) -> Result<(), carrick_hal::TrapError> {
+            if let Some(key) = self.expected_key {
+                assert_eq!(excluded.key(), key);
+            }
+            self.steps.borrow_mut().push("reclaim");
+            if self.fail_reclaim {
+                return Err(carrick_hal::TrapError::Hypervisor("reclaim failed".into()));
+            }
+            Ok(())
+        }
+        fn child_root_and_loan(
+            &mut self,
+            mm: carrick_el1_abi::ReservationMm,
+        ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+            if let Some(key) = self.expected_key {
+                assert_eq!(mm.raw(), key);
+            }
+            self.steps.borrow_mut().push("returns");
+            None
+        }
+    }
+
     // 1. Busy refusal: active editor blocks exclusion; zero settlement steps run.
     let editor = zone.spaces.try_begin_edit(index, 42, holder).unwrap();
     let steps = core::cell::RefCell::new(Vec::<&'static str>::new());
+    let mut busy_rec = StepRecorder {
+        steps: &steps,
+        expected_key: None,
+        fail_reclaim: false,
+    };
     let mut busy_venue = ArmExclusion {
         zone_state: Some((region, zone)),
         venue: &NoVenue,
         lock: &lock,
         deliver: &noop_deliver,
-        settle_cow: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
-            steps.borrow_mut().push("cow");
-            Ok(())
-        }),
-        reclaim_retired: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
-            steps.borrow_mut().push("reclaim");
-            Ok(())
-        }),
-        child_root_and_loan: Some(|_| {
-            steps.borrow_mut().push("returns");
-            None
-        }),
+        settlement: &mut busy_rec,
     };
     assert!(matches!(
         try_settled_arm_exclusion(access, index, 42, &mut busy_venue),
@@ -3433,23 +3686,17 @@ fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error
     drop(editor);
 
     // 2. Stale refusal: wrong key runs zero settlement steps.
+    let mut stale_rec = StepRecorder {
+        steps: &steps,
+        expected_key: None,
+        fail_reclaim: false,
+    };
     let mut stale_venue = ArmExclusion {
         zone_state: Some((region, zone)),
         venue: &NoVenue,
         lock: &lock,
         deliver: &noop_deliver,
-        settle_cow: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
-            steps.borrow_mut().push("cow");
-            Ok(())
-        }),
-        reclaim_retired: Some(|_: &carrick_sched_core::ExcludedEditor<'_>| {
-            steps.borrow_mut().push("reclaim");
-            Ok(())
-        }),
-        child_root_and_loan: Some(|_| {
-            steps.borrow_mut().push("returns");
-            None
-        }),
+        settlement: &mut stale_rec,
     };
     assert!(matches!(
         try_settled_arm_exclusion(access, index, 99, &mut stale_venue),
@@ -3458,25 +3705,17 @@ fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error
     assert!(steps.borrow().is_empty());
 
     // 3. Settlement error lowers the exclusion gate before returning.
+    let mut failing_rec = StepRecorder {
+        steps: &steps,
+        expected_key: Some(42),
+        fail_reclaim: true,
+    };
     let mut failing_venue = ArmExclusion {
         zone_state: Some((region, zone)),
         venue: &NoVenue,
         lock: &lock,
         deliver: &noop_deliver,
-        settle_cow: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
-            assert_eq!(excluded.key(), 42);
-            steps.borrow_mut().push("cow");
-            Ok(())
-        }),
-        reclaim_retired: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
-            assert_eq!(excluded.key(), 42);
-            steps.borrow_mut().push("reclaim");
-            Err(carrick_hal::TrapError::Hypervisor("reclaim failed".into()))
-        }),
-        child_root_and_loan: Some(|_| {
-            steps.borrow_mut().push("returns");
-            None
-        }),
+        settlement: &mut failing_rec,
     };
     assert!(matches!(
         try_settled_arm_exclusion(access, index, 42, &mut failing_venue),
@@ -3492,26 +3731,17 @@ fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error
     // 4. Success settles COW -> reclaim -> returns BEFORE returning `SettledArmExclusion`,
     //    holds the exclusion gate raised while live, and lowers it on drop.
     steps.borrow_mut().clear();
+    let mut ok_rec = StepRecorder {
+        steps: &steps,
+        expected_key: Some(42),
+        fail_reclaim: false,
+    };
     let mut ok_venue = ArmExclusion {
         zone_state: Some((region, zone)),
         venue: &NoVenue,
         lock: &lock,
         deliver: &noop_deliver,
-        settle_cow: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
-            assert_eq!(excluded.key(), 42);
-            steps.borrow_mut().push("cow");
-            Ok(())
-        }),
-        reclaim_retired: Some(|excluded: &carrick_sched_core::ExcludedEditor<'_>| {
-            assert_eq!(excluded.key(), 42);
-            steps.borrow_mut().push("reclaim");
-            Ok(())
-        }),
-        child_root_and_loan: Some(|mm: carrick_el1_abi::ReservationMm| {
-            assert_eq!(mm.raw(), 42);
-            steps.borrow_mut().push("returns");
-            None
-        }),
+        settlement: &mut ok_rec,
     };
     let (settled, _) = try_settled_arm_exclusion(access, index, 42, &mut ok_venue).unwrap();
     assert_eq!(*steps.borrow(), vec!["cow", "reclaim", "returns"]);
@@ -3526,4 +3756,181 @@ fn try_settled_arm_exclusion_settles_before_exposing_proof_and_releases_on_error
         .try_begin_edit(index, 42, holder)
         .expect("dropping SettledArmExclusion must lower the gate");
     drop(editor_after_drop);
+}
+
+/// #4170 Round-6 P0-2 witness: `classify_native_cow_supply` with
+/// `RegisteredStockRootAuthenticator` accepts ONLY a positively registered
+/// live root (exact carrier, MM, root GPA, and incarnation) and denies an
+/// unregistered MM, mismatched root GPA, and stale incarnation.
+#[test]
+fn classify_native_cow_supply_registered_root_authenticator_rejects_unregistered_and_stale() {
+    let mut storage = carrick_test_support::TestEl1Region::zeroed();
+    let ptr = storage.as_mut_ptr();
+    let cpu = carrick_guest_arch::CpuId::new(CPU);
+    let carrier = core::num::NonZeroU64::new(11).unwrap();
+    let root_mm = carrick_el1_abi::ReservationMm::new(5).unwrap();
+    let root_gpa = carrick_guest_arch::RootGpa::page_aligned(carrick_guest_arch::FrameGpa::new(
+        TTBR0 & AARCH64_ROOT_ADDRESS_MASK,
+    ))
+    .unwrap();
+    let other_root_gpa = carrick_guest_arch::RootGpa::page_aligned(
+        carrick_guest_arch::FrameGpa::new((TTBR0 & AARCH64_ROOT_ADDRESS_MASK) + 0x20_0000),
+    )
+    .unwrap();
+    let fault_va = 0x10_0000u64;
+
+    // SAFETY: aligned zeroed TestEl1Region owned by this test.
+    unsafe { crate::stopped_abi::test_lane::stopped_lane(ptr, CPU, root_mm.raw(), TTBR0) };
+    // SAFETY: test owns the region exclusively.
+    let region =
+        unsafe { RetainedAbiRegion::new(ptr, carrick_el1_abi::EL1_REGION_SIZE as usize).unwrap() };
+    let (_, zone) = crate::stopped_abi::stopped_records(region, cpu).unwrap();
+    let entry = zone
+        .space_entry(core::num::NonZeroU64::new(root_mm.raw()).unwrap())
+        .unwrap();
+    let incarnation =
+        core::num::NonZeroU64::new(crate::stopped_abi::test_lane::ROOT_GENERATION).unwrap();
+    entry
+        .admit_notifications(incarnation, &carrick_sched_core::ShortLockSpin, &|owned| {
+            let _ = owned.into_parts();
+        })
+        .unwrap();
+    // SAFETY: test owns this root MM handle.
+    let root_handle =
+        unsafe { carrick_el1_abi::El1MmHandle::from_admitted_owner(carrier, root_mm, incarnation) };
+    // SAFETY: stale incarnation handle for negative witness.
+    let stale_handle = unsafe {
+        carrick_el1_abi::El1MmHandle::from_admitted_owner(
+            carrier,
+            root_mm,
+            incarnation.checked_add(1).unwrap(),
+        )
+    };
+
+    // Publish pending COW fault selection on CPU's portal slot.
+    // SAFETY: retained ABI mapping owns the atomic portal slots record.
+    let slots = unsafe {
+        &*region
+            .record_ptr::<carrick_el1_abi::MmPortalSlots>(
+                carrick_el1_abi::EL1_MM_PORTAL_OFFSET as usize,
+            )
+            .unwrap()
+    };
+    assert!(slots.bind_carrier(carrier));
+    let slot = slots.grant(CPU as usize).unwrap();
+    let window = carrick_el1_abi::PortalGrantWindow {
+        operation: carrick_el1_abi::PortalOperation {
+            carrier,
+            mm: root_mm,
+            incarnation,
+            sequence: core::num::NonZeroU64::MIN,
+        },
+        mapping_incarnation: carrick_el1_abi::ReservationIncarnation::new(1).unwrap(),
+        range: carrick_el1_abi::ReservationRange::new(fault_va, fault_va + 4096).unwrap(),
+        protection: carrick_el1_abi::ReservationProtection::from_bits(3).unwrap(),
+        fault_page: fault_va,
+        host_backing: None,
+        fork_sequence: None,
+    };
+    assert!(slot.publish_cow_fault_selection(1, window));
+
+    let mut auth = RegisteredStockRootAuthenticator;
+
+    // 1. Unregistered root MM is strictly Denied.
+    let stock_empty =
+        carrick_hal::fork_stock::ForkStock::<carrick_hal::asid::AsidAllocator, ()>::new(
+            carrier,
+            None,
+            carrick_hal::asid::AsidAllocator::new(),
+        );
+    assert!(
+        matches!(
+            classify_native_cow_supply(
+                &stock_empty,
+                region,
+                cpu,
+                TTBR0,
+                fault_va,
+                u64::from(CPU),
+                &mut auth,
+            ),
+            CowSupplyDecision::Denied
+        ),
+        "unregistered root MM must be Denied"
+    );
+
+    // 2. Registered root at a DIFFERENT root GPA -> strictly Denied.
+    let mut stock_wrong_root = carrick_hal::fork_stock::ForkStock::<
+        carrick_hal::asid::AsidAllocator,
+        (),
+    >::new(carrier, None, carrick_hal::asid::AsidAllocator::new());
+    stock_wrong_root
+        .register_root(root_handle, other_root_gpa)
+        .unwrap();
+    assert!(
+        matches!(
+            classify_native_cow_supply(
+                &stock_wrong_root,
+                region,
+                cpu,
+                TTBR0,
+                fault_va,
+                u64::from(CPU),
+                &mut auth,
+            ),
+            CowSupplyDecision::Denied
+        ),
+        "mismatched root GPA must be Denied"
+    );
+
+    // 3. Registered root with a DIFFERENT incarnation -> strictly Denied.
+    let mut stock_stale =
+        carrick_hal::fork_stock::ForkStock::<carrick_hal::asid::AsidAllocator, ()>::new(
+            carrier,
+            None,
+            carrick_hal::asid::AsidAllocator::new(),
+        );
+    stock_stale.register_root(stale_handle, root_gpa).unwrap();
+    assert!(
+        matches!(
+            classify_native_cow_supply(
+                &stock_stale,
+                region,
+                cpu,
+                TTBR0,
+                fault_va,
+                u64::from(CPU),
+                &mut auth,
+            ),
+            CowSupplyDecision::Denied
+        ),
+        "stale registered root incarnation must be Denied"
+    );
+
+    // 4. Exact registered (carrier, root_mm, incarnation, root_gpa) -> Root(AuthenticatedRootCow).
+    let mut stock_ok =
+        carrick_hal::fork_stock::ForkStock::<carrick_hal::asid::AsidAllocator, ()>::new(
+            carrier,
+            None,
+            carrick_hal::asid::AsidAllocator::new(),
+        );
+    stock_ok.register_root(root_handle, root_gpa).unwrap();
+    match classify_native_cow_supply(
+        &stock_ok,
+        region,
+        cpu,
+        TTBR0,
+        fault_va,
+        u64::from(CPU),
+        &mut auth,
+    ) {
+        CowSupplyDecision::Root(token) => {
+            let (exec, handle, got_window, ()) = token.into_parts();
+            assert_eq!(exec.binding.mm.raw(), root_mm.raw());
+            assert_eq!(handle.mm(), root_mm);
+            assert_eq!(handle.incarnation(), incarnation);
+            assert_eq!(got_window.fault_page, fault_va);
+        }
+        other => panic!("expected authenticated Root decision, got {other:?}"),
+    }
 }

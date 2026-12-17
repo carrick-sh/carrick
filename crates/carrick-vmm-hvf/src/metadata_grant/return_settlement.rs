@@ -11,31 +11,6 @@ use carrick_hal::return_settlement::PauseSettlement;
 
 type Zone = carrick_sched_core::ZoneTables<carrick_el1_abi::Aarch64ParkedContext>;
 
-fn reclaim_retired_holders(
-    custody: &std::sync::Arc<crate::trap::CarrierVmCustody>,
-    excluded: &carrick_sched_core::ExcludedEditor<'_>,
-) -> Result<(), TrapError> {
-    let (Some(region), Some(zone), Some(active)) = (
-        retained_abi_region(custody),
-        carrick_el1_abi::zone_tables(),
-        carrick_el1_abi::ReservationMm::new(excluded.key()),
-    ) else {
-        return Ok(());
-    };
-    let mut stock = custody.fork_stock.lock();
-    let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-    reclaim_fork_stock(
-        custody,
-        &mut stock,
-        &mut ledger,
-        region,
-        zone,
-        active.into(),
-    )
-    .map(|_| ())
-    .map_err(|error| TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}")))
-}
-
 fn live_child_root_and_loan(
     custody: &crate::trap::CarrierVmCustody,
     mm: carrick_el1_abi::ReservationMm,
@@ -46,6 +21,79 @@ fn live_child_root_and_loan(
         .child_root(mm)
         .filter(|_| !stock.owner.is_quarantined(mm))?;
     Some((root, stock.owner.loan_names(mm)))
+}
+
+/// HVF carrier settlement owner for shared ARM MM editor exclusion
+/// (`settle_arm_exclusion`, `with_arm_mm_excluded_contending`, and
+/// `serve_return_settlement`).
+pub(super) struct HvfExclusionSettlement<'a> {
+    custody: &'a std::sync::Arc<crate::trap::CarrierVmCustody>,
+    pool: Option<&'a carrick_el1_abi::CowGrantPool>,
+    region_zone: Option<(RetainedAbiRegion<'a>, &'a Zone)>,
+}
+
+impl<'a> HvfExclusionSettlement<'a> {
+    pub(super) fn new(
+        custody: &'a std::sync::Arc<crate::trap::CarrierVmCustody>,
+        pool: Option<&'a carrick_el1_abi::CowGrantPool>,
+        region_zone: Option<(RetainedAbiRegion<'a>, &'a Zone)>,
+    ) -> Self {
+        Self {
+            custody,
+            pool,
+            region_zone,
+        }
+    }
+}
+
+// SAFETY: delegates all three exclusion settlement hooks directly to HVF's
+// real COW completion settlement, quarantine reclaim, and `ForkStock`
+// child/loan ownership tables.
+unsafe impl carrick_aarch64::fork_crossing::ArmExclusionSettlementVenue
+    for HvfExclusionSettlement<'_>
+{
+    fn settle_cow_completions(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), TrapError> {
+        self.pool.map_or(Ok(()), |pool| {
+            crate::trap::settle_cow_completions(self.custody, pool, excluded)
+        })
+    }
+
+    fn reclaim_retired_holders(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), TrapError> {
+        let Some(active) = carrick_el1_abi::ReservationMm::new(excluded.key()) else {
+            return Ok(());
+        };
+        let Some((region, zone)) = self
+            .region_zone
+            .or_else(|| retained_abi_region(self.custody).zip(carrick_el1_abi::zone_tables()))
+        else {
+            return Ok(());
+        };
+        let mut stock = self.custody.fork_stock.lock();
+        let mut ledger = crate::fork_stock::fork_table_accounting(self.custody);
+        reclaim_fork_stock(
+            self.custody,
+            &mut stock,
+            &mut ledger,
+            region,
+            zone,
+            active.into(),
+        )
+        .map(|_| ())
+        .map_err(|error| TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}")))
+    }
+
+    fn child_root_and_loan(
+        &mut self,
+        mm: carrick_el1_abi::ReservationMm,
+    ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+        live_child_root_and_loan(self.custody, mm)
+    }
 }
 
 /// Settle one excluded MM's outstanding COW completions, retired holders, and
@@ -67,19 +115,14 @@ pub(crate) fn settle_native_exclusion_in(
             wake.complete_mm_wake(zone, effects);
         }
     };
+    let mut settlement = HvfExclusionSettlement::new(custody, pool, zone_state);
     carrick_aarch64::fork_crossing::settle_arm_exclusion(
         excluded,
         zone_state,
         custody.ledger(),
         &custody.return_settlement,
         &deliver,
-        |excluded| {
-            pool.map_or(Ok(()), |pool| {
-                crate::trap::settle_cow_completions(custody, pool, excluded)
-            })
-        },
-        |excluded| reclaim_retired_holders(custody, excluded),
-        |mm| live_child_root_and_loan(custody, mm),
+        &mut settlement,
     )
 }
 
@@ -108,6 +151,7 @@ pub(super) fn service_return_settlement(
         }
     };
     let pool = carrick_el1_abi::cow_grant_pool_host();
+    let mut settlement = HvfExclusionSettlement::new(custody, pool, None);
     carrick_aarch64::fork_crossing::serve_return_settlement(
         region,
         custody.ledger(),
@@ -119,12 +163,6 @@ pub(super) fn service_return_settlement(
         |_binding, mm, root| {
             live_vm && custody.fork_stock.lock().owner.child_root(mm) == Some(root)
         },
-        |excluded| {
-            pool.map_or(Ok(()), |pool| {
-                crate::trap::settle_cow_completions(custody, pool, excluded)
-            })
-        },
-        |excluded| reclaim_retired_holders(custody, excluded),
-        |mm| live_child_root_and_loan(custody, mm),
+        &mut settlement,
     )
 }

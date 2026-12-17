@@ -837,6 +837,15 @@ pub fn serve_root_fork_seed<'a, P>(
 ///     }
 /// }
 /// ```
+/// Linear (non-`Copy`, non-`Clone`):
+/// ```compile_fail,E0382
+/// use carrick_aarch64::fork_crossing::AuthenticatedRootCow;
+/// fn clone_root(token: AuthenticatedRootCow<()>) {
+///     let _a = token.into_parts();
+///     let _b = token.into_parts();
+/// }
+/// ```
+#[must_use]
 #[derive(Debug)]
 pub struct AuthenticatedRootCow<R = ()> {
     execution: GrantExecution,
@@ -886,6 +895,73 @@ pub enum CowSupplyDecision<R = ()> {
     Denied,
 }
 
+/// Sealed carrier authenticator for root guest COW supply in
+/// [`classify_native_cow_supply`].
+///
+/// External safe code cannot implement this trait as a no-op (`E0200`) or
+/// supply an arbitrary closure (`E0277`) to mint [`AuthenticatedRootCow`].
+/// Carriers that register root MMs in `ForkStock::register_root` use the
+/// built-in [`RegisteredStockRootAuthenticator`]; carriers with a separate
+/// root COW state table (HVF `guest_cow_state`) provide an `unsafe impl`
+/// attesting positive root authentication.
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::fork_crossing::NativeRootCowAuthenticator;
+/// use carrick_el1_abi::El1MmHandle;
+/// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock, GrantExecution};
+/// struct Forged;
+/// impl NativeRootCowAuthenticator for Forged {
+///     type Proof = ();
+///     fn authenticate_root<T: ChildAddressTags, C>(
+///         &mut self,
+///         _: &ForkStock<T, C>,
+///         _: GrantExecution,
+///         _: El1MmHandle,
+///     ) -> Option<()> {
+///         Some(())
+///     }
+/// }
+/// ```
+///
+/// # Safety
+/// `authenticate_root` must return `Some(_)` ONLY when `(execution, handle)`
+/// names a live, non-quarantined root address space owned by this carrier that
+/// is authorized for native guest COW supply (never an unregistered, stale,
+/// child, or quarantined MM).
+pub unsafe trait NativeRootCowAuthenticator {
+    type Proof;
+
+    fn authenticate_root<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+        &mut self,
+        stock: &carrick_hal::fork_stock::ForkStock<T, C>,
+        execution: GrantExecution,
+        handle: carrick_el1_abi::El1MmHandle,
+    ) -> Option<Self::Proof>;
+}
+
+/// Concrete [`NativeRootCowAuthenticator`] that positively authenticates root
+/// COW requests against [`carrick_hal::fork_stock::ForkStock::is_live_registered_root`].
+#[derive(Debug, Default)]
+pub struct RegisteredStockRootAuthenticator;
+
+// SAFETY: positively authenticates exact carrier, MM, root GPA, and
+// generation against `ForkStock::is_live_registered_root` (which rejects
+// unregistered, stale, child, and quarantined MMs).
+unsafe impl NativeRootCowAuthenticator for RegisteredStockRootAuthenticator {
+    type Proof = ();
+
+    fn authenticate_root<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+        &mut self,
+        stock: &carrick_hal::fork_stock::ForkStock<T, C>,
+        execution: GrantExecution,
+        handle: carrick_el1_abi::El1MmHandle,
+    ) -> Option<()> {
+        stock
+            .is_live_registered_root(handle, execution.context.root)
+            .then_some(())
+    }
+}
+
 /// Authenticate and classify one op-6 (`GRANT_OP_COW_SUPPLY`) crossing on
 /// AArch64 (shared by HVF and soft A64).
 ///
@@ -896,17 +972,49 @@ pub enum CowSupplyDecision<R = ()> {
 /// 3. Stale child incarnations, mismatched child roots, or quarantined children
 ///    (`stock.has_child_or_quarantine`) are strictly [`CowSupplyDecision::Denied`]
 ///    and never fall through to root authority (#4145 P0-2).
-/// 4. Root requests require positive authentication from `authenticate_root`.
+/// 4. Root requests require positive authentication from a sealed
+///    [`NativeRootCowAuthenticator`] (never an arbitrary safe closure).
+///
+/// External safe code cannot forge [`AuthenticatedRootCow`] by passing a
+/// closure (`E0277`):
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::fork_crossing::{classify_native_cow_supply, CowSupplyDecision};
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_guest_arch::CpuId;
+/// use carrick_hal::fork_stock::{ChildAddressTags, ForkStock};
+/// fn forge<T: ChildAddressTags, C>(
+///     stock: &ForkStock<T, C>,
+///     region: RetainedAbiRegion<'_>,
+/// ) {
+///     let mut cb = |_, _| Some(());
+///     if let CowSupplyDecision::Root(token) = classify_native_cow_supply(
+///         stock,
+///         region,
+///         CpuId::new(0),
+///         0,
+///         0,
+///         0,
+///         &mut cb,
+///     ) {
+///         let _ = token.into_parts();
+///     }
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
-pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, C, R>(
+pub fn classify_native_cow_supply<
+    T: carrick_hal::fork_stock::ChildAddressTags,
+    C,
+    A: NativeRootCowAuthenticator + ?Sized,
+>(
     stock: &carrick_hal::fork_stock::ForkStock<T, C>,
     region: RetainedAbiRegion<'_>,
     cpu: carrick_guest_arch::CpuId,
     ttbr0: u64,
     address: u64,
     claimed_cpu: u64,
-    authenticate_root: impl FnOnce(GrantExecution, carrick_el1_abi::El1MmHandle) -> Option<R>,
-) -> CowSupplyDecision<R> {
+    authenticator: &mut A,
+) -> CowSupplyDecision<A::Proof> {
     if claimed_cpu != u64::from(cpu.raw()) {
         return CowSupplyDecision::Denied;
     }
@@ -946,7 +1054,7 @@ pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, 
     // Root MMs carry their live `ReservationRoot` (`epoch + 1`) incarnation in
     // `window.operation.incarnation` (distinct from `asid_generation` after
     // root exec or across runs). Authenticate it positively against the live
-    // zone space notification source BEFORE calling `authenticate_root`.
+    // zone space notification source BEFORE calling `authenticator`.
     let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
         return CowSupplyDecision::Denied;
     };
@@ -969,7 +1077,7 @@ pub fn classify_native_cow_supply<T: carrick_hal::fork_stock::ChildAddressTags, 
             window.operation.incarnation,
         )
     };
-    match authenticate_root(execution, handle) {
+    match authenticator.authenticate_root(stock, execution, handle) {
         Some(auth) => CowSupplyDecision::Root(AuthenticatedRootCow {
             execution,
             handle,
@@ -1068,7 +1176,58 @@ impl<V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized>
     }
 }
 
-struct ArmExclusion<'a, V: ?Sized, C, R, L> {
+/// Sealed carrier settlement venue required by
+/// [`with_arm_mm_excluded_contending`], [`settle_arm_exclusion`],
+/// [`serve_return_settlement`], and [`serve_child_retire`].
+///
+/// External safe code cannot supply no-op settlement callbacks to obtain an
+/// `&ExcludedEditor`: implementing this trait requires an `unsafe impl`
+/// (`E0200`) attesting that all three settlement steps delegate to the
+/// carrier's real COW grant pool, quarantine reclaim, and `ForkStock` loan
+/// table (#4170 Round 6 P0-1).
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::fork_crossing::ArmExclusionSettlementVenue;
+/// use carrick_el1_abi::ReservationMm;
+/// use carrick_guest_arch::RootGpa;
+/// use carrick_hal::TrapError;
+/// use carrick_sched_core::ExcludedEditor;
+/// struct Noop;
+/// impl ArmExclusionSettlementVenue for Noop {
+///     fn settle_cow_completions(&mut self, _: &ExcludedEditor<'_>) -> Result<(), TrapError> { Ok(()) }
+///     fn reclaim_retired_holders(&mut self, _: &ExcludedEditor<'_>) -> Result<(), TrapError> { Ok(()) }
+///     fn child_root_and_loan(&mut self, _: ReservationMm) -> Option<(RootGpa, bool)> { None }
+/// }
+/// ```
+///
+/// # Safety
+/// Implementations must uphold the settled-exclusion invariant before
+/// [`with_arm_mm_excluded_contending`] exposes `&ExcludedEditor`:
+/// 1. `settle_cow_completions` settles every completed COW grant of the
+///    excluded MM in the carrier's real `CowGrantPool` / `ForkStock`.
+/// 2. `reclaim_retired_holders` drains every reclaimable quarantined holder
+///    and permitted exec predecessor under the active excluded MM.
+/// 3. `child_root_and_loan` returns the exact live (non-quarantined) child
+///    root GPA and real `ForkStock::loan_names(mm)` pending-loan flag (`None`
+///    only when `mm` is not a live child).
+pub unsafe trait ArmExclusionSettlementVenue {
+    fn settle_cow_completions(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>;
+
+    fn reclaim_retired_holders(
+        &mut self,
+        excluded: &carrick_sched_core::ExcludedEditor<'_>,
+    ) -> Result<(), carrick_hal::TrapError>;
+
+    fn child_root_and_loan(
+        &mut self,
+        mm: carrick_el1_abi::ReservationMm,
+    ) -> Option<(carrick_guest_arch::RootGpa, bool)>;
+}
+
+struct ArmExclusion<'a, V: ?Sized, S: ?Sized> {
     zone_state: Option<(RetainedAbiRegion<'a>, &'a carrick_el1_abi::ZoneTables)>,
     venue: &'a V,
     lock: &'a carrick_hal::return_settlement::SettlementLock,
@@ -1079,17 +1238,12 @@ struct ArmExclusion<'a, V: ?Sized, C, R, L> {
             carrick_el1_abi::Aarch64ParkedContext,
         >,
     ),
-    settle_cow: Option<C>,
-    reclaim_retired: Option<R>,
-    child_root_and_loan: Option<L>,
+    settlement: &'a mut S,
 }
-impl<V, C, R, L> carrick_hal::return_settlement::ExclusionSettlement
-    for ArmExclusion<'_, V, C, R, L>
+impl<V, S> carrick_hal::return_settlement::ExclusionSettlement for ArmExclusion<'_, V, S>
 where
     V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
-    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    S: ArmExclusionSettlementVenue + ?Sized,
 {
     type Error = carrick_hal::TrapError;
     type Returns = Option<carrick_hal::return_settlement::PauseSettlement>;
@@ -1098,20 +1252,14 @@ where
         &mut self,
         excluded: &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError> {
-        if let Some(settle_cow) = self.settle_cow.take() {
-            settle_cow(excluded)?;
-        }
-        Ok(())
+        self.settlement.settle_cow_completions(excluded)
     }
 
     fn reclaim_retired_holders(
         &mut self,
         excluded: &carrick_sched_core::ExcludedEditor<'_>,
     ) -> Result<(), carrick_hal::TrapError> {
-        if let Some(reclaim_retired) = self.reclaim_retired.take() {
-            reclaim_retired(excluded)?;
-        }
-        Ok(())
+        self.settlement.reclaim_retired_holders(excluded)
     }
 
     fn settle_owed_returns(
@@ -1138,11 +1286,7 @@ where
         let Some(index) = zone.spaces.find(mm.raw()) else {
             return Ok(None);
         };
-        let Some((root, loan_pending)) = self
-            .child_root_and_loan
-            .take()
-            .and_then(|lookup| lookup(mm))
-        else {
+        let Some((root, loan_pending)) = self.settlement.child_root_and_loan(mm) else {
             return Ok(None);
         };
         let guard = self.lock.lock(excluded);
@@ -1225,14 +1369,14 @@ enum ArmExclusionError<E> {
 /// over the module-private concrete [`ArmExclusion`] venue before returning
 /// [`SettledArmExclusion`]. Any settlement error drops `exclusion`, lowering
 /// the gate before returning.
-fn try_settled_arm_exclusion<'a, V, C, R, L>(
+fn try_settled_arm_exclusion<'a, V, S>(
     access: carrick_sched_core::spaces::notification::SpaceAccess<
         'a,
         carrick_el1_abi::Aarch64ParkedContext,
     >,
     index: carrick_sched_core::spaces::SpaceIndex,
     key: u64,
-    venue: &mut ArmExclusion<'_, V, C, R, L>,
+    venue: &mut ArmExclusion<'_, V, S>,
 ) -> Result<
     (
         SettledArmExclusion<'a>,
@@ -1242,9 +1386,7 @@ fn try_settled_arm_exclusion<'a, V, C, R, L>(
 >
 where
     V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
-    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    S: ArmExclusionSettlementVenue + ?Sized,
 {
     let exclusion = access
         .try_exclude_editor(index, key)
@@ -1254,17 +1396,26 @@ where
     Ok((SettledArmExclusion { exclusion }, settled))
 }
 
-/// Settle one excluded AArch64 MM's COW completions (`settle_cow`), retired
-/// holders (`reclaim_retired`), and — when `zone_state` provides a live
-/// retained ABI region + zone and `child_root_and_loan` identifies a live
-/// native child — its ring-owned owed returns through
-/// [`carrick_hal::return_settlement::settle_cow_then_returns`] (#1482 P0-3).
-/// Every editor exclusion in this module routes through the module-private
-/// `try_settled_arm_exclusion` over the concrete `ArmExclusion` venue; passing
-/// `zone_state = None` still settles COW completions and retired holders (for
-/// VM-free root settlement).
+/// Settle one excluded AArch64 MM's COW completions, retired holders, and —
+/// when `zone_state` provides a live retained ABI region + zone and
+/// `settlement` identifies a live native child — its ring-owned owed returns
+/// through [`carrick_hal::return_settlement::settle_cow_then_returns`]
+/// (#1482 P0-3). Passing `zone_state = None` still settles COW completions and
+/// retired holders (for VM-free root settlement).
+///
+/// Requires a sealed [`ArmExclusionSettlementVenue`] (external safe no-op
+/// closures are rejected with `E0061`):
+/// ```compile_fail,E0061
+/// use carrick_aarch64::fork_crossing::settle_arm_exclusion;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::return_settlement::SettlementLock;
+/// use carrick_sched_core::ExcludedEditor;
+/// fn forge(excluded: &ExcludedEditor<'_>, venue: &impl ForkFrameVenue, lock: &SettlementLock) {
+///     let _ = settle_arm_exclusion(excluded, None, venue, lock, &|_, _| {}, |_| Ok(()), |_| Ok(()), |_| None);
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
-pub fn settle_arm_exclusion<V, C, R, L>(
+pub fn settle_arm_exclusion<V, S>(
     excluded: &carrick_sched_core::ExcludedEditor<'_>,
     zone_state: Option<(RetainedAbiRegion<'_>, &carrick_el1_abi::ZoneTables)>,
     venue: &V,
@@ -1276,15 +1427,11 @@ pub fn settle_arm_exclusion<V, C, R, L>(
             carrick_el1_abi::Aarch64ParkedContext,
         >,
     ),
-    settle_cow: C,
-    reclaim_retired: R,
-    child_root_and_loan: L,
+    settlement: &mut S,
 ) -> Result<Option<carrick_hal::return_settlement::PauseSettlement>, carrick_hal::TrapError>
 where
     V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
-    C: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    R: FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    L: FnOnce(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    S: ArmExclusionSettlementVenue + ?Sized,
 {
     carrick_hal::return_settlement::settle_cow_then_returns(
         &mut ArmExclusion {
@@ -1292,9 +1439,7 @@ where
             venue,
             lock,
             deliver,
-            settle_cow: Some(settle_cow),
-            reclaim_retired: Some(reclaim_retired),
-            child_root_and_loan: Some(child_root_and_loan),
+            settlement,
         },
         excluded,
     )
@@ -1304,15 +1449,71 @@ where
 /// the shared `ContentionSource` ("not now" returns `ArmExcludedOutcome::Wait`,
 /// never an errno or fatal), settle COW completions, retired holders, and owed
 /// returns atomically via the module-private `try_settled_arm_exclusion` over
-/// the concrete `ArmExclusion` venue, run `f` under `&ExcludedEditor`, and
-/// release the exclusion (delivering any woken space waiters).
+/// a sealed [`ArmExclusionSettlementVenue`], run `f` under `&ExcludedEditor`,
+/// and release the exclusion (delivering any woken space waiters).
 ///
 /// The single ARM editor-exclusion owner shared by HVF and soft A64 (#4145 P0-3, P0-8).
 ///
-/// External crates cannot mint a settled exclusion with a no-op
-/// `ExclusionSettlement` venue: `SettledArmExclusion`, `ArmExclusion`, and
-/// `try_settled_arm_exclusion` are module-private (`E0603`), and `carrick-hal`
-/// exposes no open-trait `try_settled_exclusion` constructor (`E0432`):
+/// External crates cannot mint a settled exclusion with no-op closures
+/// (`E0061`) or a safe unsealed struct (`E0277`), and cannot name the
+/// module-private `SettledArmExclusion` / `try_settled_arm_exclusion` (`E0603`)
+/// or removed HAL constructor (`E0432`):
+///
+/// ```compile_fail,E0061
+/// use carrick_aarch64::fork_crossing::with_arm_mm_excluded_contending;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_el1_abi::{El1MmHandle, ZoneTables};
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::return_settlement::SettlementLock;
+/// fn forge_closures(
+///     region: RetainedAbiRegion<'_>,
+///     zone: &ZoneTables,
+///     venue: &impl ForkFrameVenue,
+///     lock: &SettlementLock,
+///     handle: El1MmHandle,
+/// ) {
+///     let _ = with_arm_mm_excluded_contending(
+///         region,
+///         zone,
+///         venue,
+///         lock,
+///         handle,
+///         &|_, _| {},
+///         |_| Ok(()),
+///         |_| Ok(()),
+///         |_| None,
+///         |excluded| Ok(excluded.key()),
+///     );
+/// }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::fork_crossing::with_arm_mm_excluded_contending;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_el1_abi::{El1MmHandle, ZoneTables};
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::return_settlement::SettlementLock;
+/// struct Noop;
+/// fn forge_unsealed(
+///     region: RetainedAbiRegion<'_>,
+///     zone: &ZoneTables,
+///     venue: &impl ForkFrameVenue,
+///     lock: &SettlementLock,
+///     handle: El1MmHandle,
+/// ) {
+///     let mut noop = Noop;
+///     let _ = with_arm_mm_excluded_contending(
+///         region,
+///         zone,
+///         venue,
+///         lock,
+///         handle,
+///         &|_, _| {},
+///         &mut noop,
+///         |excluded| Ok(excluded.key()),
+///     );
+/// }
+/// ```
 ///
 /// ```compile_fail,E0603
 /// use carrick_aarch64::fork_crossing::{SettledArmExclusion, try_settled_arm_exclusion};
@@ -1361,7 +1562,7 @@ where
 /// }
 /// ```
 #[allow(clippy::too_many_arguments)]
-pub fn with_arm_mm_excluded_contending<R>(
+pub fn with_arm_mm_excluded_contending<R, S: ArmExclusionSettlementVenue + ?Sized>(
     region: RetainedAbiRegion<'_>,
     zone: &carrick_el1_abi::ZoneTables,
     venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
@@ -1374,15 +1575,7 @@ pub fn with_arm_mm_excluded_contending<R>(
             carrick_el1_abi::Aarch64ParkedContext,
         >,
     ),
-    settle_cow: impl FnOnce(
-        &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), carrick_hal::TrapError>,
-    reclaim_retired: impl FnOnce(
-        &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), carrick_hal::TrapError>,
-    child_root_and_loan: impl FnOnce(
-        carrick_el1_abi::ReservationMm,
-    ) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    settlement: &mut S,
     f: impl FnOnce(&carrick_sched_core::ExcludedEditor<'_>) -> Result<R, carrick_hal::TrapError>,
 ) -> Result<ArmExcludedOutcome<R>, carrick_hal::TrapError> {
     use carrick_core_abi::wait::{PortalWaitAuthority, ReleaseTicketPortalExt};
@@ -1411,17 +1604,15 @@ pub fn with_arm_mm_excluded_contending<R>(
         waker: carrick_sched_core::Waker::Host,
         deliver: SpaceWakeDelivery::Captured(&forward),
     });
-    let mut settlement = ArmExclusion {
+    let mut exclusion_venue = ArmExclusion {
         zone_state: Some((region, zone)),
         venue,
         lock,
         deliver,
-        settle_cow: Some(settle_cow),
-        reclaim_retired: Some(reclaim_retired),
-        child_root_and_loan: Some(child_root_and_loan),
+        settlement,
     };
     let exclusion = match source.contend(|| {
-        match try_settled_arm_exclusion(access, index, handle.mm().raw(), &mut settlement) {
+        match try_settled_arm_exclusion(access, index, handle.mm().raw(), &mut exclusion_venue) {
             Ok((exclusion, _)) => Ok(exclusion),
             Err(ArmExclusionError::Refused(ExclusionRefusal::Busy)) => Err(Attempt::Contended(
                 ReleaseCause::Space(SpaceWaitCause::Editor),
@@ -1491,11 +1682,27 @@ pub fn publish_arm_space_release(
 
 /// Serve op 15 (`GRANT_OP_RETURN_SETTLE`) on AArch64 (shared by HVF and soft
 /// A64, #4145 P0-5 / P0-8): authenticates the stopped child MM and root, runs
-/// bounded-pause exclusion settlement (`settle_arm_exclusion`), drains the
-/// shared owed-return table if full, and ALWAYS runs the exit epilogue
-/// (`release_return_settlement` + `SpaceWaitCause::Reservations` release).
+/// bounded-pause exclusion settlement over a sealed
+/// [`ArmExclusionSettlementVenue`], drains the shared owed-return table if
+/// full, and ALWAYS runs the exit epilogue (`release_return_settlement` +
+/// `SpaceWaitCause::Reservations` release).
+///
+/// External safe code cannot supply no-op settlement closures (`E0061`):
+/// ```compile_fail,E0061
+/// use carrick_aarch64::fork_crossing::serve_return_settlement;
+/// use carrick_aarch64::stopped_abi::RetainedAbiRegion;
+/// use carrick_guest_arch::CpuId;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::return_settlement::SettlementLock;
+/// fn forge(region: RetainedAbiRegion<'_>, venue: &impl ForkFrameVenue, lock: &SettlementLock) {
+///     let _ = serve_return_settlement(
+///         region, venue, lock, CpuId::new(0), [0; 3], 0, &|_, _| {}, |_, _, _| false,
+///         |_| Ok(()), |_| Ok(()), |_| None,
+///     );
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
-pub fn serve_return_settlement<V, C, R, L>(
+pub fn serve_return_settlement<V, S>(
     region: RetainedAbiRegion<'_>,
     venue: &V,
     lock: &carrick_hal::return_settlement::SettlementLock,
@@ -1514,15 +1721,11 @@ pub fn serve_return_settlement<V, C, R, L>(
         carrick_el1_abi::ReservationMm,
         carrick_guest_arch::RootGpa,
     ) -> bool,
-    settle_cow: C,
-    reclaim_retired: R,
-    child_root_and_loan: L,
+    settlement: &mut S,
 ) -> Result<[u64; 4], carrick_hal::TrapError>
 where
     V: carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized,
-    C: Fn(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    R: Fn(&carrick_sched_core::ExcludedEditor<'_>) -> Result<(), carrick_hal::TrapError>,
-    L: Fn(carrick_el1_abi::ReservationMm) -> Option<(carrick_guest_arch::RootGpa, bool)>,
+    S: ArmExclusionSettlementVenue + ?Sized,
 {
     use carrick_el1_abi::{
         METADATA_GRANT_ERR_DENIED, METADATA_GRANT_SUCCESS, SettlementClaim,
@@ -1555,6 +1758,7 @@ where
     let own = binding.mm.raw() == mm.raw()
         && live_root.is_some_and(|root| is_own_child(binding, mm, root));
 
+    let settlement = core::cell::RefCell::new(settlement);
     let settle_mm = |target: carrick_el1_abi::ReservationMm| -> Result<SettlementDoorbellReply, carrick_hal::TrapError> {
         let Some(index) = zone.spaces.find(target.raw()) else {
             return Ok(SettlementDoorbellReply::Stale);
@@ -1571,16 +1775,15 @@ where
             deliver: SpaceWakeDelivery::Captured(&forward),
         });
         settle_in_bounded_pauses::<carrick_hal::TrapError>(|| {
-            let mut settlement = ArmExclusion {
+            let mut settlement_ref = settlement.borrow_mut();
+            let mut exclusion_venue = ArmExclusion {
                 zone_state: Some((region, zone)),
                 venue,
                 lock,
                 deliver,
-                settle_cow: Some(&settle_cow),
-                reclaim_retired: Some(&reclaim_retired),
-                child_root_and_loan: Some(&child_root_and_loan),
+                settlement: &mut **settlement_ref,
             };
-            match try_settled_arm_exclusion(access, index, target.raw(), &mut settlement) {
+            match try_settled_arm_exclusion(access, index, target.raw(), &mut exclusion_venue) {
                 Ok((exclusion, settled)) => {
                     drop(exclusion);
                     Ok(settled.unwrap_or(PauseSettlement::answer(
@@ -2174,8 +2377,41 @@ impl ChildRetireOutcome {
 ///    abandons any unsettled exec row and drains/defers any owed exec
 ///    predecessor keyed on the committed child's exact
 ///    `(StockId, ChildIncarnation, El1MmHandle)` (#4170 Round 3 P0-2 & P0-3).
+///
+/// Requires a sealed [`ArmExclusionSettlementVenue`]: external safe code cannot
+/// supply an unsealed settlement venue (`E0277`):
+///
+/// ```compile_fail,E0277
+/// use carrick_aarch64::fork_crossing::serve_child_retire;
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_hal::fork_stock::ForkStockServiceError;
+/// use carrick_hal::fork_stock::frame_venue::ForkFrameVenue;
+/// use carrick_hal::return_settlement::SettlementLock;
+/// struct Noop;
+/// fn forge(
+///     crossing: &mut StoppedAbiCrossing<'_>,
+///     venue: &impl ForkFrameVenue,
+///     lock: &SettlementLock,
+/// ) {
+///     let mut noop = Noop;
+///     let _ = serve_child_retire(
+///         crossing,
+///         venue,
+///         lock,
+///         [0; 3],
+///         0,
+///         &|_, _| {},
+///         |_, _| Err(ForkStockServiceError::StaleExecution),
+///         &mut noop,
+///         |_, _, _| {},
+///         |_, _, _| {},
+///         |_| {},
+///         |_| Err(ForkStockServiceError::StaleExecution),
+///     );
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
-pub fn serve_child_retire(
+pub fn serve_child_retire<S: ArmExclusionSettlementVenue + ?Sized>(
     crossing: &mut StoppedAbiCrossing<'_>,
     venue: &(impl carrick_hal::fork_stock::frame_venue::ForkFrameVenue + ?Sized),
     lock: &carrick_hal::return_settlement::SettlementLock,
@@ -2195,15 +2431,7 @@ pub fn serve_child_retire(
         carrick_hal::fork_stock::AuthenticatedChildRetire<'r>,
         carrick_hal::fork_stock::ForkStockServiceError,
     >,
-    loan_pending: impl FnOnce(carrick_el1_abi::ReservationMm) -> bool,
-    settle_cow: impl FnOnce(
-        RetainedAbiRegion<'_>,
-        &carrick_hal::fork_stock::AuthenticatedChildRetire<'_>,
-        &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), carrick_hal::TrapError>,
-    reclaim_retired: impl FnOnce(
-        &carrick_sched_core::ExcludedEditor<'_>,
-    ) -> Result<(), carrick_hal::TrapError>,
+    settlement: &mut S,
     release_pool: impl FnOnce(
         RetainedAbiRegion<'_>,
         &carrick_hal::fork_stock::CommittedChildRetire,
@@ -2278,9 +2506,9 @@ pub fn serve_child_retire(
         Err(_) => return Ok(ChildRetireOutcome::Served(denied)),
     };
     let handle = auth.owner();
-    let auth = core::cell::RefCell::new(Some(auth));
+    let mut auth = Some(auth);
     let mut commit_retire = Some(commit_retire);
-    let mut loan_pending = Some(loan_pending);
+
     let excluded_outcome = with_arm_mm_excluded_contending(
         region,
         zone,
@@ -2288,23 +2516,11 @@ pub fn serve_child_retire(
         lock,
         handle,
         deliver,
-        |excluded| {
-            let auth_borrow = auth.borrow();
-            let auth_ref = auth_borrow.as_ref().ok_or_else(|| {
-                carrick_hal::TrapError::Hypervisor("child retire auth missing".into())
-            })?;
-            settle_cow(region, auth_ref, excluded)
-        },
-        reclaim_retired,
-        |mm| {
-            let pending = loan_pending.take().is_some_and(|check| check(mm));
-            Some((execution.context.root, pending))
-        },
+        settlement,
         |excluded| {
             // Commit retirement BEFORE releasing READY COW pool grants so any
             // refusal leaves both the COW pool and predecessor custody intact.
-            let (Some(auth), Some(commit)) = (auth.borrow_mut().take(), commit_retire.take())
-            else {
+            let (Some(auth), Some(commit)) = (auth.take(), commit_retire.take()) else {
                 return Ok(None);
             };
             let Ok(committed) = commit(auth) else {
@@ -2318,8 +2534,7 @@ pub fn serve_child_retire(
         ArmExcludedOutcome::Served(Some(committed)) => (committed, false),
         ArmExcludedOutcome::Served(None) => return Ok(ChildRetireOutcome::Served(denied)),
         ArmExcludedOutcome::Wait(_) => {
-            let (Some(auth), Some(commit)) = (auth.borrow_mut().take(), commit_retire.take())
-            else {
+            let (Some(auth), Some(commit)) = (auth.take(), commit_retire.take()) else {
                 return Ok(ChildRetireOutcome::Served(denied));
             };
             let Ok(committed) = commit(auth) else {
@@ -2607,22 +2822,85 @@ impl<'a> StoppedForkCrossing<'a> {
 /// implement this trait so ops 11–13 (`GRANT_OP_EXEC_ADOPT`,
 /// `GRANT_OP_EXEC_SETTLE`, `GRANT_OP_EXEC_CANCEL`) run through one shared
 /// crossing implementation.
-pub trait ArmPreparedExecSuccessor<C> {
+///
+/// External safe code cannot implement this trait to fabricate a staged
+/// successor (`E0200`):
+///
+/// ```compile_fail,E0200
+/// use carrick_aarch64::fork_crossing::ArmPreparedExecSuccessor;
+/// use carrick_guest_arch::RootGpa;
+/// use carrick_hal::asid::AsidGeneration;
+/// struct Fake;
+/// impl ArmPreparedExecSuccessor<()> for Fake {
+///     fn root(&self) -> RootGpa { todo!() }
+///     fn entry(&self) -> u64 { 0 }
+///     fn stack_pointer(&self) -> u64 { 0 }
+///     fn consume(self) -> ((), AsidGeneration) { todo!() }
+/// }
+/// ```
+///
+/// # Safety
+/// Implementations must represent a real carrier-prepared stage-1 exec
+/// successor whose `root()`, `entry()`, `stack_pointer()`, and `consume()`
+/// physical/ASID custody match the sealed manifest.
+pub unsafe trait ArmPreparedExecSuccessor<C> {
     fn root(&self) -> carrick_guest_arch::RootGpa;
     fn entry(&self) -> u64;
     fn stack_pointer(&self) -> u64;
     fn consume(self) -> (C, carrick_hal::asid::AsidGeneration);
 }
 
+/// Linear proof minted ONLY by [`arm_validate_exec_preparation`] after
+/// validating a sealed [`carrick_hal::exec_owner::ExecPreparations`] entry
+/// against its ring-retained [`carrick_core_abi::service::ExecSuccessorManifest`]
+/// and stopped execution. Required by [`serve_exec_adopt`] before minting the
+/// successor's [`carrick_el1_abi::El1MmHandle`].
+///
+/// Safe external code cannot construct one (`E0451`) or use it twice (`E0382`):
+///
+/// ```compile_fail,E0451
+/// use carrick_aarch64::fork_crossing::ValidatedArmExecSuccessor;
+/// fn forge() -> ValidatedArmExecSuccessor {
+///     ValidatedArmExecSuccessor {
+///         carrier: todo!(),
+///         receipt: todo!(),
+///         execution: todo!(),
+///         view: todo!(),
+///     }
+/// }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use carrick_aarch64::fork_crossing::ValidatedArmExecSuccessor;
+/// fn dup(v: ValidatedArmExecSuccessor) {
+///     let _a = v;
+///     let _b = v;
+/// }
+/// ```
+#[must_use]
+#[derive(Debug)]
+pub struct ValidatedArmExecSuccessor {
+    carrier: core::num::NonZeroU64,
+    receipt: carrick_core_abi::service::ExecAdoptionReceipt,
+    execution: GrantExecution,
+    view: carrick_core_abi::service::ExecSuccessorManifestView,
+}
+
+impl ValidatedArmExecSuccessor {
+    pub const fn view(&self) -> carrick_core_abi::service::ExecSuccessorManifestView {
+        self.view
+    }
+}
+
 /// Validate a sealed native-exec preparation against its ring manifest and
-/// stopped execution without consuming it.
+/// stopped execution without consuming it, minting [`ValidatedArmExecSuccessor`].
 pub fn arm_validate_exec_preparation<P, C>(
     owner: &carrick_hal::exec_owner::ExecPreparations<P>,
     carrier: core::num::NonZeroU64,
     receipt: carrick_core_abi::service::ExecAdoptionReceipt,
     manifest: &carrick_core_abi::service::ExecSuccessorManifest,
     execution: GrantExecution,
-) -> Option<carrick_core_abi::service::ExecSuccessorManifestView>
+) -> Option<ValidatedArmExecSuccessor>
 where
     P: ArmPreparedExecSuccessor<C>,
 {
@@ -2635,7 +2913,12 @@ where
     {
         return None;
     }
-    Some(view)
+    Some(ValidatedArmExecSuccessor {
+        carrier,
+        receipt,
+        execution,
+        view,
+    })
 }
 
 /// Consume a sealed native-exec preparation authenticated against `manifest`
@@ -2747,13 +3030,48 @@ pub fn serve_exec_cancel<P>(
 ///
 /// Validates the stopped execution, retains the ring's
 /// [`carrick_core_abi::service::ExecSuccessorManifest`] via a sealed
-/// [`RetainedRingRead`] lease, validates the sealed preparation, the closed
-/// successor space (`can_bind_initial_root`), and stock preconditions
+/// [`RetainedRingRead`] lease, requires a [`ValidatedArmExecSuccessor`] minted
+/// by [`arm_validate_exec_preparation`] (binding exact `carrier`, `receipt`,
+/// and `execution` before minting the successor `El1MmHandle`), validates the
+/// closed successor space (`can_bind_initial_root`) and stock preconditions
 /// (`validate_stock`) BEFORE mutating `zone.spaces` or consuming the
 /// preparation. Acquires an exclusive [`carrick_sched_core::InitialRootBinding`]
 /// from `try_bind_initial_root` so a losing binder can NEVER unbind a winner's
 /// roots; any late refusal after winning binds unwinds through that linear
 /// binding, `abort_adopted`, and linear physical/ASID release.
+///
+/// External safe code cannot supply an arbitrary `ExecSuccessorManifestView`
+/// closure to mint `El1MmHandle` (`E0308`):
+///
+/// ```compile_fail,E0308
+/// use core::num::NonZeroU64;
+/// use carrick_aarch64::fork_crossing::{ArmPreparedExecSuccessor, serve_exec_adopt};
+/// use carrick_aarch64::stopped_abi::StoppedAbiCrossing;
+/// use carrick_core_abi::service::ExecSuccessorManifestView;
+/// use carrick_guest_arch::KernelVa;
+/// fn forge<P: ArmPreparedExecSuccessor<C>, C>(
+///     crossing: &mut StoppedAbiCrossing<'_>,
+///     forged: ExecSuccessorManifestView,
+/// ) {
+///     let _ = serve_exec_adopt::<P, C, ()>(
+///         crossing,
+///         KernelVa::new(0),
+///         0,
+///         0,
+///         NonZeroU64::MIN,
+///         |_| None,
+///         |_, _, _| Some(forged),
+///         |_, _, _| Ok(()),
+///         |_, _, _| None,
+///         |_| {},
+///         |_, _, _, _, _, _| unreachable!(),
+///         |_, _| Ok(()),
+///         |_, _| Ok(()),
+///         drop,
+///         |_, _| {},
+///     );
+/// }
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn serve_exec_adopt<'a, P, C, Pin>(
     crossing: &mut StoppedAbiCrossing<'a>,
@@ -2770,8 +3088,7 @@ pub fn serve_exec_adopt<'a, P, C, Pin>(
         carrick_core_abi::service::ExecAdoptionReceipt,
         &carrick_core_abi::service::ExecSuccessorManifest,
         GrantExecution,
-    )
-        -> Option<carrick_core_abi::service::ExecSuccessorManifestView>,
+    ) -> Option<ValidatedArmExecSuccessor>,
     validate_stock: impl FnOnce(
         GrantExecution,
         carrick_el1_abi::El1MmHandle,
@@ -2838,10 +3155,18 @@ where
         return Ok(refused);
     };
     let manifest = manifest_lease.as_ref();
-    let Some(successor) = validate_preparation(receipt, manifest, execution) else {
+    let Some(validated) = validate_preparation(receipt, manifest, execution) else {
         request.refuse();
         return Ok(refused);
     };
+    if validated.carrier != carrier
+        || validated.receipt != receipt
+        || validated.execution != execution
+    {
+        request.refuse();
+        return Ok(refused);
+    }
+    let successor = validated.view;
     let Some((_, zone)) = crate::stopped_abi::stopped_records(region, cpu) else {
         request.refuse();
         return Ok(refused);

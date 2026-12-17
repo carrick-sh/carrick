@@ -393,8 +393,11 @@ impl PreparedNativeExecSuccessor {
     }
 }
 
+// SAFETY: `PreparedNativeExecSuccessor` holds HVF's real staged stage-1
+// successor tables, ASID reservation, and physical backing custody matching
+// the sealed exec manifest.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-impl
+unsafe impl
     carrick_aarch64::fork_crossing::ArmPreparedExecSuccessor<crate::fork_stock::NativeChildPhysical>
     for PreparedNativeExecSuccessor
 {
