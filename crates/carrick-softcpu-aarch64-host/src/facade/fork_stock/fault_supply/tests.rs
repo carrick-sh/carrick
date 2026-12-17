@@ -139,7 +139,13 @@ impl FaultCarrier {
             RootGpa::page_aligned(FrameGpa::new(TTBR0 & super::AARCH64_ROOT_ADDRESS_MASK))
                 .expect("aligned root GPA");
         stock
-            .register_root(root_owner, root_gpa)
+            .register_root(
+                root_owner,
+                root_gpa,
+                carrick_guest_arch::ContextGeneration::new(
+                    NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+                ),
+            )
             .expect("register root MM for positive COW authentication");
         // Admit space notifications for the root MM with the exact live root
         // generation (matching ReservationRoot::admit_notifications at boot).
@@ -1049,6 +1055,74 @@ fn soft_root_unselected_el0_cow_write_fault_refills_only_armed_leaves_and_never_
     // Restore stopped lane state with the authenticated non-MIN root generation.
     unsafe { test_lane::stopped_lane(c.region, CPU, PARENT_MM, TTBR0) };
 
+    // Negative 2c (#4172 Round-1 P0-1): stopped task's `mm.key` set to CHILD_MM
+    // while requesting PARENT_MM MUST return `Served(false)` with pool and
+    // `root_cow` custody unchanged.
+    cpu0_task.mm.key.store(CHILD_MM, Ordering::Release);
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap(),
+        ArmExcludedOutcome::Served(false),
+        "mismatched stopped task mm.key must be refused on unselected root COW fault"
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+    cpu0_task.mm.key.store(PARENT_MM, Ordering::Release);
+
+    // Negative 2d (#4172 Round-1 P0-1): stopped task's `root_generation` changed
+    // to a different nonzero value MUST return `Served(false)` with pool and
+    // `root_cow` custody unchanged.
+    cpu0_task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+        NonZeroU64::new(test_lane::ROOT_GENERATION + 1).unwrap(),
+    ));
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap(),
+        ArmExcludedOutcome::Served(false),
+        "mismatched nonzero root_generation must be refused on unselected root COW fault"
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+    cpu0_task.publish_root_generation(saved_root_gen);
+
+    // Negative 2e (#4172 Round-1 P0-1): zone slot installed space switched away
+    // from PARENT_MM MUST return `Served(false)` with pool and `root_cow` unchanged.
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), CHILD_MM)
+        .unwrap();
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            cow_va + 0x88,
+            TTBR0,
+            true
+        )
+        .unwrap(),
+        ArmExcludedOutcome::Served(false),
+        "mismatched installed slot space must be refused on unselected root COW fault"
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+    c.zone()
+        .install_space(SlotId::new(CPU as u8), PARENT_MM)
+        .unwrap();
+
     // Positive: unselected host-owned root write-permission fault on COW-armed leaf refills pool
     // and binds root_cow ownership to CPU 0's live root_generation (never NonZeroU64::MIN).
     assert_eq!(
@@ -1348,7 +1422,8 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
     assert_eq!(c.cow_pool().ready(UNREGISTERED_MM).count(), 0);
     assert!(c.stock.lock().root_cow.is_none());
 
-    // Restore CPU 0 to live registered PARENT_MM for positive control.
+    // Restore CPU 0 to live registered PARENT_MM for selected-arm execution
+    // identity negative witnesses (#4172 Round-1 P0-1) and positive control.
     c.zone()
         .install_space(SlotId::new(CPU as u8), PARENT_MM)
         .unwrap();
@@ -1357,9 +1432,80 @@ fn soft_cow_stale_child_and_stale_root_denied_with_guest_grant_enabled() {
         NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
     ));
 
-    // 4. Positive root control: exact live root incarnation succeeds and refills REFILL_GRANTS.
+    // 3d (#4172 Round-1 P0-1, selected arm): publish a live valid COW selection
+    // for PARENT_MM, then flip stopped task `mm.key` to CHILD_MM and then
+    // `root_generation` to a different nonzero value. Both MUST return
+    // `Served(false)` (and op 6 `DENIED`) with COW pool, `root_cow`, AND the
+    // pending portal selection byte-identical.
     let live_root_window = base_window(PARENT_MM, test_lane::ROOT_GENERATION, 65);
     assert!(slot.publish_cow_fault_selection(65, live_root_window));
+
+    cpu0_task.mm.key.store(CHILD_MM, Ordering::Release);
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va,
+            TTBR0,
+            true,
+        )
+        .unwrap(),
+        ArmExcludedOutcome::Served(false),
+        "selected root COW must refuse mismatched stopped task mm.key"
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_some(),
+        "refused mismatched mm.key must leave portal COW selection intact"
+    );
+    cpu0_task.mm.key.store(PARENT_MM, Ordering::Release);
+
+    cpu0_task.publish_root_generation(carrick_guest_arch::ContextGeneration::new(
+        NonZeroU64::new(test_lane::ROOT_GENERATION + 1).unwrap(),
+    ));
+    let stale_gen_op6 = service_soft_fork_lifecycle_grant(
+        &mut c.stage2,
+        &c.aperture,
+        &c.stock,
+        CpuId::new(CPU),
+        GRANT_OP_COW_SUPPLY,
+        [fault_va, u64::from(CPU), 0, 0],
+        TTBR0,
+        noop_wake,
+    )
+    .unwrap();
+    assert_eq!(
+        stale_gen_op6[0], METADATA_GRANT_ERR_DENIED,
+        "op 6 must refuse mismatched nonzero stopped task root_generation"
+    );
+    assert_eq!(
+        try_serve_soft_root_el0_cow_fault(
+            &mut c.stage2,
+            &c.stock,
+            PARENT_MM,
+            fault_va,
+            TTBR0,
+            true,
+        )
+        .unwrap(),
+        ArmExcludedOutcome::Served(false),
+        "selected root COW must refuse mismatched nonzero stopped task root_generation"
+    );
+    assert_eq!(c.cow_pool().ready(PARENT_MM).count(), 0);
+    assert!(c.stock.lock().root_cow.is_none());
+    assert!(
+        slot.pending_cow_fault_selection(PARENT_MM, fault_va)
+            .is_some(),
+        "refused mismatched root_generation must leave portal COW selection intact"
+    );
+    cpu0_task.publish_root_generation(ContextGeneration::new(
+        NonZeroU64::new(test_lane::ROOT_GENERATION).unwrap(),
+    ));
+
+    // 4. Positive root control: exact live root execution + incarnation succeeds and refills REFILL_GRANTS.
     let reply = service_soft_fork_lifecycle_grant(
         &mut c.stage2,
         &c.aperture,

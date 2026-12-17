@@ -95,7 +95,10 @@ impl PreparedSoftExecSuccessor {
     }
 }
 
-impl ArmPreparedExecSuccessor<SoftChildPhysical> for PreparedSoftExecSuccessor {
+// SAFETY: `PreparedSoftExecSuccessor` holds soft A64's real staged stage-1
+// successor tables, ASID reservation, and owned stage-2 physical backings
+// matching the sealed exec manifest.
+unsafe impl ArmPreparedExecSuccessor<SoftChildPhysical> for PreparedSoftExecSuccessor {
     fn root(&self) -> RootGpa {
         self.root
     }

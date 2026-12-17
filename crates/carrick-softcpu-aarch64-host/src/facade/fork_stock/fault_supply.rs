@@ -19,7 +19,7 @@ use carrick_aarch64::persistent::{
     Aarch64NativeService as _, RetainedNativeService, release_taken_fault_selection,
     resolve_unselected_fault_supply,
 };
-use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_records};
+use carrick_aarch64::stopped_abi::{RetainedAbiRegion, stopped_execution, stopped_records};
 use carrick_core::mm::reservation::AbsentFileSourceAnswer;
 use carrick_el1_abi::service::{ServiceFaultSupply, ServiceOperation};
 use carrick_el1_abi::{
@@ -350,6 +350,13 @@ fn supply_child_cow<P: Send + 'static, R: Send + 'static>(
             stopped_records(region, CpuId::new(u32::from(slot.raw()))).ok_or_else(stale)?;
         let pool = region.cow_grant_pool().ok_or_else(stale)?;
         let crossing = SoftCrossingStage2::new(stage2);
+        let mut settlement = super::crossing::SoftExclusionSettlement::new(
+            &crossing,
+            None,
+            stock,
+            region,
+            Some(zone),
+        );
         with_arm_mm_excluded_contending(
             region,
             zone,
@@ -357,25 +364,7 @@ fn supply_child_cow<P: Send + 'static, R: Send + 'static>(
             stock.return_settlement(),
             handle,
             &carrick_kernel::el1_zone::complete_host_object_wake,
-            |excluded| {
-                let mut state = stock.lock();
-                if let Some(root) = state.owner.live_child_root(handle) {
-                    state.owner.settle_native_cow_grants(
-                        &mut NoTableLedger,
-                        handle,
-                        root,
-                        pool,
-                        excluded,
-                    )?;
-                }
-                Ok(())
-            },
-            |_| Ok(()),
-            |mm| {
-                let state = stock.lock();
-                let root = state.owner.live_child_root(handle)?;
-                Some((root, state.owner.loan_names(mm)))
-            },
+            &mut settlement,
             |excluded| {
                 let mut state = stock.lock();
                 let inventory = state.inventory().ok_or_else(stale)?;
@@ -537,6 +526,13 @@ pub(crate) fn serve_soft_native_root_cow_fault<P: Send + 'static, R: Send + 'sta
         }
         let pool = region.cow_grant_pool().ok_or_else(stale)?;
         let crossing = SoftCrossingStage2::new(stage2);
+        let mut settlement = super::crossing::SoftExclusionSettlement::new(
+            &crossing,
+            None,
+            stock,
+            region,
+            Some(zone),
+        );
         with_arm_mm_excluded_contending(
             region,
             zone,
@@ -544,9 +540,7 @@ pub(crate) fn serve_soft_native_root_cow_fault<P: Send + 'static, R: Send + 'sta
             stock.return_settlement(),
             handle,
             &carrick_kernel::el1_zone::complete_host_object_wake,
-            |_| Ok(()),
-            |_| Ok(()),
-            |_| None,
+            &mut settlement,
             |excluded| {
                 refill_soft_root_cow_under_exclusion(
                     &crossing,
@@ -600,6 +594,8 @@ pub(crate) fn serve_soft_root_cow_op6(
         return Ok(ArmExcludedOutcome::Served(false));
     };
     let crossing = SoftCrossingStage2::new(stage2);
+    let mut settlement =
+        super::crossing::SoftExclusionSettlement::new(&crossing, None, stock, region, Some(zone));
     match with_arm_mm_excluded_contending(
         region,
         zone,
@@ -607,9 +603,7 @@ pub(crate) fn serve_soft_root_cow_op6(
         stock.return_settlement(),
         handle,
         &carrick_kernel::el1_zone::complete_host_object_wake,
-        |_| Ok(()),
-        |_| Ok(()),
-        |_| None,
+        &mut settlement,
         |excluded| {
             refill_soft_root_cow_under_exclusion(
                 &crossing,
@@ -660,7 +654,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     let Some(region) = (unsafe { RetainedAbiRegion::new(base, len) }) else {
         return Ok(ArmExcludedOutcome::Served(false));
     };
-    let Some((task, zone)) = stopped_records(region, CpuId::new(0)) else {
+    let Some((_, zone)) = stopped_records(region, CpuId::new(0)) else {
         return Ok(ArmExcludedOutcome::Served(false));
     };
     let Some(slots_ptr) = region.record_ptr::<MmPortalSlots>(EL1_MM_PORTAL_OFFSET as usize) else {
@@ -684,9 +678,18 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     let Some(mm_nz) = NonZeroU64::new(root_mm) else {
         return Ok(ArmExcludedOutcome::Served(false));
     };
-    // Require a live stopped task context and reject any child/quarantined MM
-    // before touching root COW authority.
-    if task.root_generation().is_none() || stock.lock().owner.has_child_or_quarantine(mm) {
+    // Positively authenticate the stopped CPU's execution (issued binding,
+    // installed zone slot, live root TTBR0, MM key, and `CurrentTask.root_generation`)
+    // against `root_mm` and `root` BEFORE touching any COW pool or portal state
+    // (#4172 Round-1 P0-1).
+    let Some(execution) = stopped_execution(region, CpuId::new(0), ttbr0) else {
+        return Ok(ArmExcludedOutcome::Served(false));
+    };
+    if execution.binding.mm.raw() != root_mm
+        || execution.context.mm.raw() != mm_nz
+        || execution.context.root != root
+        || stock.lock().owner.has_child_or_quarantine(mm)
+    {
         return Ok(ArmExcludedOutcome::Served(false));
     }
     let Some(entry) = zone.space_entry(mm_nz) else {
@@ -707,10 +710,17 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
         // notification incarnation on this stopped carrier lane.
         let handle =
             unsafe { El1MmHandle::from_admitted_owner(carrier, mm, window.operation.incarnation) };
-        if !stock.lock().owner.is_live_registered_root(handle, root) {
+        if !stock.is_live_registered_root_execution(handle, execution) {
             return Ok(ArmExcludedOutcome::Served(false));
         }
         let crossing = SoftCrossingStage2::new(stage2);
+        let mut settlement = super::crossing::SoftExclusionSettlement::new(
+            &crossing,
+            None,
+            stock,
+            region,
+            Some(zone),
+        );
         return match with_arm_mm_excluded_contending(
             region,
             zone,
@@ -718,9 +728,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
             stock.return_settlement(),
             handle,
             &carrick_kernel::el1_zone::complete_host_object_wake,
-            |_| Ok(()),
-            |_| Ok(()),
-            |_| None,
+            &mut settlement,
             |excluded| {
                 refill_soft_root_cow_under_exclusion(
                     &crossing,
@@ -763,7 +771,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     // SAFETY: `incarnation` was authenticated from `zone.space_entry(mm_nz)`'s
     // live admitted notification source on this stopped carrier lane.
     let handle = unsafe { El1MmHandle::from_admitted_owner(carrier, mm, incarnation) };
-    if !stock.lock().owner.is_live_registered_root(handle, root) {
+    if !stock.is_live_registered_root_execution(handle, execution) {
         return Ok(ArmExcludedOutcome::Served(false));
     }
     let fault_page = far & !4095;
@@ -774,6 +782,8 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
     if pool.ready(root_mm).any(|grant| grant.serves(split_tables)) {
         return Ok(ArmExcludedOutcome::Served(false));
     }
+    let mut settlement =
+        super::crossing::SoftExclusionSettlement::new(&crossing, None, stock, region, Some(zone));
     with_arm_mm_excluded_contending(
         region,
         zone,
@@ -781,9 +791,7 @@ pub(crate) fn try_serve_soft_root_el0_cow_fault(
         stock.return_settlement(),
         handle,
         &carrick_kernel::el1_zone::complete_host_object_wake,
-        |_| Ok(()),
-        |_| Ok(()),
-        |_| None,
+        &mut settlement,
         |excluded| {
             refill_soft_root_cow_under_exclusion(
                 &crossing, stock, zone, pool, handle, root, fault_page, excluded,
