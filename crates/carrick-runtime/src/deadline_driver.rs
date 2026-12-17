@@ -82,7 +82,7 @@ impl<C: GuestCounter> DeadlineTarget for NativeParks<C> {
 
 #[cfg(any(test, target_os = "macos"))]
 mod hosted {
-    use super::*;
+    use super::{CounterTick, Duration, GuestCounter, MappedZone, NativeParks, ZoneTables};
     use carrick_host::clock::{TickScale, monotonic_ticks, tick_scale};
     use std::num::NonZeroU32;
 
