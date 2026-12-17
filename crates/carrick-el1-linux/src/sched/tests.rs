@@ -1218,11 +1218,9 @@ fn an_el1_wake_onto_another_host_loaded_slot_owes_the_host_a_demand_boundary() {
         zone.slot(OTHER).set_sgi_target(OTHER_SGI);
         // SAFETY: while `fairness_owner`, the fixture stands for the host
         // scheduler's running preemption driver; it retires the grant below.
-        let grant = fairness_owner
-            .then(|| unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() });
-        if let Some(grant) = &grant {
-            zone.assert_host_fairness_owner(grant);
-        }
+        let grant = fairness_owner.then(|| unsafe {
+            carrick_sched_core::HostFairnessGrant::new_for_running_driver(&zone)
+        });
         assert_eq!(zone.slot_host_loaded_on_scheduler(OTHER), fairness_owner);
         // The waiter may only run on CPU 1: OTHER's.
         let word = AtomicU32::new(0);
@@ -1291,7 +1289,7 @@ fn an_el1_wake_onto_another_host_loaded_slot_owes_the_host_a_demand_boundary() {
         );
         assert!(!other_task.linux.has_pending_host_work());
         if let Some(grant) = grant {
-            zone.retire_host_fairness_owner(grant);
+            grant.retire();
         }
         task.linux.has_pending_host_work()
     };
@@ -2094,8 +2092,8 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
 
         // SAFETY: the fixture stands for the host scheduler's running
         // preemption driver for the rest of this test.
-        let fairness = unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() };
-        zone.assert_host_fairness_owner(&fairness);
+        let _fairness =
+            unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver(&zone) };
         let (mut owned_frame, mut owned_cpu) = live(0xA, 0x1000, FUTEX_WAKE_PRIVATE, 1);
         owned_cpu.pending.push_back(GIC_RESCHED_INTID);
         let owned_action = Sched {
