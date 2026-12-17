@@ -157,9 +157,9 @@ pub use scheduler::HostWaitToken;
 pub use scheduler::SubmissionAuthority;
 pub use scheduler::{
     DeliveryOutcome, ExecutorBinding, ExecutorDeath, ExecutorDeathObserver, ExecutorKick,
-    ExecutorKickToken, ExecutorRegistration, PreemptionDriverError, PreemptionReasons,
-    PreemptionRequest, PreemptionWork, RunQueue, RunQueueError, RunnableThread, Scheduler,
-    SchedulerError, SchedulerRetargetError, SettlementDisposition, WakeDisposition,
+    ExecutorKickToken, ExecutorRegistration, HostFairnessOwner, PreemptionDriverError,
+    PreemptionReasons, PreemptionRequest, PreemptionWork, RunQueue, RunQueueError, RunnableThread,
+    Scheduler, SchedulerError, SchedulerRetargetError, SettlementDisposition, WakeDisposition,
 };
 pub use snapshot::{
     CredentialsSnapshotRow, DegradedKernelSnapshot, DegradedMmCoordinatorRow, DegradedTaskRow,
