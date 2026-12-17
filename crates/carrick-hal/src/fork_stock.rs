@@ -3437,7 +3437,7 @@ impl<T: ChildAddressTags, C> ForkStock<T, C> {
         self.register_root_with_context_generation(
             owner,
             root,
-            carrick_guest_arch::ContextGeneration::new(owner.incarnation()),
+            carrick_guest_arch::ContextGeneration::new(owner.incarnation().checked_add(1).unwrap()),
         )
     }
 
