@@ -919,9 +919,15 @@ impl std::fmt::Display for NativeMemberForwardRefusal {
 /// Classify a non-Halt, non-RootExit EL0 exit returned on an idle persistent
 /// AArch64 zone slot (`Aarch64PersistentExecutor::wait_in_guest`).
 ///
-/// When a ring-owned member is `current` on `slot`, refuse it with the typed,
-/// counted, named [`GuestIdleExit::NativeMemberForwardUnsupported`] outcome
-/// rather than misclassifying it as a hypervisor error (#4118 P0 #1). Any
+/// When a ring-owned member is `current` on `slot`, every such stop (a
+/// syscall forward, an EL0 or stage-1 COW fault, and a non-fault stop such as
+/// the `Kicked` exit `run_idle_entry` surfaces at an EL0 boundary EL1 itself
+/// requested) is refused with the typed, counted, named
+/// [`GuestIdleExit::NativeMemberForwardUnsupported`] outcome rather than
+/// misclassified as a hypervisor error (#4118 P0 #1, P1-2). HVF's idle lane
+/// does not yet requeue a switched member through the shared
+/// `settle_switched_current` disposition that soft A64's `service_idle_stop`
+/// uses; until it does, the owner ruling allows only this typed refusal. Any
 /// host-owned or unowned unexpected EL0 exit retains the hypervisor diagnostic.
 pub(crate) fn classify_persistent_idle_el0_exit(
     zone: &carrick_el1_abi::ZoneTables,
@@ -935,22 +941,15 @@ pub(crate) fn classify_persistent_idle_el0_exit(
             carrick_aarch64::Aarch64Exit::Syscall { frame, .. } => Some(frame.x8),
             _ => None,
         };
-        if matches!(
-            other,
-            carrick_aarch64::Aarch64Exit::Syscall { .. }
-                | carrick_aarch64::Aarch64Exit::EL0Fault { .. }
-                | carrick_aarch64::Aarch64Exit::Stage1CowFault { .. }
-        ) {
-            return Ok(GuestIdleExit::NativeMemberForwardUnsupported(
-                NativeMemberForwardRefusal::record(
-                    zone,
-                    slot,
-                    zone.record_ref(record),
-                    native,
-                    "persistent_idle",
-                ),
-            ));
-        }
+        return Ok(GuestIdleExit::NativeMemberForwardUnsupported(
+            NativeMemberForwardRefusal::record(
+                zone,
+                slot,
+                zone.record_ref(record),
+                native,
+                "persistent_idle",
+            ),
+        ));
     }
     let held = zone.slot(slot).current().map(|record| {
         let rec = zone.record(record);
