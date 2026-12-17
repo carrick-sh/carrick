@@ -157,7 +157,7 @@ pub use scheduler::HostWaitToken;
 pub use scheduler::SubmissionAuthority;
 pub use scheduler::{
     DeliveryOutcome, ExecutorBinding, ExecutorDeath, ExecutorDeathObserver, ExecutorKick,
-    ExecutorKickToken, ExecutorRegistration, HostFairnessOwner, PreemptionDriverError,
+    ExecutorKickToken, ExecutorRegistration, PreemptionDriver, PreemptionDriverError,
     PreemptionReasons, PreemptionRequest, PreemptionWork, RunQueue, RunQueueError, RunnableThread,
     Scheduler, SchedulerError, SchedulerRetargetError, SettlementDisposition, WakeDisposition,
 };

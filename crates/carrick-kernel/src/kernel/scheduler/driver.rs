@@ -1,9 +1,9 @@
-//! Production deadline-driven preemption driver for the persistent executor pool.
+//! Production deadline-driven preemption driver for a [`Scheduler`].
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use carrick_kernel::kernel::{HostFairnessOwner, PreemptionDriverError, PreemptionWork, Scheduler};
+use super::{PreemptionDriverError, Scheduler};
 
 /// Carrier-owned scheduling-deadline driver.
 ///
@@ -11,15 +11,39 @@ use carrick_kernel::kernel::{HostFairnessOwner, PreemptionDriverError, Preemptio
 /// is attached to a scheduler at a time. The driver thread blocks on the kernel's
 /// wait predicate until a deadline expires or scheduler state changes; no periodic
 /// sleep or scanning tick is performed.
+///
+/// Host fairness for host-loaded slots (#4141/#4142) is claimed by the driver
+/// thread itself once it runs, and retired the moment the driver is stopped
+/// (`shutdown`, or [`Scheduler::close`]). No public operation attaches,
+/// claims or stops a driver on its own:
+///
+/// ```compile_fail,E0624
+/// fn attach(scheduler: &std::sync::Arc<carrick_kernel::kernel::Scheduler>) {
+///     let _ = scheduler.attach_preemption_driver();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// fn claim(scheduler: &carrick_kernel::kernel::Scheduler) {
+///     let _ = scheduler.claim_host_fairness();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// fn stop(scheduler: &carrick_kernel::kernel::Scheduler) {
+///     scheduler.stop_preemption_driver();
+/// }
+/// ```
+/// ```compile_fail,E0624
+/// fn serve(scheduler: &carrick_kernel::kernel::Scheduler) {
+///     let (running, _) = std::sync::mpsc::sync_channel(1);
+///     scheduler.serve_preemption_driver(running);
+/// }
+/// ```
 #[derive(Debug)]
 pub struct PreemptionDriver {
     thread: Option<JoinHandle<()>>,
     scheduler: Arc<Scheduler>,
     enabled: bool,
     attached: bool,
-    /// Host fairness, held only while the driver thread runs: with
-    /// `CARRICK_FAIR_PREEMPTION=0` EL1 keeps its own slice clock.
-    fairness: Option<HostFairnessOwner>,
 }
 
 impl PreemptionDriver {
@@ -33,7 +57,14 @@ impl PreemptionDriver {
             Ok(raw) => raw.trim() != "0",
             Err(_) => true,
         };
+        Self::start_with(scheduler, enabled)
+    }
 
+    /// [`Self::start`] with `CARRICK_FAIR_PREEMPTION` already read.
+    pub(crate) fn start_with(
+        scheduler: Arc<Scheduler>,
+        enabled: bool,
+    ) -> Result<Self, PreemptionDriverError> {
         scheduler.attach_preemption_driver()?;
 
         if !enabled {
@@ -42,20 +73,15 @@ impl PreemptionDriver {
                 scheduler,
                 enabled: false,
                 attached: true,
-                fairness: None,
             });
         }
 
         let driver_sched = Arc::clone(&scheduler);
+        let (running, claimed) = std::sync::mpsc::sync_channel(1);
         let thread = match std::thread::Builder::new()
             .name("carrick-preemption-driver".to_string())
-            .spawn(move || {
-                while let PreemptionWork::Due(requests) = driver_sched.wait_preemption_work() {
-                    for req in requests {
-                        driver_sched.deliver_preemption(req);
-                    }
-                }
-            }) {
+            .spawn(move || driver_sched.serve_preemption_driver(running))
+        {
             Ok(thread) => thread,
             Err(e) => {
                 scheduler.detach_preemption_driver();
@@ -63,17 +89,23 @@ impl PreemptionDriver {
             }
         };
 
-        // The driver thread runs: it, and only it, owns host fairness. A
-        // scheduler already closed has stopped its driver, which then serves
-        // no fairness: the claim is refused and EL1 keeps its slice clock.
-        let fairness = scheduler.claim_host_fairness().ok();
+        // The driver thread runs and has settled its own fairness claim
+        // (taken, or refused on a scheduler already closed): `start` returns
+        // only after that ordering edge.
+        if claimed.recv().is_err() {
+            scheduler.stop_preemption_driver();
+            let _ = thread.join();
+            scheduler.detach_preemption_driver();
+            return Err(PreemptionDriverError::SpawnFailed(
+                "preemption driver thread exited before it ran".to_string(),
+            ));
+        }
 
         Ok(Self {
             thread: Some(thread),
             scheduler,
             enabled: true,
             attached: true,
-            fairness,
         })
     }
 
@@ -82,10 +114,9 @@ impl PreemptionDriver {
         self.enabled
     }
 
-    /// Stop the driver and join its helper thread.
+    /// Stop the driver and join its helper thread. Stopping hands fairness
+    /// back to EL1 before the driver stops serving it.
     pub fn shutdown(&mut self) {
-        // Hand fairness back to EL1 before the driver stops serving it.
-        drop(self.fairness.take());
         if self.attached {
             self.scheduler.stop_preemption_driver();
             if let Some(thread) = self.thread.take() {

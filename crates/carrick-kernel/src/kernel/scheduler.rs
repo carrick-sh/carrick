@@ -13,39 +13,24 @@ use carrick_fatal::carrick_fatal;
 use parking_lot::{Condvar, Mutex};
 
 /// A running preemption driver's claim on fairness for host-loaded slots
-/// (`ZoneTables::set_host_fairness_owner`, #4141): while the newest claim is
-/// held, EL1 runs no slice clock on a slot that runs a host-loaded thread,
-/// and this scheduler's driver is that fairness's one owner. Only a
-/// scheduler whose driver is attached and running can claim it
-/// ([`Scheduler::claim_host_fairness`]); dropping it clears the zone's bit
-/// only while it is still the newest claim, so neither a retiring owner nor
-/// an unrelated scheduler's detach clears a live owner's (#4142 review P1).
-/// It is linear: not constructible outside this crate, not cloneable.
+/// (`ZoneTables::assert_host_fairness_owner`, #4141): while the newest claim
+/// is held, EL1 runs no slice clock on a slot that runs a host-loaded thread,
+/// and this scheduler's driver is that fairness's one owner. Only the
+/// driver's own thread takes it, once it runs
+/// ([`Scheduler::serve_preemption_driver`]); it lives in the scheduler's
+/// preemption state, and stopping the driver retires it under the same lock
+/// ([`PreemptionState::stop_driver`]). Dropping it clears the zone's bit only
+/// while it is still the newest claim, so neither a retiring owner nor an
+/// unrelated scheduler's detach clears a live owner's (#4142 review P1).
+/// Crate-private and linear: nothing outside the kernel can name, build or
+/// hold one.
 ///
-/// ```compile_fail,E0451
-/// fn forge(
-///     kernel: std::sync::Arc<carrick_kernel::kernel::Kernel>,
-/// ) -> carrick_kernel::kernel::HostFairnessOwner {
-///     carrick_kernel::kernel::HostFairnessOwner { kernel, token: 1 }
-/// }
-/// ```
-///
-/// ```compile_fail,E0382
-/// fn duplicate(owner: carrick_kernel::kernel::HostFairnessOwner) {
-///     drop(owner);
-///     drop(owner);
-/// }
-/// ```
-///
-/// ```compile_fail,E0277
-/// fn cloneable<T: Clone>() {}
-/// fn duplicate() {
-///     cloneable::<carrick_kernel::kernel::HostFairnessOwner>();
-/// }
+/// ```compile_fail,E0603
+/// fn hold(_owner: carrick_kernel::kernel::HostFairnessOwner) {}
 /// ```
 #[must_use = "dropping the claim hands fairness back to EL1's slice clock"]
 #[derive(Debug)]
-pub struct HostFairnessOwner {
+pub(crate) struct HostFairnessOwner {
     kernel: Arc<Kernel>,
     token: u64,
 }
@@ -69,6 +54,8 @@ use super::objects::{
     ThreadExecutionLease, ThreadExecutionState, ThreadKey, ThreadSchedulerAction,
 };
 
+mod driver;
+pub use driver::PreemptionDriver;
 pub mod preemption;
 pub use preemption::{
     BindingResidency, BindingResidencySnapshot, DeadlineEntry, DeliveryOutcome, DemandTicket,
@@ -6201,38 +6188,58 @@ impl Scheduler {
         }
     }
 
-    /// Attach a preemption driver to this scheduler. Attaching alone does
-    /// not take fairness from EL1: only a driver whose thread runs claims it
-    /// ([`Self::claim_host_fairness`]).
-    pub fn attach_preemption_driver(self: &Arc<Self>) -> Result<(), PreemptionDriverError> {
+    /// Attach a preemption driver to this scheduler ([`PreemptionDriver`]).
+    /// Attaching alone does not take fairness from EL1: only the driver's
+    /// thread, once it runs, claims it ([`Self::serve_preemption_driver`]).
+    fn attach_preemption_driver(self: &Arc<Self>) -> Result<(), PreemptionDriverError> {
         self.preemption.lock().attach_driver()?;
         self.kernel
             .attach_zone_demand_scheduler(Arc::downgrade(self));
         Ok(())
     }
 
-    /// Detach the preemption driver from this scheduler. Host fairness is
-    /// released by dropping its [`HostFairnessOwner`], never here: a
-    /// scheduler that never claimed it must not clear another's claim.
-    pub fn detach_preemption_driver(&self) {
+    /// Detach the preemption driver from this scheduler, after it was
+    /// stopped (which retired its fairness claim). A scheduler that never
+    /// claimed fairness clears no other's claim.
+    fn detach_preemption_driver(&self) {
         self.kernel.detach_zone_demand_scheduler(self);
         self.preemption.lock().detach_driver();
     }
 
+    /// The preemption driver thread's body ([`PreemptionDriver::start`]).
+    ///
+    /// The running thread, and only it, claims host fairness: under the
+    /// preemption lock and only while the driver is attached and not stopped,
+    /// so a stop either precedes the claim (refused) or retires it
+    /// ([`PreemptionState::stop_driver`]). `running` reports that the claim
+    /// settled, so `start` returns with fairness in the driver's hands.
+    fn serve_preemption_driver(&self, running: std::sync::mpsc::SyncSender<()>) {
+        // Refused only on a scheduler already stopped: its driver serves no
+        // fairness and EL1 keeps its slice clock.
+        let _ = self.claim_host_fairness();
+        let _ = running.send(());
+        while let PreemptionWork::Due(requests) = self.wait_preemption_work() {
+            for req in requests {
+                self.deliver_preemption(req);
+            }
+        }
+    }
+
     /// Claim fairness for host-loaded slots for this scheduler's running
-    /// preemption driver ([`HostFairnessOwner`]). Refused unless the driver
-    /// is attached and not stopped.
-    pub fn claim_host_fairness(&self) -> Result<HostFairnessOwner, PreemptionDriverError> {
-        let preemption = self.preemption.lock();
+    /// preemption driver. Refused (zone unchanged) unless the driver is
+    /// attached and not stopped; a claim already held stands.
+    fn claim_host_fairness(&self) -> Result<(), PreemptionDriverError> {
+        let mut preemption = self.preemption.lock();
         if !preemption.is_driver_attached() || preemption.is_shutdown() {
             return Err(PreemptionDriverError::NotAttached);
         }
-        let token = self.kernel.claim_host_fairness();
-        drop(preemption);
-        Ok(HostFairnessOwner {
-            kernel: Arc::clone(&self.kernel),
-            token,
-        })
+        if preemption.host_fairness.is_none() {
+            preemption.host_fairness = Some(HostFairnessOwner {
+                kernel: Arc::clone(&self.kernel),
+                token: self.kernel.claim_host_fairness(),
+            });
+        }
+        Ok(())
     }
 
     /// Re-anchor `running`'s fairness slice after an EL1 signal-delivery or
@@ -6264,8 +6271,10 @@ impl Scheduler {
         self.preemption.lock().is_driver_attached()
     }
 
-    /// Stop the preemption driver loop.
-    pub fn stop_preemption_driver(&self) {
+    /// Stop the preemption driver loop, retiring its fairness claim at once
+    /// ([`PreemptionState::stop_driver`]). Public callers stop it through
+    /// [`Self::close`] or [`PreemptionDriver::shutdown`].
+    fn stop_preemption_driver(&self) {
         let mut preemption = self.preemption.lock();
         preemption.stop_driver();
         self.preemption_condvar.notify_all();
@@ -12425,14 +12434,17 @@ mod tests {
             scheduler.close();
         }
 
-        /// #4142 review P1: host fairness for host-loaded slots belongs to a
-        /// running preemption driver's claim (`HostFairnessOwner`) alone. An
-        /// unattached or stopped driver is refused with the zone unchanged;
-        /// neither attaching (what `CARRICK_FAIR_PREEMPTION=0` does), nor a
-        /// carrier handback publisher, nor another scheduler's detach sets or
-        /// clears it; a superseded claim's drop leaves the newer owner's bit.
+        /// #4142 review P0: host fairness for host-loaded slots belongs to a
+        /// running preemption driver's own thread alone, through the
+        /// production `PreemptionDriver`. A driver with no thread (what
+        /// `CARRICK_FAIR_PREEMPTION=0` does) and a carrier handback publisher
+        /// leave the zone unchanged; a closed scheduler's driver thread is
+        /// refused its claim; stopping a running driver (`Scheduler::close`,
+        /// the one public stop) retires its claim at once, before the thread
+        /// is joined; and neither another scheduler's driverless detach nor a
+        /// superseded driver's shutdown clears the newest owner's bit.
         #[test]
-        fn host_fairness_is_owned_by_a_running_drivers_claim_alone() {
+        fn host_fairness_is_owned_by_a_running_driver_thread_alone() {
             use carrick_sched_core::OwedPasses;
             const MM: u64 = 0x4142_3000;
             let _region = ZoneRegion::new();
@@ -12441,59 +12453,89 @@ mod tests {
             zone.drive(slot, 1, &OwedPasses::new());
             zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
             let bit = || zone.slot_host_fairness_owner(slot);
-            crate::el1_zone::with_test_zone(zone, || {
+            // The driver claims on its own thread: publish the zone process-wide
+            // (as a carrier does), not through this thread's test zone.
+            let _guest_scheduler = crate::el1_zone::GuestSchedulerScope::enable(true);
+            assert!(crate::el1_zone::zone().is_some_and(|seen| std::ptr::eq(seen, zone)));
+            {
                 let (kernel, _root) = bootstrap(14_144);
                 let owner = Arc::new(Scheduler::new(Arc::clone(&kernel)));
                 let foreign = Arc::new(Scheduler::new(Arc::clone(&kernel)));
 
-                assert_eq!(
-                    owner.claim_host_fairness().unwrap_err(),
-                    crate::kernel::PreemptionDriverError::NotAttached,
-                    "a scheduler with no driver attached cannot claim host fairness"
-                );
-                assert!(!bit(), "a refused claim leaves the zone unchanged");
                 let _publisher =
                     crate::el1_zone::carrier_handback_publisher(Arc::downgrade(&owner), None, None);
                 assert!(
                     !bit(),
                     "a carrier handback publisher does not take fairness"
                 );
-                owner.attach_preemption_driver().unwrap();
+
+                // A driver with no thread attaches and claims nothing.
+                let mut threadless =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&owner), false).unwrap();
+                assert!(owner.is_preemption_driver_attached());
                 assert!(
                     !bit(),
-                    "attaching alone (no driver thread) leaves EL1's slice clock"
+                    "a driver with no running thread leaves EL1's slice clock"
                 );
-                owner.stop_preemption_driver();
-                assert_eq!(
-                    owner.claim_host_fairness().unwrap_err(),
-                    crate::kernel::PreemptionDriverError::NotAttached,
-                    "a stopped driver cannot claim host fairness"
-                );
+                threadless.shutdown();
                 assert!(!bit());
-                owner.detach_preemption_driver();
 
-                owner.attach_preemption_driver().unwrap();
-                let claim = owner.claim_host_fairness().expect("running driver claims");
+                // A running driver thread claims fairness itself; the one
+                // public stop (`close`) retires it at once.
+                let closing = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+                let mut running =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closing), true)
+                        .unwrap();
+                assert!(running.is_enabled());
+                assert!(bit(), "the running driver's thread owns host fairness");
+                closing.close();
+                assert!(
+                    !bit(),
+                    "stopping a running driver retires its claim before the thread is joined"
+                );
+                running.shutdown();
+                assert!(!bit());
+
+                // A scheduler closed before its driver ran: the driver thread
+                // runs, is refused the claim, and the zone stays unchanged.
+                let closed = Arc::new(Scheduler::new(Arc::clone(&kernel)));
+                closed.close();
+                let mut refused =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&closed), true).unwrap();
+                assert!(
+                    !bit(),
+                    "a closed scheduler's driver thread must be refused host fairness"
+                );
+                refused.shutdown();
+                assert!(!bit());
+
+                let mut claim =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&owner), true).unwrap();
                 assert!(bit());
-                foreign.attach_preemption_driver().unwrap();
-                foreign.detach_preemption_driver();
+                let mut driverless =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&foreign), false)
+                        .unwrap();
+                driverless.shutdown();
                 assert!(
                     bit(),
                     "another scheduler's detach must not clear the owner's claim"
                 );
 
-                foreign.attach_preemption_driver().unwrap();
-                let newer = foreign.claim_host_fairness().expect("newer claim");
-                drop(claim);
+                let mut newer =
+                    crate::kernel::PreemptionDriver::start_with(Arc::clone(&foreign), true)
+                        .unwrap();
+                assert!(bit());
+                claim.shutdown();
                 assert!(
                     bit(),
-                    "a superseded claim's drop must not clear the newer owner's bit"
+                    "a superseded driver's shutdown must not clear the newer owner's bit"
                 );
-                drop(newer);
-                assert!(!bit(), "the newest claim's drop hands fairness back to EL1");
-                foreign.detach_preemption_driver();
-                owner.detach_preemption_driver();
-            });
+                newer.shutdown();
+                assert!(
+                    !bit(),
+                    "the newest driver's shutdown hands fairness back to EL1"
+                );
+            }
         }
 
         /// #4141, the EL1-wake doorbell boundary: a ring `clone` or EL1 wake on

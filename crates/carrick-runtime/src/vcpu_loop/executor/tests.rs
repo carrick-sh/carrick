@@ -9,16 +9,17 @@ use carrick_hal::ThreadId;
 use carrick_hal::threaded::{Aarch64SyscallContinuationV1, Aarch64TaskCpuStateV1, GuestCpuState};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use carrick_kernel::kernel::CarrierProcess;
+use carrick_kernel::kernel::PreemptionDriver;
 
 use super::{
     ExecBindingTransition, ExecutionLeaseAuthoritySlot, ExecutorBoundaryAudit, ExecutorCpuReceipt,
     ExecutorExit, ExecutorPool, ExecutorPoolConfig, ExecutorPoolEvent, ExecutorSaveError,
     ExecutorSubmissionContext, HvpatchQuantumControl, PersistentExecutor,
-    PersistentExecutorFactory, PersistentTaskBinding, PreemptionDriver, ReceiptLog, RunnableTask,
-    SavedRunnable, TaskActivationProof, TaskBindingDirectory, TaskBindingResolver,
-    TaskLoadIdentity, TaskSubmissionShape, WorkerBoundaryAudit, WorkerKick,
-    executor_claim_probe_asid_generation, process_leader_event_identity,
-    restore_worker_vcpu_before_binding_publication, retire_failed_hvpatch_clone_authority,
+    PersistentExecutorFactory, PersistentTaskBinding, ReceiptLog, RunnableTask, SavedRunnable,
+    TaskActivationProof, TaskBindingDirectory, TaskBindingResolver, TaskLoadIdentity,
+    TaskSubmissionShape, WorkerBoundaryAudit, WorkerKick, executor_claim_probe_asid_generation,
+    process_leader_event_identity, restore_worker_vcpu_before_binding_publication,
+    retire_failed_hvpatch_clone_authority,
 };
 use crate::compat::SyscallArgs;
 use crate::trap::TrapError;
