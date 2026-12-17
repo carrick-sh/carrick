@@ -3928,6 +3928,11 @@ impl VcpuKick for SoftKickHandle {
 }
 
 impl SoftKickHandle {
+    pub(crate) fn reschedule(&self) {
+        self.seat.control.request_reschedule();
+        self.seat.ring();
+    }
+
     /// Make `GIC_KICK_INTID` pending on this seat so the next guest entry
     /// traps into EL1 even if EL0 is spinning without syscalls.
     pub fn raise_kick_sgi(&self) {
@@ -4131,11 +4136,7 @@ where
         )
     }
 
-    /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
-    /// the exclusive monitor after it returns.
-    fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
-        self.ran = true;
-        self.sync_shared_overrides();
+    fn present_reschedule(&mut self) {
         // A host placement queued a thread on this slot, or threads wait here
         // with no slice timer armed (queued while the slot was at a host exit):
         // pend the reschedule SGI and unmask EL0 IRQs, mirroring HVF's run loop
@@ -4160,6 +4161,14 @@ where
                 self.cpu.el1.spsr.0 &= !(1 << 7);
             }
         }
+    }
+
+    /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
+    /// the exclusive monitor after it returns.
+    fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
+        self.ran = true;
+        self.sync_shared_overrides();
+        self.present_reschedule();
         let stage2_owner = Arc::clone(&self.stage2);
         // Move `self.code` into a local before the borrow-epoch loop so
         // `code.with_inline_session(&mut *stage2, ...)` borrows both `code`
@@ -4252,7 +4261,14 @@ where
                         // block (#3409). The stop keeps the borrow, so the monitor
                         // stays: no context switch happened, and the guest is owed
                         // no kick.
-                        Stop::SgiSent => {
+                        Stop::SgiSent | Stop::Reschedule => {
+                            // A host placement interrupts a chain just like
+                            // an SGI write. Only the scheduler decides if the
+                            // slot still owes an interrupt. Keep the borrow
+                            // and charge the blocks before the stop once.
+                            if matches!(report.stop, Stop::Reschedule) {
+                                self.present_reschedule();
+                            }
                             spent += report.blocks;
                             if spent >= self.block_quantum {
                                 quanta += 1;

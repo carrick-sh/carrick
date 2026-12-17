@@ -65,7 +65,7 @@ fn wfi_kick_bell() -> &'static (std::sync::Mutex<u64>, std::sync::Condvar) {
         std::sync::OnceLock::new();
     let bell = BELL.get_or_init(|| (std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
     KICKER.get_or_init(|| {
-        carrick_kernel::el1_zone::register_slot_kicker(Box::new(|_| {
+        carrick_kernel::el1_zone::register_slot_kicker(Box::new(|_, _| {
             if let Some((lock, cvar)) = BELL.get() {
                 let mut epoch = lock.lock().unwrap();
                 *epoch = epoch.wrapping_add(1);

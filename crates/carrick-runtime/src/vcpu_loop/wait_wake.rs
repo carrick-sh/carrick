@@ -853,7 +853,7 @@ impl HvpatchRuntimeDirectory {
             authority.guest_cow_settlement(),
         );
         self.slot_kicker.lock().get_or_insert_with(|| {
-            carrick_kernel::el1_zone::register_slot_kicker(Box::new(|slot| {
+            carrick_kernel::el1_zone::register_slot_kicker(Box::new(|slot, _| {
                 carrick_vmm_hvf::vcpu_kick::kick_zone_slot(usize::from(slot.raw()));
             }))
         });
