@@ -3745,6 +3745,7 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct CrashCaptureTestEngine {
         pub(crate) next_syscall: Option<carrick_hal::RawSyscall>,
+        pub(crate) next_syscall_error: Option<TrapError>,
         pub(crate) native_owner: Option<Arc<carrick_el1_linux::native_process_runtime::host_test_support::NativeOwnerSignalFixture>>,
         pub(crate) native_owner_cancellations: usize,
         pub(crate) cancel_native_owner_wait_observer: Option<Box<dyn FnMut() + Send>>,
@@ -4178,6 +4179,9 @@ pub(crate) mod tests {
 
     impl carrick_hal::SyscallTrap for CrashCaptureTestEngine {
         fn next_syscall(&mut self) -> Result<Option<carrick_hal::RawSyscall>, TrapError> {
+            if let Some(error) = self.next_syscall_error.take() {
+                return Err(error);
+            }
             Ok(self.next_syscall.take())
         }
 
