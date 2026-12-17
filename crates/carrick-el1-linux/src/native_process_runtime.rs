@@ -11663,6 +11663,35 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
         if let Some(probe) = self.exit_notification_probe {
             probe();
         }
+        self.notify_exit_parent(
+            &permit,
+            published.adopter,
+            published.retirement,
+            wait_status,
+            child_pid,
+        )?;
+        if root_exit {
+            self.root_exit = Some(wait_status);
+        }
+        Ok(LifecycleOutcome::Transferred {
+            progress: carrick_core::Served::Idle,
+            result: SyscallResult::new(0),
+        })
+    }
+    /// Parent notification, the last exit step, in its own frame: the
+    /// `SIGCHLD` siginfo, the channel set and the autoreap receipt are live
+    /// only here, so the frame `exit_with_status` retains across the
+    /// owner's park, settlement and MM retirement does not carry them
+    /// (`carrick-el1-image` pins that frame at 0x600, #4168).
+    #[inline(never)]
+    fn notify_exit_parent(
+        &mut self,
+        permit: &carrick_sched_core::process::exit::ExitParentPermit,
+        adopter: Option<TaskKey>,
+        retirement: crate::process_owner::ExitRetirementPublication,
+        wait_status: LinuxWaitStatus,
+        child_pid: u32,
+    ) -> Result<(), NativeFailure> {
         let (channels, autoreaped_receipt, notified) = {
             let mut graph = self.runtime.graph.lock();
             // Keep readiness and current-parent selection in one graph
@@ -11677,8 +11706,8 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             // Select the parent and capture channels before automatic removal
             // drops the receipt and parent edge; publish readiness before the
             // signal is enqueued.
-            let parent = graph.owner.exit_notification_parent(&permit);
-            let target = graph.owner.select_exit_parent(&permit);
+            let parent = graph.owner.exit_notification_parent(permit);
+            let target = graph.owner.select_exit_parent(permit);
             // A vfork child's exit releases its suspended parent (exit_mm
             // before exit_notify): remove the release row before publishing.
             let vfork_parent = graph
@@ -11686,10 +11715,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                 .end(self.key, vfork_loans::LoanEnd::Return)
                 .map(|verdict| verdict.loan().lender());
             let mut channels = Vec::new();
-            for key in [parent, published.adopter, vfork_parent]
-                .into_iter()
-                .flatten()
-            {
+            for key in [parent, adopter, vfork_parent].into_iter().flatten() {
                 if let Some(channel) = graph
                     .owner
                     .task(key)
@@ -11700,7 +11726,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
                     channels.push(channel);
                 }
             }
-            let autoreaped_receipt = graph.owner.publish_exit_retirement(published.retirement);
+            let autoreaped_receipt = graph.owner.publish_exit_retirement(retirement);
             // Hold a delivery failure until the guard is released: automatic
             // removal custody is disposed outside graph custody on every path.
             let notified = target.map_or(Ok(()), |target| {
@@ -11752,13 +11778,7 @@ impl<'a, M: Clone, C: ProcessContext, S: NativeProcessService<'a, C, Mm = M>>
             self.publish_channel(&channel)?;
         }
         drop(autoreaped_receipt);
-        if root_exit {
-            self.root_exit = Some(wait_status);
-        }
-        Ok(LifecycleOutcome::Transferred {
-            progress: carrick_core::Served::Idle,
-            result: SyscallResult::new(0),
-        })
+        Ok(())
     }
     /// Fork in three frames (#705). `prepare_mm`'s chain (child tables,
     /// reservation copy) is the deepest a fork reaches, so the frame live
