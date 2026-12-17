@@ -12508,6 +12508,19 @@ mod tests {
                 let mut claim =
                     crate::kernel::PreemptionDriver::start_with(Arc::clone(&owner), true).unwrap();
                 assert!(bit());
+
+                // A separate kernel's scheduler can see this process-wide
+                // zone, but stopping it must not retire the owner's grant.
+                let (foreign_kernel, _foreign_root) = bootstrap(14_146);
+                let foreign_ledger = Arc::new(Scheduler::new(foreign_kernel));
+                let mut competing =
+                    crate::kernel::PreemptionDriver::start_with(foreign_ledger, true).unwrap();
+                competing.shutdown();
+                assert!(
+                    bit(),
+                    "a foreign kernel must not retire the live zone's grant"
+                );
+
                 let mut driverless =
                     crate::kernel::PreemptionDriver::start_with(Arc::clone(&foreign), false)
                         .unwrap();
