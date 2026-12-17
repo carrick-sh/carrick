@@ -83,6 +83,7 @@ use carrick_kernel::dispatch::core_publication::CoreReceipt;
 use carrick_kernel::dispatch::{
     DispatchOutcome, FdWaitCompletion, StdioReadiness, SyscallDispatcher, SyscallRequest, WaitFds,
 };
+use carrick_kernel::run_result::RuntimeError;
 use carrick_x86::arch_context::X86ArchContext;
 use carrick_x86_cpl0_host::carrier_cpu::{
     CarrierCpuIo, CarrierRunExit, StoppedSeat, StoppedTaskExit,
@@ -92,6 +93,90 @@ use carrick_x86_cpl0_host::cpl0_boot::{
     ForwardSubject, ForwardVenue, KernelStackSnapshot, PhysicalProcessExit, ProductionCpuFactory,
     ProductionCpuLease, ProductionForwardFrame, StoppedIdleZone,
 };
+
+/// Bind the kernel-issued root and install its image before any CPU runs.
+pub(crate) fn load_prepared_root<C: carrick_x86_cpl0_host::cpl0_boot::ProductionCpl0Carrier>(
+    machine: &mut C,
+    image: &carrick_mem::x86_initial_image::X86InitialImage<'_>,
+    argv: &[String],
+    env: &[String],
+    root_context: &KernelContext,
+    dispatcher: &SyscallDispatcher,
+) -> Result<(), RuntimeError> {
+    // Native x86_64 CPL0 carriers (both KVM and soft-x86) run x86_64 guests:
+    // mark the dispatcher so arch-dependent synthetic `/proc` files such as
+    // `/proc/cpuinfo` and `/proc/config.gz` report x86_64 instead of aarch64.
+    dispatcher.set_native_x86_64(true);
+    {
+        let owner = root_context
+            .kernel()
+            .ipc()
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC authority: {e:?}")))?;
+        root_context
+            .resources()
+            .files()
+            .publish_ipc(
+                owner,
+                carrick_kernel::kernel::objects::IpcTableMapBinding::Retained(
+                    machine.custody().ipc_table_map()?,
+                ),
+            )
+            .map_err(|e| RuntimeError::Unsupported(format!("x86 IPC publication: {e:?}")))?;
+    }
+    root_context
+        .kernel()
+        .bind_initial_birth_source(machine.custody().birth_serial_source()?)
+        .map_err(|error| {
+            RuntimeError::Unsupported(format!("bind initial x86 carrier birth source: {error}"))
+        })?;
+    machine.custody_mut().bind_initial_task_identity(
+        carrick_x86_cpl0_host::cpl0_boot::InitialTaskBinding {
+            task: root_context.task().key(),
+            mm: carrick_hal::MmGeneration::new(root_context.shared().mm().id().nonzero()),
+            thread: carrick_sched_core::ThreadIdentity {
+                tid: carrick_el1_abi::El1TaskId::from_linux_tid(
+                    root_context.thread().key().tid.raw(),
+                )
+                .raw(),
+                serial: root_context.thread().key().serial.raw(),
+                mm: 0,
+                file_table: root_context.resources().files().id().raw(),
+                generation: ExecutionGeneration::INITIAL.raw(),
+                affinity_source: carrick_sched_core::AffinitySource::UNBOUND,
+                affinity: 3,
+                lifecycle_page: 0,
+                control_slot: 0,
+            },
+            visible: carrick_x86_cpl0_host::cpl0_boot::VisibleRootIdentity::of_namespace(
+                carrick_kernel::namespace::pid::ns_visible_task_pid(root_context.task()),
+                carrick_kernel::namespace::pid::ns_visible_thread_tid(root_context.thread()),
+            )
+            .ok_or_else(|| {
+                RuntimeError::Unsupported("x86 run root has no PID-namespace identity".into())
+            })?,
+        },
+    )?;
+    let limits = carrick_x86_cpl0_host::cpl0_boot::InitialReservationLimits {
+        address: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::As),
+        data: dispatcher.launch_resource_limit(carrick_abi::LinuxResource::Data),
+    };
+    let container = root_context.task().container();
+    let clock = container.clock();
+    let native_realtime_delta = (!clock.is_frozen()
+        && !clock.is_scaled()
+        && !clock.is_deterministic()
+        && carrick_kernel::vdso_policy::raw_clock_fast_path_allowed_for_debug())
+    .then(|| clock.realtime_offset_ns());
+    carrick_x86_cpl0_host::cpl0_boot::load_guest_mm_for_clock(
+        machine,
+        image,
+        argv,
+        env,
+        limits,
+        native_realtime_delta,
+    )?;
+    Ok(())
+}
 
 impl super::RetainedIdleSlot for StoppedIdleZone<'_> {
     fn proof_words(
