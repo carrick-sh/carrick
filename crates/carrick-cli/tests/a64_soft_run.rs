@@ -2524,7 +2524,7 @@ fn soft_run_bounded_with_wait_release(
 /// an isolated `LINUX_IDENTITY_PAGE_BASE` (`getpid() != parent_pid`), reads the
 /// realtime clock, `getrandom` and `uname`, and writes to a pipe the parent
 /// drains before its `wait4` reaps exit 55. CLONE_VM store visibility is
-/// reported per round and not claimed (#4192).
+/// reported per round and not claimed (#1393).
 #[test]
 fn soft_run_vfork_exec_wait_libregrtest_shape() {
     let rootfs = fixture_rootfs("a64_vfork_exec_wait.c", "vfork_exec_wait");
@@ -2554,7 +2554,7 @@ fn soft_run_vfork_exec_wait_libregrtest_shape() {
     // Every round reached its clone return and reported whether the child's
     // store was visible. On ARM the root's vfork child is a copy-on-write
     // child today (the root is host-loaded, so `fork_answer` serves vfork as
-    // fork), so visibility is reported, not asserted, until #4192 admits the
+    // fork), so visibility is reported, not asserted, until #1393 admits the
     // ARM root as a native task.
     for round in 1..=3 {
         let prefix = format!("VFORK_DIAG share_round {round} ");
