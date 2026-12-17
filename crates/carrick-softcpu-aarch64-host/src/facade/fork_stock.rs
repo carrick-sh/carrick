@@ -138,6 +138,11 @@ struct SoftForkStockState {
     /// is stamped on the zone), linearly drained in [`SoftForkStock::drain_at_teardown`].
     root_cow: Option<carrick_hal::physical_grants::NativePhysicalGrants<SoftNativeOwner>>,
     root_cow_rollback: Arc<carrick_hal::physical_grants::PhysicalGrantRollback>,
+    /// Exact `CurrentTask.root_generation()` (`ContextGeneration`) bound to each
+    /// positively registered root MM, authenticated on forwarded root EL0 COW
+    /// faults and op-6 COW supply (#4172 Round-1 P0-1).
+    root_context_generations:
+        std::collections::BTreeMap<u64, carrick_guest_arch::ContextGeneration>,
 }
 
 pub(crate) type RootHostBackingRetainer = Arc<
@@ -164,6 +169,21 @@ impl SoftForkStockState {
         self.backing
             .as_ref()
             .map(|backing| Arc::clone(&backing.resources().inventory))
+    }
+
+    pub(super) fn is_live_registered_root_execution(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        execution: GrantExecution,
+    ) -> bool {
+        execution.binding.mm.raw() == owner.mm().raw()
+            && execution.context.mm.raw().get() == owner.mm().raw()
+            && !self.owner.has_child_or_quarantine(owner.mm())
+            && self
+                .owner
+                .is_live_registered_root(owner, execution.context.root)
+            && self.root_context_generations.get(&owner.mm().raw())
+                == Some(&execution.context.generation)
     }
 }
 
@@ -195,6 +215,7 @@ impl SoftForkStock {
                 root_executables: Default::default(),
                 root_cow: None,
                 root_cow_rollback: Arc::default(),
+                root_context_generations: std::collections::BTreeMap::new(),
             }),
             asids,
             root_fork_seed: Mutex::new(None),
@@ -271,7 +292,7 @@ impl SoftForkStock {
         receipt: carrick_el1_abi::service::ExecAdoptionReceipt,
         manifest: &carrick_el1_abi::service::ExecSuccessorManifest,
         execution: GrantExecution,
-    ) -> Option<carrick_el1_abi::service::ExecSuccessorManifestView> {
+    ) -> Option<carrick_aarch64::fork_crossing::ValidatedArmExecSuccessor> {
         let owner = self
             .exec_preparations
             .lock()
@@ -360,14 +381,34 @@ impl SoftForkStock {
             .abort_adopted_refusal(receipt);
     }
 
-    /// Register the carrier's initial root `(owner, root)` in `ForkStock` for
-    /// positive root authentication (op-6 and forwarded EL0 COW, #4145 P0-2).
+    /// Register the carrier's initial root `(owner, root, context_generation)`
+    /// in `ForkStock` for positive root authentication (op-6 and forwarded EL0
+    /// COW, #4145 P0-2, #4172 Round-1 P0-1).
     pub(crate) fn register_root(
         &self,
         owner: carrick_el1_abi::El1MmHandle,
         root: RootGpa,
+        context_generation: carrick_guest_arch::ContextGeneration,
     ) -> Result<(), ForkStockServiceError> {
-        self.lock().owner.register_root(owner, root)
+        let mut state = self.lock();
+        state.owner.register_root(owner, root)?;
+        state
+            .root_context_generations
+            .insert(owner.mm().raw(), context_generation);
+        Ok(())
+    }
+
+    /// Positive root authentication binding `owner` (carrier, MM, notification
+    /// incarnation) AND `execution` (stopped CPU's installed MM, live root GPA,
+    /// and exact `CurrentTask.root_generation()`) against this carrier's
+    /// registered roots (#4172 Round-1 P0-1).
+    pub(super) fn is_live_registered_root_execution(
+        &self,
+        owner: carrick_el1_abi::El1MmHandle,
+        execution: GrantExecution,
+    ) -> bool {
+        let state = self.lock();
+        state.is_live_registered_root_execution(owner, execution)
     }
 
     /// Authenticate `capability` against the carrier's registered run

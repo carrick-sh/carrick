@@ -26,13 +26,14 @@ use std::num::NonZeroU64;
 use std::sync::{Arc, MutexGuard};
 
 use carrick_aarch64::fork_crossing::{
-    ChildRetireOutcome, CowSupplyDecision, DynamicRingRead, DynamicRingWrite,
-    ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply, RetainedRingRead, RetainedRingWrite,
-    RingReadRecord, RingWriteRecord, StoppedForkCrossing, classify_native_cow_supply,
-    drain_arm_exec_predecessors, reclaim_fork_stock, retain_custody_rows, retain_ring_read,
-    retain_ring_write, serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire,
-    serve_exec_adopt, serve_exec_cancel, serve_exec_settle, serve_return_settlement,
-    serve_root_fork_seed, serve_wait_channel_wake, settle_arm_exec_predecessor,
+    ArmExclusionSettlementVenue, ChildRetireOutcome, CowSupplyDecision, DynamicRingRead,
+    DynamicRingWrite, ExcludedEditor, ExecPredecessorRelease, ExecSettleOutcome, ForkStockReply,
+    NativeRootCowAuthenticator, RetainedRingRead, RetainedRingWrite, RingReadRecord,
+    RingWriteRecord, StoppedForkCrossing, classify_native_cow_supply, drain_arm_exec_predecessors,
+    reclaim_fork_stock, retain_custody_rows, retain_ring_read, retain_ring_write,
+    serve_child_descriptor_settlement, serve_child_reclaim, serve_child_retire, serve_exec_adopt,
+    serve_exec_cancel, serve_exec_settle, serve_return_settlement, serve_root_fork_seed,
+    serve_wait_channel_wake, settle_arm_exec_predecessor,
 };
 use carrick_aarch64::owner_fork::{ForkPhysicalCustody, NativeChildPhysical};
 use carrick_aarch64::stopped_abi::{RetainedAbiRegion, StoppedAbiCrossing, stopped_records};
@@ -269,6 +270,84 @@ unsafe fn reclaim_soft_fork_stock_locked(
     reclaimed.map(|count| count + predecessors_released + more_predecessors)
 }
 
+/// Soft A64 carrier settlement owner for shared ARM MM editor exclusion
+/// (`with_arm_mm_excluded_contending`, `serve_child_retire`, and
+/// `serve_return_settlement`), mirroring `HvfExclusionSettlement`.
+pub(super) struct SoftExclusionSettlement<'a> {
+    crossing: &'a SoftCrossingStage2<'a>,
+    aperture: Option<&'a SoftAperture>,
+    stock: &'a SoftForkStock,
+    region: RetainedAbiRegion<'a>,
+    zone: Option<&'a carrick_el1_abi::ZoneTables>,
+}
+
+impl<'a> SoftExclusionSettlement<'a> {
+    pub(super) fn new(
+        crossing: &'a SoftCrossingStage2<'a>,
+        aperture: Option<&'a SoftAperture>,
+        stock: &'a SoftForkStock,
+        region: RetainedAbiRegion<'a>,
+        zone: Option<&'a carrick_el1_abi::ZoneTables>,
+    ) -> Self {
+        Self {
+            crossing,
+            aperture,
+            stock,
+            region,
+            zone,
+        }
+    }
+}
+
+// SAFETY: delegates all three exclusion settlement hooks directly to soft
+// A64's real COW completion settlement, quarantine reclaim, and `ForkStock`
+// child/loan ownership tables.
+unsafe impl ArmExclusionSettlementVenue for SoftExclusionSettlement<'_> {
+    fn settle_cow_completions(&mut self, excluded: &ExcludedEditor<'_>) -> Result<(), TrapError> {
+        let Some(pool) = self.region.cow_grant_pool() else {
+            return Ok(());
+        };
+        super::fault_supply::settle_soft_guest_cow_completions(self.stock, pool, excluded)
+    }
+
+    fn reclaim_retired_holders(&mut self, excluded: &ExcludedEditor<'_>) -> Result<(), TrapError> {
+        let (Some(aperture), Some(zone), Some(active)) =
+            (self.aperture, self.zone, ReservationMm::new(excluded.key()))
+        else {
+            return Ok(());
+        };
+        let mut state = self.stock.lock();
+        // SAFETY: `self.crossing` retains the stock's arenas RW.
+        unsafe {
+            reclaim_soft_fork_stock_locked(
+                self.crossing,
+                aperture,
+                self.stock,
+                &mut state,
+                self.region,
+                zone,
+                active.into(),
+            )
+        }
+        .map(|_| ())
+        .map_err(|error| {
+            TrapError::Hypervisor(format!("soft settlement quarantine reclaim: {error:?}"))
+        })
+    }
+
+    fn child_root_and_loan(
+        &mut self,
+        mm: ReservationMm,
+    ) -> Option<(carrick_guest_arch::RootGpa, bool)> {
+        let state = self.stock.lock();
+        let root = state
+            .owner
+            .child_root(mm)
+            .filter(|_| !state.owner.is_quarantined(mm))?;
+        Some((root, state.owner.loan_names(mm)))
+    }
+}
+
 /// Serve one op-5 (`GRANT_OP_CHILD_RETIRE`) attempt on soft A64 through the
 /// shared [`serve_child_retire`] state machine: zero host-side polling,
 /// quarantining with deferred pool release on `EditorBusy` / `LoanPending`
@@ -286,6 +365,9 @@ pub(crate) fn service_soft_child_retire(
     ttbr0: u64,
 ) -> Result<ChildRetireOutcome, TrapError> {
     let crossing_stage2 = SoftCrossingStage2::new(stage2);
+    let zone = stopped_records(region, cpu).map(|(_, zone)| zone);
+    let mut settlement =
+        SoftExclusionSettlement::new(&crossing_stage2, Some(aperture), stock, region, zone);
     // SAFETY: `cpu` is synchronously stopped at its op-5 crossing and
     // exclusively owns its stack-resident `NativeChildRetire` record.
     let mut crossing = unsafe { StoppedAbiCrossing::new(region, cpu) };
@@ -302,43 +384,7 @@ pub(crate) fn service_soft_child_retire(
                 .owner
                 .authenticate_child_retire(execution, retire)
         },
-        |mm| stock.lock().owner.loan_names(mm),
-        |region, auth, excluded| {
-            if let Some(pool) = region.cow_grant_pool() {
-                stock.lock().owner.settle_authenticated_child_cow(
-                    &mut NoTableLedger,
-                    auth,
-                    pool,
-                    excluded,
-                )?;
-            }
-            Ok(())
-        },
-        |excluded| {
-            let Some((_, zone)) = stopped_records(region, cpu) else {
-                return Ok(());
-            };
-            let Some(active) = ReservationMm::new(excluded.key()) else {
-                return Ok(());
-            };
-            let mut state = stock.lock();
-            // SAFETY: `crossing_stage2` retains the stock's arenas RW.
-            unsafe {
-                reclaim_soft_fork_stock_locked(
-                    &crossing_stage2,
-                    aperture,
-                    stock,
-                    &mut state,
-                    region,
-                    zone,
-                    active.into(),
-                )
-            }
-            .map(|_| ())
-            .map_err(|error| {
-                TrapError::Hypervisor(format!("soft retire quarantine reclaim: {error:?}"))
-            })
-        },
+        &mut settlement,
         |region, _committed, excluded| {
             if let Some(pool) = region.cow_grant_pool() {
                 pool.release_mm(excluded);
@@ -581,8 +627,27 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
             Ok(outcome.wire_reply())
         }
         GRANT_OP_COW_SUPPLY => {
+            struct SoftRootCowAuthenticator<'a>(
+                &'a std::collections::BTreeMap<u64, carrick_guest_arch::ContextGeneration>,
+            );
+            // SAFETY: positively authenticates both `ForkStock::is_live_registered_root`
+            // and the root's registered `ContextGeneration` (`CurrentTask.root_generation()`).
+            unsafe impl NativeRootCowAuthenticator for SoftRootCowAuthenticator<'_> {
+                type Proof = ();
+                fn authenticate_root<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+                    &mut self,
+                    stock: &carrick_hal::fork_stock::ForkStock<T, C>,
+                    execution: GrantExecution,
+                    handle: carrick_el1_abi::El1MmHandle,
+                ) -> Option<()> {
+                    (stock.is_live_registered_root(handle, execution.context.root)
+                        && self.0.get(&handle.mm().raw()) == Some(&execution.context.generation))
+                    .then_some(())
+                }
+            }
             let decision = {
                 let state = stock.lock();
+                let mut auth = SoftRootCowAuthenticator(&state.root_context_generations);
                 classify_native_cow_supply(
                     &state.owner,
                     region,
@@ -590,12 +655,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     ttbr0,
                     args[0],
                     args[1],
-                    |execution, handle| {
-                        state
-                            .owner
-                            .is_live_registered_root(handle, execution.context.root)
-                            .then_some(())
-                    },
+                    &mut auth,
                 )
             };
             match decision {
@@ -635,6 +695,13 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
             let Some((_, zone)) = stopped_records(region, cpu) else {
                 return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
             };
+            let mut settlement = SoftExclusionSettlement::new(
+                &crossing_stage2,
+                Some(aperture),
+                stock,
+                region,
+                Some(zone),
+            );
             serve_return_settlement(
                 region,
                 &crossing_stage2,
@@ -647,44 +714,7 @@ pub(crate) fn service_soft_fork_lifecycle_grant(
                     let state = stock.lock();
                     state.owner.child_root(mm) == Some(root) && !state.owner.is_quarantined(mm)
                 },
-                |excluded| {
-                    let Some(pool) = region.cow_grant_pool() else {
-                        return Ok(());
-                    };
-                    super::fault_supply::settle_soft_guest_cow_completions(stock, pool, excluded)
-                },
-                |excluded| {
-                    let Some(active) = ReservationMm::new(excluded.key()) else {
-                        return Ok(());
-                    };
-                    let mut state = stock.lock();
-                    // SAFETY: `crossing_stage2` retains the stock's arenas RW.
-                    unsafe {
-                        reclaim_soft_fork_stock_locked(
-                            &crossing_stage2,
-                            aperture,
-                            stock,
-                            &mut state,
-                            region,
-                            zone,
-                            active.into(),
-                        )
-                    }
-                    .map(|_| ())
-                    .map_err(|error| {
-                        TrapError::Hypervisor(format!(
-                            "soft settlement quarantine reclaim: {error:?}"
-                        ))
-                    })
-                },
-                |mm| {
-                    let state = stock.lock();
-                    let root = state
-                        .owner
-                        .child_root(mm)
-                        .filter(|_| !state.owner.is_quarantined(mm))?;
-                    Some((root, state.owner.loan_names(mm)))
-                },
+                &mut settlement,
             )
         }
         GRANT_OP_CHILD_RECLAIM => {
