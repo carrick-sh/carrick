@@ -2,6 +2,16 @@
   "schema": 1,
   "authority_debt": [
     {
+      "from": "carrick_runtime::vcpu_loop::executor::preemption::PreemptionDriver::start::CARRICK_FAIR_PREEMPTION",
+      "to": "carrick_kernel::kernel::scheduler::driver::PreemptionDriver::start::CARRICK_FAIR_PREEMPTION",
+      "issue": 4141
+    },
+    {
+      "from": "carrick_runtime::vcpu_loop::executor::preemption::PreemptionDriver::start",
+      "to": "carrick_kernel::kernel::scheduler::driver::PreemptionDriver::start_with",
+      "issue": 4141
+    },
+    {
       "from": "carrick_host::host_proc::imp::pid_info",
       "to": "carrick_host::host_facts::linux_metadata",
       "issue": 3823
