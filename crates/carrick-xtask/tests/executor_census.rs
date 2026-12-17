@@ -1000,6 +1000,31 @@ fn ratchet_rejects_unadmitted_rises_policy_evasions_and_enforces_admissions() {
     );
     f.write("crates/carrick-runtime/src/cpl0.rs", &orig_cpl0);
 
+    // Case 5b: the one `service_stop` entry (#4070) counts as an ISA stop
+    // entry beside the two per-seat names it replaced, so a third entry on
+    // the same impl raises the count past its base.
+    assert!(
+        orig_cpl0.contains("fn service_idle_stop(&mut self) {}\n"),
+        "fixture: {orig_cpl0}"
+    );
+    f.write(
+        "crates/carrick-runtime/src/cpl0.rs",
+        &orig_cpl0.replace(
+            "fn service_idle_stop(&mut self) {}\n",
+            "fn service_idle_stop(&mut self) {}\nfn service_stop(&mut self) {}\n",
+        ),
+    );
+    let (ok, _out, err) = f.xtask(&["executor-census", "--check", "--base", &mid]);
+    assert!(
+        !ok,
+        "a service_stop entry beside the per-seat entries must fail"
+    );
+    assert!(
+        err.contains("service_loop_entry x86_cpl0: 2 -> 3"),
+        "stderr: {err}"
+    );
+    f.write("crates/carrick-runtime/src/cpl0.rs", &orig_cpl0);
+
     // Case 6: Adding a new public bypass API fails --check.
     let orig_soft = fs::read_to_string(
         f.root()
