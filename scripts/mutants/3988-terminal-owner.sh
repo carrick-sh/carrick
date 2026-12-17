@@ -92,17 +92,17 @@ if mutation == "M-bypass-idle-settle":
     # The L1 behavior published directly from the idle lane.
     result = replace_one(
         r"if let Err\(TrapError::NativeRootExit \{ status, binding \}\) = stopped.next \{"
-        r".*?return Ok\(IdleStop::RootExit\(exit\)\);",
+        r".*?return Ok\(ServicedStop::RootExit\(exit\)\);",
         "if let Err(TrapError::NativeRootExit { status, .. }) = stopped.next {\n"
         "    let _ = self.publish_native_root_exit(lane, status)?;\n"
-        "    return Ok(IdleStop::Unsupported);",
+        "    return Ok(ServicedStop::Unsupported);",
     )
 elif mutation == "M-no-lane-verdict":
     # The pre-#4123 handoff: the lane returns the crossing to the pool,
     # which looks for the exiting thread's host job.
     result = replace_one(
-        r"IdleStop::RootExit\(exit\) => \{.*?Ok\(GuestIdleExit::Idle\(exit\.into_settled\(\)\)\)\s*\}",
-        "IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),",
+        r"ServicedStop::RootExit\(exit\) => \{.*?Ok\(GuestIdleExit::Idle\(exit\.into_settled\(\)\)\)\s*\}",
+        "ServicedStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),",
     )
 elif mutation == "M-no-maintenance-root":
     result = replace_one(

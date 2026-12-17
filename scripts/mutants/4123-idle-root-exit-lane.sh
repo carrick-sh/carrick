@@ -65,8 +65,8 @@ def replace_one(pattern, replacement):
 if mutation == "M-no-lane-verdict":
     # The pre-#4123 handoff: the pool looks for the exiting thread's host job.
     result = replace_one(
-        r"IdleStop::RootExit\(exit\) => \{.*?Ok\(GuestIdleExit::Idle\(exit\.into_settled\(\)\)\)\s*\}",
-        "IdleStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),",
+        r"ServicedStop::RootExit\(exit\) => \{.*?Ok\(GuestIdleExit::Idle\(exit\.into_settled\(\)\)\)\s*\}",
+        "ServicedStop::RootExit(exit) => Ok(GuestIdleExit::RootExit(exit)),",
     )
 elif mutation == "M-no-publish":
     # The lane settles the slot but never publishes the run's terminal.
