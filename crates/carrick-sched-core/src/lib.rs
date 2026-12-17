@@ -2059,6 +2059,51 @@ const HOST_FAIRNESS_OWNER_BIT: u32 = 1 << 1;
 /// slice if a mid-EL1 fairness kick bounced the boundary before EL0 ran (#4142).
 const HOST_SLICE_REFRESH_BIT: u32 = 1 << 2;
 
+/// Proof that its holder acts for a preemption driver whose thread is running
+/// and serves fairness for host-loaded slots (#4142). The only way to assert
+/// [`ZoneTables::slot_host_fairness_owner`]: safe code cannot mint, copy or
+/// clone one, and retiring the owner consumes it.
+///
+/// ```compile_fail,E0133
+/// let _grant = carrick_sched_core::HostFairnessGrant::new_for_running_driver();
+/// ```
+/// ```compile_fail,E0451
+/// let _grant = carrick_sched_core::HostFairnessGrant { _sealed: () };
+/// ```
+/// ```compile_fail,E0599
+/// fn duplicate(grant: &carrick_sched_core::HostFairnessGrant) {
+///     let _second = grant.clone();
+/// }
+/// ```
+/// ```compile_fail,E0382
+/// fn retire_twice(
+///     zone: &carrick_sched_core::ZoneTables,
+///     grant: carrick_sched_core::HostFairnessGrant,
+/// ) {
+///     zone.retire_host_fairness_owner(grant);
+///     zone.retire_host_fairness_owner(grant);
+/// }
+/// ```
+#[derive(Debug)]
+pub struct HostFairnessGrant {
+    _sealed: (),
+}
+
+impl HostFairnessGrant {
+    /// Mint the grant for a running preemption driver.
+    ///
+    /// # Safety
+    ///
+    /// Only the host-fairness claim of a preemption driver whose thread is
+    /// running may mint this, and it must retire it
+    /// ([`ZoneTables::retire_host_fairness_owner`]) before that driver stops
+    /// serving preemption. A grant with no running driver suppresses EL1's
+    /// slice clock with nothing to preempt a spinning host-loaded thread.
+    pub unsafe fn new_for_running_driver() -> Self {
+        Self { _sealed: () }
+    }
+}
+
 impl ZoneSlot {
     /// The executor driving this slot, whether or not it is away.
     pub fn driver(&self) -> Option<u64> {
@@ -6964,9 +7009,28 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         transfer.publish()
     }
 
-    /// Mark whether a neutral host `Scheduler` owns fairness preemption for
-    /// host-loaded slots in this zone (#4141/#4142).
-    pub fn set_host_fairness_owner(&self, enabled: bool) {
+    /// Hand fairness preemption for this zone's host-loaded slots to the
+    /// running preemption driver `grant` stands for (#4141/#4142): EL1 then
+    /// runs no slice clock on such a slot. Only a [`HostFairnessGrant`]
+    /// asserts it; there is no proof-free writer.
+    ///
+    /// ```compile_fail,E0599
+    /// fn assert_without_a_driver(zone: &carrick_sched_core::ZoneTables) {
+    ///     zone.set_host_fairness_owner(true);
+    /// }
+    /// ```
+    pub fn assert_host_fairness_owner(&self, _grant: &HostFairnessGrant) {
+        self.write_host_fairness_owner(true);
+    }
+
+    /// Hand fairness for host-loaded slots back to EL1's slice clock,
+    /// consuming the grant that asserted it.
+    pub fn retire_host_fairness_owner(&self, grant: HostFairnessGrant) {
+        let HostFairnessGrant { _sealed: () } = grant;
+        self.write_host_fairness_owner(false);
+    }
+
+    fn write_host_fairness_owner(&self, enabled: bool) {
         for index in 0..ZONE_SLOTS {
             let word = &self.slots[index].resched_owed;
             if enabled {

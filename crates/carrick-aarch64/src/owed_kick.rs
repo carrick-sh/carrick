@@ -1009,7 +1009,10 @@ mod tests {
         );
         assert!(!zone.slot_host_loaded_on_scheduler(slot));
         assert!(take_slot_resched_sgi_with_host_work(zone, slot, false));
-        zone.set_host_fairness_owner(true);
+        // SAFETY: the fixture stands for the host scheduler's running
+        // preemption driver for the rest of this test.
+        let fairness = unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() };
+        zone.assert_host_fairness_owner(&fairness);
         assert!(zone.slot_host_loaded_on_scheduler(slot));
         zone.owe_resched(slot);
         assert!(

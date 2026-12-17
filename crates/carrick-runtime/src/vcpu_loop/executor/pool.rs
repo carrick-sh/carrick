@@ -1091,7 +1091,7 @@ where
     >,
 {
     scheduler: Arc<Scheduler>,
-    driver: super::preemption::PreemptionDriver,
+    driver: carrick_kernel::kernel::PreemptionDriver,
     handles: Vec<WorkerHandle>,
     receipts: Arc<ReceiptLog>,
     _factory: std::marker::PhantomData<F>,
@@ -1365,14 +1365,13 @@ where
         // roll back: a worker that had already received `Run` parks in the
         // run queue, where a `Stop` command does not reach it. Every later
         // failure drops `driver`, which detaches it again.
-        let driver = super::preemption::PreemptionDriver::start(Arc::clone(&scheduler)).map_err(
-            |error| ExecutorPoolStartError {
+        let driver = carrick_kernel::kernel::PreemptionDriver::start(Arc::clone(&scheduler))
+            .map_err(|error| ExecutorPoolStartError {
                 configured_workers,
                 message: format!("preemption driver start failed: {error}"),
                 driver_error: Some(error),
                 config_error: None,
-            },
-        )?;
+            })?;
         resolver
             .install_scheduler(&scheduler)
             .map_err(|error| ExecutorPoolStartError {

@@ -216,7 +216,7 @@ pub enum PreemptionDriverError {
     #[error("failed to spawn preemption driver thread: {0}")]
     SpawnFailed(String),
     /// Only a scheduler whose preemption driver is attached and not stopped
-    /// may own host fairness ([`crate::kernel::HostFairnessOwner`]).
+    /// may own host fairness (`HostFairnessOwner`).
     #[error("no running preemption driver is attached to this scheduler")]
     NotAttached,
 }
@@ -238,6 +238,10 @@ pub struct PreemptionState {
     pub(crate) clock: Arc<dyn MonotonicClock>,
     pub(crate) shutdown: bool,
     pub(crate) driver_attached: bool,
+    /// The running driver's host-fairness claim, taken by its own thread
+    /// (`Scheduler::serve_preemption_driver`) and retired by
+    /// [`Self::stop_driver`], which every detach follows.
+    pub(crate) host_fairness: Option<super::HostFairnessOwner>,
 }
 
 impl fmt::Debug for PreemptionState {
@@ -253,6 +257,7 @@ impl fmt::Debug for PreemptionState {
             .field("clock", &self.clock)
             .field("shutdown", &self.shutdown)
             .field("driver_attached", &self.driver_attached)
+            .field("host_fairness", &self.host_fairness.is_some())
             .finish()
     }
 }
@@ -270,6 +275,7 @@ impl PreemptionState {
             clock,
             shutdown: false,
             driver_attached: false,
+            host_fairness: None,
         }
     }
 
@@ -445,8 +451,11 @@ impl PreemptionState {
             .any(|r| now.saturating_duration_since(r.start) >= r.budget.quantum())
     }
 
+    /// Stop the driver. Its fairness claim retires here, atomically with
+    /// the stop: a stopped driver never holds host fairness.
     pub fn stop_driver(&mut self) {
         self.shutdown = true;
+        drop(self.host_fairness.take());
     }
 
     pub fn is_shutdown(&self) -> bool {
