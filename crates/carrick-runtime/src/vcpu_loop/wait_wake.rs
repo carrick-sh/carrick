@@ -862,7 +862,7 @@ impl HvpatchRuntimeDirectory {
         let zone = carrick_el1_abi::zone_tables().ok_or_else(|| {
             RuntimeError::Configuration("native deadline zone unavailable".into())
         })?;
-        let target = super::zone::NativeDeadlineTarget::new(zone, Box::new(authority.clone()))
+        let target = crate::deadline_driver::NativeParks::hosted(zone, Box::new(authority.clone()))
             .ok_or_else(|| {
                 RuntimeError::Configuration(
                     "native deadline counter calibration unavailable".into(),

@@ -96,6 +96,7 @@ vm_free = [
   "carrick-sched-core::tests::native_deadline_contended_cleanup_keeps_owned_resolution_until_release",
   "carrick-sched-core::object_wait::host_tests::native_epoll_departure_preserves_timer_until_notification",
   "carrick-sched-core::object_wait::host_tests::native_epoll_departure_timeout_drains_enrollment_and_retains_operation",
+  "carrick-runtime::deadline_driver::tests::cpl0_native_deadline_survives_adoption_at_the_same_tick",
   "carrick-runtime::deadline_driver::tests::hosted_native_deadline_uses_monotonic_ticks_and_retains_mapping",
   "carrick-runtime::deadline_driver::tests::native_deadline_expires_at_the_first_due_tick",
   "carrick-runtime::vcpu_loop::executor::carrier::soft_a64::switched_native_el0_tests::serial_host_soft_native_deadline_uses_the_seat_virtual_counter",

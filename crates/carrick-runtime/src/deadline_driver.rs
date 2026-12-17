@@ -24,11 +24,114 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use carrick_el1_abi::ZoneTables;
+use carrick_guest_arch::CounterTick;
 use parking_lot::{Condvar, Mutex};
 
 pub(crate) trait DeadlineTarget: Send + Sync + 'static {
     fn remaining(&self) -> Option<Duration>;
     fn expire(&self);
+}
+
+/// Mechanics of the guest counter on which the slot armed its park.
+pub(crate) trait GuestCounter: Send + Sync + 'static {
+    fn now(&self) -> CounterTick;
+    fn until(&self, deadline: CounterTick) -> Duration;
+}
+
+/// A persistent carrier pins its published tables until the worker joins.
+/// A scoped carrier instead exposes its zone only while scheduling is enabled.
+struct MappedZone {
+    zone: &'static ZoneTables,
+    _mapping: Box<dyn Send + Sync>,
+}
+
+pub(crate) struct NativeParks<C> {
+    clock: C,
+    mapped: Option<MappedZone>,
+}
+
+impl<C: GuestCounter> NativeParks<C> {
+    pub(crate) fn current(clock: C) -> Self {
+        Self {
+            clock,
+            mapped: None,
+        }
+    }
+
+    fn zone(&self) -> Option<&ZoneTables> {
+        match &self.mapped {
+            Some(mapped) => Some(mapped.zone),
+            None => carrick_kernel::el1_zone::zone(),
+        }
+    }
+}
+
+impl<C: GuestCounter> DeadlineTarget for NativeParks<C> {
+    fn remaining(&self) -> Option<Duration> {
+        let park = self.zone()?.native_timed_park()?;
+        Some(self.clock.until(park.deadline))
+    }
+
+    fn expire(&self) {
+        if let Some(zone) = self.zone() {
+            carrick_kernel::el1_zone::expire_native_timers(zone, self.clock.now());
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+mod hosted {
+    use super::*;
+    use carrick_host::clock::{TickScale, monotonic_ticks, tick_scale};
+    use std::num::NonZeroU32;
+
+    pub(crate) struct HostCounter {
+        numer: NonZeroU32,
+        denom: NonZeroU32,
+    }
+
+    impl HostCounter {
+        pub(super) fn new(scale: TickScale) -> Option<Self> {
+            Some(Self {
+                numer: NonZeroU32::new(scale.numer)?,
+                denom: NonZeroU32::new(scale.denom)?,
+            })
+        }
+
+        pub(super) fn duration(&self, ticks: u64) -> Duration {
+            // A sub-nanosecond residual must sleep, not spin on the index.
+            let ns = (u128::from(ticks) * u128::from(self.numer.get()))
+                .div_ceil(u128::from(self.denom.get()));
+            Duration::from_nanos(u64::try_from(ns).unwrap_or(u64::MAX))
+        }
+    }
+
+    impl GuestCounter for HostCounter {
+        fn now(&self) -> CounterTick {
+            CounterTick::new(monotonic_ticks())
+        }
+
+        fn until(&self, deadline: CounterTick) -> Duration {
+            self.duration(deadline.raw().saturating_sub(self.now().raw()))
+        }
+    }
+
+    impl NativeParks<HostCounter> {
+        /// Validate the host timebase before an executor can transfer a park.
+        pub(crate) fn hosted(
+            zone: &'static ZoneTables,
+            mapping: Box<dyn Send + Sync>,
+        ) -> Option<Self> {
+            Some(Self {
+                mapped: Some(MappedZone {
+                    zone,
+                    _mapping: mapping,
+                }),
+                ..Self::current(HostCounter::new(tick_scale()?)?)
+            })
+        }
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +220,7 @@ impl Drop for DeadlineDriver {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 pub(crate) mod tests {
+    use super::hosted::HostCounter;
     use super::*;
     use carrick_sched_core::{
         Claim, Handback, RecordRef, ShortLockSpin, SlotId, ThreadIdentity, ZoneTables,
@@ -185,7 +289,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         let guard = zone
-            .lock(ZoneTables::<C>::bucket_of(1, 0x4400), &ShortLockSpin)
+            .lock(
+                ZoneTables::<C>::bucket_of_with_context(1, 0x4400),
+                &ShortLockSpin,
+            )
             .unwrap();
         zone.enqueue(&guard, record, seq, 1, 0x4400, u32::MAX, 0)
             .unwrap();
@@ -314,6 +421,59 @@ pub(crate) mod tests {
             assert_eq!(target.remaining(), None);
             assert_eq!(zone.timer_node_count(), 0);
         });
+    }
+
+    /// CPL0 borrows the same heap while the boot CPU is away. An eligible
+    /// peer adopts the park before its guest timer check (#3563).
+    #[test]
+    fn cpl0_native_deadline_survives_adoption_at_the_same_tick() {
+        use carrick_sched_core::{OwedPasses, ParkedContextWords, WakeEffects};
+        // SAFETY: all-zero is the initial CPL0 zone representation.
+        let zone = unsafe {
+            carrick_test_support::ZeroedBox::<ZoneTables<ParkedContextWords>>::new_zeroed()
+        };
+        let slot = SlotId::new(0);
+        let peer = SlotId::new(1);
+        let passes = OwedPasses::new();
+        for (seat, cpu) in [(slot, 1), (peer, 0)] {
+            zone.drive(seat, u64::from(cpu) + 1, &passes);
+            zone.publish_slot(seat, 1, Some(cpu), 0, &passes);
+            zone.enter_guest(seat);
+        }
+        let deadline = 0x8123_4567_89ab_cdef;
+        let result = 0xfedc_ba98_0000_0001;
+        let exact = park(&zone, slot, 44, deadline, result);
+        assert_eq!(zone.lend_slot_timers(slot), 1);
+        assert!(!zone.native_timer_due(CounterTick::new(deadline - 1)));
+        assert!(zone.native_timer_due(CounterTick::new(deadline)));
+        assert_eq!(zone.adopt_carrier_deadlines(peer), 1);
+        assert_eq!(zone.native_timed_park(), None);
+        assert_eq!(zone.timer_owner(peer).unwrap().record, exact);
+        let expire = |now| {
+            zone.expire_timer_and_rearm(
+                peer,
+                now,
+                result,
+                1,
+                &|_| unreachable!(),
+                &passes,
+                &mut WakeEffects::default(),
+            )
+        };
+        assert_eq!(
+            expire(deadline - 1),
+            Some(deadline),
+            "lost adopted deadline"
+        );
+        assert!(matches!(
+            zone.live(exact).unwrap().claim(),
+            Claim::Parked { .. }
+        ));
+        assert_eq!(expire(deadline), None, "late guest expiry");
+        let rec = zone.live(exact).unwrap();
+        assert_eq!(rec.result(), result);
+        assert!(matches!(rec.claim(), Claim::Queued { slot, .. } if slot == peer));
+        assert_eq!(zone.timer_node_count(), 0);
     }
 
     /// Uses the real indexed timer and futex enrollment, with no live vCPU,

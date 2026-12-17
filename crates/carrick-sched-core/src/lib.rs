@@ -6924,13 +6924,25 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         })
     }
 
+    fn first_timer(&self, serving: timer_index::Serving) -> Option<timer_index::Ticket> {
+        self.timers
+            .minimum(serving, |ticket| self.timer_ticket_live(ticket))
+    }
+
+    /// The host server and a guest CPU (including one that adopted a lent
+    /// park) agree on the first tick at which a live ticket can expire.
+    fn due_timer(
+        &self,
+        serving: timer_index::Serving,
+        now: CounterTick,
+    ) -> Option<timer_index::Ticket> {
+        self.first_timer(serving)
+            .filter(|ticket| ticket.deadline <= now.raw())
+    }
+
     /// The earliest authenticated timed park served by this slot.
     pub fn timer_owner(&self, slot: SlotId) -> Option<TimerOwner> {
-        let ticket = self
-            .timers
-            .minimum(timer_index::Serving::SlotTimer(slot), |ticket| {
-                self.timer_ticket_live(ticket)
-            })?;
+        let ticket = self.first_timer(timer_index::Serving::SlotTimer(slot))?;
         Some(TimerOwner {
             record: ticket.record,
             seq: ticket.seq,
@@ -7002,11 +7014,17 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Minimum of the carrier heap, independent of every slot's lifetime.
     pub fn native_timed_park(&self) -> Option<NativeTimedPark> {
-        let ticket = self
-            .timers
-            .minimum(timer_index::Serving::CarrierDeadline, |ticket| {
-                self.timer_ticket_live(ticket)
-            })?;
+        self.native_park(self.first_timer(timer_index::Serving::CarrierDeadline)?)
+    }
+
+    /// Whether the carrier has more work at this reading, even if a
+    /// concurrent wake won the previous ticket.
+    pub fn native_timer_due(&self, now: CounterTick) -> bool {
+        self.due_timer(timer_index::Serving::CarrierDeadline, now)
+            .is_some()
+    }
+
+    fn native_park(&self, ticket: timer_index::Ticket) -> Option<NativeTimedPark> {
         let rec = self.live(ticket.record)?;
         Some(NativeTimedPark {
             record: ticket.record,
@@ -7029,10 +7047,8 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         wait: &impl LockWait<C>,
         completion: &dyn Fn(object_wait::OwnedObjectWakeEffects<'_, C>),
     ) -> Option<RecordRef> {
-        let park = self.native_timed_park()?;
-        if park.deadline.raw() > now.raw() {
-            return None;
-        }
+        let ticket = self.due_timer(timer_index::Serving::CarrierDeadline, now)?;
+        let park = self.native_park(ticket)?;
         let rec = self.live(park.record)?;
         let transfer = self.begin_host_transfer(park.record, Claim::Parked { seq: park.seq })?;
         match park.completion {
@@ -7133,10 +7149,7 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
 
     /// Earliest live deadline, pruning cancelled or completed park leases.
     pub fn timer_deadline(&self, slot: SlotId) -> Option<u64> {
-        self.timers
-            .minimum(timer_index::Serving::SlotTimer(slot), |ticket| {
-                self.timer_ticket_live(ticket)
-            })
+        self.first_timer(timer_index::Serving::SlotTimer(slot))
             .map(|ticket| ticket.deadline)
     }
 
@@ -7220,17 +7233,11 @@ impl<C: Copy + Send + Sync + zerocopy::FromZeros> ZoneTables<C> {
         // A due process alarm leaves the hardware deadline here, on every
         // ISA's expiry path, and waits for this vCPU's next ingress drain.
         self.process_alarm.claim(now);
-        let Some(ticket) = self
-            .timers
-            .minimum(timer_index::Serving::SlotTimer(slot), |ticket| {
-                self.timer_ticket_live(ticket)
-            })
+        let Some(ticket) =
+            self.due_timer(timer_index::Serving::SlotTimer(slot), CounterTick::new(now))
         else {
             return Ok(false);
         };
-        if ticket.deadline > now {
-            return Ok(false);
-        }
         let record = ticket.record.id;
         let seq = ticket.seq;
         let Some(rec) = self.live(ticket.record) else {
