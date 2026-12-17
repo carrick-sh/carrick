@@ -15,9 +15,9 @@ impl<'scheduler> RunningDriver<'scheduler> {
         self.scheduler
     }
 
-    fn serve(self, started: std::sync::mpsc::SyncSender<()>) {
+    fn serve(self, started: std::sync::mpsc::SyncSender<bool>) {
         let admitted = Scheduler::claim_host_fairness(&self);
-        let _ = started.send(());
+        let _ = started.send(admitted);
         if admitted {
             while let PreemptionWork::Due(requests) = self.scheduler.wait_preemption_work() {
                 for request in requests {
@@ -145,13 +145,17 @@ impl PreemptionDriver {
         // The driver thread runs and has settled its own fairness claim
         // (taken, or refused on a scheduler already closed): `start` returns
         // only after that ordering edge.
-        if claimed.recv().is_err() {
+        let admission = claimed.recv();
+        if admission != Ok(true) {
             scheduler.stop_preemption_driver();
             let _ = thread.join();
             scheduler.detach_preemption_driver();
-            return Err(PreemptionDriverError::SpawnFailed(
-                "preemption driver thread exited before it ran".to_string(),
-            ));
+            return Err(match admission {
+                Ok(false) => PreemptionDriverError::FairnessZoneClaimed,
+                _ => PreemptionDriverError::SpawnFailed(
+                    "preemption driver thread exited before it ran".to_string(),
+                ),
+            });
         }
 
         Ok(Self {
