@@ -3849,6 +3849,14 @@ struct SoftRunSeat {
     handoffs: AtomicU64,
 }
 
+// Attribute requests to the actual issuing thread. A whole-run IRQ census
+// includes unrelated senders and coalesces simultaneous requests (#4208).
+#[cfg(feature = "test-support")]
+std::thread_local! {
+    static RESCHEDULES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static CANCELLATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl SoftRunSeat {
     fn new(mpidr: u64) -> Self {
         Self {
@@ -3864,6 +3872,8 @@ impl SoftRunSeat {
 
     /// Request the vCPU leave `run`, and end a WFI park.
     fn kick(&self) {
+        #[cfg(feature = "test-support")]
+        CANCELLATIONS.set(CANCELLATIONS.get() + 1);
         self.control.kick();
         self.ring();
     }
@@ -3929,6 +3939,8 @@ impl VcpuKick for SoftKickHandle {
 
 impl SoftKickHandle {
     pub(crate) fn reschedule(&self) {
+        #[cfg(feature = "test-support")]
+        RESCHEDULES.set(RESCHEDULES.get() + 1);
         self.seat.control.request_reschedule();
         self.seat.ring();
     }
@@ -3942,6 +3954,13 @@ impl SoftKickHandle {
 
 #[cfg(any(test, feature = "test-support"))]
 impl SoftKickHandle {
+    /// Scheduling prompts and raw cancellations issued on this host thread.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn requests_on_current_thread() -> (u64, u64) {
+        (RESCHEDULES.get(), CANCELLATIONS.get())
+    }
+
     /// The SGIs (one bit per INTID 0-15) other seats delivered to this seat
     /// that its redistributor has not taken yet: what a witness reads to
     /// order a delivery against the sender's next block (#3409).
