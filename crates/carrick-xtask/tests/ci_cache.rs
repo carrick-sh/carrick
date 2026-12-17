@@ -2385,3 +2385,1062 @@ fn soft_aarch64_native_unifies_single_release_build_within_existing_timeout() {
         "ELF locator must fail when carrick-el1 ELF file does not exist"
     );
 }
+
+const GHCR_MIRROR_PATCH_PATH: &str = "docs/ci/patches/4176-ghcr-mirrors.patch";
+const GHCR_MIRROR_MANIFEST_PATH: &str = "docs/ci/mirror-images.toml";
+
+fn load_workflow_with_optional_patch(
+    root: &std::path::Path,
+    workflow_rel: &str,
+    patch_rel: &str,
+) -> String {
+    let patch = root.join(patch_rel);
+    if patch.exists() && !patch_already_applied(root, &patch) {
+        let temp = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(init.status.success(), "git init failed in tempdir");
+        let dst = temp.path().join(workflow_rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(root.join(workflow_rel), &dst).unwrap();
+        let applied = std::process::Command::new("git")
+            .current_dir(temp.path())
+            .args(["apply", patch.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            applied.status.success(),
+            "git apply {patch_rel} failed: {}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        std::fs::read_to_string(dst).unwrap()
+    } else {
+        std::fs::read_to_string(root.join(workflow_rel)).unwrap()
+    }
+}
+
+/// #4176: every hosted CI workflow, fixture fetch script, and language-suite
+/// Dockerfile must reference only digest-pinned `ghcr.io/carrick-sh/ci-mirror/*`
+/// images declared in `docs/ci/mirror-images.toml` — zero Docker Hub pulls and
+/// zero unpinned tags.
+#[test]
+fn hosted_ci_images_are_pinned_to_ghcr_ci_mirror_manifest() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let manifest_path = root.join(GHCR_MIRROR_MANIFEST_PATH);
+    let manifest_raw = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("missing {}: {e}", manifest_path.display()));
+    let parsed: toml::Value = toml::from_str(&manifest_raw).expect("valid TOML manifest");
+    let images = parsed
+        .get("images")
+        .and_then(toml::Value::as_array)
+        .expect("mirror-images.toml must define [[images]] array");
+    assert!(
+        images.len() >= 6,
+        "mirror-images.toml must declare all 6 pinned CI mirror entries, got {}",
+        images.len()
+    );
+
+    let mut manifest_digests = std::collections::BTreeMap::<String, String>::new();
+    let mut mirror_repos = std::collections::BTreeSet::<String>::new();
+    for entry in images {
+        let name = entry["name"].as_str().expect("image.name");
+        let mirror_repo = entry["mirror_repo"].as_str().expect("image.mirror_repo");
+        let digest = entry["digest"].as_str().expect("image.digest");
+        let upstream_registry = entry["upstream_registry"]
+            .as_str()
+            .expect("image.upstream_registry");
+        assert_eq!(
+            upstream_registry, "registry-1.docker.io",
+            "{name}: upstream_registry must be registry-1.docker.io, got {upstream_registry}"
+        );
+        let _upstream_repo = entry["upstream_repo"]
+            .as_str()
+            .expect("image.upstream_repo");
+        let _upstream_tag = entry["upstream_tag"].as_str().expect("image.upstream_tag");
+        let _mirror_tag = entry["mirror_tag"].as_str().expect("image.mirror_tag");
+        let _media_type = entry["media_type"].as_str().expect("image.media_type");
+        assert!(
+            mirror_repo.starts_with("ghcr.io/carrick-sh/ci-mirror/"),
+            "{name}: mirror_repo must live under ghcr.io/carrick-sh/ci-mirror/: {mirror_repo}"
+        );
+        let hex = digest
+            .strip_prefix("sha256:")
+            .unwrap_or_else(|| panic!("{name}: digest must start with sha256:, got {digest}"));
+        assert!(
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}: invalid sha256 digest {digest}"
+        );
+        mirror_repos.insert(mirror_repo.to_owned());
+        let prev = manifest_digests.insert(digest.to_owned(), mirror_repo.to_owned());
+        assert!(prev.is_none(), "duplicate digest in manifest: {digest}");
+    }
+    for required_repo in [
+        "ghcr.io/carrick-sh/ci-mirror/registry",
+        "ghcr.io/carrick-sh/ci-mirror/python",
+        "ghcr.io/carrick-sh/ci-mirror/golang",
+        "ghcr.io/carrick-sh/ci-mirror/debian",
+    ] {
+        assert!(
+            mirror_repos.contains(required_repo),
+            "mirror-images.toml missing required mirror repo {required_repo}"
+        );
+    }
+
+    let soft_suites_yml = load_workflow_with_optional_patch(
+        &root,
+        ".github/workflows/soft-a64-suites.yml",
+        GHCR_MIRROR_PATCH_PATH,
+    );
+    let ci_yml = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let dispatch_yml =
+        std::fs::read_to_string(root.join(".github/workflows/soft-a64-dispatch.yml")).unwrap();
+    let fetch_py = std::fs::read_to_string(root.join("scripts/ci/fetch-arm64-python.sh")).unwrap();
+    let cpython_df = std::fs::read_to_string(root.join("docker/cpython-test/Dockerfile")).unwrap();
+    let go_df = std::fs::read_to_string(root.join("docker/go-conformance/Dockerfile")).unwrap();
+    let node_df =
+        std::fs::read_to_string(root.join("docker/nodejs-conformance/Dockerfile")).unwrap();
+    let suites_rs =
+        std::fs::read_to_string(root.join("crates/carrick-xtask/src/soft_a64_suites.rs")).unwrap();
+
+    // No hosted workflow, fetch script, or language-suite Dockerfile may pull
+    // from Docker Hub or use unpinned upstream tags.
+    for (label, content) in [
+        (".github/workflows/soft-a64-suites.yml", &soft_suites_yml),
+        (".github/workflows/ci.yml", &ci_yml),
+        (".github/workflows/soft-a64-dispatch.yml", &dispatch_yml),
+        ("scripts/ci/fetch-arm64-python.sh", &fetch_py),
+        ("docker/cpython-test/Dockerfile", &cpython_df),
+        ("docker/go-conformance/Dockerfile", &go_df),
+        ("docker/nodejs-conformance/Dockerfile", &node_df),
+    ] {
+        for forbidden in [
+            "docker.io",
+            "auth.docker.io",
+            "registry-1.docker.io",
+            " registry:2",
+            "FROM python:",
+            "FROM golang:",
+            "FROM debian:",
+        ] {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.starts_with('#') {
+                    continue;
+                }
+                assert!(
+                    !line.contains(forbidden),
+                    "{label} must not reference `{forbidden}` (use ghcr.io/carrick-sh/ci-mirror/* pinned by manifest digest):\n  {line}"
+                );
+            }
+        }
+    }
+
+    // Every `FROM` instruction in the three language-suite Dockerfiles must use
+    // `ghcr.io/carrick-sh/ci-mirror/...` pinned by `@sha256:...` (or the
+    // digest-pinned `CPYTHON_BASE_IMAGE@CPYTHON_BASE_DIGEST` args).
+    assert!(
+        cpython_df.contains("ARG CPYTHON_BASE_IMAGE=ghcr.io/carrick-sh/ci-mirror/python"),
+        "docker/cpython-test/Dockerfile must default CPYTHON_BASE_IMAGE to ghcr.io/carrick-sh/ci-mirror/python"
+    );
+    assert!(
+        cpython_df.contains("FROM ${CPYTHON_BASE_IMAGE}@${CPYTHON_BASE_DIGEST}"),
+        "docker/cpython-test/Dockerfile must pin FROM by CPYTHON_BASE_IMAGE@CPYTHON_BASE_DIGEST"
+    );
+    for (label, df, repo) in [
+        (
+            "docker/go-conformance/Dockerfile",
+            &go_df,
+            "ghcr.io/carrick-sh/ci-mirror/golang@sha256:",
+        ),
+        (
+            "docker/nodejs-conformance/Dockerfile",
+            &node_df,
+            "ghcr.io/carrick-sh/ci-mirror/debian@sha256:",
+        ),
+    ] {
+        assert!(
+            df.lines()
+                .any(|l| l.trim().starts_with("FROM ") && l.contains(repo)),
+            "{label} must pull FROM {repo}<digest>"
+        );
+    }
+    assert!(
+        soft_suites_yml.contains("ghcr.io/carrick-sh/ci-mirror/registry@sha256:"),
+        "soft-a64-suites.yml must run local registry from ghcr.io/carrick-sh/ci-mirror/registry@sha256:<digest>"
+    );
+
+    // Every pinned mirror digest referenced across workflows, fetch script,
+    // Dockerfiles, and xtask build-arg overrides must appear in
+    // docs/ci/mirror-images.toml with its matching mirror_repo, and every
+    // manifest entry must be referenced by at least one consumer.
+    let mirror_ref_re =
+        regex::Regex::new(r"(ghcr\.io/carrick-sh/ci-mirror/[a-z0-9_-]+)@(sha256:[0-9a-f]{64})")
+            .unwrap();
+    let digest_arg_re = regex::Regex::new(r"CPYTHON_BASE_DIGEST=(sha256:[0-9a-f]{64})").unwrap();
+    let fetch_sha_re = regex::Regex::new(r"manifest_sha256=([0-9a-f]{64})").unwrap();
+    let mut seen_digests = std::collections::BTreeSet::<String>::new();
+
+    for (label, content) in [
+        (".github/workflows/soft-a64-suites.yml", &soft_suites_yml),
+        ("docker/go-conformance/Dockerfile", &go_df),
+        ("docker/nodejs-conformance/Dockerfile", &node_df),
+    ] {
+        for cap in mirror_ref_re.captures_iter(content) {
+            let repo = &cap[1];
+            let digest = &cap[2];
+            let expected_repo = manifest_digests.get(digest).unwrap_or_else(|| {
+                panic!(
+                    "{label} references digest {digest} not declared in {GHCR_MIRROR_MANIFEST_PATH}"
+                )
+            });
+            assert_eq!(
+                expected_repo, repo,
+                "{label}: digest {digest} belongs to {expected_repo}, not {repo}"
+            );
+            seen_digests.insert(digest.to_owned());
+        }
+    }
+    for (label, content) in [
+        ("docker/cpython-test/Dockerfile", &cpython_df),
+        ("crates/carrick-xtask/src/soft_a64_suites.rs", &suites_rs),
+    ] {
+        for cap in digest_arg_re.captures_iter(content) {
+            let digest = &cap[1];
+            let expected_repo = manifest_digests.get(digest).unwrap_or_else(|| {
+                panic!("{label} references CPYTHON_BASE_DIGEST {digest} not declared in {GHCR_MIRROR_MANIFEST_PATH}")
+            });
+            assert_eq!(
+                expected_repo, "ghcr.io/carrick-sh/ci-mirror/python",
+                "{label}: digest {digest} belongs to {expected_repo}"
+            );
+            seen_digests.insert(digest.to_owned());
+        }
+    }
+    for cap in fetch_sha_re.captures_iter(&fetch_py) {
+        let digest = format!("sha256:{}", &cap[1]);
+        let expected_repo = manifest_digests.get(&digest).unwrap_or_else(|| {
+            panic!(
+                "fetch-arm64-python.sh digest {digest} not declared in {GHCR_MIRROR_MANIFEST_PATH}"
+            )
+        });
+        assert_eq!(expected_repo, "ghcr.io/carrick-sh/ci-mirror/python");
+        seen_digests.insert(digest);
+    }
+
+    for digest in manifest_digests.keys() {
+        assert!(
+            seen_digests.contains(digest),
+            "mirror-images.toml entry {digest} is unused by any workflow/Dockerfile/fetch script"
+        );
+    }
+}
+
+/// #4176: `scripts/ci/fetch-arm64-python.sh` completes end-to-end with Docker
+/// Hub completely unreachable (stubs fail closed on any `docker.io` contact),
+/// verifying real `sha256sum --check --strict` on the exact GHCR manifest bytes
+/// and refusing tampered manifests before any `docker pull`.
+#[test]
+fn fetch_arm64_python_pulls_only_from_ghcr_mirror_with_docker_hub_unreachable() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("scripts/ci/fetch-arm64-python.sh");
+    let manifest_fixture =
+        root.join("crates/carrick-xtask/tests/fixtures/arm64-python-manifest.json");
+    let expected_sha = "c61cffc3bacb94ed026ff8b45d5114b7693dd0420baca0a1ace0e3d0ce9035fd";
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let curl_log = tmp.path().join("curl.log");
+    let docker_log = tmp.path().join("docker.log");
+
+    // Prepare a real tar stream containing a marker file so `docker export | tar`
+    // exercises the production pipeline end-to-end.
+    let tar_src = tmp.path().join("rootfs-src");
+    std::fs::create_dir_all(&tar_src).unwrap();
+    std::fs::write(tar_src.join("hello.txt"), b"ok\n").unwrap();
+    let sample_tar = tmp.path().join("sample.tar");
+    let tar_status = std::process::Command::new("tar")
+        .args([
+            "-cf",
+            sample_tar.to_str().unwrap(),
+            "-C",
+            tar_src.to_str().unwrap(),
+            ".",
+        ])
+        .status()
+        .unwrap();
+    assert!(tar_status.success());
+
+    carrick_test_support::executable::write_executable(
+        bin.join("curl"),
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in *docker.io*) echo \"FORBIDDEN DOCKER HUB CONTACT: $a\" >&2; exit 99 ;; esac\n\
+             done\n\
+             out=\"\"\n\
+             url=\"\"\n\
+             while (( $# > 0 )); do\n\
+               case \"$1\" in\n\
+                 --output|-o) out=\"$2\"; shift 2 ;;\n\
+                 --header|-H) shift 2 ;;\n\
+                 http://*|https://*) url=\"$1\"; shift ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             case \"$url\" in\n\
+               \"https://ghcr.io/token?service=ghcr.io&scope=repository:carrick-sh/ci-mirror/python:pull\")\n\
+                 printf '{{\"token\":\"ghcr-anon-token\"}}\\n'\n\
+                 ;;\n\
+               \"https://ghcr.io/v2/carrick-sh/ci-mirror/python/manifests/sha256:{expected_sha}\")\n\
+                 if [ \"${{TAMPER_MANIFEST:-0}}\" = \"1\" ]; then\n\
+                   printf '{{\"tampered\":true}}\\n' > \"$out\"\n\
+                 else\n\
+                   cp '{}' \"$out\"\n\
+                 fi\n\
+                 ;;\n\
+               *)\n\
+                 echo \"UNEXPECTED URL: $url\" >&2; exit 98\n\
+                 ;;\n\
+             esac\n",
+            curl_log.display(),
+            manifest_fixture.display()
+        ),
+    );
+    carrick_test_support::executable::write_executable(
+        bin.join("docker"),
+        format!(
+            "#!/usr/bin/env bash\n\
+             set -euo pipefail\n\
+             printf '%s\\n' \"$*\" >> '{}'\n\
+             for a in \"$@\"; do\n\
+               case \"$a\" in *docker.io*) echo \"FORBIDDEN DOCKER HUB PULL: $a\" >&2; exit 99 ;; esac\n\
+             done\n\
+             case \"$1\" in\n\
+               pull) exit 0 ;;\n\
+               create) echo \"cid-test-123\" ;;\n\
+               export) cat '{}' ;;\n\
+               rm) exit 0 ;;\n\
+               *) echo \"unexpected docker subcmd: $*\" >&2; exit 97 ;;\n\
+             esac\n",
+            docker_log.display(),
+            sample_tar.display()
+        ),
+    );
+
+    let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    // Positive: completes cleanly with zero Docker Hub contact.
+    let out_root = tmp.path().join("py-root");
+    let ok = std::process::Command::new(&script)
+        .arg(&out_root)
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "fetch-arm64-python.sh failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(
+        std::fs::read(out_root.join(".carrick-image-manifest.json")).unwrap(),
+        std::fs::read(&manifest_fixture).unwrap(),
+        "installed manifest bytes must match pinned digest exactly"
+    );
+    assert!(out_root.join("hello.txt").is_file());
+    let docker_calls = std::fs::read_to_string(&docker_log).unwrap();
+    assert!(
+        docker_calls.contains(&format!(
+            "pull --platform linux/arm64 ghcr.io/carrick-sh/ci-mirror/python@sha256:{expected_sha}"
+        )),
+        "expected GHCR digest pull, got:\n{docker_calls}"
+    );
+
+    // Negative: tampered manifest bytes must fail sha256sum before any docker pull.
+    let _ = std::fs::remove_file(&docker_log);
+    let bad_root = tmp.path().join("py-root-bad");
+    let bad = std::process::Command::new(&script)
+        .arg(&bad_root)
+        .env("PATH", &path_env)
+        .env("TAMPER_MANIFEST", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "tampered manifest must fail sha256sum check"
+    );
+    assert!(
+        !docker_log.exists(),
+        "tampered manifest must abort before invoking docker"
+    );
+    assert!(
+        !bad_root.join(".carrick-image-manifest.json").exists(),
+        "tampered manifest must not be installed"
+    );
+}
+
+/// #4176: `scripts/ci/mirror-ghcr-images.py` copies single-arch OCI manifests
+/// and multi-arch OCI indexes preserving exact byte-for-byte digests, is
+/// strictly idempotent on re-run (0 upload requests), and fails closed on
+/// upstream digest mismatch, mirror header mismatch, and mirror GET body
+/// digest mismatch (even when mirror Digest headers match).
+#[test]
+fn mirror_ghcr_images_script_is_idempotent_and_verifies_exact_digests() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("scripts/ci/mirror-ghcr-images.py");
+    assert!(
+        script.is_file(),
+        "missing mirror script: {}",
+        script.display()
+    );
+    let harness = r#"
+import contextlib, hashlib, http.server, importlib.util, io, json, os, sys, tempfile, threading, urllib.parse, urllib.request
+
+script = sys.argv[1]
+spec = importlib.util.spec_from_file_location("mirror_ghcr_images", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+class RegistryState:
+    def __init__(
+        self,
+        tamper_manifest_digest=False,
+        tamper_verify_head_header=False,
+        tamper_verify_get_header=False,
+        tamper_verify_body=False,
+    ):
+        self.blobs = {}       # (repo, digest) -> bytes
+        self.manifests = {}   # (repo, ref) -> (content_type, bytes)
+        self.uploads = {}     # upload_id -> (repo, bytearray)
+        self.puts = 0
+        self.posts = 0
+        self.tamper_manifest_digest = tamper_manifest_digest
+        self.tamper_verify_head_header = tamper_verify_head_header
+        self.tamper_verify_get_header = tamper_verify_get_header
+        self.tamper_verify_body = tamper_verify_body
+
+def make_handler(state):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_HEAD(self):
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            # /v2/<repo...>/manifests/<ref> or /v2/<repo...>/blobs/<digest>
+            if len(parts) >= 4 and parts[0] == "v2":
+                kind = parts[-2]
+                ref = parts[-1]
+                repo = "/".join(parts[1:-2])
+                if kind == "blobs" and (repo, ref) in state.blobs:
+                    self.send_response(200)
+                    self.send_header("Docker-Content-Digest", ref)
+                    self.send_header("Content-Length", str(len(state.blobs[(repo, ref)])))
+                    self.end_headers()
+                    return
+                if kind == "manifests" and (repo, ref) in state.manifests:
+                    ct, raw = state.manifests[(repo, ref)]
+                    dig = "sha256:" + hashlib.sha256(raw).hexdigest()
+                    if state.tamper_verify_head_header:
+                        dig = "sha256:" + ("0" * 64)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Docker-Content-Digest", dig)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_GET(self):
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            if len(parts) >= 4 and parts[0] == "v2":
+                kind = parts[-2]
+                ref = parts[-1]
+                repo = "/".join(parts[1:-2])
+                if kind == "blobs" and (repo, ref) in state.blobs:
+                    raw = state.blobs[(repo, ref)]
+                    self.send_response(200)
+                    self.send_header("Docker-Content-Digest", ref)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+                if kind == "manifests" and (repo, ref) in state.manifests:
+                    ct, raw = state.manifests[(repo, ref)]
+                    # Authentic digest header from stored manifest before any body tamper.
+                    expected_dig = "sha256:" + hashlib.sha256(raw).hexdigest()
+                    body = raw
+                    if state.tamper_manifest_digest:
+                        body = raw + b" "
+                        dig = "sha256:" + hashlib.sha256(body).hexdigest()
+                    elif state.tamper_verify_body:
+                        # Expected digest header matches, but body bytes are corrupted.
+                        body = raw + b" "
+                        dig = expected_dig
+                    else:
+                        dig = expected_dig
+                    if state.tamper_verify_get_header:
+                        dig = "sha256:" + ("0" * 64)
+                    self.send_response(200)
+                    self.send_header("Content-Type", ct)
+                    self.send_header("Docker-Content-Digest", dig)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            state.posts += 1
+            parts = self.path.split("?", 1)[0].strip("/").split("/")
+            if len(parts) >= 4 and parts[0] == "v2" and parts[-2:] == ["blobs", "uploads"]:
+                repo = "/".join(parts[1:-2])
+                uid = f"u{state.posts}"
+                state.uploads[uid] = (repo, bytearray())
+                self.send_response(202)
+                self.send_header("Location", f"/v2/{repo}/blobs/uploads/{uid}")
+                self.end_headers()
+                return
+            self.send_response(400)
+            self.end_headers()
+
+        def do_PUT(self):
+            state.puts += 1
+            path_only, _, query = self.path.partition("?")
+            parts = path_only.strip("/").split("/")
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length)
+            if len(parts) >= 5 and parts[0] == "v2" and parts[-3:-1] == ["blobs", "uploads"]:
+                uid = parts[-1]
+                repo, buf = state.uploads.pop(uid)
+                buf.extend(body)
+                params = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
+                dig = params["digest"]
+                actual = "sha256:" + hashlib.sha256(buf).hexdigest()
+                if actual != dig:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                state.blobs[(repo, dig)] = bytes(buf)
+                self.send_response(201)
+                self.send_header("Docker-Content-Digest", dig)
+                self.end_headers()
+                return
+            if len(parts) >= 4 and parts[0] == "v2" and parts[-2] == "manifests":
+                ref = parts[-1]
+                repo = "/".join(parts[1:-2])
+                ct = self.headers.get("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+                dig = "sha256:" + hashlib.sha256(body).hexdigest()
+                state.manifests[(repo, ref)] = (ct, body)
+                state.manifests[(repo, dig)] = (ct, body)
+                self.send_response(201)
+                self.send_header("Docker-Content-Digest", dig)
+                self.end_headers()
+                return
+            self.send_response(400)
+            self.end_headers()
+    return Handler
+
+def start_server(state):
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state))
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, f"127.0.0.1:{srv.server_address[1]}"
+
+def run_main_routed(argv, route_map):
+    requests_log = []
+    local_http = urllib.request.HTTPHandler()
+
+    class FailClosedHttp(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            requests_log.append((req.get_method(), req.full_url))
+            raise AssertionError(f"FORBIDDEN PLAINTEXT HTTP REQUEST: {req.get_method()} {req.full_url}")
+
+    class RoutedHttps(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            url = req.full_url
+            requests_log.append((req.get_method(), url))
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme != "https" or parsed.netloc not in route_map:
+                raise AssertionError(f"FORBIDDEN NETWORK REQUEST: {req.get_method()} {url}")
+            target = route_map[parsed.netloc]
+            rewritten_url = urllib.parse.urlunparse(
+                ("http", target, parsed.path, parsed.params, parsed.query, "")
+            )
+            hdrs = {k: v for k, v in req.header_items() if k.lower() != "host"}
+            rewritten = urllib.request.Request(
+                rewritten_url, data=req.data, headers=hdrs, method=req.get_method()
+            )
+            rewritten.timeout = getattr(req, "timeout", 30)
+            return local_http.http_open(rewritten)
+
+    no_redir = urllib.request.build_opener(mod.NoRedirect, RoutedHttps(), FailClosedHttp())
+    default_op = urllib.request.build_opener(RoutedHttps(), FailClosedHttp())
+
+    orig_no_redir = mod._NO_REDIRECT_OPENER
+    has_default_op = hasattr(mod, "_DEFAULT_OPENER")
+    orig_default_op = getattr(mod, "_DEFAULT_OPENER", None)
+    orig_urlopen = urllib.request.urlopen
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rc = 0
+    try:
+        mod._NO_REDIRECT_OPENER = no_redir
+        if has_default_op:
+            mod._DEFAULT_OPENER = default_op
+        urllib.request.urlopen = default_op.open
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = mod.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+            except Exception as exc:
+                err_buf.write(f"{type(exc).__name__}: {exc}\n")
+                rc = 1
+    finally:
+        mod._NO_REDIRECT_OPENER = orig_no_redir
+        if has_default_op:
+            mod._DEFAULT_OPENER = orig_default_op
+        urllib.request.urlopen = orig_urlopen
+
+    return rc, out_buf.getvalue(), err_buf.getvalue(), requests_log
+
+def sha(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+upstream = RegistryState()
+# Single-arch manifest
+cfg1 = b'{"architecture":"arm64","os":"linux"}'
+lay1 = b"layer-one-bytes"
+m1_raw = json.dumps({
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": sha(cfg1), "size": len(cfg1)},
+    "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": sha(lay1), "size": len(lay1)}],
+}).encode()
+m1_dig = sha(m1_raw)
+upstream.blobs[("library/python", sha(cfg1))] = cfg1
+upstream.blobs[("library/python", sha(lay1))] = lay1
+upstream.manifests[("library/python", m1_dig)] = ("application/vnd.oci.image.manifest.v1+json", m1_raw)
+
+# Multi-arch OCI index referencing two child manifests
+child_descs = []
+for arch in ("amd64", "arm64"):
+    c = f'{{"architecture":"{arch}","os":"linux"}}'.encode()
+    l = f"layer-{arch}".encode()
+    mr = json.dumps({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": sha(c), "size": len(c)},
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": sha(l), "size": len(l)}],
+    }).encode()
+    upstream.blobs[("library/registry", sha(c))] = c
+    upstream.blobs[("library/registry", sha(l))] = l
+    upstream.manifests[("library/registry", sha(mr))] = ("application/vnd.oci.image.manifest.v1+json", mr)
+    child_descs.append({
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": sha(mr),
+        "size": len(mr),
+        "platform": {"architecture": arch, "os": "linux"},
+    })
+idx_raw = json.dumps({
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.oci.image.index.v1+json",
+    "manifests": child_descs,
+}).encode()
+idx_dig = sha(idx_raw)
+upstream.manifests[("library/registry", idx_dig)] = ("application/vnd.oci.image.index.v1+json", idx_raw)
+
+mirror = RegistryState()
+up_srv, up_addr = start_server(upstream)
+mi_srv, mi_addr = start_server(mirror)
+routes = {"registry-1.docker.io": up_addr, "ghcr.io": mi_addr}
+
+with tempfile.TemporaryDirectory() as td:
+    manifest_toml = os.path.join(td, "mirror-images.toml")
+    with open(manifest_toml, "w") as f:
+        f.write(f'''
+[[images]]
+name = "python_arm64"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12-slim"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12-slim-arm64"
+digest = "{m1_dig}"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+
+[[images]]
+name = "registry_2"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/registry"
+upstream_tag = "2"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/registry"
+mirror_tag = "2"
+digest = "{idx_dig}"
+media_type = "application/vnd.oci.image.index.v1+json"
+''')
+
+    # 1. First run mirrors both single-arch manifest and multi-arch index.
+    rc1, out1, err1, reqs1 = run_main_routed(["--manifest", manifest_toml], routes)
+    assert rc1 == 0, f"first mirror run failed:\nstdout={out1}\nstderr={err1}"
+    assert ("carrick-sh/ci-mirror/python", m1_dig) in mirror.manifests
+    assert ("carrick-sh/ci-mirror/registry", idx_dig) in mirror.manifests
+    assert ("carrick-sh/ci-mirror/registry", "2") in mirror.manifests
+    first_puts, first_posts = mirror.puts, mirror.posts
+    assert first_puts > 0 and first_posts > 0
+    assert any(u.startswith("https://ghcr.io/v2/carrick-sh/ci-mirror/") for _, u in reqs1)
+
+    # 2. Second run is strictly idempotent: zero new POST/PUT uploads.
+    rc2, out2, err2, _ = run_main_routed(["--manifest", manifest_toml], routes)
+    assert rc2 == 0, f"idempotent re-run failed:\nstdout={out2}\nstderr={err2}"
+    assert mirror.puts == first_puts and mirror.posts == first_posts, (
+        f"re-run was not idempotent: puts {first_puts}->{mirror.puts}, posts {first_posts}->{mirror.posts}"
+    )
+
+    # 3. --verify-only passes when mirror serves exact headers and exact body bytes.
+    rc3v, out3v, err3v, _ = run_main_routed(["--manifest", manifest_toml, "--verify-only"], routes)
+    assert rc3v == 0, f"--verify-only failed:\nstdout={out3v}\nstderr={err3v}"
+    assert "VERIFIED python_arm64" in out3v and "VERIFIED registry_2" in out3v
+
+    # 4. Negative: tampered upstream manifest bytes refused before any push.
+    bad_mirror = RegistryState()
+    bad_up = RegistryState(tamper_manifest_digest=True)
+    bad_up.blobs.update(upstream.blobs)
+    bad_up.manifests.update(upstream.manifests)
+    bu_srv, bu_addr = start_server(bad_up)
+    bm_srv, bm_addr = start_server(bad_mirror)
+    rc4, _, err4, _ = run_main_routed(
+        ["--manifest", manifest_toml],
+        {"registry-1.docker.io": bu_addr, "ghcr.io": bm_addr},
+    )
+    assert rc4 != 0, "tampered upstream manifest must be refused"
+    assert "upstream manifest bytes" in err4, f"expected upstream body mismatch error, got:\n{err4}"
+    assert bad_mirror.puts == 0 and bad_mirror.posts == 0, "must abort before uploading to mirror"
+    bu_srv.shutdown()
+    bm_srv.shutdown()
+
+    # 5. Negative: mirror returning wrong HEAD Docker-Content-Digest must fail closed.
+    bad_head = RegistryState(tamper_verify_head_header=True)
+    bh_srv, bh_addr = start_server(bad_head)
+    rc5, _, err5, _ = run_main_routed(
+        ["--manifest", manifest_toml],
+        {"registry-1.docker.io": up_addr, "ghcr.io": bh_addr},
+    )
+    assert rc5 != 0, "mirror returning mismatched HEAD Docker-Content-Digest must fail closed"
+    assert "mirror HEAD digest mismatch" in err5, f"expected mirror HEAD mismatch error, got:\n{err5}"
+    bh_srv.shutdown()
+
+    # 6. Negative: mirror returning expected HEAD + GET Docker-Content-Digest headers
+    #    but mismatched GET body bytes must fail specifically on body verification
+    #    (both on post-push verification and on --verify-only).
+    bad_body = RegistryState(tamper_verify_body=True)
+    bb_srv, bb_addr = start_server(bad_body)
+    rc6a, _, err6a, _ = run_main_routed(
+        ["--manifest", manifest_toml],
+        {"registry-1.docker.io": up_addr, "ghcr.io": bb_addr},
+    )
+    assert rc6a != 0, "mirror returning mismatched GET body bytes must fail post-push verification"
+    assert "mirror GET body digest mismatch" in err6a, (
+        f"expected failure specifically on mirror GET body verification, got:\n{err6a}"
+    )
+    assert "mirror HEAD digest mismatch" not in err6a and "mirror GET header digest mismatch" not in err6a, (
+        f"mirror GET body test must not fail on header mismatch:\n{err6a}"
+    )
+    rc6b, _, err6b, _ = run_main_routed(
+        ["--manifest", manifest_toml, "--verify-only"],
+        {"registry-1.docker.io": up_addr, "ghcr.io": bb_addr},
+    )
+    assert rc6b != 0, "--verify-only with mismatched mirror GET body bytes must fail closed"
+    assert "mirror GET body digest mismatch" in err6b, (
+        f"expected --verify-only failure specifically on mirror GET body verification, got:\n{err6b}"
+    )
+    bb_srv.shutdown()
+
+    # 7. Negative: mirror returning matching HEAD digest and matching GET body bytes
+    #    but wrong GET Docker-Content-Digest header must fail specifically on GET header check.
+    bad_get_hdr = RegistryState(tamper_verify_get_header=True)
+    bg_srv, bg_addr = start_server(bad_get_hdr)
+    rc7, _, err7, _ = run_main_routed(
+        ["--manifest", manifest_toml],
+        {"registry-1.docker.io": up_addr, "ghcr.io": bg_addr},
+    )
+    assert rc7 != 0, "mirror returning mismatched GET Docker-Content-Digest must fail closed"
+    assert "mirror GET header digest mismatch" in err7, (
+        f"expected failure specifically on mirror GET header verification, got:\n{err7}"
+    )
+    bg_srv.shutdown()
+
+up_srv.shutdown()
+mi_srv.shutdown()
+print("MIRROR_HARNESS_OK")
+"#;
+
+    let out = std::process::Command::new("python3")
+        .args(["-c", harness, script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "mirror script harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("MIRROR_HARNESS_OK"));
+}
+
+/// #4176: `scripts/ci/mirror-ghcr-images.py` enforces strict registry and
+/// repository boundaries in production: it refuses any destination outside
+/// `ghcr.io/carrick-sh/ci-mirror/*`, any upstream other than the manifest's
+/// allowed registry (`registry-1.docker.io`), and any CLI base-URL overrides,
+/// making zero network requests on every refusal.
+#[test]
+fn mirror_ghcr_images_script_refuses_disallowed_registries_and_repos_without_network() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let script = root.join("scripts/ci/mirror-ghcr-images.py");
+    assert!(
+        script.is_file(),
+        "missing mirror script: {}",
+        script.display()
+    );
+    let harness = r#"
+import contextlib, importlib.util, io, os, subprocess, sys, tempfile, urllib.request
+
+script = sys.argv[1]
+spec = importlib.util.spec_from_file_location("mirror_ghcr_images", script)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+VALID_DIGEST = "sha256:" + ("a" * 64)
+VALID_DIGEST_2 = "sha256:" + ("b" * 64)
+
+def run_main_no_network(argv):
+    requests_made = []
+
+    class BlockHttp(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            requests_made.append((req.get_method(), req.full_url))
+            raise AssertionError(f"UNEXPECTED HTTP REQUEST ON REFUSED INPUT: {req.get_method()} {req.full_url}")
+
+    class BlockHttps(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            requests_made.append((req.get_method(), req.full_url))
+            raise AssertionError(f"UNEXPECTED HTTPS REQUEST ON REFUSED INPUT: {req.get_method()} {req.full_url}")
+
+    no_redir = urllib.request.build_opener(mod.NoRedirect, BlockHttps(), BlockHttp())
+    default_op = urllib.request.build_opener(BlockHttps(), BlockHttp())
+
+    orig_no_redir = mod._NO_REDIRECT_OPENER
+    has_default_op = hasattr(mod, "_DEFAULT_OPENER")
+    orig_default_op = getattr(mod, "_DEFAULT_OPENER", None)
+    orig_urlopen = urllib.request.urlopen
+
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    rc = 0
+    try:
+        mod._NO_REDIRECT_OPENER = no_redir
+        if has_default_op:
+            mod._DEFAULT_OPENER = default_op
+        urllib.request.urlopen = default_op.open
+        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+            try:
+                rc = mod.main(argv)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+            except Exception as exc:
+                err_buf.write(f"{type(exc).__name__}: {exc}\n")
+                rc = 1
+    finally:
+        mod._NO_REDIRECT_OPENER = orig_no_redir
+        if has_default_op:
+            mod._DEFAULT_OPENER = orig_default_op
+        urllib.request.urlopen = orig_urlopen
+
+    return rc, out_buf.getvalue(), err_buf.getvalue(), requests_made
+
+with tempfile.TemporaryDirectory() as td:
+    valid_manifest = os.path.join(td, "valid.toml")
+    with open(valid_manifest, "w") as f:
+        f.write(f'''
+[[images]]
+name = "python_arm64"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12-slim"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12-slim-arm64"
+digest = "{VALID_DIGEST}"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+''')
+
+    # 1. Production CLI must NOT accept test-double URL override flags (subprocess + in-process).
+    for flag in ("--upstream-base-url", "--mirror-base-url"):
+        sub = subprocess.run(
+            ["python3", script, "--manifest", valid_manifest, flag, "http://127.0.0.1:9"],
+            capture_output=True, text=True,
+        )
+        assert sub.returncode == 2, (
+            f"production CLI must reject {flag} with rc=2, got rc={sub.returncode}\n"
+            f"stdout={sub.stdout}\nstderr={sub.stderr}"
+        )
+        rc, _, err, reqs = run_main_no_network(["--manifest", valid_manifest, flag, "http://127.0.0.1:9"])
+        assert rc == 2, f"in-process CLI must reject {flag} with rc=2, got rc={rc} stderr={err}"
+        assert reqs == [], f"CLI refusal for {flag} must make zero requests, saw {reqs}"
+
+    # 2. Disallowed destinations (anything outside ghcr.io/carrick-sh/ci-mirror/*) must fail with zero requests.
+    bad_destinations = [
+        ("different_host", "evil.example/carrick-sh/ci-mirror/python"),
+        ("docker_hub_host", "docker.io/carrick-sh/ci-mirror/python"),
+        ("host_suffix_spoof", "ghcr.io.evil.example/carrick-sh/ci-mirror/python"),
+        ("wrong_org", "ghcr.io/other-org/ci-mirror/python"),
+        ("wrong_namespace", "ghcr.io/carrick-sh/carrick/python"),
+        ("missing_leaf", "ghcr.io/carrick-sh/ci-mirror"),
+        ("trailing_slash_only", "ghcr.io/carrick-sh/ci-mirror/"),
+        ("path_traversal", "ghcr.io/carrick-sh/ci-mirror/../carrick"),
+        ("scheme_prefix", "https://ghcr.io/carrick-sh/ci-mirror/python"),
+        ("query_injection", "ghcr.io/carrick-sh/ci-mirror/python?x=1"),
+    ]
+    for label, mirror_repo in bad_destinations:
+        path = os.path.join(td, f"bad-dest-{label}.toml")
+        with open(path, "w") as f:
+            f.write(f'''
+[[images]]
+name = "valid_first"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12-slim"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12-slim-arm64"
+digest = "{VALID_DIGEST}"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+
+[[images]]
+name = "bad_second"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/registry"
+upstream_tag = "2"
+mirror_repo = "{mirror_repo}"
+mirror_tag = "2"
+digest = "{VALID_DIGEST_2}"
+media_type = "application/vnd.oci.image.index.v1+json"
+''')
+        for extra in ([], ["--verify-only"], ["--dry-run"]):
+            rc, _, err, reqs = run_main_no_network(["--manifest", path, *extra])
+            assert rc != 0, (
+                f"disallowed destination {label} ({mirror_repo!r}) with {extra} must be refused"
+            )
+            assert reqs == [], (
+                f"disallowed destination {label} ({mirror_repo!r}) with {extra} made network requests: {reqs}"
+            )
+            assert "ghcr.io/carrick-sh/ci-mirror/" in err, (
+                f"disallowed destination {label} error must cite required destination boundary, got:\n{err}"
+            )
+        sub = subprocess.run(["python3", script, "--manifest", path, "--verify-only"], capture_output=True, text=True)
+        assert sub.returncode != 0, f"subprocess must refuse disallowed destination {label}"
+
+    # 3. Disallowed upstream registries (anything other than manifest's registry-1.docker.io) must fail with zero requests.
+    bad_upstreams = [
+        ("other_host", "evil.example"),
+        ("quay_host", "quay.io"),
+        ("http_loopback", "http://127.0.0.1:18080"),
+        ("host_with_path", "registry-1.docker.io/evil"),
+        ("empty", ""),
+    ]
+    for label, up_reg in bad_upstreams:
+        path = os.path.join(td, f"bad-up-{label}.toml")
+        with open(path, "w") as f:
+            f.write(f'''
+[[images]]
+name = "valid_first"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12-slim"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12-slim-arm64"
+digest = "{VALID_DIGEST}"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+
+[[images]]
+name = "bad_second"
+upstream_registry = "{up_reg}"
+upstream_repo = "library/registry"
+upstream_tag = "2"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/registry"
+mirror_tag = "2"
+digest = "{VALID_DIGEST_2}"
+media_type = "application/vnd.oci.image.index.v1+json"
+''')
+        for extra in ([], ["--dry-run"], ["--verify-only"]):
+            rc, _, err, reqs = run_main_no_network(["--manifest", path, *extra])
+            assert rc != 0, (
+                f"disallowed upstream {label} ({up_reg!r}) with {extra} must be refused"
+            )
+            assert reqs == [], (
+                f"disallowed upstream {label} ({up_reg!r}) with {extra} made network requests: {reqs}"
+            )
+            assert "registry-1.docker.io" in err, (
+                f"disallowed upstream {label} error must cite required upstream registry, got:\n{err}"
+            )
+        sub = subprocess.run(["python3", script, "--manifest", path, "--dry-run"], capture_output=True, text=True)
+        assert sub.returncode != 0, f"subprocess must refuse disallowed upstream {label}"
+
+    # 4. Direct helper/client calls must also enforce the boundary with zero network requests.
+    for bad_url in ("http://ghcr.io", "https://evil.example", "https://ghcr.io/v2"):
+        try:
+            mod.RegistryClient(bad_url)
+            raise AssertionError(f"RegistryClient must refuse {bad_url!r}")
+        except ValueError:
+            pass
+    try:
+        mod.RegistryClient("https://registry-1.docker.io", username="u", password="secret")
+        raise AssertionError("RegistryClient must refuse attaching mirror credentials to upstream registry")
+    except ValueError:
+        pass
+    ghcr_client = mod.RegistryClient("https://ghcr.io")
+    up_client = mod.RegistryClient("https://registry-1.docker.io")
+    for bad_path in ("carrick-sh/prod/python", "other-org/ci-mirror/python", "carrick-sh/ci-mirror/../prod"):
+        try:
+            mod.verify_mirror_manifest(ghcr_client, bad_path, VALID_DIGEST)
+            raise AssertionError(f"verify_mirror_manifest must refuse {bad_path!r}")
+        except ValueError:
+            pass
+        try:
+            mod.mirror_manifest_recursive(up_client, "library/python", ghcr_client, bad_path, VALID_DIGEST, None, dry_run=False)
+            raise AssertionError(f"mirror_manifest_recursive must refuse {bad_path!r}")
+        except ValueError:
+            pass
+    try:
+        mod.verify_mirror_manifest(up_client, "carrick-sh/ci-mirror/python", VALID_DIGEST)
+        raise AssertionError("verify_mirror_manifest must refuse non-GHCR mirror client")
+    except ValueError:
+        pass
+    try:
+        mod.mirror_manifest_recursive(ghcr_client, "library/python", ghcr_client, "carrick-sh/ci-mirror/python", VALID_DIGEST, None, dry_run=False)
+        raise AssertionError("mirror_manifest_recursive must refuse GHCR as upstream client")
+    except ValueError:
+        pass
+
+print("REFUSAL_HARNESS_OK")
+"#;
+
+    let out = std::process::Command::new("python3")
+        .args(["-c", harness, script.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "mirror script refusal harness failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("REFUSAL_HARNESS_OK"));
+}

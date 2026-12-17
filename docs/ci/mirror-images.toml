@@ -1,0 +1,80 @@
+# Pinned third-party container images mirrored from Docker Hub to GHCR under
+# `ghcr.io/carrick-sh/ci-mirror/*` so hosted CI and language-suite runners never
+# depend on Docker Hub anonymous pulls (#4176).
+#
+# Single source of truth:
+# - `scripts/ci/mirror-ghcr-images.py` reads this manifest, copies each image
+#   preserving its exact upstream manifest digest, and verifies every pushed
+#   digest equals the upstream digest.
+# - `crates/carrick-xtask/tests/ci_cache.rs::hosted_ci_images_are_pinned_to_ghcr_ci_mirror_manifest`
+#   enforces that hosted workflows, Dockerfiles, and fetch scripts reference
+#   only digests declared here.
+
+[[images]]
+name = "registry_2"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/registry"
+upstream_tag = "2"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/registry"
+mirror_tag = "2"
+digest = "sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373"
+media_type = "application/vnd.oci.image.index.v1+json"
+consumers = [".github/workflows/soft-a64-suites.yml"]
+
+[[images]]
+name = "python_3_12_slim_arm64"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12-slim"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12-slim-arm64"
+digest = "sha256:c61cffc3bacb94ed026ff8b45d5114b7693dd0420baca0a1ace0e3d0ce9035fd"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+consumers = [
+    "scripts/ci/fetch-arm64-python.sh",
+    "crates/carrick-softcpu-aarch64-host/tests/boot_probe.rs",
+]
+
+[[images]]
+name = "python_3_12_13_arm64"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12.13"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12.13-arm64"
+digest = "sha256:1cdca4a722dc7efb5f63c002a0bcf458e99cb1cbbe04d92493438f24642ba700"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+consumers = ["docker/cpython-test/Dockerfile"]
+
+[[images]]
+name = "python_3_12_13_amd64"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/python"
+upstream_tag = "3.12.13"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/python"
+mirror_tag = "3.12.13-amd64"
+digest = "sha256:cfdcc988c45d6a933e0ec3fd9ce46e6f78174d3f082eea8f2f4d6f1f72f32b89"
+media_type = "application/vnd.oci.image.manifest.v1+json"
+consumers = ["crates/carrick-xtask/src/soft_a64_suites.rs"]
+
+[[images]]
+name = "golang_1_24_bookworm"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/golang"
+upstream_tag = "1.24-bookworm"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/golang"
+mirror_tag = "1.24-bookworm"
+digest = "sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac"
+media_type = "application/vnd.oci.image.index.v1+json"
+consumers = ["docker/go-conformance/Dockerfile"]
+
+[[images]]
+name = "debian_trixie"
+upstream_registry = "registry-1.docker.io"
+upstream_repo = "library/debian"
+upstream_tag = "trixie"
+mirror_repo = "ghcr.io/carrick-sh/ci-mirror/debian"
+mirror_tag = "trixie"
+digest = "sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2"
+media_type = "application/vnd.oci.image.index.v1+json"
+consumers = ["docker/nodejs-conformance/Dockerfile"]

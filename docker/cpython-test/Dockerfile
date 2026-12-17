@@ -17,11 +17,13 @@
 #         docker tag  cpython-test:3.12.13 localhost:5050/cpython-test:3.12.13
 #         docker push localhost:5050/cpython-test:3.12.13
 ARG CPYTHON_VERSION=3.12.13
-# Default to the canonical linux/arm64 official image manifest so existing arm64
-# builds are byte-identical; x86_64 builds pass the pinned linux/amd64 digest
-# via `--build-arg CPYTHON_BASE_DIGEST=sha256:...`.
+# Default to the canonical linux/arm64 official image manifest mirrored under
+# ghcr.io/carrick-sh/ci-mirror/python (docs/ci/mirror-images.toml, #4176) so
+# existing arm64 builds are byte-identical; x86_64 builds pass the pinned
+# linux/amd64 digest via `--build-arg CPYTHON_BASE_DIGEST=sha256:...`.
+ARG CPYTHON_BASE_IMAGE=ghcr.io/carrick-sh/ci-mirror/python
 ARG CPYTHON_BASE_DIGEST=sha256:1cdca4a722dc7efb5f63c002a0bcf458e99cb1cbbe04d92493438f24642ba700
-FROM python:${CPYTHON_VERSION}@${CPYTHON_BASE_DIGEST}
+FROM ${CPYTHON_BASE_IMAGE}@${CPYTHON_BASE_DIGEST}
 
 ARG CPYTHON_VERSION
 
