@@ -4,10 +4,8 @@
 # each applied ALONE (run 49273879433 applied S4 and S6 together):
 #   S4  idle ticket handed back to the pool -> ServicedStop::Service, on its
 #       witness soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
-#   S6  idle thread-stock ticket in `finish_service`, across the whole lane
-#   C4  S4's filter with no mutant (the head's green control). S6 has no
-#       control row: a kill is attributed by its own message, and a whole-
-#       lane control would double the run.
+#   C4  S4's filter with no mutant (the head's green control)
+#   S6  run the idle-worker stock check against removal of ring admission
 # A mutant is KILLED when the run fails and a test fails carrying that
 # mutant's message. The mutation text is the one in
 # 4073-soft-a64-idle-tickets.sh.
@@ -51,17 +49,6 @@ if mutation == "S4":
         "                            ));\n"
         "                        }",
     )
-elif mutation == "S6":
-    anchor = "            None if thread_stock => {"
-    if source.count(anchor) != 1:
-        raise SystemExit(f"S6: anchor matched {source.count(anchor)} times")
-    result = source.replace(
-        anchor,
-        anchor
-        + "\n                if std::hint::black_box(true) {\n"
-        + '                    return Err(TrapError::Hypervisor("mutant S6: soft idle thread stock".into()));\n'
-        + "                }",
-    )
 else:
     raise SystemExit(f"unknown mutant {mutation}")
 
@@ -72,7 +59,7 @@ PY
 s4_filter=soft_run_non_last_thread_raw_exit_leaves_its_siblings_running
 status=0
 # name mutant filter ("" runs the whole lane)
-for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "S6 S6 -"; do
+for row in "C4 - $s4_filter" "S4 S4 $s4_filter"; do
     read -r name mutant filter <<<"$row"
     restore
     [[ "$mutant" != - ]] && mutate "$mutant"
@@ -105,4 +92,24 @@ for row in "C4 - $s4_filter" "S4 S4 $s4_filter" "S6 S6 -"; do
         status=1
     fi
 done
+restore
+# There is no longer an idle ThreadStock arm to poison. Exercise the
+# lifecycle ownership that excludes this ticket, in the real idle driver.
+filter=soft_a64_idle_seat_serves_a_released_workers_tickets
+export CARRICK_ALLOW_LOAD=1
+yes > /dev/null &
+load_pid=$!
+trap 'kill "$load_pid" 2>/dev/null || true; restore' EXIT
+for i in {1..10}; do
+    CARRICK_RUN_ID="idle-stock-$i" CARRICK_SOFT_A64_TESTS=lib \
+        CARRICK_SOFT_A64_LOG_DIR="$log_dir/stock-$i" \
+        just test-soft-a64-runtime "$filter" > "$log_dir/stock-$i.log" 2>&1
+    grep -Fq 'test result: ok. 1 passed' "$log_dir/stock-$i/runtime-lib.log"
+done
+kill "$load_pid"
+wait "$load_pid" || true
+trap restore EXIT
+echo "$filter: 10/10 under load"
+FILTER="$filter" LOG_DIR="$log_dir/stock-removal" \
+    bash scripts/mutants/4073-soft-a64-idle-tickets.sh S6 || status=1
 exit "$status"

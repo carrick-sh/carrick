@@ -30,6 +30,7 @@ rationale = "A host wait must relinquish guest CPU ownership without relinquishi
 # and carrick-kernel::kernel::scheduler::tests confirm host-wait handoff
 # and vcpu migration invariants remain intact.
 vm_free = [
+  "carrick-runtime::vcpu_loop::executor::carrier::soft_a64::tests::soft_a64_idle_seat_serves_a_released_workers_tickets (ring stock at the settled read wait)",
   "carrick-runtime::prepare::tests::soft_peer_halt_returns_to_the_host_wait (soft x86, stopped root and real idle peer HLT)",
   "carrick-kernel::kernel::continuation::tests::{futex_release_before_enrol_waits_for_probe_while_peer_runs,preparing_cancel_via_public_registration_refuses_late_producer_work,terminal_during_handoff_withdraws_prepared_wait_while_peer_runs} (#4024: real futex source and peer scheduler claim prove handoff capacity, source withdrawal and terminal cleanup across Prepared/Handoff)",
   "carrick-kernel::kernel::continuation::tests::host_signal_during_prepared_handoff_stays_hidden_until_enrol (#4024: exact thread signal through production post and wait-service pump records Ready in Prepared without publishing a runnable row before enrol)",

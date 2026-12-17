@@ -4,7 +4,7 @@
 # left unwitnessed. Each mutant makes ONE branch fail with its own message,
 # alone, and is restored before the next:
 #   S4  idle ticket handed back to the pool -> ServicedStop::Service
-#   S6  idle thread-stock ticket in `finish_service` (`None if thread_stock`)
+#   S6  remove root ring stock at admission, the invariant retiring the idle special case
 #   S2  idle `Ok(None)` -> Returned (the idle peer's kick or host-work return)
 # The witness is soft_a64_idle_seat_serves_a_released_workers_tickets (a worker
 # released only once the root waits on the host). A mutant is KILLED when the run fails and a test
@@ -20,12 +20,13 @@ if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
 fi
 
 runtime=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+admission=crates/carrick-el1-linux/src/aarch64_process.rs
 log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4073-soft-a64-idle-tickets.XXXXXX)}
 filter=${FILTER:-soft_a64_idle_seat_serves_a_released_workers_tickets}
 export CARRICK_RUN_ID=${CARRICK_RUN_ID:-4073-soft-a64-idle-tickets}
 mkdir -p "$log_dir"
 
-restore() { git restore --source=HEAD -- "$runtime"; }
+restore() { git restore --source=HEAD -- "$runtime" "$admission"; }
 trap restore EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -38,17 +39,6 @@ import sys
 runtime, mutation = sys.argv[1:]
 path = Path(runtime)
 source = path.read_text()
-
-def fail_first(anchor, message):
-    if source.count(anchor) != 1:
-        raise SystemExit(f"{mutation}: anchor matched {source.count(anchor)} times")
-    injected = (
-        anchor
-        + "\n                if std::hint::black_box(true) {\n"
-        + f'                    return Err(TrapError::Hypervisor("{message}".into()));\n'
-        + "                }"
-    )
-    return source.replace(anchor, injected)
 
 if mutation == "S4":
     anchor = "                        Some(service) => ServicedStop::Service(Box::new(service)),"
@@ -72,11 +62,6 @@ elif mutation == "S2":
         '                "mutant S2: soft idle Ok(None) Returned".into(),\n'
         "            )),",
     )
-elif mutation == "S6":
-    result = fail_first(
-        "            None if thread_stock => {",
-        "mutant S6: soft idle thread stock",
-    )
 else:
     raise SystemExit(f"unknown mutant {mutation}")
 
@@ -90,11 +75,19 @@ fi
 status=0
 for mutant in "$@"; do
     restore
-    mutate "$mutant"
+    message="mutant $mutant: "
+    if [[ $mutant == S6 ]]; then
+        # The removed branch had no producer. Remove the stock admission
+        # that rules it out and require the release snapshot to notice.
+        sed -i '/^    let stock_claim = if let Some(controls) = page.slot_controls() {$/,/^    };$/c\    let stock_claim = None;' "$admission"
+        ! git diff --quiet HEAD -- "$admission" || exit 2
+        message="idle worker must share the root's ring stock at release"
+    else
+        mutate "$mutant"
+    fi
     rc=0
     CARRICK_SOFT_A64_TESTS=lib CARRICK_SOFT_A64_LOG_DIR="$log_dir/$mutant" \
         just test-soft-a64-runtime "$filter" > "$log_dir/$mutant.log" 2>&1 || rc=$?
-    message="mutant $mutant: "
     # The recipe writes each step's libtest output under its log dir; read
     # those, falling back to the recipe's own output.
     logs=("$log_dir/$mutant"/*.log)

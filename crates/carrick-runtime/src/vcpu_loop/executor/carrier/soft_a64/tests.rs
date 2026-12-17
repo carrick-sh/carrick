@@ -2730,13 +2730,9 @@ fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_lin
 /// run's report shows the root's wait. The worker then ends that wait, and
 /// the root exits 0. A refused idle arm ends the run with a carrier error.
 ///
-/// This harness does not reach the idle ticket branches (S4, S6): four
-/// hosted runs left them alive with the worker's calls placed before, after
-/// and away from its first host crossing. The mutants fit this harness's
-/// threads being host-owned: EL1 hands a thread it switched onto the idle
-/// slot back to a host executor at its first host exit, so its tickets are
-/// served on a loaded seat (inferred, not traced). S4's witness is the CLI
-/// lane (`scripts/mutants/4073-soft-a64-idle-tickets-cli.sh`).
+/// At that same wait the lifecycle page must already belong to the ring.
+/// A managed worker cannot ask for unmanaged host stock (former S6).
+/// S4's witness is the CLI lane (4073-soft-a64-idle-tickets-cli.sh).
 #[test]
 fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
     use super::super::forward::{GuestExitStatus, GuestTerminal};
@@ -2785,6 +2781,12 @@ fn soft_a64_idle_seat_serves_a_released_workers_tickets() {
             .write_all(b"K")
             .expect("release the worker after the root's host wait");
         let output = child.wait_with_output().expect("witness process");
+        assert!(
+            settled
+                .lines()
+                .any(|line| line == "root ring stocked: true"),
+            "idle worker must share the root's ring stock at release"
+        );
         assert!(
             output.status.success(),
             "idle-seat witness failed: {} {}",
