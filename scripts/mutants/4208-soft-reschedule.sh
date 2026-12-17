@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# soft-a64-dispatch, suite=soft, ignored=true. Reuse its production EL1 build.
+# soft-a64-dispatch, suite=soft, ignored=true. Use the runtime lane’s production EL1 image.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 src=crates/carrick-softcpu-aarch64-host/src/facade.rs
 git diff --quiet HEAD -- "$src" || exit 2
 logs=${LOG_DIR:-$(mktemp -d)}
 mkdir -p "$logs"
+CARRICK_A64_ELF=$(just _soft-a64-el1 "$logs")
 export CARRICK_A64_ELF
-CARRICK_A64_ELF=$(find "$PWD/target/debug/build" -path '*/out/el1-target/aarch64-unknown-none-softfloat/el1-image/carrick-el1' -type f -print -quit)
-test -s "$CARRICK_A64_ELF"
 export CARRICK_ALLOW_LOAD=1
 test_name=soft_zone_host_futex_wake_reaches_the_parked_ring_waiter
 

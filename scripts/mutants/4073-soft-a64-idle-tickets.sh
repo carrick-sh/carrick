@@ -79,6 +79,9 @@ for mutant in "$@"; do
     if [[ $mutant == S6 ]]; then
         # The removed branch had no producer. Remove the stock admission
         # that rules it out and require the release snapshot to notice.
+        CARRICK_SOFT_A64_TESTS=lib CARRICK_SOFT_A64_LOG_DIR="$log_dir/control" \
+            just test-soft-a64-runtime "$filter" > "$log_dir/control.log" 2>&1
+        grep -Fq 'test result: ok. 1 passed' "$log_dir/control/runtime-lib.log"
         sed -i '/^    let stock_claim = if let Some(controls) = page.slot_controls() {$/,/^    };$/c\    let stock_claim = None;' "$admission"
         ! git diff --quiet HEAD -- "$admission" || exit 2
         message="idle worker must share the root's ring stock at release"
@@ -88,6 +91,12 @@ for mutant in "$@"; do
     rc=0
     CARRICK_SOFT_A64_TESTS=lib CARRICK_SOFT_A64_LOG_DIR="$log_dir/$mutant" \
         just test-soft-a64-runtime "$filter" > "$log_dir/$mutant.log" 2>&1 || rc=$?
+    if [[ $mutant == S6 ]]; then
+        read -r control_hash _ < "$log_dir/control/el1.sha256"
+        read -r mutant_hash _ < "$log_dir/S6/el1.sha256"
+        echo "S6 EL1: $control_hash -> $mutant_hash"
+        [[ $control_hash != "$mutant_hash" ]] || { echo 'S6: unchanged ELF' >&2; exit 2; }
+    fi
     # The recipe writes each step's libtest output under its log dir; read
     # those, falling back to the recipe's own output.
     logs=("$log_dir/$mutant"/*.log)
