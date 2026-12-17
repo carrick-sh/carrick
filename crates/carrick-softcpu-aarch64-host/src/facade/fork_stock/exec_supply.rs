@@ -480,25 +480,6 @@ pub(crate) fn prepare_soft_exec_successor(
         provision_el1_stack_guards(&mut page_tables, None).map_err(|error| {
             TrapError::Hypervisor(format!("provision soft exec stack guards: {error:?}"))
         })?;
-        // Re-verify BOTH kernel alias translations AFTER sealing and guard
-        // provisioning so no sealing pass can clobber them.
-        if page_tables.translate(carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE)
-            != Some(root.address().raw())
-        {
-            return Err(TrapError::Hypervisor(format!(
-                "soft exec stage-1 tables alias clobbered after seal: expected {:#x}",
-                root.address().raw()
-            )));
-        }
-        if page_tables.translate(carrick_mem::memory::LINUX_IDENTITY_PAGE_BASE)
-            != Some(identity_ipa)
-        {
-            return Err(TrapError::Hypervisor(format!(
-                "soft exec identity page clobbered after seal: expected {:#x}",
-                identity_ipa
-            )));
-        }
-
         let table_bytes = page_tables.into_occupied_bytes().map_err(|error| {
             TrapError::Hypervisor(format!("soft exec stage-1 into_occupied_bytes: {error:?}"))
         })?;

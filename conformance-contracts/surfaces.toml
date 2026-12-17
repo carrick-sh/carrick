@@ -110,6 +110,7 @@ surfaces = [
   { path = "crates/carrick-cli/src/debug_venue_gaps.rs", contracts = [] },
   { path = "crates/carrick-cli/src/debug_zonedump.rs", contracts = [] },
   { path = "crates/carrick-cli/src/venue_gaps.rs", contracts = [] },
+  { path = "crates/carrick-cli/tests/a64_soft_run.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-cli/tests/a64_soft_run.rs", contract = "process.exec.native-exe-link" },
   { path = "crates/carrick-cli/tests/a64_soft_run.rs", contract = "runtime.image-entrypoint" },
   { path = "crates/carrick-cli/tests/fixtures/a64_proc_launch_identity.S", contract = "process.exec.native-exe-link" },
@@ -1510,6 +1511,7 @@ surfaces = [
   # arm64 host launch and single-process production kernel facade (#1236).
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "arm.softcpu.handoff-residency" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "arm.softcpu.hvc2-kernel-dispatch" },
+  { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "kernel.el1.fork-cow" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "kernel.el1.thread-lifecycle" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "softcpu.code-residency" },
   { path = "crates/carrick-softcpu-aarch64-host/src/facade.rs", contract = "softcpu.seat-arbiter" },
