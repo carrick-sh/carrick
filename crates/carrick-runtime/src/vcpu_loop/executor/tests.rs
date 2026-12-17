@@ -9310,6 +9310,89 @@ fn preemption_driver_disabled_via_env_var() {
     assert!(!report.fair_preemption_enabled());
 }
 
+/// #4142 review P1: the production `PreemptionDriver::start` owns host
+/// fairness only while its driver thread runs. With
+/// `CARRICK_FAIR_PREEMPTION=0` no driver runs, so the zone keeps EL1's own
+/// slice clock on a host-loaded slot (`slice_end` is armed); with a running
+/// driver the slot's fairness is the neutral scheduler's (`slice_end` is
+/// `None`) until `shutdown` hands it back.
+fn preemption_driver_host_fairness_case(enabled: bool, tid: i32) {
+    use carrick_el1_abi::SlotId;
+    use carrick_sched_core::OwedPasses;
+    const MM: u64 = 0x4142_7000;
+    let host_globals = carrick_test_support::HostGlobalsLease::acquire();
+    let _guest_sched = carrick_kernel::el1_zone::GuestSchedulerScope::enable(true);
+    let region = carrick_test_support::TestEl1Region::zeroed();
+    let _published = host_globals.publish_el1_region(region.as_ptr());
+    let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+    let slot = SlotId::new(0);
+    zone.drive(slot, 1, &OwedPasses::new());
+    zone.publish_slot(slot, MM, Some(0), 0, &OwedPasses::new());
+    assert!(
+        zone.occupancy
+            .replace(carrick_sched_core::ExecutionSlot::zone(slot), 0, MM)
+    );
+    zone.enter_guest(slot);
+    let queued = zone
+        .alloc_record(carrick_sched_core::ThreadIdentity {
+            tid: 4142,
+            serial: 41_420,
+            mm: MM,
+            file_table: 3,
+            generation: 1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(zone.mark_native_owned(queued));
+    assert!(
+        zone.requeue_preempted(slot, queued, &OwedPasses::new())
+            .is_queued()
+    );
+    assert!(!zone.slot_host_fairness_owner(slot));
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+
+    let (kernel, _root) = bootstrap(tid);
+    let scheduler = Arc::new(single_cpu_scheduler(kernel));
+    let mut driver = PreemptionDriver::start(Arc::clone(&scheduler)).expect("driver starts");
+    assert_eq!(driver.is_enabled(), enabled);
+    assert!(scheduler.is_preemption_driver_attached());
+    assert_eq!(
+        zone.slot_host_fairness_owner(slot),
+        enabled,
+        "only a running driver thread owns host fairness"
+    );
+    assert_eq!(
+        zone.slice_end(slot, 100, 200).is_some(),
+        !enabled,
+        "EL1's slice clock serves the queued ring thread unless a driver runs"
+    );
+
+    driver.shutdown();
+    assert!(!scheduler.is_preemption_driver_attached());
+    assert!(
+        !zone.slot_host_fairness_owner(slot),
+        "shutdown hands fairness back to EL1"
+    );
+    assert!(zone.slice_end(slot, 100, 200).is_some());
+}
+
+#[test]
+fn preemption_driver_running_owns_host_fairness_until_shutdown() {
+    if crate::carrier::tests::isolated_fixture_process(&[("CARRICK_FAIR_PREEMPTION", "1")]) {
+        return;
+    }
+    preemption_driver_host_fairness_case(true, 68_120);
+}
+
+#[test]
+fn preemption_driver_disabled_via_env_var_leaves_fairness_to_el1() {
+    if crate::carrier::tests::isolated_fixture_process(&[("CARRICK_FAIR_PREEMPTION", "0")]) {
+        return;
+    }
+    assert_eq!(std::env::var("CARRICK_FAIR_PREEMPTION").as_deref(), Ok("0"));
+    preemption_driver_host_fairness_case(false, 68_121);
+}
+
 #[test]
 fn preemption_driver_worker_failure_allows_clean_shutdown() {
     let (kernel, context) = bootstrap(68_105);

@@ -215,6 +215,10 @@ pub enum PreemptionDriverError {
     AlreadyAttached,
     #[error("failed to spawn preemption driver thread: {0}")]
     SpawnFailed(String),
+    /// Only a scheduler whose preemption driver is attached and not stopped
+    /// may own host fairness ([`crate::kernel::HostFairnessOwner`]).
+    #[error("no running preemption driver is attached to this scheduler")]
+    NotAttached,
 }
 
 /// Internal preemption state owned by the [`crate::kernel::Scheduler`].

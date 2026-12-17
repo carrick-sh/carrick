@@ -1575,11 +1575,8 @@ pub fn carrier_handback_publisher(
     deadline: Option<CarrierDeadlineNotice>,
     ready: Option<Arc<crate::dispatch::carrier_loop::SingleCarrierHandbackWait>>,
 ) -> HandbackPublisher {
-    if scheduler.upgrade().is_some()
-        && let Some(zone) = zone_tables()
-    {
-        zone.set_host_fairness_owner(true);
-    }
+    // Host fairness is not the publisher's: only a running preemption
+    // driver's `HostFairnessOwner` takes it from EL1 (#4142 review P1).
     Arc::new(move |event| {
         if let (HandbackEvent::Ready(record), Some(ready)) = (event, ready.as_ref()) {
             ready.notify_ready(record);
