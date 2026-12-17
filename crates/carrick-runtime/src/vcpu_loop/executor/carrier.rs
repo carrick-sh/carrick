@@ -3,11 +3,12 @@
 //! [`CarrierExecutor`] owns the lane order every carrier backend shares: the
 //! reschedule rule, the exact-lease admission, the exit budgets, the armed
 //! guest entry, the kick rule, the idle lane's armed wait, load, save and the
-//! exec retarget. ISA mechanics sit behind three traits (#3631, #3592):
+//! exec retarget. ISA mechanics sit behind four traits (#3631, #3592):
 //!
 //! - [`CarrierSeat`]: the bound CPU seat (claim, arm, run, audit);
 //! - [`IsaTaskBinding`]: the task's identity and its register image;
-//! - [`ParkedContextCodec`]: entry, continuation and image mechanics.
+//! - [`ParkedContextCodec`]: entry, continuation and image mechanics;
+//! - [`IsaLeaf`](super::service::IsaLeaf): stopped frames, faults and ports.
 //!
 //! The x86 CPL0 implementors (KVM and the soft x86 CPU) are in
 //! `executor::cpl0`. The ARM load identity an ARM binding composes is in
@@ -16,7 +17,7 @@
     not(all(feature = "platform-linux", target_arch = "x86_64")),
     allow(
         dead_code,
-        reason = "x86 CPL0 is the first implementor; the soft A64 seat joins in #3631 (s3b commit 6)"
+        reason = "only Linux has migrated carrier seats, and Halt is currently CPL0-only"
     )
 )]
 
@@ -300,6 +301,16 @@ pub(crate) trait IsaTaskBinding<S: CarrierSeat>:
     ) -> Result<(GuestCpuState, Self::SavedSide), TrapError>;
 
     fn commit_saved(&self, side: Self::SavedSide) -> Result<(), TrapError>;
+}
+
+/// What the ISA leaf decoded from a stopped carrier. The payloads stay
+/// with the same seat through dispatch, including any pending ticket.
+pub(crate) enum ExecutionStop<C, F, O> {
+    Kick,
+    Halt,
+    Crossing(C),
+    Fault(F),
+    Carrier(O),
 }
 
 /// The seat one stopped entry is served on, with its stop. A loaded seat

@@ -7,13 +7,7 @@ use super::carrier::{
 };
 use carrick_hal::TrapError;
 
-pub(crate) enum ExecutionStop<C, F, O> {
-    Kick,
-    Halt,
-    Crossing(C),
-    Fault(F),
-    Carrier(O),
-}
+pub(super) use super::carrier::ExecutionStop;
 
 /// Only the raw stop leaves the envelope for decoding. A leaf may observe
 /// loaded ingress, but cannot select another submission or replace the seat.
@@ -34,6 +28,32 @@ struct StopEnvelope<'a, 'c, S: CarrierSeat, B: IsaTaskBinding<S, Service = L>, L
     execution: Decoded<L, S, B>,
 }
 
+impl<'a, 'c, S, B, L> StopEnvelope<'a, 'c, S, B, L>
+where
+    S: CarrierSeat,
+    B: IsaTaskBinding<S, Service = L>,
+    L: IsaLeaf<S, B>,
+{
+    /// Decode from this seat and retain its custody. The caller cannot
+    /// provide a decoded request separately from its stopped entry.
+    fn capture(
+        leaf: &mut L,
+        lane: &mut Lane<S, B>,
+        seat: StopSeat<'a, 'c, S, B, L::Ingress>,
+    ) -> Result<Self, TrapError> {
+        let (mut loaded, stopped) = match seat {
+            StopSeat::Loaded(loaded, stop) => (Some(loaded), Stopped::Loaded(stop)),
+            StopSeat::Idle(stop) => (None, Stopped::Idle(stop)),
+        };
+        Ok(Self {
+            execution: leaf.decode(lane, loaded.as_mut(), stopped)?,
+            loaded,
+        })
+    }
+}
+
+/// Runtime frame and port mechanics. The HAL leaf retains its existing
+/// receipt seal and the leaf's crossing code uses that issuer.
 pub(crate) trait IsaLeaf<S: CarrierSeat, B: IsaTaskBinding<S, Service = Self>>:
     ParkedContextCodec<S, B>
 {
@@ -83,18 +103,10 @@ where
     B: IsaTaskBinding<S, Service = L>,
     L: IsaLeaf<S, B>,
 {
-    let (mut loaded, stopped) = match seat {
-        StopSeat::Loaded(loaded, stop) => (Some(loaded), Stopped::Loaded(stop)),
-        StopSeat::Idle(stop) => (None, Stopped::Idle(stop)),
-    };
-    let envelope = StopEnvelope::<S, B, L> {
-        execution: leaf.decode(lane, loaded.as_mut(), stopped)?,
-        loaded,
-    };
     let StopEnvelope {
         mut loaded,
         execution,
-    } = envelope;
+    } = StopEnvelope::capture(leaf, lane, seat)?;
     match execution {
         ExecutionStop::Kick => {
             if let Some(seat) = loaded {
