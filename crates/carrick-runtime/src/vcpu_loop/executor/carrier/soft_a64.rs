@@ -5907,6 +5907,22 @@ mod switched_native_el0_tests {
         HostEl0FaultHandsBack,
     }
 
+    #[test]
+    fn serial_host_soft_native_deadline_uses_the_seat_virtual_counter() {
+        let _lease = carrick_test_support::HostGlobalsLease::acquire();
+        let elf = minimal_soft_aarch64_elf();
+        let config = SoftSingleProcessConfig::new(&elf, "/soft-native-deadline");
+        let mut carrier = boot_soft_root(&config, BootOnlySoftExecutor)
+            .expect("boot soft root")
+            .into_carrier();
+        carrier.start_zone().expect("start soft zone");
+        let clock = carrier.root_view().unwrap().engine.vcpu().virtual_clock();
+        let target = crate::deadline_driver::NativeParks::current(clock);
+        crate::deadline_driver::tests::check_native_clock(&target, clock.now().raw(), |count| {
+            clock.until_virtual_count(count).unwrap()
+        });
+    }
+
     fn run_soft_switched_case(path: &str, idle_path: bool, case: SoftSwitchedCase) {
         let _lease = carrick_test_support::HostGlobalsLease::acquire();
         let elf = minimal_soft_aarch64_elf();
