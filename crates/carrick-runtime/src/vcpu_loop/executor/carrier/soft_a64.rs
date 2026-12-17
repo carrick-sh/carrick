@@ -5185,13 +5185,14 @@ fn stalled(
         .map(|index| lifecycle.state(index))
         .collect();
     format!(
-        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active, image): {bindings:?}\nkernel: {:?}\n{}",
+        "scheduler: {:?}\nrun queue: {:?}\nroot thread {:?}: {:?}\nroot execution: {}\nroot zone record: {:?}\nroot ring stocked: {}\nroot read wait evidence: {:?}\nroot birth pool (generation, state): {pool:?}\nbindings (thread, generation, active, image): {bindings:?}\nkernel: {:?}\n{}",
         scheduler.scheduler_summary(),
         scheduler.snapshot_run_queue_rows(),
         root.key(),
         root.execution_state(),
         root.execution_diagnostic(),
         root.control_slot().zone_record(),
+        lifecycle.ring_stocked(),
         root_read_wait_evidence(root),
         scheduler
             .kernel()
