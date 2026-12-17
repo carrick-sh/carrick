@@ -3155,7 +3155,10 @@ mod tests {
             if host_first {
                 carrick_kernel::el1_zone::kick_slot(SOFT_ZONE_SLOT);
             }
+            let before = crate::SoftKickHandle::requests_on_current_thread();
             carrick_kernel::el1_zone::resched_slot(SOFT_ZONE_SLOT);
+            let after = crate::SoftKickHandle::requests_on_current_thread();
+            assert_eq!(after.2, before.2 + 1, "reschedule must notify WFI once");
             assert!(handle.run_requested(), "reschedule must interrupt a run");
             if !host_first {
                 carrick_kernel::el1_zone::kick_slot(SOFT_ZONE_SLOT);

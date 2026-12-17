@@ -50,7 +50,7 @@ for site in double ring present; do
         ring)
             sed -i '/^        self\.seat\.ring();$/d' "$src"
             delta=$'0\t1'
-            assertion='the wake must end the wait before'
+            assertion='the futex wake must notify WFI'
             ;;
         present)
             sed -i '/^                                self\.present_reschedule();$/d' "$src"
