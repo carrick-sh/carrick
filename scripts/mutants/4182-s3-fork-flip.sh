@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Run the four soft A64 fork witnesses, their carrier mutants, and the load sample.
+set -euo pipefail
+exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-
+cd "$(git rev-parse --show-toplevel)"
+[[ -z $(git status --porcelain --untracked-files=no) ]]
+[[ "$(uname -s)/$(uname -m)" == "Linux/aarch64" ]]
+
+log_dir=${LOG_DIR:-$(mktemp -d /var/tmp/4182-fork.XXXXXX)}
+mkdir -p "$log_dir"
+facade=crates/carrick-softcpu-aarch64-host/src/facade.rs
+evidence=crates/carrick-runtime/src/vcpu_loop/executor/carrier/soft_a64.rs
+hogs=()
+
+restore() {
+    git restore --source=HEAD -- "$facade" "$evidence"
+}
+
+cleanup() {
+    if (( ${#hogs[@]} )); then
+        kill "${hogs[@]}" 2>/dev/null || true
+        wait "${hogs[@]}" 2>/dev/null || true
+    fi
+    restore
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_fork() {
+    local name=$1 filter=$2 rc=0
+    CARRICK_RUN_ID="4182-$name-$$" CARRICK_SOFT_A64_TESTS=a64_soft_run \
+        CARRICK_SOFT_A64_LOG_DIR="$log_dir/$name" \
+        just test-soft-a64-runtime "$filter" > "$log_dir/$name.log" 2>&1 || rc=$?
+    printf '%s exit=%s\n' "$name" "$rc"
+    sed -n '/^test soft_run_.*\.\.\. \(ok\|FAILED\)$/p' "$log_dir/$name.log"
+    return "$rc"
+}
+
+expect_red() {
+    local name=$1 filter=$2 witness=$3 assertion=$4 rc=0
+    run_fork "$name" "$filter" || rc=$?
+    [[ "$rc" == 1 ]]
+    grep -Fq "test $witness ... FAILED" "$log_dir/$name.log"
+    grep -Fm1 -- "$assertion" "$log_dir/$name.log"
+}
+
+run_fork head fork
+grep -Fq 'test result: ok. 4 passed;' "$log_dir/head.log"
+
+sed -i 's/process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Native,/process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Refused,/' "$facade"
+if git diff --quiet -- "$facade"; then exit 2; fi
+expect_red m1 fork soft_run_vfork_exec_wait_libregrtest_shape '220(clone)'
+grep -Fq 'test result: FAILED. 0 passed; 4 failed;' "$log_dir/m1.log"
+restore
+
+# The deleted borrower exception had no live ARM caller. Deny committed child
+# sources at the real HostFile entry instead to witness the surviving path.
+sed -i 's/if !is_descendant {/if is_descendant {/' "$facade"
+if git diff --quiet -- "$facade"; then exit 2; fi
+expect_red m5 soft_run_vfork_exec_wait_libregrtest_shape soft_run_vfork_exec_wait_libregrtest_shape 'VFORK_DIAG child_openat'
+restore
+
+sed -i '/Some(carrick_abi::syscall::nr::WAIT4) => RootReadWaitEvidence::ZoneParkedChildWait,/d' "$evidence"
+if git diff --quiet -- "$evidence"; then exit 2; fi
+expect_red m7 fork_child soft_run_fork_child_writes_cow_and_parent_waits 'observed_wait=false'
+grep -Fq 'test soft_run_fork_child_execs_helper_and_parent_waits ... FAILED' "$log_dir/m7.log"
+restore
+
+export CARRICK_ALLOW_LOAD=1
+for _ in $(seq "$(nproc)"); do
+    timeout 900 sh -c 'while :; do :; done' &
+    hogs+=("$!")
+done
+for sample in $(seq 10); do
+    run_fork "load-$sample" fork
+    grep -Fq 'test result: ok. 4 passed;' "$log_dir/load-$sample.log"
+done
+printf 'load: 10/10 samples of four fork witnesses\n'
