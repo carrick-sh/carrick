@@ -1659,6 +1659,7 @@ surfaces = [
   { path = "crates/carrick-softmmu/src/block_cache.rs", contract = "x86.softcpu.cache-smc" },
   { path = "crates/carrick-softmmu/src/domains.rs", contract = "softmmu.x86.physical-retirement" },
   { path = "crates/carrick-softmmu/src/domains.rs", contract = "softmmu.x86.tlb-walker" },
+  { path = "crates/carrick-softmmu/src/exclusive.rs", contract = "arm.softcpu.stage1-tlb" },
   { path = "crates/carrick-softmmu/src/lib.rs", contract = "arm.softcpu.handoff-residency" },
   { path = "crates/carrick-softmmu/src/lib.rs", contract = "arm.softcpu.stage1-tlb" },
   { path = "crates/carrick-softmmu/src/lib.rs", contract = "softmmu.x86.physical-retirement" },
