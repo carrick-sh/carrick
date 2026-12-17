@@ -2356,6 +2356,9 @@ mod tests",
         let done_peer = Arc::clone(&done);
         let g_peer128 = Arc::clone(&granules);
         let peer_hi_addr = data_host_addr + 0x88;
+        // The guest starts only after the peer's first write, so the peer
+        // contends by construction, not by scheduling luck.
+        let (started_peer, started) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || -> u64 {
             let mut adds = 0u64;
             while !done_peer.load(Ordering::Acquire) {
@@ -2377,6 +2380,9 @@ mod tests",
                     Ok(())
                 });
                 adds += 1;
+                if adds == 1 {
+                    let _ = started_peer.send(());
+                }
                 for _ in 0..256 {
                     if done_peer.load(Ordering::Acquire) {
                         break;
@@ -2386,6 +2392,9 @@ mod tests",
             }
             adds
         });
+        started
+            .recv()
+            .expect("the coherent 64-bit pair peer made its first write");
         let mut cpu = make_cpu(CODE + 0x200, DATA + 0x80, ITERS);
         let report = run_controlled(
             &mut cpu,
@@ -2449,6 +2458,9 @@ mod tests",
         put(&mut memory, HOST_SHARED, &0u64.to_le_bytes());
         let done = Arc::new(AtomicBool::new(false));
         let done_host = Arc::clone(&done);
+        // The guest starts only after the peer's first write, so the peer
+        // contends by construction, not by scheduling luck.
+        let (started_peer, started) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || -> u64 {
             // SAFETY: `host_shared_backing` outlives `peer.join()`; 4 KiB aligned.
             let word = unsafe { &*(host_shared_addr as *const AtomicU64) };
@@ -2456,12 +2468,18 @@ mod tests",
             while !done_host.load(Ordering::Acquire) {
                 let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
+                if adds == 1 {
+                    let _ = started_peer.send(());
+                }
                 for _ in 0..512 {
                     core::hint::spin_loop();
                 }
             }
             adds
         });
+        started
+            .recv()
+            .expect("the host AtomicU64 peer made its first write");
         let mut cpu = make_cpu(CODE + 0x600, HOST_SHARED, ITERS);
         let report = run_controlled(
             &mut cpu,
@@ -2518,6 +2536,9 @@ mod tests",
         let done = Arc::new(AtomicBool::new(false));
         let done_host = Arc::clone(&done);
         let peer_u32_addr = host_shared_addr + 0x20;
+        // The guest starts only after the peer's first write, so the peer
+        // contends by construction, not by scheduling luck.
+        let (started_peer, started) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || -> u32 {
             // SAFETY: `host_shared_backing` outlives `peer.join()`; offset 0x20 is 4-byte aligned.
             let word = unsafe { &*(peer_u32_addr as *const AtomicU32) };
@@ -2525,12 +2546,18 @@ mod tests",
             while !done_host.load(Ordering::Acquire) {
                 let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
+                if adds == 1 {
+                    let _ = started_peer.send(());
+                }
                 for _ in 0..512 {
                     core::hint::spin_loop();
                 }
             }
             adds
         });
+        started
+            .recv()
+            .expect("the host AtomicU32 peer made its first write");
         let mut cpu = make_cpu(CODE + 0x640, HOST_SHARED + 0x20, ITERS);
         let report = run_controlled(
             &mut cpu,
@@ -2582,6 +2609,9 @@ mod tests",
         let done = Arc::new(AtomicBool::new(false));
         let done_host = Arc::clone(&done);
         let peer_addr = host_shared_addr + 0x40;
+        // The guest starts only after the peer's first write, so the peer
+        // contends by construction, not by scheduling luck.
+        let (started_peer, started) = std::sync::mpsc::channel::<()>();
         let peer = std::thread::spawn(move || -> u64 {
             // SAFETY: `host_shared_backing` outlives `peer.join()`; offset 0x40 is 8-byte aligned.
             let word = unsafe { &*(peer_addr as *const AtomicU64) };
@@ -2589,9 +2619,15 @@ mod tests",
             while !done_host.load(Ordering::Acquire) {
                 let _ = word.fetch_add(1, Ordering::AcqRel);
                 adds += 1;
+                if adds == 1 {
+                    let _ = started_peer.send(());
+                }
             }
             adds
         });
+        started
+            .recv()
+            .expect("the host AtomicU64 LDADD peer made its first write");
         let mut cpu = make_cpu(CODE + 0x100, HOST_SHARED + 0x40, ITERS);
         cpu.write_operand(OperandRegister::Gpr(Gpr::new(1).unwrap()), RegisterValue(1));
         let report = run_controlled(
