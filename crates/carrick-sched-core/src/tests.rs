@@ -8675,7 +8675,10 @@ fn host_loaded_scheduler_slot_consolidates_slice_clock_to_neutral_scheduler() {
     // Once the host scheduler registers as fairness owner: current=None,
     // installed_space!=0, driver=Some, bound_cpu=Some -> neutral scheduler owns
     // fairness and EL1 suppresses its competing slice clock.
-    zone.set_host_fairness_owner(true);
+    // SAFETY: the fixture stands for the host scheduler's running
+    // preemption driver for the rest of this test.
+    let fairness = unsafe { crate::HostFairnessGrant::new_for_running_driver() };
+    zone.assert_host_fairness_owner(&fairness);
     assert!(zone.slot_host_loaded_on_scheduler(slot));
     assert_eq!(
         zone.slice_end(slot, 100, 200),
@@ -8793,7 +8796,10 @@ fn a_wake_resched_onto_another_host_loaded_slot_owes_the_host_one_boundary() {
     let mech = apply(resched(&[OTHER]));
     assert_eq!((mech.sent, mech.host_work, mech.slice_armed), (1, 0, 0));
 
-    zone.set_host_fairness_owner(true);
+    // SAFETY: the fixture stands for the host scheduler's running
+    // preemption driver for the rest of this test.
+    let fairness = unsafe { crate::HostFairnessGrant::new_for_running_driver() };
+    zone.assert_host_fairness_owner(&fairness);
     assert!(zone.slot_host_loaded_on_scheduler(OTHER));
     assert!(zone.slot_host_loaded_on_scheduler(THIRD));
     assert!(zone.slot_host_loaded_on_scheduler(SLOT));

@@ -1216,7 +1216,13 @@ fn an_el1_wake_onto_another_host_loaded_slot_owes_the_host_a_demand_boundary() {
             zone.enter_guest(slot);
         }
         zone.slot(OTHER).set_sgi_target(OTHER_SGI);
-        zone.set_host_fairness_owner(fairness_owner);
+        // SAFETY: while `fairness_owner`, the fixture stands for the host
+        // scheduler's running preemption driver; it retires the grant below.
+        let grant = fairness_owner
+            .then(|| unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() });
+        if let Some(grant) = &grant {
+            zone.assert_host_fairness_owner(grant);
+        }
         assert_eq!(zone.slot_host_loaded_on_scheduler(OTHER), fairness_owner);
         // The waiter may only run on CPU 1: OTHER's.
         let word = AtomicU32::new(0);
@@ -1284,6 +1290,9 @@ fn an_el1_wake_onto_another_host_loaded_slot_owes_the_host_a_demand_boundary() {
             "EL1 arms OTHER's slice clock only without a host fairness owner"
         );
         assert!(!other_task.linux.has_pending_host_work());
+        if let Some(grant) = grant {
+            zone.retire_host_fairness_owner(grant);
+        }
         task.linux.has_pending_host_work()
     };
 
@@ -2057,7 +2066,7 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
 
     // Part 1: a standalone slot without a host fairness owner still arms EL1's
     // slice timer; once a neutral host scheduler takes ownership
-    // (`set_host_fairness_owner(true)` on a `bound_cpu = Some(0)`,
+    // (`assert_host_fairness_owner` on a `bound_cpu = Some(0)`,
     // `current = None` slot, #4141/#4142), EL1 delegates fairness preemption to
     // the neutral scheduler and does not arm a competing slice timer.
     {
@@ -2083,7 +2092,10 @@ fn a_slice_ending_before_a_host_runnable_thread_leaves_for_the_host() {
             "standalone slot without a host fairness owner must keep EL1's slice timer"
         );
 
-        zone.set_host_fairness_owner(true);
+        // SAFETY: the fixture stands for the host scheduler's running
+        // preemption driver for the rest of this test.
+        let fairness = unsafe { carrick_sched_core::HostFairnessGrant::new_for_running_driver() };
+        zone.assert_host_fairness_owner(&fairness);
         let (mut owned_frame, mut owned_cpu) = live(0xA, 0x1000, FUTEX_WAKE_PRIVATE, 1);
         owned_cpu.pending.push_back(GIC_RESCHED_INTID);
         let owned_action = Sched {
