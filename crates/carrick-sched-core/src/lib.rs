@@ -1912,7 +1912,7 @@ const HOST_SLICE_REFRESH_BIT: u32 = 1 << 2;
 ///     grant.retire();
 /// }
 /// ```
-/// ```compile_fail,E0624
+/// ```compile_fail,E0599
 /// fn rewrite(grant: &carrick_sched_core::HostFairnessGrant<'_>) {
 ///     grant.write_owner(true);
 /// }
