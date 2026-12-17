@@ -167,6 +167,11 @@ fn service_terminal_operation(
     if !request_has_live_vm(custody, generation) {
         return Ok([METADATA_GRANT_ERR_DENIED, 0, 0, 0]);
     }
+    let mut settlement = return_settlement::HvfExclusionSettlement::new(
+        custody,
+        carrick_el1_abi::cow_grant_pool_host(),
+        carrick_el1_abi::zone_tables().map(|zone| (region, zone)),
+    );
     // SAFETY: `cpu` is synchronously stopped at its op-5 crossing and
     // exclusively owns its stack-resident `NativeChildRetire` record.
     let mut crossing = unsafe { StoppedAbiCrossing::new(region, cpu) };
@@ -184,35 +189,7 @@ fn service_terminal_operation(
                 .owner
                 .authenticate_child_retire(execution, retire)
         },
-        |mm| custody.fork_stock.lock().owner.loan_names(mm),
-        |_region, _auth, excluded| {
-            if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
-                crate::trap::settle_cow_completions(custody, pool, excluded)?;
-            }
-            Ok(())
-        },
-        |excluded| {
-            let (Some(zone), Some(active)) = (
-                carrick_el1_abi::zone_tables(),
-                carrick_el1_abi::ReservationMm::new(excluded.key()),
-            ) else {
-                return Ok(());
-            };
-            let mut stock = custody.fork_stock.lock();
-            let mut ledger = crate::fork_stock::fork_table_accounting(custody);
-            reclaim_fork_stock(
-                custody,
-                &mut stock,
-                &mut ledger,
-                region,
-                zone,
-                active.into(),
-            )
-            .map(|_| ())
-            .map_err(|error| {
-                TrapError::Hypervisor(format!("settlement fork quarantine: {error:?}"))
-            })
-        },
+        &mut settlement,
         |_region, _committed, excluded| {
             if let Some(pool) = carrick_el1_abi::cow_grant_pool_host() {
                 pool.release_mm(excluded);
@@ -2044,8 +2021,28 @@ fn service_native_cow_supply(
     let Some(region) = region else {
         return Ok(denied);
     };
+    struct HvfRootCowAuthenticator<'a>(&'a crate::trap::CarrierVmCustody);
+    // SAFETY: positively authenticates HVF root COW requests against this
+    // carrier's live `guest_cow_states` registry; child and quarantined MMs
+    // have already been excluded by `classify_native_cow_supply`.
+    unsafe impl carrick_aarch64::fork_crossing::NativeRootCowAuthenticator
+        for HvfRootCowAuthenticator<'_>
+    {
+        type Proof = Arc<crate::trap::MmAccessState>;
+
+        fn authenticate_root<T: carrick_hal::fork_stock::ChildAddressTags, C>(
+            &mut self,
+            _stock: &carrick_hal::fork_stock::ForkStock<T, C>,
+            _execution: carrick_hal::fork_stock::GrantExecution,
+            handle: carrick_el1_abi::El1MmHandle,
+        ) -> Option<Self::Proof> {
+            self.0.guest_cow_state(handle.mm().raw()).ok().flatten()
+        }
+    }
+
     let decision = {
         let stock = custody.fork_stock.lock();
+        let mut authenticator = HvfRootCowAuthenticator(custody);
         carrick_aarch64::fork_crossing::classify_native_cow_supply(
             &stock.owner,
             region,
@@ -2053,7 +2050,7 @@ fn service_native_cow_supply(
             ttbr0,
             address,
             claimed_cpu,
-            |_execution, handle| custody.guest_cow_state(handle.mm().raw()).ok().flatten(),
+            &mut authenticator,
         )
     };
     let (execution, _handle, window, state) = match decision {
