@@ -391,7 +391,7 @@ impl ThreadLifecycleLease {
     }
 
     pub fn slab_layout_query(&self) -> Arc<dyn AbiSlabLayoutQuery> {
-        Arc::clone(&self.0.slab) as Arc<dyn AbiSlabLayoutQuery>
+        Arc::clone(&self.page.slab) as Arc<dyn AbiSlabLayoutQuery>
     }
 
     pub fn page_address(&self) -> HostVa {

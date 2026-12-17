@@ -9349,6 +9349,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
                 el1_space_refusals: _,
                 el1_cow_invalidations: _,
                 bucket_contentions: _,
+                native_member_forward_refusals: _,
             } = value;
         };
         carrick_guest_arch::host_shared_abi::describe_field_via(
@@ -9544,6 +9545,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for ZoneCounters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.bucket_contentions,
             base_offset + ::core::mem::offset_of!(Self, bucket_contentions) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.native_member_forward_refusals,
+            base_offset + ::core::mem::offset_of!(Self, native_member_forward_refusals) as u64,
             sink,
         );
     }

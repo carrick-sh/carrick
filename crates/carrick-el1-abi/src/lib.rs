@@ -457,6 +457,7 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Counters {
                 syscall_frame_slots: _,
                 fault_parks_on_probed_cause: _,
                 process_entries: _,
+                ipc_waits: _,
                 capacity: _,
             } = value;
         };
@@ -548,6 +549,11 @@ impl carrick_guest_arch::host_shared_abi::HostSharedAbiLayout for Counters {
         carrick_guest_arch::host_shared_abi::describe_field_via(
             |value: &Self| &value.process_entries,
             base_offset + ::core::mem::offset_of!(Self, process_entries) as u64,
+            sink,
+        );
+        carrick_guest_arch::host_shared_abi::describe_field_via(
+            |value: &Self| &value.ipc_waits,
+            base_offset + ::core::mem::offset_of!(Self, ipc_waits) as u64,
             sink,
         );
         carrick_guest_arch::host_shared_abi::describe_field_via(
