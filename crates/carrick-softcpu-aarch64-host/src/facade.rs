@@ -4059,6 +4059,10 @@ pub struct SoftAarch64Vcpu<X: ExecuteBlock> {
     max_quanta_per_exit: carrick_softmmu::SoftBlockBudget,
     work: RunWork,
     idle_parks: u64,
+    #[cfg(feature = "test-support")]
+    run_entries: u64,
+    #[cfg(feature = "test-support")]
+    reschedule_checks: u64,
     /// This vCPU's tenure of the stage-2 borrow, under its hand-off rule.
     tenure: Tenure,
     handoffs: HandoffCensus,
@@ -4096,6 +4100,14 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
     #[must_use]
     pub const fn idle_parks(&self) -> u64 {
         self.idle_parks
+    }
+
+    /// One scheduler check is unconditional at entry. A recheck within a
+    /// run must survive even when a later entry would deliver the same IRQ.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn checked_reschedule_within_run(&self) -> bool {
+        self.reschedule_checks > self.run_entries
     }
 
     /// The stage-2 hand-offs this vCPU served across every `run`.
@@ -4159,6 +4171,10 @@ where
     }
 
     fn present_reschedule(&mut self) {
+        #[cfg(feature = "test-support")]
+        {
+            self.reschedule_checks += 1;
+        }
         // A host placement queued a thread on this slot, or threads wait here
         // with no slice timer armed (queued while the slot was at a host exit):
         // pend the reschedule SGI and unmask EL0 IRQs, mirroring HVF's run loop
@@ -4188,6 +4204,10 @@ where
     /// One `run` on this seat's stage-2 borrow: [`Aarch64Vcpu::run`] clears
     /// the exclusive monitor after it returns.
     fn run_seated(&mut self) -> Result<Aarch64Exit, TrapError> {
+        #[cfg(feature = "test-support")]
+        {
+            self.run_entries += 1;
+        }
         self.ran = true;
         self.sync_shared_overrides();
         self.present_reschedule();
@@ -5353,6 +5373,10 @@ impl<X: ExecuteBlock> SoftAarch64Vcpu<X> {
             max_quanta_per_exit: carrick_softmmu::SoftBlockBudget::Unbounded,
             work: RunWork::default(),
             idle_parks: 0,
+            #[cfg(feature = "test-support")]
+            run_entries: 0,
+            #[cfg(feature = "test-support")]
+            reschedule_checks: 0,
             tenure: Tenure::new(default_handoff_rule()),
             handoffs: HandoffCensus::default(),
             ran: false,
