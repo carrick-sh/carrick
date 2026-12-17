@@ -2143,13 +2143,10 @@ pub fn dispatch<'a, C: EntryContext + 'a>(
                     family,
                     Family::Signal(_)
                         | Family::Lifecycle(
-                            LifecycleCall::Exit
-                                | LifecycleCall::ExitGroup
-                                | LifecycleCall::Clone
-                                | LifecycleCall::Fork
+                            LifecycleCall::Exit | LifecycleCall::ExitGroup | LifecycleCall::Clone
                         )
                 ) {
-                    // A ring-owned terminal or clone/fork is never replayed
+                    // A ring-owned terminal or clone is never replayed
                     // across the host work boundary: the carrier refuses a
                     // member's exit (#2941) and soft A64 never handles a
                     // host-replayed thread clone (#4142). Settle owed work

@@ -4794,4 +4794,50 @@ mod tests {
         );
         carrier.retire().expect("retire carrier");
     }
+
+    /// Process-directed pending signals enter the native checkpoint only
+    /// when the ring's blocked mask admits them.
+    #[test]
+    fn soft_native_signal_checkpoint_enters_for_process_wide_pending_signal() {
+        use carrick_aarch64::Aarch64Vcpu as _;
+        let (_guard, mut carrier) = boot_fork_stock_witness("/soft-process-pending");
+        let sigusr1 = 1u64 << (carrick_abi::LINUX_SIGUSR1 - 1);
+        {
+            let SoftRootView {
+                engine, context, ..
+            } = carrier.root_view().expect("root view");
+            let control = context.thread().control_slot();
+            let custody = carrick_core::lifecycle::MemberControlCustody::retain(control)
+                .expect("retain root control");
+            custody.commit_registration();
+            custody.commit_native_signal_owner();
+            engine
+                .vcpu_mut()
+                .set_reg(carrick_hal::Reg::Pstate, 0x3c0)
+                .expect("set EL0 PSTATE");
+            let initial_pc = engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC");
+            let page = context.lifecycle_page();
+            page.pending()
+                .replace_from_locked_queue(carrick_el1_abi::PendingSignals(sigusr1));
+            control.init_blocked(carrick_el1_abi::BlockedMask(sigusr1));
+            soft_native_signal_checkpoint(engine, context)
+                .expect("checkpoint with blocked process signal");
+            assert_eq!(
+                engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC"),
+                initial_pc,
+                "blocked process-directed signal must not enter EL1 signal hook"
+            );
+            control.init_blocked(carrick_el1_abi::BlockedMask(0));
+            soft_native_signal_checkpoint(engine, context)
+                .expect("checkpoint with unblocked process signal");
+            assert_eq!(
+                engine.vcpu().get_reg(carrick_hal::Reg::Pc).expect("get PC"),
+                carrick_mem::memory::el0_signal_hook_entry(),
+                "unblocked process-directed signal must enter the EL1 signal hook"
+            );
+            page.pending()
+                .clear(carrick_el1_abi::PendingSignals(sigusr1));
+        }
+        carrier.retire().expect("retire carrier");
+    }
 }
