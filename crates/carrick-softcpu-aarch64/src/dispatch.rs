@@ -4253,6 +4253,13 @@ mod tests {
             report.blocks
         );
         assert!(monitor.is_open(), "the forced hand-off cut the window");
+        // The LDXR, `CAP - 1` withheld quantum launches, then the forced
+        // launch, which stops after one block for the polled hand-off.
+        assert_eq!(report.work.quantum_exits, u64::from(rule.cap) - 1);
+        assert_eq!(
+            report.blocks,
+            1 + (u64::from(rule.cap) - 1) * CHAIN_QUANTUM + 1
+        );
     }
 
     #[test]

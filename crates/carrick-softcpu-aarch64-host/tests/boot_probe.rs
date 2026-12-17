@@ -1329,6 +1329,59 @@ fn a_withheld_hand_off_does_not_end_every_chained_block() {
     );
 }
 
+/// #4171, the bound a closed-monitor launch dropped and an open-monitor
+/// launch keeps: an LDXR window that never reaches its STXR, with a
+/// hand-off requested and `Q = 1`, runs native chains that each stop at
+/// [`CHAIN_QUANTUM`], so the hand-off is withheld `CAP` times and then
+/// forced within `Q + CAP * CHAIN_QUANTUM` blocks. Granted the whole budget
+/// instead, the chain would spin to the budget and the waiter would starve.
+#[test]
+fn an_open_monitor_chain_forces_the_hand_off_within_cap_chain_quanta() {
+    const LOOP: u64 = 0x4000;
+    const DATA: u64 = 0x9000;
+    let control = RunControl::default();
+    control.request_handoff();
+    let mut memory = Pages::default();
+    // ldxr x1, [x0]; l: add x5, x5, #1; b l.
+    load_words(&mut memory, LOOP, &[0xc85f_7c01, 0x9100_04a5, 0x17ff_ffff]);
+    memory.load(DATA, &0x1111_u64.to_le_bytes());
+    let mut cpu = el1_at(LOOP);
+    set_x(&mut cpu, 0, DATA);
+    let mut monitor = ExclusiveMonitor::default();
+    let mut runner = HostBlockRunner::new().unwrap().with_chaining(true);
+    let rule = HandoffRule {
+        quantum: core::num::NonZeroU64::MIN,
+        ..HandoffRule::DEFAULT
+    };
+    let mut tenure = Tenure::new(rule);
+    let report = run_controlled(
+        &mut cpu,
+        &mut monitor,
+        &mut memory,
+        &mut runner,
+        BlockLimits::default(),
+        64 * CHAIN_QUANTUM,
+        Controls {
+            control: &control,
+            tenure: &mut tenure,
+        },
+        &mut DispatchCache::default(),
+    );
+    assert_eq!(report.stop, Stop::Handoff, "{report}");
+    assert_eq!(tenure.withheld(), u64::from(rule.cap));
+    let bound = rule.quantum.get() + u64::from(rule.cap) * CHAIN_QUANTUM;
+    assert!(
+        report.blocks <= bound,
+        "the waiter waited {} blocks (bound Q + CAP * CHAIN_QUANTUM = {bound})",
+        report.blocks
+    );
+    assert!(monitor.is_open(), "the forced hand-off cut the window");
+    assert!(
+        report.work.quantum_exits >= u64::from(rule.cap) - 1,
+        "each withheld boundary after the first came from a quantum exit: {report}"
+    );
+}
+
 /// #3392 item 2, the quantum on a native chain: with a hand-off requested
 /// and `Q = 4`, a resident self loop launched before its quantum is bounded
 /// to end where the quantum is met, and the hand-off is served there, after
