@@ -298,12 +298,26 @@ struct LaunchBound {
     quantum: bool,
 }
 
-/// How far one chained launch may run before it returns to the dispatcher:
-/// the run budget (`budget_left`), the tenure quantum (`until_quantum`) and
-/// [`CHAIN_QUANTUM`].
-fn launch_bound(budget_left: u64, until_quantum: u64) -> LaunchBound {
+/// How far one chained launch may run before it returns to the dispatcher
+/// (#4171).
+///
+/// A launch polls every request a boundary could serve at each link: a kick
+/// always, an IRQ while `PSTATE.I` is clear, and a hand-off once it is due.
+/// Everything else a boundary acts on reaches the chain only through a
+/// handler, which ends the launch: SGI writes, GIC and timer state, `ISB`,
+/// `TLBI`, `IC` and guest code writes. Another seat or a host borrower edits
+/// stage 2 only under the borrow, which it asks for with a hand-off. So the
+/// run budget (`budget_left`) and the tenure quantum (`until_quantum`) bound
+/// a launch, not a fixed block count.
+///
+/// The one request a launch cannot see is a hand-off withheld while the
+/// exclusive monitor is open: the poll mask drops it so that each block does
+/// not count one more withheld boundary. [`CHAIN_QUANTUM`] still bounds such
+/// a launch, which keeps [`HandoffRule`]'s stated limit: a waiter waits at
+/// most `quantum + cap * CHAIN_QUANTUM` blocks.
+fn launch_bound(budget_left: u64, until_quantum: u64, monitor_open: bool) -> LaunchBound {
     let run = budget_left.min(until_quantum);
-    if CHAIN_QUANTUM < run {
+    if monitor_open && CHAIN_QUANTUM < run {
         LaunchBound {
             steps: CHAIN_QUANTUM,
             quantum: true,
@@ -2394,7 +2408,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                             0 => u64::MAX,
                             left => left,
                         });
-                let bound = launch_bound(budget - blocks, until_quantum);
+                let bound = launch_bound(budget - blocks, until_quantum, monitor.is_open());
                 launch_quantum_bound = resident.is_some() && bound.quantum;
                 launch_steps = if resident.is_some() { bound.steps } else { 1 };
                 executor.execute_chain(
