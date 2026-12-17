@@ -49,6 +49,7 @@ use super::forward::{
     HostContextCrossing, RetainedDeferred, RetainedForwardSlot, SeatForwardHost, SeatServed,
     SharedForwardHost, ZoneFutexWaitForward, block_bound_forward, lower_forwarded_outcome,
     resume_retained_forward, serve_seat_forward, serve_shared_futex, settle_dispatched,
+    settle_shared_futex_outcome,
 };
 use super::{
     CarrierSeat, CarrierSeatFactory, IdleRootExit, IdleStop, IsaExitService, IsaTaskBinding, Lane,
@@ -747,6 +748,9 @@ pub(crate) struct SoftA64TaskBinding {
     /// Pending IPC or forwarded-syscall operation parked on a physical-backing
     /// wait (`OwnerPhysicalWait`).
     pending_owner_physical: Mutex<Option<PendingOwnerPhysical>>,
+    pending_syscall_owner_zone: Mutex<Option<PendingSyscallOwnerZone>>,
+    pending_syscall_owner_physical: Mutex<Option<PendingSyscallOwnerPhysical>>,
+    owner_read_progress: AtomicU64,
 }
 
 impl SoftA64TaskBinding {
@@ -811,6 +815,9 @@ impl SoftA64TaskBinding {
             pending_thread_exit: Mutex::new(None),
             pending_owner_zone: Mutex::new(None),
             pending_owner_physical: Mutex::new(None),
+            pending_syscall_owner_zone: Mutex::new(None),
+            pending_syscall_owner_physical: Mutex::new(None),
+            owner_read_progress: AtomicU64::new(0),
         })
     }
 
@@ -3646,7 +3653,7 @@ impl SoftA64ExitService {
                         zone_mm,
                         generation,
                         engine,
-                        crate::vcpu_loop::zone::ZoneExit::Syscall { completed: true },
+                        Some(crate::vcpu_loop::zone::ZoneExit::Syscall { completed: true }),
                         &pending,
                     )
                     .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
@@ -3654,7 +3661,9 @@ impl SoftA64ExitService {
                         lane,
                         binding,
                         context,
-                        state,
+                        state.ok_or_else(|| {
+                            TrapError::Hypervisor("IPC lock wait lost its guest snapshot".into())
+                        })?,
                         carrick_kernel::kernel::continuation::ZoneWait::new(record, seq),
                         PendingSyscallOwnerZone {
                             frame,
@@ -3871,7 +3880,7 @@ impl SoftA64ExitService {
             }
         };
 
-        let mut dispatcher = self
+        let dispatcher = self
             .host
             .dispatcher
             .lock()
@@ -3892,116 +3901,18 @@ impl SoftA64ExitService {
                 return Err(TrapError::Hypervisor(refusal.to_string()));
             }
         };
-        let disposition = match decision {
-            ForwardDecision::Immediate(disposition) => disposition,
-            ForwardDecision::Seat(forward) => serve_seat_forward(
-                lane.seat_mut(),
-                task,
-                SeatForwardHost {
-                    dispatcher: &mut dispatcher,
-                    context,
-                },
-                forward,
-                &self.host.stats,
-            )?,
-            ForwardDecision::Blocked(request, outcome) => {
-                if let DispatchOutcome::ZoneFutexWait {
-                    queue,
-                    uaddr,
-                    value,
-                    bitset,
-                    timeout,
-                    index,
-                } = *outcome
-                {
-                    drop(dispatcher);
-                    let generation = submission.execution_lease_mut()?.generation().raw();
-                    let engine = lane.seat_mut().engine_mut()?;
-                    match crate::vcpu_loop::zone::park_zone_futex_record(
-                        engine,
-                        context,
-                        generation,
-                        queue,
-                        uaddr.guest_address(),
-                        uaddr.scheduler_address(),
-                        value,
-                        bitset,
-                        index,
-                    )
-                    .map_err(|error| TrapError::Hypervisor(error.to_string()))?
-                    {
-                        Ok((record, seq, state)) => {
-                            use carrick_kernel::kernel::continuation::{
-                                BlockedContinuation, ContinuationCapture, RestartClass, ZoneWait,
-                            };
-                            engine.discard_terminal_syscall_continuation()?;
-                            lane.seat_mut().idle_parked = false;
-                            *binding.image_slot()? = Some(clear_syscall_continuation(state));
-                            let capture = ContinuationCapture::from_lease(
-                                context,
-                                submission.execution_lease_mut()?,
-                                request.syscall().unwrap_or_else(|| {
-                                    SyscallRequest::new(
-                                        98,
-                                        carrick_observability::compat::SyscallArgs([0; 6]),
-                                    )
-                                }),
-                                RestartClass::Never,
-                            )
-                            .map_err(|error| TrapError::Hypervisor(error.to_string()))?;
-                            let continuation = BlockedContinuation::from_zone_park(
-                                capture,
-                                ZoneWait::new(record, seq),
-                                timeout,
-                            );
-                            binding.zone_parked.store(true, Ordering::Release);
-                            return Ok(ExecutorExit::BlockedContinuation {
-                                continuation: Box::new(continuation),
-                                vfork_activation: None,
-                            });
-                        }
-                        Err(immediate_outcome) => {
-                            let disposition = match settle_dispatched(
-                                immediate_outcome,
-                                HostContextCrossing::Owner { may_park: false },
-                                frame.number,
-                                request,
-                            )? {
-                                Ok(ForwardDecision::Immediate(disposition)) => disposition,
-                                Ok(_) => {
-                                    return Err(TrapError::Hypervisor(
-                                        "soft A64 zone futex re-check settled non-immediately"
-                                            .into(),
-                                    ));
-                                }
-                                Err(refusal) => {
-                                    self.host.stats.record_authority_refusal(refusal)?;
-                                    return Err(TrapError::Hypervisor(refusal.to_string()));
-                                }
-                            };
-                            return Self::settle_immediate(lane, binding, task, frame, disposition);
-                        }
-                    }
-                }
-                drop(dispatcher);
-                // The task parks on its own lease with the stopped call
-                // retained; the worker saves it and the seat is free.
-                return block_bound_forward::<SoftA64Seat<X>, _>(
-                    binding.as_ref(),
-                    submission,
-                    request,
-                    *outcome,
-                    Some(frame),
-                );
-            }
-            ForwardDecision::HostFile { .. } => {
-                return Err(TrapError::Hypervisor(
-                    "a soft A64 syscall settled as a host-file record".into(),
-                ));
-            }
-        };
         drop(dispatcher);
-        Self::settle_immediate(lane, binding, task, frame, disposition)
+        self.settle_syscall_decision(
+            lane,
+            binding,
+            task,
+            context,
+            frame,
+            request,
+            decision,
+            carrick_kernel::dispatch::OwnerReadProgress::new(),
+            submission,
+        )
     }
 
     fn resume_syscall_owner_zone<X: PoolExecutor>(
@@ -4434,7 +4345,7 @@ impl<X: PoolExecutor> IsaExitService<SoftA64Seat<X>, SoftA64TaskBinding> for Sof
         ingress: &LoadedHostIngress,
         submission: &mut ExecutorSubmissionContext<'_>,
     ) -> Result<Option<ExecutorExit>, TrapError> {
-        if binding.pending_ipc_owner_zone()?.is_some()
+        if binding.pending_owner_zone()?.is_some()
             || binding.pending_syscall_owner_zone()?.is_some()
         {
             return Ok(None);

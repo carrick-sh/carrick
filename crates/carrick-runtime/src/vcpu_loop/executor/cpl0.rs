@@ -59,6 +59,7 @@ use super::carrier::forward::{
     RetainedForwardSlot, RootBinding, SeatForwardHost, SeatForwardKind, SeatServed, StoppedSubject,
     block_bound_forward, lower_forwarded_outcome, refuse_host_file, refuse_unserved_deferred,
     resume_retained_forward, serve_seat_forward, serve_shared_futex, settle_dispatched,
+    settle_shared_futex_outcome,
 };
 use super::carrier::{
     CarrierExecutor, CarrierSeat, CarrierSeatFactory, IdleStop, IsaExitService, IsaTaskBinding,

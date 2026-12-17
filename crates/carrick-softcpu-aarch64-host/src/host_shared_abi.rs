@@ -14,11 +14,11 @@ use carrick_el1_abi::{
     EL1_FRAME_GRANT_RESIDENCY_OFFSET, FrameGrantResidencyTable, ResidencySegment,
     THREAD_POOL_ENTRIES, ThreadControlSlot, ThreadLedgerActivity, ThreadLifecyclePage,
 };
+use carrick_el1_abi::{LIFECYCLE_CONTROLS_OFFSET, LIFECYCLE_SLOT_STRIDE};
 use carrick_guest_arch::host_shared_abi::{
     HostSharedAbiLayout, HostSharedAbiSink, HostSharedAtomicWidth,
 };
 use carrick_hal::TrapError;
-use carrick_hal::fork_stock::{LIFECYCLE_CONTROLS_OFFSET, LIFECYCLE_SLOT_STRIDE};
 use carrick_hal::retained_metadata::{
     AbiSlabGranuleKind, AbiSlabLayoutQuery, RetainedMetadataLayout,
 };

@@ -3054,9 +3054,16 @@ fn carrier_executor_handles_wake_control_on_host_blocked_continuation() {
                     &ingress,
                     submission,
                     SyscallRequest::new(98, SyscallArgs::new([0x7000_1000, 0, 0, 0, 0, 0])),
-                    DispatchOutcome::FutexWait {
-                        wait,
-                        timeout: None,
+                    match carrick_kernel::kernel::continuation::split_blocking_dispatch_outcome(
+                        DispatchOutcome::FutexWait {
+                            wait,
+                            timeout: None,
+                        },
+                    ) {
+                        carrick_kernel::kernel::continuation::BlockingDispatchSplit::Blocking(
+                            blocking,
+                        ) => blocking,
+                        other => panic!("expected blocking futex wait: {other:?}"),
                     },
                     &self.futex,
                 )?;
