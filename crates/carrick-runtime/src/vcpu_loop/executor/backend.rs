@@ -3163,6 +3163,9 @@ mod persistent_native_member_forward_tests {
             slot: carrick_el1_abi::SlotId,
             native_nr: u64,
             switch_record: Option<carrick_el1_abi::RecordId>,
+            /// Stop with the `Kicked` exit `run_idle_entry` surfaces at an
+            /// EL0 boundary EL1 requested, instead of the syscall.
+            kicked: bool,
         }
         impl GuestVmBackend for TestIdleCarrier {
             fn host_ptr(&self, _: u64, _: usize) -> Option<*mut u8> {
@@ -3545,6 +3548,9 @@ mod persistent_native_member_forward_tests {
                     let switched = zone.switch_in(self.slot, &passes);
                     assert_eq!(switched, Some(record));
                 }
+                if self.kicked {
+                    return Ok(Aarch64Exit::Kicked);
+                }
                 Ok(Aarch64Exit::Syscall {
                     frame: carrick_guest_mem::Aarch64SyscallFrame {
                         x0: 1,
@@ -3687,7 +3693,9 @@ mod persistent_native_member_forward_tests {
         }
 
         let slot = carrick_el1_abi::SlotId::from_index(0).unwrap();
-        let make_executor = |switch_record: Option<carrick_el1_abi::RecordId>, native_nr| {
+        let make_executor_with = |switch_record: Option<carrick_el1_abi::RecordId>,
+                                  native_nr,
+                                  kicked: bool| {
             let mut executor = HvpatchPersistentExecutor::new_unloaded(
                 ExecutorId::for_transitional_thread(carrick_hal::ThreadId::synthetic_for_tests(1))
                     .unwrap(),
@@ -3696,6 +3704,7 @@ mod persistent_native_member_forward_tests {
                     slot,
                     native_nr,
                     switch_record,
+                    kicked,
                 },
                 TestVcpu { slot: 0 },
                 1,
@@ -3703,6 +3712,9 @@ mod persistent_native_member_forward_tests {
             );
             executor.note_bound_cpu(Some(0));
             executor
+        };
+        let make_executor = |switch_record: Option<carrick_el1_abi::RecordId>, native_nr| {
+            make_executor_with(switch_record, native_nr, false)
         };
 
         let host_globals = carrick_test_support::HostGlobalsLease::acquire();
@@ -3767,6 +3779,55 @@ mod persistent_native_member_forward_tests {
                     .load(std::sync::atomic::Ordering::Acquire),
                 0
             );
+        }
+
+        // 3. #4118 P1-2: a ring-owned member switched in on the idle vCPU
+        //    stops with `Kicked` at an EL0 boundary EL1 requested (the exit
+        //    `run_idle_entry` surfaces when `owe_idle_el0_kick` declines).
+        //    Production `wait_in_guest` returns the typed, counted refusal,
+        //    never the untyped `TrapError::Hypervisor`, and leaves the member
+        //    OnCpu on its slot.
+        {
+            let region = carrick_test_support::TestEl1Region::zeroed();
+            let _published = host_globals.publish_el1_region(region.as_ptr());
+            let zone = carrick_el1_abi::zone_tables().expect("published EL1 zone");
+            let space = zone.spaces.publish_closed(4, 0x10000, 0x10000).unwrap();
+            zone.spaces.open(space);
+            let member = zone
+                .alloc_record(carrick_sched_core::ThreadIdentity {
+                    tid: 4120,
+                    serial: 41_180,
+                    mm: 4,
+                    file_table: 3,
+                    generation: 0,
+                    affinity: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(zone.mark_native_owned(member));
+
+            let mut executor = make_executor_with(Some(member), 64, true);
+            let outcome = executor
+                .wait_in_guest()
+                .expect("a native-owned member's Kicked idle stop must be a typed outcome");
+            let GuestIdleExit::NativeMemberForwardUnsupported(refusal) = outcome else {
+                panic!("expected NativeMemberForwardUnsupported, got {outcome:?}");
+            };
+            assert_eq!(refusal.lane, "persistent_idle");
+            assert_eq!(refusal.slot, slot);
+            assert_eq!(refusal.record, zone.record_ref(member));
+            assert_eq!(refusal.native, None, "a Kicked stop names no syscall");
+            assert_eq!(
+                zone.counters
+                    .native_member_forward_refusals
+                    .load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "the Kicked refusal is counted exactly once"
+            );
+            assert!(matches!(
+                zone.record(member).claim(),
+                carrick_sched_core::Claim::OnCpu { slot: owner, .. } if owner == slot
+            ));
         }
     }
 }
