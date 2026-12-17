@@ -107,6 +107,13 @@ impl RunControl {
     const KICK: u8 = 1;
     const IRQ: u8 = 2;
     const HANDOFF: u8 = 4;
+    const RESCHEDULE: u8 = 8;
+
+    /// Break a running chain to let the provider present an owed scheduler
+    /// interrupt. A host cancellation remains independently deliverable.
+    pub fn request_reschedule(&self) {
+        self.0.fetch_or(Self::RESCHEDULE, Ordering::Release);
+    }
 
     pub fn kick(&self) {
         self.0.fetch_or(Self::KICK, Ordering::Release);
@@ -133,10 +140,10 @@ impl RunControl {
         self.0.fetch_or(Self::IRQ, Ordering::Release);
     }
 
-    /// Whether a kick or IRQ request is outstanding, without taking it: a
+    /// Whether a kick, reschedule or IRQ request is outstanding, without taking it: a
     /// parked provider probes this after enrolling for its wake.
     pub fn requested(&self) -> bool {
-        self.0.load(Ordering::Acquire) & (Self::KICK | Self::IRQ) != 0
+        self.0.load(Ordering::Acquire) & (Self::KICK | Self::IRQ | Self::RESCHEDULE) != 0
     }
 
     /// Whether a hand-off request is outstanding, without taking it.
@@ -464,6 +471,8 @@ pub trait SpawnExecutor: ExecuteBlock + Sized {
 pub enum Stop<E> {
     /// A host request interrupted execution at a guest block boundary.
     Kicked,
+    /// Recheck the slot's scheduler interrupt without cancelling this run.
+    Reschedule,
     /// A run waiting for what this run holds asked it to hand it on, at a
     /// guest block boundary. Not a kick: the guest is owed nothing, so the
     /// owner gives up what it holds and runs on (#3392).
@@ -568,6 +577,7 @@ impl<E: fmt::Debug> fmt::Display for Report<E> {
         )?;
         match self.stop {
             Stop::Kicked => write!(f, "stops at a host kick"),
+            Stop::Reschedule => write!(f, "stops for a scheduler interrupt"),
             Stop::Handoff => write!(f, "stops to hand off at a block boundary"),
             Stop::SgiSent => write!(f, "stops to route an SGI to another PE"),
             Stop::Budget => write!(f, "stops at the block budget"),
@@ -2176,6 +2186,9 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                 if control.take(RunControl::KICK) {
                     break RunStep::Done(Stop::Kicked);
                 }
+                if control.take(RunControl::RESCHEDULE) {
+                    break RunStep::Done(Stop::Reschedule);
+                }
                 if let Some(tenure) = tenure.as_deref_mut() {
                     match tenure.boundary(control.pending(RunControl::HANDOFF), monitor.is_open()) {
                         Boundary::HandOff if control.take(RunControl::HANDOFF) => {
@@ -2402,6 +2415,7 @@ impl<'run, C: CodeFootprint> InlineRunSession<'_, '_, 'run, C> {
                     .as_deref()
                     .is_some_and(|tenure| tenure.may_hand_off(monitor.is_open()));
                 let poll_mask = RunControl::KICK
+                    | RunControl::RESCHEDULE
                     | if handoff { RunControl::HANDOFF } else { 0 }
                     | if cpu.pstate.daif.irq_masked() {
                         0
@@ -4188,9 +4202,10 @@ mod tests {
     fn a_request_landing_mid_chain_ends_a_closed_monitor_launch_at_the_next_link() {
         const BUDGET: u64 = 1 << 20;
         const AT: u64 = 1000;
-        for (request, kick) in [
-            (RunControl::kick as fn(&RunControl), true),
-            (RunControl::request_irq, false),
+        for (request, stop) in [
+            (RunControl::kick as fn(&RunControl), Some(Stop::Kicked)),
+            (RunControl::request_reschedule, Some(Stop::Reschedule)),
+            (RunControl::request_irq, None),
         ] {
             let mut mem = ChainFlat(Flat::default());
             mem.0.code(ENTRY, &SELF_LOOP);
@@ -4224,8 +4239,8 @@ mod tests {
             );
             assert_eq!(xreg(&cpu, 5), AT, "the chain stopped at the next link");
             assert_eq!(report.work.quantum_exits, 0);
-            if kick {
-                assert_eq!((report.stop, report.blocks), (Stop::Kicked, AT));
+            if let Some(stop) = stop {
+                assert_eq!((report.stop, report.blocks), (stop, AT));
                 assert_eq!(report.pc, ProgramCounter(ENTRY));
             } else {
                 assert!(

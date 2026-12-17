@@ -422,9 +422,13 @@ impl SoftZone {
         // the interrupts the in-guest scheduler needs.
         let scheduler = GuestSchedulerScope::enable(true);
         let kick = engine.kick_handle();
-        let kicker = register_slot_kicker(Box::new(move |slot| {
+        let kicker = register_slot_kicker(Box::new(move |slot, wake| {
+            use carrick_kernel::el1_zone::SlotWake;
             if slot == SOFT_ZONE_SLOT {
-                carrick_hal::VcpuKick::kick(&kick);
+                match wake {
+                    SlotWake::HostWork => carrick_hal::VcpuKick::kick(&kick),
+                    SlotWake::Reschedule => kick.reschedule(),
+                }
             }
         }));
         let carrier_root = engine

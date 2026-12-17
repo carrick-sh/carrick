@@ -670,9 +670,18 @@ impl Drop for GuestSchedulerScope {
     }
 }
 
-/// How the host reaches a vCPU slot: mark pending host work and force its
-/// vCPU out of the guest. Registered by the carrier that runs the slots.
-pub type SlotKicker = Box<dyn Fn(SlotId) + Send + Sync>;
+/// The producer knows why it rang the slot. A reschedule can coincide
+/// with a host cancellation, so sampling pending host work cannot tell.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SlotWake {
+    /// Return to the host to settle its published work.
+    HostWork,
+    /// Recheck the guest scheduler's reschedule debt.
+    Reschedule,
+}
+
+/// The carrier's delivery mechanism for a zone slot.
+pub type SlotKicker = Box<dyn Fn(SlotId, SlotWake) + Send + Sync>;
 
 /// The last registration's serial, and the registered kicker with the
 /// serial of its registration.
@@ -711,9 +720,9 @@ pub fn register_slot_kicker(kicker: SlotKicker) -> SlotKickerRegistration {
 /// Run the registered kicker for `slot`. The kick runs under the read lock
 /// (recursively: a waiting unregistration cannot block it), so an
 /// unregistration waits for it.
-fn run_slot_kicker(slot: SlotId) {
+fn run_slot_kicker(slot: SlotId, wake: SlotWake) {
     if let Some((_, kicker)) = SLOT_KICKER.read_recursive().1.as_ref() {
-        kicker(slot);
+        kicker(slot, wake);
     }
 }
 
@@ -721,7 +730,7 @@ fn run_slot_kicker(slot: SlotId) {
 /// EL1 holds there.
 pub fn kick_slot(slot: SlotId) {
     carrick_el1_abi::mark_pending_host_work(usize::from(slot.raw()));
-    run_slot_kicker(slot);
+    run_slot_kicker(slot, SlotWake::HostWork);
 }
 
 /// Claim `record` for `kind` (with `seq`, only that park). A thread EL1 holds
@@ -1371,11 +1380,11 @@ pub(crate) fn hand_back_completions_in(zone: &ZoneTables) {
     });
 }
 
-/// Force `slot`'s vCPU out of the guest WITHOUT host work: a host placement
+/// Prompt `slot`'s vCPU without requesting a host exit. A host placement
 /// owes it a reschedule SGI (`ZoneTables::take_resched`), which its run loop
 /// raises before the vCPU runs on.
 pub fn resched_slot(slot: SlotId) {
-    run_slot_kicker(slot);
+    run_slot_kicker(slot, SlotWake::Reschedule);
 }
 
 fn deliver_placement(placed: Option<carrick_el1_abi::HostPlacement>) -> bool {
@@ -3994,7 +4003,7 @@ mod tests {
         let passes = carrick_sched_core::OwedPasses::new();
         let kicks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let kicks_cb = std::sync::Arc::clone(&kicks);
-        let _kicker = register_slot_kicker(Box::new(move |_| {
+        let _kicker = register_slot_kicker(Box::new(move |_, _| {
             kicks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }));
 

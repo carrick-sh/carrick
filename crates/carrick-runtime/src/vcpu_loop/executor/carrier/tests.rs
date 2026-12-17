@@ -1347,11 +1347,12 @@ fn zone_seat_wakes_when_work_is_posted_between_arm_and_probe() {
         Some(ProbeIdle::WaitForKick),
     );
     let idle_kick = executor.lane.idle_kick.clone();
-    let _slot_kicker = carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked| {
-        if kicked == slot {
-            carrick_hal::VcpuKickDyn::kick(&idle_kick);
-        }
-    }));
+    let _slot_kicker =
+        carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked, _| {
+            if kicked == slot {
+                carrick_hal::VcpuKickDyn::kick(&idle_kick);
+            }
+        }));
 
     let arrived = Arc::new(Barrier::new(2));
     let resume = Arc::new(Barrier::new(2));

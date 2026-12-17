@@ -13565,11 +13565,12 @@ fn run_pool_futex_idle_witness(use_zone_lane: bool, publish_during_probe: bool, 
         zone.drive(slot, 1, &carrick_sched_core::OwedPasses::new());
         zone.publish_slot(slot, 0, Some(0), 0, &carrick_sched_core::OwedPasses::new());
         let slot_kick_handle = idle_kick.clone();
-        let slot_kicker = carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked| {
-            if kicked == slot {
-                carrick_hal::VcpuKick::kick(&slot_kick_handle);
-            }
-        }));
+        let slot_kicker =
+            carrick_kernel::el1_zone::register_slot_kicker(Box::new(move |kicked, _| {
+                if kicked == slot {
+                    carrick_hal::VcpuKick::kick(&slot_kick_handle);
+                }
+            }));
         Some((slot_kicker, guest_sched, published))
     } else {
         None
