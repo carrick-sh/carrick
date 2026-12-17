@@ -5663,7 +5663,7 @@ where
         executors: carrick_guest_arch::carrier_capabilities::ThreadExecutors::Siblings,
         policies: carrick_guest_arch::carrier_capabilities::ImplementedPolicies {
             process_fork: carrick_guest_arch::carrier_capabilities::ProcessFork::Refused,
-            cow_supply: carrick_guest_arch::carrier_capabilities::CowSupply::GuestGrant,
+            cow_supply: carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies.cow_supply,
             ..carrick_aarch64::AARCH64_DEFAULT_PROFILE.policies
         },
     };
