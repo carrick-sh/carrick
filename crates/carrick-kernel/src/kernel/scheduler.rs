@@ -12530,6 +12530,11 @@ mod tests {
                     !foreign_ledger.is_preemption_driver_attached(),
                     "the refused driver's worker must be joined and detached"
                 );
+                assert_eq!(
+                    Arc::strong_count(&foreign_ledger),
+                    1,
+                    "the refused worker must release its scheduler before start returns"
+                );
                 assert!(
                     bit() && peer_bit(),
                     "a foreign kernel must not retire the live zone's grant"
