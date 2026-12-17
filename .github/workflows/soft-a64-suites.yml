@@ -232,7 +232,9 @@ jobs:
           cleanup() { docker rm -f language-suites-registry >/dev/null 2>&1 || true; }
           trap cleanup EXIT
 
-          docker run -d --name language-suites-registry -p "127.0.0.1:${REGISTRY_PORT}:5000" registry:2
+          # Pinned upstream registry:2 OCI index mirrored under GHCR
+          # (docs/ci/mirror-images.toml, #4176).
+          docker run -d --name language-suites-registry -p "127.0.0.1:${REGISTRY_PORT}:5000" ghcr.io/carrick-sh/ci-mirror/registry@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
           build_args=(--platform "$DOCKER_PLATFORM" -t "$IMAGE_TAG")
           if [ -n "$EXTRA_BUILD_ARGS" ]; then
             # shellcheck disable=SC2206

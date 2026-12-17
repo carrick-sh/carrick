@@ -22,7 +22,9 @@
 #   carrick run -w /usr/local/go/src/sync \
 #     localhost:5005/carrick-go-conformance:1.24 \
 #     /conformance/sync.test -test.run Test -test.short -test.v
-FROM golang:1.24-bookworm
+# Pinned upstream golang:1.24-bookworm OCI index mirrored under GHCR
+# (docs/ci/mirror-images.toml, #4176).
+FROM ghcr.io/carrick-sh/ci-mirror/golang@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac
 ARG GOARCH=arm64
 ENV CGO_ENABLED=1 GOOS=linux GOARCH=${GOARCH}
 # Prebuild a `.test` binary for EVERY std package that has tests (full

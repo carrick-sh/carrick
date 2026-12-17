@@ -13,7 +13,9 @@
 #   docker push localhost:5005/carrick-nodejs-conformance:24.16.0-26.2.0
 # Node 26.2.0's embedded V8 needs a newer C++ toolchain than bookworm's GCC 12
 # for its Turboshaft static_assert-in-discarded-if-constexpr pattern.
-FROM debian:trixie
+# Pinned upstream debian:trixie OCI index mirrored under GHCR
+# (docs/ci/mirror-images.toml, #4176).
+FROM ghcr.io/carrick-sh/ci-mirror/debian@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
 
 ARG NODE24_REF=v24.16.0
 ARG NODE26_REF=v26.2.0
