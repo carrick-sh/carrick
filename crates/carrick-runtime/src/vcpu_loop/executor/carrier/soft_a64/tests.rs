@@ -2558,7 +2558,7 @@ impl carrick_softcpu_aarch64_host::SpawnExecutor for LongLaunchFlag {
 /// #4184 review P0: the production preemption sender bounds a long
 /// closed-monitor native chain at its next link.
 ///
-/// A real [`PreemptionDriver`](crate::vcpu_loop::executor::preemption::PreemptionDriver)
+/// A real [`PreemptionDriver`](carrick_kernel::kernel::PreemptionDriver)
 /// thread delivers a fairness deadline (`Scheduler::deliver_preemption`) to
 /// the executor's `WorkerKick`. That kick's published `ExactHardwareKick` is
 /// the lane's `SoftA64Kick`, armed onto a real soft seat (`SoftRunSeat::kick`
@@ -2574,12 +2574,11 @@ impl carrick_softcpu_aarch64_host::SpawnExecutor for LongLaunchFlag {
 #[test]
 fn production_preemption_kick_ends_a_closed_monitor_native_chain_at_its_next_link() {
     use crate::vcpu_loop::executor::pool::{ReceiptLog, WorkerKick};
-    use crate::vcpu_loop::executor::preemption::PreemptionDriver;
     use crate::vcpu_loop::executor::tests as pool_tests;
     use crate::vcpu_loop::executor::{ExactHardwareKick, current_owner_thread_port};
-    use carrick_kernel::kernel::Scheduler;
     use carrick_kernel::kernel::scheduler::preemption::ManualClock;
     use carrick_kernel::kernel::scheduler::{CpuAffinity, GuestCpuId, GuestCpuPolicy};
+    use carrick_kernel::kernel::{PreemptionDriver, Scheduler};
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
