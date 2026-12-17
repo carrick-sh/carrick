@@ -364,6 +364,27 @@ pub(crate) fn prepare_soft_exec_successor(
             .map_err(|error| {
                 TrapError::Hypervisor(format!("map soft exec stage-1 tables alias: {error:?}"))
             })?;
+        // Isolate the per-process identity page (`LINUX_IDENTITY_PAGE_BASE`) on
+        // its own zeroed backing so `IDENTITY_OFF_SHIM_ENABLED == 0`: otherwise
+        // the successor inherits the root's identity page (pid=1, shim=1) from
+        // `stage1_hvpatch_page_tables()` and `getpid()` returns the root's PID.
+        let (_identity_host, identity_ipa, identity_owner) = stage2
+            .allocate_owned_backing_aligned(
+                carrick_mem::memory::LINUX_IDENTITY_PAGE_SIZE,
+                GUEST_PAGE_BYTES,
+                rw,
+            )?;
+        owned_backings.push(identity_owner);
+        page_tables
+            .map_kernel_data_aliased(
+                carrick_mem::memory::LINUX_IDENTITY_PAGE_BASE,
+                identity_ipa,
+                carrick_mem::memory::LINUX_IDENTITY_PAGE_SIZE,
+                None,
+            )
+            .map_err(|error| {
+                TrapError::Hypervisor(format!("map soft exec identity page: {error:?}"))
+            })?;
         for mapped in &mapped_regions {
             page_tables
                 .map_aliased(
@@ -459,6 +480,24 @@ pub(crate) fn prepare_soft_exec_successor(
         provision_el1_stack_guards(&mut page_tables, None).map_err(|error| {
             TrapError::Hypervisor(format!("provision soft exec stack guards: {error:?}"))
         })?;
+        // Re-verify BOTH kernel alias translations AFTER sealing and guard
+        // provisioning so no sealing pass can clobber them.
+        if page_tables.translate(carrick_el1_abi::AARCH64_STAGE1_TABLES_ALIAS_BASE)
+            != Some(root.address().raw())
+        {
+            return Err(TrapError::Hypervisor(format!(
+                "soft exec stage-1 tables alias clobbered after seal: expected {:#x}",
+                root.address().raw()
+            )));
+        }
+        if page_tables.translate(carrick_mem::memory::LINUX_IDENTITY_PAGE_BASE)
+            != Some(identity_ipa)
+        {
+            return Err(TrapError::Hypervisor(format!(
+                "soft exec identity page clobbered after seal: expected {:#x}",
+                identity_ipa
+            )));
+        }
 
         let table_bytes = page_tables.into_occupied_bytes().map_err(|error| {
             TrapError::Hypervisor(format!("soft exec stage-1 into_occupied_bytes: {error:?}"))

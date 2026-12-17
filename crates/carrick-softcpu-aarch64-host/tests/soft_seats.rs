@@ -2048,7 +2048,7 @@ fn soft_carrier_boot_stamps_one_sibling_capability_record() {
         assert!(usize::from(capabilities.cpu_count().get().get()) <= carrick_hal::MAX_GUEST_CPUS);
         assert_eq!(capabilities.vcpu_budget().get().get(), 1);
         assert_eq!(capabilities.counter_frequency().raw().get(), 1_000_000_000);
-        assert_eq!(capabilities.process_fork(), ProcessFork::Refused);
+        assert_eq!(capabilities.process_fork(), ProcessFork::Native);
         assert_eq!(capabilities.exec_venue(), ExecVenue::Refused);
         assert_eq!(
             capabilities.signal_delivery(),
@@ -3750,7 +3750,6 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
             "soft_zone_host_sigterm_during_odd_zone_record_window_reaches_ring_bound_root",
             &[],
         ),
-        ("soft_fork_refusal.rs", "run_rootfs", &[]),
         (
             "soft_pipe_readiness.rs",
             "run_production_soft_root",
@@ -3779,7 +3778,7 @@ fn l9a_ported_soft_a64_tests_route_through_run_soft_a64_root_not_run_single_proc
         ("boot_probe.rs", 1),
         ("soft_zone.rs", 4),
         ("soft_high_va.rs", 1),
-        ("soft_dispatch_witness.rs", 26),
+        ("soft_dispatch_witness.rs", 25),
         ("../src/runner.rs", 0),
     ] {
         let src = std::fs::read_to_string(tests_dir.join(file)).unwrap();
