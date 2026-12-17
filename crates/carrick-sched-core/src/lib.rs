@@ -2101,42 +2101,44 @@ pub struct HostFairnessGrant<'zone> {
 
 impl<'zone> HostFairnessGrant<'zone> {
     /// Hand this zone's host-loaded slots to its running preemption driver.
+    /// Returns `None` if another kernel already holds this zone's grant.
     ///
     /// # Safety
-    ///
     /// The caller must be the driver thread serving fairness for this zone
-    /// and hold the zone's host-fairness admission authority. There may be
-    /// only one live grant per zone. The owner must retire it before the
-    /// driver stops serving fairness (including on unwind).
+    /// and hold its kernel's admission lock. The owner must retire the grant
+    /// before the driver stops serving fairness (including on unwind).
     pub unsafe fn new_for_running_driver<C: Copy + Send + Sync + zerocopy::FromZeros>(
         zone: &'zone ZoneTables<C>,
-    ) -> Self {
-        let grant = Self { slots: &zone.slots };
-        grant.write_owner(true);
-        grant
+    ) -> Option<Self> {
+        // The first slot's fairness bit is also the zone admission bit. A
+        // kernel's ledger only serializes its own schedulers.
+        let (first, rest) = zone.slots.split_first()?;
+        first
+            .resched_owed
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bits| {
+                (bits & HOST_FAIRNESS_OWNER_BIT == 0).then_some(bits | HOST_FAIRNESS_OWNER_BIT)
+            })
+            .ok()?;
+        for slot in rest {
+            slot.resched_owed
+                .fetch_or(HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
+        }
+        Some(Self { slots: &zone.slots })
     }
 
     /// Hand the grant's slots back to EL1's slice clock.
     pub fn retire(self) {
         drop(self);
     }
-
-    fn write_owner(&self, enabled: bool) {
-        for slot in self.slots {
-            if enabled {
-                slot.resched_owed
-                    .fetch_or(HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
-            } else {
-                slot.resched_owed
-                    .fetch_and(!HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
-            }
-        }
-    }
 }
 
 impl Drop for HostFairnessGrant<'_> {
     fn drop(&mut self) {
-        self.write_owner(false);
+        // Release admission only after all other slots are handed back.
+        for slot in self.slots.iter().rev() {
+            slot.resched_owed
+                .fetch_and(!HOST_FAIRNESS_OWNER_BIT, Ordering::Release);
+        }
     }
 }
 
