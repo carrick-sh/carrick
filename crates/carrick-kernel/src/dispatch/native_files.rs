@@ -10000,9 +10000,15 @@ mod tests {
             unsafe { libc::write(pipe_write.as_raw_fd(), b"R".as_ptr().cast(), 1) },
             1
         );
+        // The reactor takes the enrolment under its lock, then notifies the
+        // member outside it. Observe the revision used by the member's park.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while kernel.host_readiness().enrolled() != 0 && std::time::Instant::now() < deadline {
+        let mut observed = fixture.owner.host_ready_revision(waiter);
+        while observed.is_none_or(|revision| revision == armed_rev)
+            && std::time::Instant::now() < deadline
+        {
             std::thread::sleep(std::time::Duration::from_millis(1));
+            observed = fixture.owner.host_ready_revision(waiter);
         }
         assert_eq!(
             kernel.host_readiness().enrolled(),
@@ -10010,8 +10016,8 @@ mod tests {
             "HostReadinessReactor must fire when stdin pipe becomes readable"
         );
         assert_ne!(
-            fixture.owner.host_ready_revision(waiter),
-            Some(armed_rev),
+            observed.expect("member's host-readiness queue must remain bound"),
+            armed_rev,
             "reactor firing must advance member's host-readiness queue revision"
         );
 
